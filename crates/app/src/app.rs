@@ -96,9 +96,6 @@ pub(crate) const COMPOSE_SPLIT_DEFAULT_HEIGHT: f32 = 440.0;
 pub(crate) const COMPOSE_SPLIT_MIN_HEIGHT: f32 = 220.0;
 /// 内联分屏里下方阅读器的最小高度（再高就把写信面板压得只剩标题栏了）。
 pub(crate) const COMPOSE_SPLIT_READER_MIN_HEIGHT: f32 = 160.0;
-/// B-5：窗口宽度低于该值时阅读器顶栏低频动作收进「⋯」菜单（≈ 左栏最小 + 列表最小
-/// + 阅读器最小 441 的下限组合，此时右栏已被压至最小宽度附近，平铺按钮放不下）。
-pub(crate) const READER_OVERFLOW_BREAKPOINT: f32 = 880.0;
 /// L-2：宽度拖拽停止后的落盘防抖时长（对齐原版 mail_split.rs SAVE_AFTER = 600ms）。
 const LAYOUT_SAVE_DEBOUNCE: Duration = Duration::from_millis(600);
 /// P3：半屏自动窄轨断点（对齐 Linux `adw::Breakpoint` MaxWidth 1094px，
@@ -5646,6 +5643,75 @@ impl HylkiApp {
         cx.notify();
     }
 
+    /// 把指定邮件标为已读 / 未读（独立阅读窗工具栏使用，不依赖主窗选中项）。
+    pub(crate) fn set_seen_for_message(
+        &mut self,
+        detail: &MessageDetail,
+        seen: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_local_seen_state(detail.id, seen);
+        if !self.demo_mode {
+            if let Some(ref w) = self.worker {
+                w.send(MailRequest::SetSeen {
+                    account_id: detail.account_id,
+                    folder_path: detail.folder_path.clone(),
+                    message_id: detail.id,
+                    uid: detail.uid,
+                    seen,
+                });
+            }
+        }
+        self.push_toast(
+            "mark-seen",
+            ToastKind::Success,
+            if seen {
+                "已标记为已读"
+            } else {
+                "已标记为未读"
+            },
+            None,
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// 阅读器工具栏按钮的统一分发（第 10 项）：按 `ToolbarItem` 落到已有动作，
+    /// 动作作用于主阅读器的当前邮件；独立阅读窗用同一套 `ToolbarItem` 语义，
+    /// 分发见 `MessageWindow::run_toolbar_item`（目标为本窗邮件）。
+    pub(crate) fn run_reader_toolbar_item(
+        &mut self,
+        item: config::ToolbarItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(detail) = self.selected_message.clone() else {
+            return;
+        };
+        match item {
+            config::ToolbarItem::Reply => {
+                self.start_reply(&detail, window, cx);
+            }
+            config::ToolbarItem::ReplyAll => {
+                self.start_reply_all(&detail, window, cx);
+            }
+            config::ToolbarItem::Forward => {
+                self.start_forward(&detail, window, cx);
+            }
+            config::ToolbarItem::Star => self.toggle_flagged(&detail, cx),
+            config::ToolbarItem::Archive => self.archive_selected(cx),
+            // 稍后处理尚未实现：按钮不会渲染到这里。
+            config::ToolbarItem::Snooze => {}
+            config::ToolbarItem::Delete => self.delete_selected(cx),
+            config::ToolbarItem::Spam => self.mark_spam_selected(cx),
+            config::ToolbarItem::ReadUnread => self.toggle_message_seen(cx),
+            // 「标签」「移动到」由各自的子菜单处理。
+            config::ToolbarItem::Tags | config::ToolbarItem::MoveTo => {}
+            config::ToolbarItem::Find => self.toggle_reader_find(window, cx),
+            config::ToolbarItem::Print => self.open_print_preview(detail, cx),
+        }
+    }
+
     /// 临时允许指定邮件加载远程图片。
     pub(crate) fn allow_remote_images_for(&mut self, message_id: u32, cx: &mut Context<Self>) {
         self.allowed_remote_image_ids.insert(message_id);
@@ -8954,6 +9020,18 @@ impl HylkiApp {
         let app_entity = cx.entity();
         let app_weak = app_entity.downgrade();
         let prefs = self.prefs.clone();
+        // 第 10 项：独立阅读窗的工具栏要按当前邮件的未读状态渲染「已读 / 未读」。
+        let detail_unread = self
+            .find_list_summary(detail.id)
+            .map(|m| m.unread)
+            .unwrap_or_else(|| {
+                detail
+                    .thread_messages
+                    .iter()
+                    .find(|tm| tm.id == detail.id)
+                    .map(|tm| tm.unread)
+                    .unwrap_or(false)
+            });
         let title = if detail.subject.trim().is_empty() {
             "邮件阅读".to_string()
         } else {
@@ -8995,7 +9073,7 @@ impl HylkiApp {
             }
             if let Ok((handle, _entity)) = gpui_kit::open_window(options, cx, move |window, cx| {
                 window.set_window_title(&title);
-                cx.new(|cx| MessageWindow::new(detail, app_weak, prefs, window, cx))
+                cx.new(|cx| MessageWindow::new(detail, detail_unread, app_weak, prefs, window, cx))
             }) {
                 #[cfg(target_os = "windows")]
                 crate::apply_window_icon();
@@ -10110,6 +10188,19 @@ impl HylkiApp {
         } else {
             self.sidebar_width
         }
+    }
+
+    /// 阅读器窗格可用宽度（第 10 项）：工具栏折叠按窗格而不是整个窗口宽度判定。
+    /// 专注模式隐藏列表时列表不占宽；阅读器在下方时列表与阅读器等宽。
+    pub(crate) fn reader_pane_width(&self, window: &Window) -> f32 {
+        let list_visible = !(self.focus_mode && self.prefs.focus_hide_list);
+        let list_width = if list_visible { self.list_width } else { 0.0 };
+        crate::ui::reader_toolbar::pane_width(
+            window.viewport_size().width.as_f32(),
+            self.sidebar_visual_width(),
+            list_width,
+            self.reader_position == ReaderPosition::Below,
+        )
     }
 
     /// 把当前三栏宽度写入偏好副本并立即落盘（拖拽结束 / 退出时调用）。
@@ -16640,12 +16731,8 @@ mod tests {
         assert!(sidebar::SIDEBAR_WIDTH < SIDEBAR_MAX_WIDTH);
         assert!(LIST_MIN_WIDTH < message_list::LIST_WIDTH);
         assert!(LIST_WIDE_OFF < LIST_WIDE_ON);
-        // 顶栏收纳阈值语义：完整平铺阅读器顶栏至少需要 侧栏上限 + 列表下限 + 阅读器
-        // 最小宽度（280+280+441=1001px），阈值 880px 落在其下——窗口低于阈值时右栏
-        // 必然已被压缩，低频动作应收进 ⋯ 菜单。
-        assert!(SIDEBAR_MAX_WIDTH + LIST_MIN_WIDTH + READER_MIN_WIDTH > READER_OVERFLOW_BREAKPOINT);
-        // 阈值本身仍大于「侧栏下限 + 列表下限」，保证折叠时右栏保有可用空间。
-        assert!(READER_OVERFLOW_BREAKPOINT > SIDEBAR_MIN_WIDTH + LIST_MIN_WIDTH);
+        // 第 10 项：折叠阈值改由阅读器窗格宽度（减掉左栏与列表）与配置按钮数
+        // 共同决定，见 ui/reader_toolbar.rs 的 fold_threshold / pane_width 单测。
         assert!(BELOW_LIST_MIN_HEIGHT >= BELOW_PANE_MIN_HEIGHT);
     }
 
