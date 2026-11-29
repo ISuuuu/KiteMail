@@ -44,13 +44,14 @@ use kitemail_mail_core::secrets;
 use kitemail_mail_core::signature;
 use kitemail_mail_core::worker::MailWorkerHandle;
 use kitemail_mail_core::{
-    contacts_io, detect_attachment_reminder, format_reply_header, ComposeDraft, FolderSummary,
-    LocalDraft, MailPage, MailRequest, MailTemplate, MessageDetail, MessageFilter, MessageSort,
-    MessageSummary, OutboxItem, QuickFilterSet, SearchScope, SendTiming, UndoOutboxOutcome,
-    UnifiedView, UserContact, WorkerEvent,
+    background_task_allowed, contacts_io, detect_attachment_reminder, format_reply_header,
+    ComposeDraft, FolderSummary, LocalDraft, MailPage, MailRequest, MailTemplate, MessageDetail,
+    MessageFilter, MessageSort, MessageSummary, OutboxItem, QuickFilterSet, SearchScope,
+    SendTiming, TaskSource, UndoOutboxOutcome, UnifiedView, UserContact, WorkerEvent,
 };
 
 use crate::compose_schedule::{self, LaterPreset};
+use crate::network_cost;
 use crate::sound;
 use crate::theme;
 use crate::tray::{self, TrayCommand, TrayHandle};
@@ -917,6 +918,8 @@ pub(crate) struct HylkiApp {
     pub(crate) loading_more_remote: bool,
     /// 任务四：后台历史索引驱动状态（最多一个在途批次，事件驱动排队）。
     pub(crate) backfill: BackfillDriveState,
+    /// 审计第 8 项：系统网络计费状态（未知状态按非计费处理，走当前正常策略）。
+    pub(crate) network_cost: network_cost::NetworkCostClass,
     pub(crate) current_page: MailPage,
     pub(crate) selected_message: Option<MessageDetail>,
     /// 每当 `selected_message` 切换或正文/附件/线程顺序原地变更时递增，用于 WebView key O(1) 判等。
@@ -1610,6 +1613,7 @@ impl HylkiApp {
                 loading_more_local: false,
                 loading_more_remote: false,
                 backfill: BackfillDriveState::default(),
+                network_cost: network_cost::NetworkCostClass::Unknown,
                 current_page,
                 selected_message,
                 selected_detail_rev: 0,
@@ -1896,7 +1900,7 @@ impl HylkiApp {
                 cx.background_executor()
                     .timer(Duration::from_secs(30))
                     .await;
-                let res = this.update(cx, |app, _cx| app.auto_sync_tick());
+                let res = this.update(cx, |app, cx| app.auto_sync_tick(cx));
                 if res.is_err() {
                     break;
                 }
@@ -1911,6 +1915,16 @@ impl HylkiApp {
         } else {
             SharedString::default()
         };
+
+        // 审计第 8 项：启动时识别系统网络计费状态并同步给 worker（后台索引在
+        // 计费网络下由 worker 侧兜底屏蔽；状态未知按非计费处理，保持原行为）。
+        let network_cost = network_cost::query_network_cost_class();
+        if let Some(ref w) = worker {
+            w.send(MailRequest::SetMeteredNetwork {
+                pref_enabled: prefs.metered_save_data,
+                metered: network_cost.is_metered(),
+            });
+        }
 
         let mut app = Self {
             focus_handle,
@@ -1927,6 +1941,7 @@ impl HylkiApp {
             loading_more_local: false,
             loading_more_remote: false,
             backfill: BackfillDriveState::default(),
+            network_cost,
             current_page: MailPage {
                 folder_id: UNIFIED_INBOX_FOLDER_ID,
                 offset: 0,
@@ -10140,11 +10155,50 @@ impl HylkiApp {
         }
     }
 
+    /// 审计第 8 项：当前系统网络是否按「计费」处理（`Unknown` 归一化为非计费）。
+    pub(crate) fn network_metered(&self) -> bool {
+        self.network_cost.is_metered()
+    }
+
+    /// 审计第 8 项：刷新系统网络计费状态（应用启动、`auto_sync_tick` 周期与
+    /// 省流开关变更时调用）。状态变化时同步 worker 内存标志；从计费恢复为
+    /// 非计费时复用现有后台调度唤醒，续排被暂停的历史索引批次。
+    fn refresh_metered_state(&mut self, cx: &mut Context<Self>) {
+        if self.demo_mode {
+            return;
+        }
+        let next = network_cost::query_network_cost_class();
+        if next == self.network_cost {
+            return;
+        }
+        let was_metered = self.network_cost.is_metered();
+        self.network_cost = next;
+        if let Some(ref w) = self.worker {
+            w.send(MailRequest::SetMeteredNetwork {
+                pref_enabled: self.prefs.metered_save_data,
+                metered: next.is_metered(),
+            });
+        }
+        if was_metered {
+            self.maybe_drive_backfill(cx);
+            cx.notify();
+        }
+    }
+
     /// 任务四：后台历史索引驱动。仅在无在途批次且本轮未结束时向单队列排下一个
     /// 批次——已入队的读信、搜索和发信请求会先于下一批执行，当前批次跑完后
     /// 下一批才排到队尾（事件驱动，无需定时器）。
     fn maybe_drive_backfill(&mut self, cx: &mut Context<Self>) {
         if self.demo_mode || self.quitting || !self.backfill.should_queue() {
+            return;
+        }
+        // 审计第 8 项：计费省流生效时不向 worker 排后台历史索引批次
+        // （总开关关闭或状态未知时不改变现有行为）。
+        if !background_task_allowed(
+            self.prefs.metered_save_data,
+            self.network_metered(),
+            TaskSource::Background,
+        ) {
             return;
         }
         let Some(ref w) = self.worker else {
@@ -10665,6 +10719,15 @@ impl HylkiApp {
     }
 
     pub(crate) fn remote_images_allowed(&self, id: u32) -> bool {
+        // 审计第 8 项：计费省流时抑制「全局放行远程图片」偏好——未主动请求的
+        // 远程图片一律不加载，仅保留对单封邮件显式点「加载图片」的请求。
+        if !background_task_allowed(
+            self.prefs.metered_save_data,
+            self.network_metered(),
+            TaskSource::Background,
+        ) {
+            return self.allowed_remote_image_ids.contains(&id);
+        }
         self.prefs
             .allow_message_images(self.allowed_remote_image_ids.contains(&id))
     }
@@ -12765,6 +12828,17 @@ impl HylkiApp {
             crate::ui::avatar::set_source_prefs(self.prefs.use_gravatar, self.prefs.sender_logos);
             self.bump_selected_detail_rev();
         }
+        // 审计第 8 项：省流总开关变更时同步 worker 内存标志；恢复可后台执行
+        // （开关关闭或当前网络非计费）时复用现有调度唤醒续排历史索引。
+        if self.prefs.metered_save_data != prev.metered_save_data {
+            if let Some(ref w) = self.worker {
+                w.send(MailRequest::SetMeteredNetwork {
+                    pref_enabled: self.prefs.metered_save_data,
+                    metered: self.network_metered(),
+                });
+            }
+            self.maybe_drive_backfill(cx);
+        }
         cx.notify();
     }
 
@@ -13288,10 +13362,13 @@ impl HylkiApp {
     /// `Some(正数)` 时覆盖它，`None` 继承全局，`Some(0)` 表示该账号只手动同步。
     /// 实时推送不受这里影响，仍由账号 / 全局推送开关独立决定。到期后只发
     /// `SyncAccount`，与手动同步、推送同时到达时由 worker 的防重入合并。
-    fn auto_sync_tick(&mut self) {
+    fn auto_sync_tick(&mut self, cx: &mut Context<Self>) {
         if self.demo_mode {
             return;
         }
+        // 审计第 8 项：借用现成定时器周期探测网络计费状态（状态变化时同步
+        // worker 并在恢复非计费时唤醒后台索引调度）。
+        self.refresh_metered_state(cx);
         let now = Instant::now();
         // 停用 / 删除的账号不再保留同步时刻（避免重新启用时沿用旧的到期判断）。
         let live: HashSet<u32> = self
