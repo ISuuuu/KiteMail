@@ -323,6 +323,8 @@ pub(crate) struct SettingsWindow {
     pub(crate) trans_url_input: Entity<InputState>,
     pub(crate) trans_key_input: Entity<InputState>,
     pub(crate) trans_feedback: Option<(bool, SharedString)>,
+    /// 审计第 19 项：保存 / 测试翻译服务是否进行中（防重复点击，结果真实才反馈）。
+    pub(crate) trans_testing: bool,
     pub(crate) mcp_socket_input: Entity<InputState>,
     pub(crate) mcp_feedback: Option<(bool, SharedString)>,
     pub(crate) app_lock_form_mode: AppLockFormMode,
@@ -606,6 +608,7 @@ impl SettingsWindow {
             trans_url_input,
             trans_key_input,
             trans_feedback: None,
+            trans_testing: false,
             mcp_socket_input,
             mcp_feedback: None,
             app_lock_form_mode: AppLockFormMode::Closed,
@@ -749,6 +752,129 @@ impl SettingsWindow {
             });
         })
         .detach();
+    }
+
+    /// 审计第 19 项：保存翻译服务配置。
+    ///
+    /// 服务地址写入 `preferences.toml`；API Key 按「引擎 + 服务端点」写入
+    /// Windows 凭据管理器（空输入视为清除），不落配置文件、不随备份导出。
+    /// 两项都真实成功才显示成功反馈。
+    pub(crate) fn save_translation_config(&mut self, cx: &mut Context<Self>) {
+        if self.trans_testing {
+            return;
+        }
+        let engine = self.app.read(cx).prefs.translation_engine.clone();
+        if kitemail_mail_core::translate::EngineKind::from_config(&engine).is_none() {
+            self.trans_testing = false;
+            self.trans_feedback = Some((
+                false,
+                SharedString::from("请先选择已接入的翻译引擎（LibreTranslate）"),
+            ));
+            cx.notify();
+            return;
+        }
+        let url = self.trans_url_input.read(cx).value().trim().to_string();
+        let key = self.trans_key_input.read(cx).value().trim().to_string();
+        // 服务地址与偏好一起落盘（与页内其他保存路径一致的同步写法）。
+        let app = self.app.clone();
+        let url_saved = app.update(cx, |app, _| {
+            app.prefs.translation_api_url = url.clone();
+            kitemail_mail_core::config::save_preferences_in(
+                &kitemail_mail_core::config::data_dir(),
+                &app.prefs,
+            )
+            .map_err(|e| e.to_string())
+        });
+        self.trans_testing = true;
+        self.trans_feedback = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let key_result = cx
+                .background_executor()
+                .spawn(async move {
+                    kitemail_mail_core::secrets::save_translation_api_key(&engine, &url, &key)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.trans_testing = false;
+                this.trans_feedback = Some(match (url_saved, key_result) {
+                    (Ok(()), Ok(())) => (true, SharedString::from("已保存翻译服务地址与 API Key")),
+                    (Err(err), _) => (false, SharedString::from(format!("保存失败：{err}"))),
+                    (_, Err(err)) => (false, SharedString::from(format!("保存失败：{err}"))),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 审计第 19 项：测试翻译服务：对当前填写地址发起一次真实翻译请求，
+    /// 验证连通性与鉴权。密钥输入为空时回退已保存密钥；结果真实才反馈。
+    pub(crate) fn test_translation_service(&mut self, cx: &mut Context<Self>) {
+        if self.trans_testing {
+            return;
+        }
+        let prefs = self.app.read(cx).prefs.clone();
+        let url = self.trans_url_input.read(cx).value().trim().to_string();
+        let key_input = self.trans_key_input.read(cx).value().trim().to_string();
+        // 只校验配置齐备性（不关心两端入口开关），不通过即当场给出原因。
+        match kitemail_mail_core::translate::decide(
+            &prefs.translation_engine,
+            &url,
+            &prefs.translation_target_language,
+            true,
+            true,
+            true,
+            kitemail_mail_core::translate::Surface::Reader,
+            kitemail_mail_core::translate::TEST_SENTENCE,
+        ) {
+            kitemail_mail_core::translate::Decision::Blocked(reason) => {
+                self.trans_testing = false;
+                self.trans_feedback = Some((false, SharedString::from(reason.message())));
+                cx.notify();
+            }
+            kitemail_mail_core::translate::Decision::Plan(plan) => {
+                self.trans_testing = true;
+                self.trans_feedback = None;
+                cx.notify();
+                cx.spawn(async move |this, cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let key = if key_input.is_empty() {
+                                kitemail_mail_core::secrets::load_translation_api_key(
+                                    plan.engine.config_key(),
+                                    &plan.endpoint,
+                                )
+                                .map_err(|e| format!("读取翻译 API Key 失败：{e}"))?
+                            } else {
+                                Some(key_input)
+                            };
+                            kitemail_mail_core::translate::engine_for(plan.engine.config_key())
+                                .ok_or_else(|| "所选翻译引擎尚未接入".to_string())?
+                                .translate(
+                                    &plan,
+                                    kitemail_mail_core::translate::TEST_SENTENCE,
+                                    key.as_deref(),
+                                )
+                                .map_err(|failure| failure.message())
+                        })
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.trans_testing = false;
+                        this.trans_feedback = Some(match result {
+                            Ok(text) => (
+                                true,
+                                SharedString::from(format!("测试成功，译文示例：{text}")),
+                            ),
+                            Err(err) => (false, SharedString::from(format!("测试失败：{err}"))),
+                        });
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
     }
 
     pub(crate) fn open_app_lock_form(

@@ -2116,7 +2116,9 @@ pub(crate) fn render_translation(
 
     let app_eng = app_entity.clone();
     let app_tgt = app_entity.clone();
-    let app_save = app_entity.clone();
+    // 审计第 19 项：只有已接入的引擎（本阶段 LibreTranslate）才允许保存 / 测试。
+    let engine_wired =
+        kitemail_mail_core::translate::EngineKind::from_config(&prefs.translation_engine).is_some();
 
     let engine_group = setting_group(
         "翻译引擎",
@@ -2165,27 +2167,52 @@ pub(crate) fn render_translation(
                                 .child(Input::new(&win.trans_key_input).cleanable(true)),
                         ),
                 )
+                // 审计第 19 项：保存（地址 + API Key 真实落盘）与测试服务
+                //（发一次真实翻译请求验证），都真实成功才反馈。
                 .child(
-                    h_flex().w_full().justify_end().child(
-                        Button::new("trans-save-btn")
-                            .outline()
-                            .compact()
-                            .disabled(demo_mode)
-                            .label("保存服务地址")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let url = this.trans_url_input.read(cx).value().trim().to_string();
-                                app_save.update(cx, |app, cx| {
-                                    app.prefs.translation_api_url = url;
-                                    let _ = config::save_preferences_in(
-                                        &config::data_dir(),
-                                        &app.prefs,
-                                    );
-                                    cx.notify();
-                                });
-                                this.trans_feedback = Some((true, "已保存翻译服务地址配置".into()));
-                                cx.notify();
-                            })),
-                    ),
+                    h_flex()
+                        .w_full()
+                        .justify_end()
+                        .gap_1p5()
+                        .child(
+                            Button::new("trans-test-btn")
+                                .outline()
+                                .compact()
+                                .disabled(demo_mode || !engine_wired || win.trans_testing)
+                                .label(if win.trans_testing {
+                                    "正在测试…"
+                                } else {
+                                    "测试服务"
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.test_translation_service(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("trans-save-btn")
+                                .outline()
+                                .compact()
+                                .disabled(demo_mode || !engine_wired || win.trans_testing)
+                                .label("保存服务地址与密钥")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.save_translation_config(cx);
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_muted)
+                        .child(if engine_wired {
+                            SharedString::from(
+                                "LibreTranslate：服务地址如 http://127.0.0.1:5000；\
+                                 自建无鉴权部署可不填 API Key。保存后即可在阅读器与写信器使用翻译。",
+                            )
+                        } else {
+                            SharedString::from(
+                                "请先在上方选择已接入的翻译引擎（LibreTranslate）后再保存或测试。",
+                            )
+                        }),
                 )
                 .into_any_element(),
         ],
