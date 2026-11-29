@@ -2563,10 +2563,15 @@ async fn handle_request(
                     message_id,
                     set: in_flight_cl,
                 };
+                // OpenPGP 收件解密开关（全局偏好）；抓取路径命中 PGP/MIME 或
+                // 内联 armor 且开关开启时调用本机 GnuPG 处理。
+                let pgp_decrypt = config::load_preferences_in(&data_dir_cl)
+                    .map(|prefs| prefs.openpgp_inbound_decrypt)
+                    .unwrap_or(true);
                 let fetch_res = match account.auth_backend {
                     AuthBackend::MicrosoftGraphOAuth2 => {
                         let remote_id = remote_id_opt.unwrap_or_default();
-                        match tokens_cl.ensure_graph_token(&account).await {
+                        let mut graph_res = match tokens_cl.ensure_graph_token(&account).await {
                             Ok(token) => tokio::task::spawn_blocking(move || {
                                 graph_client::fetch_message_body(
                                     &token,
@@ -2577,7 +2582,12 @@ async fn handle_request(
                             .await
                             .unwrap_or_else(|e| Err(format!("Graph 任务异常: {e}"))),
                             Err(e) => Err(e),
+                        };
+                        // Graph JSON 路径没有原始 MIME，仅检测正文中的内联 armor。
+                        if let Ok(ref mut fetched) = graph_res {
+                            crate::pgp::apply_inbound_async(fetched, None, pgp_decrypt).await;
                         }
+                        graph_res
                     }
                     AuthBackend::Password => {
                         let folder_path = folder_path_opt.unwrap_or_default();
@@ -2588,6 +2598,7 @@ async fn handle_request(
                                     &sec.imap_password,
                                     &folder_path,
                                     uid,
+                                    pgp_decrypt,
                                 )
                                 .await
                             }
@@ -2611,6 +2622,9 @@ async fn handle_request(
                                     fetched.receipt.as_ref(),
                                     fetched.sender_check.as_ref(),
                                 )?;
+                                if let Some(status) = fetched.pgp_status.as_ref() {
+                                    c.store_message_pgp_status(message_id, status)?;
+                                }
                                 c.get_message_detail_ordered(message_id, newest_first)
                             })
                         })
@@ -7276,38 +7290,77 @@ async fn deliver_outbox_item(
         });
     }
 
-    let (outcome, sent_raw_rfc822, imap_password_for_sent) = match account.auth_backend {
-        AuthBackend::MicrosoftGraphOAuth2 => match ensure_graph_token(tokens, &account).await {
-            Ok(token) => {
-                let to_addr = item.to_addr.clone();
-                let cc_addrs = item.cc_addr.clone();
-                let bcc_addrs = item.bcc_addr.clone();
-                let reply_to = item.reply_to.clone();
-                let subject = item.subject.clone();
-                let body = item.body_text.clone();
-                let body_html = item.body_html.clone();
-                let atts = item.attachment_paths.clone();
-                let out = tokio::task::spawn_blocking(move || {
-                    graph_client::send_message(
-                        &token,
-                        &to_addr,
-                        &cc_addrs,
-                        &bcc_addrs,
-                        (!reply_to.trim().is_empty()).then_some(reply_to.as_str()),
-                        &subject,
-                        &body,
-                        body_html.as_deref(),
-                        &atts,
-                    )
-                })
-                .await
-                .unwrap_or_else(|e| SendOutcome::Uncertain(format!("Graph 发信任务异常: {e}")));
-                (out, None, None)
+    // OpenPGP 发信前置准备（审计第 17 项）：按发件身份 + 全部收件人核对真实密钥，
+    // 生成加密/签名计划。Err 表示必须拦截发送（缺密钥 / 引擎失败），保留可编辑草稿。
+    let pgp_preparation = {
+        let data_dir_pgp = data_dir.clone();
+        let from_email = crate::pgp::extract_email_address(&item.from_addr)
+            .unwrap_or_else(|| account.email.trim().to_string());
+        let mut recipients: Vec<String> = Vec::new();
+        for raw in [&item.to_addr, &item.cc_addr, &item.bcc_addr] {
+            for part in raw.split(',') {
+                if let Some(addr) = crate::pgp::extract_email_address(part) {
+                    if !recipients.contains(&addr) {
+                        recipients.push(addr);
+                    }
+                }
             }
+        }
+        tokio::task::spawn_blocking(move || {
+            let prefs = config::load_preferences_in(&data_dir_pgp).unwrap_or_default();
+            crate::pgp::plan_outbound(&prefs, &from_email, &recipients)
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("OpenPGP 准备任务异常: {e}")))
+    };
+
+    let (outcome, sent_raw_rfc822, imap_password_for_sent) = match account.auth_backend {
+        AuthBackend::MicrosoftGraphOAuth2 => {
+            // Graph 通道走 JSON 投递而非原始 MIME，暂不支持 OpenPGP 封装：
+            // 有加密/签名计划时明确报错，绝不把明文误发出去。
+            match pgp_preparation.as_ref() {
+                Err(e) => (SendOutcome::Failed(e.clone()), None, None),
+                Ok(prep) if prep.plan.is_some() => (
+                    SendOutcome::Failed(
+                        "Graph 发信通道暂不支持 OpenPGP 加密/签名，请改用 SMTP 账号或调整 OpenPGP 发件策略".to_string(),
+                    ),
+                    None,
+                    None,
+                ),
+                _ => match ensure_graph_token(tokens, &account).await {
+                    Ok(token) => {
+                        let to_addr = item.to_addr.clone();
+                        let cc_addrs = item.cc_addr.clone();
+                        let bcc_addrs = item.bcc_addr.clone();
+                        let reply_to = item.reply_to.clone();
+                        let subject = item.subject.clone();
+                        let body = item.body_text.clone();
+                        let body_html = item.body_html.clone();
+                        let atts = item.attachment_paths.clone();
+                        let out = tokio::task::spawn_blocking(move || {
+                            graph_client::send_message(
+                                &token,
+                                &to_addr,
+                                &cc_addrs,
+                                &bcc_addrs,
+                                (!reply_to.trim().is_empty()).then_some(reply_to.as_str()),
+                                &subject,
+                                &body,
+                                body_html.as_deref(),
+                                &atts,
+                            )
+                        })
+                        .await
+                        .unwrap_or_else(|e| SendOutcome::Uncertain(format!("Graph 发信任务异常: {e}")));
+                        (out, None, None)
+                    }
+                    Err(e) => (SendOutcome::Failed(e), None, None),
+                },
+            }
+        }
+        AuthBackend::Password => match pgp_preparation {
             Err(e) => (SendOutcome::Failed(e), None, None),
-        },
-        AuthBackend::Password => {
-            match secrets::load_account_secrets_for_config_in(data_dir, &account) {
+            Ok(prep) => match secrets::load_account_secrets_for_config_in(data_dir, &account) {
                 Ok(secrets) => {
                     let smtp_pwd = if account.smtp_separate_credentials {
                         secrets
@@ -7331,13 +7384,14 @@ async fn deliver_outbox_item(
                         &item.reply_to,
                         item.body_html.as_deref(),
                         &item.attachment_paths,
+                        prep.plan,
                     )
                     .await;
                     (out, raw, Some(secrets.imap_password))
                 }
                 Err(e) => (SendOutcome::Failed(e), None, None),
-            }
-        }
+            },
+        },
     };
 
     match outcome {

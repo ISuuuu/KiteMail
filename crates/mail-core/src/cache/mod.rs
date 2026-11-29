@@ -1897,6 +1897,19 @@ impl CacheStore {
         )
     }
 
+    /// 记录一封邮件的 OpenPGP 收件处理状态（抓取路径检测/解密/验签结果）。
+    pub fn store_message_pgp_status(
+        &mut self,
+        message_id: u32,
+        status: &crate::pgp::PgpInboundStatus,
+    ) -> Result<(), String> {
+        let Some((account_id, local_msg_id)) = self.resolve_scoped_account(message_id)? else {
+            return Err("无法定位邮件所属账号".to_string());
+        };
+        let db = self.open_or_get_account_for_write(account_id)?;
+        db.store_message_pgp_status(local_msg_id, status)
+    }
+
     /// 回执处理状态的持久化键（与账号库内部使用的一致）：优先 RFC Message-ID。
     pub fn receipt_answer_key(&self, message_id: u32, rfc_message_id: &str) -> String {
         let local = self
