@@ -3135,7 +3135,7 @@ fn unified_queries_filter_by_allowed_account_ids() {
 }
 
 #[test]
-fn wp06_tags_crud_and_apply_filter_rules() {
+fn wp06_tags_crud_and_filter_candidates() {
     let mut store = CacheStore::open_in_memory().unwrap();
     let t1 = store.upsert_tag(None, "重要", "#e01b24", Some(1)).unwrap();
     let t2 = store.upsert_tag(None, "账单", "#3584e4", Some(1)).unwrap();
@@ -3153,7 +3153,7 @@ fn wp06_tags_crud_and_apply_filter_rules() {
         .sync_folders(1, &[folder("收件箱", "INBOX"), folder("归档", "Archive")])
         .unwrap();
     let inbox = folders[0].id;
-    let archive = folders[1].id;
+    let _archive = folders[1].id;
     store
         .commit_folder_headers(
             1,
@@ -3172,29 +3172,30 @@ fn wp06_tags_crud_and_apply_filter_rules() {
         )
         .unwrap();
 
-    let rules = vec![config::FilterRule {
-        id: 1,
-        name: "账单自动处理".to_string(),
-        account_email: String::new(),
-        enabled: true,
-        match_all: true,
-        field: config::FilterField::From,
-        matcher: config::FilterMatch::Contains,
-        value: "billing@".to_string(),
-        move_to_folder: String::new(),
-        archive: true,
-        star: true,
-        mark_read: true,
-        apply_tag: String::new(),
-        forward_to: String::new(),
-    }];
-    let updated = store.apply_filter_rules(&rules, &[]).unwrap();
-    assert_eq!(updated, 1);
+    // 过滤器改成 worker 侧的规划器执行，缓存只提供候选快照与正文。
+    let candidates = store.folder_filter_candidates(inbox).unwrap();
+    assert_eq!(candidates.len(), 1);
+    let candidate = &candidates[0];
+    assert_eq!(candidate.uid, 101);
+    assert_eq!(candidate.folder_path, "INBOX");
+    assert_eq!(candidate.rfc_message_id, "<msg-101@example.com>");
+    assert!(candidate.unread && !candidate.flagged);
+    assert!(!candidate.body_loaded);
+    assert!(candidate.tags.is_empty());
+    assert!(
+        store
+            .message_body_texts(&[candidate.message_id])
+            .unwrap()
+            .is_empty(),
+        "未缓存正文的邮件不应返回正文"
+    );
 
-    let archived = store.list_messages_page(archive, "", 0, 10).unwrap();
-    assert_eq!(archived.total, 1);
-    assert!(!archived.items[0].unread);
-    assert!(archived.items[0].flagged);
+    // 打标签仍走既有路径：标签写回后候选快照即可读到。
+    store
+        .set_message_tags(candidate.message_id, &["账单".to_string()])
+        .unwrap();
+    let candidates = store.folder_filter_candidates(inbox).unwrap();
+    assert_eq!(candidates[0].tags, "账单");
 }
 
 #[test]

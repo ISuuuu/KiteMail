@@ -153,6 +153,25 @@ impl GlobalDb {
                     attachment_paths_json TEXT NOT NULL DEFAULT '[]',
                     created_at INTEGER NOT NULL
                 );
+
+                -- 过滤规则的自动转发去重：键为「账号 + 稳定邮件标识 + 规则 + 目标」。
+                CREATE TABLE IF NOT EXISTS filter_forwards (
+                    key TEXT PRIMARY KEY,
+                    account_id INTEGER NOT NULL,
+                    message_ref TEXT NOT NULL,
+                    rule_key TEXT NOT NULL,
+                    targets TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'queued',
+                    outbox_id INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+
+                -- 转发规则的起算时间：新加的转发只处理此后到达的邮件。
+                CREATE TABLE IF NOT EXISTS filter_forward_starts (
+                    rule_key TEXT PRIMARY KEY,
+                    started_at INTEGER NOT NULL
+                );
                 ",
             )
             .map_err(|e| format!("初始化全局库表结构失败: {e}"))?;
@@ -747,6 +766,117 @@ impl GlobalDb {
             )
             .map_err(|e| format!("恢复中断的发件箱记录失败: {e}"))?;
         Ok(())
+    }
+
+    /// 已记录的自动转发（去重键 → 状态）。`status` 取 `queued` / `sent` / `failed`。
+    pub(crate) fn filter_forwards(&self) -> Result<Vec<(String, String)>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT key, status FROM filter_forwards")
+            .map_err(|e| format!("查询转发去重记录失败: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|e| format!("遍历转发去重记录失败: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("解析转发去重记录失败: {e}"))?;
+        Ok(rows)
+    }
+
+    /// 记下一条自动转发（同一去重键只保留一条，状态更新为最新）。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_filter_forward(
+        &mut self,
+        key: &str,
+        account_id: u32,
+        message_ref: &str,
+        rule_key: &str,
+        targets: &str,
+        status: &str,
+        outbox_id: u32,
+        now: i64,
+    ) -> Result<(), String> {
+        self.conn
+            .execute(
+                "
+                INSERT INTO filter_forwards (
+                    key, account_id, message_ref, rule_key, targets, status, outbox_id,
+                    created_at, updated_at
+                )
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)
+                ON CONFLICT(key) DO UPDATE SET
+                    status = excluded.status,
+                    outbox_id = excluded.outbox_id,
+                    updated_at = excluded.updated_at
+                ",
+                params![
+                    key,
+                    account_id,
+                    message_ref,
+                    rule_key,
+                    targets,
+                    status,
+                    outbox_id,
+                    now
+                ],
+            )
+            .map_err(|e| format!("写入转发去重记录失败: {e}"))?;
+        Ok(())
+    }
+
+    pub(crate) fn update_filter_forward_status(
+        &mut self,
+        key: &str,
+        status: &str,
+        now: i64,
+    ) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE filter_forwards SET status = ?1, updated_at = ?2 WHERE key = ?3",
+                params![status, now, key],
+            )
+            .map_err(|e| format!("更新转发去重记录失败: {e}"))?;
+        Ok(())
+    }
+
+    /// 转发规则的起算时间表。
+    pub(crate) fn filter_forward_starts(&self) -> Result<Vec<(String, i64)>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT rule_key, started_at FROM filter_forward_starts")
+            .map_err(|e| format!("查询转发起算时间失败: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(|e| format!("遍历转发起算时间失败: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("解析转发起算时间失败: {e}"))?;
+        Ok(rows)
+    }
+
+    /// 为转发规则固定起算时间；已有记录保持不变并原样返回。
+    pub(crate) fn ensure_filter_forward_start(
+        &mut self,
+        rule_key: &str,
+        now: i64,
+    ) -> Result<i64, String> {
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO filter_forward_starts (rule_key, started_at) VALUES (?1, ?2)",
+                params![rule_key, now],
+            )
+            .map_err(|e| format!("写入转发起算时间失败: {e}"))?;
+        self.conn
+            .query_row(
+                "SELECT started_at FROM filter_forward_starts WHERE rule_key = ?1",
+                params![rule_key],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(|e| format!("读取转发起算时间失败: {e}"))?
+            .ok_or_else(|| "转发起算时间写入后仍缺失".to_string())
     }
 
     pub(crate) fn claim_outbox_for_delivery(

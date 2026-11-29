@@ -8,13 +8,14 @@ use std::time::{Duration, Instant};
 
 use crate::cache::{write_exported_attachment, AttachmentRecord, CacheStore};
 use crate::config::{self, AccountConfig, AppPreferences, AuthBackend};
+use crate::filter_plan;
 use crate::search_query::SearchQuery;
 use crate::secrets::{self, AccountSecrets};
 use crate::smtp_client::SendOutcome;
 use crate::{
-    graph_client, imap_client, oauth, smtp_client, FetchedMessageBody, FolderSummary, MailRequest,
-    MessageDetail, MessageFilter, MessageSort, MessageSummary, OutboxItem, OutboxStatus,
-    QuickFilterSet, UnifiedView, WorkerEvent,
+    graph_client, imap_client, oauth, smtp_client, FetchedMessageBody, FilterRunReport,
+    FolderSummary, MailRequest, MessageDetail, MessageFilter, MessageSort, MessageSummary,
+    OutboxItem, OutboxStatus, QuickFilterSet, UnifiedView, WorkerEvent,
 };
 
 type TokenCache = HashMap<u32, (String, Instant, AccountConfig)>;
@@ -2593,41 +2594,17 @@ async fn handle_request(
                 let tokens_cl = tokens.clone();
                 let evt_tx_cl = evt_tx.clone();
                 tokio::spawn(async move {
-                    let res = match account.auth_backend {
-                        AuthBackend::MicrosoftGraphOAuth2 => {
-                            if let Some(remote_id) = remote_id_opt {
-                                match tokens_cl.ensure_graph_token(&account).await {
-                                    Ok(token) => tokio::task::spawn_blocking(move || {
-                                        graph_client::set_seen(&token, &remote_id, seen)
-                                    })
-                                    .await
-                                    .unwrap_or_else(|e| Err(format!("Graph 任务异常: {e}"))),
-                                    Err(e) => Err(e),
-                                }
-                            } else {
-                                Ok(())
-                            }
-                        }
-                        AuthBackend::Password => {
-                            match secrets::load_account_secrets_for_config_in(
-                                &data_dir_cl,
-                                &account,
-                            ) {
-                                Ok(sec) => {
-                                    imap_client::set_flag(
-                                        &account,
-                                        &sec.imap_password,
-                                        &folder_path,
-                                        uid,
-                                        "\\Seen",
-                                        seen,
-                                    )
-                                    .await
-                                }
-                                Err(e) => Err(e),
-                            }
-                        }
-                    };
+                    let res = push_message_flag_to_server(
+                        &data_dir_cl,
+                        &tokens_cl,
+                        &account,
+                        remote_id_opt,
+                        &folder_path,
+                        uid,
+                        MessageFlagKind::Seen,
+                        seen,
+                    )
+                    .await;
                     if let Err(e) = res {
                         let _ = evt_tx_cl.send(WorkerEvent::Error {
                             account_id: Some(account_id),
@@ -2662,41 +2639,17 @@ async fn handle_request(
                 let tokens_cl = tokens.clone();
                 let evt_tx_cl = evt_tx.clone();
                 tokio::spawn(async move {
-                    let res = match account.auth_backend {
-                        AuthBackend::MicrosoftGraphOAuth2 => {
-                            if let Some(remote_id) = remote_id_opt {
-                                match tokens_cl.ensure_graph_token(&account).await {
-                                    Ok(token) => tokio::task::spawn_blocking(move || {
-                                        graph_client::set_flagged(&token, &remote_id, flagged)
-                                    })
-                                    .await
-                                    .unwrap_or_else(|e| Err(format!("Graph 任务异常: {e}"))),
-                                    Err(e) => Err(e),
-                                }
-                            } else {
-                                Ok(())
-                            }
-                        }
-                        AuthBackend::Password => {
-                            match secrets::load_account_secrets_for_config_in(
-                                &data_dir_cl,
-                                &account,
-                            ) {
-                                Ok(sec) => {
-                                    imap_client::set_flag(
-                                        &account,
-                                        &sec.imap_password,
-                                        &folder_path,
-                                        uid,
-                                        "\\Flagged",
-                                        flagged,
-                                    )
-                                    .await
-                                }
-                                Err(e) => Err(e),
-                            }
-                        }
-                    };
+                    let res = push_message_flag_to_server(
+                        &data_dir_cl,
+                        &tokens_cl,
+                        &account,
+                        remote_id_opt,
+                        &folder_path,
+                        uid,
+                        MessageFlagKind::Flagged,
+                        flagged,
+                    )
+                    .await;
                     if let Err(e) = res {
                         let _ = evt_tx_cl.send(WorkerEvent::Error {
                             account_id: Some(account_id),
@@ -4302,6 +4255,67 @@ async fn handle_request(
                 .await;
             }
         }
+        MailRequest::RunFilterRules { folder_ids } => {
+            // 手动运行：与收件箱同步后的自动执行走同一条链路，只是扫描整个
+            // 文件夹并把结果回给设置页。界面线程不再直接开库扫描。
+            let mut report = FilterRunReport {
+                manual: true,
+                ..Default::default()
+            };
+            let accounts = config::load_accounts_in(data_dir).unwrap_or_default();
+            let mut targets: Vec<(AccountConfig, u32, String)> = Vec::new();
+            for account in accounts.iter().filter(|a| a.enabled) {
+                let folders = cache.list_folders(account.id).unwrap_or_default();
+                let chosen: Vec<(u32, String)> = if folder_ids.is_empty() {
+                    resolve_account_role_folder(account, &folders, None)
+                        .into_iter()
+                        .collect()
+                } else {
+                    folders
+                        .iter()
+                        .filter(|f| folder_ids.contains(&f.id))
+                        .map(|f| (f.id, f.path.clone()))
+                        .collect()
+                };
+                for (folder_id, folder_path) in chosen {
+                    targets.push((account.clone(), folder_id, folder_path));
+                }
+            }
+            if targets.is_empty() {
+                let _ = evt_tx.send(WorkerEvent::FilterRulesFinished {
+                    account_id: None,
+                    report,
+                });
+                let _ = evt_tx.send(WorkerEvent::Status {
+                    account_id: None,
+                    text: "没有可运行过滤规则的文件夹".to_string(),
+                });
+                return;
+            }
+            for (account, folder_id, folder_path) in targets {
+                run_filter_rules_in_folder(
+                    data_dir,
+                    cache,
+                    tokens,
+                    &account,
+                    folder_id,
+                    &folder_path,
+                    false,
+                    &mut report,
+                    evt_tx,
+                )
+                .await;
+            }
+            let _ = evt_tx.send(WorkerEvent::FilterRulesFinished {
+                account_id: None,
+                report,
+            });
+            let _ = evt_tx.send(WorkerEvent::Status {
+                account_id: None,
+                text: report.summary(),
+            });
+        }
+
         MailRequest::ChangeMailDataDir { .. } => {
             unreachable!("邮件存储目录切换由 worker_loop 主循环处理")
         }
@@ -4490,6 +4504,532 @@ async fn sweep_blocked_senders_in_folder(
         }
     }
     outcome
+}
+
+/// 已读 / 星标在服务端的推送种类（请求处理与过滤规则执行共用同一份推送逻辑）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MessageFlagKind {
+    Seen,
+    Flagged,
+}
+
+/// 把一个标记推到服务端（Graph 按远端 id，IMAP 按文件夹 + UID）。
+///
+/// 请求处理路径把它放进 `tokio::spawn` 后台执行；过滤规则执行则等待结果，
+/// 以便按真实结果统计成功与失败。
+async fn push_message_flag_to_server(
+    data_dir: &PathBuf,
+    tokens: &SharedTokenCache,
+    account: &AccountConfig,
+    remote_id: Option<String>,
+    folder_path: &str,
+    uid: u32,
+    kind: MessageFlagKind,
+    value: bool,
+) -> Result<(), String> {
+    match account.auth_backend {
+        AuthBackend::MicrosoftGraphOAuth2 => {
+            let Some(remote_id) = remote_id else {
+                return Ok(());
+            };
+            let token = ensure_graph_token(tokens, account).await?;
+            tokio::task::spawn_blocking(move || match kind {
+                MessageFlagKind::Seen => graph_client::set_seen(&token, &remote_id, value),
+                MessageFlagKind::Flagged => graph_client::set_flagged(&token, &remote_id, value),
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("Graph 任务异常: {e}")))
+        }
+        AuthBackend::Password => {
+            let sec = secrets::load_account_secrets_for_config_in(data_dir, account)?;
+            let keyword = match kind {
+                MessageFlagKind::Seen => "\\Seen",
+                MessageFlagKind::Flagged => "\\Flagged",
+            };
+            imap_client::set_flag(
+                account,
+                &sec.imap_password,
+                folder_path,
+                uid,
+                keyword,
+                value,
+            )
+            .await
+        }
+    }
+}
+
+/// 过滤规则在单封邮件上的标记动作：先推服务端，成功后更新本地缓存。
+///
+/// 与请求路径「先改本地、再后台推送」不同：规则执行需要真实结果，服务端拒绝
+/// 时不能把邮件当作已处理，因此顺序反过来。
+async fn apply_filter_flag(
+    data_dir: &Path,
+    cache: &mut CacheStore,
+    tokens: &SharedTokenCache,
+    account: &AccountConfig,
+    row: &crate::cache::FilterCandidateRow,
+    kind: MessageFlagKind,
+    value: bool,
+) -> Result<(), String> {
+    let remote_id = if account.auth_backend == AuthBackend::MicrosoftGraphOAuth2 {
+        cache.get_message_remote_id(row.message_id).ok().flatten()
+    } else {
+        None
+    };
+    push_message_flag_to_server(
+        &data_dir.to_path_buf(),
+        tokens,
+        account,
+        remote_id,
+        &row.folder_path,
+        row.uid,
+        kind,
+        value,
+    )
+    .await?;
+    match kind {
+        MessageFlagKind::Seen => cache.set_message_seen(row.message_id, value),
+        MessageFlagKind::Flagged => cache.set_message_flagged(row.message_id, value),
+    }
+}
+
+/// 拆分缓存里的逗号标签串。
+fn split_cached_tags(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// 发起一次自动转发：写发件箱 → 投递 → 按发件箱的真实状态记入去重表。
+///
+/// 转发走独立发件箱，不阻塞收件同步的其它动作；去重键「账号 + 稳定邮件标识 +
+/// 规则 + 目标」在任何一次投递前都会查一次，重复同步不会二次投递。
+#[allow(clippy::too_many_arguments)]
+async fn start_filter_forward(
+    data_dir: &Path,
+    cache: &mut CacheStore,
+    tokens: &SharedTokenCache,
+    account: &AccountConfig,
+    m: &filter_plan::FilterCandidate,
+    job: &filter_plan::ForwardJob,
+    now: i64,
+    evt_tx: &EventSender,
+) -> Result<(), String> {
+    let detail = cache.get_message_detail(m.message_id).ok().flatten();
+    let (date_display, body_text) = match detail {
+        Some((detail, _, _)) => (detail.date_display, detail.body_text),
+        None => (String::new(), String::new()),
+    };
+    let body = if body_text.trim().is_empty() {
+        m.preview.clone()
+    } else {
+        body_text
+    };
+    let subject = if m.subject.to_lowercase().starts_with("fwd:") {
+        m.subject.clone()
+    } else {
+        format!("Fwd: {}", m.subject)
+    };
+    let quoted = format!(
+        "\n\n------------------ 转发邮件 ------------------\n发件人：{}\n时间：{}\n主题：{}\n\n{}",
+        m.sender, date_display, m.subject, body
+    );
+    let to = job.targets.join(", ");
+    let outbox_id = cache
+        .enqueue_outbox(
+            account.id,
+            &to,
+            "",
+            "",
+            &subject,
+            &quoted,
+            "",
+            &[],
+            now,
+            None,
+        )
+        .map_err(|e| format!("写入发件箱失败: {e}"))?;
+    cache.record_filter_forward(
+        &job.key,
+        account.id,
+        &filter_plan::message_ref(m),
+        &job.rule_key,
+        &job.targets.join(","),
+        "queued",
+        outbox_id,
+        now,
+    );
+    send_outbox_item(
+        &data_dir.to_path_buf(),
+        cache,
+        tokens,
+        account.id,
+        outbox_id,
+        None,
+        evt_tx,
+    )
+    .await;
+    // 以发件箱记录是否还在判定投递结果：服务器受理后记录被移除。
+    let still_queued = cache
+        .list_outbox(account.id)
+        .unwrap_or_default()
+        .iter()
+        .any(|item| item.id == outbox_id);
+    if still_queued {
+        cache.update_filter_forward_status(&job.key, "failed", now);
+        return Err("转发尚未被服务器受理，记录已保留以便重试".to_string());
+    }
+    cache.update_filter_forward_status(&job.key, "sent", now);
+    Ok(())
+}
+
+/// 过滤规则在单个文件夹上的一次执行。
+///
+/// 收件箱同步只把新到邮件与待重试项交给规划器（`only_new`），手动运行则扫描
+/// 文件夹内全部缓存邮件。正文条件只对已缓存的正文求值，缺正文的项进入待处理，
+/// 不为求值去拉取正文。
+#[allow(clippy::too_many_arguments)]
+async fn run_filter_rules_in_folder(
+    data_dir: &Path,
+    cache: &mut CacheStore,
+    tokens: &SharedTokenCache,
+    account: &AccountConfig,
+    folder_id: u32,
+    folder_path: &str,
+    only_new: bool,
+    report: &mut FilterRunReport,
+    evt_tx: &EventSender,
+) {
+    use filter_plan::{
+        action_steps, parse_forward_targets, plan_filter_actions, rule_needs_body, FilterCandidate,
+        FilterOutcome, FilterPlanContext, FilterStep,
+    };
+
+    let Ok(prefs) = config::load_preferences_in(data_dir) else {
+        return;
+    };
+    let rules: Vec<&config::FilterRule> = prefs
+        .filter_rules
+        .iter()
+        .filter(|r| r.enabled && !r.value.trim().is_empty())
+        .filter(|r| {
+            r.account_email.trim().is_empty()
+                || r.account_email.trim().eq_ignore_ascii_case(&account.email)
+        })
+        .collect();
+    if rules.is_empty() {
+        return;
+    }
+    let Ok(candidates) = cache.folder_filter_candidates(folder_id) else {
+        return;
+    };
+    if candidates.is_empty() {
+        return;
+    }
+
+    let folders = cache.list_folders(account.id).unwrap_or_default();
+    let archive_path =
+        resolve_account_role_folder(account, &folders, Some(UnifiedView::Archive)).map(|(_, p)| p);
+    let folder_paths: Vec<String> = folders.iter().map(|f| f.path.clone()).collect();
+
+    let now = chrono::Utc::now().timestamp();
+    let forward_enabled = prefs.filter_forward_delivery_confirmed;
+    // 转发规则的起算时间：首次见到就固定下来，此后只处理更晚到达的邮件。
+    let mut forward_starts = cache.filter_forward_starts();
+    for rule in &rules {
+        let targets = parse_forward_targets(&rule.forward_to);
+        if targets.is_empty() {
+            continue;
+        }
+        let key = filter_plan::forward_rule_key(&rule.account_email, rule.id, &targets);
+        if !forward_starts.contains_key(&key) {
+            let started = cache.ensure_filter_forward_start(&key, now);
+            forward_starts.insert(key, started);
+        }
+    }
+    let mut forward_taken: HashSet<String> = cache.filter_forward_taken();
+    let own_addresses = own_addresses_for_filter(account);
+
+    let state = cache.filter_folder_state(account.id, folder_id);
+    let selected: Vec<crate::cache::FilterCandidateRow> =
+        select_filter_candidates(&candidates, &state, only_new)
+            .into_iter()
+            .cloned()
+            .collect();
+    if selected.is_empty() {
+        return;
+    }
+    report.scanned += selected.len();
+
+    // 正文只读已缓存的，且只在这批规则确实需要正文时才读。
+    let bodies = if rules.iter().any(|r| rule_needs_body(r)) {
+        let ids: Vec<u32> = selected.iter().map(|c| c.message_id).collect();
+        cache.message_body_texts(&ids).unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
+
+    let mut still_pending: HashSet<u32> = HashSet::new();
+    let mut forward_blocked = 0usize;
+    for row in &selected {
+        let mut candidate = FilterCandidate {
+            message_id: row.message_id,
+            uid: row.uid,
+            sender: row.sender.clone(),
+            recipients: row.recipients.clone(),
+            cc: row.cc.clone(),
+            subject: row.subject.clone(),
+            preview: row.preview.clone(),
+            body: bodies.get(&row.message_id).cloned(),
+            unread: row.unread,
+            flagged: row.flagged,
+            tags: split_cached_tags(&row.tags),
+            rfc_message_id: row.rfc_message_id.clone(),
+            date_ts: row.date_ts,
+            folder_path: row.folder_path.clone(),
+        };
+        // 规划上下文只借用只读事实，算完即释放，随后的动作可以安全地改缓存。
+        let actions = {
+            let cx = FilterPlanContext {
+                folder_path: &row.folder_path,
+                archive_path: archive_path.as_deref(),
+                folder_paths: &folder_paths,
+                own_addresses: &own_addresses,
+                now,
+                forward_starts: &forward_starts,
+                forward_taken: &forward_taken,
+                forward_enabled,
+            };
+            match plan_filter_actions(&rules, &candidate, &cx) {
+                FilterOutcome::Nothing => continue,
+                FilterOutcome::Deferred => {
+                    report.deferred += 1;
+                    still_pending.insert(row.uid);
+                    continue;
+                }
+                FilterOutcome::Matched(actions) => actions,
+            }
+        };
+        report.matched += 1;
+        if actions.forward_blocked {
+            forward_blocked += 1;
+        }
+        let mut failed = false;
+        let mut acted = false;
+        if let Some(err) = &actions.move_error {
+            // 目标不可用：保留邮件真实状态并按失败反馈。
+            failed = true;
+            let _ = evt_tx.send(WorkerEvent::Error {
+                account_id: Some(account.id),
+                message: format!(
+                    "[{}] 过滤规则未执行移动：{err}，邮件保留在「{folder_path}」",
+                    account.email
+                ),
+            });
+        }
+        for step in action_steps(&actions) {
+            match step {
+                FilterStep::Tag(tag) => {
+                    if !candidate.tags.iter().any(|t| t.eq_ignore_ascii_case(&tag)) {
+                        candidate.tags.push(tag);
+                    }
+                    match cache.set_message_tags(row.message_id, &candidate.tags) {
+                        Ok(()) => {
+                            acted = true;
+                            let _ = evt_tx.send(WorkerEvent::MessageTagsUpdated {
+                                account_id: account.id,
+                                message_id: row.message_id,
+                                tags: candidate.tags.clone(),
+                            });
+                        }
+                        Err(e) => {
+                            failed = true;
+                            let _ = evt_tx.send(WorkerEvent::Error {
+                                account_id: Some(account.id),
+                                message: format!("[{}] {e}", account.email),
+                            });
+                        }
+                    }
+                }
+                FilterStep::Star => {
+                    match apply_filter_flag(
+                        data_dir,
+                        cache,
+                        tokens,
+                        account,
+                        row,
+                        MessageFlagKind::Flagged,
+                        true,
+                    )
+                    .await
+                    {
+                        Ok(()) => acted = true,
+                        Err(e) => {
+                            failed = true;
+                            let _ = evt_tx.send(WorkerEvent::Error {
+                                account_id: Some(account.id),
+                                message: format!("[{}] 标星失败: {e}", account.email),
+                            });
+                        }
+                    }
+                }
+                FilterStep::MarkRead => {
+                    match apply_filter_flag(
+                        data_dir,
+                        cache,
+                        tokens,
+                        account,
+                        row,
+                        MessageFlagKind::Seen,
+                        true,
+                    )
+                    .await
+                    {
+                        Ok(()) => acted = true,
+                        Err(e) => {
+                            failed = true;
+                            let _ = evt_tx.send(WorkerEvent::Error {
+                                account_id: Some(account.id),
+                                message: format!("[{}] 标为已读失败: {e}", account.email),
+                            });
+                        }
+                    }
+                }
+                FilterStep::Move(dest) => {
+                    move_message_inner(
+                        &data_dir.to_path_buf(),
+                        cache,
+                        tokens,
+                        account.id,
+                        row.message_id,
+                        MoveTarget::Folder(dest.clone()),
+                        None,
+                        evt_tx,
+                    )
+                    .await;
+                    // 以真实结果为准：移动成功后邮件已从本地缓存移除。
+                    if cache
+                        .get_message_detail(row.message_id)
+                        .ok()
+                        .flatten()
+                        .is_none()
+                    {
+                        acted = true;
+                    } else {
+                        failed = true;
+                    }
+                }
+                FilterStep::Forward(job) => {
+                    match start_filter_forward(
+                        data_dir, cache, tokens, account, &candidate, &job, now, evt_tx,
+                    )
+                    .await
+                    {
+                        Ok(()) => {
+                            report.forwarded += 1;
+                            acted = true;
+                            forward_taken.insert(job.key.clone());
+                        }
+                        Err(e) => {
+                            failed = true;
+                            let _ = evt_tx.send(WorkerEvent::Error {
+                                account_id: Some(account.id),
+                                message: format!("[{}] 自动转发失败: {e}", account.email),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if failed {
+            report.failed += 1;
+            still_pending.insert(row.uid);
+        } else if acted {
+            report.succeeded += 1;
+        }
+    }
+    if report.matched > 0 || report.deferred > 0 || report.failed > 0 {
+        eprintln!(
+            "过滤规则: [{}] {folder_path} {}",
+            account.email,
+            report.summary()
+        );
+        if forward_blocked > 0 {
+            let _ = evt_tx.send(WorkerEvent::Status {
+                account_id: Some(account.id),
+                text: format!(
+                    "[{}] 有 {forward_blocked} 封邮件命中带转发的规则，但自动转发尚未确认，已跳过投递",
+                    account.email
+                ),
+            });
+        }
+    }
+
+    // 水位与待重试项：水位取本文件夹缓存邮件的上限，缺正文与失败的 UID 留着下次重试。
+    let next = next_filter_folder_state(&candidates, &state, &still_pending);
+    cache.save_filter_folder_state(account.id, folder_id, &next);
+}
+
+/// 过滤规则本轮要处理的邮件：新到达（UID 或时间越过水位）与待重试项。
+///
+/// IMAP 的 UID 在同一文件夹内递增，Graph 的 UID 是远端 id 的哈希，因此两个
+/// 水位取「或」：任一越过即算新到，重复同步不会重跑旧邮件。
+fn select_filter_candidates<'a>(
+    candidates: &'a [crate::cache::FilterCandidateRow],
+    state: &crate::cache::FilterFolderState,
+    only_new: bool,
+) -> Vec<&'a crate::cache::FilterCandidateRow> {
+    if !only_new {
+        return candidates.iter().collect();
+    }
+    let pending: HashSet<u32> = state.pending.iter().copied().collect();
+    candidates
+        .iter()
+        .filter(|c| {
+            pending.contains(&c.uid) || c.uid > state.max_uid || c.date_ts > state.max_date_ts
+        })
+        .collect()
+}
+
+/// 下一轮的水位与待重试项（水位单调不减，待重试项只保留仍在文件夹里的 UID）。
+fn next_filter_folder_state(
+    candidates: &[crate::cache::FilterCandidateRow],
+    previous: &crate::cache::FilterFolderState,
+    pending: &HashSet<u32>,
+) -> crate::cache::FilterFolderState {
+    let mut next = crate::cache::FilterFolderState {
+        max_uid: previous.max_uid,
+        max_date_ts: previous.max_date_ts,
+        pending: Vec::new(),
+    };
+    for c in candidates {
+        next.max_uid = next.max_uid.max(c.uid);
+        next.max_date_ts = next.max_date_ts.max(c.date_ts);
+    }
+    let live: HashSet<u32> = candidates.iter().map(|c| c.uid).collect();
+    next.pending = pending
+        .iter()
+        .copied()
+        .filter(|uid| live.contains(uid))
+        .collect();
+    next.pending.sort_unstable();
+    next
+}
+
+/// 账号自己的地址（转发回环保护）：主邮箱与各发信身份的地址 / 回复地址。
+fn own_addresses_for_filter(account: &AccountConfig) -> Vec<String> {
+    let mut out = vec![account.email.clone()];
+    for alias in &account.aliases {
+        if !alias.email.trim().is_empty() {
+            out.push(alias.email.clone());
+        }
+        if !alias.reply_to.trim().is_empty() {
+            out.push(alias.reply_to.clone());
+        }
+    }
+    out
 }
 
 /// Move a message to the account's archive, trash, spam, or explicit target
@@ -5143,6 +5683,27 @@ async fn sync_folder_inner(
                     evt_tx,
                 )
                 .await;
+                // 过滤规则排在屏蔽名单之后：已被移入废纸篓的邮件不再参与规则，
+                // 只把新到邮件与待重试项交给规划器。
+                let mut report = FilterRunReport::default();
+                run_filter_rules_in_folder(
+                    data_dir,
+                    cache,
+                    tokens,
+                    account,
+                    folder_id,
+                    folder_path,
+                    true,
+                    &mut report,
+                    evt_tx,
+                )
+                .await;
+                if report.has_news() {
+                    let _ = evt_tx.send(WorkerEvent::FilterRulesFinished {
+                        account_id: Some(account.id),
+                        report,
+                    });
+                }
             }
             if let Ok(page) = cache.list_messages_page(folder_id, "", 0, page_size) {
                 let _ = evt_tx.send(WorkerEvent::MessagesPageLoaded(page));
@@ -7596,6 +8157,142 @@ mod tests {
         // 命中后按真实移动结果判定：缓存移除后不再出现在候选里。
         cache.remove_message(senders[0].0).unwrap();
         assert!(cache.folder_message_senders(inbox_id).unwrap().is_empty());
+        drop(cache);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn filter_row(uid: u32, date_ts: i64, body_loaded: bool) -> crate::cache::FilterCandidateRow {
+        crate::cache::FilterCandidateRow {
+            message_id: uid,
+            uid,
+            sender: "Billing <billing@shop.example>".into(),
+            recipients: "me@example.com".into(),
+            cc: String::new(),
+            subject: "Invoice".into(),
+            preview: "preview".into(),
+            tags: String::new(),
+            rfc_message_id: format!("<m{uid}@shop.example>"),
+            date_ts,
+            unread: true,
+            flagged: false,
+            body_loaded,
+            folder_path: "INBOX".into(),
+        }
+    }
+
+    #[test]
+    fn filter_selection_hands_only_new_arrivals_and_pending_items_to_the_planner() {
+        let rows = vec![
+            filter_row(1, 100, false),
+            filter_row(2, 200, true),
+            filter_row(7, 300, false),
+        ];
+        // 全新同步：水位为 0，全部都是新到。
+        assert_eq!(
+            select_filter_candidates(&rows, &crate::cache::FilterFolderState::default(), true)
+                .len(),
+            3
+        );
+        // 处理过 UID 1、2 后，只剩 UID 7；待重试项即使低于水位也会被再次交给规划器。
+        let state = crate::cache::FilterFolderState {
+            max_uid: 2,
+            max_date_ts: 200,
+            pending: Vec::new(),
+        };
+        let picked = select_filter_candidates(&rows, &state, true);
+        assert_eq!(picked.iter().map(|r| r.uid).collect::<Vec<_>>(), vec![7]);
+
+        let state = crate::cache::FilterFolderState {
+            max_uid: 7,
+            max_date_ts: 300,
+            pending: vec![2],
+        };
+        let picked = select_filter_candidates(&rows, &state, true);
+        assert_eq!(picked.iter().map(|r| r.uid).collect::<Vec<_>>(), vec![2]);
+
+        // Graph 的 UID 是哈希，时间越过水位同样算新到。
+        let hash_row = filter_row(3, 400, false);
+        let picked = select_filter_candidates(
+            std::slice::from_ref(&hash_row),
+            &crate::cache::FilterFolderState {
+                max_uid: 9,
+                max_date_ts: 300,
+                pending: Vec::new(),
+            },
+            true,
+        );
+        assert_eq!(picked.len(), 1);
+
+        // 手动运行不看水位，扫描整个文件夹。
+        assert_eq!(
+            select_filter_candidates(&rows, &crate::cache::FilterFolderState::default(), false)
+                .len(),
+            3
+        );
+    }
+
+    #[test]
+    fn next_filter_state_advances_the_watermark_and_keeps_pending_uids() {
+        let rows = vec![filter_row(1, 100, false), filter_row(9, 500, true)];
+        let previous = crate::cache::FilterFolderState {
+            max_uid: 5,
+            max_date_ts: 200,
+            pending: vec![1, 42],
+        };
+        let pending: HashSet<u32> = [1u32, 42].into_iter().collect();
+        let next = next_filter_folder_state(&rows, &previous, &pending);
+        assert_eq!(next.max_uid, 9);
+        assert_eq!(next.max_date_ts, 500);
+        // 42 已不在文件夹里：丢掉；1 缺正文待求值：保留。
+        assert_eq!(next.pending, vec![1]);
+
+        // 没有候选邮件时水位不倒退。
+        let next = next_filter_folder_state(&[], &previous, &HashSet::new());
+        assert_eq!((next.max_uid, next.max_date_ts), (5, 200));
+        assert!(next.pending.is_empty());
+    }
+
+    #[test]
+    fn filter_forward_start_is_fixed_on_first_sight() {
+        let root = std::env::temp_dir().join(format!(
+            "kitemail-filter-forward-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut cache = CacheStore::open_for_data_dir(&root).unwrap();
+        let first = cache.ensure_filter_forward_start("me@x.org|1|admin@corp.example", 1_000);
+        assert_eq!(first, 1_000);
+        // 后续同步不改写起算时间，旧邮件不会被重新纳入转发范围。
+        let again = cache.ensure_filter_forward_start("me@x.org|1|admin@corp.example", 5_000);
+        assert_eq!(again, 1_000);
+        assert_eq!(
+            cache
+                .filter_forward_starts()
+                .get("me@x.org|1|admin@corp.example")
+                .copied(),
+            Some(1_000)
+        );
+        // 去重键落库后即可被跳过；失败状态允许下次重试。
+        cache.record_filter_forward(
+            "me@x.org|1|admin@corp.example|<m1@shop.example>|1000",
+            1,
+            "<m1@shop.example>|1000",
+            "me@x.org|1|admin@corp.example",
+            "admin@corp.example",
+            "queued",
+            7,
+            1_000,
+        );
+        assert!(cache
+            .filter_forward_taken()
+            .contains("me@x.org|1|admin@corp.example|<m1@shop.example>|1000"));
+        cache.update_filter_forward_status(
+            "me@x.org|1|admin@corp.example|<m1@shop.example>|1000",
+            "failed",
+            1_100,
+        );
+        assert!(cache.filter_forward_taken().is_empty());
         drop(cache);
         std::fs::remove_dir_all(root).unwrap();
     }

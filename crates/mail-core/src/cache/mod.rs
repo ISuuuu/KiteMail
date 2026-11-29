@@ -154,6 +154,42 @@ pub struct TagItem {
     pub shortcut: Option<u8>,
 }
 
+/// 过滤规则的候选邮件快照（正文单独按需读取，查询本身不搬运正文）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FilterCandidateRow {
+    /// 作用域邮件 id（可直接用于 `MailRequest`）。
+    pub message_id: u32,
+    pub uid: u32,
+    pub sender: String,
+    pub recipients: String,
+    pub cc: String,
+    pub subject: String,
+    pub preview: String,
+    /// 已打标签（逗号分隔，原样保留）。
+    pub tags: String,
+    pub rfc_message_id: String,
+    pub date_ts: i64,
+    pub unread: bool,
+    pub flagged: bool,
+    /// 正文是否已在本地缓存（正文条件只对已缓存正文求值）。
+    pub body_loaded: bool,
+    /// 邮件当前所在文件夹路径。
+    pub folder_path: String,
+}
+
+/// 过滤规则在单个文件夹上的处理进度。
+///
+/// 收件箱同步只把「新到达邮件」与「待重试项」交给规划器：水位取已处理邮件的
+/// UID 与时间上限（IMAP 的 UID 递增，Graph 的 UID 是远端 id 哈希，靠时间兜底），
+/// `pending` 记录缺正文待求值与动作失败的 UID，下次同步重试。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FilterFolderState {
+    pub max_uid: u32,
+    pub max_date_ts: i64,
+    pub pending: Vec<u32>,
+}
+
 /// Contact aggregated from cached senders/recipients for the contacts view.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KnownContact {
@@ -1961,31 +1997,135 @@ impl CacheStore {
         self.global.delete_tag(tag_id)
     }
 
-    pub fn apply_filter_rules(
-        &mut self,
-        rules: &[config::FilterRule],
-        accounts: &[AccountConfig],
-    ) -> Result<usize, String> {
-        let enabled_rules: Vec<&config::FilterRule> = rules
-            .iter()
-            .filter(|r| r.enabled && !r.value.trim().is_empty())
-            .collect();
-        if enabled_rules.is_empty() {
-            return Ok(0);
+    /// 过滤规则候选邮件（按本地缓存顺序，正文不在查询里搬运）。
+    pub fn folder_filter_candidates(
+        &self,
+        folder_id: u32,
+    ) -> Result<Vec<FilterCandidateRow>, String> {
+        let Some((account_id, local_fid)) = self.resolve_scoped_account(folder_id)? else {
+            return Ok(Vec::new());
+        };
+        let Some(meta) = self.folder_meta(folder_id)? else {
+            return Ok(Vec::new());
+        };
+        let Some(db) = self.open_existing_account_for_read(account_id)? else {
+            return Ok(Vec::new());
+        };
+        db.folder_filter_candidates(local_fid, &meta.0)
+    }
+
+    /// 读取指定邮件已缓存的正文纯文本（缺正文的邮件不在结果里）。
+    pub fn message_body_texts(&self, message_ids: &[u32]) -> Result<HashMap<u32, String>, String> {
+        let mut by_account: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
+        for id in message_ids {
+            let Some((account_id, local_id)) = decode_scoped_id(*id) else {
+                continue;
+            };
+            let Some(account_id) = self.account_id_for_slot(account_id) else {
+                continue;
+            };
+            by_account
+                .entry(account_id)
+                .or_default()
+                .push((*id, local_id));
         }
-        let mut updated = 0usize;
-        for acc_id in self.all_known_account_ids() {
-            if self.open_existing_account_for_read(acc_id)?.is_some() {
-                let acc_email = accounts
-                    .iter()
-                    .find(|a| a.id == acc_id)
-                    .map(|a| a.email.as_str())
-                    .unwrap_or("");
-                let mut db = self.open_or_get_account_for_write(acc_id)?;
-                updated += db.apply_filter_rules(acc_email, &enabled_rules)?;
+        let mut out = HashMap::new();
+        for (account_id, entries) in by_account {
+            let Some(db) = self.open_existing_account_for_read(account_id)? else {
+                continue;
+            };
+            let locals: Vec<u32> = entries.iter().map(|(_, local)| *local).collect();
+            let bodies = db.message_body_texts(&locals)?;
+            for (external, local) in entries {
+                if let Some(text) = bodies.get(&local) {
+                    out.insert(external, text.clone());
+                }
             }
         }
-        Ok(updated)
+        Ok(out)
+    }
+
+    /// 过滤规则在某个文件夹上的已处理水位与待重试项。
+    pub fn filter_folder_state(&self, account_id: u32, folder_id: u32) -> FilterFolderState {
+        let key = format!("filter_state:{account_id}:{folder_id}");
+        self.global
+            .get_meta(&key)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    /// 记录过滤规则在某个文件夹上的处理进度（重启后继续增量处理）。
+    pub fn save_filter_folder_state(
+        &mut self,
+        account_id: u32,
+        folder_id: u32,
+        state: &FilterFolderState,
+    ) {
+        let key = format!("filter_state:{account_id}:{folder_id}");
+        if let Ok(raw) = serde_json::to_string(state) {
+            let _ = self.global.set_meta(&key, &raw);
+        }
+    }
+
+    /// 读取规则转发的起算时间表（规则键 → Unix 秒）。
+    pub fn filter_forward_starts(&self) -> HashMap<String, i64> {
+        self.global
+            .filter_forward_starts()
+            .unwrap_or_default()
+            .into_iter()
+            .collect()
+    }
+
+    /// 为尚无起算时间的转发规则落一条起算时间，返回最终生效的值。
+    ///
+    /// 已有记录不会被改写：规则起算时间只向前固定，避免每次同步把旧邮件
+    /// 重新纳入转发范围。
+    pub fn ensure_filter_forward_start(&mut self, rule_key: &str, now: i64) -> i64 {
+        self.global
+            .ensure_filter_forward_start(rule_key, now)
+            .unwrap_or(now)
+    }
+
+    /// 已记录的转发去重键（含仍在发件箱的），用于跳过重复投递。
+    pub fn filter_forward_taken(&self) -> HashSet<String> {
+        self.global
+            .filter_forwards()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(_, status)| status != "failed")
+            .map(|(key, _)| key)
+            .collect()
+    }
+
+    /// 记下一条转发（入队时 `queued`，确认受理后 `sent`）。
+    pub fn record_filter_forward(
+        &mut self,
+        key: &str,
+        account_id: u32,
+        message_ref: &str,
+        rule_key: &str,
+        targets: &str,
+        status: &str,
+        outbox_id: u32,
+        now: i64,
+    ) {
+        let _ = self.global.record_filter_forward(
+            key,
+            account_id,
+            message_ref,
+            rule_key,
+            targets,
+            status,
+            outbox_id,
+            now,
+        );
+    }
+
+    /// 更新一条转发的状态（投递确认或失败重试）。
+    pub fn update_filter_forward_status(&mut self, key: &str, status: &str, now: i64) {
+        let _ = self.global.update_filter_forward_status(key, status, now);
     }
 
     pub fn import_user_contacts(
