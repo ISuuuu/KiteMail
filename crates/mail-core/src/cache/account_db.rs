@@ -3082,119 +3082,166 @@ impl AccountDb {
         }
 
         // Step 2: update hot index metadata, FTS5 index, and sharded attachments in mail.db.
+        // On FTS/B-tree corruption errors (`malformed` / `corrupt`), repair the FTS index and retry once.
         let now_ts = chrono::Utc::now().timestamp();
-        let tx = self
-            .mail_conn
-            .transaction()
-            .map_err(|e| format!("开启正文缓存事务失败: {e}"))?;
+        let step2_err = match store_body_step2(
+            &mut self.mail_conn,
+            local_msg_id,
+            body_text,
+            attachments,
+            self.attachments_dir.as_deref(),
+            now_ts,
+            unsubscribe_url,
+            unsubscribe_one_click,
+            auth_results,
+        ) {
+            Ok(old_paths) => {
+                delete_attachment_files(self.attachments_dir.as_deref(), &old_paths);
+                return Ok(());
+            }
+            Err(e) => e,
+        };
 
-        tx.execute(
-            "
-            UPDATE messages
-            SET body_loaded = 1,
-                body_cached_at = ?1,
-                index_text = NULL,
-                has_attachment = CASE WHEN ?2 > 0 THEN 1 ELSE has_attachment END,
-                list_unsubscribe = ?4,
-                list_unsubscribe_post = ?5,
-                auth_results = ?6
-            WHERE id = ?3
-            ",
-            params![
-                now_ts,
-                attachments.len() as i64,
-                local_msg_id,
-                unsubscribe_url.unwrap_or_default(),
-                unsubscribe_one_click as i64,
-                auth_results.unwrap_or_default(),
-            ],
-        )
-        .map_err(|e| format!("保存邮件正文索引失败: {e}"))?;
-
-        tx.execute(
-            "DELETE FROM messages_index_fts WHERE rowid = ?1",
-            params![local_msg_id],
-        )
-        .map_err(|e| format!("清理旧搜索正文索引失败: {e}"))?;
-        if !body_text.is_empty() {
-            tx.execute(
-                "INSERT INTO messages_index_fts(rowid, index_text) VALUES (?1, ?2)",
-                params![local_msg_id, body_text],
-            )
-            .map_err(|e| format!("写入正文 FTS5 索引失败: {e}"))?;
+        if !is_sqlite_corruption_error(&step2_err) {
+            return Err(step2_err);
         }
 
-        let old_paths = collect_attachment_paths(
-            &tx,
-            "SELECT storage_path FROM attachments WHERE message_id = ?1 AND storage_path != ''",
-            params![local_msg_id],
-        )?;
+        eprintln!(
+            "[account_db] mail.db FTS 索引损坏，尝试自动修复重建 (msg={}): {}",
+            local_msg_id, step2_err
+        );
+        self.repair_mail_index_fts()?;
 
-        tx.execute(
-            "DELETE FROM attachments WHERE message_id = ?1",
-            params![local_msg_id],
-        )
-        .map_err(|e| format!("清理旧附件缓存失败: {e}"))?;
+        match store_body_step2(
+            &mut self.mail_conn,
+            local_msg_id,
+            body_text,
+            attachments,
+            self.attachments_dir.as_deref(),
+            now_ts,
+            unsubscribe_url,
+            unsubscribe_one_click,
+            auth_results,
+        ) {
+            Ok(old_paths) => {
+                delete_attachment_files(self.attachments_dir.as_deref(), &old_paths);
+                Ok(())
+            }
+            Err(retry_err) => Err(format!(
+                "提交正文缓存事务失败（自动修复后仍失败）: {retry_err}"
+            )),
+        }
+    }
 
-        let mut written_files: Vec<String> = Vec::new();
-        for att in attachments {
-            let downloaded = att.content.is_some();
-            let stored_size = att.content.as_ref().map_or(att.size_bytes, Vec::len);
-            let initial_blob: &[u8] = match (self.attachments_dir.as_ref(), att.content.as_deref())
-            {
-                (None, Some(bytes)) => bytes,
-                _ => &[],
-            };
-            tx.execute(
+    /// Rebuild `messages_index_fts` (and repair B-tree indexes / `messages_fts` if needed)
+    /// when SQLite reports FTS5 or index corruption on `mail.db`.
+    fn repair_mail_index_fts(&mut self) -> Result<(), String> {
+        // `messages_index_fts` uses `content=''` (contentless), so FTS5 `'rebuild'` is rejected
+        // by SQLite; drop and recreate the virtual table and its delete trigger instead.
+        self.mail_conn
+            .execute_batch(
                 "
-                INSERT INTO attachments (
-                    message_id, filename, mime_type, size_bytes, content,
-                    storage_path, downloaded, remote_part, transfer_encoding
-                )
-                VALUES (?1, ?2, ?3, ?4, ?5, '', ?6, ?7, ?8)
+                DROP TRIGGER IF EXISTS messages_index_ad;
+                DROP TABLE IF EXISTS messages_index_fts;
+                CREATE VIRTUAL TABLE IF NOT EXISTS messages_index_fts USING fts5(
+                    index_text,
+                    content='',
+                    contentless_delete=1,
+                    tokenize='unicode61 remove_diacritics 2'
+                );
+                CREATE TRIGGER IF NOT EXISTS messages_index_ad AFTER DELETE ON messages BEGIN
+                    DELETE FROM messages_index_fts WHERE rowid = old.id;
+                END;
                 ",
-                params![
-                    local_msg_id,
-                    att.filename,
-                    att.mime_type,
-                    stored_size as i64,
-                    initial_blob,
-                    downloaded as i32,
-                    att.remote_part,
-                    att.transfer_encoding,
-                ],
             )
-            .map_err(|e| format!("保存附件失败 ({}): {e}", att.filename))?;
+            .map_err(|e| format!("重建正文 FTS5 表失败: {e}"))?;
 
-            if let (Some(dir), Some(bytes)) =
-                (self.attachments_dir.as_deref(), att.content.as_deref())
-            {
-                let att_id = u32::try_from(tx.last_insert_rowid())
-                    .map_err(|_| "附件行 ID 超出范围".to_string())?;
-                let rel_path = match write_attachment_file(dir, att_id, bytes) {
-                    Ok(p) => p,
-                    Err(err) => {
-                        delete_attachment_files(Some(dir), &written_files);
-                        return Err(err);
-                    }
-                };
-                if let Err(err) = tx.execute(
-                    "UPDATE attachments SET storage_path = ?1, content = X'' WHERE id = ?2",
-                    params![rel_path, att_id],
-                ) {
-                    delete_attachment_files(Some(dir), &[rel_path]);
-                    delete_attachment_files(Some(dir), &written_files);
-                    return Err(format!("更新附件磁盘路径失败: {err}"));
-                }
-                written_files.push(rel_path);
+        if let Err(err) = self.mail_conn.execute_batch("REINDEX; VACUUM;") {
+            if !is_sqlite_corruption_error(&err.to_string()) {
+                return Err(format!("整理账号索引库失败: {err}"));
+            }
+            // If `messages_fts` (header FTS) was also corrupted and blocked VACUUM, drop and rebuild it too.
+            self.mail_conn
+                .execute_batch(
+                    "
+                    DROP TRIGGER IF EXISTS messages_ai;
+                    DROP TRIGGER IF EXISTS messages_ad;
+                    DROP TRIGGER IF EXISTS messages_au;
+                    DROP TABLE IF EXISTS messages_fts;
+                    CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+                        subject,
+                        sender,
+                        recipients,
+                        preview,
+                        content='messages',
+                        content_rowid='id',
+                        tokenize='unicode61 remove_diacritics 2'
+                    );
+                    CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+                        INSERT INTO messages_fts(rowid, subject, sender, recipients, preview)
+                        VALUES (new.id, new.subject, new.sender, new.recipients, new.preview);
+                    END;
+                    CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
+                        INSERT INTO messages_fts(messages_fts, rowid, subject, sender, recipients, preview)
+                        VALUES ('delete', old.id, old.subject, old.sender, old.recipients, old.preview);
+                    END;
+                    CREATE TRIGGER IF NOT EXISTS messages_au
+                    AFTER UPDATE OF subject, sender, recipients, preview ON messages BEGIN
+                        INSERT INTO messages_fts(messages_fts, rowid, subject, sender, recipients, preview)
+                        VALUES ('delete', old.id, old.subject, old.sender, old.recipients, old.preview);
+                        INSERT INTO messages_fts(rowid, subject, sender, recipients, preview)
+                        VALUES (new.id, new.subject, new.sender, new.recipients, new.preview);
+                    END;
+                    REINDEX;
+                    VACUUM;
+                    INSERT INTO messages_fts(messages_fts) VALUES('rebuild');
+                    ",
+                )
+                .map_err(|e| format!("重建邮件头 FTS5 索引失败: {e}"))?;
+        }
+
+        // Repopulate `messages_index_fts` from header-indexed rows (`messages.index_text`)
+        // and any cached cold bodies in `content.db`.
+        let mut body_rows: Vec<(i64, String)> = Vec::new();
+        if let Some(content_conn) = self.open_existing_content_conn()? {
+            let mut stmt = content_conn
+                .prepare("SELECT message_id, body_text FROM message_bodies WHERE body_text != ''")
+                .map_err(|e| format!("读取正文缓存以重建索引失败: {e}"))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|e| format!("遍历正文缓存以重建索引失败: {e}"))?;
+            for row in rows {
+                body_rows.push(row.map_err(|e| format!("解析正文缓存行失败: {e}"))?);
             }
         }
 
-        if let Err(err) = tx.commit() {
-            delete_attachment_files(self.attachments_dir.as_deref(), &written_files);
-            return Err(format!("提交正文缓存事务失败: {err}"));
+        let tx = self
+            .mail_conn
+            .transaction()
+            .map_err(|e| format!("开启重建 FTS 索引事务失败: {e}"))?;
+        tx.execute(
+            "INSERT INTO messages_index_fts(rowid, index_text)
+             SELECT id, index_text FROM messages
+             WHERE index_text IS NOT NULL AND index_text != ''",
+            [],
+        )
+        .map_err(|e| format!("回填搜索摘要索引失败: {e}"))?;
+        {
+            let mut ins = tx
+                .prepare(
+                    "INSERT INTO messages_index_fts(rowid, index_text)
+                     SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM messages WHERE id = ?1 AND body_loaded = 1)",
+                )
+                .map_err(|e| format!("准备回填正文索引失败: {e}"))?;
+            for (msg_id, text) in body_rows {
+                ins.execute(params![msg_id, text])
+                    .map_err(|e| format!("回填正文 FTS5 索引失败: {e}"))?;
+            }
         }
-        delete_attachment_files(self.attachments_dir.as_deref(), &old_paths);
+        tx.commit()
+            .map_err(|e| format!("提交重建 FTS 索引事务失败: {e}"))?;
         Ok(())
     }
 
@@ -4591,4 +4638,138 @@ pub(crate) fn write_attachment_file(
         return Err(format!("提交附件文件失败 ({}): {err}", target.display()));
     }
     Ok(rel)
+}
+
+fn is_sqlite_corruption_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("malformed") || lower.contains("corrupt") || lower.contains("not a database")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn store_body_step2(
+    mail_conn: &mut Connection,
+    local_msg_id: u32,
+    body_text: &str,
+    attachments: &[CachedAttachmentInput],
+    attachments_dir: Option<&Path>,
+    now_ts: i64,
+    unsubscribe_url: Option<&str>,
+    unsubscribe_one_click: bool,
+    auth_results: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let tx = mail_conn
+        .transaction()
+        .map_err(|e| format!("开启正文缓存事务失败: {e}"))?;
+
+    tx.execute(
+        "
+        UPDATE messages
+        SET body_loaded = 1,
+            body_cached_at = ?1,
+            index_text = NULL,
+            has_attachment = CASE WHEN ?2 > 0 THEN 1 ELSE has_attachment END,
+            list_unsubscribe = ?4,
+            list_unsubscribe_post = ?5,
+            auth_results = ?6
+        WHERE id = ?3
+        ",
+        params![
+            now_ts,
+            attachments.len() as i64,
+            local_msg_id,
+            unsubscribe_url.unwrap_or_default(),
+            unsubscribe_one_click as i64,
+            auth_results.unwrap_or_default(),
+        ],
+    )
+    .map_err(|e| format!("保存邮件正文索引失败: {e}"))?;
+
+    tx.execute(
+        "DELETE FROM messages_index_fts WHERE rowid = ?1",
+        params![local_msg_id],
+    )
+    .map_err(|e| format!("清理旧搜索正文索引失败: {e}"))?;
+    if !body_text.is_empty() {
+        tx.execute(
+            "INSERT INTO messages_index_fts(rowid, index_text) VALUES (?1, ?2)",
+            params![local_msg_id, body_text],
+        )
+        .map_err(|e| format!("写入正文 FTS5 索引失败: {e}"))?;
+    }
+
+    let old_paths = collect_attachment_paths(
+        &tx,
+        "SELECT storage_path FROM attachments WHERE message_id = ?1 AND storage_path != ''",
+        params![local_msg_id],
+    )?;
+
+    tx.execute(
+        "DELETE FROM attachments WHERE message_id = ?1",
+        params![local_msg_id],
+    )
+    .map_err(|e| format!("清理旧附件缓存失败: {e}"))?;
+
+    let mut written_files: Vec<String> = Vec::new();
+    for att in attachments {
+        let downloaded = att.content.is_some();
+        let stored_size = att.content.as_ref().map_or(att.size_bytes, Vec::len);
+        let initial_blob: &[u8] = match (attachments_dir, att.content.as_deref()) {
+            (None, Some(bytes)) => bytes,
+            _ => &[],
+        };
+        if let Err(err) = tx.execute(
+            "
+            INSERT INTO attachments (
+                message_id, filename, mime_type, size_bytes, content,
+                storage_path, downloaded, remote_part, transfer_encoding
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, '', ?6, ?7, ?8)
+            ",
+            params![
+                local_msg_id,
+                att.filename,
+                att.mime_type,
+                stored_size as i64,
+                initial_blob,
+                downloaded as i32,
+                att.remote_part,
+                att.transfer_encoding,
+            ],
+        ) {
+            delete_attachment_files(attachments_dir, &written_files);
+            return Err(format!("保存附件失败 ({}): {err}", att.filename));
+        }
+
+        if let (Some(dir), Some(bytes)) = (attachments_dir, att.content.as_deref()) {
+            let att_id = match u32::try_from(tx.last_insert_rowid()) {
+                Ok(id) => id,
+                Err(_) => {
+                    delete_attachment_files(Some(dir), &written_files);
+                    return Err("附件行 ID 超出范围".to_string());
+                }
+            };
+            let rel_path = match write_attachment_file(dir, att_id, bytes) {
+                Ok(p) => p,
+                Err(err) => {
+                    delete_attachment_files(Some(dir), &written_files);
+                    return Err(err);
+                }
+            };
+            if let Err(err) = tx.execute(
+                "UPDATE attachments SET storage_path = ?1, content = X'' WHERE id = ?2",
+                params![rel_path, att_id],
+            ) {
+                delete_attachment_files(Some(dir), &[rel_path]);
+                delete_attachment_files(Some(dir), &written_files);
+                return Err(format!("更新附件磁盘路径失败: {err}"));
+            }
+            written_files.push(rel_path);
+        }
+    }
+
+    if let Err(err) = tx.commit() {
+        delete_attachment_files(attachments_dir, &written_files);
+        return Err(format!("提交正文缓存事务失败: {err}"));
+    }
+    Ok(old_paths)
 }

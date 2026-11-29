@@ -4974,3 +4974,125 @@ fn list_thread_summaries_orders_descending_and_keeps_newest_when_truncated() {
         expected_uids
     );
 }
+
+#[test]
+fn store_message_body_auto_recovers_corrupted_fts_index() {
+    let dir = temp_cache_dir("fts-corrupt-recover");
+    let mut cache = CacheStore::open_for_data_dir(&dir).unwrap();
+    let folders = cache.sync_folders(1, &[folder("收件箱", "INBOX")]).unwrap();
+    let inbox_id = folders[0].id;
+
+    let headers: Vec<_> = (1..=20u32)
+        .map(|uid| sample_header(uid, &format!("邮件主题 {uid}")))
+        .collect();
+    cache
+        .commit_folder_headers(1, inbox_id, 20, &headers, None)
+        .unwrap();
+
+    let page = cache.list_messages_page(inbox_id, "", 0, 30).unwrap();
+    let msg1_id = page.items.iter().find(|m| m.uid == 1).unwrap().id;
+    let msg2_id = page.items.iter().find(|m| m.uid == 2).unwrap().id;
+    let msg3_id = page.items.iter().find(|m| m.uid == 3).unwrap().id;
+
+    // 预存一批正文和 index_text，使 FTS5 生成数据段记录。
+    cache
+        .store_message_body_with_html(
+            msg1_id,
+            "旧正文内容 alpha",
+            Some("<p>旧正文内容 alpha</p>"),
+            &[],
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+    cache
+        .store_message_body_with_html(
+            msg2_id,
+            "保留缓存正文 uniquekeywordtwo",
+            None,
+            &[],
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+    for item in &page.items {
+        if item.id != msg1_id && item.id != msg2_id {
+            cache
+                .store_index_text(
+                    item.id,
+                    if item.id == msg3_id {
+                        "摘要索引 uniquekeywordthree"
+                    } else {
+                        "普通摘要文本"
+                    },
+                )
+                .unwrap();
+        }
+    }
+
+    // 删除 FTS5 段数据记录（id=10），模拟 messages_index_fts_data 损坏。
+    cache.with_account_mail_conn(1, |conn| {
+        conn.execute("DELETE FROM messages_index_fts_data WHERE id = 10", [])
+            .unwrap();
+    });
+
+    // 重新写入 msg1 的正文和附件：应自动修复 FTS5 并成功提交。
+    cache
+        .store_message_body_with_html(
+            msg1_id,
+            "修复后新正文 uniquekeywordone",
+            Some("<p>修复后新正文 uniquekeywordone</p>"),
+            &[CachedAttachmentInput::downloaded(
+                "report.txt",
+                "text/plain",
+                b"ok".to_vec(),
+            )],
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+
+    let (detail, _, _) = cache.get_message_detail(msg1_id).unwrap().unwrap();
+    assert_eq!(detail.body_text, "修复后新正文 uniquekeywordone");
+    assert_eq!(detail.attachments.len(), 1);
+    assert_eq!(detail.attachments[0].filename, "report.txt");
+
+    // 验证 mail.db 完整性与 FTS5 索引回填。
+    cache.with_account_mail_conn(1, |conn| {
+        let integrity: String = conn
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+
+        let hit1: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages_index_fts WHERE messages_index_fts MATCH 'uniquekeywordone'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let hit2: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages_index_fts WHERE messages_index_fts MATCH 'uniquekeywordtwo'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let hit3: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages_index_fts WHERE messages_index_fts MATCH 'uniquekeywordthree'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(hit1, 1);
+        assert_eq!(hit2, 1);
+        assert_eq!(hit3, 1);
+    });
+
+    drop(cache);
+    let _ = std::fs::remove_dir_all(&dir);
+}
