@@ -107,11 +107,7 @@ pub(crate) const AUTO_RAIL_BREAKPOINT: f32 = 1094.0;
 /// L-2：单行表格模式迟滞判定（对齐原版 list_header.rs：进入 ≥600、退出 <560，
 /// 两侧留余量防拖拽在阈值附近来回抖动）。
 fn list_wide_next(current_wide: bool, width: f32) -> bool {
-    if current_wide {
-        width >= LIST_WIDE_OFF
-    } else {
-        width >= LIST_WIDE_ON
-    }
+    crate::ui::effective_state::automatic_single_line(current_wide, width)
 }
 
 /// P3：半屏自动窄轨判定（对齐 Linux libadwaita MaxWidth 断点语义：宽度 ≤ 断点
@@ -1198,6 +1194,9 @@ pub(crate) struct HylkiApp {
     mail_dir_switching_label: SharedString,
     /// 进入专注模式并临时强制简化阅读视图前保存的原视图开关，退出专注时恢复。
     focus_saved_prefer_plain: Option<bool>,
+    /// 审计第 9 项：专注模式「折叠账号为头像」期间被用户手动展开的账号。专注
+    /// 内的折叠只是暂时的样子（不是新选择），因此单独记，不碰 `collapsed_accounts`。
+    focus_expanded_accounts: HashSet<u32>,
     /// 选中邮件已读标记代际（用于 2 秒延迟标已读防抖）。
     read_mark_generation: u64,
     /// 上一次应用到主窗口 `window.set_rem_size` 的界面缩放百分比。
@@ -1775,6 +1774,7 @@ impl HylkiApp {
                 mail_dir_switching: false,
                 mail_dir_switching_label: SharedString::default(),
                 focus_saved_prefer_plain,
+                focus_expanded_accounts: HashSet::new(),
                 read_mark_generation: 0,
                 last_rem_scale: initial_rem_scale,
                 palette: None,
@@ -2094,6 +2094,7 @@ impl HylkiApp {
             mail_dir_switching: false,
             mail_dir_switching_label: SharedString::default(),
             focus_saved_prefer_plain,
+            focus_expanded_accounts: HashSet::new(),
             read_mark_generation: 0,
             last_rem_scale: initial_rem_scale,
             palette: None,
@@ -10242,23 +10243,29 @@ impl HylkiApp {
         cx.notify();
     }
 
-    /// 左栏当前是否处于 80px 图标窄轨：手动折叠或断点自动折叠任一成立
-    /// （对齐 Linux rail_wanted = auto_rail || sidebar_collapsed）。
+    /// 左栏当前是否处于 80px 图标窄轨：手动折叠、断点自动折叠，或专注模式的
+    /// 图标轨任一成立（读取有效状态，对齐 Linux
+    /// `rail_wanted = auto_rail || (focus ? focus.rail_sidebar : sidebar_collapsed)`）。
     pub(crate) fn sidebar_narrow(&self) -> bool {
-        self.sidebar_hidden || self.auto_rail_active
+        self.effective_state().sidebar.rail
     }
 
     /// P3：窄窗口浮层侧栏开关（中栏顶部按钮）。断点自动窄轨生效时不再原地
     /// 展开窄轨，而是打开 / 关闭覆盖在中栏之上的完整侧栏浮层（对齐 Linux
     /// toggle_sidebar：narrow 窗口下 toggle 只浮动 peek 面板，不落盘）。
     pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
-        if self.auto_rail_active {
+        // 专注模式借用的图标轨同理：只浮动完整侧栏，不改布局也不落盘，
+        // 退出专注后仍是用户自己的折叠状态。
+        let borrowed_rail = self.focus_mode && self.effective_state().sidebar.rail;
+        if self.auto_rail_active || borrowed_rail {
             self.sidebar_peek_open = !self.sidebar_peek_open;
             cx.notify();
             return;
         }
         self.sidebar_hidden = !self.sidebar_hidden;
-        if self.prefs.remember_sidebar_collapsed {
+        // 专注期间侧栏的折叠只是暂时的样子（对齐 Linux sidebar_layout_borrowed），
+        // 不写回 `sidebar_collapsed`，退出专注后原手动状态照旧。
+        if !self.focus_mode && self.prefs.remember_sidebar_collapsed {
             self.prefs.sidebar_collapsed = self.sidebar_hidden;
             let _ = config::save_preferences_in(&config::data_dir(), &self.prefs);
         }
@@ -10271,6 +10278,22 @@ impl HylkiApp {
         if self.sidebar_peek_open {
             self.sidebar_peek_open = false;
         }
+    }
+
+    /// 审计第 9 项：专注模式「悬停图标栏时滑出完整侧边栏」。窄轨被指针扫过
+    /// 时打开与窄窗口共用的浮层侧栏（导航选择或点击遮罩即收起，对齐 Linux
+    /// `SidebarHoverEnter`）。
+    pub(crate) fn hover_expand_sidebar(&mut self, cx: &mut Context<Self>) {
+        // 指针每动一下都会进来一次：先按最便宜的条件早退。
+        if self.sidebar_peek_open || !(self.focus_mode && self.prefs.focus_hover_expand) {
+            return;
+        }
+        let sb = self.effective_state().sidebar;
+        if !sb.visible || !sb.rail {
+            return;
+        }
+        self.sidebar_peek_open = true;
+        cx.notify();
     }
 
     // ---- L-2：三栏宽度拖拽与持久化 ----
@@ -10287,8 +10310,12 @@ impl HylkiApp {
     /// 阅读器窗格可用宽度（第 10 项）：工具栏折叠按窗格而不是整个窗口宽度判定。
     /// 专注模式隐藏列表时列表不占宽；阅读器在下方时列表与阅读器等宽。
     pub(crate) fn reader_pane_width(&self, window: &Window) -> f32 {
-        let list_visible = !(self.focus_mode && self.prefs.focus_hide_list);
-        let list_width = if list_visible { self.list_width } else { 0.0 };
+        // 列表窗格是否占宽同样读有效状态（专注模式隐藏列表时不占宽）。
+        let list_width = if self.effective_state().list.visible {
+            self.list_width
+        } else {
+            0.0
+        };
         crate::ui::reader_toolbar::pane_width(
             window.viewport_size().width.as_f32(),
             self.sidebar_visual_width(),
@@ -10445,14 +10472,118 @@ impl HylkiApp {
         }
     }
 
-    /// 切换专注模式（会话级）：按专注模式偏好控制侧栏、列表、简化阅读视图及工具栏。
-    pub(crate) fn toggle_focus_mode(&mut self, cx: &mut Context<Self>) {
-        self.focus_mode = !self.focus_mode;
-        if self.focus_mode {
-            if self.prefs.focus_reader_view {
+    // ---- 审计第 9 项：专注模式的统一有效状态 ----
+
+    /// 普通偏好 + 专注覆盖 + 是否处于专注 + 中栏实际宽度 → 侧栏与列表的有效
+    /// 状态。完整侧栏、图标窄轨、悬浮侧栏与列表行 / 列头 / 摘要只读这一份结果，
+    /// 不再各自读 `focus_*` 字段（对齐 Linux `src/app/focus.rs` 向三处推送有效
+    /// 状态的做法）。
+    pub(crate) fn effective_state(&self) -> crate::ui::effective_state::EffectiveState {
+        use crate::ui::effective_state::{resolve, FocusListLayout, FocusOverrides, NormalLayout};
+        let p = &self.prefs;
+        let normal = NormalLayout {
+            sidebar_collapsed: self.sidebar_hidden,
+            auto_rail: self.auto_rail_active,
+            show_accounts: self.show_accounts,
+            rail_dots: p.rail_unread_dots,
+            show_filters: p.sidebar_show_filtered,
+            show_smart: p.sidebar_show_smart,
+            show_tags: p.sidebar_show_tags,
+            show_contacts: p.sidebar_show_contacts,
+            show_attachments: p.sidebar_show_attachments,
+            unified_inbox: p.unified_show_inbox,
+            unified_unread: p.unified_show_unread,
+            unified_starred: p.unified_show_starred,
+            unified_sent: p.unified_show_sent,
+            unified_drafts: p.unified_show_drafts,
+            unified_archive: p.unified_show_archive,
+            unified_junk: p.unified_show_junk,
+            unified_trash: p.unified_show_trash,
+            unified_snoozed: p.unified_show_snoozed,
+            list_wide_layout: p.list_layout == "wide",
+            list_wide_now: self.list_wide,
+            list_show_headings: p.list_show_headings,
+            list_preview_lines: p.list_preview_lines,
+            show_avatars: p.show_avatars,
+            compact_list: p.compact_list,
+        };
+        let focus = FocusOverrides {
+            hide_sidebar: p.focus_hide_sidebar,
+            hide_list: p.focus_hide_list,
+            rail_sidebar: p.focus_rail_sidebar,
+            rail_dots: p.focus_rail_dots,
+            unread_counts: p.focus_unread_counts,
+            hover_expand: p.focus_hover_expand,
+            hide_accounts: p.focus_hide_accounts,
+            fold_accounts: p.focus_fold_accounts,
+            click_folds: p.focus_click_folds,
+            fold_unified: p.focus_fold_unified,
+            show_favorites: p.focus_show_favorites,
+            show_filters: p.focus_show_filters,
+            show_tags: p.focus_show_tags,
+            show_contacts: p.focus_show_contacts,
+            show_attachments: p.focus_show_attachments,
+            show_inboxes: p.focus_show_inboxes,
+            unified_starred: p.focus_unified_starred,
+            unified_sent: p.focus_unified_sent,
+            unified_drafts: p.focus_unified_drafts,
+            unified_archive: p.focus_unified_archive,
+            unified_junk: p.focus_unified_junk,
+            unified_trash: p.focus_unified_trash,
+            unified_snoozed: p.focus_unified_snoozed,
+            list_header: p.focus_list_header,
+            hide_avatars: p.focus_hide_avatars,
+            hide_subject: p.focus_hide_subject,
+            column_headings: p.focus_column_headings,
+            hide_stars: p.focus_hide_stars,
+            hide_attachment_icons: p.focus_hide_attachment_icons,
+            preview_lines: p.focus_preview_lines,
+            layout: FocusListLayout::from_key(&p.focus_layout),
+            tags_below: p.focus_tags_below,
+        };
+        resolve(&normal, &focus, self.focus_mode, self.list_width)
+    }
+
+    /// 专注模式的简化阅读视图：进入、退出以及在专注模式内修改「简化阅读视图」
+    /// 都走同一套保存与恢复（第 9 项验收：专注内改偏好不得留下临时状态）。
+    fn sync_focus_reader_view(&mut self) {
+        let wants_plain = self.focus_mode && self.prefs.focus_reader_view;
+        match (wants_plain, self.focus_saved_prefer_plain) {
+            (true, None) => {
                 self.focus_saved_prefer_plain = Some(self.reader_prefer_plain);
                 self.reader_prefer_plain = true;
             }
+            (false, Some(prev)) => {
+                self.reader_prefer_plain = prev;
+                self.focus_saved_prefer_plain = None;
+            }
+            _ => {}
+        }
+    }
+
+    /// 专注模式「折叠账号为头像」下账号分区的当前展开态：只看本次专注里手动
+    /// 展开过哪些，用户的持久折叠状态（`collapsed_accounts`）不受影响。
+    pub(crate) fn focus_account_expanded(&self, account_id: u32) -> bool {
+        self.focus_expanded_accounts.contains(&account_id)
+    }
+
+    /// 专注折叠账号时切换单个账号的展开态。
+    pub(crate) fn toggle_focus_account_expanded(&mut self, account_id: u32) {
+        if !self.focus_expanded_accounts.remove(&account_id) {
+            self.focus_expanded_accounts.insert(account_id);
+        }
+    }
+
+    /// 切换专注模式（会话级）：侧栏与列表的细项全部由 [`Self::effective_state`]
+    /// 解析，这里只负责阅读视图与账号折叠这两项需要保存 / 恢复的临时状态。
+    pub(crate) fn toggle_focus_mode(&mut self, cx: &mut Context<Self>) {
+        self.focus_mode = !self.focus_mode;
+        // 专注内的手动展开只在本次专注有效，进出都清空。
+        self.focus_expanded_accounts.clear();
+        self.sync_focus_reader_view();
+        if self.focus_mode {
+            // 专注「自动」布局按进入时的实际宽度重新起算宽度迟滞。
+            self.list_wide = list_wide_next(self.list_wide, self.list_width);
             self.push_toast(
                 "focus-mode",
                 ToastKind::Info,
@@ -10460,8 +10591,6 @@ impl HylkiApp {
                 None,
                 cx,
             );
-        } else if let Some(prev) = self.focus_saved_prefer_plain.take() {
-            self.reader_prefer_plain = prev;
         }
         cx.notify();
     }
@@ -12523,6 +12652,7 @@ impl HylkiApp {
         let show_accounts_changed = self.prefs.show_accounts != prev.show_accounts;
         let default_reader_mode_changed =
             self.prefs.reader_default_mode != prev.reader_default_mode;
+        let focus_reader_view_changed = self.prefs.focus_reader_view != prev.focus_reader_view;
         let keep_downloads_changed = self.prefs.keep_downloads_days != prev.keep_downloads_days;
 
         if reader_pos_changed {
@@ -12565,6 +12695,11 @@ impl HylkiApp {
                     &fold_mode,
                 );
             }
+        }
+        // 审计第 9 项：在专注模式内改「简化阅读视图」仍走进入 / 退出专注的
+        // 保存与恢复逻辑，退出后回到用户原来的阅读视图。
+        if focus_reader_view_changed && self.focus_mode {
+            self.sync_focus_reader_view();
         }
         if default_reader_mode_changed && !(self.focus_mode && self.prefs.focus_reader_view) {
             match self.prefs.reader_default_mode.as_str() {
@@ -13382,11 +13517,17 @@ impl HylkiApp {
     ) -> gpui_kit::AnyElement {
         let list_el = message_list::render(self, window, cx);
 
-        if self.focus_mode {
-            let show_list = !self.prefs.focus_hide_list;
+        // 审计第 9 项：专注模式的两处整栏隐藏与其余细项都读同一份有效状态。
+        let eff = self.effective_state();
+        if eff.sidebar.focused {
+            let show_list = eff.list.visible;
+            // 整栏与整个列表都隐藏时，侧栏主菜单一并消失：在阅读器上浮一个
+            // 「退出专注」入口，保证快捷键之外的菜单路径也能退出专注。
+            let both_hidden = !eff.sidebar.visible && !show_list;
             return h_flex()
                 .flex_1()
                 .min_h_0()
+                .relative()
                 .children(sidebar_el)
                 .when(show_list, |el| {
                     el.child(
@@ -13398,6 +13539,25 @@ impl HylkiApp {
                     )
                 })
                 .child(self.render_right_pane(window, cx))
+                .when(both_hidden, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .top(px(window_controls::HEADER_HEIGHT + 8.0))
+                            .right(px(12.0))
+                            .child(
+                                Button::new("focus-exit-floating")
+                                    .outline()
+                                    .compact()
+                                    .icon(IconName::X)
+                                    .label("退出专注")
+                                    .tooltip("退出专注模式（Ctrl+Shift+F）")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_focus_mode(cx);
+                                    })),
+                            ),
+                    )
+                })
                 .into_any_element();
         }
 
@@ -13989,10 +14149,12 @@ impl Render for HylkiApp {
             }
         }
 
-        let hide_sidebar = self.focus_mode && self.prefs.focus_hide_sidebar;
-        let sidebar_el = if hide_sidebar {
+        // 审计第 9 项：整栏是否显示、连同窄轨形态都由有效状态决定
+        // （整栏隐藏优先于图标轨 / 折叠等细项）。
+        let sidebar_eff = self.effective_state().sidebar;
+        let sidebar_el = if !sidebar_eff.visible {
             None
-        } else if self.sidebar_narrow() {
+        } else if sidebar_eff.rail {
             // 折叠为 80px 图标窄轨（对齐原版 rail），不再整体移除左栏；
             // 断点自动窄轨与手动折叠共用同一窄轨形态。
             Some(sidebar::render_collapsed(self, cx))

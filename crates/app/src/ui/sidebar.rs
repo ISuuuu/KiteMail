@@ -45,6 +45,7 @@ use crate::app::{
 };
 use crate::theme;
 use crate::ui::avatar;
+use crate::ui::effective_state::EffectiveSidebar;
 
 /// 左栏默认宽度（方案文档：230 ~ 250px；L-2 起可拖拽调整为 180~280，持久化到偏好）。
 pub(crate) const SIDEBAR_WIDTH: f32 = 240.0;
@@ -344,8 +345,10 @@ fn unified_subrow_folder(
 /// 侧边栏会话级 UI 状态（gpui 全局；缺省即全部展开、统一子行收起）。
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SidebarUiState {
-    /// 已展开的统一行账号子行（nav row id，如 `"nav-inbox"`）。
+    /// 用户手动展开过的统一行（nav row id，如 `"nav-inbox"`）。
     unified_expanded: HashSet<&'static str>,
+    /// 用户手动收起过的统一行（专注「折叠统一视图行」关闭时的默认展开态）。
+    unified_collapsed: HashSet<&'static str>,
     /// 收藏分区是否折叠（默认展开）。
     favorites_collapsed: bool,
     /// 筛选文件夹分区是否折叠（默认展开）。
@@ -356,6 +359,20 @@ pub(crate) struct SidebarUiState {
     tags_collapsed: bool,
     /// 折叠的自定义文件夹树节点（账号 id, IMAP 路径；默认展开）。
     tree_collapsed: HashSet<(u32, String)>,
+}
+
+impl SidebarUiState {
+    /// 统一行的账号子行是否展开：手动改过就以手动为准，否则跟随有效状态的
+    /// 「折叠统一视图行」（专注模式默认折叠）。
+    fn unified_row_expanded(&self, row_id: &'static str, fold_unified: bool) -> bool {
+        if self.unified_expanded.contains(row_id) {
+            true
+        } else if self.unified_collapsed.contains(row_id) {
+            false
+        } else {
+            !fold_unified
+        }
+    }
 }
 
 impl Global for SidebarUiState {}
@@ -493,10 +510,13 @@ fn subrow_expander(
             .text_color(muted),
         )
         .on_click(cx.listener(move |_, _, _, cx| {
+            // 手动切换优先于「折叠统一视图行」给出的默认态，因此两个集合互斥。
             mutate_sidebar_ui_state(cx, |s| {
                 if expanded {
                     s.unified_expanded.remove(row_id);
+                    s.unified_collapsed.insert(row_id);
                 } else {
+                    s.unified_collapsed.remove(row_id);
                     s.unified_expanded.insert(row_id);
                 }
             });
@@ -1656,6 +1676,7 @@ fn account_section(
     data_dir: &std::path::Path,
     p: &theme::HylkiPalette,
     ui: &SidebarUiState,
+    sb: &EffectiveSidebar,
     cx: &mut Context<HylkiApp>,
 ) -> gpui_kit::AnyElement {
     let acc_id = acc.id;
@@ -1666,7 +1687,13 @@ fn account_section(
         acc.email.clone()
     };
     let (sidebar_bg, text, muted_fg, accent) = (p.sidebar, p.text, p.text_muted, p.accent);
-    let expanded = app.account_expanded(acc_id);
+    // 审计第 9 项：专注「折叠账号为头像」时按本次专注内的手动展开态决定，
+    // 用户的持久折叠状态不受影响。
+    let expanded = if sb.fold_accounts {
+        app.focus_account_expanded(acc_id)
+    } else {
+        app.account_expanded(acc_id)
+    };
     let account_unread: u32 = folders
         .iter()
         .filter(|f| f.path.eq_ignore_ascii_case("INBOX") || f.name.contains("收件箱"))
@@ -1684,6 +1711,7 @@ fn account_section(
     let is_syncing = app.syncing_accounts.contains(&acc_id);
     let sync_error = app.account_sync_errors.get(&acc_id).cloned();
     let sync_err_expanded = app.expanded_account_errors.contains(&acc_id);
+    let fold_accounts = sb.fold_accounts;
 
     v_flex()
         .gap_0p5()
@@ -1699,7 +1727,14 @@ fn account_section(
                 .cursor_pointer()
                 .hover(|s| s.bg(p.accent_soft()))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.toggle_account_expanded(acc_id, cx);
+                    // 审计第 9 项：专注「折叠账号为头像」时只切换本次专注的展开，
+                    // 不写持久折叠状态；其余情况沿用原有的折叠切换。
+                    if fold_accounts {
+                        this.toggle_focus_account_expanded(acc_id);
+                        cx.notify();
+                    } else {
+                        this.toggle_account_expanded(acc_id, cx);
+                    }
                 }))
                 .child(avatar::account_circle_with_badge(
                     acc,
@@ -1903,6 +1938,9 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
 
     let data_dir = config::data_dir();
     let ui = sidebar_ui_state(cx);
+    // 审计第 9 项：分区 / 统一行 / 计数 / 图标轨等细项都读同一份有效状态，
+    // 完整侧栏、图标窄轨与悬浮侧栏共用（不再各自读 `focus_*`）。
+    let sb = app.effective_state().sidebar;
     let special_roles = app.prefs.sidebar_special_roles.clone();
     // WP-07：≥2 个启用账号时统一行可展开各账号子行（收件箱 / 已发送 /
     // 草稿箱 / 归档；已加星标无对应服务器文件夹，不提供子行）。
@@ -1960,7 +1998,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                 .get(&acc.id)
                 .cloned()
                 .unwrap_or_default();
-            account_section(app, acc, &folders, &data_dir, &p, &ui, cx)
+            account_section(app, acc, &folders, &data_dir, &p, &ui, &sb, cx)
         })
         .collect();
 
@@ -2095,8 +2133,9 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                 .flex_shrink_0()
                 .px_2()
                 .gap_0p5()
-                .when(app.prefs.unified_show_inbox, |el| {
-                    let expanded = multi_account && ui.unified_expanded.contains("nav-inbox");
+                .when(sb.unified.inbox, |el| {
+                    let expanded =
+                        multi_account && ui.unified_row_expanded("nav-inbox", sb.fold_unified);
                     el.child(unified_row_with_subrows(
                         app,
                         &p,
@@ -2104,7 +2143,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                         "nav-inbox",
                         IconName::Inbox,
                         "收件箱",
-                        Some((unified_unread, false)),
+                        sb.unread_counts.then_some((unified_unread, false)),
                         is_unified_selected,
                         multi_account,
                         expanded,
@@ -2129,7 +2168,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                     ))
                 })
                 // 迭代 2：未读 / 已加星标 / 已发送 / 归档接入 mail-core 统一视图查询。
-                .when(app.prefs.unified_show_unread, |el| {
+                .when(sb.unified.unread, |el| {
                     el.child(unified_row_with_subrows(
                         app,
                         &p,
@@ -2146,7 +2185,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                         |menu, _, _| menu,
                     ))
                 })
-                .when(app.prefs.unified_show_starred, |el| {
+                .when(sb.unified.starred, |el| {
                     el.child(unified_row_with_subrows(
                         app,
                         &p,
@@ -2163,8 +2202,9 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                         |menu, _, _| menu,
                     ))
                 })
-                .when(app.prefs.unified_show_sent, |el| {
-                    let expanded = multi_account && ui.unified_expanded.contains("nav-sent");
+                .when(sb.unified.sent, |el| {
+                    let expanded =
+                        multi_account && ui.unified_row_expanded("nav-sent", sb.fold_unified);
                     el.child(unified_row_with_subrows(
                         app,
                         &p,
@@ -2183,8 +2223,9 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                 })
                 // 草稿箱：真实账号展示本地草稿（中栏列表 + 侧栏条目），
                 // 演示模式映射到演示草稿箱文件夹。
-                .when(app.prefs.unified_show_drafts, |el| {
-                    let expanded = multi_account && ui.unified_expanded.contains("nav-drafts");
+                .when(sb.unified.drafts, |el| {
+                    let expanded =
+                        multi_account && ui.unified_row_expanded("nav-drafts", sb.fold_unified);
                     el.child(unified_row_with_subrows(
                         app,
                         &p,
@@ -2192,7 +2233,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                         "nav-drafts",
                         IconName::FilePen,
                         "草稿箱",
-                        Some((drafts_count, false)),
+                        sb.unread_counts.then_some((drafts_count, false)),
                         is_drafts_selected,
                         multi_account,
                         expanded,
@@ -2201,8 +2242,9 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                         |menu, _, _| menu,
                     ))
                 })
-                .when(app.prefs.unified_show_archive, |el| {
-                    let expanded = multi_account && ui.unified_expanded.contains("nav-archive");
+                .when(sb.unified.archive, |el| {
+                    let expanded =
+                        multi_account && ui.unified_row_expanded("nav-archive", sb.fold_unified);
                     el.child(unified_row_with_subrows(
                         app,
                         &p,
@@ -2219,8 +2261,9 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                         |menu, _, _| menu,
                     ))
                 })
-                .when(app.prefs.unified_show_junk, |el| {
-                    let expanded = multi_account && ui.unified_expanded.contains("nav-junk");
+                .when(sb.unified.junk, |el| {
+                    let expanded =
+                        multi_account && ui.unified_row_expanded("nav-junk", sb.fold_unified);
                     el.child(unified_row_with_subrows(
                         app,
                         &p,
@@ -2237,8 +2280,9 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                         |menu, _, _| menu,
                     ))
                 })
-                .when(app.prefs.unified_show_trash, |el| {
-                    let expanded = multi_account && ui.unified_expanded.contains("nav-trash");
+                .when(sb.unified.trash, |el| {
+                    let expanded =
+                        multi_account && ui.unified_row_expanded("nav-trash", sb.fold_unified);
                     el.child(unified_row_with_subrows(
                         app,
                         &p,
@@ -2255,7 +2299,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                         |menu, _, _| menu,
                     ))
                 })
-                .when(app.prefs.unified_show_snoozed, |el| {
+                .when(sb.unified.snoozed, |el| {
                     el.child(unified_row_with_subrows(
                         app,
                         &p,
@@ -2513,11 +2557,11 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
         // Ctrl+Shift+A / 主菜单「显示 / 隐藏账号列表」（show_accounts，对齐
         // 原版 Show Accounts）只隐藏账号分组；其余分区有内容时保持可见。
         .when(
-            app.show_accounts
-                || !favorites.is_empty()
-                || app.prefs.sidebar_show_filtered
-                || (app.prefs.sidebar_show_smart && !app.prefs.smart_folders.is_empty())
-                || (app.prefs.sidebar_show_tags && !app.available_tags.is_empty()),
+            sb.show_accounts
+                || (sb.show_favorites && !favorites.is_empty())
+                || sb.show_filters
+                || (sb.show_smart && !app.prefs.smart_folders.is_empty())
+                || (sb.show_tags && !app.available_tags.is_empty()),
             |el| {
                 el.child(div().mx_2().my_1().h(px(1.0)).bg(border)).child(
                     v_flex()
@@ -2528,21 +2572,19 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                         .px_2()
                         .py_1()
                         .gap_0p5()
-                        .when(!favorites.is_empty(), |el| {
+                        .when(sb.show_favorites && !favorites.is_empty(), |el| {
                             el.child(favorites_section(app, &favorites, &p, &ui, cx))
                         })
-                        .when(app.prefs.sidebar_show_filtered, |el| {
+                        .when(sb.show_filters, |el| {
                             el.child(filtered_section(app, &p, &ui, cx))
                         })
-                        .when(
-                            app.prefs.sidebar_show_smart && !app.prefs.smart_folders.is_empty(),
-                            |el| el.child(smart_folders_section(app, &p, &ui, cx)),
-                        )
-                        .when(
-                            app.prefs.sidebar_show_tags && !app.available_tags.is_empty(),
-                            |el| el.child(tags_section(app, &p, &ui, cx)),
-                        )
-                        .when(app.show_accounts, |el| {
+                        .when(sb.show_smart && !app.prefs.smart_folders.is_empty(), |el| {
+                            el.child(smart_folders_section(app, &p, &ui, cx))
+                        })
+                        .when(sb.show_tags && !app.available_tags.is_empty(), |el| {
+                            el.child(tags_section(app, &p, &ui, cx))
+                        })
+                        .when(sb.show_accounts, |el| {
                             el.when(app.accounts.is_empty(), |el| {
                                 el.child(
                                     div()
@@ -2558,55 +2600,52 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
             },
         )
         // 底部固定区：联系人 / 附件入口。
-        .when(
-            app.prefs.sidebar_show_contacts || app.prefs.sidebar_show_attachments,
-            |el| {
-                el.child(
-                    v_flex()
-                        .flex_shrink_0()
-                        .px_2()
-                        .py_2()
-                        .gap_0p5()
-                        .border_t_1()
-                        .border_color(border)
-                        // 联系人 / 附件总览主内容视图入口（阶段 3，保留左栏切换）。
-                        .when(app.prefs.sidebar_show_contacts, |el| {
-                            el.child(
-                                nav_row(
-                                    "nav-contacts",
-                                    IconName::CircleUser,
-                                    "联系人",
-                                    None,
-                                    app.main_view == MainContentView::Contacts,
-                                    &p,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.open_contacts(window, cx);
-                                    },
-                                )),
+        .when(sb.show_contacts || sb.show_attachments, |el| {
+            el.child(
+                v_flex()
+                    .flex_shrink_0()
+                    .px_2()
+                    .py_2()
+                    .gap_0p5()
+                    .border_t_1()
+                    .border_color(border)
+                    // 联系人 / 附件总览主内容视图入口（阶段 3，保留左栏切换）。
+                    .when(sb.show_contacts, |el| {
+                        el.child(
+                            nav_row(
+                                "nav-contacts",
+                                IconName::CircleUser,
+                                "联系人",
+                                None,
+                                app.main_view == MainContentView::Contacts,
+                                &p,
                             )
-                        })
-                        .when(app.prefs.sidebar_show_attachments, |el| {
-                            el.child(
-                                nav_row(
-                                    "nav-attachments",
-                                    IconName::Paperclip,
-                                    "附件",
-                                    None,
-                                    app.main_view == MainContentView::Gallery,
-                                    &p,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.open_gallery(window, cx);
-                                    },
-                                )),
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.open_contacts(window, cx);
+                                },
+                            )),
+                        )
+                    })
+                    .when(sb.show_attachments, |el| {
+                        el.child(
+                            nav_row(
+                                "nav-attachments",
+                                IconName::Paperclip,
+                                "附件",
+                                None,
+                                app.main_view == MainContentView::Gallery,
+                                &p,
                             )
-                        }),
-                )
-            },
-        )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.open_gallery(window, cx);
+                                },
+                            )),
+                        )
+                    }),
+            )
+        })
         .into_any_element()
 }
 
@@ -3021,8 +3060,17 @@ pub(crate) fn render_collapsed(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gp
     let data_dir = config::data_dir();
     let unified_unread = app.unified_unread_count();
     let is_unified_selected = app.current_view == CurrentView::UnifiedInbox;
+    // 审计第 9 项：窄轨同样只读有效状态（圆点 / 计数 / 分区 / 隐藏账号）
+    // 与完整侧栏共用，不再各自读 `focus_*`。
+    let sb = app.effective_state().sidebar;
 
     v_flex()
+        // 专注「悬停图标栏时滑出完整侧边栏」：指针扫过窄轨即打开浮层侧栏。
+        .when(sb.hover_expand, |el| {
+            el.on_mouse_move(cx.listener(|this, _, _, cx| {
+                this.hover_expand_sidebar(cx);
+            }))
+        })
         .w(px(RAIL_WIDTH))
         .h_full()
         .flex_shrink_0()
@@ -3084,7 +3132,7 @@ pub(crate) fn render_collapsed(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gp
                                 this.select_unified_view(CurrentView::UnifiedInbox, cx);
                             })),
                     )
-                    .when(unified_unread > 0 && app.prefs.rail_unread_dots, |el| {
+                    .when(unified_unread > 0 && sb.rail_dots, |el| {
                         el.child(
                             div()
                                 .absolute()
@@ -3098,38 +3146,44 @@ pub(crate) fn render_collapsed(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gp
                                 .border_color(sidebar_bg),
                         )
                     })
-                    .when(unified_unread > 0 && !app.prefs.rail_unread_dots, |el| {
-                        el.child(
-                            div()
-                                .absolute()
-                                .top(px(-4.0))
-                                .right(px(-6.0))
-                                .rounded_full()
-                                .min_w(px(16.0))
-                                .h(px(16.0))
-                                .bg(accent)
-                                .border_1()
-                                .border_color(sidebar_bg)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .px_0p5()
-                                .text_size(px(10.0))
-                                .text_color(accent_fg)
-                                .font_weight(gpui_kit::FontWeight::BOLD)
-                                .child(SharedString::from(if unified_unread > 99 {
-                                    "99+".to_string()
-                                } else {
-                                    unified_unread.to_string()
-                                })),
-                        )
-                    }),
+                    .when(
+                        unified_unread > 0 && !sb.rail_dots && sb.unread_counts,
+                        |el| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .top(px(-4.0))
+                                    .right(px(-6.0))
+                                    .rounded_full()
+                                    .min_w(px(16.0))
+                                    .h(px(16.0))
+                                    .bg(accent)
+                                    .border_1()
+                                    .border_color(sidebar_bg)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .px_0p5()
+                                    .text_size(px(10.0))
+                                    .text_color(accent_fg)
+                                    .font_weight(gpui_kit::FontWeight::BOLD)
+                                    .child(SharedString::from(if unified_unread > 99 {
+                                        "99+".to_string()
+                                    } else {
+                                        unified_unread.to_string()
+                                    })),
+                            )
+                        },
+                    ),
             ),
         )
         // 账号头像滚动区（窄轨模式头像右上角未读角标始终显示）；
         // show_accounts 关闭时随宽栏一并隐藏（对齐原版 Show Accounts）。
-        .when(app.show_accounts, |el| {
-            let rail_dots = app.prefs.rail_unread_dots;
+        .when(sb.show_accounts, |el| {
+            // 专注「单击账号即折叠」关闭时，窄轨头像单击直接进入收件箱；
+            // 普通模式维持原有「打开侧栏」语义。
+            let open_inbox_on_click = sb.focused && !sb.click_folds;
+            let (rail_dots, unread_counts) = (sb.rail_dots, sb.unread_counts);
             el.child(
                 v_flex()
                     .id("rail-scroll")
@@ -3161,6 +3215,14 @@ pub(crate) fn render_collapsed(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gp
                             demo_mode,
                         );
                         let rail_menu_entity = cx.entity();
+                        // 专注「单击账号即折叠」：关闭时单击头像进入该账号收件箱。
+                        let rail_inbox = unified_subrow_folder(
+                            FolderRole::Inbox,
+                            acc_id,
+                            acc_folders,
+                            &app.prefs.sidebar_special_roles,
+                        )
+                        .map(|f| (f.id, f.path.clone()));
                         div()
                             .id(("rail-acc", acc_id))
                             .relative()
@@ -3169,10 +3231,19 @@ pub(crate) fn render_collapsed(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gp
                             .rounded(px(8.0))
                             .hover(|s| s.bg(p.accent_soft()))
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                // 审计第 9 项：专注「单击账号即折叠」关闭时，窄轨上
+                                // 单击头像直接进入该账号收件箱（对齐 Linux rail 默认
+                                // 交互）；开着时仍是展开侧栏再折叠 / 展开账号。
+                                if open_inbox_on_click {
+                                    if let Some((folder_id, folder_path)) = rail_inbox.clone() {
+                                        this.select_folder(acc_id, folder_id, folder_path, cx);
+                                        return;
+                                    }
+                                }
                                 // P3：断点窄轨下点击头像改为打开浮层侧栏（窄轨本身
                                 // 不原地展开，对齐 Linux rail 交互）；宽窗口 / 手动
                                 // 折叠时维持原行为：恢复宽栏并展开该账号分组。
-                                if this.auto_rail_active {
+                                if this.auto_rail_active || this.focus_mode {
                                     this.sidebar_peek_open = true;
                                 } else {
                                     this.sidebar_hidden = false;
@@ -3184,7 +3255,13 @@ pub(crate) fn render_collapsed(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gp
                                 acc,
                                 &data_dir,
                                 28.0,
-                                if rail_dots { 0 } else { account_unread },
+                                // 专注「统一视图行显示未读计数」关闭时，窄轨的
+                                // 数字角标同样不画（圆点由 `rail_dots` 单独决定）。
+                                if rail_dots || !unread_counts {
+                                    0
+                                } else {
+                                    account_unread
+                                },
                                 accent,
                                 sidebar_bg,
                             ))
@@ -3213,46 +3290,43 @@ pub(crate) fn render_collapsed(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gp
             )
         })
         // 底部固定：联系人 / 附件图标入口（现有入口的窄轨形态）。
-        .when(
-            app.prefs.sidebar_show_contacts || app.prefs.sidebar_show_attachments,
-            |el| {
-                el.child(
-                    v_flex()
-                        .flex_shrink_0()
-                        .py_2()
-                        .items_center()
-                        .gap_1()
-                        .border_t_1()
-                        .border_color(border)
-                        .when(app.prefs.sidebar_show_contacts, |el| {
-                            el.child(
-                                Button::new("rail-contacts")
-                                    .ghost()
-                                    .compact()
-                                    .icon(IconName::CircleUser)
-                                    .tooltip("联系人")
-                                    .selected(app.main_view == MainContentView::Contacts)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_contacts(window, cx);
-                                    })),
-                            )
-                        })
-                        .when(app.prefs.sidebar_show_attachments, |el| {
-                            el.child(
-                                Button::new("rail-attachments")
-                                    .ghost()
-                                    .compact()
-                                    .icon(IconName::Paperclip)
-                                    .tooltip("附件")
-                                    .selected(app.main_view == MainContentView::Gallery)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_gallery(window, cx);
-                                    })),
-                            )
-                        }),
-                )
-            },
-        )
+        .when(sb.show_contacts || sb.show_attachments, |el| {
+            el.child(
+                v_flex()
+                    .flex_shrink_0()
+                    .py_2()
+                    .items_center()
+                    .gap_1()
+                    .border_t_1()
+                    .border_color(border)
+                    .when(sb.show_contacts, |el| {
+                        el.child(
+                            Button::new("rail-contacts")
+                                .ghost()
+                                .compact()
+                                .icon(IconName::CircleUser)
+                                .tooltip("联系人")
+                                .selected(app.main_view == MainContentView::Contacts)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_contacts(window, cx);
+                                })),
+                        )
+                    })
+                    .when(sb.show_attachments, |el| {
+                        el.child(
+                            Button::new("rail-attachments")
+                                .ghost()
+                                .compact()
+                                .icon(IconName::Paperclip)
+                                .tooltip("附件")
+                                .selected(app.main_view == MainContentView::Gallery)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_gallery(window, cx);
+                                })),
+                        )
+                    }),
+            )
+        })
         .into_any_element()
 }
 
