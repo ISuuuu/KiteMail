@@ -3071,6 +3071,7 @@ fn store_message_body_persists_unsubscribe_headers() {
             true,
             None,
             None,
+            None,
         )
         .unwrap();
     let (detail, _, _) = store.get_message_detail(msg_id).unwrap().unwrap();
@@ -5055,6 +5056,7 @@ fn store_message_body_auto_recovers_corrupted_fts_index() {
             false,
             None,
             None,
+            None,
         )
         .unwrap();
     cache
@@ -5065,6 +5067,7 @@ fn store_message_body_auto_recovers_corrupted_fts_index() {
             &[],
             None,
             false,
+            None,
             None,
             None,
         )
@@ -5103,6 +5106,7 @@ fn store_message_body_auto_recovers_corrupted_fts_index() {
             )],
             None,
             false,
+            None,
             None,
             None,
         )
@@ -5180,6 +5184,7 @@ fn receipt_request_and_answer_survive_restart_without_being_marked_sent() {
                 false,
                 None,
                 Some(&request),
+                None,
             )
             .unwrap();
 

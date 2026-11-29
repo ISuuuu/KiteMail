@@ -2552,6 +2552,10 @@ async fn handle_request(
             let async_cache_cl = Arc::clone(async_cache);
             let in_flight_cl = Arc::clone(in_flight_bodies);
             let evt_tx_cl = evt_tx.clone();
+            // 可信接收域在派发抓取前算好，供抓取时判定 Authentication-Results 的可信度。
+            let trusted_receivers = crate::verify::trusted_receiver_domains(
+                &crate::verify::account_receiver_domains(&account),
+            );
             tokio::spawn(async move {
                 let _guard = InFlightBodyGuard {
                     message_id,
@@ -2562,7 +2566,11 @@ async fn handle_request(
                         let remote_id = remote_id_opt.unwrap_or_default();
                         match tokens_cl.ensure_graph_token(&account).await {
                             Ok(token) => tokio::task::spawn_blocking(move || {
-                                graph_client::fetch_message_body(&token, &remote_id)
+                                graph_client::fetch_message_body(
+                                    &token,
+                                    &remote_id,
+                                    &trusted_receivers,
+                                )
                             })
                             .await
                             .unwrap_or_else(|e| Err(format!("Graph 任务异常: {e}"))),
@@ -2599,6 +2607,7 @@ async fn handle_request(
                                     fetched.unsubscribe_one_click,
                                     fetched.auth_results.as_deref(),
                                     fetched.receipt.as_ref(),
+                                    fetched.sender_check.as_ref(),
                                 )?;
                                 c.get_message_detail_ordered(message_id, newest_first)
                             })
@@ -6543,6 +6552,9 @@ async fn backfill_history_batch_inner(
         let Some(account) = accounts.iter().find(|a| a.id == *account_id && a.enabled) else {
             return;
         };
+        let trusted_receivers = crate::verify::trusted_receiver_domains(
+            &crate::verify::account_receiver_domains(account),
+        );
         let validity = cache
             .folder_meta(fid)
             .ok()
@@ -6605,8 +6617,9 @@ async fn backfill_history_batch_inner(
                                     continue;
                                 }
                                 let token = token.clone();
+                                let trusted = trusted_receivers.clone();
                                 let result = tokio::task::spawn_blocking(move || {
-                                    graph_client::fetch_index_text(&token, &remote_id)
+                                    graph_client::fetch_index_text(&token, &remote_id, &trusted)
                                 })
                                 .await
                                 .unwrap_or_else(|e| Err(format!("Graph 索引任务异常: {e}")));
@@ -6636,6 +6649,7 @@ async fn backfill_history_batch_inner(
                             full.unsubscribe_one_click,
                             full.auth_results.as_deref(),
                             full.receipt.as_ref(),
+                            full.sender_check.as_ref(),
                         )
                         .is_ok()
                     {
@@ -9159,6 +9173,7 @@ mod tests {
                 false,
                 None,
                 Some(&request),
+                None,
             )
             .unwrap();
         config::save_preferences_in(

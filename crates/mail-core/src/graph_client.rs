@@ -492,6 +492,7 @@ fn parse_graph_messages_json(
 pub fn fetch_message_body(
     access_token: &str,
     remote_id: &str,
+    trusted_receivers: &[String],
 ) -> Result<FetchedMessageBody, String> {
     let encoded_id = urlencoding_segment(remote_id);
     let url = format!(
@@ -626,7 +627,7 @@ pub fn fetch_message_body(
     };
 
     // F-7 一键退订：internetMessageHeaders 中查找退订相关头（名称大小写不敏感）。
-    let (unsubscribe_url, unsubscribe_one_click, auth_results, receipt) =
+    let (unsubscribe_url, unsubscribe_one_click, auth_results, receipt, sender_headers) =
         parse_graph_headers(&json["internetMessageHeaders"]);
 
     Ok(FetchedMessageBody {
@@ -637,6 +638,10 @@ pub fn fetch_message_body(
         unsubscribe_one_click,
         auth_results,
         receipt,
+        sender_check: Some(crate::verify::check_headers(
+            &sender_headers,
+            trusted_receivers,
+        )),
     })
 }
 
@@ -647,6 +652,7 @@ fn parse_graph_headers(
     bool,
     Option<String>,
     Option<crate::receipt::ReceiptRequest>,
+    crate::verify::SenderHeaders,
 ) {
     let header_value = |name: &str| -> Option<String> {
         headers
@@ -672,11 +678,19 @@ fn parse_graph_headers(
         header_value("Original-Recipient").as_deref(),
         header_value("Message-ID").as_deref().unwrap_or_default(),
     );
+    // 发件人仿冒判定所需的结构化信头（与回执共用同一信头来源）。
+    let sender_headers = crate::verify::SenderHeaders::from_parts(
+        header_value("From").as_deref().unwrap_or_default(),
+        header_value("Reply-To").as_deref(),
+        header_value("Return-Path").as_deref(),
+        auth_results.as_deref(),
+    );
     (
         unsubscribe_url,
         unsubscribe_one_click,
         auth_results,
         receipt,
+        sender_headers,
     )
 }
 
@@ -711,6 +725,7 @@ pub fn fetch_attachment_content(
 pub fn fetch_index_text(
     access_token: &str,
     remote_id: &str,
+    trusted_receivers: &[String],
 ) -> Result<(String, Option<FetchedMessageBody>), String> {
     const MAX_BYTES: usize = 262_144;
     let encoded_id = urlencoding_segment(remote_id);
@@ -747,7 +762,7 @@ pub fn fetch_index_text(
     };
     let has_attachments = json["hasAttachments"].as_bool().unwrap_or(false);
     let full = if !has_attachments {
-        let (unsubscribe_url, unsubscribe_one_click, auth_results, receipt) =
+        let (unsubscribe_url, unsubscribe_one_click, auth_results, receipt, sender_headers) =
             parse_graph_headers(&json["internetMessageHeaders"]);
         Some(FetchedMessageBody {
             body_text: text.clone(),
@@ -757,6 +772,10 @@ pub fn fetch_index_text(
             unsubscribe_one_click,
             auth_results,
             receipt,
+            sender_check: Some(crate::verify::check_headers(
+                &sender_headers,
+                trusted_receivers,
+            )),
         })
     } else {
         None

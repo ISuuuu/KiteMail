@@ -227,6 +227,10 @@ pub struct MessageDetail {
     /// 已读回执的处理结果（`None` 表示还没处理过）。按账号 + 稳定邮件标识持久化。
     #[serde(default)]
     pub receipt_answer: Option<crate::receipt::ReceiptAnswer>,
+    /// 发件人仿冒判定（结构化 `SenderCheck` 缓存；旧缓存缺头为 `None`，
+    /// UI 按「未核验」处理）。
+    #[serde(default)]
+    pub sender_check: Option<crate::verify::SenderCheck>,
 }
 
 /// 一次完整正文抓取（IMAP `RFC822` / Graph 消息）解析出的载荷；
@@ -242,6 +246,10 @@ pub struct FetchedMessageBody {
     pub auth_results: Option<String>,
     /// 已读回执请求（`Disposition-Notification-To` 等真实信头解析结果）。
     pub receipt: Option<crate::receipt::ReceiptRequest>,
+    /// 发件人仿冒判定（结构化 `SenderCheck`）：抓取时按 Reply-To /
+    /// Return-Path / Authentication-Results 与可信接收域计算并随正文落库；
+    /// 旧缓存为 `None`，详情载入时按「未核验」显示。
+    pub sender_check: Option<crate::verify::SenderCheck>,
 }
 
 /// 用户手动维护的联系人（`user_contacts` 表行）；`id == 0` 表示待插入的新联系人。

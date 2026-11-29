@@ -395,8 +395,8 @@ fn render_message_card(
     sender: &str,
     recipients: &str,
     cc: &str,
-    // 收件方网关写入的 `Authentication-Results` 头（无则不做真实性判定）。
-    auth_results: Option<&str>,
+    // 发件人仿冒警告显示模型（三处阅读器共用同一判定，见 `HylkiApp::spoof_warning`）。
+    spoof: kitemail_mail_core::verify::SpoofWarning,
     // 已读回执卡片的状态（由 `HylkiApp::receipt_card` 统一判定）。
     receipt_card: ReceiptCardState,
     date_display: &str,
@@ -440,33 +440,20 @@ fn render_message_card(
     } else {
         sender_name
     };
-    let sender_check = kitemail_mail_core::verify::check_sender_summary(sender, auth_results);
-    // 「未验证」对用户不是可行动的结论（很多服务商干脆不写校验头），因此只在
-    // 有明确结论时显示徽标：已验证 / 疑似仿冒 / 校验失败。
-    let trust_badge = match sender_check.trust {
-        kitemail_mail_core::verify::SenderTrust::Pass => {
-            Some(("已验证", gpui_kit::hsla(0.38, 0.65, 0.36, 1.0)))
-        }
-        kitemail_mail_core::verify::SenderTrust::Suspicious => {
-            Some(("疑似仿冒", gpui_kit::hsla(0.10, 0.85, 0.45, 1.0)))
-        }
-        kitemail_mail_core::verify::SenderTrust::Fail => Some(("校验失败", p.danger)),
-        kitemail_mail_core::verify::SenderTrust::Unverified => None,
-    };
-    let spoof_banner = if matches!(
-        sender_check.trust,
-        kitemail_mail_core::verify::SenderTrust::Suspicious
-            | kitemail_mail_core::verify::SenderTrust::Fail
-    ) {
-        Some(
-            sender_check
-                .lookalike_warning
-                .clone()
-                .unwrap_or_else(|| sender_check.summary.clone()),
-        )
-    } else {
-        None
-    };
+    let sender_check_badge = spoof.badge;
+    // 「未核验」对用户不是可行动的结论（很多服务商干脆不写校验头），因此只在
+    // 有明确结论时显示徽标：已验证 / 可疑 / 认证失败。
+    let trust_badge = sender_check_badge.map(|label| {
+        let color = match spoof.trust {
+            kitemail_mail_core::verify::SenderTrust::Pass => gpui_kit::hsla(0.38, 0.65, 0.36, 1.0),
+            kitemail_mail_core::verify::SenderTrust::Suspicious => {
+                gpui_kit::hsla(0.10, 0.85, 0.45, 1.0)
+            }
+            _ => p.danger,
+        };
+        (label, color)
+    });
+    let spoof_banner = spoof.banner;
     let detected_invite = if body_text.contains("BEGIN:VCALENDAR") {
         kitemail_mail_core::invite::parse(body_text)
     } else {
@@ -1481,6 +1468,8 @@ pub(crate) fn render_with_pane_top(
             card_attachments.hash(&mut hasher);
             app.demo_mode.hash(&mut hasher);
             app.prefs.read_receipt_policy.hash(&mut hasher);
+            // 仿冒警告横幅受开关控制（Suspicious 级别），切换后要重建文档。
+            app.prefs.show_spoof_banner.hash(&mut hasher);
             // 头像来源开关影响卡片头像，纳入键以在切换后重建文档。
             app.prefs.use_gravatar.hash(&mut hasher);
             app.prefs.sender_logos.hash(&mut hasher);
@@ -1551,6 +1540,21 @@ pub(crate) fn render_with_pane_top(
                         &tm.cc,
                         !is_collapsed,
                     );
+                    // 发件人仿冒警告：三处阅读器共用同一判定与显示模型。
+                    let spoof = app.spoof_warning(
+                        detail.account_id,
+                        &tm.sender,
+                        if is_current {
+                            detail.sender_check.as_ref()
+                        } else {
+                            None
+                        },
+                        if is_current {
+                            detail.auth_results.as_deref()
+                        } else {
+                            None
+                        },
+                    );
                     ThreadCardRenderInput {
                         message: tm,
                         is_current,
@@ -1560,11 +1564,7 @@ pub(crate) fn render_with_pane_top(
                         card_dark,
                         card_pending: is_current && body_pending,
                         eml_exporting: app.pending_eml_export == Some(tm.id),
-                        auth_results: if is_current {
-                            detail.auth_results.as_deref()
-                        } else {
-                            None
-                        },
+                        spoof,
                         unsubscribe_url: if is_current {
                             detail.unsubscribe_url.as_deref()
                         } else {
@@ -1765,6 +1765,21 @@ pub(crate) fn render_with_pane_top(
                         &tm.cc,
                         !is_collapsed,
                     );
+                    // 发件人仿冒警告：三处阅读器共用同一判定与显示模型。
+                    let spoof = app.spoof_warning(
+                        detail.account_id,
+                        &tm.sender,
+                        if is_anchor {
+                            detail.sender_check.as_ref()
+                        } else {
+                            None
+                        },
+                        if is_anchor {
+                            detail.auth_results.as_deref()
+                        } else {
+                            None
+                        },
+                    );
                     render_message_card(
                         detail.account_id,
                         tm.id,
@@ -1773,11 +1788,7 @@ pub(crate) fn render_with_pane_top(
                         &tm.sender,
                         &tm.recipients,
                         &tm.cc,
-                        if is_anchor {
-                            detail.auth_results.as_deref()
-                        } else {
-                            None
-                        },
+                        spoof,
                         receipt_card,
                         &tm.date_display,
                         tm.date_ts,
@@ -1835,6 +1846,13 @@ pub(crate) fn render_with_pane_top(
             &detail.cc,
             !is_collapsed,
         );
+        // 发件人仿冒警告：三处阅读器共用同一判定与显示模型。
+        let spoof = app.spoof_warning(
+            detail.account_id,
+            &detail.sender,
+            detail.sender_check.as_ref(),
+            detail.auth_results.as_deref(),
+        );
         vec![render_message_card(
             detail.account_id,
             detail.id,
@@ -1843,7 +1861,7 @@ pub(crate) fn render_with_pane_top(
             &detail.sender,
             &detail.recipients,
             &detail.cc,
-            detail.auth_results.as_deref(),
+            spoof,
             receipt_card,
             &detail.date_display,
             detail.date_ts,
