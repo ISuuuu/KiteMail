@@ -685,6 +685,32 @@ impl FilterRunReport {
     }
 }
 
+/// 审计第 8 项：任务来源，用于按流量计费网络下的分类放行。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskSource {
+    /// 后台自动触发：历史索引、正文预取、未主动请求的远程图片等。
+    Background,
+    /// 用户显式触发：手动同步、打开邮件正文、主动下载附件、发信等。
+    Explicit,
+}
+
+/// 审计第 8 项：判定某类任务在当前计费省流状态下是否允许执行。
+///
+/// - 总开关关闭（`metered_pref_on == false`）时行为与原来完全一致：全部放行。
+/// - 显式任务（用户主动发起）始终放行。
+/// - 后台任务仅在「开关开启且系统网络被判定为按流量计费」时屏蔽；
+///   计费状态未知（`Unknown` 归一化为非计费）时同样放行。
+pub fn background_task_allowed(
+    metered_pref_on: bool,
+    network_metered: bool,
+    source: TaskSource,
+) -> bool {
+    if !metered_pref_on || matches!(source, TaskSource::Explicit) {
+        return true;
+    }
+    !network_metered
+}
+
 /// Commands sent from the GPUI frontend to the mail worker.
 #[derive(Clone, Debug)]
 pub enum MailRequest {
@@ -1034,6 +1060,14 @@ pub enum MailRequest {
         send: bool,
         /// 由策略 `always` 自动触发（写进 MDN 的 `MDN-sent-automatically`）。
         automatic: bool,
+    },
+    /// 审计第 8 项：同步网络计费省流状态到 worker（内存标志，避免每个任务都查系统）。
+    ///
+    /// `metered` 已由前端归一化：总开关关闭或系统状态未知时为 `false`；
+    /// worker 收到后用 [`background_task_allowed`] 屏蔽后台历史索引批次。
+    SetMeteredNetwork {
+        pref_enabled: bool,
+        metered: bool,
     },
 }
 
@@ -1683,6 +1717,23 @@ pub fn format_reply_header(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_task_allowed_follows_pref_and_source() {
+        // 总开关关闭：无论网络与任务来源，行为与原来一致（全部放行）。
+        assert!(background_task_allowed(false, true, TaskSource::Background));
+        assert!(background_task_allowed(
+            false,
+            false,
+            TaskSource::Background
+        ));
+        assert!(background_task_allowed(false, true, TaskSource::Explicit));
+        // 总开关开启：显式任务始终放行，后台任务仅在非计费网络放行。
+        assert!(background_task_allowed(true, false, TaskSource::Background));
+        assert!(!background_task_allowed(true, true, TaskSource::Background));
+        assert!(background_task_allowed(true, true, TaskSource::Explicit));
+        assert!(background_task_allowed(true, false, TaskSource::Explicit));
+    }
 
     #[test]
     fn date_group_label_classifies_today_yesterday_week_and_older() {

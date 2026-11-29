@@ -563,6 +563,16 @@ async fn worker_loop(
             .await;
             continue;
         }
+        // 审计第 8 项：网络计费省流状态更新——写入 BackgroundTasks 内存标志后返回，
+        // 不进入任务分发（避免同一请求被误判为后台任务）。
+        if let MailRequest::SetMeteredNetwork {
+            pref_enabled,
+            metered,
+        } = req
+        {
+            background.set_metered_state(pref_enabled, metered);
+            continue;
+        }
         // 后台任务（历史索引 / 账号与文件夹同步）改派到独立任务执行，不占用
         // 本条交互队列：否则点开一封未缓存正文的邮件时，正文请求要排在整批
         // 索引或同步之后（表现为点击后很久才有反应）。
@@ -1325,8 +1335,31 @@ struct BackgroundTasks {
     sync_coord: Arc<std::sync::Mutex<FolderSyncCoordinator>>,
     /// 账号级同步防重入（审计第 6 项）：定时轮询与实时推送可能同时到达。
     account_syncs: Arc<std::sync::Mutex<AccountSyncDedupe>>,
+    /// 审计第 8 项：按流量计费省流状态（内存标志，由 `SetMeteredNetwork` 请求更新，
+    /// 避免每个后台任务都查询系统网络成本）。
+    metered_state: std::sync::Mutex<MeteredNetworkState>,
     data_dir: PathBuf,
     evt_tx: EventSender,
+}
+
+/// 审计第 8 项：计费省流状态的 worker 侧内存快照。
+#[derive(Clone, Copy, Debug, Default)]
+struct MeteredNetworkState {
+    /// 偏好「按流量计费连接省流」总开关（`metered_save_data`）。
+    pref_enabled: bool,
+    /// 系统网络是否被判定为按流量计费（未知状态由前端归一化为 `false`）。
+    network_metered: bool,
+}
+
+impl MeteredNetworkState {
+    /// 后台历史索引批次当前是否允许执行（显式同步等任务不受影响）。
+    fn backfill_allowed(self) -> bool {
+        crate::background_task_allowed(
+            self.pref_enabled,
+            self.network_metered,
+            crate::TaskSource::Background,
+        )
+    }
 }
 
 impl BackgroundTasks {
@@ -1338,8 +1371,17 @@ impl BackgroundTasks {
             cache: Arc::new(tokio::sync::Mutex::new(None)),
             sync_coord: Arc::new(std::sync::Mutex::new(FolderSyncCoordinator::default())),
             account_syncs: Arc::new(std::sync::Mutex::new(AccountSyncDedupe::default())),
+            metered_state: std::sync::Mutex::new(MeteredNetworkState::default()),
             data_dir,
             evt_tx,
+        }
+    }
+
+    /// 审计第 8 项：更新计费省流状态（`SetMeteredNetwork` 请求入口）。
+    fn set_metered_state(&self, pref_enabled: bool, network_metered: bool) {
+        if let Ok(mut state) = self.metered_state.lock() {
+            state.pref_enabled = pref_enabled;
+            state.network_metered = network_metered;
         }
     }
 
@@ -1421,6 +1463,18 @@ impl BackgroundTasks {
         let Some(job) = BackgroundJob::from_request(req) else {
             return false;
         };
+        // 审计第 8 项：计费网络省流时屏蔽后台历史索引批次（显式同步不受影响）。
+        // 被屏蔽的请求直接吞掉；恢复非计费后由前端续排新批次。
+        if matches!(job, BackgroundJob::Backfill) {
+            let allowed = self
+                .metered_state
+                .lock()
+                .map(|state| state.backfill_allowed())
+                .unwrap_or(true);
+            if !allowed {
+                return true;
+            }
+        }
         // 账号级防重入：自动同步（定时轮询 / 推送）在同一账号已有任务时合并掉。
         let account_sync = match &job {
             BackgroundJob::SyncAccount {
@@ -2346,6 +2400,10 @@ async fn handle_request(
         | MailRequest::SyncAccount { .. }
         | MailRequest::SyncFolder { .. }
         | MailRequest::SyncUnifiedView { .. } => {}
+
+        // 审计第 8 项：省流状态由 worker_loop 捕获并写入 BackgroundTasks，
+        // 不会到达这里；保留空分支以满足穷尽匹配。
+        MailRequest::SetMeteredNetwork { .. } => {}
 
         MailRequest::LoadUnifiedInbox {
             query,
