@@ -51,6 +51,7 @@ use kitemail_mail_core::{
 };
 
 use crate::compose_schedule::{self, LaterPreset};
+use crate::sound;
 use crate::theme;
 use crate::tray::{self, TrayCommand, TrayHandle};
 use crate::ui::attachment_drawer::{
@@ -2541,6 +2542,11 @@ impl HylkiApp {
         let mut latest_unread_preview: Option<(String, String)> = None;
 
         for evt in events {
+            // 发信提示音只在 worker 确认服务端已接收（`DraftSent`）后播放一次；
+            // 撤销、仅落盘排队与投递失败都不发声。
+            if is_delivery_confirmed(&evt) {
+                sound::play_send(self.prefs.send_sound_enabled);
+            }
             match evt {
                 WorkerEvent::AccountVerified { ok, message } => {
                     self.cfg_feedback = Some((ok, SharedString::from(message)));
@@ -4114,7 +4120,14 @@ impl HylkiApp {
                         account_label,
                         self.prefs.notification_show_content && !self.app_locked,
                     );
-                    tray.show_notification(&title, &body);
+                    // 提示音按通知批次播放一次：`total_new_unread` 已把本批多封
+                    // 新信合并成一条气泡，这里不再逐封触发。气泡恒要求系统静音，
+                    // 声音只由应用按随包音源播放（开关关闭时完全不出声）。
+                    let sound_plan = sound::new_mail_plan(self.prefs.notification_sound_enabled);
+                    tray.show_notification(&title, &body, sound_plan.balloon_silent);
+                    if sound_plan.play {
+                        sound::play_new_mail(&self.prefs.notification_sound);
+                    }
                 }
             }
         }
@@ -12487,6 +12500,12 @@ impl HylkiApp {
         }
     }
 
+    /// 设置页「试听」：解析当前音色后异步播放，与实际通知共用
+    /// [`sound::play`] 入口，可反复点击重听。不做任何偏好写入。
+    pub(crate) fn preview_notification_sound(&self) {
+        sound::preview(&self.prefs.notification_sound);
+    }
+
     /// 应用偏好变更并统一触发对应副作用与原子落盘。
     pub(crate) fn mutate_preferences(
         &mut self,
@@ -15606,6 +15625,17 @@ pub(crate) fn detect_new_unread(
     delta
 }
 
+/// 该事件是否为「worker 已确认服务端接收」的发信终态。
+///
+/// 只有 `DraftSent` 在服务端受理（`SendOutcome::Accepted`）后发出；撤销
+/// （`OutboxUndoResult`）、仅落盘排队（`OutboxEnqueued`）与投递失败
+/// （`OutboxDeliveryFailed` / `OutboxEnqueueFailed`）都不算。
+/// 已发副本保存失败（`SentCopySaveFailed`）虽同属一次成功投递，但它与
+/// `DraftSent` 前后紧邻，据此判定会重复播放，故不触发。
+fn is_delivery_confirmed(evt: &WorkerEvent) -> bool {
+    matches!(evt, WorkerEvent::DraftSent { .. })
+}
+
 /// 当当前浏览的具体文件夹原属于该账号、但新的远端文件夹列表不再包含它时返回 `true`。
 /// 通过校验旧列表归属，避免多账号场景下其他账号的 `FoldersLoaded` 误切当前视图。
 fn folder_selection_removed(
@@ -16467,6 +16497,43 @@ mod tests {
         assert_eq!(detect_new_unread(&mut baseline, 1, 8), 0);
         // 再次收到 1 封新邮件：基于最新基线 8 返回 1。
         assert_eq!(detect_new_unread(&mut baseline, 1, 9), 1);
+    }
+
+    /// 发信提示音只认 worker 确认投递成功这一终态：撤销、仅落盘排队、投递
+    /// 失败与已发副本保存失败都不发声（后者与成功事件紧邻，会重复响）。
+    #[test]
+    fn send_sound_fires_only_for_confirmed_delivery() {
+        assert!(is_delivery_confirmed(&WorkerEvent::DraftSent {
+            account_id: 1,
+            outbox_id: 2,
+            subject: "周报".to_string(),
+        }));
+        assert!(!is_delivery_confirmed(&WorkerEvent::OutboxEnqueued {
+            token: 1,
+            account_id: 1,
+            outbox_id: 2,
+            send_at: Some(0),
+            scheduled: false,
+        }));
+        assert!(!is_delivery_confirmed(&WorkerEvent::OutboxUndoResult {
+            token: 1,
+            account_id: 1,
+            outbox_id: 2,
+            result: Ok(UndoOutboxOutcome::NotFound),
+        }));
+        assert!(!is_delivery_confirmed(&WorkerEvent::OutboxDeliveryFailed {
+            account_id: 1,
+            outbox_id: 2,
+            status: kitemail_mail_core::OutboxStatus::Failed,
+            subject: "周报".to_string(),
+            message: "SMTP 拒绝".to_string(),
+        }));
+        assert!(!is_delivery_confirmed(&WorkerEvent::SentCopySaveFailed {
+            account_id: 1,
+            outbox_id: 2,
+            subject: "周报".to_string(),
+            message: "APPEND 失败".to_string(),
+        }));
     }
 
     /// 任务四：统一视图历史可用性只统计 `enabled && in_unified` 账号的 INBOX，

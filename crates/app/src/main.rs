@@ -14,6 +14,7 @@ mod autostart;
 mod compose_schedule;
 mod reader_thread_doc;
 mod single_instance;
+mod sound;
 mod theme;
 mod tray;
 mod ui;

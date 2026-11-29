@@ -120,6 +120,8 @@ mod win {
     const NIF_TIP: u32 = 0x0000_0004;
     const NIF_INFO: u32 = 0x0000_0010;
     const NIIF_INFO: u32 = 0x0000_0001;
+    /// 气泡静音：不让系统为托盘气球播放默认提示音（提示音由应用自己按开关播放）。
+    const NIIF_NOSOUND: u32 = 0x0000_0010;
 
     const MF_STRING: u32 = 0x0000_0000;
     const MF_SEPARATOR: u32 = 0x0000_0800;
@@ -339,7 +341,7 @@ mod win {
         tx: Sender<TrayCommand>,
         hicon: Hicon,
         taskbar_created_msg: u32,
-        pending_balloon: Arc<Mutex<Option<(String, String)>>>,
+        pending_balloon: Arc<Mutex<Option<(String, String, bool)>>>,
         pending_tooltip: Arc<Mutex<Option<String>>>,
         lock_enabled: Arc<AtomicBool>,
         tooltip: String,
@@ -368,10 +370,14 @@ mod win {
             Shell_NotifyIconW(NIM_MODIFY, &nid);
         }
 
-        unsafe fn show_balloon(&self, hwnd: Hwnd, title: &str, body: &str) {
+        unsafe fn show_balloon(&self, hwnd: Hwnd, title: &str, body: &str, silent: bool) {
             let mut nid = NotifyIconDataW::zeroed(hwnd);
             nid.u_flags = NIF_INFO;
-            nid.dw_info_flags = NIIF_INFO;
+            nid.dw_info_flags = if silent {
+                NIIF_INFO | NIIF_NOSOUND
+            } else {
+                NIIF_INFO
+            };
             write_wide_truncated(&mut nid.sz_info_title, title);
             write_wide_truncated(&mut nid.sz_info, body);
             Shell_NotifyIconW(NIM_MODIFY, &nid);
@@ -469,8 +475,8 @@ mod win {
                         .lock()
                         .ok()
                         .and_then(|mut guard| guard.take());
-                    if let Some((title, body)) = next {
-                        state.show_balloon(hwnd, &title, &body);
+                    if let Some((title, body, silent)) = next {
+                        state.show_balloon(hwnd, &title, &body, silent);
                     }
                     return 0;
                 }
@@ -576,7 +582,7 @@ mod win {
         rx: Mutex<Receiver<TrayCommand>>,
         tray_hwnd: Arc<AtomicUsize>,
         main_hwnd: AtomicUsize,
-        pending_balloon: Arc<Mutex<Option<(String, String)>>>,
+        pending_balloon: Arc<Mutex<Option<(String, String, bool)>>>,
         pending_tooltip: Arc<Mutex<Option<String>>>,
         lock_enabled: Arc<AtomicBool>,
         thread: Mutex<Option<JoinHandle<()>>>,
@@ -752,13 +758,16 @@ mod win {
         }
 
         /// 弹出 Windows 托盘气球通知（`NIF_INFO`）。
-        pub(crate) fn show_notification(&self, title: &str, body: &str) {
+        ///
+        /// `silent` 为真时附带 `NIIF_NOSOUND`：系统不为气泡发声，提示音只由
+        /// 应用按「新邮件提示音」开关播放，避免系统默认音绕过开关。
+        pub(crate) fn show_notification(&self, title: &str, body: &str, silent: bool) {
             let hwnd = self.tray_hwnd.load(Ordering::Acquire) as Hwnd;
             if hwnd.is_null() || hwnd as usize == SHUTDOWN_REQUESTED {
                 return;
             }
             if let Ok(mut guard) = self.pending_balloon.lock() {
-                *guard = Some((title.to_string(), body.to_string()));
+                *guard = Some((title.to_string(), body.to_string(), silent));
             }
             unsafe {
                 PostMessageW(hwnd, WM_TRAY_BALLOON, 0, 0);
@@ -862,7 +871,7 @@ mod stub {
         pub(crate) fn is_main_window_minimized(&self) -> bool {
             false
         }
-        pub(crate) fn show_notification(&self, _title: &str, _body: &str) {}
+        pub(crate) fn show_notification(&self, _title: &str, _body: &str, _silent: bool) {}
         pub(crate) fn set_tooltip(&self, _tooltip: String) {}
         pub(crate) fn set_lock_enabled(&self, _enabled: bool) {}
         pub(crate) fn drain_commands(&self) -> Vec<TrayCommand> {

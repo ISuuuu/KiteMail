@@ -522,6 +522,7 @@ fn render_general(
     let app4 = app_entity.clone();
     let app5 = app_entity.clone();
     let a_sound = app_entity.clone();
+    let a_preview = app_entity.clone();
 
     v_flex()
         .w_full()
@@ -647,7 +648,7 @@ fn render_general(
                     &app_entity,
                     "pref-notification-sound",
                     "新邮件提示音",
-                    Some("收到新邮件时随通知播放提示音（音频后端暂缺，先保存选择）"),
+                    Some("收到新邮件时播放随包提示音；同一批新信只响一次，多封合并不叠加"),
                     prefs.notification_sound_enabled,
                     !prefs.desktop_notifications,
                     is_hit(win, "pref-notification-sound"),
@@ -685,12 +686,19 @@ fn render_general(
                             },
                         ))
                         .child(
+                            // 试听与实际通知共用同一播放入口，可反复点击重听；
+                            // 不受「新邮件提示音」开关限制，便于开启前先选音色。
                             Button::new("btn-sound-preview")
                                 .outline()
                                 .compact()
                                 .icon(IconName::Play)
-                                .tooltip("试听（音频后端暂未接入）")
-                                .disabled(true),
+                                .tooltip("试听当前提示音（可重复点击）")
+                                .disabled(!prefs.desktop_notifications)
+                                .on_click(move |_, _, cx| {
+                                    a_preview.update(cx, |app, _| {
+                                        app.preview_notification_sound();
+                                    });
+                                }),
                         )
                         .into_any_element(),
                     !prefs.desktop_notifications,
@@ -701,7 +709,7 @@ fn render_general(
                     &app_entity,
                     "pref-send-sound",
                     "发送邮件提示音",
-                    Some("邮件发出时播放提示音（音频后端暂缺，先保存选择）"),
+                    Some("邮件经服务器确认发出后播放提示音；撤销、排队与失败不发声"),
                     prefs.send_sound_enabled,
                     false,
                     is_hit(win, "pref-send-sound"),
