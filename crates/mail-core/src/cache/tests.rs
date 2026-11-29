@@ -5229,3 +5229,106 @@ fn receipt_request_and_answer_survive_restart_without_being_marked_sent() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 审计第 20 项：自动收集开关的来源过滤决策（纯函数）。
+#[test]
+fn allowed_contact_origins_follow_auto_collect_switch() {
+    use ContactOrigin::*;
+    let all = [MailDerived, Manual, Imported, RemoteSynced];
+    // 开关开启：行为与原来一致，全部放行。
+    assert_eq!(allowed_contact_origins(true, &all), all);
+    // 开关关闭：只剔除邮件派生，手工 / 导入 / 已同步联系人保留。
+    assert_eq!(
+        allowed_contact_origins(false, &all),
+        vec![Manual, Imported, RemoteSynced]
+    );
+    // 空输入与部分输入都安全。
+    assert_eq!(
+        allowed_contact_origins(false, &[]),
+        Vec::<ContactOrigin>::new()
+    );
+    assert_eq!(
+        allowed_contact_origins(false, &[MailDerived, RemoteSynced]),
+        vec![RemoteSynced]
+    );
+}
+
+/// 审计第 20 项：单个联系人的可见性判定与来源归类（纯函数）。
+#[test]
+fn contact_visible_for_compose_filters_mail_derived_only() {
+    // 邮件派生（custom=false, remote=false）：开关关闭时不可见，开启时可见。
+    assert!(!contact_visible_for_compose(false, false, false));
+    assert!(contact_visible_for_compose(true, false, false));
+    // 手工 / 导入联系人：始终可见。
+    assert!(contact_visible_for_compose(false, true, false));
+    assert!(contact_visible_for_compose(true, true, false));
+    // CardDAV 远端同步联系人：始终可见。
+    assert!(contact_visible_for_compose(false, false, true));
+    assert!(contact_visible_for_compose(false, true, true));
+    // 来源归类：手工 + 导入同源（user_contacts），远端独立。
+    assert_eq!(
+        contact_origins(true, false),
+        vec![ContactOrigin::Manual, ContactOrigin::Imported]
+    );
+    assert_eq!(
+        contact_origins(false, true),
+        vec![ContactOrigin::RemoteSynced]
+    );
+    assert_eq!(
+        contact_origins(false, false),
+        vec![ContactOrigin::MailDerived]
+    );
+}
+
+/// 审计第 20 项：远端联系人缓存读写与来源隔离（global.db）。
+#[test]
+fn remote_contacts_roundtrip_and_source_isolation() {
+    use crate::cache::global_db::RemoteContactRow;
+    let dir = std::env::temp_dir().join(format!(
+        "kitemail-remote-contacts-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .elapsed()
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut store = CacheStore::open_for_data_dir(&dir).expect("open store");
+
+    let rows = vec![
+        RemoteContactRow {
+            remote_uid: "/remote.php/dav/addressbooks/u/contacts/1.vcf".into(),
+            display_name: "林晓明".into(),
+            email: "xm@example.com".into(),
+            phone: "+86 138 0000 0000".into(),
+        },
+        RemoteContactRow {
+            remote_uid: "/remote.php/dav/addressbooks/u/contacts/2.vcf".into(),
+            display_name: String::new(),
+            email: "bare@example.com".into(),
+            phone: String::new(),
+        },
+        // 无邮箱的名片行不入库。
+        RemoteContactRow {
+            remote_uid: "/remote.php/dav/addressbooks/u/contacts/3.vcf".into(),
+            display_name: "无邮箱".into(),
+            email: "not-an-email".into(),
+            phone: String::new(),
+        },
+    ];
+    let stored = store.replace_remote_contacts(7, &rows).expect("replace");
+    assert_eq!(stored, 2);
+    store.replace_remote_contacts(9, &rows).expect("replace 9");
+
+    // 只读启用的来源；停用 / 删除后查询不再纳入。
+    let enabled = store.global.list_remote_contacts(&[7]).expect("list");
+    assert_eq!(enabled.len(), 2);
+    assert_eq!(enabled[0].email, "xm@example.com");
+    assert_eq!(enabled[0].display_name, "林晓明");
+
+    store.delete_remote_contacts_for_source(7).expect("delete");
+    assert_eq!(store.global.list_remote_contacts(&[7]).unwrap(), Vec::new());
+    assert_eq!(store.global.list_remote_contacts(&[9]).unwrap().len(), 2);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

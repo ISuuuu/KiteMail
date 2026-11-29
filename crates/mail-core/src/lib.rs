@@ -6,6 +6,7 @@ pub mod at_rest;
 pub mod auto_empty;
 pub mod avatar;
 pub mod cache;
+pub mod carddav;
 pub mod cloud_nextcloud;
 pub mod config;
 pub mod contacts_io;
@@ -934,6 +935,10 @@ pub enum MailRequest {
         query: String,
         offset: usize,
         limit: usize,
+        /// 审计第 20 项：自动收集开关状态。`false` 时邮件派生候选不出现在
+        /// 结果里（手工 / 导入 / 已同步的 CardDAV 联系人始终保留）；
+        /// 联系人页统计请求传 `true` 保持原口径。
+        auto_collect: bool,
     },
     /// Fetch the next batch of older messages from the remote server for `folder_id`
     /// (`0` = all inbox folders across configured accounts).

@@ -1009,6 +1009,7 @@ pub(crate) fn render_contacts_sources(
     };
     let hl = win.highlighted_row_id;
 
+    let app_entity_for_switch = app_entity.clone();
     let collect_group = setting_group(
         "自动收集",
         None,
@@ -1016,13 +1017,28 @@ pub(crate) fn render_contacts_sources(
         vec![setting_row(
             "pref-contacts-auto-collect",
             "自动收集发件人与收件人",
-            Some("从已同步与已发送邮件中自动聚合联系人到自动补全列表"),
-            pref_switch(
+            Some("开启时从邮件往来自动聚合联系人进入写信补全；关闭时补全只用手工、导入与 CardDAV 已同步联系人"),
+            bool_switch(
                 "sw-contacts-auto-collect",
                 prefs.contacts_auto_collect_senders,
                 demo_mode,
-                app_entity.clone(),
-                |p, v| p.contacts_auto_collect_senders = v,
+                move |val, _, cx| {
+                    app_entity_for_switch.update(cx, |app, cx| {
+                        app.prefs.contacts_auto_collect_senders = val;
+                        let _ = config::save_preferences_in(&config::data_dir(), &app.prefs);
+                        // 审计第 20 项：开关切换后立刻刷新补全候选缓存
+                        //（worker 查询按新开关口径回发，事件侧同步过滤写信副本）。
+                        if let Some(ref w) = app.worker {
+                            w.send(MailRequest::ListKnownContacts {
+                                query: String::new(),
+                                offset: 0,
+                                limit: 500,
+                                auto_collect: val,
+                            });
+                        }
+                        cx.notify();
+                    });
+                },
             ),
             demo_mode,
             hl == Some("pref-contacts-auto-collect"),
@@ -1038,6 +1054,8 @@ pub(crate) fn render_contacts_sources(
         for (idx, src) in prefs.contact_sources.iter().enumerate() {
             let app_tog = app_entity.clone();
             let app_del = app_entity.clone();
+            let src_for_test = src.clone();
+            let src_for_sync = src.clone();
             let id = src.id;
             let sub = format!("{} · {} ({})", src.provider, src.server_url, src.username);
             rows.push(
@@ -1076,6 +1094,30 @@ pub(crate) fn render_contacts_sources(
                             .flex_shrink_0()
                             .items_center()
                             .child(
+                                Button::new(("cs-test", idx))
+                                    .ghost()
+                                    .compact()
+                                    .disabled(demo_mode || win.cs_busy)
+                                    .label("测试连接")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.run_carddav_connection_test(
+                                            src_for_test.clone(),
+                                            None,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new(("cs-sync", idx))
+                                    .ghost()
+                                    .compact()
+                                    .disabled(demo_mode || win.cs_busy)
+                                    .label("立即同步")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.run_carddav_sync(src_for_sync.clone(), None, cx);
+                                    })),
+                            )
+                            .child(
                                 Switch::new(("cs-sw", idx))
                                     .checked(src.enabled)
                                     .disabled(demo_mode)
@@ -1110,6 +1152,11 @@ pub(crate) fn render_contacts_sources(
                                                 &config::data_dir(),
                                                 &app.prefs,
                                             );
+                                            // 密码只存系统凭据管理器，删除来源时同步清除；
+                                            // 该来源的远端联系人缓存一并移除（其他来源与
+                                            // 手工 / 导入联系人都保留）。
+                                            let _ = secrets::delete_carddav_secret(id);
+                                            let _ = kitemail_mail_core::carddav::delete_source_local_cache(id, &config::data_dir());
                                             cx.notify();
                                         });
                                     })),
@@ -1172,57 +1219,72 @@ pub(crate) fn render_contacts_sources(
                             .flex_1()
                             .child(Input::new(&win.cs_user_input).cleanable(true)),
                     )
-                    .child(
-                        Button::new("cs-add-btn")
-                            .primary()
-                            .compact()
-                            .disabled(demo_mode)
-                            .icon(IconName::Plus)
-                            .label("添加源")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                let name = this.cs_name_input.read(cx).value().trim().to_string();
-                                let url = this.cs_url_input.read(cx).value().trim().to_string();
-                                if name.is_empty() || url.is_empty() {
-                                    this.cs_feedback =
-                                        Some((false, "请填写通讯录名称与 CardDAV 地址".into()));
-                                    cx.notify();
-                                    return;
-                                }
-                                let user = this.cs_user_input.read(cx).value().trim().to_string();
-                                let provider = this.cs_provider.clone();
-                                app_add.update(cx, |app, cx| {
-                                    let next_id = app
-                                        .prefs
-                                        .contact_sources
-                                        .iter()
-                                        .map(|s| s.id)
-                                        .max()
-                                        .unwrap_or(0)
-                                        + 1;
-                                    app.prefs.contact_sources.push(ContactSourceEntry {
-                                        id: next_id,
-                                        provider,
-                                        name,
-                                        server_url: url,
-                                        username: user,
-                                        enabled: true,
-                                    });
-                                    let _ = config::save_preferences_in(
-                                        &config::data_dir(),
-                                        &app.prefs,
-                                    );
-                                    cx.notify();
-                                });
-                                this.cs_name_input
-                                    .update(cx, |s, cx| s.set_value("", window, cx));
-                                this.cs_url_input
-                                    .update(cx, |s, cx| s.set_value("", window, cx));
-                                this.cs_user_input
-                                    .update(cx, |s, cx| s.set_value("", window, cx));
+                    .child(div().flex_1().child(Input::new(&win.cs_password_input))),
+            )
+            .child(
+                h_flex().w_full().gap_2().items_center().child(
+                    Button::new("cs-add-btn")
+                        .primary()
+                        .compact()
+                        .disabled(demo_mode || win.cs_busy)
+                        .icon(IconName::Plus)
+                        .label("添加源")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let name = this.cs_name_input.read(cx).value().trim().to_string();
+                            let url = this.cs_url_input.read(cx).value().trim().to_string();
+                            if name.is_empty() || url.is_empty() {
+                                this.cs_feedback =
+                                    Some((false, "请填写通讯录名称与 CardDAV 地址".into()));
+                                cx.notify();
+                                return;
+                            }
+                            let user = this.cs_user_input.read(cx).value().trim().to_string();
+                            let password =
+                                this.cs_password_input.read(cx).value().trim().to_string();
+                            let provider = this.cs_provider.clone();
+                            let mut new_source = None;
+                            app_add.update(cx, |app, cx| {
+                                let next_id = app
+                                    .prefs
+                                    .contact_sources
+                                    .iter()
+                                    .map(|s| s.id)
+                                    .max()
+                                    .unwrap_or(0)
+                                    + 1;
+                                let source = ContactSourceEntry {
+                                    id: next_id,
+                                    provider,
+                                    name,
+                                    server_url: url,
+                                    username: user,
+                                    enabled: true,
+                                };
+                                new_source = Some(source.clone());
+                                app.prefs.contact_sources.push(source);
+                                let _ =
+                                    config::save_preferences_in(&config::data_dir(), &app.prefs);
+                                cx.notify();
+                            });
+                            this.cs_name_input
+                                .update(cx, |s, cx| s.set_value("", window, cx));
+                            this.cs_url_input
+                                .update(cx, |s, cx| s.set_value("", window, cx));
+                            this.cs_user_input
+                                .update(cx, |s, cx| s.set_value("", window, cx));
+                            this.cs_password_input
+                                .update(cx, |s, cx| s.set_value("", window, cx));
+                            // 审计第 20 项：添加后立即验证凭据并发现地址簿
+                            //（带密码时先写入凭据管理器），结果异步回显。
+                            if let Some(source) = new_source {
+                                let secret = (!password.is_empty()).then_some(password);
+                                this.run_carddav_connection_test(source, secret, cx);
+                            } else {
                                 this.cs_feedback = Some((true, "已保存 CardDAV 通讯录源".into()));
                                 cx.notify();
-                            })),
-                    ),
+                            }
+                        })),
+                ),
             )
             .into_any_element(),
     );
