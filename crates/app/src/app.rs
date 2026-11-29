@@ -1313,6 +1313,8 @@ impl HylkiApp {
         .detach();
 
         let data_dir = config::data_dir();
+        // 头像来源开关先交给渲染层，避免首帧按「全部关闭」的默认值解析。
+        crate::ui::avatar::set_source_prefs(prefs.use_gravatar, prefs.sender_logos);
         let existing_accounts = if demo_mode {
             Vec::new()
         } else {
@@ -12121,6 +12123,14 @@ impl HylkiApp {
                     keep_days: self.prefs.keep_downloads_days,
                 });
             }
+        }
+        if self.prefs.use_gravatar != prev.use_gravatar
+            || self.prefs.sender_logos != prev.sender_logos
+        {
+            // 头像来源按新开关重新分层：丢弃旧结论与队列去重，阅读器 / 列表 / HTML 卡片
+            // 下一帧统一按新的层级解析。
+            crate::ui::avatar::set_source_prefs(self.prefs.use_gravatar, self.prefs.sender_logos);
+            self.bump_selected_detail_rev();
         }
         cx.notify();
     }

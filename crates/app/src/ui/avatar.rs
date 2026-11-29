@@ -116,27 +116,125 @@ fn sender_avatar_cache() -> &'static Mutex<HashMap<(PathBuf, String), CachedSend
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// 解析发送者缓存头像（BIMI / Gravatar），使用短 TTL 内存缓存避免每次重绘做磁盘 stat / 读取和重复构建 Image。
-fn cached_sender_avatar_image(email: &str) -> Option<Arc<Image>> {
-    let data_dir = config::data_dir();
-    let key = (data_dir.clone(), email.to_ascii_lowercase());
-    let now = Instant::now();
+/// 当前生效的两个远程头像来源开关：启动与偏好变更时由 `HylkiApp` 写入，
+/// 渲染路径只读，避免每次重绘都读一遍偏好文件。
+fn source_prefs_cell() -> &'static Mutex<Option<kitemail_mail_core::avatar::AvatarSourcePrefs>> {
+    static CELL: OnceLock<Mutex<Option<kitemail_mail_core::avatar::AvatarSourcePrefs>>> =
+        OnceLock::new();
+    CELL.get_or_init(|| Mutex::new(None))
+}
 
-    if let Ok(cache) = sender_avatar_cache().lock() {
-        if let Some(entry) = cache.get(&key) {
-            if now.duration_since(entry.checked_at) < SENDER_AVATAR_CACHE_TTL {
-                return entry.image.clone();
-            }
+/// 写入 `use_gravatar` / `sender_logos` 开关，并丢弃按旧策略得出的解析结果。
+pub(crate) fn set_source_prefs(use_gravatar: bool, sender_logos: bool) {
+    let prefs = kitemail_mail_core::avatar::AvatarSourcePrefs::new(use_gravatar, sender_logos);
+    let changed = match source_prefs_cell().lock() {
+        Ok(mut cell) => {
+            let changed = *cell != Some(prefs);
+            *cell = Some(prefs);
+            changed
+        }
+        Err(_) => false,
+    };
+    if changed {
+        // 「无图」结论与队列去重都按旧开关得出，切换后重新判定。
+        if let Ok(mut cache) = sender_avatar_cache().lock() {
+            cache.clear();
+        }
+        if let Ok(mut seen) = avatar_fetch_seen().lock() {
+            seen.clear();
         }
     }
+}
 
+fn source_prefs() -> kitemail_mail_core::avatar::AvatarSourcePrefs {
+    if let Ok(cell) = source_prefs_cell().lock() {
+        if let Some(prefs) = *cell {
+            return prefs;
+        }
+    }
+    // 尚未写入（例如演示模式先渲染）：读一次磁盘偏好兜底并记住。
+    let prefs = config::load_preferences_in(&config::data_dir()).unwrap_or_default();
     let resolved =
-        kitemail_mail_core::avatar::cached_avatar_path(&data_dir, email).and_then(|cached_path| {
-            let format = image_format_for_path(&cached_path)?;
-            let bytes = std::fs::read(&cached_path).ok()?;
-            Some(Arc::new(Image::from_bytes(format, bytes)))
-        });
+        kitemail_mail_core::avatar::AvatarSourcePrefs::new(prefs.use_gravatar, prefs.sender_logos);
+    if let Ok(mut cell) = source_prefs_cell().lock() {
+        *cell = Some(resolved);
+    }
+    resolved
+}
 
+/// 后台头像抓取队列的去重集合：键为「来源 + 地址或域」，同一目标只排一次。
+fn avatar_fetch_seen() -> &'static Mutex<std::collections::HashSet<String>> {
+    static SEEN: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    SEEN.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+type AvatarFetchJob = (kitemail_mail_core::avatar::AvatarSource, String);
+type AvatarFetchSender = std::sync::mpsc::Sender<AvatarFetchJob>;
+
+/// 后台抓取线程的发送端（首次排队时创建，线程常驻并按需串行抓取）。
+fn avatar_fetch_sender() -> &'static Mutex<Option<AvatarFetchSender>> {
+    static TX: OnceLock<Mutex<Option<AvatarFetchSender>>> = OnceLock::new();
+    TX.get_or_init(|| Mutex::new(None))
+}
+
+fn spawn_avatar_fetch_worker() -> Option<AvatarFetchSender> {
+    use kitemail_mail_core::avatar::AvatarSource;
+
+    let (tx, rx) = std::sync::mpsc::channel::<AvatarFetchJob>();
+    std::thread::Builder::new()
+        .name("kitemail-avatar-fetch".to_string())
+        .spawn(move || {
+            while let Ok((source, email)) = rx.recv() {
+                let data_dir = config::data_dir();
+                // 失败不重排：去重集合仍含该键，本轮会话不再重复请求。
+                match source {
+                    AvatarSource::SenderLogo => {
+                        let _ = kitemail_mail_core::avatar::fetch_and_cache_logo(&data_dir, &email);
+                    }
+                    AvatarSource::Gravatar => {
+                        let _ = kitemail_mail_core::avatar::fetch_and_cache_gravatar(
+                            &data_dir, &email, 160,
+                        );
+                    }
+                    AvatarSource::ContactPhoto | AvatarSource::BuiltinBrand => {}
+                }
+            }
+        })
+        .ok()?;
+    Some(tx)
+}
+
+/// 把一次远程头像抓取排进后台队列（调用前已由来源层级确认开关打开）。
+fn enqueue_avatar_fetch(source: kitemail_mail_core::avatar::AvatarSource, email: &str) {
+    let Some(key) = kitemail_mail_core::avatar::avatar_cache_key(source, email) else {
+        return;
+    };
+    match avatar_fetch_seen().lock() {
+        Ok(mut seen) => {
+            if !seen.insert(key) {
+                return;
+            }
+        }
+        Err(_) => return,
+    }
+    let Ok(mut slot) = avatar_fetch_sender().lock() else {
+        return;
+    };
+    if slot.is_none() {
+        *slot = spawn_avatar_fetch_worker();
+    }
+    if let Some(tx) = slot.as_ref() {
+        let _ = tx.send((source, email.trim().to_string()));
+    }
+}
+
+fn sender_avatar_cached(cache_key: &(PathBuf, String), now: Instant) -> Option<Option<Arc<Image>>> {
+    let cache = sender_avatar_cache().lock().ok()?;
+    let entry = cache.get(cache_key)?;
+    (now.duration_since(entry.checked_at) < SENDER_AVATAR_CACHE_TTL).then(|| entry.image.clone())
+}
+
+fn store_sender_avatar(cache_key: (PathBuf, String), now: Instant, image: Option<Arc<Image>>) {
     if let Ok(mut cache) = sender_avatar_cache().lock() {
         if cache.len() >= SENDER_AVATAR_CACHE_MAX_ENTRIES {
             cache.retain(|_, v| now.duration_since(v.checked_at) < SENDER_AVATAR_CACHE_TTL);
@@ -145,15 +243,61 @@ fn cached_sender_avatar_image(email: &str) -> Option<Arc<Image>> {
             }
         }
         cache.insert(
-            key,
+            cache_key,
             CachedSenderAvatar {
                 checked_at: now,
-                image: resolved.clone(),
+                image,
             },
         );
     }
+}
 
-    resolved
+/// 按「来源分层」解析发送者缓存头像：公司徽标与 Gravatar 各自受开关控制，
+/// 关闭的来源既不读缓存也不排队抓取；使用短 TTL 内存缓存避免每次重绘读盘。
+fn cached_sender_avatar_image(email: &str) -> Option<Arc<Image>> {
+    let data_dir = config::data_dir();
+    let now = Instant::now();
+    let ladder = kitemail_mail_core::avatar::avatar_source_ladder(source_prefs(), email);
+
+    for source in ladder.into_iter().filter(|s| s.is_remote()) {
+        let Some(key) = kitemail_mail_core::avatar::avatar_cache_key(source, email) else {
+            continue;
+        };
+        let cache_key = (data_dir.clone(), key);
+        if let Some(hit) = sender_avatar_cached(&cache_key, now) {
+            if hit.is_some() {
+                return hit;
+            }
+            continue;
+        }
+        let resolved = kitemail_mail_core::avatar::cached_source_path(&data_dir, email, source)
+            .and_then(|path| {
+                let bytes = std::fs::read(&path).ok()?;
+                let format = image_format_for_bytes(&bytes)?;
+                Some(Arc::new(Image::from_bytes(format, bytes)))
+            });
+        if resolved.is_none() {
+            // 开关打开才排队；内置占位与本地联系人照片不经过这里。
+            enqueue_avatar_fetch(source, email);
+        }
+        store_sender_avatar(cache_key, now, resolved.clone());
+        if resolved.is_some() {
+            return resolved;
+        }
+    }
+    None
+}
+
+/// 缓存图片按魔数取格式（缓存文件名统一为 `.img`，不能靠扩展名判断）。
+fn image_format_for_bytes(bytes: &[u8]) -> Option<ImageFormat> {
+    match kitemail_mail_core::avatar::raster_mime(bytes)? {
+        "image/png" => Some(ImageFormat::Png),
+        "image/jpeg" => Some(ImageFormat::Jpeg),
+        "image/webp" => Some(ImageFormat::Webp),
+        "image/gif" => Some(ImageFormat::Gif),
+        // GPUI 无 BMP 解码，交给占位兜底。
+        _ => None,
+    }
 }
 
 fn image_format_for_path(path: &Path) -> Option<ImageFormat> {
@@ -325,31 +469,89 @@ pub fn sender_initials(name: &str) -> String {
     }
 }
 
-/// 返回发件人头像的展示字符与背景十六进制颜色（与 [`avatar`] 规则一致，供 HTML 会话卡片复用）。
-pub(crate) fn avatar_badge_spec(name: &str, email: &str) -> (String, &'static str) {
+/// HTML 会话卡片的头像展示数据（与原生 [`avatar`] 共用同一套来源层级）。
+pub(crate) struct AvatarBadgeSpec {
+    /// 图片不可用时显示的占位文字（首字母或内置品牌短名）。
+    pub text: String,
+    /// 占位背景色（十六进制）。
+    pub color: &'static str,
+    /// 缓存命中的头像图片 data URI（原生阅读器与卡片用同一份缓存）。
+    pub image_uri: Option<String>,
+}
+
+/// 按「来源分层」得出 HTML 卡片的头像：内置品牌占位 → 公司徽标缓存 → Gravatar 缓存，
+/// 远程来源关闭时不读其缓存也不排队抓取，最后回退到首字母占位。
+pub(crate) fn avatar_badge_spec(name: &str, email: &str) -> AvatarBadgeSpec {
+    use kitemail_mail_core::avatar::AvatarSource;
+
     let trimmed_email = email.trim();
-    if !trimmed_email.is_empty() {
-        if let Some(brand) = kitemail_mail_core::avatar::lookup_builtin_brand(trimmed_email) {
-            return (brand.short.to_string(), brand.color);
-        }
-    }
-    let initials = sender_initials(name);
     let color_key = if trimmed_email.is_empty() {
         name
     } else {
         trimmed_email
     };
-    let bg = AVATAR_COLORS[(fnv1a(color_key) % AVATAR_COLORS.len() as u32) as usize];
-    (initials, bg)
+    let mut spec = AvatarBadgeSpec {
+        text: sender_initials(name),
+        color: AVATAR_COLORS[(fnv1a(color_key) % AVATAR_COLORS.len() as u32) as usize],
+        image_uri: None,
+    };
+    if trimmed_email.is_empty() {
+        return spec;
+    }
+    for source in kitemail_mail_core::avatar::avatar_source_ladder(source_prefs(), trimmed_email) {
+        match source {
+            AvatarSource::ContactPhoto => {}
+            AvatarSource::BuiltinBrand => {
+                if let Some(brand) = kitemail_mail_core::avatar::lookup_builtin_brand(trimmed_email)
+                {
+                    spec.text = brand.short.to_string();
+                    spec.color = brand.color;
+                    return spec;
+                }
+            }
+            AvatarSource::SenderLogo | AvatarSource::Gravatar => {
+                let data_dir = config::data_dir();
+                if let Some(path) =
+                    kitemail_mail_core::avatar::cached_source_path(&data_dir, trimmed_email, source)
+                {
+                    if let Some(uri) = std::fs::read(&path)
+                        .ok()
+                        .as_deref()
+                        .and_then(kitemail_mail_core::avatar::raster_data_uri)
+                    {
+                        spec.image_uri = Some(uri);
+                        return spec;
+                    }
+                }
+                enqueue_avatar_fetch(source, trimmed_email);
+            }
+        }
+    }
+    spec
 }
 
 /// 圆形头像：`size` x `size`（如 36.0 列表 / 34.0 阅读卡片）。
 ///
-/// 优先检查本地缓存的品牌 Logo / Gravatar 图片，其次匹配内置常见品牌图标，
-/// 未命中则回退到发件人双字母彩色头像。
+/// 层级与 [`avatar_badge_spec`] 一致：内置品牌占位 → 公司徽标缓存 → Gravatar 缓存，
+/// 两个远程来源各自的开关关闭时一律跳过；远程都没命中则回退到发件人双字母彩色头像。
 pub fn avatar(name: &str, email: &str, size: f32) -> Div {
     let trimmed_email = email.trim();
     if !trimmed_email.is_empty() {
+        if let Some(brand) = kitemail_mail_core::avatar::lookup_builtin_brand(trimmed_email) {
+            let bg = parse_hex_color(brand.color).unwrap_or_else(|| avatar_bg_color(trimmed_email));
+            return div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .rounded_full()
+                .size(px(size))
+                .bg(bg)
+                .text_color(white())
+                .text_size(px(size * AVATAR_TEXT_SCALE))
+                .font_weight(FontWeight::BOLD)
+                .child(SharedString::from(brand.short));
+        }
         if let Some(image) = cached_sender_avatar_image(trimmed_email) {
             return div()
                 .flex()
@@ -365,21 +567,6 @@ pub fn avatar(name: &str, email: &str, size: f32) -> Div {
                         .rounded_full()
                         .object_fit(ObjectFit::Cover),
                 );
-        }
-        if let Some(brand) = kitemail_mail_core::avatar::lookup_builtin_brand(trimmed_email) {
-            let bg = parse_hex_color(brand.color).unwrap_or_else(|| avatar_bg_color(trimmed_email));
-            return div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .flex_shrink_0()
-                .rounded_full()
-                .size(px(size))
-                .bg(bg)
-                .text_color(white())
-                .text_size(px(size * AVATAR_TEXT_SCALE))
-                .font_weight(FontWeight::BOLD)
-                .child(SharedString::from(brand.short));
         }
     }
 

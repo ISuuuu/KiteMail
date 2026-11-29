@@ -1467,6 +1467,9 @@ pub(crate) fn render_with_pane_top(
             card_attachments.hash(&mut hasher);
             app.demo_mode.hash(&mut hasher);
             app.prefs.read_receipt_policy.hash(&mut hasher);
+            // 头像来源开关影响卡片头像，纳入键以在切换后重建文档。
+            app.prefs.use_gravatar.hash(&mut hasher);
+            app.prefs.sender_logos.hash(&mut hasher);
             body_pending.hash(&mut hasher);
             for tm in &detail.thread_messages {
                 tm.id.hash(&mut hasher);

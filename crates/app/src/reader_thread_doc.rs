@@ -201,7 +201,8 @@ padding:20px;margin-bottom:12px;box-shadow:0 1px 2px rgba(0,0,0,0.04);}}\
 .km-card.km-folded{{background:var(--km-raised);padding:12px 20px;}}\
 .km-hdr{{display:flex;align-items:center;gap:8px;cursor:pointer;user-select:none;min-width:0;}}\
 .km-ava{{width:34px;height:34px;border-radius:50%;flex:none;display:flex;align-items:center;\
-justify-content:center;color:#fff;font-weight:700;font-size:14.28px;}}\
+justify-content:center;color:#fff;font-weight:700;font-size:14.28px;overflow:hidden;}}\
+.km-ava img{{width:100%;height:100%;border-radius:50%;object-fit:cover;}}\
 .km-card.km-folded .km-ava{{width:28px;height:28px;font-size:11.76px;}}\
 .km-sender-col{{min-width:0;display:flex;flex-direction:column;flex:0 1 auto;}}\
 .km-card.km-folded .km-sender-col{{flex-direction:row;align-items:center;gap:8px;flex:1;}}\
@@ -294,7 +295,7 @@ pub(crate) fn build_thread_document(ctx: &ThreadDocContext<'_>) -> (Vec<u8>, boo
         } else {
             sender_name
         };
-        let (avatar_text, avatar_bg) = avatar_badge_spec(&display_name, &sender_email);
+        let avatar = avatar_badge_spec(&display_name, &sender_email);
         let snippet = first_snippet_line(&tm.body_text);
         let sender_check = check_sender_summary(&tm.sender, card.auth_results);
         let trust_badge = match sender_check.trust {
@@ -419,10 +420,15 @@ pub(crate) fn build_thread_document(ctx: &ThreadDocContext<'_>) -> (Vec<u8>, boo
         );
 
         // Header
+        let avatar_html = match avatar.image_uri.as_deref() {
+            Some(uri) => format!("<img src=\"{}\" alt=\"\" />", escape_html(uri)),
+            None => escape_html(&avatar.text),
+        };
         let _ = write!(
             cards_html,
-            "<div class=\"km-hdr\"><div class=\"km-ava\" style=\"background:{avatar_bg}\">{}</div><div class=\"km-sender-col\"><div class=\"km-name\">{}</div>",
-            escape_html(&avatar_text),
+            "<div class=\"km-hdr\"><div class=\"km-ava\" style=\"background:{}\">{}</div><div class=\"km-sender-col\"><div class=\"km-name\">{}</div>",
+            avatar.color,
+            avatar_html,
             escape_html(&display_name),
         );
         if !sender_email.is_empty() {
