@@ -21,6 +21,7 @@ pub mod jmap;
 pub mod link_clean;
 pub mod local;
 pub mod markup;
+pub mod mcp;
 pub mod merge;
 pub mod mime;
 pub mod oauth;

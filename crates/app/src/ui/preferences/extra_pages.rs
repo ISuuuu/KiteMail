@@ -145,6 +145,22 @@ fn pref_switch(
     })
 }
 
+/// MCP 专用开关：走 `mutate_preferences` 统一入口，使能力 / 启用 / 路径变更
+/// 立即同步到本地命名管道服务（审计第 21 项）。
+fn mcp_pref_switch(
+    id: &'static str,
+    checked: bool,
+    disabled: bool,
+    app_entity: Entity<HylkiApp>,
+    mutate: impl Fn(&mut AppPreferences, bool) + 'static,
+) -> AnyElement {
+    bool_switch(id, checked, disabled, move |val, _, cx| {
+        app_entity.update(cx, |app, cx| {
+            app.mutate_preferences(cx, |p| mutate(p, val));
+        });
+    })
+}
+
 // ===========================================================================
 // 1. OpenPGP 密钥
 // ===========================================================================
@@ -2509,23 +2525,52 @@ pub(crate) fn render_mcp(
     p: &HylkiPalette,
     cx: &mut Context<SettingsWindow>,
 ) -> AnyElement {
-    let (prefs, demo_mode) = {
+    let (prefs, demo_mode, app_locked_now) = {
         let app = app_entity.read(cx);
-        (app.prefs.clone(), app.demo_mode)
+        (app.prefs.clone(), app.demo_mode, app.app_locked)
     };
     let hl = win.highlighted_row_id;
     let app_save = app_entity.clone();
 
+    // 审计第 21 项：运行状态回显（监听中 / 已停止 + 活动连接数 + 启动错误）。
+    let mcp_status = app_entity.read(cx).mcp.as_ref().map(|srv| srv.status());
+    let (status_text, status_ok) = match &mcp_status {
+        Some(s) if s.listening => (
+            format!("监听中 · 活动连接 {} · {}", s.active_connections, s.path),
+            true,
+        ),
+        Some(s) => match &s.last_error {
+            Some(err) => (format!("已停止 · {err}"), false),
+            None => ("已停止".to_string(), false),
+        },
+        None if prefs.mcp_enabled && !demo_mode => (
+            "已停止 · 启动失败，请更换 MCP 管道路径后重试".to_string(),
+            false,
+        ),
+        None => ("未启用".to_string(), false),
+    };
+    let mut status_line_text =
+        format!("运行状态：{status_text} · 协议：JSON Lines（每行一个 JSON 请求-响应）");
+    if app_locked_now {
+        status_line_text.push_str(" · 应用已锁定：所有请求将被拒绝");
+    }
+    let status_row = div()
+        .px_4()
+        .py_2()
+        .text_xs()
+        .text_color(if status_ok { p.text } else { p.text_muted })
+        .child(SharedString::from(status_line_text));
+
     let server_group = setting_group(
         "MCP 服务",
-        Some("允许外部 AI 助手通过 MCP (Model Context Protocol) 按权限访问本地邮件（Windows 命名管道监听待后台服务端接入）"),
+        Some("外部 AI 助手通过当前用户命名管道访问本地邮件；默认路径 \\\\.\\pipe\\kitemail-mcp，仅当前用户可连接；每次请求现场校验能力、账号范围与锁屏状态"),
         CARD_MAX_WIDTH,
         vec![
             setting_row(
                 "pref-mcp-enabled",
                 "启用本地 MCP Server",
-                Some("开启后将按下方工具权限暴露只读/草稿能力"),
-                pref_switch(
+                Some("开启后启动当前用户命名管道监听；禁用或退出时立即停止并清理连接"),
+                mcp_pref_switch(
                     "sw-mcp-enabled",
                     prefs.mcp_enabled,
                     demo_mode,
@@ -2536,6 +2581,7 @@ pub(crate) fn render_mcp(
                 hl == Some("pref-mcp-enabled"),
                 p,
             ),
+            status_row.into_any_element(),
             h_flex()
                 .w_full()
                 .px_4()
@@ -2556,19 +2602,18 @@ pub(crate) fn render_mcp(
                                 .value()
                                 .trim()
                                 .to_string();
+                            let normalized =
+                                kitemail_mail_core::mcp::normalize_pipe_path(&path);
                             app_save.update(cx, |app, cx| {
-                                app.prefs.mcp_socket_path = if path.is_empty() {
-                                    r"\\.\pipe\hylki-mcp".to_string()
-                                } else {
-                                    path
-                                };
-                                let _ = config::save_preferences_in(
-                                    &config::data_dir(),
-                                    &app.prefs,
-                                );
-                                cx.notify();
+                                let normalized = normalized.clone();
+                                app.mutate_preferences(cx, move |p| {
+                                    p.mcp_socket_path = normalized;
+                                });
                             });
-                            this.mcp_feedback = Some((true, "已保存 MCP 命名管道路径".into()));
+                            this.mcp_feedback = Some((
+                                true,
+                                format!("已保存 MCP 命名管道路径：{normalized}").into(),
+                            ));
                             cx.notify();
                         })),
                 )
@@ -2579,14 +2624,14 @@ pub(crate) fn render_mcp(
 
     let perms_group = setting_group(
         "工具权限",
-        Some("外部 AI 助手仅可调用已授权的工具；不允许直接发信或永久删信"),
+        Some("外部 AI 助手仅可调用已授权的工具；不允许直接发信或永久删信；开关变更对当前连接的下一次请求立即生效"),
         CARD_MAX_WIDTH,
         vec![
             setting_row(
                 "pref-mcp-read",
                 "允许读取邮件内容",
-                Some("读取本地缓存的邮件正文与发件人信息"),
-                pref_switch(
+                Some("读信能力：list_inbox 列出统一收件箱 / get_message 获取邮件详情"),
+                mcp_pref_switch(
                     "sw-mcp-read",
                     prefs.mcp_allow_read,
                     demo_mode,
@@ -2600,8 +2645,8 @@ pub(crate) fn render_mcp(
             setting_row(
                 "pref-mcp-search",
                 "允许搜索邮件",
-                Some("执行全文检索与条件筛选"),
-                pref_switch(
+                Some("搜索能力：search_mail 跨文件夹检索全部已启用账号的本地缓存"),
+                mcp_pref_switch(
                     "sw-mcp-search",
                     prefs.mcp_allow_search,
                     demo_mode,
@@ -2615,8 +2660,8 @@ pub(crate) fn render_mcp(
             setting_row(
                 "pref-mcp-draft",
                 "允许创建草稿",
-                Some("生成待您审核发送的回复草稿"),
-                pref_switch(
+                Some("创建 / 编辑待您审核发送的草稿（暂未开放）"),
+                mcp_pref_switch(
                     "sw-mcp-draft",
                     prefs.mcp_allow_draft,
                     demo_mode,
@@ -2630,8 +2675,8 @@ pub(crate) fn render_mcp(
             setting_row(
                 "pref-mcp-flags",
                 "允许标记已读 / 星标 / 标签",
-                Some("整理收件箱状态与分类标签"),
-                pref_switch(
+                Some("整理收件箱状态与分类标签（暂未开放）"),
+                mcp_pref_switch(
                     "sw-mcp-flags",
                     prefs.mcp_allow_modify_flags,
                     demo_mode,
