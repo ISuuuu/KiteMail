@@ -297,6 +297,11 @@ pub(crate) struct SettingsWindow {
     pub(crate) cs_name_input: Entity<InputState>,
     pub(crate) cs_url_input: Entity<InputState>,
     pub(crate) cs_user_input: Entity<InputState>,
+    /// 审计第 20 项：CardDAV 来源密码/应用密码输入框（掩码显示，
+    /// 仅写入系统凭据管理器，不入配置）。
+    pub(crate) cs_password_input: Entity<InputState>,
+    /// 审计第 20 项：CardDAV 测试连接 / 立即同步是否进行中（防重复点击）。
+    pub(crate) cs_busy: bool,
     pub(crate) cs_feedback: Option<(bool, SharedString)>,
     pub(crate) tag_name_input: Entity<InputState>,
     pub(crate) tag_color: String,
@@ -448,6 +453,11 @@ impl SettingsWindow {
                 .placeholder("CardDAV 地址（如：https://contacts.icloud.com）")
         });
         let cs_user_input = cx.new(|cx| InputState::new(window, cx).placeholder("用户名 / 邮箱"));
+        let cs_password_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("密码 / 应用密码（仅存入系统凭据管理器）")
+        });
         let tag_name_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("标签名称（如：重要 / 待办）"));
         let filter_name_input =
@@ -583,6 +593,8 @@ impl SettingsWindow {
             cs_name_input,
             cs_url_input,
             cs_user_input,
+            cs_password_input,
+            cs_busy: false,
             cs_feedback: None,
             tag_name_input,
             tag_color: "#3584e4".to_string(),
@@ -751,6 +763,112 @@ impl SettingsWindow {
                         ));
                     }
                 }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 审计第 20 项：异步测试 CardDAV 通讯录源连接：先验证凭据
+    ///（`PROPFIND current-user-principal`）再发现地址簿，结果回显中文反馈。
+    ///
+    /// `password` 为 `Some` 时先写入系统凭据管理器再测试（添加/补填场景）；
+    /// 为 `None` 时读取已保存的密码（列表重测场景）。失败时不动配置。
+    pub(crate) fn run_carddav_connection_test(
+        &mut self,
+        source: config::ContactSourceEntry,
+        password: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.cs_busy {
+            return;
+        }
+        let source_name = source.name.clone();
+        self.cs_busy = true;
+        self.cs_feedback = Some((
+            true,
+            SharedString::from(format!("正在测试通讯录「{}」…", source.name)),
+        ));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    match password {
+                        Some(pwd) => secrets::save_carddav_secret(source.id, &pwd)?,
+                        None => {
+                            if secrets::load_carddav_secret(source.id)?.is_none() {
+                                return Err("该通讯录源尚未配置密码（应用密码）".to_string());
+                            }
+                        }
+                    }
+                    let books = kitemail_mail_core::carddav::test_connection(&source)?;
+                    Ok::<String, String>(match books {
+                        0 => "凭据有效，但未发现可用的地址簿".to_string(),
+                        n => format!("连接成功：发现 {n} 个地址簿"),
+                    })
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.cs_busy = false;
+                this.cs_feedback = Some(match result {
+                    Ok(msg) => (
+                        true,
+                        SharedString::from(format!("通讯录「{source_name}」{msg}")),
+                    ),
+                    Err(err) => (
+                        false,
+                        SharedString::from(format!("通讯录「{source_name}」连接失败：{err}")),
+                    ),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 审计第 20 项：异步立即同步 CardDAV 通讯录源：验证凭据 → 发现地址簿 →
+    /// REPORT 拉取 vCard 写入本地远端联系人缓存，结果回显中文反馈。
+    /// 常规改动优先补填密码（`fill_password` 非空时先写凭据管理器）。
+    pub(crate) fn run_carddav_sync(
+        &mut self,
+        source: config::ContactSourceEntry,
+        fill_password: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.cs_busy {
+            return;
+        }
+        let source_name = source.name.clone();
+        self.cs_busy = true;
+        self.cs_feedback = Some((
+            true,
+            SharedString::from(format!("正在同步通讯录「{}」…", source.name)),
+        ));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    if let Some(pwd) = fill_password {
+                        secrets::save_carddav_secret(source.id, &pwd)?;
+                    }
+                    let data_dir = config::data_dir();
+                    kitemail_mail_core::carddav::sync_source_in_data_dir(&source, &data_dir)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.cs_busy = false;
+                this.cs_feedback = Some(match result {
+                    Ok(msg) => (
+                        true,
+                        SharedString::from(format!("通讯录「{source_name}」{msg}")),
+                    ),
+                    Err(err) => (
+                        false,
+                        SharedString::from(format!("通讯录「{source_name}」同步失败：{err}")),
+                    ),
+                });
                 cx.notify();
             });
         })

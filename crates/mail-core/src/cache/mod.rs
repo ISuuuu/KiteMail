@@ -218,6 +218,67 @@ pub struct KnownContact {
     pub groups: Vec<String>,
     #[serde(default)]
     pub sent_count: usize,
+    /// 审计第 20 项：来自 CardDAV 远端同步（`remote_contacts` 缓存，非邮件派生）。
+    #[serde(default)]
+    pub remote_synced: bool,
+}
+
+/// 审计第 20 项：联系人聚合来源。自动收集开关只控制「邮件派生」是否进入
+/// 写信补全；手工、导入与 CardDAV 远端同步的联系人始终可用。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ContactOrigin {
+    /// 从邮件收发记录自动派生（受自动收集开关控制）。
+    MailDerived,
+    /// 手工维护的联系人（`user_contacts` 表）。
+    Manual,
+    /// 本地导入的联系人（`user_contacts` 表）。
+    Imported,
+    /// CardDAV 远端同步的联系人（`remote_contacts` 表）。
+    RemoteSynced,
+}
+
+/// 审计第 20 项：写信补全可见的来源集合决策（纯函数，可单测）。
+///
+/// 输入自动收集开关与当前可用的来源集合，返回允许进入写信补全的来源集合：
+/// 开关关闭时剔除 [`ContactOrigin::MailDerived`]，其余来源（手工 / 导入 /
+/// 已同步的远端联系人）不受影响；开关开启时行为与原来完全一致（全部放行）。
+pub fn allowed_contact_origins(
+    auto_collect: bool,
+    available: &[ContactOrigin],
+) -> Vec<ContactOrigin> {
+    available
+        .iter()
+        .copied()
+        .filter(|origin| match origin {
+            ContactOrigin::MailDerived => auto_collect,
+            ContactOrigin::Manual | ContactOrigin::Imported | ContactOrigin::RemoteSynced => true,
+        })
+        .collect()
+}
+
+/// 单个联系人属于哪些来源（手工与导入共用 `user_contacts`，两者都算）。
+pub fn contact_origins(custom: bool, remote_synced: bool) -> Vec<ContactOrigin> {
+    let mut origins = Vec::new();
+    if custom {
+        origins.push(ContactOrigin::Manual);
+        origins.push(ContactOrigin::Imported);
+    }
+    if remote_synced {
+        origins.push(ContactOrigin::RemoteSynced);
+    }
+    if origins.is_empty() {
+        origins.push(ContactOrigin::MailDerived);
+    }
+    origins
+}
+
+/// 审计第 20 项：该联系人是否允许进入写信补全（自动收集开关关闭时，
+/// 邮件派生的候选不再出现；手工 / 导入 / 已同步联系人始终可用）。
+pub fn contact_visible_for_compose(auto_collect: bool, custom: bool, remote_synced: bool) -> bool {
+    let allowed = allowed_contact_origins(auto_collect, &[ContactOrigin::MailDerived]);
+    contact_origins(custom, remote_synced)
+        .iter()
+        .any(|origin| allowed.contains(origin) || *origin != ContactOrigin::MailDerived)
 }
 
 /// SQL predicate matching every account's Sent folder by friendly name or raw path.
@@ -1932,32 +1993,59 @@ impl CacheStore {
         Ok(combined.into_iter().skip(offset).take(limit).collect())
     }
 
+    /// 联系人页查询：包含邮件派生联系人（往来统计口径不变），并合并启用的
+    /// CardDAV 远端联系人。
     pub fn list_known_contacts(
         &self,
         query: &str,
         offset: usize,
         limit: usize,
     ) -> Result<Vec<KnownContact>, String> {
+        self.list_known_contacts_scoped(query, offset, limit, true, &[])
+    }
+
+    /// 审计第 20 项：带来源选项的合并联系人查询。
+    ///
+    /// `allow_mail_derived == false`（自动收集开关关闭时的写信补全路径）时
+    /// 邮件派生候选不再进入结果，只保留手工、导入与已同步的远端联系人；
+    /// `enabled_remote_source_ids` 为当前启用的 CardDAV 来源 ID 集合。
+    pub fn list_known_contacts_scoped(
+        &self,
+        query: &str,
+        offset: usize,
+        limit: usize,
+        allow_mail_derived: bool,
+        enabled_remote_source_ids: &[u32],
+    ) -> Result<Vec<KnownContact>, String> {
         let mut counts: HashMap<String, usize> = HashMap::new();
         let mut sent_counts: HashMap<String, usize> = HashMap::new();
         let mut names: HashMap<String, String> = HashMap::new();
         let mut emails: HashMap<String, String> = HashMap::new();
 
-        let all_ids = self.all_known_account_ids();
-        if let Some(disk_targets) = self.disk_query_targets(&all_ids) {
-            let ref_targets: Vec<(u32, u8, &Path)> = disk_targets
-                .iter()
-                .map(|(acc, slot, p)| (*acc, *slot, p.as_path()))
-                .collect();
-            let batches = parallel_account_disk_query(&ref_targets, &|db| db.scan_contact_rows())?;
-            for (_, rows) in batches {
-                fold_contact_rows(rows, &mut counts, &mut sent_counts, &mut names, &mut emails);
-            }
-        } else {
-            for acc_id in all_ids {
-                if let Some(db) = self.open_existing_account_for_read(acc_id)? {
-                    let rows = db.scan_contact_rows()?;
+        if allow_mail_derived {
+            let all_ids = self.all_known_account_ids();
+            if let Some(disk_targets) = self.disk_query_targets(&all_ids) {
+                let ref_targets: Vec<(u32, u8, &Path)> = disk_targets
+                    .iter()
+                    .map(|(acc, slot, p)| (*acc, *slot, p.as_path()))
+                    .collect();
+                let batches =
+                    parallel_account_disk_query(&ref_targets, &|db| db.scan_contact_rows())?;
+                for (_, rows) in batches {
                     fold_contact_rows(rows, &mut counts, &mut sent_counts, &mut names, &mut emails);
+                }
+            } else {
+                for acc_id in all_ids {
+                    if let Some(db) = self.open_existing_account_for_read(acc_id)? {
+                        let rows = db.scan_contact_rows()?;
+                        fold_contact_rows(
+                            rows,
+                            &mut counts,
+                            &mut sent_counts,
+                            &mut names,
+                            &mut emails,
+                        );
+                    }
                 }
             }
         }
@@ -2005,6 +2093,36 @@ impl CacheStore {
                     birthday: user.birthday,
                     groups: user.groups,
                     sent_count: 0,
+                    remote_synced: false,
+                });
+            }
+        }
+
+        // 审计第 20 项：合并 CardDAV 远端联系人（仅启用的来源）。同名同邮箱去重：
+        // 手工 / 导入与本地数据优先，远端只补充缺失的邮箱条目或回填空缺字段。
+        let remote = self
+            .global
+            .list_remote_contacts(enabled_remote_source_ids)?;
+        for rc in remote {
+            let key = rc.email.trim().to_lowercase();
+            if key.is_empty() {
+                continue;
+            }
+            if let Some(existing) = contacts.iter_mut().find(|c| c.email.to_lowercase() == key) {
+                if existing.name.trim().is_empty() && !rc.display_name.trim().is_empty() {
+                    existing.name = rc.display_name.clone();
+                }
+                if existing.phone.trim().is_empty() && !rc.phone.trim().is_empty() {
+                    existing.phone = rc.phone.clone();
+                }
+            } else {
+                contacts.push(KnownContact {
+                    name: rc.display_name.clone(),
+                    email: rc.email.clone(),
+                    message_count: 0,
+                    phone: rc.phone.clone(),
+                    remote_synced: true,
+                    ..KnownContact::default()
                 });
             }
         }
@@ -2029,6 +2147,23 @@ impl CacheStore {
 
     pub fn list_user_contacts(&self) -> Result<Vec<UserContact>, String> {
         self.global.list_user_contacts()
+    }
+
+    /// 审计第 20 项：整体替换某个 CardDAV 来源的远端联系人缓存（仅 crate 内同步链路使用）。
+    pub(crate) fn replace_remote_contacts(
+        &mut self,
+        source_id: u32,
+        rows: &[global_db::RemoteContactRow],
+    ) -> Result<usize, String> {
+        self.global.replace_remote_contacts(source_id, rows)
+    }
+
+    /// 审计第 20 项：删除某个来源的远端联系人缓存（删除来源时调用）。
+    pub(crate) fn delete_remote_contacts_for_source(
+        &mut self,
+        source_id: u32,
+    ) -> Result<(), String> {
+        self.global.delete_remote_contacts_for_source(source_id)
     }
 
     pub fn upsert_user_contact(&mut self, contact: &UserContact) -> Result<u32, String> {

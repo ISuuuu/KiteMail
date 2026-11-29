@@ -1279,6 +1279,8 @@ impl BackgroundJob {
                 .await;
                 guard.finish(res.is_ok());
                 if res.is_ok() {
+                    // 审计第 20 项：单文件夹同步成功同样触发 CardDAV 自动同步（带冷却期）。
+                    spawn_carddav_auto_sync(data_dir, evt_tx);
                     let _ = evt_tx.send(WorkerEvent::AccountSyncFinished {
                         account_id,
                         user_initiated,
@@ -2977,7 +2979,10 @@ async fn handle_request(
         // F-5 用户联系人：写库后统一回发合并后的联系人列表（含聚合结果）。
         MailRequest::SaveUserContact { contact } => match cache.upsert_user_contact(&contact) {
             Ok(_) => {
-                let items = cache.list_known_contacts("", 0, 500).unwrap_or_default();
+                let enabled_remote = enabled_carddav_source_ids(data_dir);
+                let items = cache
+                    .list_known_contacts_scoped("", 0, 500, true, &enabled_remote)
+                    .unwrap_or_default();
                 let _ = evt_tx.send(WorkerEvent::KnownContactsLoaded { items });
                 let _ = evt_tx.send(WorkerEvent::Status {
                     account_id: None,
@@ -2995,7 +3000,10 @@ async fn handle_request(
         MailRequest::DeleteUserContact { contact_id } => {
             match cache.delete_user_contact(contact_id) {
                 Ok(_) => {
-                    let items = cache.list_known_contacts("", 0, 500).unwrap_or_default();
+                    let enabled_remote = enabled_carddav_source_ids(data_dir);
+                    let items = cache
+                        .list_known_contacts_scoped("", 0, 500, true, &enabled_remote)
+                        .unwrap_or_default();
                     let _ = evt_tx.send(WorkerEvent::KnownContactsLoaded { items });
                     let _ = evt_tx.send(WorkerEvent::Status {
                         account_id: None,
@@ -3014,7 +3022,10 @@ async fn handle_request(
         MailRequest::ImportUserContacts { contacts } => {
             match cache.import_user_contacts(&contacts) {
                 Ok((added, skipped)) => {
-                    let items = cache.list_known_contacts("", 0, 500).unwrap_or_default();
+                    let enabled_remote = enabled_carddav_source_ids(data_dir);
+                    let items = cache
+                        .list_known_contacts_scoped("", 0, 500, true, &enabled_remote)
+                        .unwrap_or_default();
                     let _ = evt_tx.send(WorkerEvent::KnownContactsLoaded { items });
                     let _ = evt_tx.send(WorkerEvent::ContactsImported { added, skipped });
                 }
@@ -3944,17 +3955,29 @@ async fn handle_request(
             query,
             offset,
             limit,
-        } => match cache.list_known_contacts(&query, offset, limit) {
-            Ok(items) => {
-                let _ = evt_tx.send(WorkerEvent::KnownContactsLoaded { items });
+            auto_collect,
+        } => {
+            // 审计第 20 项：合并联系人查询带来源选项——自动收集关闭时邮件派生
+            // 候选不进入结果；启用的 CardDAV 远端联系人在两种口径下都参与合并。
+            let enabled_remote = enabled_carddav_source_ids(data_dir);
+            match cache.list_known_contacts_scoped(
+                &query,
+                offset,
+                limit,
+                auto_collect,
+                &enabled_remote,
+            ) {
+                Ok(items) => {
+                    let _ = evt_tx.send(WorkerEvent::KnownContactsLoaded { items });
+                }
+                Err(e) => {
+                    let _ = evt_tx.send(WorkerEvent::Error {
+                        account_id: None,
+                        message: e,
+                    });
+                }
             }
-            Err(e) => {
-                let _ = evt_tx.send(WorkerEvent::Error {
-                    account_id: None,
-                    message: e,
-                });
-            }
-        },
+        }
 
         MailRequest::LoadOlderMessages { folder_id, limit } => {
             load_older_messages_inner(data_dir, cache, tokens, folder_id, limit, evt_tx).await;
@@ -5818,6 +5841,12 @@ async fn sync_account_inner(
         auto_empty_after_sync(data_dir, cache, tokens, &account, evt_tx).await;
     }
 
+    // 审计第 20 项：账号同步成功后自动触发一次启用的 CardDAV 来源同步
+    //（冷却期内不重复拉取；失败进入短冷却期）。
+    if failed_folders.is_empty() {
+        spawn_carddav_auto_sync(data_dir, evt_tx);
+    }
+
     if let Ok(updated_folders) = cache.list_folders(account_id) {
         let _ = evt_tx.send(WorkerEvent::FoldersLoaded {
             account_id,
@@ -5835,6 +5864,46 @@ fn pref_page_size(data_dir: &PathBuf) -> usize {
     config::load_preferences_in(data_dir)
         .map(|p| p.page_size)
         .unwrap_or(100)
+}
+
+/// 审计第 20 项：当前已启用的 CardDAV 通讯录来源 ID 列表
+/// （合并联系人查询用它决定哪些远端联系人参与聚合）。
+fn enabled_carddav_source_ids(data_dir: &Path) -> Vec<u32> {
+    config::load_preferences_in(data_dir)
+        .map(|prefs| {
+            prefs
+                .contact_sources
+                .iter()
+                .filter(|s| s.enabled)
+                .map(|s| s.id)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 审计第 20 项：账号同步成功后触发一次启用的 CardDAV 来源自动同步。
+/// 独立线程执行（网络往返不阻塞交互队列），带成功 / 失败冷却期；
+/// 结果经 `Status` 事件回报到状态栏。
+fn spawn_carddav_auto_sync(data_dir: &Path, evt_tx: &EventSender) {
+    let sources = config::load_preferences_in(data_dir)
+        .map(|prefs| prefs.contact_sources)
+        .unwrap_or_default();
+    if !sources.iter().any(|s| s.enabled) {
+        return;
+    }
+    let data_dir = data_dir.to_path_buf();
+    let evt_tx = evt_tx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("kitemail-carddav-sync".to_string())
+        .spawn(move || {
+            crate::carddav::sync_enabled_sources_auto(&sources, &data_dir, &|msg| {
+                let _ = evt_tx.send(WorkerEvent::Status {
+                    account_id: None,
+                    text: msg,
+                });
+            });
+        });
+    let _ = spawned;
 }
 
 fn pref_thread_newest_first(data_dir: &PathBuf) -> bool {

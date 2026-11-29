@@ -1911,6 +1911,8 @@ impl HylkiApp {
                     query: String::new(),
                     offset: 0,
                     limit: 500,
+                    // 联系人页口径：邮件派生统计不受自动收集开关影响。
+                    auto_collect: true,
                 });
                 w.send(MailRequest::SyncAllAccounts {
                     user_initiated: false,
@@ -3893,9 +3895,26 @@ impl HylkiApp {
                     }
                 }
                 WorkerEvent::KnownContactsLoaded { items } => {
-                    if self.contacts_query.trim().is_empty() || self.known_contacts.is_empty() {
-                        self.known_contacts = items.clone();
-                    }
+                    // 审计第 20 项：写信补全缓存按自动收集开关过滤来源
+                    //（联系人页仍用完整列表，往来统计口径不变）。开关关闭时
+                    // 邮件派生的候选不再进入补全；手工 / 导入 / 已同步的
+                    // CardDAV 联系人始终保留。
+                    let compose_items = if self.prefs.contacts_auto_collect_senders {
+                        items.clone()
+                    } else {
+                        items
+                            .iter()
+                            .filter(|c| {
+                                kitemail_mail_core::cache::contact_visible_for_compose(
+                                    false,
+                                    c.custom,
+                                    c.remote_synced,
+                                )
+                            })
+                            .cloned()
+                            .collect()
+                    };
+                    self.known_contacts = compose_items;
                     if let Some(ref c) = self.contacts {
                         c.update(cx, |state, cx| {
                             state.set_contacts(items);
@@ -4170,6 +4189,7 @@ impl HylkiApp {
                                         query: self.contacts_query.clone(),
                                         offset: 0,
                                         limit: 500,
+                                        auto_collect: true,
                                     });
                                 }
                             }
@@ -7755,6 +7775,8 @@ impl HylkiApp {
                     query: String::new(),
                     offset: 0,
                     limit: 500,
+                    // 审计第 20 项：写信补全跟随自动收集开关。
+                    auto_collect: self.prefs.contacts_auto_collect_senders,
                 });
             }
         }
@@ -12902,6 +12924,7 @@ impl HylkiApp {
                 query: self.contacts_query.clone(),
                 offset: 0,
                 limit: 500,
+                auto_collect: true,
             });
         }
     }

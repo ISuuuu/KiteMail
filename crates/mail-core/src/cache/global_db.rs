@@ -172,6 +172,18 @@ impl GlobalDb {
                     rule_key TEXT PRIMARY KEY,
                     started_at INTEGER NOT NULL
                 );
+
+                -- 审计第 20 项：CardDAV 远端联系人缓存（按来源 ID 分组，远端 UID 定位）。
+                CREATE TABLE IF NOT EXISTS remote_contacts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source_id INTEGER NOT NULL,
+                    remote_uid TEXT NOT NULL,
+                    display_name TEXT NOT NULL DEFAULT '',
+                    email TEXT NOT NULL DEFAULT '',
+                    phone TEXT NOT NULL DEFAULT '',
+                    updated_at INTEGER NOT NULL DEFAULT 0,
+                    UNIQUE(source_id, remote_uid, email)
+                );
                 ",
             )
             .map_err(|e| format!("初始化全局库表结构失败: {e}"))?;
@@ -1373,6 +1385,137 @@ impl GlobalDb {
             .execute("DELETE FROM drafts WHERE id = ?1", params![draft_id])
             .map_err(|e| format!("删除草稿失败: {e}"))?;
         Ok(())
+    }
+}
+
+/// 一条待写入 `remote_contacts` 的远端联系人（`remote_uid` 为 CardDAV 资源地址）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RemoteContactRow {
+    pub remote_uid: String,
+    pub display_name: String,
+    pub email: String,
+    pub phone: String,
+}
+
+impl GlobalDb {
+    /// 整体替换某个 CardDAV 来源的远端联系人缓存（事务内先删后插）。
+    pub(crate) fn replace_remote_contacts(
+        &mut self,
+        source_id: u32,
+        rows: &[RemoteContactRow],
+    ) -> Result<usize, String> {
+        let now = chrono::Utc::now().timestamp();
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| format!("开启远端联系人替换事务失败: {e}"))?;
+        tx.execute(
+            "DELETE FROM remote_contacts WHERE source_id = ?1",
+            params![source_id],
+        )
+        .map_err(|e| format!("清理旧远端联系人失败: {e}"))?;
+        let mut inserted = 0usize;
+        for row in rows {
+            let email = row.email.trim().to_string();
+            if !email.contains('@') {
+                continue;
+            }
+            let affected = tx
+                .execute(
+                    "
+                    INSERT OR IGNORE INTO remote_contacts (
+                        source_id, remote_uid, display_name, email, phone, updated_at
+                    )
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                    ",
+                    params![
+                        source_id,
+                        row.remote_uid.trim(),
+                        row.display_name.trim(),
+                        email,
+                        row.phone.trim(),
+                        now
+                    ],
+                )
+                .map_err(|e| format!("写入远端联系人失败: {e}"))?;
+            inserted += usize::from(affected > 0);
+        }
+        tx.commit()
+            .map_err(|e| format!("提交远端联系人替换事务失败: {e}"))?;
+        Ok(inserted)
+    }
+
+    /// 读取给定启用来源集合的远端联系人（按来源 + UID + 邮箱排序保证稳定）。
+    pub(crate) fn list_remote_contacts(
+        &self,
+        enabled_source_ids: &[u32],
+    ) -> Result<Vec<UserContact>, String> {
+        if enabled_source_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare(
+                "
+                SELECT source_id, remote_uid, display_name, email, phone
+                FROM remote_contacts
+                ORDER BY source_id ASC, remote_uid ASC, email ASC
+                ",
+            )
+            .map_err(|e| format!("查询远端联系人失败: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, u32>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })
+            .map_err(|e| format!("读取远端联系人失败: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("解析远端联系人失败: {e}"))?;
+        Ok(rows
+            .into_iter()
+            .filter(|(source_id, _, _, _, _)| enabled_source_ids.contains(source_id))
+            .map(|(_, _uid, display_name, email, phone)| UserContact {
+                id: 0,
+                email,
+                display_name,
+                phone,
+                ..UserContact::default()
+            })
+            .collect())
+    }
+
+    /// 删除某个来源的全部远端联系人缓存（删除来源时调用）。
+    pub(crate) fn delete_remote_contacts_for_source(
+        &mut self,
+        source_id: u32,
+    ) -> Result<(), String> {
+        self.conn
+            .execute(
+                "DELETE FROM remote_contacts WHERE source_id = ?1",
+                params![source_id],
+            )
+            .map_err(|e| format!("删除远端联系人缓存失败: {e}"))?;
+        Ok(())
+    }
+
+    /// 远端联系人缓存中已存在的来源 ID 列表（供诊断与测试）。
+    #[cfg(test)]
+    pub(crate) fn list_remote_contact_source_ids(&self) -> Result<Vec<u32>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT source_id FROM remote_contacts ORDER BY source_id ASC")
+            .map_err(|e| format!("查询远端联系人来源失败: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, u32>(0))
+            .map_err(|e| format!("读取远端联系人来源失败: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("解析远端联系人来源失败: {e}"))?;
+        Ok(rows)
     }
 }
 

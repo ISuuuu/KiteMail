@@ -721,6 +721,52 @@ pub fn delete_cloud_secret(cloud_account_id: u32) -> Result<(), String> {
     })
 }
 
+/// CardDAV 通讯录源（审计第 20 项）凭据键名：按来源 ID 独立存取，
+/// 与邮箱账号 / 云盘 / 翻译引擎键空间隔离，删除来源时同步删除。
+fn carddav_entry_name(source_id: u32) -> String {
+    format!("carddav-{source_id}-password")
+}
+
+/// 保存 CardDAV 来源密码/应用密码到 Windows 凭据管理器（空密码视为清除）。
+pub fn save_carddav_secret(source_id: u32, secret: &str) -> Result<(), String> {
+    let service_name = current_service_name();
+    let key = carddav_entry_name(source_id);
+    let secret = secret.to_string();
+    run_on_keyring_thread(move || {
+        if secret.is_empty() {
+            delete_entry(&service_name, &key);
+            Ok(())
+        } else {
+            write_entry(
+                &service_name,
+                &key,
+                &secret,
+                "CardDAV",
+                "保存 CardDAV 密码失败",
+            )
+        }
+    })
+}
+
+/// 读取 CardDAV 来源密码/应用密码；未配置时返回 `Ok(None)`。
+pub fn load_carddav_secret(source_id: u32) -> Result<Option<String>, String> {
+    let service_name = current_service_name();
+    let key = carddav_entry_name(source_id);
+    run_on_keyring_thread(move || {
+        read_entry_optional(&service_name, &key, "CardDAV", "读取 CardDAV 密码失败")
+    })
+}
+
+/// 删除 CardDAV 来源密码/应用密码（不存在时幂等返回 `Ok(())`）。
+pub fn delete_carddav_secret(source_id: u32) -> Result<(), String> {
+    let service_name = current_service_name();
+    let key = carddav_entry_name(source_id);
+    run_on_keyring_thread(move || {
+        delete_entry(&service_name, &key);
+        Ok(())
+    })
+}
+
 /// 翻译引擎 API Key（审计第 19 项）凭据键名：按「引擎标识 + 服务端点指纹」
 /// 命名空间隔离，换引擎或换服务地址互不影响；端点做哈希避免超长 URL 撑爆
 /// 凭据键名。密钥只存 Windows 凭据管理器，不落配置文件，也不随备份导出
@@ -1141,6 +1187,12 @@ mod tests {
         assert_eq!(svc_a1.len(), "KiteMail.Windows.Portable.".len() + 12);
         assert_eq!(svc_a1, svc_a2);
         assert_ne!(svc_a1, svc_b);
+    }
+
+    #[test]
+    fn carddav_entry_key_is_namespaced_by_source_id() {
+        assert_eq!(carddav_entry_name(7), "carddav-7-password");
+        assert_ne!(carddav_entry_name(7), carddav_entry_name(8));
     }
 
     #[test]
