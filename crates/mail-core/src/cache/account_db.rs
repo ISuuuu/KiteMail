@@ -424,6 +424,7 @@ impl AccountDb {
                     forwarded INTEGER NOT NULL DEFAULT 0,
                     snoozed_until_ts INTEGER NOT NULL DEFAULT 0,
                     receipt_request TEXT NOT NULL DEFAULT '',
+                    sender_check TEXT NOT NULL DEFAULT '',
                     UNIQUE(folder_id, uid)
                 );
 
@@ -490,6 +491,7 @@ impl AccountDb {
             ("messages", "snoozed_until_ts", "INTEGER NOT NULL DEFAULT 0"),
             ("messages", "thread_subject", "TEXT NOT NULL DEFAULT ''"),
             ("messages", "receipt_request", "TEXT NOT NULL DEFAULT ''"),
+            ("messages", "sender_check", "TEXT NOT NULL DEFAULT ''"),
             ("attachments", "storage_path", "TEXT NOT NULL DEFAULT ''"),
             ("attachments", "downloaded", "INTEGER NOT NULL DEFAULT 1"),
             ("attachments", "remote_part", "TEXT NOT NULL DEFAULT ''"),
@@ -2725,7 +2727,7 @@ impl AccountDb {
                 SELECT m.id, m.folder_id, m.uid, m.message_id, m.sender, m.recipients,
                        m.subject, m.date_ts, m.date_display, m.body_loaded, m.flagged, f.path,
                        m.list_unsubscribe, m.list_unsubscribe_post, m.auth_results, m.cc,
-                       m.receipt_request
+                       m.receipt_request, m.sender_check
                 FROM messages m
                 JOIN folders f ON f.id = m.folder_id
                 WHERE m.id = ?1
@@ -2752,6 +2754,7 @@ impl AccountDb {
                         (!auth_results.trim().is_empty()).then_some(auth_results),
                         row.get::<_, String>(15)?,
                         row.get::<_, String>(16)?,
+                        row.get::<_, String>(17)?,
                     ))
                 },
             )
@@ -2776,6 +2779,7 @@ impl AccountDb {
             auth_results,
             cc,
             receipt_request,
+            sender_check_raw,
         )) = row
         else {
             return Ok(None);
@@ -2823,6 +2827,7 @@ impl AccountDb {
             auth_results,
             receipt,
             receipt_answer,
+            sender_check: decode_sender_check(&sender_check_raw),
         };
         Ok(Some((detail, uid, body_loaded)))
     }
@@ -3242,6 +3247,7 @@ impl AccountDb {
         unsubscribe_one_click: bool,
         auth_results: Option<&str>,
         receipt: Option<&crate::receipt::ReceiptRequest>,
+        sender_check: Option<&crate::verify::SenderCheck>,
     ) -> Result<(), String> {
         // Step 1: commit body into lazy content.db first so mail.db never flags body_loaded=1 before body is durable.
         {
@@ -3276,6 +3282,7 @@ impl AccountDb {
             unsubscribe_one_click,
             auth_results,
             receipt,
+            sender_check,
         ) {
             Ok(old_paths) => {
                 delete_attachment_files(self.attachments_dir.as_deref(), &old_paths);
@@ -3305,6 +3312,7 @@ impl AccountDb {
             unsubscribe_one_click,
             auth_results,
             receipt,
+            sender_check,
         ) {
             Ok(old_paths) => {
                 delete_attachment_files(self.attachments_dir.as_deref(), &old_paths);
@@ -4606,6 +4614,15 @@ fn decode_receipt_request(raw: &str) -> Option<crate::receipt::ReceiptRequest> {
     serde_json::from_str(trimmed).ok()
 }
 
+/// 旧缓存 / 未抓取正文的行没有结构化 SenderCheck，返回 `None`（UI 显示「未核验」）。
+fn decode_sender_check(raw: &str) -> Option<crate::verify::SenderCheck> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    serde_json::from_str(trimmed).ok()
+}
+
 pub(crate) struct CopiedMessagePayload {
     message_id: String,
     in_reply_to: String,
@@ -4710,6 +4727,7 @@ fn store_body_step2(
     unsubscribe_one_click: bool,
     auth_results: Option<&str>,
     receipt: Option<&crate::receipt::ReceiptRequest>,
+    sender_check: Option<&crate::verify::SenderCheck>,
 ) -> Result<Vec<String>, String> {
     let tx = mail_conn
         .transaction()
@@ -4717,6 +4735,9 @@ fn store_body_step2(
 
     let receipt_json = receipt
         .and_then(|r| serde_json::to_string(r).ok())
+        .unwrap_or_default();
+    let sender_check_json = sender_check
+        .and_then(|c| serde_json::to_string(c).ok())
         .unwrap_or_default();
 
     tx.execute(
@@ -4729,7 +4750,8 @@ fn store_body_step2(
             list_unsubscribe = ?4,
             list_unsubscribe_post = ?5,
             auth_results = ?6,
-            receipt_request = ?7
+            receipt_request = ?7,
+            sender_check = ?8
         WHERE id = ?3
         ",
         params![
@@ -4740,6 +4762,7 @@ fn store_body_step2(
             unsubscribe_one_click as i64,
             auth_results.unwrap_or_default(),
             receipt_json,
+            sender_check_json,
         ],
     )
     .map_err(|e| format!("保存邮件正文索引失败: {e}"))?;

@@ -14,7 +14,7 @@ use std::fmt::Write as _;
 
 use kitemail_mail_core::config;
 use kitemail_mail_core::imap_client::{plain_text_to_html, strip_remote_images_for_webview};
-use kitemail_mail_core::verify::{check_sender_summary, SenderTrust};
+use kitemail_mail_core::verify::{SenderTrust, SpoofWarning};
 use kitemail_mail_core::{MessageDetail, ThreadMessage};
 
 use crate::app::{split_sender, ReceiptCardState};
@@ -32,7 +32,8 @@ pub(crate) struct ThreadCardRenderInput<'a> {
     pub card_dark: bool,
     pub card_pending: bool,
     pub eml_exporting: bool,
-    pub auth_results: Option<&'a str>,
+    /// 发件人仿冒警告显示模型（与原生阅读卡片 / 独立阅读窗同一判定）。
+    pub spoof: SpoofWarning,
     pub unsubscribe_url: Option<&'a str>,
     /// 已读回执卡片状态（与原生阅读器同一判定，见 `HylkiApp::receipt_card`）。
     pub receipt_card: ReceiptCardState,
@@ -298,26 +299,19 @@ pub(crate) fn build_thread_document(ctx: &ThreadDocContext<'_>) -> (Vec<u8>, boo
         };
         let avatar = avatar_badge_spec(&display_name, &sender_email);
         let snippet = first_snippet_line(&tm.body_text);
-        let sender_check = check_sender_summary(&tm.sender, card.auth_results);
-        let trust_badge = match sender_check.trust {
-            SenderTrust::Pass => Some(("已验证", "#219653")),
-            SenderTrust::Suspicious => Some(("疑似仿冒", "#d97706")),
-            SenderTrust::Fail => Some(("校验失败", "var(--km-danger)")),
-            SenderTrust::Unverified => None,
-        };
-        let spoof_banner = if matches!(
-            sender_check.trust,
-            SenderTrust::Suspicious | SenderTrust::Fail
-        ) {
-            Some(
-                sender_check
-                    .lookalike_warning
-                    .clone()
-                    .unwrap_or_else(|| sender_check.summary.clone()),
+        // 统一显示模型：徽标 / 横幅的取舍已在 mail-core 按开关算好。
+        let trust_badge = card.spoof.badge.map(|label| {
+            (
+                label,
+                match card.spoof.trust {
+                    SenderTrust::Pass => "#219653",
+                    SenderTrust::Suspicious => "#d97706",
+                    SenderTrust::Fail => "var(--km-danger)",
+                    SenderTrust::Unverified => "",
+                },
             )
-        } else {
-            None
-        };
+        });
+        let spoof_banner = card.spoof.banner.clone();
         let detected_invite = if tm.body_text.contains("BEGIN:VCALENDAR") {
             kitemail_mail_core::invite::parse(&tm.body_text)
         } else {
@@ -667,6 +661,7 @@ mod tests {
             unsubscribe_url: None,
             unsubscribe_one_click: false,
             auth_results: None,
+            sender_check: None,
             receipt: None,
             receipt_answer: None,
         }
@@ -690,7 +685,7 @@ mod tests {
                 card_dark: false,
                 card_pending: false,
                 eml_exporting: false,
-                auth_results: None,
+                spoof: SpoofWarning::unverified(),
                 unsubscribe_url: None,
                 receipt_card: ReceiptCardState::default(),
             },
@@ -703,7 +698,7 @@ mod tests {
                 card_dark: false,
                 card_pending: false,
                 eml_exporting: false,
-                auth_results: None,
+                spoof: SpoofWarning::unverified(),
                 unsubscribe_url: None,
                 receipt_card: ReceiptCardState::default(),
             },
@@ -763,7 +758,7 @@ mod tests {
                 card_dark: false,
                 card_pending: false,
                 eml_exporting: false,
-                auth_results: None,
+                spoof: SpoofWarning::unverified(),
                 unsubscribe_url: None,
                 receipt_card: ReceiptCardState::default(),
             },
@@ -776,7 +771,7 @@ mod tests {
                 card_dark: false,
                 card_pending: false,
                 eml_exporting: false,
-                auth_results: None,
+                spoof: SpoofWarning::unverified(),
                 unsubscribe_url: None,
                 receipt_card: ReceiptCardState::default(),
             },
@@ -834,7 +829,7 @@ mod tests {
                 card_dark: false,
                 card_pending: false,
                 eml_exporting: false,
-                auth_results: None,
+                spoof: SpoofWarning::unverified(),
                 unsubscribe_url: None,
                 receipt_card: ReceiptCardState::default(),
             },
@@ -847,7 +842,7 @@ mod tests {
                 card_dark: false,
                 card_pending: false,
                 eml_exporting: false,
-                auth_results: None,
+                spoof: SpoofWarning::unverified(),
                 unsubscribe_url: None,
                 receipt_card: ReceiptCardState::default(),
             },
@@ -897,7 +892,7 @@ mod tests {
             card_dark: false,
             card_pending: false,
             eml_exporting: false,
-            auth_results: None,
+            spoof: SpoofWarning::unverified(),
             unsubscribe_url: None,
             receipt_card: ReceiptCardState::default(),
         }];
@@ -940,7 +935,7 @@ mod tests {
             card_dark: false,
             card_pending: false,
             eml_exporting: false,
-            auth_results: None,
+            spoof: SpoofWarning::unverified(),
             unsubscribe_url: None,
             receipt_card: card,
         }];
@@ -1001,5 +996,85 @@ mod tests {
             true,
         );
         assert!(!doc.contains("data-action=\"mdn\""));
+    }
+
+    #[test]
+    fn spoof_banner_follows_the_shared_display_model() {
+        // 未核验：没有横幅也没有徽标。
+        let doc = render_spoof_card(SpoofWarning::unverified());
+        assert!(!doc.contains("发件人仿冒警告"));
+        assert!(!doc.contains("km-badge\" style=\"color:"));
+        let suspicious = kitemail_mail_core::verify::SenderCheck {
+            trust: SenderTrust::Suspicious,
+            summary: "回复地址域名不同".to_string(),
+            findings: Vec::new(),
+            from_domain: String::new(),
+            dkim_domain: None,
+            authority: None,
+            lookalike_warning: None,
+        };
+        let doc = render_spoof_card(SpoofWarning::unverified());
+        assert!(!doc.contains("发件人仿冒警告"));
+        assert!(!doc.contains("km-badge\" style=\"color:"));
+        let doc = render_spoof_card(kitemail_mail_core::verify::spoof_warning(&suspicious, true));
+        assert!(doc.contains("发件人仿冒警告：可疑"));
+        assert!(doc.contains(">可疑</span>"));
+        // 开关关闭：Suspicious 不显示横幅（徽标仍提示）。
+        let doc = render_spoof_card(kitemail_mail_core::verify::spoof_warning(
+            &suspicious,
+            false,
+        ));
+        assert!(!doc.contains("发件人仿冒警告"));
+        assert!(doc.contains(">可疑</span>"));
+        // Fail：恒显横幅，徽标为「认证失败」。
+        let failing = kitemail_mail_core::verify::SenderCheck {
+            trust: SenderTrust::Fail,
+            summary: "可信邮件服务商的认证结论为失败".to_string(),
+            findings: Vec::new(),
+            from_domain: String::new(),
+            dkim_domain: None,
+            authority: None,
+            lookalike_warning: None,
+        };
+        let doc = render_spoof_card(kitemail_mail_core::verify::spoof_warning(&failing, false));
+        assert!(doc.contains("发件人仿冒警告：认证失败"));
+        assert!(doc.contains(">认证失败</span>"));
+        assert!(doc.contains("km-banner-danger"));
+    }
+
+    fn render_spoof_card(spoof: SpoofWarning) -> String {
+        let msgs = vec![sample_thread_msg(1, Some("<p>正文</p>"), "带仿冒状态")];
+        let detail = sample_detail(msgs.clone());
+        let palette = crate::theme::palette_for("system", false);
+        let inputs = vec![ThreadCardRenderInput {
+            message: &msgs[0],
+            is_current: true,
+            is_collapsed: false,
+            show_raw_source: false,
+            block_remote: true,
+            card_dark: false,
+            card_pending: false,
+            eml_exporting: false,
+            spoof,
+            unsubscribe_url: None,
+            receipt_card: ReceiptCardState::default(),
+        }];
+        let ctx = ThreadDocContext {
+            detail: &detail,
+            cards: &inputs,
+            palette: &palette,
+            app_dark_mode: false,
+            zoom_percent: 100,
+            ui_text_scale_percent: 100,
+            date_style: "relative",
+            clock_style: "24h",
+            show_remote_banner: true,
+            always_show_recipients: false,
+            card_attachments: true,
+            demo_mode: false,
+            initial_anchor: None,
+        };
+        let (bytes, _) = build_thread_document(&ctx);
+        String::from_utf8(bytes).unwrap()
     }
 }

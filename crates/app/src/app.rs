@@ -5887,6 +5887,7 @@ impl HylkiApp {
             auth_results: None,
             receipt: None,
             receipt_answer: None,
+            sender_check: None,
         };
         self.selected_message_is_placeholder = true;
         self.selected_message = Some(placeholder);
@@ -11815,6 +11816,41 @@ impl HylkiApp {
             .unwrap_or_default()
     }
 
+    /// 发件人仿冒警告显示模型：三处阅读器（原生卡片 / WebView 会话卡片 /
+    /// 独立阅读窗）共用。优先消费缓存的结构化 `SenderCheck`（抓取时随信头
+    /// 计算落库）；旧缓存缺头为 `None` 时从已取得的信头现场计算，缺头
+    /// 一律按「未核验」处理。`Suspicious` 级别横幅受 `show_spoof_banner`
+    /// 控制，`Fail`（可信来源的认证失败）始终提示。
+    pub(crate) fn spoof_warning(
+        &self,
+        account_id: u32,
+        sender: &str,
+        cached: Option<&kitemail_mail_core::verify::SenderCheck>,
+        auth_results: Option<&str>,
+    ) -> kitemail_mail_core::verify::SpoofWarning {
+        use kitemail_mail_core::verify;
+        let trusted = self.trusted_receiver_domains(account_id);
+        let check = cached.cloned().unwrap_or_else(|| {
+            verify::check_headers(
+                &verify::SenderHeaders::from_parts(sender, None, None, auth_results),
+                &trusted,
+            )
+        });
+        verify::spoof_warning(&check, self.prefs.show_spoof_banner)
+    }
+
+    /// 账号收件域 + 已知收件服务商域名合并出的可信接收域列表。
+    fn trusted_receiver_domains(&self, account_id: u32) -> Vec<String> {
+        use kitemail_mail_core::verify;
+        let account_domains = self
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .map(verify::account_receiver_domains)
+            .unwrap_or_default();
+        verify::trusted_receiver_domains(&account_domains)
+    }
+
     /// 主窗当前详情里某封邮件的回执处理状态：外层 `None` 表示这封邮件不在当前详情中。
     ///
     /// 独立阅读窗没有自己的 worker 通道，靠它把 worker 写回的状态同步到本地卡片。
@@ -16081,6 +16117,11 @@ pub(crate) fn build_thread_card_detail(
         } else {
             None
         },
+        sender_check: if is_anchor {
+            detail.sender_check.clone()
+        } else {
+            None
+        },
         receipt: tm.receipt.clone(),
         receipt_answer: tm.receipt_answer,
     }
@@ -17264,6 +17305,7 @@ mod tests {
             auth_results: None,
             receipt: None,
             receipt_answer: None,
+            sender_check: None,
         };
 
         let folded_all = compute_default_collapsed_cards(&detail, true, "all_but_newest");
@@ -17618,6 +17660,7 @@ mod tests {
             auth_results: None,
             receipt: None,
             receipt_answer: None,
+            sender_check: None,
         };
         let bytes = compose_demo_eml(&detail);
         let text = String::from_utf8(bytes).unwrap();
@@ -17819,6 +17862,7 @@ mod tests {
             auth_results: None,
             receipt: None,
             receipt_answer: None,
+            sender_check: None,
         };
         let targets = collect_same_folder_unread_thread_targets(&detail);
         assert_eq!(
@@ -17898,6 +17942,7 @@ mod tests {
             auth_results: None,
             receipt: None,
             receipt_answer: None,
+            sender_check: None,
         };
         let selected_direct = MessageDetail {
             id: 300,

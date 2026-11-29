@@ -687,7 +687,12 @@ pub async fn fetch_index_texts_batch(
         .into_iter()
         .map(|(uid, bytes)| {
             if bytes.len() <= MAX_BYTES {
-                if let Ok(full) = parse_rfc822_message(&bytes) {
+                if let Ok(full) = parse_rfc822_message(
+                    &bytes,
+                    &crate::verify::trusted_receiver_domains(
+                        &crate::verify::account_receiver_domains(account),
+                    ),
+                ) {
                     let index_text = if !full.body_text.is_empty()
                         && full.body_text != "(此邮件无可读正文)"
                     {
@@ -1137,14 +1142,22 @@ fn decode_binary_section(raw: &[u8], mime_type: &str, transfer_encoding: &str) -
         .unwrap_or_else(|| raw.to_vec())
 }
 
-/// 只拉分段正文时额外请求的信头字段：一键退订、发件人校验结论与已读回执请求。
-const PARTIAL_FETCH_HEADER_FIELDS: &str = "BODY.PEEK[HEADER.FIELDS (LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST AUTHENTICATION-RESULTS DISPOSITION-NOTIFICATION-TO RETURN-PATH ORIGINAL-RECIPIENT)]";
+/// 只拉分段正文时额外请求的信头字段：一键退订、发件人校验结论、已读回执请求
+/// 与仿冒判定所需的 From / Reply-To。
+const PARTIAL_FETCH_HEADER_FIELDS: &str = "BODY.PEEK[HEADER.FIELDS (FROM LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST AUTHENTICATION-RESULTS DISPOSITION-NOTIFICATION-TO RETURN-PATH ORIGINAL-RECIPIENT REPLY-TO)]";
 
 fn parse_header_metadata(
     header_bytes: &[u8],
-) -> (Option<String>, bool, Option<String>, Option<ReceiptRequest>) {
+    trusted_receivers: &[String],
+) -> (
+    Option<String>,
+    bool,
+    Option<String>,
+    Option<ReceiptRequest>,
+    Option<crate::verify::SenderCheck>,
+) {
     if header_bytes.is_empty() {
-        return (None, false, None, None);
+        return (None, false, None, None, None);
     }
     let mut msg_bytes = Vec::with_capacity(header_bytes.len() + 4);
     msg_bytes.extend_from_slice(header_bytes);
@@ -1152,7 +1165,7 @@ fn parse_header_metadata(
         msg_bytes.extend_from_slice(b"\r\n\r\n");
     }
     let Some(parsed) = MessageParser::default().parse(&msg_bytes) else {
-        return (None, false, None, None);
+        return (None, false, None, None, None);
     };
     let unsubscribe_url =
         raw_header_value(parsed.header_raw("List-Unsubscribe").unwrap_or_default())
@@ -1172,17 +1185,26 @@ fn parse_header_metadata(
     .map(str::to_string)
     .filter(|v| !v.is_empty());
     let receipt = crate::receipt::detect(&parsed);
+    // 发件人仿冒判定：与回执共用同一套原始信头提取，抓取时算好随正文落库。
+    let sender_check = Some(crate::verify::check_headers(
+        &crate::verify::headers_from_message(&parsed),
+        trusted_receivers,
+    ));
     (
         unsubscribe_url,
         unsubscribe_one_click,
         auth_results,
         receipt,
+        sender_check,
     )
 }
 
 /// Parse complete RFC 822 message bytes into [`FetchedMessageBody`], caching all
 /// attachments within the payload.
-pub(crate) fn parse_rfc822_message(bytes: &[u8]) -> Result<FetchedMessageBody, String> {
+pub(crate) fn parse_rfc822_message(
+    bytes: &[u8],
+    trusted_receivers: &[String],
+) -> Result<FetchedMessageBody, String> {
     let parsed = MessageParser::default()
         .parse(bytes)
         .ok_or_else(|| "解析邮件 MIME 内容失败".to_string())?;
@@ -1236,6 +1258,10 @@ pub(crate) fn parse_rfc822_message(bytes: &[u8]) -> Result<FetchedMessageBody, S
     .map(str::to_string)
     .filter(|v| !v.is_empty());
     let receipt = crate::receipt::detect(&parsed);
+    let sender_check = Some(crate::verify::check_headers(
+        &crate::verify::headers_from_message(&parsed),
+        trusted_receivers,
+    ));
 
     Ok(FetchedMessageBody {
         body_text,
@@ -1245,6 +1271,7 @@ pub(crate) fn parse_rfc822_message(bytes: &[u8]) -> Result<FetchedMessageBody, S
         unsubscribe_one_click,
         auth_results,
         receipt,
+        sender_check,
     })
 }
 
@@ -1256,6 +1283,8 @@ pub async fn fetch_message_body(
     folder_path: &str,
     uid: u32,
 ) -> Result<FetchedMessageBody, String> {
+    let trusted_receivers =
+        crate::verify::trusted_receiver_domains(&crate::verify::account_receiver_domains(account));
     let mut session = connect_imap(account, password).await?;
     tokio::time::timeout(BODY_FETCH_TIMEOUT, session.select(folder_path))
         .await
@@ -1436,8 +1465,13 @@ pub async fn fetch_message_body(
                         });
                     }
 
-                    let (unsubscribe_url, unsubscribe_one_click, auth_results, receipt) =
-                        parse_header_metadata(header_bytes);
+                    let (
+                        unsubscribe_url,
+                        unsubscribe_one_click,
+                        auth_results,
+                        receipt,
+                        sender_check,
+                    ) = parse_header_metadata(header_bytes, &trusted_receivers);
                     let _ = tokio::time::timeout(IO_TIMEOUT, session.logout()).await;
                     return Ok(FetchedMessageBody {
                         body_text,
@@ -1447,6 +1481,7 @@ pub async fn fetch_message_body(
                         unsubscribe_one_click,
                         auth_results,
                         receipt,
+                        sender_check,
                     });
                 }
             }
@@ -1475,7 +1510,7 @@ pub async fn fetch_message_body(
     let _ = tokio::time::timeout(IO_TIMEOUT, session.logout()).await;
 
     let bytes = raw_body.ok_or_else(|| format!("服务器未返回 UID {uid} 的邮件内容"))?;
-    parse_rfc822_message(&bytes)
+    parse_rfc822_message(&bytes, &trusted_receivers)
 }
 
 /// On-demand download of a single MIME attachment section via `BODY.PEEK[{section}]`,

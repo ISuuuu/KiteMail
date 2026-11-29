@@ -1803,6 +1803,7 @@ impl CacheStore {
             false,
             None,
             None,
+            None,
         )
     }
 
@@ -1816,6 +1817,7 @@ impl CacheStore {
         unsubscribe_one_click: bool,
         auth_results: Option<&str>,
         receipt: Option<&crate::receipt::ReceiptRequest>,
+        sender_check: Option<&crate::verify::SenderCheck>,
     ) -> Result<(), String> {
         let Some((account_id, local_msg_id)) = self.resolve_scoped_account(message_id)? else {
             return Err("无法定位邮件所属账号".to_string());
@@ -1830,6 +1832,7 @@ impl CacheStore {
             unsubscribe_one_click,
             auth_results,
             receipt,
+            sender_check,
         )
     }
 

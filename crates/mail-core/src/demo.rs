@@ -1057,6 +1057,8 @@ impl DemoStore {
             auth_results: None,
             receipt: None,
             receipt_answer: None,
+            // 演示数据没有真实信头缓存；UI 缺头时按「未核验」回退计算。
+            sender_check: None,
         })
     }
 }

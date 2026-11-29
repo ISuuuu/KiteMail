@@ -151,7 +151,9 @@ fn unfold_header(value: &str) -> String {
         .to_string()
 }
 
-fn raw_header(parsed: &mail_parser::Message, name: &str) -> Option<String> {
+/// 读取一封信的原始信头值（含折行展开）：回执判定与发件人仿冒判定共用，
+/// 保证 IMAP / Graph / 详情载入三方解析结果一致。
+pub(crate) fn raw_header(parsed: &mail_parser::Message, name: &str) -> Option<String> {
     let raw = parsed.raw_message();
     parsed
         .headers()

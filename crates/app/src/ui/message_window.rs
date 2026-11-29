@@ -33,7 +33,7 @@ use crate::ui::{avatar, print_preview, reader, reader_toolbar, window_controls};
 use crate::webview_host::{
     build_body_document, supports_document, BodyView, DocumentAppearance, WebViewHost,
 };
-use kitemail_mail_core::verify::{check_sender_summary, SenderTrust};
+use kitemail_mail_core::verify::{SenderTrust, SpoofWarning};
 
 pub(crate) struct MessageWindow {
     detail: MessageDetail,
@@ -55,6 +55,8 @@ pub(crate) struct MessageWindow {
     webview_appearance: Option<(DocumentAppearance, bool)>,
     /// 已读回执卡片状态（与主阅读器共用 `HylkiApp::receipt_card` 判定）。
     receipt_card: ReceiptCardState,
+    /// 发件人仿冒警告显示模型（与主阅读器共用 `HylkiApp::spoof_warning` 判定）。
+    spoof: SpoofWarning,
     toasts: WindowToastQueue,
     last_rem_scale: u32,
 }
@@ -107,6 +109,17 @@ impl MessageWindow {
         window.set_rem_size(px(16.0 * initial_scale as f32 / 100.0));
 
         let msg_id = detail.id;
+        // 发件人仿冒警告：与主阅读器共用同一判定（Suspicious 受开关控制）。
+        let spoof = app_entity
+            .update(cx, |app, _| {
+                app.spoof_warning(
+                    detail.account_id,
+                    &detail.sender,
+                    detail.sender_check.as_ref(),
+                    detail.auth_results.as_deref(),
+                )
+            })
+            .unwrap_or_else(|_| SpoofWarning::unverified());
         // 独立阅读窗本身就把卡片摆在屏幕上：满足 always 时在此自动发送。
         let receipt_card = app_entity
             .update(cx, |app, _| {
@@ -169,6 +182,8 @@ impl MessageWindow {
                         || this.prefs.clean_links != next_prefs.clean_links
                         || this.prefs.block_remote_images != next_prefs.block_remote_images
                         || this.prefs.ui_text_scale_percent != next_prefs.ui_text_scale_percent
+                        // 仿冒警告横幅受开关控制（Suspicious 级别），切换要立刻生效。
+                        || this.prefs.show_spoof_banner != next_prefs.show_spoof_banner
                         // 第 10 项：工具栏布局变化要立刻反映到独立阅读窗。
                         || this.prefs.reader_toolbar_left != next_prefs.reader_toolbar_left
                         || this.prefs.reader_toolbar_right != next_prefs.reader_toolbar_right
@@ -223,6 +238,23 @@ impl MessageWindow {
                         cx.notify();
                     }
                 }
+                if prefs_changed {
+                    // 开关 / 判定输入变化时按新偏好重算仿冒警告显示模型。
+                    let account_id = this.detail.account_id;
+                    let sender = this.detail.sender.clone();
+                    let sender_check = this.detail.sender_check.clone();
+                    let auth_results = this.detail.auth_results.clone();
+                    if let Ok(spoof) = this.app_entity.update(cx, |app, _| {
+                        app.spoof_warning(
+                            account_id,
+                            &sender,
+                            sender_check.as_ref(),
+                            auth_results.as_deref(),
+                        )
+                    }) {
+                        this.spoof = spoof;
+                    }
+                }
                 if remote_changed || prefs_changed || dark_changed {
                     cx.notify();
                 }
@@ -248,6 +280,7 @@ impl MessageWindow {
             webview: None,
             webview_appearance: None,
             receipt_card,
+            spoof,
             toasts: WindowToastQueue::default(),
             last_rem_scale: initial_scale,
         }
@@ -952,13 +985,15 @@ impl Render for MessageWindow {
             })
             // 邮件头部信息区：主题、发件人头像/姓名/邮箱/认证状态/时间、收件人/抄送、附件列表。
             .child({
-                let sender_check = check_sender_summary(&d.sender, d.auth_results.as_deref());
-                let trust_badge = match sender_check.trust {
-                    SenderTrust::Pass => Some(("已验证", hsla(0.38, 0.65, 0.36, 1.0))),
-                    SenderTrust::Suspicious => Some(("疑似仿冒", hsla(0.10, 0.85, 0.45, 1.0))),
-                    SenderTrust::Fail => Some(("校验失败", p.danger)),
-                    SenderTrust::Unverified => None,
-                };
+                let spoof = self.spoof.clone();
+                let trust_badge = spoof.badge.map(|label| {
+                    let color = match spoof.trust {
+                        SenderTrust::Pass => hsla(0.38, 0.65, 0.36, 1.0),
+                        SenderTrust::Suspicious => hsla(0.10, 0.85, 0.45, 1.0),
+                        _ => p.danger,
+                    };
+                    (label, color)
+                });
                 let app_for_att = self.app_entity.clone();
                 let has_recipients = !d.recipients.trim().is_empty();
                 let has_cc = !d.cc.trim().is_empty();
@@ -1062,6 +1097,20 @@ impl Render for MessageWindow {
                                     .child(SharedString::from(formatted_date)),
                             ),
                     )
+                    .when_some(spoof.banner, |el, banner| {
+                        el.child(
+                            div()
+                                .rounded(px(8.0))
+                                .border_1()
+                                .border_color(p.danger.opacity(0.45))
+                                .bg(p.danger.opacity(0.10))
+                                .text_color(p.danger)
+                                .text_xs()
+                                .px(px(12.0))
+                                .py(px(6.0))
+                                .child(SharedString::from(banner)),
+                        )
+                    })
                     .when(has_att, |el| {
                         el.child(
                             div()
