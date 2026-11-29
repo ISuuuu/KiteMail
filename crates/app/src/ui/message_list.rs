@@ -21,13 +21,13 @@ use std::collections::{HashMap, HashSet};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::Input;
-use gpui_kit::component::menu::{ContextMenu, ContextMenuExt, DropdownMenu, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenu, ContextMenuExt, PopupMenuItem};
 use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::Icon;
 use gpui_kit::component::{h_flex, v_flex, Disableable, Selectable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, Anchor, AppContext, Context, Div, DragMoveEvent, InteractiveElement, IntoElement,
+    div, px, AppContext, Context, Div, DragMoveEvent, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, ParentElement, SharedString, Stateful, StatefulInteractiveElement,
     Styled, Window, WindowControlArea,
 };
@@ -1744,201 +1744,8 @@ pub(crate) fn render(
         (IconName::Inbox, "暂无邮件", "")
     };
 
-    // 顶部排序与多条件筛选下拉菜单。
-    let filter_menu_button = {
-        let entity = cx.entity();
-        let entity_for_popup = entity.clone();
-        let active_labels = quick_filters.active_labels();
-        let active_tooltip = if active_labels.is_empty() {
-            format!("排序与筛选（{}）", current_sort.label())
-        } else {
-            format!(
-                "排序：{}｜已筛选：{}",
-                current_sort.label(),
-                active_labels.join("、")
-            )
-        };
-        let has_active_filter = !quick_filters.is_empty();
-        Button::new("list-filter-menu")
-            .ghost()
-            .compact()
-            .icon(IconName::ListFilter)
-            .when(has_active_filter, |btn| btn.text_color(p.accent))
-            .tooltip(active_tooltip)
-            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
-                let mut menu = menu;
-                for sort in MessageSort::ALL {
-                    let entity_for_item = entity.clone();
-                    let is_current = current_sort == sort;
-                    menu = menu.item(
-                        PopupMenuItem::new(sort.label())
-                            .when(is_current, |item| item.icon(Icon::new(IconName::Check)))
-                            .on_click(move |_, _, cx| {
-                                entity_for_item.update(cx, |this, cx| {
-                                    this.set_list_sort(sort, cx);
-                                });
-                            }),
-                    );
-                }
-                menu = menu.separator();
-
-                let e_unread = entity.clone();
-                menu = menu.item(
-                    PopupMenuItem::new("仅未读")
-                        .when(quick_filters.unread, |item| {
-                            item.icon(Icon::new(IconName::Check))
-                        })
-                        .on_click(move |_, _, cx| {
-                            e_unread.update(cx, |this, cx| this.toggle_quick_filter_unread(cx));
-                        }),
-                );
-
-                let e_starred = entity.clone();
-                menu = menu.item(
-                    PopupMenuItem::new("仅星标")
-                        .when(quick_filters.starred, |item| {
-                            item.icon(Icon::new(IconName::Check))
-                        })
-                        .on_click(move |_, _, cx| {
-                            e_starred.update(cx, |this, cx| this.toggle_quick_filter_starred(cx));
-                        }),
-                );
-
-                let e_att = entity.clone();
-                menu = menu.item(
-                    PopupMenuItem::new("含附件")
-                        .when(quick_filters.has_attachment, |item| {
-                            item.icon(Icon::new(IconName::Check))
-                        })
-                        .on_click(move |_, _, cx| {
-                            e_att.update(cx, |this, cx| this.toggle_quick_filter_attachment(cx));
-                        }),
-                );
-
-                let e_tome = entity.clone();
-                menu = menu.item(
-                    PopupMenuItem::new("直接发给我")
-                        .when(quick_filters.to_me, |item| {
-                            item.icon(Icon::new(IconName::Check))
-                        })
-                        .on_click(move |_, _, cx| {
-                            e_tome.update(cx, |this, cx| this.toggle_quick_filter_to_me(cx));
-                        }),
-                );
-
-                let e_contacts = entity.clone();
-                menu = menu.item(
-                    PopupMenuItem::new("来自联系人")
-                        .when(quick_filters.from_contacts, |item| {
-                            item.icon(Icon::new(IconName::Check))
-                        })
-                        .on_click(move |_, _, cx| {
-                            e_contacts.update(cx, |this, cx| {
-                                this.toggle_quick_filter_from_contacts(cx);
-                            });
-                        }),
-                );
-
-                let e_imp = entity.clone();
-                menu = menu.item(
-                    PopupMenuItem::new("高优先级")
-                        .when(quick_filters.high_importance, |item| {
-                            item.icon(Icon::new(IconName::Check))
-                        })
-                        .on_click(move |_, _, cx| {
-                            e_imp.update(cx, |this, cx| {
-                                this.toggle_quick_filter_high_importance(cx);
-                            });
-                        }),
-                );
-
-                let e_tagged = entity.clone();
-                menu = menu.item(
-                    PopupMenuItem::new("含标签")
-                        .when(quick_filters.tagged, |item| {
-                            item.icon(Icon::new(IconName::Check))
-                        })
-                        .on_click(move |_, _, cx| {
-                            e_tagged.update(cx, |this, cx| this.toggle_quick_filter_tagged(cx));
-                        }),
-                );
-
-                let e_today = entity.clone();
-                menu = menu.item(
-                    PopupMenuItem::new("今天")
-                        .when(quick_filters.today, |item| {
-                            item.icon(Icon::new(IconName::Check))
-                        })
-                        .on_click(move |_, _, cx| {
-                            e_today.update(cx, |this, cx| this.toggle_quick_filter_today(cx));
-                        }),
-                );
-
-                let has_date_range =
-                    quick_filters.date_from_ts.is_some() || quick_filters.date_to_ts.is_some();
-                let e_range = entity.clone();
-                menu = menu.submenu("日期范围", window, cx, move |sub, _, _| {
-                    let today_start = kitemail_mail_core::start_of_today_ts();
-                    let e_7d = e_range.clone();
-                    let e_30d = e_range.clone();
-                    let e_90d = e_range.clone();
-                    let e_clr = e_range.clone();
-                    sub.item(PopupMenuItem::new("最近 7 天").on_click(move |_, _, cx| {
-                        e_7d.update(cx, |this, cx| {
-                            this.set_quick_filter_date_range(
-                                Some(today_start - 6 * 86_400),
-                                None,
-                                cx,
-                            );
-                        });
-                    }))
-                    .item(PopupMenuItem::new("最近 30 天").on_click(move |_, _, cx| {
-                        e_30d.update(cx, |this, cx| {
-                            this.set_quick_filter_date_range(
-                                Some(today_start - 29 * 86_400),
-                                None,
-                                cx,
-                            );
-                        });
-                    }))
-                    .item(PopupMenuItem::new("最近 90 天").on_click(move |_, _, cx| {
-                        e_90d.update(cx, |this, cx| {
-                            this.set_quick_filter_date_range(
-                                Some(today_start - 89 * 86_400),
-                                None,
-                                cx,
-                            );
-                        });
-                    }))
-                    .separator()
-                    .item(
-                        PopupMenuItem::new("清除日期范围")
-                            .disabled(!has_date_range)
-                            .on_click(move |_, _, cx| {
-                                e_clr.update(cx, |this, cx| {
-                                    this.set_quick_filter_date_range(None, None, cx);
-                                });
-                            }),
-                    )
-                });
-
-                let e_clear = entity.clone();
-                menu = menu.separator().item(
-                    PopupMenuItem::new("清除筛选")
-                        .disabled(quick_filters.is_empty())
-                        .on_click(move |_, _, cx| {
-                            e_clear.update(cx, |this, cx| this.clear_quick_filters(cx));
-                        }),
-                );
-                menu
-            })
-            .on_open_change(move |open, _, cx| {
-                entity_for_popup.update(cx, |app, cx| {
-                    app.set_reader_popup_open(*open);
-                    cx.notify();
-                });
-            })
-    };
+    // 顶部「排序与筛选」三块式弹层（对齐 Linux 原版，宽窗三列 / 窄窗堆叠）。
+    let filter_menu_button = crate::ui::message_list_filter::filter_button(app, window, cx);
 
     let can_search_server = !app.demo_mode && app.search_query.trim().chars().count() >= 2;
     let search_scope = app.search_scope;

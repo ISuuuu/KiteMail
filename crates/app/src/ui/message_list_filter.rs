@@ -1,0 +1,541 @@
+//! 收件箱「排序与筛选」弹层（对齐 Linux 原版，见
+//! docs/gpui-linux-settings-parity-audit.md 第 23 项）。
+//!
+//! 同一弹层并排三块：
+//! 1. **显示与排序** —— 发件人／收件人单选、六种排序、「应用于所有文件夹」；
+//! 2. **仅显示** —— 八个复选条件与「清除筛选」；
+//! 3. **日期** —— 起始／结束日切换、月历、清除日期。
+//!
+//! 宽窗三列、窄窗按同一顺序堆叠并在弹层内滚动。点击任一项只改应用状态，
+//! 弹层保持打开（可连续调整），由偏好与分页查询立即驱动列表刷新。
+
+use chrono::{Datelike, NaiveDate};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::popover::Popover;
+use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::Icon;
+use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::{
+    div, px, Anchor, AnyElement, Context, Div, ElementId, Entity, InteractiveElement, IntoElement,
+    ParentElement, Stateful, StatefulInteractiveElement, Styled, Window,
+};
+use kitemail_mail_core::{MessageSort, QuickFilterSet};
+
+use crate::app::{DateEnd, HylkiApp};
+use crate::theme;
+
+/// 三列并排所需的最小窗口宽度（低于此值按同一顺序纵向堆叠）。
+const WIDE_PANEL_MIN_WIDTH: f32 = 720.0;
+/// 弹层内日历格边长。
+const CAL_CELL: f32 = 26.0;
+
+/// 弹层内容构建所需的会话状态快照（全部为可 Copy 的纯值，便于回调捕获）。
+#[derive(Clone, Copy)]
+struct PanelState {
+    p: theme::HylkiPalette,
+    sort: MessageSort,
+    sorts_active: bool,
+    show_recipients: bool,
+    filters: QuickFilterSet,
+    days: [Option<NaiveDate>; 2],
+    editing: Option<DateEnd>,
+    cal_year: i32,
+    cal_month: u8,
+    wide: bool,
+}
+
+/// 顶部栏「排序与筛选」按钮 + 三块式弹层。统一收件箱与账号收件箱共用。
+pub(crate) fn filter_button(
+    app: &HylkiApp,
+    window: &Window,
+    cx: &mut Context<HylkiApp>,
+) -> impl IntoElement {
+    let p = theme::current(cx);
+    let filters = app.quick_filters;
+    let sort = app.list_sort;
+    let open = app.list_filter_open;
+    let active = !filters.is_empty();
+    let tooltip = if filters.active_labels().is_empty() {
+        format!("排序与筛选（{}）", sort.label())
+    } else {
+        format!(
+            "排序：{}｜已筛选：{}",
+            sort.label(),
+            filters.active_labels().join("、")
+        )
+    };
+    let state = PanelState {
+        p,
+        sort,
+        sorts_active: app.list_sort_overrides_active(),
+        show_recipients: app.list_view_shows_recipients(),
+        filters,
+        days: app.filter_range_days(),
+        editing: app.filter_date_editing,
+        cal_year: app.filter_cal_year,
+        cal_month: app.filter_cal_month,
+        wide: window.viewport_size().width >= px(WIDE_PANEL_MIN_WIDTH),
+    };
+    let entity = cx.entity();
+    let entity_for_open = entity.clone();
+    Popover::new("list-filter-popover")
+        .anchor(Anchor::TopRight)
+        .open(open)
+        .overlay_closable(true)
+        .trigger(
+            Button::new("list-filter-menu")
+                .ghost()
+                .compact()
+                .icon(IconName::ListFilter)
+                .when(active, |btn| btn.text_color(p.accent))
+                .tooltip(tooltip),
+        )
+        .content(move |_, _, _| panel(state, entity.clone()))
+        .on_open_change(move |is_open, _, cx| {
+            entity_for_open.update(cx, |app, cx| {
+                app.list_filter_open = *is_open;
+                // 弹层打开时正文 WebView2 让位，关闭后恢复，避免 HTML 盖住弹层。
+                app.set_reader_popup_open(*is_open);
+                cx.notify();
+            });
+        })
+}
+
+/// 弹层主体：宽窗三列、窄窗纵向堆叠；超高时内部滚动。
+fn panel(s: PanelState, entity: Entity<HylkiApp>) -> AnyElement {
+    let body = if s.wide {
+        h_flex().items_start().w(px(628.0)).max_h(px(480.0))
+    } else {
+        v_flex().w(px(236.0)).max_h(px(520.0))
+    };
+    body.id("list-filter-panel")
+        .overflow_y_scrollbar()
+        .text_sm()
+        .text_color(s.p.text)
+        .child(block_sort(&s, &entity))
+        .child(column_divider(&s))
+        .child(block_filters(&s, &entity))
+        .child(column_divider(&s))
+        .child(block_dates(&s, &entity))
+        .into_any_element()
+}
+
+fn column_divider(s: &PanelState) -> Div {
+    if s.wide {
+        div().w(px(1.0)).self_stretch().bg(s.p.border).mx(px(6.0))
+    } else {
+        div().h(px(1.0)).my(px(6.0)).bg(s.p.border)
+    }
+}
+
+fn section_title(s: &PanelState, label: &'static str) -> Div {
+    div()
+        .px(px(6.0))
+        .pt(px(2.0))
+        .pb(px(3.0))
+        .text_xs()
+        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+        .text_color(s.p.text_muted)
+        .child(label)
+}
+
+/// 单一勾选行：左侧固定 14px 图标槽（选中显示对勾），`checked` 行不再响应点击。
+fn check_row(
+    p: theme::HylkiPalette,
+    entity: Entity<HylkiApp>,
+    id: impl Into<ElementId>,
+    label: &'static str,
+    checked: bool,
+    enabled: bool,
+    on_click: impl Fn(&mut HylkiApp, &mut Context<HylkiApp>) + 'static,
+) -> Stateful<Div> {
+    // 选中项本身不可再点（避免无意义的重载），但文字仍按正文色展示。
+    let text_color = if enabled || checked {
+        p.text
+    } else {
+        p.text_muted
+    };
+    let mut row = h_flex()
+        .id(id)
+        .h(px(26.0))
+        .px(px(6.0))
+        .gap(px(5.0))
+        .items_center()
+        .rounded(px(5.0))
+        .text_color(text_color)
+        .child(div().w(px(14.0)).flex_shrink_0().when(checked, |el| {
+            el.child(Icon::new(IconName::Check).size_3().text_color(p.accent))
+        }))
+        .child(div().flex_1().min_w_0().truncate().child(label));
+    if enabled {
+        row = row
+            .cursor_pointer()
+            .hover(move |style| style.bg(p.accent_soft()))
+            .on_click(move |_, _, cx| {
+                entity.update(cx, |app, cx| {
+                    on_click(app, cx);
+                    cx.notify();
+                });
+            });
+    }
+    row
+}
+
+/// 第一块：发件人／收件人单选 + 六种排序 + 应用于所有文件夹。
+fn block_sort(s: &PanelState, entity: &Entity<HylkiApp>) -> Div {
+    let p = s.p;
+    let mut col = v_flex()
+        .w(px(204.0))
+        .flex_shrink_0()
+        .gap(px(1.0))
+        .child(section_title(s, "显示"));
+    for (idx, (label, want_recipients)) in [("发件人", false), ("收件人", true)]
+        .into_iter()
+        .enumerate()
+    {
+        let checked = s.show_recipients == want_recipients;
+        col = col.child(check_row(
+            p,
+            entity.clone(),
+            ("filter-names", idx),
+            label,
+            checked,
+            !checked,
+            move |app, cx| app.set_list_show_recipients(want_recipients, cx),
+        ));
+    }
+    col = col.child(div().h(px(1.0)).my(px(4.0)).mx(px(6.0)).bg(p.border));
+    col = col.child(section_title(s, "排序"));
+    for (idx, sort) in MessageSort::ALL.into_iter().enumerate() {
+        let checked = s.sort == sort;
+        col = col.child(check_row(
+            p,
+            entity.clone(),
+            ("filter-sort", idx),
+            sort.label(),
+            checked,
+            !checked,
+            move |app, cx| app.set_list_sort(sort, cx),
+        ));
+    }
+    let sorts_active = s.sorts_active;
+    let text_color = if sorts_active { p.accent } else { p.text_muted };
+    let entity_apply = entity.clone();
+    col.child(
+        h_flex()
+            .id("filter-apply-all")
+            .mt(px(3.0))
+            .h(px(26.0))
+            .px(px(6.0))
+            .items_center()
+            .rounded(px(5.0))
+            .text_xs()
+            .text_color(text_color)
+            .cursor_pointer()
+            .hover(move |style| style.bg(p.accent_soft()))
+            .child("应用于所有文件夹")
+            .on_click(move |_, _, cx| {
+                if !sorts_active {
+                    return;
+                }
+                entity_apply.update(cx, |app, cx| {
+                    app.apply_list_sort_to_all_folders(cx);
+                    cx.notify();
+                });
+            }),
+    )
+}
+
+/// 第二块：八个复选条件 + 清除筛选。
+fn block_filters(s: &PanelState, entity: &Entity<HylkiApp>) -> Div {
+    let p = s.p;
+    let f = s.filters;
+    let items: [(&'static str, bool); 8] = [
+        ("未读", f.unread),
+        ("星标", f.starred),
+        ("含附件", f.has_attachment),
+        ("发给我", f.to_me),
+        ("来自联系人", f.from_contacts),
+        ("高优先级", f.high_importance),
+        ("含标签", f.tagged),
+        ("今天", f.today),
+    ];
+    let mut col = v_flex()
+        .w(px(172.0))
+        .flex_shrink_0()
+        .gap(px(1.0))
+        .child(section_title(s, "仅显示"));
+    for (idx, (label, checked)) in items.into_iter().enumerate() {
+        col = col.child(check_row(
+            p,
+            entity.clone(),
+            ("filter-flag", idx),
+            label,
+            checked,
+            true,
+            move |app, cx| match idx {
+                0 => app.toggle_quick_filter_unread(cx),
+                1 => app.toggle_quick_filter_starred(cx),
+                2 => app.toggle_quick_filter_attachment(cx),
+                3 => app.toggle_quick_filter_to_me(cx),
+                4 => app.toggle_quick_filter_from_contacts(cx),
+                5 => app.toggle_quick_filter_high_importance(cx),
+                6 => app.toggle_quick_filter_tagged(cx),
+                _ => app.toggle_quick_filter_today(cx),
+            },
+        ));
+    }
+    let can_clear = !f.is_empty();
+    let text_color = if can_clear { p.accent } else { p.text_muted };
+    let entity_clear = entity.clone();
+    col.child(
+        h_flex()
+            .id("filter-clear")
+            .mt(px(3.0))
+            .h(px(26.0))
+            .px(px(6.0))
+            .items_center()
+            .rounded(px(5.0))
+            .text_xs()
+            .text_color(text_color)
+            .cursor_pointer()
+            .hover(move |style| style.bg(p.accent_soft()))
+            .child("清除筛选")
+            .on_click(move |_, _, cx| {
+                if !can_clear {
+                    return;
+                }
+                entity_clear.update(cx, |app, cx| {
+                    app.clear_quick_filters(cx);
+                    cx.notify();
+                });
+            }),
+    )
+}
+
+/// 第三块：起始／结束日期切换 + 月历 + 清除日期。
+fn block_dates(s: &PanelState, entity: &Entity<HylkiApp>) -> Div {
+    let p = s.p;
+    let [from, to] = s.days;
+    let mut col = v_flex()
+        .flex_1()
+        .min_w_0()
+        .gap(px(1.0))
+        .child(section_title(s, "日期"));
+    // 起始／结束两端：点击切换日历编辑端，当前编辑端描边高亮。
+    let end_rows = [
+        ("起始日期", from, DateEnd::From),
+        ("结束日期", to, DateEnd::To),
+    ];
+    for (idx, (label, day, end)) in end_rows.into_iter().enumerate() {
+        let active = s.editing == Some(end);
+        let border = if active { p.accent } else { p.border };
+        let value_color = if day.is_some() { p.text } else { p.text_muted };
+        let value = match day {
+            Some(d) => format!("{}/{:02}/{:02}", d.year(), d.month(), d.day()),
+            None => "不限日期".to_string(),
+        };
+        let entity_row = entity.clone();
+        col = col.child(
+            h_flex()
+                .id(("filter-date-row", idx))
+                .h(px(26.0))
+                .px(px(6.0))
+                .items_center()
+                .gap(px(6.0))
+                .rounded(px(5.0))
+                .cursor_pointer()
+                .border_1()
+                .border_color(border)
+                .hover(move |style| style.bg(p.accent_soft()))
+                .text_xs()
+                .child(div().text_color(p.text_muted).child(label))
+                .child(div().ml_auto().text_color(value_color).child(value))
+                .on_click(move |_, _, cx| {
+                    entity_row.update(cx, |app, cx| {
+                        app.set_filter_date_editing(Some(end));
+                        // 未设置的一端先跳到今天所在月，便于直接点选。
+                        if day.is_none() {
+                            app.jump_filter_calendar_to_today();
+                        }
+                        cx.notify();
+                    });
+                }),
+        );
+    }
+    col = col.child(calendar(s, entity));
+    let has_dates = from.is_some() || to.is_some();
+    let text_color = if has_dates { p.accent } else { p.text_muted };
+    let entity_clear = entity.clone();
+    col.child(
+        h_flex()
+            .id("filter-clear-dates")
+            .mt(px(3.0))
+            .h(px(26.0))
+            .px(px(6.0))
+            .items_center()
+            .rounded(px(5.0))
+            .text_xs()
+            .text_color(text_color)
+            .cursor_pointer()
+            .hover(move |style| style.bg(p.accent_soft()))
+            .child("清除日期")
+            .on_click(move |_, _, cx| {
+                if !has_dates {
+                    return;
+                }
+                entity_clear.update(cx, |app, cx| {
+                    app.clear_filter_dates(cx);
+                    cx.notify();
+                });
+            }),
+    )
+}
+
+/// 月历：月份导航 + 周标题 + 日期格；区间内浅底、两端实底、今天描边。
+fn calendar(s: &PanelState, entity: &Entity<HylkiApp>) -> Div {
+    let p = s.p;
+    let [from, to] = s.days;
+    let year = s.cal_year;
+    let month = s.cal_month as u32;
+    let first = NaiveDate::from_ymd_opt(year, month, 1);
+    let today = chrono::Local::now().date_naive();
+
+    let header = h_flex()
+        .h(px(26.0))
+        .px(px(2.0))
+        .items_center()
+        .gap(px(2.0))
+        .child(nav_button(p, entity.clone(), ("cal-prev", 0), "‹", -1))
+        .child(
+            div()
+                .flex_1()
+                .text_center()
+                .text_xs()
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .text_color(p.text)
+                .child(format!("{year}年{month}月")),
+        )
+        .child(nav_button(p, entity.clone(), ("cal-next", 1), "›", 1));
+
+    let mut grid = div().grid().grid_cols(7).gap(px(1.0)).w_full();
+    for w in ["一", "二", "三", "四", "五", "六", "日"] {
+        grid = grid.child(
+            div()
+                .h(px(20.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_xs()
+                .text_color(p.text_muted)
+                .child(w),
+        );
+    }
+    let offset = first
+        .map(|d| d.weekday().num_days_from_monday() as usize)
+        .unwrap_or(0);
+    for _ in 0..offset {
+        grid = grid.child(div().h(px(CAL_CELL)));
+    }
+    if let Some(first) = first {
+        let total = days_in_month(year, month);
+        for d in 1..=total {
+            let Some(day) = NaiveDate::from_ymd_opt(year, month, d) else {
+                continue;
+            };
+            let is_from = from == Some(day);
+            let is_to = to == Some(day);
+            let in_range = matches!((from, to), (Some(a), Some(b)) if day > a && day < b);
+            let is_today = day == today;
+            let text_color = if is_from || is_to {
+                p.accent_fg
+            } else if in_range {
+                p.accent
+            } else {
+                p.text
+            };
+            let entity_day = entity.clone();
+            grid = grid.child(
+                div()
+                    .id((
+                        "cal-day",
+                        (year as usize) * 10_000 + month as usize * 100 + d as usize,
+                    ))
+                    .h(px(CAL_CELL))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.0))
+                    .text_xs()
+                    .cursor_pointer()
+                    .text_color(text_color)
+                    .when(is_from || is_to, |el| el.bg(p.accent))
+                    .when(in_range, |el| el.bg(p.accent_soft()))
+                    .when(is_today && !(is_from || is_to), |el| {
+                        el.border_1().border_color(p.accent).text_color(p.accent)
+                    })
+                    .hover(move |style| style.bg(p.accent_soft()))
+                    .child(d.to_string())
+                    .on_click(move |_, _, cx| {
+                        entity_day.update(cx, |app, cx| {
+                            app.set_filter_date_day(day, cx);
+                            cx.notify();
+                        });
+                    }),
+            );
+        }
+        let _ = first;
+    }
+
+    v_flex()
+        .w(px(CAL_CELL * 7.0 + 6.0))
+        .flex_shrink_0()
+        .mt(px(3.0))
+        .gap(px(1.0))
+        .child(header)
+        .child(grid)
+}
+
+fn nav_button(
+    p: theme::HylkiPalette,
+    entity: Entity<HylkiApp>,
+    id: (&'static str, usize),
+    glyph: &'static str,
+    delta: i32,
+) -> Stateful<Div> {
+    h_flex()
+        .id(id)
+        .w(px(20.0))
+        .h(px(20.0))
+        .items_center()
+        .justify_center()
+        .rounded(px(5.0))
+        .cursor_pointer()
+        .text_color(p.text_muted)
+        .hover(move |style| style.bg(p.accent_soft()))
+        .child(glyph)
+        .on_click(move |_, _, cx| {
+            entity.update(cx, |app, cx| {
+                app.shift_filter_calendar_month(delta);
+                cx.notify();
+            });
+        })
+}
+
+/// 当月天数（下月一日回退一天，避免手写闰年判断）。
+fn days_in_month(year: i32, month: u32) -> u32 {
+    let (ny, nm) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+    match (
+        NaiveDate::from_ymd_opt(ny, nm, 1),
+        NaiveDate::from_ymd_opt(year, month, 1),
+    ) {
+        (Some(next), Some(cur)) => (next - cur).num_days() as u32,
+        _ => 30,
+    }
+}

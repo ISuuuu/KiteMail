@@ -24,15 +24,16 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::{
     ContextMenu, ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem,
 };
+use gpui_kit::component::popover::Popover;
 use gpui_kit::component::resizable::{resize_handle, HandleEdge};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::Icon;
 use gpui_kit::component::{h_flex, v_flex, Disableable, Selectable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, App, AppContext, Axis, Context, Div, Entity, Global, InteractiveElement, IntoElement,
-    ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, Window,
-    WindowControlArea,
+    div, px, Anchor, AnyElement, App, AppContext, Axis, Context, Div, Entity, Global,
+    InteractiveElement, IntoElement, ParentElement, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, Window, WindowControlArea,
 };
 use kitemail_mail_core::config::{
     self, AccountConfig, AuthBackend, SidebarFolderRef, SidebarFolderRole,
@@ -2619,197 +2620,397 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
         .into_any_element()
 }
 
-/// 主菜单按钮（宽栏顶栏与窄轨共用）。分组与顺序对齐原版 boot.rs
-/// `build_main_menu`：设置类（账号管理 / 显示隐藏账号列表）→ 窗口类
-/// （全屏 / 主题 / 偏好设置）→ 帮助类（命令面板 / 快捷键 / 关于）→ 退出。
+/// 主菜单按钮（宽栏顶栏与窄轨共用）。弹层移植 Tauri + Vue 分支的整块主菜单
+/// （docs/gpui-linux-settings-parity-audit.md 第 22 项）：紧凑圆角面板、动作与
+/// 快捷键分列，阅读布局「右侧 / 下方 / 关闭」与主题「跟随系统 / 浅色 / 深色」
+/// 三段式控件 + 双列配色色块；分区与 Tauri 版 `FolderSidebar.vue` 对齐。
 fn main_menu_button(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> impl IntoElement {
-    let dark = app.dark_mode;
+    let p = theme::current(cx);
     let demo_mode = app.demo_mode;
     let show_accounts = app.show_accounts;
     let reader_position = app.reader_position;
     let focus_mode = app.focus_mode;
     let lock_enabled = app.has_app_lock_passcode();
+    let theme_id = app.theme_id;
+    let dark_pref = app.prefs.dark_mode;
+    let dark = app.dark_mode;
     let entity = cx.entity();
-    let entity_for_accounts = entity.clone();
-    let entity_for_fullscreen = entity.clone();
-    let entity_for_theme = entity.clone();
-    let entity_for_prefs = entity.clone();
-    let entity_for_palette = entity.clone();
-    let entity_for_shortcuts = entity.clone();
-    let entity_for_about = entity.clone();
-    let entity_for_lock = entity.clone();
-    let entity_for_quit = entity.clone();
-    let entity_for_reader_pos = entity.clone();
-    let entity_for_focus = entity.clone();
-    let entity_for_popup = entity.clone();
-    Button::new("sb-menu")
-        .ghost()
-        .compact()
-        .icon(IconName::Menu)
-        .dropdown_menu(move |menu, window, cx| {
-            let entity = entity.clone();
-            let entity_for_accounts = entity_for_accounts.clone();
-            let entity_for_fullscreen = entity_for_fullscreen.clone();
-            let entity_for_theme = entity_for_theme.clone();
-            let entity_for_prefs = entity_for_prefs.clone();
-            let entity_for_palette = entity_for_palette.clone();
-            let entity_for_shortcuts = entity_for_shortcuts.clone();
-            let entity_for_about = entity_for_about.clone();
-            let entity_for_lock = entity_for_lock.clone();
-            let entity_for_quit = entity_for_quit.clone();
-            let entity_for_reader_pos = entity_for_reader_pos.clone();
-            let entity_for_focus = entity_for_focus.clone();
-            let menu = menu
-                .item(
-                    // 演示模式下账号管理不可用（无 worker 账号可编辑）。
-                    PopupMenuItem::new("账号管理")
-                        .icon(Icon::new(IconName::Settings))
-                        .disabled(demo_mode)
-                        .on_click(move |_, _, cx| {
-                            entity.update(cx, |app, cx| {
-                                app.open_account_manager(cx);
-                            });
-                        }),
-                )
-                .item(
-                    // 对齐原版「Show Accounts」（Ctrl+Shift+A）：隐藏 / 恢复侧栏账号区段。
-                    PopupMenuItem::new(if show_accounts {
-                        "隐藏账号列表  Ctrl+Shift+A"
-                    } else {
-                        "显示账号列表  Ctrl+Shift+A"
-                    })
-                    .icon(Icon::new(IconName::PanelLeft))
-                    .on_click(move |_, _, cx| {
-                        entity_for_accounts.update(cx, |app, cx| {
-                            app.toggle_accounts_list(cx);
-                        });
-                    }),
-                )
-                .separator()
-                // L-6：阅读器位置子菜单（右上 / 下方 / 关闭，当前项打勾，Ctrl+Alt+1/2/3），
-                // 对齐原版主菜单「Reading Pane」单选组（#475）。
-                .submenu("阅读器位置", window, cx, move |mut sub, _, _| {
-                    for (label, position) in [
-                        ("右侧  Ctrl+Alt+1", ReaderPosition::Right),
-                        ("下方  Ctrl+Alt+2", ReaderPosition::Below),
-                        ("关闭  Ctrl+Alt+3", ReaderPosition::Hidden),
-                    ] {
-                        let e_pos = entity_for_reader_pos.clone();
-                        let is_current = reader_position == position;
-                        sub = sub.item(PopupMenuItem::new(label).checked(is_current).on_click(
-                            move |_, _, cx| {
-                                e_pos.update(cx, |app, cx| {
-                                    app.set_reader_position(position, cx);
-                                });
-                            },
-                        ));
-                    }
-                    sub
-                })
-                .item(
-                    // L-6：专注模式开关（会话级，Ctrl+Shift+F，对齐原版 focus-mode）。
-                    PopupMenuItem::new(if focus_mode {
-                        "关闭专注模式  Ctrl+Shift+F"
-                    } else {
-                        "专注模式  Ctrl+Shift+F"
-                    })
-                    .checked(focus_mode)
-                    .icon(Icon::new(IconName::Eye))
-                    .on_click(move |_, _, cx| {
-                        entity_for_focus.update(cx, |app, cx| {
-                            app.toggle_focus_mode(cx);
-                        });
-                    }),
-                )
-                .item(
-                    PopupMenuItem::new("全屏切换  F11")
-                        .icon(Icon::new(IconName::Maximize))
-                        .on_click(move |_, window, cx| {
-                            entity_for_fullscreen.update(cx, |app, cx| {
-                                app.toggle_fullscreen(window, cx);
-                            });
-                        }),
-                )
-                .item(
-                    PopupMenuItem::new(if dark {
-                        "切换亮色主题"
-                    } else {
-                        "切换暗色主题"
-                    })
-                    .icon(Icon::new(if dark { IconName::Sun } else { IconName::Moon }))
-                    .on_click(move |_, _, cx| {
-                        entity_for_theme.update(cx, |app, cx| {
-                            app.toggle_theme(cx);
-                        });
-                    }),
-                )
-                .item(
-                    PopupMenuItem::new("设置  Ctrl+,")
-                        .icon(Icon::new(IconName::Settings2))
-                        .on_click(move |_, window, cx| {
-                            entity_for_prefs.update(cx, |app, cx| {
-                                app.open_preferences(window, cx);
-                            });
-                        }),
-                )
-                .separator()
-                .item(
-                    PopupMenuItem::new("命令面板  Ctrl+K")
-                        .icon(Icon::new(IconName::Command))
-                        .on_click(move |_, window, cx| {
-                            entity_for_palette.update(cx, |app, cx| {
-                                app.open_command_palette(window, cx, false);
-                            });
-                        }),
-                )
-                .item(
-                    PopupMenuItem::new("键盘快捷键  F1")
-                        .icon(Icon::new(IconName::Keyboard))
-                        .on_click(move |_, _, cx| {
-                            entity_for_shortcuts.update(cx, |app, cx| {
-                                app.open_shortcuts(cx);
-                            });
-                        }),
-                )
-                .item(
-                    PopupMenuItem::new("关于 KiteMail")
-                        .icon(Icon::new(IconName::Info))
-                        .on_click(move |_, _, cx| {
-                            entity_for_about.update(cx, |app, cx| {
-                                app.open_about(cx);
-                            });
-                        }),
-                )
-                .separator();
-            let menu = if lock_enabled {
-                menu.item(
-                    PopupMenuItem::new("立即锁定  Ctrl+Shift+L")
-                        .icon(Icon::new(IconName::Ban))
-                        .on_click(move |_, _, cx| {
-                            entity_for_lock.update(cx, |app, cx| {
-                                app.lock_app(cx);
-                            });
-                        }),
-                )
-            } else {
-                menu
-            };
-            menu.item(
-                PopupMenuItem::new("退出 KiteMail")
-                    .icon(Icon::new(IconName::LogOut))
-                    .on_click(move |_, _, cx| {
-                        entity_for_quit.update(cx, |app, cx| {
-                            app.quit_app(cx);
-                        });
-                    }),
+    let entity_for_open = entity.clone();
+    Popover::new("sb-menu-popover")
+        .anchor(Anchor::TopLeft)
+        .open(app.main_menu_open)
+        .trigger(
+            Button::new("sb-menu")
+                .ghost()
+                .compact()
+                .icon(IconName::Menu),
+        )
+        .content(move |_, window, _| {
+            main_menu_panel(
+                MenuPanelState {
+                    p,
+                    demo_mode,
+                    show_accounts,
+                    reader_position,
+                    focus_mode,
+                    lock_enabled,
+                    theme_id,
+                    dark_pref,
+                    dark,
+                },
+                entity.clone(),
+                window,
             )
         })
         .on_open_change(move |open, _, cx| {
-            entity_for_popup.update(cx, |app, cx| {
+            entity_for_open.update(cx, |app, cx| {
+                app.main_menu_open = *open;
                 app.set_reader_popup_open(*open);
                 cx.notify();
             });
         })
+}
+
+/// 弹层内容构建所需的会话状态快照（弹层随主窗口每帧重建，直接捕获值即可）。
+struct MenuPanelState {
+    p: theme::HylkiPalette,
+    demo_mode: bool,
+    show_accounts: bool,
+    reader_position: ReaderPosition,
+    focus_mode: bool,
+    lock_enabled: bool,
+    theme_id: &'static str,
+    dark_pref: Option<bool>,
+    dark: bool,
+}
+
+/// 弹层面板：区块与 Tauri 版对齐 —— 账号区 → 阅读布局（分段 + 专注 / 全屏）
+/// → 应用主题（分段 + 双列色块）→ 工具区 → 退出区；超高时面板内滚动。
+fn main_menu_panel(s: MenuPanelState, entity: Entity<HylkiApp>, window: &mut Window) -> AnyElement {
+    let max_h = (window.viewport_size().height - px(56.0)).max(px(240.0));
+    let menu = v_flex()
+        .id("main-menu-scroll")
+        .w(px(226.0))
+        .max_h(max_h)
+        .overflow_y_scrollbar()
+        .gap(px(1.0))
+        .text_sm()
+        .text_color(s.p.text)
+        .child(menu_row(
+            &s,
+            &entity,
+            "mm-accounts",
+            "账号管理",
+            None,
+            if s.demo_mode { None } else { Some(()) },
+            Some(IconName::Settings),
+            move |app, _, cx| app.open_account_manager(cx),
+        ))
+        .child(menu_row(
+            &s,
+            &entity,
+            "mm-show-accounts",
+            if s.show_accounts {
+                "隐藏账号列表"
+            } else {
+                "显示账号列表"
+            },
+            Some("Ctrl+Shift+A"),
+            Some(()),
+            Some(IconName::PanelLeft),
+            move |app, _, cx| app.toggle_accounts_list(cx),
+        ))
+        .child(menu_row(
+            &s,
+            &entity,
+            "mm-preferences",
+            "设置",
+            Some("Ctrl+,"),
+            Some(()),
+            Some(IconName::Settings2),
+            move |app, window, cx| app.open_preferences(window, cx),
+        ))
+        .child(menu_divider(&s.p))
+        .child(menu_section_label(&s.p, "阅读布局"))
+        .child(menu_segmented(
+            &entity,
+            "mm-reader-pos",
+            &[
+                ("右侧", ReaderPosition::Right),
+                ("下方", ReaderPosition::Below),
+                ("关闭", ReaderPosition::Hidden),
+            ],
+            s.reader_position,
+            &s.p,
+            move |app, _, cx, position| app.set_reader_position(position, cx),
+        ))
+        .child(menu_row(
+            &s,
+            &entity,
+            "mm-focus",
+            if s.focus_mode {
+                "关闭专注模式"
+            } else {
+                "专注模式"
+            },
+            Some("Ctrl+Shift+F"),
+            Some(()),
+            Some(IconName::Eye),
+            move |app, _, cx| app.toggle_focus_mode(cx),
+        ))
+        .child(menu_row(
+            &s,
+            &entity,
+            "mm-fullscreen",
+            "全屏切换",
+            Some("F11"),
+            Some(()),
+            Some(IconName::Maximize),
+            move |app, window, cx| app.toggle_fullscreen(window, cx),
+        ))
+        .child(menu_divider(&s.p))
+        .child(menu_section_label(&s.p, "应用主题"))
+        .child(menu_segmented(
+            &entity,
+            "mm-dark-mode",
+            &[
+                ("跟随系统", None),
+                ("浅色", Some(false)),
+                ("深色", Some(true)),
+            ],
+            s.dark_pref,
+            &s.p,
+            move |app, _, cx, mode| app.mutate_preferences(cx, |prefs| prefs.dark_mode = mode),
+        ))
+        .child(menu_theme_grid(&s, &entity))
+        .child(menu_divider(&s.p))
+        .child(menu_row(
+            &s,
+            &entity,
+            "mm-palette",
+            "命令面板",
+            Some("Ctrl+K"),
+            Some(()),
+            Some(IconName::Command),
+            move |app, window, cx| app.open_command_palette(window, cx, false),
+        ))
+        .child(menu_row(
+            &s,
+            &entity,
+            "mm-shortcuts",
+            "键盘快捷键",
+            Some("F1"),
+            Some(()),
+            Some(IconName::Keyboard),
+            move |app, _, cx| app.open_shortcuts(cx),
+        ))
+        .child(menu_row(
+            &s,
+            &entity,
+            "mm-about",
+            "关于 KiteMail",
+            None,
+            Some(()),
+            Some(IconName::Info),
+            move |app, _, cx| app.open_about(cx),
+        ))
+        .child(menu_divider(&s.p));
+    let menu = if s.lock_enabled {
+        menu.child(menu_row(
+            &s,
+            &entity,
+            "mm-lock",
+            "立即锁定",
+            Some("Ctrl+Shift+L"),
+            Some(()),
+            Some(IconName::Ban),
+            move |app, _, cx| app.lock_app(cx),
+        ))
+    } else {
+        menu
+    };
+    menu.child(
+        menu_row(
+            &s,
+            &entity,
+            "mm-quit",
+            "退出 KiteMail",
+            None,
+            Some(()),
+            Some(IconName::LogOut),
+            move |app, _, cx| app.quit_app(cx),
+        )
+        .text_color(s.p.danger),
+    )
+    .into_any_element()
+}
+
+/// 弹层内分隔线（对齐 Tauri `km-menu-divider`）。
+fn menu_divider(p: &theme::HylkiPalette) -> Div {
+    div().h(px(1.0)).my(px(4.0)).bg(p.border)
+}
+
+/// 弹层分区小标题（对齐 Tauri `km-menu-section-label`）。
+fn menu_section_label(p: &theme::HylkiPalette, label: &'static str) -> Div {
+    div()
+        .px(px(8.0))
+        .pt(px(4.0))
+        .pb(px(2.0))
+        .text_xs()
+        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+        .text_color(p.text_muted)
+        .child(label)
+}
+
+/// 三段式分段控件（对齐 Tauri `km-menu-segmented` / `km-seg-btn`）：
+/// 当前项 accent 底色白字加粗，其余描边样式。
+fn menu_segmented<T: Copy + PartialEq + 'static>(
+    entity: &Entity<HylkiApp>,
+    id: &'static str,
+    options: &[(&'static str, T)],
+    current: T,
+    p: &theme::HylkiPalette,
+    on_select: impl Fn(&mut HylkiApp, &mut Window, &mut Context<HylkiApp>, T) + Copy + 'static,
+) -> Div {
+    let mut row = h_flex().gap(px(4.0)).px(px(4.0)).pb(px(4.0));
+    for (idx, (label, value)) in options.iter().enumerate() {
+        let active = *value == current;
+        let entity = entity.clone();
+        let on_select = on_select;
+        let value = *value;
+        row = row.child(
+            Button::new((id, idx))
+                .compact()
+                .label(*label)
+                .flex_1()
+                .h(px(26.0))
+                .text_xs()
+                .when(active, |btn| btn.primary())
+                .when(!active, |btn| {
+                    btn.outline()
+                        .text_color(p.text)
+                        .on_click(move |_, window, cx| {
+                            entity.update(cx, |app, cx| {
+                                on_select(app, window, cx, value);
+                                cx.notify();
+                            });
+                        })
+                }),
+        );
+    }
+    row
+}
+
+/// 双列配色色块（对齐 Tauri `km-theme-grid` / `km-theme-swatch-btn`）：
+/// 每项圆形 accent 色点 + 名称，选中态 accent 描边、软底、加粗与对勾。
+fn menu_theme_grid(s: &MenuPanelState, entity: &Entity<HylkiApp>) -> Div {
+    let mut grid = div()
+        .grid()
+        .grid_cols(2)
+        .gap(px(4.0))
+        .px(px(4.0))
+        .pb(px(4.0));
+    for (idx, (id, label)) in theme::THEME_LIST.iter().enumerate() {
+        let active = *id == s.theme_id;
+        let swatch_accent = theme::palette_for(id, s.dark).accent;
+        let entity = entity.clone();
+        let theme_id = *id;
+        grid = grid.child(
+            h_flex()
+                .id(("mm-theme-swatch", idx))
+                .h(px(26.0))
+                .px(px(7.0))
+                .gap(px(5.0))
+                .items_center()
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(if active { s.p.accent } else { s.p.border })
+                .when(active, |el| el.bg(s.p.accent_soft()))
+                .cursor_pointer()
+                .text_xs()
+                .font_weight(if active {
+                    gpui_kit::FontWeight::SEMIBOLD
+                } else {
+                    gpui_kit::FontWeight::NORMAL
+                })
+                .text_color(if active { s.p.accent } else { s.p.text })
+                .child(
+                    div()
+                        .rounded_full()
+                        .w(px(9.0))
+                        .h(px(9.0))
+                        .flex_shrink_0()
+                        .bg(swatch_accent),
+                )
+                .child(div().flex_1().truncate().child(*label))
+                .when(active, |el| el.child(Icon::new(IconName::Check).size_3()))
+                .on_click(move |_, _, cx| {
+                    entity.update(cx, |app, cx| {
+                        app.main_menu_open = false;
+                        app.set_reader_popup_open(false);
+                        app.mutate_preferences(cx, |prefs| prefs.theme_id = theme_id.to_string());
+                        cx.notify();
+                    });
+                }),
+        );
+    }
+    grid
+}
+
+/// 弹层动作行：执行前先收起弹层并撤销正文 WebView2 让位（对齐原 dropdown
+/// `on_open_change` 的快照机制）。`enabled` 为 `None` 时行置灰不可点。
+fn menu_row(
+    s: &MenuPanelState,
+    entity: &Entity<HylkiApp>,
+    id: &'static str,
+    label: &'static str,
+    shortcut: Option<&'static str>,
+    enabled: Option<()>,
+    icon: Option<IconName>,
+    on_action: impl Fn(&mut HylkiApp, &mut Window, &mut Context<HylkiApp>) + 'static,
+) -> Stateful<Div> {
+    let text_color = if enabled.is_some() {
+        s.p.text
+    } else {
+        s.p.text_muted
+    };
+    let mut row = h_flex()
+        .id(id)
+        .h(px(30.0))
+        .px(px(8.0))
+        .gap(px(8.0))
+        .items_center()
+        .rounded(px(6.0))
+        .text_color(text_color);
+    if enabled.is_some() {
+        let entity = entity.clone();
+        row = row
+            .cursor_pointer()
+            .hover(move |style| style.bg(s.p.accent_soft()))
+            .on_click(move |_, window, cx| {
+                entity.update(cx, |app, cx| {
+                    app.main_menu_open = false;
+                    app.set_reader_popup_open(false);
+                    on_action(app, window, cx);
+                    cx.notify();
+                });
+            });
+    }
+    if let Some(icon) = icon {
+        row = row.child(Icon::new(icon).size_4().text_color(s.p.text_muted));
+    }
+    row = row.child(div().truncate().child(label));
+    if let Some(shortcut) = shortcut {
+        row = row.child(
+            div()
+                .ml_auto()
+                .flex_shrink_0()
+                .text_xs()
+                .text_color(s.p.text_muted)
+                .child(shortcut),
+        );
+    }
+    row
 }
 
 /// 折叠窄轨宽度（对齐原版 `SIDEBAR_RAIL_WIDTH` = 80px）。

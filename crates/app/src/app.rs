@@ -217,6 +217,38 @@ impl CurrentView {
     }
 }
 
+/// 列表日期筛选弹层正在编辑的端（「起始日期 / 结束日期」切换）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DateEnd {
+    From,
+    To,
+}
+
+/// 当地日界的 Unix 秒（含当天）。跨夏令时缺午夜时取当日首个有效时刻，
+/// 仍缺失时退回 UTC 午夜（对齐 Linux `start_of_day`）。
+pub(crate) fn local_day_start_ts(day: chrono::NaiveDate) -> i64 {
+    use chrono::TimeZone;
+    day.and_hms_opt(0, 0, 0)
+        .and_then(|dt| chrono::Local.from_local_datetime(&dt).earliest())
+        .or_else(|| {
+            day.and_hms_opt(1, 0, 0)
+                .and_then(|dt| chrono::Local.from_local_datetime(&dt).earliest())
+        })
+        .map(|dt| dt.timestamp())
+        .unwrap_or_else(|| {
+            day.and_hms_opt(0, 0, 0)
+                .map(|dt| dt.and_utc().timestamp())
+                .unwrap_or(0)
+        })
+}
+
+/// Unix 秒 → 当地日历日。
+pub(crate) fn ts_to_local_day(ts: i64) -> Option<chrono::NaiveDate> {
+    chrono::DateTime::from_timestamp(ts, 0)
+        .filter(|dt| *dt > chrono::DateTime::from_timestamp(0, 0).unwrap())
+        .map(|dt| dt.with_timezone(&chrono::Local).date_naive())
+}
+
 /// WP-07 侧边栏文件夹右键操作弹窗状态（新建子文件夹 / 重命名 / 删除确认）。
 #[derive(Clone, Debug)]
 pub(crate) enum FolderActionPrompt {
@@ -1019,6 +1051,11 @@ pub(crate) struct HylkiApp {
     pub(crate) list_sort: MessageSort,
     /// 多条件快捷筛选（仅未读 / 仅星标 / 含附件 / 今天）。
     pub(crate) quick_filters: QuickFilterSet,
+    /// 排序与筛选弹层日历正在编辑的端（会话级，弹层关闭可保留）。
+    pub(crate) filter_date_editing: Option<DateEnd>,
+    /// 排序与筛选弹层日历当前显示的年 / 月（会话级）。
+    pub(crate) filter_cal_year: i32,
+    pub(crate) filter_cal_month: u8,
     /// 本地搜索范围（当前视图 / 全部文件夹）。
     pub(crate) search_scope: SearchScope,
     /// 服务端在线搜索状态与远端命中缓存。
@@ -1087,6 +1124,10 @@ pub(crate) struct HylkiApp {
     pub(crate) compose_preview_webview_key:
         Option<(String, crate::webview_host::DocumentAppearance)>,
     pub(crate) reader_popup_open: bool,
+    /// 主菜单弹层（左上三横线）受控开合；动作点击后收起并撤销正文让位。
+    pub(crate) main_menu_open: bool,
+    /// 列表「排序与筛选」弹层受控开合（会话级，点击任一项保持打开）。
+    pub(crate) list_filter_open: bool,
     /// WP-09：打印预览浮层状态。
     pub(crate) print_preview: Option<PrintPreviewState>,
     /// B-2：列表行菜单挂起的后续动作（等对应正文加载完成后执行）。
@@ -1622,6 +1663,9 @@ impl HylkiApp {
                 search_open: false,
                 list_sort: MessageSort::DateNewest,
                 quick_filters: QuickFilterSet::default(),
+                filter_date_editing: None,
+                filter_cal_year: chrono::Datelike::year(&chrono::Local::now()),
+                filter_cal_month: chrono::Datelike::month(&chrono::Local::now()) as u8,
                 search_scope: SearchScope::ThisFolder,
                 server_search_loading: false,
                 server_search_query: String::new(),
@@ -1670,6 +1714,8 @@ impl HylkiApp {
                 #[cfg(windows)]
                 reader_thread_scroll_anchor: None,
                 reader_popup_open: false,
+                main_menu_open: false,
+                list_filter_open: false,
                 print_preview: None,
                 pending_row_action: None,
                 pending_popout_message_ids: std::collections::HashSet::new(),
@@ -1935,6 +1981,9 @@ impl HylkiApp {
             search_open: false,
             list_sort: MessageSort::DateNewest,
             quick_filters: QuickFilterSet::default(),
+            filter_date_editing: None,
+            filter_cal_year: chrono::Datelike::year(&chrono::Local::now()),
+            filter_cal_month: chrono::Datelike::month(&chrono::Local::now()) as u8,
             search_scope: SearchScope::ThisFolder,
             server_search_loading: false,
             server_search_query: String::new(),
@@ -1983,6 +2032,8 @@ impl HylkiApp {
             #[cfg(windows)]
             reader_thread_scroll_anchor: None,
             reader_popup_open: false,
+            main_menu_open: false,
+            list_filter_open: false,
             print_preview: None,
             pending_row_action: None,
             pending_popout_message_ids: std::collections::HashSet::new(),
@@ -2049,6 +2100,9 @@ impl HylkiApp {
                 cx,
             );
         }
+
+        // 启动时按偏好里的视图排序覆盖恢复当前视图的有效排序。
+        app.resolve_list_sort_for_current_view();
 
         // 启动视图非统一收件箱时立即请求对应列表（LoadAllCached 只覆盖收件箱）。
         if app.current_view != CurrentView::UnifiedInbox {
@@ -2594,6 +2648,21 @@ impl HylkiApp {
                         &folders,
                     );
                     self.folders_by_account.insert(account_id, folders);
+                    // 启动恢复的账号文件夹视图要等文件夹清单到达才能解析
+                    // 视图排序覆盖；解析到不同排序时重载当前页。
+                    if self.current_view == CurrentView::AccountFolder
+                        && self
+                            .folders_by_account
+                            .values()
+                            .any(|fs| fs.iter().any(|f| f.id == self.selected_folder_id))
+                    {
+                        let prev_sort = self.list_sort;
+                        self.resolve_list_sort_for_current_view();
+                        if self.list_sort != prev_sort {
+                            self.reset_list_pagination();
+                            self.reload_current_page(cx);
+                        }
+                    }
                     if self.folder_action_busy {
                         self.folder_action_busy = false;
                         self.folder_action = None;
@@ -4634,7 +4703,12 @@ impl HylkiApp {
     pub(crate) fn select_unified_view(&mut self, view: CurrentView, cx: &mut Context<Self>) {
         // P3：浮层侧栏里点选统一视图即导航完成，收起浮层。
         self.close_sidebar_peek();
+        // 路由切换时收起主菜单与排序筛选弹层。
+        self.main_menu_open = false;
+        self.list_filter_open = false;
         self.current_view = view;
+        // 视图切换后先解析该视图的有效排序（覆盖 → 默认），再重载列表。
+        self.resolve_list_sort_for_current_view();
         self.reset_list_pagination();
         self.clear_selected_message();
         self.pending_mark_thread_seen = None;
@@ -4698,6 +4772,7 @@ impl HylkiApp {
         self.main_view = MainContentView::Mail;
         self.right_mode = RightPaneMode::Reader;
         self.current_view = CurrentView::UnifiedInbox;
+        self.resolve_list_sort_for_current_view();
         self.search_scope = SearchScope::AllFolders;
         self.search_query = query.clone();
         self.search_input
@@ -4888,8 +4963,13 @@ impl HylkiApp {
     ) {
         // P3：浮层侧栏里点选文件夹即导航完成，收起浮层。
         self.close_sidebar_peek();
+        // 路由切换时收起主菜单与排序筛选弹层。
+        self.main_menu_open = false;
+        self.list_filter_open = false;
         self.selected_folder_id = folder_id;
         self.current_view = CurrentView::AccountFolder;
+        // 视图切换后先解析该视图的有效排序（覆盖 → 默认），再重载列表。
+        self.resolve_list_sort_for_current_view();
         self.reset_list_pagination();
         self.clear_selected_message();
         self.pending_mark_thread_seen = None;
@@ -6166,6 +6246,16 @@ impl HylkiApp {
 
     /// B-6：当前列表视图是否显示收件人（统一已发送 / 草稿视图 / 账号 Sent 文件夹）。
     pub(crate) fn list_view_shows_recipients(&self) -> bool {
+        if let Some(key) = self.list_view_key() {
+            if let Some(&recipients) = self.prefs.list_view_recipients.get(&key) {
+                return recipients;
+            }
+        }
+        self.list_view_recipients_default()
+    }
+
+    /// 显示对象的视图默认值（不含弹层覆盖；对齐 Linux `names_recipients_by_default`）。
+    fn list_view_recipients_default(&self) -> bool {
         match self.current_view {
             CurrentView::Sent | CurrentView::Drafts => true,
             CurrentView::AccountFolder => self
@@ -6182,6 +6272,22 @@ impl HylkiApp {
             | CurrentView::Trash
             | CurrentView::Snoozed => false,
         }
+    }
+
+    /// 弹层「发件人 / 收件人」切换：与视图默认相同则移除覆盖
+    /// （对齐 Linux `keep_names`，Sent 文件夹日后改回默认时仍显示收件人）。
+    pub(crate) fn set_list_show_recipients(&mut self, recipients: bool, cx: &mut Context<Self>) {
+        if let Some(key) = self.list_view_key() {
+            let default = self.list_view_recipients_default();
+            self.mutate_preferences(cx, |prefs| {
+                if recipients == default {
+                    prefs.list_view_recipients.remove(&key);
+                } else {
+                    prefs.list_view_recipients.insert(key.clone(), recipients);
+                }
+            });
+        }
+        cx.notify();
     }
 
     // ---- 多选与批量操作 ----
@@ -10234,7 +10340,63 @@ impl HylkiApp {
         cx.notify();
     }
 
+    /// 列表视图稳定键：统一视图用类别，账号文件夹用账号邮箱 + 远端完整路径
+    /// （对齐 Linux `list_view_name`：改名后路径不变的文件夹仍持有自己的排序）。
+    pub(crate) fn list_view_key(&self) -> Option<String> {
+        match self.current_view {
+            CurrentView::UnifiedInbox => Some("unified\tInbox".into()),
+            CurrentView::Unread => Some("unified\tUnread".into()),
+            CurrentView::Starred => Some("unified\tStarred".into()),
+            CurrentView::Sent => Some("unified\tSent".into()),
+            CurrentView::Drafts => Some("drafts".into()),
+            CurrentView::Archive => Some("unified\tArchive".into()),
+            CurrentView::Junk => Some("unified\tJunk".into()),
+            CurrentView::Trash => Some("unified\tTrash".into()),
+            CurrentView::Snoozed => Some("unified\tSnoozed".into()),
+            CurrentView::AccountFolder => {
+                for (account_id, folders) in &self.folders_by_account {
+                    if let Some(f) = folders.iter().find(|f| f.id == self.selected_folder_id) {
+                        return Some(format!(
+                            "{}\t{}",
+                            self.account_email_for(*account_id),
+                            f.path
+                        ));
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    /// 全局默认排序（未配置时为「日期最新优先」）。
+    fn list_default_sort(&self) -> MessageSort {
+        self.prefs
+            .list_default_sort
+            .unwrap_or(MessageSort::DateNewest)
+    }
+
+    /// 把当前视图的有效排序（视图覆盖 → 全局默认）同步进 `list_sort`；
+    /// 供切换视图 / 文件夹与启动恢复调用（随后由调用方统一重载列表）。
+    pub(crate) fn resolve_list_sort_for_current_view(&mut self) {
+        self.list_sort = self
+            .list_view_key()
+            .and_then(|key| self.prefs.list_view_sorts.get(&key).copied())
+            .unwrap_or_else(|| self.list_default_sort());
+    }
+
+    /// 弹层 / 列头选排序：写入当前视图，与全局默认相同则移除该视图覆盖
+    /// （对齐 Linux `keep_sort`），并重载列表。
     pub(crate) fn set_list_sort(&mut self, sort: MessageSort, cx: &mut Context<Self>) {
+        if let Some(key) = self.list_view_key() {
+            let default = self.list_default_sort();
+            self.mutate_preferences(cx, |prefs| {
+                if sort == default {
+                    prefs.list_view_sorts.remove(&key);
+                } else {
+                    prefs.list_view_sorts.insert(key.clone(), sort);
+                }
+            });
+        }
         if self.list_sort != sort {
             self.list_sort = sort;
             self.reset_list_pagination();
@@ -10242,6 +10404,100 @@ impl HylkiApp {
         } else {
             cx.notify();
         }
+    }
+
+    /// 「应用于所有文件夹」：当前排序写成全局默认并清空各视图覆盖。
+    pub(crate) fn apply_list_sort_to_all_folders(&mut self, cx: &mut Context<Self>) {
+        let sort = self.list_sort;
+        self.mutate_preferences(cx, |prefs| {
+            prefs.list_default_sort = Some(sort);
+            prefs.list_view_sorts.clear();
+        });
+        cx.notify();
+    }
+
+    /// 是否存在视图排序覆盖（决定「应用于所有文件夹」是否可用）。
+    pub(crate) fn list_sort_overrides_active(&self) -> bool {
+        !self.prefs.list_view_sorts.is_empty()
+    }
+
+    /// 弹层点击「起始日期 / 结束日期」切换日历编辑端，并把日历视图跳到该端
+    /// 所在月份（对齐 Linux：切换端显示该端的日期）。
+    pub(crate) fn set_filter_date_editing(&mut self, end: Option<DateEnd>) {
+        self.filter_date_editing = end;
+        let days = self.filter_range_days();
+        let day = match end {
+            Some(DateEnd::From) => days[0],
+            Some(DateEnd::To) => days[1],
+            None => None,
+        };
+        if let Some(day) = day {
+            self.filter_cal_year = chrono::Datelike::year(&day);
+            self.filter_cal_month = chrono::Datelike::month(&day) as u8;
+        }
+    }
+
+    /// 当前日期区间的两端日历日（起始日、结束日；结束日由排除上限 - 1s 还原）。
+    pub(crate) fn filter_range_days(&self) -> [Option<chrono::NaiveDate>; 2] {
+        [
+            self.quick_filters.date_from_ts.and_then(ts_to_local_day),
+            self.quick_filters
+                .date_to_ts
+                .and_then(|ts| ts.checked_sub(1))
+                .and_then(ts_to_local_day),
+        ]
+    }
+
+    /// 日历点击某日：写入当前编辑端（两端均未编辑时先设起始日），
+    /// 该端变为编辑端（对齐 Linux DateRange 点击语义）。
+    pub(crate) fn set_filter_date_day(&mut self, day: chrono::NaiveDate, cx: &mut Context<Self>) {
+        let end = self.filter_date_editing.unwrap_or(DateEnd::From);
+        let [mut from, mut to] = self.filter_range_days();
+        match end {
+            DateEnd::From => from = Some(day),
+            DateEnd::To => to = Some(day),
+        }
+        self.filter_date_editing = Some(end);
+        self.apply_filter_date_days(from, to, cx);
+    }
+
+    /// 写入日期区间（两端倒置时按日期排序）。时间边界：起日当地日界作包含
+    /// 下限、结束日次日当地日界作排除上限（SQL `date_ts >= from` / `< to`）。
+    pub(crate) fn apply_filter_date_days(
+        &mut self,
+        from: Option<chrono::NaiveDate>,
+        to: Option<chrono::NaiveDate>,
+        cx: &mut Context<Self>,
+    ) {
+        let (from, to) = match (from, to) {
+            (Some(a), Some(b)) if a > b => (Some(b), Some(a)),
+            other => other,
+        };
+        self.set_quick_filter_date_range(
+            from.map(local_day_start_ts),
+            to.map(|d| local_day_start_ts(d.succ_opt().unwrap_or(d))),
+            cx,
+        );
+    }
+
+    /// 「清除日期」：只清时间范围并退出编辑态。
+    pub(crate) fn clear_filter_dates(&mut self, cx: &mut Context<Self>) {
+        self.filter_date_editing = None;
+        self.set_quick_filter_date_range(None, None, cx);
+    }
+
+    /// 弹层日历「上一月 / 下一月」导航。
+    pub(crate) fn shift_filter_calendar_month(&mut self, delta: i32) {
+        let total = self.filter_cal_year * 12 + i32::from(self.filter_cal_month) - 1 + delta;
+        self.filter_cal_year = total.div_euclid(12);
+        self.filter_cal_month = (total.rem_euclid(12) + 1) as u8;
+    }
+
+    /// 弹层把日历跳到今天所在月（点选未设置的一端时给一个就近起点）。
+    pub(crate) fn jump_filter_calendar_to_today(&mut self) {
+        let today = chrono::Local::now().date_naive();
+        self.filter_cal_year = chrono::Datelike::year(&today);
+        self.filter_cal_month = chrono::Datelike::month(&today) as u8;
     }
 
     pub(crate) fn toggle_quick_filter_unread(&mut self, cx: &mut Context<Self>) {

@@ -14,6 +14,7 @@ pub(crate) mod contacts;
 pub(crate) mod gallery;
 pub(crate) mod lock_screen;
 pub(crate) mod message_list;
+pub(crate) mod message_list_filter;
 pub(crate) mod message_window;
 pub(crate) mod preferences;
 pub(crate) mod print_preview;

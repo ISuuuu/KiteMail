@@ -1,5 +1,6 @@
 //! Non-sensitive account configuration and Windows local data directory paths.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -467,6 +468,17 @@ pub struct AppPreferences {
     /// Place the multi-selection bulk bar at the bottom instead of top.
     #[serde(default)]
     pub list_bulk_bar_bottom: bool,
+    /// Global default list sort; `None` means `MessageSort::DateNewest`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list_default_sort: Option<crate::MessageSort>,
+    /// Per-view list sort overrides keyed by the view key (`unified\t<类别>`
+    /// 或 `<账号邮箱>\t<远端文件夹路径>`); views without an entry use the default.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub list_view_sorts: BTreeMap<String, crate::MessageSort>,
+    /// Per-view sender/recipient display overrides keyed by the same view key;
+    /// views without an entry fall back to the view's own default.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub list_view_recipients: BTreeMap<String, bool>,
     /// Persisted window width in logical pixels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_width: Option<f32>,
@@ -1214,6 +1226,9 @@ impl Default for AppPreferences {
             list_search_always_open: false,
             list_search_bottom: false,
             list_bulk_bar_bottom: false,
+            list_default_sort: None,
+            list_view_sorts: BTreeMap::new(),
+            list_view_recipients: BTreeMap::new(),
             window_width: None,
             window_height: None,
             window_maximized: false,
