@@ -75,6 +75,13 @@ pub(crate) const SEARCH_ITEMS: &[PrefSearchItem] = &[
     },
     PrefSearchItem {
         tab: PrefTab::Appearance,
+        row_id: "pref-app-icon",
+        title: "应用图标预览",
+        subtitle: "当前仅内置一套应用图标；窗口、任务栏与托盘使用同一图标，多图标选择将在图标资源就绪后开放",
+        keywords: "app icon taskbar tray dock 应用 图标 任务栏 托盘 预览",
+    },
+    PrefSearchItem {
+        tab: PrefTab::Appearance,
         row_id: "pref-ui-text-scale",
         title: "界面字体缩放",
         subtitle: "调整全窗口排版基准字号（90% ~ 150%）",

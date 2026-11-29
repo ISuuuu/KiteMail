@@ -8,7 +8,7 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{h_flex, v_flex, Disableable, Icon, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, AnyElement, Context, Entity, FontWeight, InteractiveElement, IntoElement,
+    div, img, px, AnyElement, Context, Entity, FontWeight, InteractiveElement, IntoElement,
     ParentElement, ScrollAnchor, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use kitemail_mail_core::config::{
@@ -211,6 +211,33 @@ fn lookup_label<'a, T: PartialEq>(
 
 fn is_hit(win: &SettingsWindow, row_id: &str) -> bool {
     win.highlighted_row_id == Some(row_id)
+}
+
+/// WP-05：应用图标静态预览图形。优先渲染与窗口、任务栏、托盘同源的
+/// `APP_ICON_PNG` 位图；该资源仅在 Windows 构建打包，缺失时（其余平台）
+/// 回退为内置 Mail 图标样式卡片，如实呈现默认图标外观。
+fn app_icon_preview_graphic(p: &HylkiPalette) -> AnyElement {
+    if crate::APP_ICON_PNG.is_empty() {
+        div()
+            .size(px(44.0))
+            .rounded(px(6.0))
+            .bg(p.accent)
+            .items_center()
+            .justify_center()
+            .child(
+                Icon::new(IconName::MailOpen)
+                    .small()
+                    .text_color(p.accent_fg),
+            )
+            .into_any_element()
+    } else {
+        img(gpui_kit::ImageSource::Image(std::sync::Arc::new(
+            gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, crate::APP_ICON_PNG.to_vec()),
+        )))
+        .size(px(44.0))
+        .rounded(px(6.0))
+        .into_any_element()
+    }
 }
 
 /// WP-05：布尔偏好开关行的通用构造（读取当前值 + 写回偏好并落盘）。
@@ -849,54 +876,60 @@ fn render_appearance(
             p,
             cx,
         ))
-        // WP-05：应用图标选择器（对齐 Linux icon_picker；当前资源库仅内置
-        // 默认图标，其余选择回退默认，不伪造图标变体）。
+        // WP-05：应用图标静态预览（对齐 Linux 图标画廊的能力说明）。当前资源库
+        // 仅内置一套图标，卡片如实呈现其外观与能力边界，不提供任何选择交互；
+        // 多图标选择待图标资源就绪后再开放。
         .child(setting_group(
             "应用图标",
-            Some("窗口与任务栏使用的应用图标。当前资源库仅内置默认图标，后续图标包发布后可在此选择"),
+            Some("当前应用的图标预览。窗口、任务栏与托盘使用同一图标；多图标选择将在图标资源就绪后开放"),
             CARD_MAX_WIDTH,
             vec![
                 h_flex()
                     .px_4()
                     .py_3()
-                    .gap_3()
+                    .gap_4()
+                    .items_start()
                     .child(
                         v_flex()
-                            .id("app-icon-default")
+                            .id("pref-app-icon")
                             .w(px(120.0))
-                            .p_2()
+                            .flex_shrink_0()
+                            .items_center()
                             .gap_1p5()
+                            .p_2()
                             .rounded(px(10.0))
-                            .bg(p.accent.opacity(0.10))
-                            .border_2()
-                            .border_color(p.accent)
-                            .cursor_pointer()
+                            .bg(p.surface)
+                            .border_1()
+                            .border_color(p.border)
+                            .when(is_hit(win, "pref-app-icon"), |el| {
+                                el.border_2().border_color(p.accent)
+                            })
+                            .child(app_icon_preview_graphic(p))
                             .child(
                                 div()
-                                    .h(px(44.0))
-                                    .rounded(px(6.0))
-                                    .bg(p.accent)
-                                    .items_center()
-                                    .justify_center()
-                                    .child(
-                                        Icon::new(IconName::MailOpen)
-                                            .small()
-                                            .text_color(p.accent_fg),
-                                    ),
+                                    .text_xs()
+                                    .text_color(p.text_muted)
+                                    .child("默认图标"),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text)
+                                    .child("默认图标（唯一内置）"),
                             )
                             .child(
-                                h_flex()
-                                    .justify_center()
-                                    .gap_1()
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text_muted)
                                     .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(p.accent)
-                                            .child("默认图标"),
-                                    )
-                                    .child(
-                                        Icon::new(IconName::Check).xsmall().text_color(p.accent),
+                                        "当前仅内置一套应用图标，窗口、任务栏与托盘均使用该图标；多图标选择将在图标资源就绪后开放。",
                                     ),
                             ),
                     )
