@@ -681,6 +681,46 @@ pub fn load_oauth_refresh_token(account_id: u32) -> Result<String, String> {
 
 const APP_LOCK_PASSCODE_KEY: &str = "app-lock-passcode-hash";
 
+/// 云存储账号（审计第 18 项）凭据键名：按云账号 ID 独立存取，
+/// 与邮箱账号键空间隔离，删除云账号时同步删除。
+fn cloud_entry_name(cloud_account_id: u32) -> String {
+    format!("cloud-{cloud_account_id}-password")
+}
+
+/// 保存云存储账号密码/应用密码到 Windows 凭据管理器（空密码视为清除）。
+pub fn save_cloud_secret(cloud_account_id: u32, secret: &str) -> Result<(), String> {
+    let service_name = current_service_name();
+    let key = cloud_entry_name(cloud_account_id);
+    let secret = secret.to_string();
+    run_on_keyring_thread(move || {
+        if secret.is_empty() {
+            delete_entry(&service_name, &key);
+            Ok(())
+        } else {
+            write_entry(&service_name, &key, &secret, "云盘", "保存云盘账号密码失败")
+        }
+    })
+}
+
+/// 读取云存储账号密码/应用密码；未配置时返回 `Ok(None)`。
+pub fn load_cloud_secret(cloud_account_id: u32) -> Result<Option<String>, String> {
+    let service_name = current_service_name();
+    let key = cloud_entry_name(cloud_account_id);
+    run_on_keyring_thread(move || {
+        read_entry_optional(&service_name, &key, "云盘", "读取云盘账号密码失败")
+    })
+}
+
+/// 删除云存储账号密码/应用密码（不存在时幂等返回 `Ok(())`）。
+pub fn delete_cloud_secret(cloud_account_id: u32) -> Result<(), String> {
+    let service_name = current_service_name();
+    let key = cloud_entry_name(cloud_account_id);
+    run_on_keyring_thread(move || {
+        delete_entry(&service_name, &key);
+        Ok(())
+    })
+}
+
 /// 将应用锁屏密码哈希持久化到 Windows 凭据管理器。
 pub fn save_app_lock_hash(hash: &str) -> Result<(), String> {
     let service_name = current_service_name();
@@ -1054,6 +1094,12 @@ mod tests {
         assert_eq!(svc_a1.len(), "KiteMail.Windows.Portable.".len() + 12);
         assert_eq!(svc_a1, svc_a2);
         assert_ne!(svc_a1, svc_b);
+    }
+
+    #[test]
+    fn cloud_entry_key_is_namespaced_by_account_id() {
+        assert_eq!(cloud_entry_name(7), "cloud-7-password");
+        assert_ne!(cloud_entry_name(7), cloud_entry_name(8));
     }
 
     #[test]

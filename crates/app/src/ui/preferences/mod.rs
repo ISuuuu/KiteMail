@@ -284,6 +284,12 @@ pub(crate) struct SettingsWindow {
     pub(crate) cloud_url_input: Entity<InputState>,
     pub(crate) cloud_user_input: Entity<InputState>,
     pub(crate) cloud_bucket_input: Entity<InputState>,
+    /// 云账号密码/应用密码输入框（掩码显示，仅写入系统凭据管理器，不入配置）。
+    pub(crate) cloud_password_input: Entity<InputState>,
+    /// 云账号连接状态（按云账号 ID）：`Some((ok, 文案))`，测试期间为进行中文案。
+    pub(crate) cloud_status: std::collections::BTreeMap<u32, (bool, SharedString)>,
+    /// 正在测试连接或正在保存（防止重复触发）。
+    pub(crate) cloud_testing: bool,
     pub(crate) cloud_feedback: Option<(bool, SharedString)>,
     pub(crate) cs_provider: String,
     pub(crate) cs_name_input: Entity<InputState>,
@@ -426,6 +432,11 @@ impl SettingsWindow {
             cx.new(|cx| InputState::new(window, cx).placeholder("用户名 / Access Key"));
         let cloud_bucket_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("目录路径或 Bucket（可选）"));
+        let cloud_password_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("密码 / 应用密码（仅存入系统凭据管理器）")
+        });
         let cs_name_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("通讯录名称（如：工作通讯录）"));
         let cs_url_input = cx.new(|cx| {
@@ -559,6 +570,9 @@ impl SettingsWindow {
             cloud_url_input,
             cloud_user_input,
             cloud_bucket_input,
+            cloud_password_input,
+            cloud_status: std::collections::BTreeMap::new(),
+            cloud_testing: false,
             cloud_feedback: None,
             cs_provider: "CardDAV".to_string(),
             cs_name_input,
@@ -613,6 +627,128 @@ impl SettingsWindow {
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.app_lock_confirm_input
             .update(cx, |s, cx| s.set_value("", window, cx));
+    }
+
+    /// 清空云账号添加表单（含密码输入框）。
+    pub(crate) fn clear_cloud_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cloud_name_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.cloud_url_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.cloud_user_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.cloud_bucket_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.cloud_password_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+    }
+
+    /// 测试未保存表单：只探测连接，不写凭据管理器、不改配置。
+    pub(crate) fn test_cloud_form_connection(
+        &mut self,
+        account: config::CloudStorageAccount,
+        password: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.cloud_testing || account.provider != "Nextcloud" {
+            return;
+        }
+        self.cloud_testing = true;
+        self.cloud_feedback = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    kitemail_mail_core::cloud_nextcloud::verify_nextcloud(
+                        &account.server_url,
+                        &account.username,
+                        &password,
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.cloud_testing = false;
+                match result {
+                    Ok(display) => {
+                        this.cloud_feedback =
+                            Some((true, SharedString::from(format!("连接成功：{display}"))));
+                    }
+                    Err(err) => {
+                        this.cloud_feedback =
+                            Some((false, SharedString::from(format!("连接失败：{err}"))));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 异步测试云账号连接：探测 Nextcloud OCS `cloud/user` 端点并回显中文结果。
+    ///
+    /// `password` 为 `Some` 时先写入系统凭据管理器再测试（添加/补填场景）；
+    /// 为 `None` 时读取已保存的密码（列表重测场景）。失败时在页内与对应
+    /// 条目上回显失败原因，不动配置。
+    pub(crate) fn run_cloud_connection_test(
+        &mut self,
+        account: config::CloudStorageAccount,
+        password: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.cloud_testing || account.provider != "Nextcloud" {
+            return;
+        }
+        self.cloud_testing = true;
+        self.cloud_status
+            .insert(account.id, (true, SharedString::from("正在测试连接…")));
+        self.cloud_feedback = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let secret = match password {
+                        Some(pwd) => secrets::save_cloud_secret(account.id, &pwd).map(|_| pwd),
+                        None => secrets::load_cloud_secret(account.id)?
+                            .ok_or_else(|| "该云账号尚未配置密码（应用密码）".to_string()),
+                    }?;
+                    kitemail_mail_core::cloud_nextcloud::verify_nextcloud(
+                        &account.server_url,
+                        &account.username,
+                        &secret,
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.cloud_testing = false;
+                match result {
+                    Ok(display) => {
+                        this.cloud_status.insert(
+                            account.id,
+                            (true, SharedString::from(format!("已连接 · {display}"))),
+                        );
+                        this.cloud_feedback = Some((
+                            true,
+                            SharedString::from(format!(
+                                "云盘「{}」连接成功：{display}",
+                                account.name
+                            )),
+                        ));
+                    }
+                    Err(err) => {
+                        this.cloud_status
+                            .insert(account.id, (false, SharedString::from(err.clone())));
+                        this.cloud_feedback = Some((
+                            false,
+                            SharedString::from(format!("云盘「{}」连接失败：{err}", account.name)),
+                        ));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn open_app_lock_form(
