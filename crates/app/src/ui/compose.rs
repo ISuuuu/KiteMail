@@ -856,6 +856,87 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                     ),
             )
         })
+        // 审计第 18 项：新增附件超过自动上传阈值时的云盘确认横幅（确认后才上传）。
+        .when_some(app.compose_cloud_prompt.as_ref(), |el, paths| {
+            let account = app
+                .prefs
+                .cloud_accounts
+                .iter()
+                .find(|a| a.enabled && a.provider == "Nextcloud");
+            let account_name = account
+                .map(|a| a.name.clone())
+                .unwrap_or_else(|| "云盘".to_string());
+            let count = paths.len();
+            let total: u64 = paths
+                .iter()
+                .map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+                .sum();
+            let size_text = kitemail_mail_core::cloud_nextcloud::human_size(total);
+            el.child(
+                h_flex()
+                    .px_3()
+                    .py_2()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(p.border)
+                    .bg(p.accent_soft())
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text)
+                            .child(SharedString::from(format!(
+                                "新增 {count} 个附件（共 {size_text}）超过自动上传阈值：将上传到云盘「{account_name}」并替换为只读分享链接插入正文，原附件不再随邮件发送。",
+                            ))),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .child(
+                                Button::new("compose-cloud-confirm")
+                                    .primary()
+                                    .compact()
+                                    .label("上传并替换为链接")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.confirm_cloud_upload(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("compose-cloud-dismiss")
+                                    .ghost()
+                                    .compact()
+                                    .label("保留附件")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.dismiss_cloud_upload(cx);
+                                    })),
+                            ),
+                    ),
+            )
+        })
+        // 审计第 18 项：云盘上传进行中的状态横幅（失败会保留原附件并提示）。
+        .when(app.compose_cloud_busy > 0 && app.compose_cloud_prompt.is_none(), |el| {
+            el.child(
+                h_flex()
+                    .px_3()
+                    .py_2()
+                    .gap_2()
+                    .items_center()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(p.border)
+                    .bg(p.surface)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .child("正在上传附件到云盘，完成后将自动插入分享链接…"),
+                    ),
+            )
+        })
         // 信头表单区：发件人（多账号行内切换）+ 收件人（右侧「抄送 / 密送」小按钮）+ 可选 Cc / Bcc + 主题。
         .child(
             v_flex()

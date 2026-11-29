@@ -34,6 +34,7 @@ use kitemail_mail_core::app_lock::{
 use kitemail_mail_core::cache::{
     sanitize_filename, CachedAttachment, KnownContact, MailDirSwitchMode,
 };
+use kitemail_mail_core::cloud_nextcloud::{self, CloudPromptDecision};
 use kitemail_mail_core::config::{
     self, AccountConfig, AppPreferences, NotificationButton, NotificationButtons,
     SettingsBackupBundle,
@@ -1045,6 +1046,10 @@ pub(crate) struct HylkiApp {
     next_send_token: u64,
     /// 写信发送前检测到正文/主题提及附件关键词但未附带文件时触发的内联确认横幅（命中关键词）。
     pub(crate) compose_attachment_reminder: Option<String>,
+    /// 审计第 18 项：超阈值附件等待用户确认「上传云盘并替换为分享链接」的路径列表。
+    pub(crate) compose_cloud_prompt: Option<Vec<String>>,
+    /// 审计第 18 项：正在上传到云盘的附件数（用于写信页「正在上传」状态条）。
+    pub(crate) compose_cloud_busy: usize,
     /// 写信字段内联校验错误与模板保存内联错误。
     pub(crate) compose_field_errors: ComposeFieldErrors,
     pub(crate) compose_template_error: Option<SharedString>,
@@ -1702,6 +1707,8 @@ impl HylkiApp {
                 quit_preparing: false,
                 next_send_token: 1,
                 compose_attachment_reminder: None,
+                compose_cloud_prompt: None,
+                compose_cloud_busy: 0,
                 compose_field_errors: ComposeFieldErrors::default(),
                 compose_template_error: None,
                 cfg_feedback: None,
@@ -2041,6 +2048,8 @@ impl HylkiApp {
             quit_preparing: false,
             next_send_token: 1,
             compose_attachment_reminder: None,
+            compose_cloud_prompt: None,
+            compose_cloud_busy: 0,
             compose_field_errors: ComposeFieldErrors::default(),
             compose_template_error: None,
             cfg_feedback: None,
@@ -7785,7 +7794,7 @@ impl HylkiApp {
         paths: Vec<std::path::PathBuf>,
         cx: &mut Context<Self>,
     ) {
-        let mut added = 0usize;
+        let mut added: Vec<String> = Vec::new();
         for path in paths {
             if path.is_dir() {
                 continue;
@@ -7794,20 +7803,177 @@ impl HylkiApp {
             if display.is_empty() || self.compose_attachments.contains(&display) {
                 continue;
             }
-            self.compose_attachments.push(display);
-            added += 1;
+            self.compose_attachments.push(display.clone());
+            added.push(display);
         }
-        if added > 0 {
+        if !added.is_empty() {
             self.push_compose_or_main_toast(
                 "compose-attach-drop",
                 ToastKind::Success,
-                format!("已添加 {added} 个附件"),
+                format!("已添加 {} 个附件", added.len()),
                 None,
                 cx,
             );
             self.cancel_draft_autosave();
+            self.maybe_prompt_cloud_upload(&added, cx);
             cx.notify();
         }
+    }
+
+    // ---- 审计第 18 项：超大附件转存 Nextcloud 并插入分享链接 ----
+
+    /// 当前可用的云盘账号：已启用的 Nextcloud（其他提供商本阶段暂未开放）。
+    fn ready_cloud_account(&self) -> Option<config::CloudStorageAccount> {
+        self.prefs
+            .cloud_accounts
+            .iter()
+            .find(|a| a.enabled && a.provider == "Nextcloud")
+            .cloned()
+    }
+
+    /// 附件统一入口的超阈值判断：本次新增附件合计体积超过自动上传阈值，
+    /// 且配置了可用的 Nextcloud 账号时，只挂出确认横幅（中文说明将上传并
+    /// 替换为分享链接），用户确认前不改动任何附件。
+    pub(crate) fn maybe_prompt_cloud_upload(
+        &mut self,
+        added_paths: &[String],
+        cx: &mut Context<Self>,
+    ) {
+        if added_paths.is_empty() {
+            return;
+        }
+        self.compose_cloud_prompt = None;
+        let has_ready_account = self.ready_cloud_account().is_some();
+        let total_bytes: u64 = added_paths
+            .iter()
+            .map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+            .sum();
+        if cloud_nextcloud::cloud_prompt_decision(
+            self.prefs.cloud_auto_upload_threshold_mb,
+            has_ready_account,
+            total_bytes,
+        ) == CloudPromptDecision::Prompt
+        {
+            self.compose_cloud_prompt = Some(added_paths.to_vec());
+            cx.notify();
+        }
+    }
+
+    /// 用户确认：逐个把待上传附件转存云盘（后台线程），确认前原附件一律保留。
+    pub(crate) fn confirm_cloud_upload(&mut self, cx: &mut Context<Self>) {
+        let Some(paths) = self.compose_cloud_prompt.take() else {
+            return;
+        };
+        let Some(account) = self.ready_cloud_account() else {
+            return;
+        };
+        let generation = self.compose_session_generation;
+        self.compose_cloud_busy += paths.len();
+        for path in paths {
+            self.spawn_cloud_upload(account.clone(), path, generation, cx);
+        }
+        cx.notify();
+    }
+
+    /// 用户取消：保留全部原附件并撤下提示条。
+    pub(crate) fn dismiss_cloud_upload(&mut self, cx: &mut Context<Self>) {
+        if self.compose_cloud_prompt.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// 后台上传单个附件；成功后把分享链接追加到草稿正文并移除对应普通附件。
+    ///
+    /// 失败、取消或草稿会话已切换时保留原附件；过期上传结果（代际号不匹配）
+    /// 一律丢弃，不触碰当前写信内容。
+    fn spawn_cloud_upload(
+        &mut self,
+        account: config::CloudStorageAccount,
+        path: String,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let uploaded = secrets::load_cloud_secret(account.id)
+                        .and_then(|secret| {
+                            secret.ok_or_else(|| {
+                                "云账号尚未配置密码（应用密码），请到设置中补填".to_string()
+                            })
+                        })
+                        .and_then(|secret| {
+                            cloud_nextcloud::upload_and_share(
+                                &account.server_url,
+                                &account.username,
+                                &account.bucket_or_path,
+                                &secret,
+                                std::path::Path::new(&path),
+                            )
+                        });
+                    (path, uploaded)
+                })
+                .await;
+            let Ok(handle) = this.update(cx, |app, _| {
+                app.compose_cloud_busy = app.compose_cloud_busy.saturating_sub(1);
+                app.compose_window.unwrap_or(app.window_handle)
+            }) else {
+                return;
+            };
+            let _ = handle.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |app, cx| {
+                    let (path, result) = outcome;
+                    // 草稿会话已切换：丢弃过期上传结果，不改动当前写信内容。
+                    if cloud_nextcloud::upload_result_is_stale(
+                        generation,
+                        app.compose_session_generation,
+                    ) {
+                        return;
+                    }
+                    match result {
+                        Ok(share) => {
+                            app.compose_attachments.retain(|p| *p != path);
+                            let line = cloud_nextcloud::compose_link_line(
+                                &share.file_name,
+                                &share.url,
+                                share.size_bytes,
+                            );
+                            let current = app.compose_body.read(cx).value().to_string();
+                            let mut updated = current.trim_end().to_string();
+                            if updated.is_empty() {
+                                updated = line;
+                            } else {
+                                updated.push_str("\n\n");
+                                updated.push_str(&line);
+                            }
+                            app.compose_body
+                                .update(cx, |s, cx| s.set_value(updated, window, cx));
+                            app.schedule_draft_autosave(cx);
+                            app.push_compose_or_main_toast(
+                                "cloud-upload-done",
+                                ToastKind::Success,
+                                format!("已上传 {} 并插入分享链接", share.file_name),
+                                None,
+                                cx,
+                            );
+                        }
+                        Err(err) => {
+                            // 上传失败：保留原附件，仅给出明确提示。
+                            app.push_compose_or_main_toast(
+                                "cloud-upload-fail",
+                                ToastKind::Error,
+                                format!("云盘上传失败，已保留原附件：{err}"),
+                                None,
+                                cx,
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
     }
 
     // ---- WP-10-5：写信模板（Save as Template） ----
@@ -8136,6 +8302,9 @@ impl HylkiApp {
         self.compose_session_generation += 1;
         self.compose_split = false;
         self.compose_preview = false;
+        // 离开写信会话：撤下超阈值云盘上传提示；仍在后台上传的结果因代际号
+        // 变化会被丢弃，不改动后续写信内容。
+        self.compose_cloud_prompt = None;
         #[cfg(windows)]
         {
             if let Some((_, ref host)) = self.compose_preview_webview {
@@ -8861,13 +9030,16 @@ impl HylkiApp {
                     if app.compose_session_generation != generation {
                         return;
                     }
+                    let mut added: Vec<String> = Vec::new();
                     for file in files {
                         let p = file.to_string_lossy().to_string();
                         if !app.compose_attachments.contains(&p) {
-                            app.compose_attachments.push(p);
+                            app.compose_attachments.push(p.clone());
+                            added.push(p);
                         }
                     }
                     app.schedule_draft_autosave(cx);
+                    app.maybe_prompt_cloud_upload(&added, cx);
                     cx.notify();
                 });
             }
