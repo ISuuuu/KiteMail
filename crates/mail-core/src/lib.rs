@@ -771,8 +771,12 @@ pub enum MailRequest {
         limit: usize,
     },
     /// Cross-account / cross-folder local search (excludes Trash/Junk by default, deduped by message_id).
+    ///
+    /// `account_id` 为 `Some(id)` 时仅搜索该账号（智能文件夹绑定账号作用域），
+    /// `None` 表示搜索全部已启用账号。
     SearchAllFolders {
         query: String,
+        account_id: Option<u32>,
         quick_filters: QuickFilterSet,
         sort: MessageSort,
         offset: usize,

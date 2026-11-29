@@ -2457,6 +2457,7 @@ async fn handle_request(
 
         MailRequest::SearchAllFolders {
             query,
+            account_id,
             quick_filters,
             sort,
             offset,
@@ -2470,8 +2471,10 @@ async fn handle_request(
                 .filter(|acc| acc.enabled)
                 .map(|acc| acc.id)
                 .collect();
+            // 智能文件夹绑定账号时按绑定账号进一步收窄搜索作用域。
+            let scoped_account_ids = scope_search_account_ids(enabled_account_ids, account_id);
             match cache.search_all_folders(
-                &enabled_account_ids,
+                &scoped_account_ids,
                 &query,
                 quick_filters,
                 sort,
@@ -7351,6 +7354,25 @@ async fn deliver_outbox_item(
     }
 }
 
+/// 按智能文件夹绑定的账号收窄跨文件夹搜索的账号作用域。
+///
+/// - 绑定为 `None`（全部账号）时保持启用账号列表不变；
+/// - 绑定为 `Some(id)` 且该账号仍处于启用列表时，只保留该账号；
+/// - 绑定账号已被停用或不存在时返回空列表（调用方以空结果兜底，
+///   上层 UI 已通过 toast 提示用户重新绑定，不会回退为全部账号）。
+fn scope_search_account_ids(enabled: Vec<u32>, account_id: Option<u32>) -> Vec<u32> {
+    match account_id {
+        None => enabled,
+        Some(id) => {
+            if enabled.contains(&id) {
+                vec![id]
+            } else {
+                Vec::new()
+            }
+        }
+    }
+}
+
 fn merge_filter_options(
     filter: MessageFilter,
     mut quick_filters: QuickFilterSet,
@@ -7540,6 +7562,40 @@ fn load_account_config(data_dir: &PathBuf, account_id: u32) -> Result<AccountCon
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn scope_search_account_ids_keeps_all_when_unbound() {
+        assert_eq!(
+            super::scope_search_account_ids(vec![1, 2, 3], None),
+            vec![1, 2, 3]
+        );
+        assert_eq!(
+            super::scope_search_account_ids(Vec::new(), None),
+            Vec::<u32>::new()
+        );
+    }
+
+    #[test]
+    fn scope_search_account_ids_narrows_to_bound_account() {
+        assert_eq!(
+            super::scope_search_account_ids(vec![1, 2, 3], Some(2)),
+            vec![2]
+        );
+    }
+
+    #[test]
+    fn scope_search_account_ids_empty_for_disabled_or_missing_account() {
+        // 绑定账号已停用：不在启用列表内，返回空（不回退成全部账号）。
+        assert_eq!(
+            super::scope_search_account_ids(vec![1, 3], Some(2)),
+            Vec::<u32>::new()
+        );
+        // 绑定账号不存在。
+        assert_eq!(
+            super::scope_search_account_ids(vec![], Some(1)),
+            Vec::<u32>::new()
+        );
+    }
+
     #[test]
     fn credential_check_tracks_target_email_for_manual_edits() {
         let old = super::AccountConfig {

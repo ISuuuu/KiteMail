@@ -1097,6 +1097,12 @@ pub(crate) struct HylkiApp {
     pub(crate) filter_cal_month: u8,
     /// 本地搜索范围（当前视图 / 全部文件夹）。
     pub(crate) search_scope: SearchScope,
+    /// 智能文件夹绑定的账号作用域（`None` = 全部账号；`Some(id)` = 仅该账号）。
+    /// 仅在点击智能文件夹进入其搜索视图时有值；普通搜索/其他路由必须为 `None`。
+    pub(crate) search_account_id: Option<u32>,
+    /// 当前处于激活状态的智能文件夹 ID；侧栏选中态按文件夹 ID 比较，
+    /// 搜索词被编辑后即清除，避免普通搜索沿用智能文件夹作用域。
+    pub(crate) active_smart_folder_id: Option<u32>,
     /// 服务端在线搜索状态与远端命中缓存。
     pub(crate) server_search_loading: bool,
     pub(crate) server_search_query: String,
@@ -1390,6 +1396,7 @@ impl HylkiApp {
         cx.subscribe(&search_input, |this, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 this.search_query = input.read(cx).value().to_string();
+                this.sync_smart_folder_scope_with_query();
                 this.clear_server_search();
                 this.reset_list_pagination();
                 this.reload_current_page(cx);
@@ -1716,6 +1723,8 @@ impl HylkiApp {
                 filter_cal_year: chrono::Datelike::year(&chrono::Local::now()),
                 filter_cal_month: chrono::Datelike::month(&chrono::Local::now()) as u8,
                 search_scope: SearchScope::ThisFolder,
+                search_account_id: None,
+                active_smart_folder_id: None,
                 server_search_loading: false,
                 server_search_query: String::new(),
                 server_search_results: Vec::new(),
@@ -2053,6 +2062,8 @@ impl HylkiApp {
             filter_cal_year: chrono::Datelike::year(&chrono::Local::now()),
             filter_cal_month: chrono::Datelike::month(&chrono::Local::now()) as u8,
             search_scope: SearchScope::ThisFolder,
+            search_account_id: None,
+            active_smart_folder_id: None,
             server_search_loading: false,
             server_search_query: String::new(),
             server_search_results: Vec::new(),
@@ -4386,6 +4397,7 @@ impl HylkiApp {
             if cross_folder_search {
                 w.send(MailRequest::SearchAllFolders {
                     query: self.search_query.clone(),
+                    account_id: self.search_account_id,
                     quick_filters,
                     sort,
                     offset,
@@ -4880,9 +4892,11 @@ impl HylkiApp {
     pub(crate) fn select_unified_view(&mut self, view: CurrentView, cx: &mut Context<Self>) {
         // P3：浮层侧栏里点选统一视图即导航完成，收起浮层。
         self.close_sidebar_peek();
-        // 路由切换时收起主菜单与排序筛选弹层。
+        // 路由切换时收起主菜单与排序筛选弹层，并清除智能文件夹激活状态。
         self.main_menu_open = false;
         self.list_filter_open = false;
+        self.active_smart_folder_id = None;
+        self.search_account_id = None;
         self.current_view = view;
         // 视图切换后先解析该视图的有效排序（覆盖 → 默认），再重载列表。
         self.resolve_list_sort_for_current_view();
@@ -4939,9 +4953,15 @@ impl HylkiApp {
 
     /// WP-07 侧边栏快捷入口（筛选文件夹 / 智能文件夹 / 标签）：
     /// 写入搜索词并切到全部文件夹搜索，立即刷新列表。
+    ///
+    /// `smart_folder_id` / `account_id` 仅在点击智能文件夹时传入：
+    /// 记录激活的文件夹 ID（侧栏选中态按 ID 比较）与绑定的账号作用域
+    /// （跨文件夹搜索只覆盖该账号）；其他入口传 `None` 以清除残留状态。
     pub(crate) fn apply_sidebar_query_shortcut(
         &mut self,
         query: String,
+        smart_folder_id: Option<u32>,
+        account_id: Option<u32>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -4952,6 +4972,8 @@ impl HylkiApp {
         self.resolve_list_sort_for_current_view();
         self.search_scope = SearchScope::AllFolders;
         self.search_query = query.clone();
+        self.active_smart_folder_id = smart_folder_id;
+        self.search_account_id = account_id;
         self.search_input
             .update(cx, |s, cx| s.set_value(query, window, cx));
         self.reset_list_pagination();
@@ -4961,6 +4983,61 @@ impl HylkiApp {
         self.thread_children_cache.clear();
         self.reload_current_page(cx);
         cx.notify();
+    }
+
+    /// 打开智能文件夹：按已保存配置解析绑定账号作用域后进入其搜索视图。
+    ///
+    /// 绑定账号不存在或已停用时不回退为全部账号，而是弹 toast 提示用户重新绑定。
+    pub(crate) fn open_smart_folder(
+        &mut self,
+        folder_id: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sf) = self
+            .prefs
+            .smart_folders
+            .iter()
+            .find(|sf| sf.id == folder_id)
+        else {
+            return;
+        };
+        let name = sf.name.clone();
+        let scope = resolve_smart_folder_account(&sf.account_email, &self.accounts);
+        let account_id = match scope {
+            SmartAccountScope::All => None,
+            SmartAccountScope::Account(id) => Some(id),
+            SmartAccountScope::Missing => {
+                self.push_settings_or_main_toast(
+                    format!("smart-folder-missing-account-{folder_id}"),
+                    ToastKind::Warning,
+                    format!("智能文件夹「{name}」绑定的账号不存在或已停用，请重新选择绑定账号"),
+                    None,
+                    cx,
+                );
+                return;
+            }
+        };
+        self.apply_sidebar_query_shortcut(sf.query.clone(), Some(sf.id), account_id, window, cx);
+    }
+
+    /// 搜索输入框内容变化时同步智能文件夹作用域：
+    /// 若激活的智能文件夹查询表达式已不再等于当前搜索词（用户手动编辑了搜索框），
+    /// 则清除激活文件夹 ID 与绑定账号作用域，避免普通搜索沿用旧作用域。
+    /// 智能文件夹点击路径 `set_value` 写入的就是该文件夹的 query，状态得以保留。
+    fn sync_smart_folder_scope_with_query(&mut self) {
+        let Some(id) = self.active_smart_folder_id else {
+            return;
+        };
+        let Some(sf) = self.prefs.smart_folders.iter().find(|sf| sf.id == id) else {
+            self.active_smart_folder_id = None;
+            self.search_account_id = None;
+            return;
+        };
+        if sf.query.trim() != self.search_query.trim() {
+            self.active_smart_folder_id = None;
+            self.search_account_id = None;
+        }
     }
 
     /// WP-07 侧边栏右键「新建子文件夹…」。
@@ -5140,9 +5217,11 @@ impl HylkiApp {
     ) {
         // P3：浮层侧栏里点选文件夹即导航完成，收起浮层。
         self.close_sidebar_peek();
-        // 路由切换时收起主菜单与排序筛选弹层。
+        // 路由切换时收起主菜单与排序筛选弹层，并清除智能文件夹激活状态。
         self.main_menu_open = false;
         self.list_filter_open = false;
+        self.active_smart_folder_id = None;
+        self.search_account_id = None;
         self.selected_folder_id = folder_id;
         self.current_view = CurrentView::AccountFolder;
         // 视图切换后先解析该视图的有效排序（覆盖 → 默认），再重载列表。
@@ -16654,6 +16733,51 @@ pub(crate) fn compose_demo_eml(detail: &MessageDetail) -> Vec<u8> {
     eml.into_bytes()
 }
 
+/// 智能文件夹绑定账号的解析结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SmartAccountScope {
+    /// 未绑定账号：搜索全部已启用账号。
+    All,
+    /// 绑定到某个启用中的账号（账号 ID）。
+    Account(u32),
+    /// 绑定的账号不存在或已停用：进入搜索前需提示用户重新绑定，
+    /// 绝不回退为全部账号。
+    Missing,
+}
+
+/// 将智能文件夹保存的绑定账号邮箱解析为当前账号列表中的作用域。
+///
+/// 邮箱比较大小写不敏感；只接受 `enabled == true` 的账号。
+/// `account_email` 为空（未绑定）时返回 `All`。
+pub(crate) fn resolve_smart_folder_account(
+    account_email: &str,
+    accounts: &[AccountConfig],
+) -> SmartAccountScope {
+    let email = account_email.trim();
+    if email.is_empty() {
+        return SmartAccountScope::All;
+    }
+    accounts
+        .iter()
+        .find(|acc| acc.enabled && acc.email.trim().eq_ignore_ascii_case(email))
+        .map(|acc| SmartAccountScope::Account(acc.id))
+        .unwrap_or(SmartAccountScope::Missing)
+}
+
+/// 按智能文件夹已保存的图标键返回侧栏图标（对应设置页 `SMART_ICON_OPTIONS`）。
+///
+/// 未知键（包括空串）统一回退为 `FolderSearch`。
+pub(crate) fn smart_folder_icon(key: &str) -> gpui_kit::assets::IconName {
+    use gpui_kit::assets::IconName;
+    match key.trim() {
+        "star" => IconName::Star,
+        "inbox" => IconName::Inbox,
+        "tag" => IconName::Tag,
+        "filter" => IconName::ListFilter,
+        _ => IconName::FolderSearch,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -18353,5 +18477,79 @@ mod tests {
             );
             assert!(!state.visible(), "{facts:?} 不应出现重试卡片");
         }
+    }
+
+    // ---- 审计第 11 项：智能文件夹按绑定账号与文件夹 ID 进入全局搜索 ----
+
+    use crate::app::{resolve_smart_folder_account, smart_folder_icon, SmartAccountScope};
+    use gpui_kit::assets::IconName;
+
+    fn test_account(id: u32, email: &str, enabled: bool) -> AccountConfig {
+        AccountConfig {
+            id,
+            email: email.into(),
+            enabled,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn resolve_smart_folder_account_unbound_maps_to_all() {
+        assert_eq!(
+            resolve_smart_folder_account("", &[test_account(1, "a@x.com", true)]),
+            SmartAccountScope::All
+        );
+        assert_eq!(
+            resolve_smart_folder_account("   ", &[test_account(1, "a@x.com", true)]),
+            SmartAccountScope::All
+        );
+    }
+
+    #[test]
+    fn resolve_smart_folder_account_matches_email_case_insensitively() {
+        let accounts = [test_account(7, "Alice@Example.COM", true)];
+        assert_eq!(
+            resolve_smart_folder_account("alice@example.com", &accounts),
+            SmartAccountScope::Account(7)
+        );
+        assert_eq!(
+            resolve_smart_folder_account("  ALICE@EXAMPLE.COM  ", &accounts),
+            SmartAccountScope::Account(7)
+        );
+    }
+
+    #[test]
+    fn resolve_smart_folder_account_missing_for_unknown_email() {
+        let accounts = [test_account(1, "a@x.com", true)];
+        assert_eq!(
+            resolve_smart_folder_account("other@x.com", &accounts),
+            SmartAccountScope::Missing
+        );
+    }
+
+    #[test]
+    fn resolve_smart_folder_account_missing_for_disabled_account() {
+        // 绑定账号已停用：解析失败，绝不回退成全部账号。
+        let accounts = [test_account(2, "a@x.com", false)];
+        assert_eq!(
+            resolve_smart_folder_account("a@x.com", &accounts),
+            SmartAccountScope::Missing
+        );
+    }
+
+    #[test]
+    fn smart_folder_icon_maps_saved_keys() {
+        assert_eq!(smart_folder_icon("folder-search"), IconName::FolderSearch);
+        assert_eq!(smart_folder_icon("star"), IconName::Star);
+        assert_eq!(smart_folder_icon("inbox"), IconName::Inbox);
+        assert_eq!(smart_folder_icon("tag"), IconName::Tag);
+        assert_eq!(smart_folder_icon("filter"), IconName::ListFilter);
+    }
+
+    #[test]
+    fn smart_folder_icon_falls_back_for_unknown_keys() {
+        assert_eq!(smart_folder_icon(""), IconName::FolderSearch);
+        assert_eq!(smart_folder_icon("no-such-key"), IconName::FolderSearch);
+        assert_eq!(smart_folder_icon("  star  "), IconName::Star);
     }
 }
