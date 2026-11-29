@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::cache::{write_exported_attachment, AttachmentRecord, CacheStore};
-use crate::config::{self, AccountConfig, AuthBackend};
+use crate::config::{self, AccountConfig, AppPreferences, AuthBackend};
 use crate::search_query::SearchQuery;
 use crate::secrets::{self, AccountSecrets};
 use crate::smtp_client::SendOutcome;
@@ -4274,6 +4274,34 @@ async fn handle_request(
                 }
             }
         }
+        MailRequest::SweepBlockedSenders => {
+            let prefs = config::load_preferences_in(data_dir).unwrap_or_default();
+            if prefs.blocked_senders.is_empty() {
+                return;
+            }
+            // 名单变更后由 worker 逐账号扫描收件箱；停用账号不参与同步，跳过。
+            let accounts = config::load_accounts_in(data_dir).unwrap_or_default();
+            for account in accounts.iter().filter(|a| a.enabled) {
+                let Ok(folders) = cache.list_folders(account.id) else {
+                    continue;
+                };
+                let Some((inbox_id, inbox_path)) =
+                    resolve_account_role_folder(account, &folders, None)
+                else {
+                    continue;
+                };
+                sweep_blocked_senders_in_folder(
+                    data_dir,
+                    cache,
+                    tokens,
+                    account,
+                    inbox_id,
+                    &inbox_path,
+                    evt_tx,
+                )
+                .await;
+            }
+        }
         MailRequest::ChangeMailDataDir { .. } => {
             unreachable!("邮件存储目录切换由 worker_loop 主循环处理")
         }
@@ -4287,6 +4315,181 @@ enum MoveTarget {
     Trash,
     Spam,
     Folder(String),
+}
+
+/// 文件夹名 / 路径是否即账号收件箱（与同步入口的收件箱判定保持一致）。
+fn is_inbox_folder(folder_path: &str, folder_name: &str) -> bool {
+    folder_path.eq_ignore_ascii_case("INBOX")
+        || folder_name.eq_ignore_ascii_case("INBOX")
+        || folder_name == "收件箱"
+}
+
+/// 屏蔽名单存量扫描的处理计划（纯决策部分，便于单测）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BlockedSweepPlan {
+    /// 名单为空，或本文件夹内没有命中邮件。
+    Nothing,
+    /// 把命中的缓存邮件移入账号有效废纸篓。
+    Move {
+        trash_path: String,
+        message_ids: Vec<u32>,
+    },
+    /// 有命中但取不到有效废纸篓：保留源邮件并按错误反馈。
+    NoTrash { matched: usize },
+}
+
+/// 依据屏蔽名单、账号有效废纸篓角色与缓存候选，决定本文件夹要移动哪些邮件。
+/// 匹配语义复用 [`AppPreferences::is_sender_blocked`]（精确邮箱 / 父域 / 子域）。
+fn plan_blocked_sender_sweep(
+    prefs: &AppPreferences,
+    account: &AccountConfig,
+    folders: &[FolderSummary],
+    candidates: &[(u32, String)],
+) -> BlockedSweepPlan {
+    if prefs.blocked_senders.is_empty() {
+        return BlockedSweepPlan::Nothing;
+    }
+    let message_ids: Vec<u32> = candidates
+        .iter()
+        .filter(|(_, sender)| prefs.is_sender_blocked(sender))
+        .map(|(id, _)| *id)
+        .collect();
+    if message_ids.is_empty() {
+        return BlockedSweepPlan::Nothing;
+    }
+    match resolve_account_role_folder(account, folders, Some(UnifiedView::Trash)) {
+        Some((_, trash_path)) => BlockedSweepPlan::Move {
+            trash_path,
+            message_ids,
+        },
+        None => BlockedSweepPlan::NoTrash {
+            matched: message_ids.len(),
+        },
+    }
+}
+
+/// 屏蔽名单存量清理的统计（用于状态反馈与日志）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct BlockedSweepOutcome {
+    scanned: usize,
+    matched: usize,
+    moved: usize,
+    failed: usize,
+}
+
+/// 按屏蔽名单清理 `folder_id` 内已缓存的邮件：命中邮件移入账号有效废纸篓。
+/// 移动复用 [`move_message_inner`]，成功后由其移除本地缓存，因此随后的未读
+/// 计数与新信通知候选都不再包含被移走的邮件。缺废纸篓或移动失败时保留源
+/// 邮件并明确反馈，不做静默删除。解除屏蔽只影响后续处理，不回滚已移走的邮件。
+async fn sweep_blocked_senders_in_folder(
+    data_dir: &Path,
+    cache: &mut CacheStore,
+    tokens: &SharedTokenCache,
+    account: &AccountConfig,
+    folder_id: u32,
+    folder_path: &str,
+    evt_tx: &EventSender,
+) -> BlockedSweepOutcome {
+    let mut outcome = BlockedSweepOutcome::default();
+    let Ok(prefs) = config::load_preferences_in(data_dir) else {
+        return outcome;
+    };
+    if prefs.blocked_senders.is_empty() {
+        return outcome;
+    }
+    let candidates = match cache.folder_message_senders(folder_id) {
+        Ok(rows) => rows,
+        Err(e) => {
+            let _ = evt_tx.send(WorkerEvent::Error {
+                account_id: Some(account.id),
+                message: format!("[{}] {e}", account.email),
+            });
+            return outcome;
+        }
+    };
+    let folders = cache.list_folders(account.id).unwrap_or_default();
+    let plan = plan_blocked_sender_sweep(&prefs, account, &folders, &candidates);
+    outcome.scanned = candidates.len();
+    match plan {
+        BlockedSweepPlan::Nothing => {}
+        BlockedSweepPlan::NoTrash { matched } => {
+            outcome.matched = matched;
+            outcome.failed = matched;
+            // 目标文件夹不存在：保留源邮件，明确反馈而不是丢弃。
+            eprintln!(
+                "屏蔽名单: [{}] {folder_path} 命中 {matched} 封，但账号没有可用废纸篓，已保留源邮件",
+                account.email
+            );
+            let _ = evt_tx.send(WorkerEvent::Error {
+                account_id: Some(account.id),
+                message: format!(
+                    "[{}] 未找到废纸篓文件夹，{} 封屏蔽发件人的邮件仍保留在「{folder_path}」",
+                    account.email, matched
+                ),
+            });
+        }
+        BlockedSweepPlan::Move {
+            trash_path,
+            message_ids,
+        } => {
+            outcome.matched = message_ids.len();
+            // 首次处理存量前先说明处理范围（迁移来的旧名单同样适用）。
+            eprintln!(
+                "屏蔽名单: [{}] {folder_path} 扫描 {} 封，命中 {} 封 → {trash_path}",
+                account.email, outcome.scanned, outcome.matched
+            );
+            let _ = evt_tx.send(WorkerEvent::Status {
+                account_id: Some(account.id),
+                text: format!(
+                    "[{}] 按屏蔽名单（{} 条）清理「{folder_path}」：扫描 {} 封，命中 {} 封，正在移入废纸篓",
+                    account.email,
+                    prefs.blocked_senders.len(),
+                    outcome.scanned,
+                    outcome.matched
+                ),
+            });
+            let data_dir_buf = data_dir.to_path_buf();
+            for message_id in message_ids {
+                move_message_inner(
+                    &data_dir_buf,
+                    cache,
+                    tokens,
+                    account.id,
+                    message_id,
+                    MoveTarget::Folder(trash_path.clone()),
+                    None,
+                    evt_tx,
+                )
+                .await;
+                // 以真实移动结果为准：成功后邮件已从缓存移除。
+                if cache
+                    .get_message_detail(message_id)
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    outcome.failed += 1;
+                } else {
+                    outcome.moved += 1;
+                }
+            }
+            let _ = evt_tx.send(WorkerEvent::Status {
+                account_id: Some(account.id),
+                text: if outcome.failed == 0 {
+                    format!(
+                        "[{}] 屏蔽名单清理完成：{} 封邮件已移入废纸篓",
+                        account.email, outcome.moved
+                    )
+                } else {
+                    format!(
+                        "[{}] 屏蔽名单清理：{} 封已移入废纸篓，{} 封失败仍保留在原文件夹",
+                        account.email, outcome.moved, outcome.failed
+                    )
+                },
+            });
+        }
+    }
+    outcome
 }
 
 /// Move a message to the account's archive, trash, spam, or explicit target
@@ -4927,6 +5130,20 @@ async fn sync_folder_inner(
 
     match sync_res {
         Ok(()) => {
+            // 屏蔽发件人：同步成功的收件箱在推送列表与未读计数前先按名单把命中
+            // 邮件移入废纸篓，移动结果（缓存已移除）决定随后的事件与新信通知。
+            if is_inbox_folder(folder_path, &folder_name) {
+                sweep_blocked_senders_in_folder(
+                    data_dir,
+                    cache,
+                    tokens,
+                    account,
+                    folder_id,
+                    folder_path,
+                    evt_tx,
+                )
+                .await;
+            }
             if let Ok(page) = cache.list_messages_page(folder_id, "", 0, page_size) {
                 let _ = evt_tx.send(WorkerEvent::MessagesPageLoaded(page));
             }
@@ -7227,5 +7444,159 @@ mod tests {
             resolve_move_dest_folder_id(&folders, &account, "NonExistent", None),
             None
         );
+    }
+
+    #[test]
+    fn blocked_sender_sweep_matches_address_domain_and_subdomain() {
+        let mk_folder = |id: u32, name: &str, path: &str| FolderSummary {
+            id,
+            account_id: 1,
+            name: name.to_string(),
+            path: path.to_string(),
+            unread_count: 0,
+            total_count: 0,
+            has_more_remote: false,
+        };
+        let mut prefs = AppPreferences::default();
+        prefs.block_sender("news@spam.example.com");
+        prefs.block_sender("spam.example.com");
+        prefs.block_sender("example.org");
+        let account = AccountConfig {
+            id: 1,
+            ..Default::default()
+        };
+        let folders = vec![
+            mk_folder(11, "收件箱", "INBOX"),
+            mk_folder(12, "已删除", "Trash"),
+        ];
+        let candidates = vec![
+            // 精确邮箱命中。
+            (101u32, "News <News@Spam.example.com>".to_string()),
+            // 裸域名命中其自身域。
+            (102, "bob@spam.example.com".to_string()),
+            // 裸域名命中子域。
+            (103, "alice@sub.spam.example.com".to_string()),
+            (104, "dan@example.ORG".to_string()),
+            // 相似域名不命中。
+            (105, "eve@notspam.example.com".to_string()),
+            (106, "bad@example.org.evil.com".to_string()),
+            (107, "carol@other.example".to_string()),
+        ];
+        assert!(is_inbox_folder("INBOX", "收件箱"));
+        assert_eq!(
+            plan_blocked_sender_sweep(&prefs, &account, &folders, &candidates),
+            BlockedSweepPlan::Move {
+                trash_path: "Trash".to_string(),
+                message_ids: vec![101, 102, 103, 104],
+            }
+        );
+    }
+
+    #[test]
+    fn blocked_sender_sweep_keeps_mail_when_account_has_no_trash() {
+        let account = AccountConfig {
+            id: 1,
+            ..Default::default()
+        };
+        let folders = vec![FolderSummary {
+            id: 11,
+            account_id: 1,
+            name: "收件箱".to_string(),
+            path: "INBOX".to_string(),
+            unread_count: 0,
+            total_count: 0,
+            has_more_remote: false,
+        }];
+        let mut prefs = AppPreferences::default();
+        // 名单为空时不做任何处理。
+        assert_eq!(
+            plan_blocked_sender_sweep(
+                &prefs,
+                &account,
+                &folders,
+                &[(201, "bob@spam.example.com".to_string())]
+            ),
+            BlockedSweepPlan::Nothing
+        );
+        prefs.block_sender("spam.example.com");
+        // 无命中同样不处理。
+        assert_eq!(
+            plan_blocked_sender_sweep(
+                &prefs,
+                &account,
+                &folders,
+                &[(202, "eve@other.example".to_string())]
+            ),
+            BlockedSweepPlan::Nothing
+        );
+        // 有命中但账号没有废纸篓：保留源邮件并由调用方反馈错误。
+        assert_eq!(
+            plan_blocked_sender_sweep(
+                &prefs,
+                &account,
+                &folders,
+                &[(201, "bob@spam.example.com".to_string())]
+            ),
+            BlockedSweepPlan::NoTrash { matched: 1 }
+        );
+    }
+
+    /// 屏蔽名单存量扫描依赖的缓存查询：按文件夹列出 `(邮件 ID, 发件人)`，
+    /// 移动成功后缓存不再返回该邮件（避免再次触发新信通知）。
+    #[test]
+    fn folder_message_senders_lists_cached_senders_only() {
+        let root = std::env::temp_dir().join(format!(
+            "kitemail-blocked-senders-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut cache = CacheStore::open_for_data_dir(&root).unwrap();
+        cache
+            .sync_account_registry(&[AccountConfig {
+                id: 1,
+                email: "me@example.com".into(),
+                ..Default::default()
+            }])
+            .unwrap();
+        let folders = cache
+            .sync_folders(
+                1,
+                &[crate::cache::RemoteFolder {
+                    name: "收件箱".into(),
+                    path: "INBOX".into(),
+                    unread_count: 0,
+                    total_count: 0,
+                }],
+            )
+            .unwrap();
+        let inbox_id = folders[0].id;
+        let headers = vec![crate::cache::CachedHeaderInput {
+            uid: 7,
+            message_id: "<blocked-7@example.com>".into(),
+            in_reply_to: String::new(),
+            references_header: String::new(),
+            sender: "Spam <bob@spam.example.com>".into(),
+            recipients: "me@example.com".into(),
+            cc: String::new(),
+            subject: "广告".into(),
+            preview: String::new(),
+            date_ts: 1,
+            date_display: String::new(),
+            unread: true,
+            flagged: false,
+            has_attachment: false,
+        }];
+        cache
+            .commit_folder_headers(1, inbox_id, 1, &headers, None)
+            .unwrap();
+        let senders = cache.folder_message_senders(inbox_id).unwrap();
+        assert_eq!(senders.len(), 1);
+        assert_eq!(senders[0].1, "Spam <bob@spam.example.com>");
+        // 命中后按真实移动结果判定：缓存移除后不再出现在候选里。
+        cache.remove_message(senders[0].0).unwrap();
+        assert!(cache.folder_message_senders(inbox_id).unwrap().is_empty());
+        drop(cache);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

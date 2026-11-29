@@ -1058,6 +1058,27 @@ impl AccountDb {
             .map_err(|e| format!("读取缓存 UID 失败: {e}"))
     }
 
+    /// 列出本账号某文件夹内已缓存邮件的 `(邮件 ID, 发件人)`，供屏蔽名单存量扫描使用。
+    pub(crate) fn folder_message_senders(
+        &self,
+        local_folder_id: u32,
+    ) -> Result<Vec<(u32, String)>, String> {
+        let mut stmt = self
+            .mail_conn
+            .prepare("SELECT id, sender FROM messages WHERE folder_id = ?1")
+            .map_err(|e| format!("读取缓存发件人失败: {e}"))?;
+        let rows = stmt
+            .query_map(params![local_folder_id], |row| {
+                Ok((row.get::<_, u32>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|e| format!("读取缓存发件人失败: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("解析缓存发件人失败: {e}"))?;
+        rows.into_iter()
+            .map(|(local_id, sender)| Ok((self.encode(local_id)?, sender)))
+            .collect()
+    }
+
     pub(crate) fn commit_folder_headers_with_remote(
         &mut self,
         local_folder_id: u32,

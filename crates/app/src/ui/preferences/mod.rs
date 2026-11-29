@@ -25,6 +25,7 @@ use kitemail_mail_core::config::{
     DEFAULT_ATTACHMENT_KEYWORDS,
 };
 use kitemail_mail_core::secrets;
+use kitemail_mail_core::MailRequest;
 
 use crate::app::{CloseOverlay, CloseSettingsWindow, FocusSearch, HylkiApp, LockApp};
 use crate::theme::{self, HylkiPalette};
@@ -1155,7 +1156,16 @@ impl SettingsWindow {
         if let Some(entry) = added {
             self.blocked_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
-            self.sender_feedback = Some((true, SharedString::from(format!("已屏蔽：{entry}"))));
+            // 存量扫描交给 worker（界面线程不直接开库），命中邮件由 worker 移入废纸篓。
+            app_entity.update(cx, |app, _cx| {
+                if let Some(ref w) = app.worker {
+                    w.send(MailRequest::SweepBlockedSenders);
+                }
+            });
+            self.sender_feedback = Some((
+                true,
+                SharedString::from(format!("已屏蔽：{entry}，正在清理收件箱中的存量邮件")),
+            ));
         } else {
             self.sender_feedback = Some((
                 false,
