@@ -3562,6 +3562,54 @@ pub(crate) fn render_editor_page(
             .into_any_element(),
     ];
 
+    // 审计第 5 项：自动清空是永久删除，而历史配置里的非零天数过去从未生效过，
+    // 因此第一次真正启用前必须由用户看清处理范围并明确确认（偏好开关）。
+    if form.auto_empty_trash_days > 0 || form.auto_empty_junk_days > 0 {
+        let confirmed = app_entity.read(cx).prefs.auto_empty_confirmed;
+        sync_rows.push(
+            h_flex()
+                .w_full()
+                .min_h(px(54.0))
+                .px_4()
+                .py_2()
+                .gap_3()
+                .items_center()
+                .justify_between()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if confirmed { text } else { danger })
+                                .child("自动清空的范围与后果"),
+                        )
+                        .child(div().text_xs().text_color(muted_fg).child(
+                            "同步后会永久删除本账号「废纸篓」「垃圾邮件」中超过所选天数的邮件，其他文件夹一概不动；服务端删除后无法恢复。确认前不会执行。",
+                        )),
+                )
+                .child(
+                    Switch::new("acct-auto-empty-confirm")
+                        .checked(confirmed)
+                        .disabled(demo_mode)
+                        .on_click(cx.listener(|this, next: &bool, _, cx| {
+                            let confirmed = *next;
+                            this.app.update(cx, |app, cx| {
+                                app.mutate_preferences(cx, |prefs| {
+                                    prefs.auto_empty_confirmed = confirmed;
+                                });
+                                cx.notify();
+                            });
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        );
+    }
+
     // ---- WP-06 分组 7：隐藏文件夹（Hidden Folders） ----
     let mut hidden_rows: Vec<AnyElement> = Vec::new();
     let mut all_folder_paths: Vec<(String, String)> = account_folders

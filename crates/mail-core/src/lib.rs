@@ -3,6 +3,7 @@
 
 pub mod app_lock;
 pub mod at_rest;
+pub mod auto_empty;
 pub mod avatar;
 pub mod cache;
 pub mod config;

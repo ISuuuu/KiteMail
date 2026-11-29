@@ -6,6 +6,7 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::auto_empty;
 use crate::cache::{write_exported_attachment, AttachmentRecord, CacheStore};
 use crate::config::{self, AccountConfig, AppPreferences, AuthBackend};
 use crate::filter_plan;
@@ -976,7 +977,7 @@ fn match_special_or_fallback(
 }
 
 /// 按统一视图角色与账号自定义特殊文件夹配置解析对应的本地文件夹 `(folder_id, folder_path)`。
-fn resolve_account_role_folder(
+pub(crate) fn resolve_account_role_folder(
     account: &AccountConfig,
     folders: &[FolderSummary],
     view: Option<UnifiedView>,
@@ -5329,6 +5330,205 @@ async fn download_and_cache_pending_attachment(
     Ok((filename, mime_type, bytes))
 }
 
+/// 自动清空单轮最多处理的 Graph 邮件数：每封一次 `permanentDelete`，留给下一轮。
+const AUTO_EMPTY_GRAPH_BATCH: usize = 100;
+
+/// Graph 侧单轮删除的时间预算：这是没人等着的后台杂务，不能把一次同步拖太久，
+/// 超预算的邮件留给下一轮。
+const AUTO_EMPTY_GRAPH_BUDGET: Duration = Duration::from_secs(60);
+
+/// IMAP 侧单轮自动清空的总超时（含登录、SEARCH 与逐批 EXPUNGE）。
+const AUTO_EMPTY_IMAP_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// 账号同步成功后的自动清空（审计第 5 项）：把账号有效角色的废纸篓 / 垃圾邮件里
+/// 超过设置天数的邮件永久删除。
+///
+/// - 用户没在设置页确认过（[`AppPreferences::auto_empty_confirmed`]）就什么都不做：
+///   历史账号配置里可能有非零天数却从未生效，不能因为一次同步就开始永久删除；
+/// - 按「账号 + 角色」节流，同一轮同步内每个角色只跑一次（见
+///   [`auto_empty::AUTO_EMPTY_MIN_INTERVAL`]），天数 `0` 直接跳过；
+/// - 删除集合由服务端按超期条件给出（IMAP 内部日期 / Graph `receivedDateTime`），
+///   本地缓存只决定「服务端确认之后能清掉哪些本地记录」。
+///
+/// 失败只记录日志、保留本地记录，下一轮再试：这是没人等着的后台杂务，不该弹错。
+async fn auto_empty_after_sync(
+    data_dir: &Path,
+    cache: &mut CacheStore,
+    tokens: &SharedTokenCache,
+    account: &AccountConfig,
+    evt_tx: &EventSender,
+) {
+    let Ok(prefs) = config::load_preferences_in(data_dir) else {
+        return;
+    };
+    if !prefs.auto_empty_confirmed {
+        return;
+    }
+    let roles = auto_empty::configured_roles(account);
+    if roles.is_empty() {
+        return;
+    }
+    let folders = cache.list_folders(account.id).unwrap_or_default();
+    let now_ts = chrono::Utc::now().timestamp();
+    for (role, _days) in roles {
+        let Some((folder_id, _)) = auto_empty::target_folder(account, &folders, role) else {
+            // 账号没有这个角色的文件夹（例如纯 IMAP 账号没有垃圾邮件箱）：跳过。
+            continue;
+        };
+        if !auto_empty::throttle_begin(account.id, role) {
+            continue;
+        }
+        let candidates: Vec<auto_empty::AutoEmptyCandidate> = cache
+            .folder_filter_candidates(folder_id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|row| auto_empty::AutoEmptyCandidate {
+                message_id: row.message_id,
+                uid: row.uid,
+                folder_path: row.folder_path,
+                received_ts: row.date_ts,
+            })
+            .collect();
+        let Some(plan) = auto_empty::plan_deletions(account, role, &folders, &candidates, now_ts)
+        else {
+            continue;
+        };
+        let confirmed = match account.auth_backend {
+            AuthBackend::MicrosoftGraphOAuth2 => match ensure_graph_token(tokens, account).await {
+                Ok(token) => graph_auto_empty(&token, &plan).await,
+                Err(e) => Err(e),
+            },
+            AuthBackend::Password => {
+                match secrets::load_account_secrets_for_config_in(data_dir, account) {
+                    Ok(sec) => match tokio::time::timeout(
+                        AUTO_EMPTY_IMAP_TIMEOUT,
+                        imap_client::delete_expired_in_folder(
+                            account,
+                            &sec.imap_password,
+                            &plan.folder_path,
+                            plan.days,
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(res) => res,
+                        // 超时按失败处理：本地记录保留，下一轮再试。
+                        Err(_) => Err("自动清空连接超时，已取消本轮".to_string()),
+                    },
+                    Err(e) => Err(e),
+                }
+            }
+        };
+        match confirmed {
+            Ok(uids) if uids.is_empty() => {}
+            Ok(uids) => {
+                let removed = apply_auto_empty_removals(cache, &plan, &uids);
+                let _ = evt_tx.send(WorkerEvent::Status {
+                    account_id: Some(account.id),
+                    text: format!(
+                        "[{}] 已自动清空 {} 封超过 {} 天的{}邮件",
+                        account.email,
+                        uids.len(),
+                        plan.days,
+                        role.label()
+                    ),
+                });
+                if removed > 0 {
+                    if let Ok(list) = cache.list_folders(account.id) {
+                        let _ = evt_tx.send(WorkerEvent::FoldersLoaded {
+                            account_id: account.id,
+                            folders: list,
+                        });
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!(
+                    "[auto-empty] 账号 {} 自动清空{}失败，本地记录保留: {e}",
+                    account.email,
+                    role.label()
+                );
+            }
+        }
+    }
+}
+
+/// Graph 侧的自动清空：按 `receivedDateTime` 列出目标文件夹里的超期邮件，逐封
+/// `permanentDelete`（`Mail.ReadWrite` 授权已在 OAuth 作用域里申请），只有收到
+/// `204 No Content` 的邮件才算确认删除。返回值是对应的本地 UID。
+async fn graph_auto_empty(
+    token: &str,
+    plan: &auto_empty::AutoEmptyPlan,
+) -> Result<Vec<u32>, String> {
+    let before = auto_empty::rfc3339(plan.cutoff_ts);
+    let folder = plan.folder_path.clone();
+    let token_for_list = token.to_string();
+    let ids = tokio::task::spawn_blocking(move || {
+        graph_client::list_messages_received_before(
+            &token_for_list,
+            &folder,
+            &before,
+            AUTO_EMPTY_GRAPH_BATCH,
+        )
+    })
+    .await
+    .map_err(|e| format!("Graph 超期邮件列表任务异常: {e}"))??;
+    let mut confirmed = Vec::new();
+    let started = Instant::now();
+    for id in ids {
+        if started.elapsed() >= AUTO_EMPTY_GRAPH_BUDGET {
+            eprintln!("[auto-empty] Graph 删除超时预算用完，剩余邮件下一轮再试");
+            break;
+        }
+        let token_for_delete = token.to_string();
+        let folder = plan.folder_path.clone();
+        let id_for_delete = id.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            graph_client::permanent_delete_in_folder(&token_for_delete, &folder, &id_for_delete)
+        })
+        .await;
+        match res {
+            Ok(Ok(())) => confirmed.push(graph_client::remote_id_uid(&id)),
+            Ok(Err(e)) => eprintln!("[auto-empty] Graph 永久删除 {id} 失败，下一轮再试: {e}"),
+            Err(e) => eprintln!("[auto-empty] Graph 永久删除任务异常: {e}"),
+        }
+    }
+    Ok(confirmed)
+}
+
+/// 服务端确认之后才动本地缓存：只移除确认过、且此刻仍在目标文件夹里的邮件，
+/// `remove_message` 会顺带重算所在文件夹的未读与总数。返回实际移除的条数。
+///
+/// 复核用的是清理前重新读取的目标文件夹邮件表：计划与清理之间若发生过移动 /
+/// 手动删除，那些记录已经不在列表里，不会再被当成清理对象。
+fn apply_auto_empty_removals(
+    cache: &mut CacheStore,
+    plan: &auto_empty::AutoEmptyPlan,
+    confirmed_uids: &[u32],
+) -> usize {
+    let current: Vec<auto_empty::AutoEmptyCandidate> = cache
+        .folder_filter_candidates(plan.folder_id)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|row| auto_empty::AutoEmptyCandidate {
+            message_id: row.message_id,
+            uid: row.uid,
+            folder_path: row.folder_path,
+            received_ts: row.date_ts,
+        })
+        .collect();
+    let mut removed = 0;
+    for message_id in auto_empty::removals_still_in_folder(plan, &current, confirmed_uids) {
+        match cache.remove_message(message_id) {
+            // 本地已经没有这条记录（例如上一轮清过）时不算移除。
+            Ok(Some(_)) => removed += 1,
+            Ok(None) => {}
+            Err(e) => eprintln!("[auto-empty] 移除本地记录 {message_id} 失败: {e}"),
+        }
+    }
+    removed
+}
+
 async fn sync_account_inner(
     data_dir: &PathBuf,
     cache: &mut CacheStore,
@@ -5452,6 +5652,12 @@ async fn sync_account_inner(
                 failed_folders.push((inbox.name.clone(), err));
             }
         }
+    }
+
+    // 同步成功后调度自动清空（废纸篓 / 垃圾邮件）：按账号 + 角色节流，失败不影响同步结果。
+    // 收件箱都没同步下来时先不清理，避免半途状态下按不完整的账号角色判断。
+    if failed_folders.is_empty() {
+        auto_empty_after_sync(data_dir, cache, tokens, &account, evt_tx).await;
     }
 
     if let Ok(updated_folders) = cache.list_folders(account_id) {
@@ -8295,5 +8501,103 @@ mod tests {
         assert!(cache.filter_forward_taken().is_empty());
         drop(cache);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// 审计第 5 项：只有服务端确认删除的邮件才从本地缓存移除并重算计数；
+    /// 未确认（部分失败 / 全部失败）的邮件必须留在本地，下一轮再试。
+    #[test]
+    fn auto_empty_removes_local_records_only_after_server_confirmation() {
+        use crate::auto_empty::{self, AutoEmptyRole};
+        use crate::cache::{CachedHeaderInput, RemoteFolder};
+
+        let now_ts = 1_800_000_000;
+        let header = |uid: u32, unread: bool, date_ts: i64| CachedHeaderInput {
+            uid,
+            message_id: format!("<m{uid}@example.com>"),
+            in_reply_to: String::new(),
+            references_header: String::new(),
+            sender: "junk@shop.example".to_string(),
+            recipients: "alice@example.com".to_string(),
+            cc: String::new(),
+            subject: format!("超期邮件 {uid}"),
+            preview: String::new(),
+            date_ts,
+            date_display: String::new(),
+            unread,
+            flagged: false,
+            has_attachment: false,
+        };
+
+        let mut cache = CacheStore::open_in_memory().unwrap();
+        let folders = cache
+            .sync_folders(
+                1,
+                &[RemoteFolder {
+                    name: "已删除".to_string(),
+                    path: "Trash".to_string(),
+                    unread_count: 0,
+                    total_count: 0,
+                }],
+            )
+            .unwrap();
+        let trash = folders[0].id;
+        cache
+            .commit_folder_headers(
+                1,
+                trash,
+                1,
+                &[
+                    header(5, true, now_ts - 30 * 86_400),
+                    header(6, false, now_ts - 10 * 86_400),
+                    header(7, false, now_ts - 86_400),
+                ],
+                None,
+            )
+            .unwrap();
+        assert_eq!(cache.list_folders(1).unwrap()[0].total_count, 3);
+
+        let account = AccountConfig {
+            id: 1,
+            email: "alice@example.com".to_string(),
+            auto_empty_trash_days: 7,
+            ..Default::default()
+        };
+        let candidates: Vec<auto_empty::AutoEmptyCandidate> = cache
+            .folder_filter_candidates(trash)
+            .unwrap()
+            .into_iter()
+            .map(|row| auto_empty::AutoEmptyCandidate {
+                message_id: row.message_id,
+                uid: row.uid,
+                folder_path: row.folder_path,
+                received_ts: row.date_ts,
+            })
+            .collect();
+        let plan = auto_empty::plan_deletions(
+            &account,
+            AutoEmptyRole::Trash,
+            &folders,
+            &candidates,
+            now_ts,
+        )
+        .unwrap();
+        // 30 天前与 10 天前的邮件超期，1 天前的那封保留。
+        let mut uids = plan.uids();
+        uids.sort_unstable();
+        assert_eq!(uids, vec![5, 6]);
+
+        // 服务端只确认了 UID 5：UID 6 的本地记录必须保留。
+        assert_eq!(apply_auto_empty_removals(&mut cache, &plan, &[5]), 1);
+        let after = cache.list_folders(1).unwrap();
+        assert_eq!(after[0].total_count, 2);
+        assert_eq!(after[0].unread_count, 0);
+
+        // 一封都没确认时不动本地记录。
+        assert_eq!(apply_auto_empty_removals(&mut cache, &plan, &[]), 0);
+        assert_eq!(cache.list_folders(1).unwrap()[0].total_count, 2);
+
+        // 确认之后才清掉剩下这封，最终只剩期限内的新邮件。
+        assert_eq!(apply_auto_empty_removals(&mut cache, &plan, &[5, 6]), 1);
+        assert_eq!(cache.list_folders(1).unwrap()[0].total_count, 1);
     }
 }

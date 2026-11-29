@@ -864,6 +864,12 @@ pub struct AppPreferences {
     /// worker 只统计「本应转发」的邮件，不会静默开跑。
     #[serde(default)]
     pub filter_forward_delivery_confirmed: bool,
+    /// 账号级「自动清空废纸篓 / 垃圾邮件」：用户是否已确认处理范围与永久删除含义。
+    ///
+    /// 历史账号配置里可能有非零天数却从未生效过，因此默认关闭；确认前 worker 不会
+    /// 删除任何服务端邮件，设置页负责展示范围并要求用户明确开启。
+    #[serde(default)]
+    pub auto_empty_confirmed: bool,
     /// WP-06 智能文件夹：基于搜索表达式的动态虚拟文件夹列表。
     #[serde(default)]
     pub smart_folders: Vec<SmartFolderConfig>,
@@ -1381,6 +1387,7 @@ impl Default for AppPreferences {
             contact_sources: Vec::new(),
             filter_rules: Vec::new(),
             filter_forward_delivery_confirmed: false,
+            auto_empty_confirmed: false,
             smart_folders: Vec::new(),
             translation_engine: default_translation_engine(),
             translation_api_url: String::new(),
