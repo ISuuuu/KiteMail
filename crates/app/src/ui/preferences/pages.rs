@@ -100,7 +100,7 @@ const SIGNATURE_POSITION_OPTIONS: &[(&str, bool)] =
     &[("在引用内容上方", true), ("在引用内容下方", false)];
 
 const DATE_STYLE_OPTIONS: &[(&str, &str)] = &[
-    ("跟随系统 (YYYY-MM-DD)", "system"),
+    ("跟随系统", "system"),
     ("月 / 日 / 年 (Nov 22, 2026)", "month_first"),
     ("日 / 月 / 年 (22 Nov 2026)", "day_first"),
     ("年 - 月 - 日 (2026-11-22)", "year_first"),
@@ -3317,11 +3317,7 @@ fn render_date_time(
                     None,
                     combo_button(
                         "cb-date-style",
-                        lookup_label(
-                            DATE_STYLE_OPTIONS,
-                            &prefs.date_style.as_str(),
-                            "跟随系统 (YYYY-MM-DD)",
-                        ),
+                        lookup_label(DATE_STYLE_OPTIONS, &prefs.date_style.as_str(), "跟随系统"),
                         DATE_STYLE_OPTIONS,
                         match prefs.date_style.as_str() {
                             "month_first" => "month_first",
