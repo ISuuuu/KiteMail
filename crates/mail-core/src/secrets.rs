@@ -681,6 +681,93 @@ pub fn load_oauth_refresh_token(account_id: u32) -> Result<String, String> {
 
 const APP_LOCK_PASSCODE_KEY: &str = "app-lock-passcode-hash";
 
+/// 云存储账号（审计第 18 项）凭据键名：按云账号 ID 独立存取，
+/// 与邮箱账号键空间隔离，删除云账号时同步删除。
+fn cloud_entry_name(cloud_account_id: u32) -> String {
+    format!("cloud-{cloud_account_id}-password")
+}
+
+/// 保存云存储账号密码/应用密码到 Windows 凭据管理器（空密码视为清除）。
+pub fn save_cloud_secret(cloud_account_id: u32, secret: &str) -> Result<(), String> {
+    let service_name = current_service_name();
+    let key = cloud_entry_name(cloud_account_id);
+    let secret = secret.to_string();
+    run_on_keyring_thread(move || {
+        if secret.is_empty() {
+            delete_entry(&service_name, &key);
+            Ok(())
+        } else {
+            write_entry(&service_name, &key, &secret, "云盘", "保存云盘账号密码失败")
+        }
+    })
+}
+
+/// 读取云存储账号密码/应用密码；未配置时返回 `Ok(None)`。
+pub fn load_cloud_secret(cloud_account_id: u32) -> Result<Option<String>, String> {
+    let service_name = current_service_name();
+    let key = cloud_entry_name(cloud_account_id);
+    run_on_keyring_thread(move || {
+        read_entry_optional(&service_name, &key, "云盘", "读取云盘账号密码失败")
+    })
+}
+
+/// 删除云存储账号密码/应用密码（不存在时幂等返回 `Ok(())`）。
+pub fn delete_cloud_secret(cloud_account_id: u32) -> Result<(), String> {
+    let service_name = current_service_name();
+    let key = cloud_entry_name(cloud_account_id);
+    run_on_keyring_thread(move || {
+        delete_entry(&service_name, &key);
+        Ok(())
+    })
+}
+
+/// 翻译引擎 API Key（审计第 19 项）凭据键名：按「引擎标识 + 服务端点指纹」
+/// 命名空间隔离，换引擎或换服务地址互不影响；端点做哈希避免超长 URL 撑爆
+/// 凭据键名。密钥只存 Windows 凭据管理器，不落配置文件，也不随备份导出
+/// （备份只打包 `preferences.toml` / `accounts.toml`）。
+fn translation_entry_name(engine: &str, endpoint: &str) -> String {
+    let engine_key: String = engine
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(24)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let endpoint_norm = endpoint.trim().trim_end_matches('/').to_ascii_lowercase();
+    let digest = Sha256::digest(endpoint_norm.as_bytes());
+    let hex12: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
+    format!("translate-{engine_key}-{hex12}-apikey")
+}
+
+/// 保存翻译引擎 API Key（空 / 空白视为清除；不存在时幂等）。
+pub fn save_translation_api_key(engine: &str, endpoint: &str, key: &str) -> Result<(), String> {
+    let service_name = current_service_name();
+    let entry = translation_entry_name(engine, endpoint);
+    let trimmed = key.trim().to_string();
+    run_on_keyring_thread(move || {
+        if trimmed.is_empty() {
+            delete_entry(&service_name, &entry);
+            Ok(())
+        } else {
+            write_entry(
+                &service_name,
+                &entry,
+                &trimmed,
+                "翻译",
+                "保存翻译 API Key 失败",
+            )
+        }
+    })
+}
+
+/// 读取翻译引擎 API Key；未配置时返回 `Ok(None)`。
+pub fn load_translation_api_key(engine: &str, endpoint: &str) -> Result<Option<String>, String> {
+    let service_name = current_service_name();
+    let entry = translation_entry_name(engine, endpoint);
+    run_on_keyring_thread(move || {
+        read_entry_optional(&service_name, &entry, "翻译", "读取翻译 API Key 失败")
+    })
+}
+
 /// 将应用锁屏密码哈希持久化到 Windows 凭据管理器。
 pub fn save_app_lock_hash(hash: &str) -> Result<(), String> {
     let service_name = current_service_name();
@@ -1054,6 +1141,32 @@ mod tests {
         assert_eq!(svc_a1.len(), "KiteMail.Windows.Portable.".len() + 12);
         assert_eq!(svc_a1, svc_a2);
         assert_ne!(svc_a1, svc_b);
+    }
+
+    #[test]
+    fn cloud_entry_key_is_namespaced_by_account_id() {
+        assert_eq!(cloud_entry_name(7), "cloud-7-password");
+        assert_ne!(cloud_entry_name(7), cloud_entry_name(8));
+    }
+
+    /// 翻译 API Key 键名按引擎 + 端点指纹隔离：换引擎或换端点互不串号，
+    /// 同一端点的不同写法（大小写 / 尾斜杠）指向同一个键。
+    #[test]
+    fn translation_entry_key_is_namespaced_by_engine_and_endpoint() {
+        let a = translation_entry_name("libretranslate", "http://127.0.0.1:5000");
+        assert!(a.starts_with("translate-libretranslate-"));
+        assert!(a.ends_with("-apikey"));
+        // 同端点不同写法 → 同一键。
+        assert_eq!(
+            a,
+            translation_entry_name("libretranslate", " HTTP://127.0.0.1:5000/ ")
+        );
+        // 换端点 / 换引擎 → 不同键。
+        assert_ne!(
+            a,
+            translation_entry_name("libretranslate", "http://lt.example.com")
+        );
+        assert_ne!(a, translation_entry_name("deepl", "http://127.0.0.1:5000"));
     }
 
     #[test]

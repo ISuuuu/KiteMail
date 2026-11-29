@@ -34,7 +34,11 @@ use kitemail_mail_core::app_lock::{
 use kitemail_mail_core::cache::{
     sanitize_filename, CachedAttachment, KnownContact, MailDirSwitchMode,
 };
-use kitemail_mail_core::config::{self, AccountConfig, AppPreferences, SettingsBackupBundle};
+use kitemail_mail_core::cloud_nextcloud::{self, CloudPromptDecision};
+use kitemail_mail_core::config::{
+    self, AccountConfig, AppPreferences, NotificationButton, NotificationButtons,
+    SettingsBackupBundle,
+};
 use kitemail_mail_core::demo::{
     DemoStore, DEMO_ARCHIVE_ID, DEMO_DRAFTS_ID, DEMO_INBOX_ID, DEMO_SENT_ID,
 };
@@ -53,6 +57,7 @@ use kitemail_mail_core::{
 use crate::compose_schedule::{self, LaterPreset};
 use crate::network_cost;
 use crate::sound;
+use crate::sysnotify::{self, MailNotificationRef, ToastActivation};
 use crate::theme;
 use crate::tray::{self, TrayCommand, TrayHandle};
 use crate::ui::attachment_drawer::{
@@ -157,6 +162,15 @@ fn compose_session_active(right_mode: RightPaneMode, compose_detached: bool) -> 
 
 fn should_use_compose_split(split: bool, reply_inline: bool, has_selected_message: bool) -> bool {
     split && reply_inline && has_selected_message
+}
+
+/// 新邮件通知的预览信息（审计第 16 项）：文案（发件人 / 主题）之外，
+/// 携带最新一封未读邮件的本地引用（账号 + 文件夹 + 邮件 ID + UID），
+/// 单封通知的动作按钮据此把激活路由回对应邮件。
+struct NotifyPreview {
+    sender: String,
+    subject: String,
+    reference: MailNotificationRef,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -897,6 +911,13 @@ pub(crate) enum PendingRowAction {
     ViewSource,
 }
 
+/// 审计第 19 项：翻译任务落到哪一端（决定回包写入哪份状态）。
+#[derive(Clone, Copy, Debug)]
+enum TranslateTarget {
+    Reader(u32),
+    Composer,
+}
+
 pub(crate) struct HylkiApp {
     pub(crate) focus_handle: FocusHandle,
     pub(crate) demo_mode: bool,
@@ -1032,6 +1053,18 @@ pub(crate) struct HylkiApp {
     next_send_token: u64,
     /// 写信发送前检测到正文/主题提及附件关键词但未附带文件时触发的内联确认横幅（命中关键词）。
     pub(crate) compose_attachment_reminder: Option<String>,
+    /// 审计第 18 项：超阈值附件等待用户确认「上传云盘并替换为分享链接」的路径列表。
+    pub(crate) compose_cloud_prompt: Option<Vec<String>>,
+    /// 审计第 18 项：正在上传到云盘的附件数（用于写信页「正在上传」状态条）。
+    pub(crate) compose_cloud_busy: usize,
+    /// 审计第 19 项：阅读端翻译状态（按邮件 ID 绑定的一张可折叠译文卡片）。
+    pub(crate) reader_translation: Option<crate::ui::translate::ReaderTranslationState>,
+    /// 审计第 19 项：阅读端翻译请求代际（发起新请求即推进，过期回包丢弃）。
+    reader_translation_generation: u64,
+    /// 审计第 19 项：写信端翻译预览状态（先预览译文再应用，可撤销恢复原文）。
+    pub(crate) compose_translation: Option<crate::ui::translate::ComposeTranslationState>,
+    /// 审计第 19 项：写信端翻译请求代际（写信会话切换后过期回包丢弃）。
+    compose_translation_generation: u64,
     /// 写信字段内联校验错误与模板保存内联错误。
     pub(crate) compose_field_errors: ComposeFieldErrors,
     pub(crate) compose_template_error: Option<SharedString>,
@@ -1689,6 +1722,12 @@ impl HylkiApp {
                 quit_preparing: false,
                 next_send_token: 1,
                 compose_attachment_reminder: None,
+                compose_cloud_prompt: None,
+                compose_cloud_busy: 0,
+                reader_translation: None,
+                reader_translation_generation: 0,
+                compose_translation: None,
+                compose_translation_generation: 0,
                 compose_field_errors: ComposeFieldErrors::default(),
                 compose_template_error: None,
                 cfg_feedback: None,
@@ -2028,6 +2067,12 @@ impl HylkiApp {
             quit_preparing: false,
             next_send_token: 1,
             compose_attachment_reminder: None,
+            compose_cloud_prompt: None,
+            compose_cloud_busy: 0,
+            reader_translation: None,
+            reader_translation_generation: 0,
+            compose_translation: None,
+            compose_translation_generation: 0,
             compose_field_errors: ComposeFieldErrors::default(),
             compose_template_error: None,
             cfg_feedback: None,
@@ -2573,7 +2618,7 @@ impl HylkiApp {
         let mut refresh_thread_accounts: HashSet<u32> = HashSet::new();
         let mut total_new_unread: u32 = 0;
         let mut notify_account_id: Option<u32> = None;
-        let mut latest_unread_preview: Option<(String, String)> = None;
+        let mut latest_unread_preview: Option<NotifyPreview> = None;
 
         for evt in events {
             // 发信提示音只在 worker 确认服务端已接收（`DraftSent`）后播放一次；
@@ -2793,7 +2838,16 @@ impl HylkiApp {
                             } else {
                                 name
                             };
-                            latest_unread_preview = Some((from, msg.subject.clone()));
+                            latest_unread_preview = Some(NotifyPreview {
+                                sender: from,
+                                subject: msg.subject.clone(),
+                                reference: MailNotificationRef::new(
+                                    msg.account_id,
+                                    msg.folder_id,
+                                    msg.id,
+                                    msg.uid,
+                                ),
+                            });
                         }
                     }
                     // 仅当事件页与当前视图匹配时才采用；统一视图（星标/已发送/归档）
@@ -4156,7 +4210,10 @@ impl HylkiApp {
                         .map(|id| self.account_email_for(id))
                         .filter(|s| !s.is_empty());
                     let (sender, subject) = match latest_unread_preview.as_ref() {
-                        Some((s, subj)) => (Some(s.as_str()), Some(subj.as_str())),
+                        Some(preview) => (
+                            Some(preview.sender.as_str()),
+                            Some(preview.subject.as_str()),
+                        ),
                         None => (None, None),
                     };
                     let (title, body) = tray::format_new_mail_notification(
@@ -4170,7 +4227,38 @@ impl HylkiApp {
                     // 新信合并成一条气泡，这里不再逐封触发。气泡恒要求系统静音，
                     // 声音只由应用按随包音源播放（开关关闭时完全不出声）。
                     let sound_plan = sound::new_mail_plan(self.prefs.notification_sound_enabled);
-                    tray.show_notification(&title, &body, sound_plan.balloon_silent);
+                    // 审计第 16 项：单封新邮件且引用与通知账号一致时，按用户偏好
+                    // 渲染动作按钮（最多 3 个），走 WinRT toast；多封合并通知只
+                    // 显示摘要、不带动作；锁定 / 无引用 / toast 不可用回退气泡。
+                    let actions = sysnotify::select_notification_actions(
+                        &NotificationButtons::from_list(&self.prefs.notification_buttons),
+                    );
+                    let reference = latest_unread_preview.as_ref().and_then(|preview| {
+                        if notify_account_id == Some(preview.reference.account_id) {
+                            Some(preview.reference.clone())
+                        } else {
+                            None
+                        }
+                    });
+                    let use_action_buttons = reference.as_ref().is_some_and(|r| {
+                        sysnotify::should_render_action_buttons(
+                            total_new_unread,
+                            Some(r),
+                            self.app_locked,
+                            &actions,
+                        )
+                    });
+                    if let (true, Some(reference)) = (use_action_buttons, reference.as_ref()) {
+                        tray.show_notification_with_actions(
+                            &title,
+                            &body,
+                            sound_plan.balloon_silent,
+                            &actions,
+                            reference,
+                        );
+                    } else {
+                        tray.show_notification(&title, &body, sound_plan.balloon_silent);
+                    }
                     if sound_plan.play {
                         sound::play_new_mail(&self.prefs.notification_sound);
                     }
@@ -4543,7 +4631,190 @@ impl HylkiApp {
             TrayCommand::Quit => {
                 self.quit_app(cx);
             }
+            TrayCommand::NotificationAction(activation) => {
+                self.handle_notification_activation(activation, cx);
+            }
         }
+    }
+
+    /// 系统通知激活（审计第 16 项）：根据参数里的邮件本地引用重新定位邮件
+    /// 并调用已有邮件动作；锁屏拒绝执行，引用失效时反馈。
+    fn handle_notification_activation(
+        &mut self,
+        activation: ToastActivation,
+        cx: &mut Context<Self>,
+    ) {
+        if self.app_locked {
+            // 锁屏边界：锁定期间通知动作一律拒绝执行。
+            self.push_toast(
+                "notify-action-locked",
+                ToastKind::Info,
+                "应用已锁定，通知操作已忽略",
+                None,
+                cx,
+            );
+            return;
+        }
+        let reference = &activation.reference;
+        // 引用有效性：账号仍存在、引用的文件夹仍在；缓存正文可核对时再核对账号。
+        let folder_path = self
+            .folders_by_account
+            .get(&reference.account_id)
+            .and_then(|folders| folders.iter().find(|f| f.id == reference.folder_id))
+            .map(|f| f.path.clone());
+        let account_still_matches = self
+            .try_load_cached_detail(reference.message_id)
+            .map(|(detail, _)| detail.account_id == reference.account_id)
+            .unwrap_or(true);
+        let Some(folder_path) = folder_path else {
+            self.push_notification_action_stale_toast(cx);
+            return;
+        };
+        if !account_still_matches || !self.accounts.iter().any(|a| a.id == reference.account_id) {
+            self.push_notification_action_stale_toast(cx);
+            return;
+        }
+        match activation.button {
+            None => self.open_message_from_notification(reference, &folder_path, cx),
+            Some(NotificationButton::MarkRead) => {
+                self.mark_notification_message_read(reference, &folder_path, cx);
+            }
+            Some(NotificationButton::Archive) => {
+                self.archive_message(reference.account_id, reference.message_id, cx);
+            }
+            Some(NotificationButton::Delete) => {
+                self.delete_message(reference.account_id, reference.message_id, cx);
+            }
+            Some(NotificationButton::Spam) => {
+                self.mark_spam_message(reference.account_id, reference.message_id, cx);
+            }
+            Some(NotificationButton::Reply) => {
+                self.defer_notification_reply_or_forward(reference, false, cx);
+            }
+            Some(NotificationButton::Forward) => {
+                self.defer_notification_reply_or_forward(reference, true, cx);
+            }
+        }
+    }
+
+    fn push_notification_action_stale_toast(&mut self, cx: &mut Context<Self>) {
+        self.push_toast(
+            "notify-action-stale",
+            ToastKind::Info,
+            "通知引用的邮件已移动或失效",
+            None,
+            cx,
+        );
+    }
+
+    /// 通知默认点击：前置主窗口并在阅读器中打开引用的邮件（与列表点击同一
+    /// `select_message` 路径，不绕过任何业务权限）。
+    fn open_message_from_notification(
+        &mut self,
+        reference: &MailNotificationRef,
+        folder_path: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ref tray) = self.tray {
+            tray.show_main_window();
+        }
+        // 新信通知对应的邮件在发布时仍未读；即使期间已被读过，
+        // 传 unread=true 最多再发一次 SetSeen(true)，无副作用。
+        self.select_message(
+            reference.account_id,
+            reference.message_id,
+            reference.uid,
+            true,
+            folder_path,
+            cx,
+        );
+    }
+
+    /// 通知动作「标记为已读」：复用现有 `MailRequest::SetSeen` 路径。
+    fn mark_notification_message_read(
+        &mut self,
+        reference: &MailNotificationRef,
+        folder_path: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_local_seen_state(reference.message_id, true);
+        if !self.demo_mode {
+            if let Some(ref w) = self.worker {
+                w.send(MailRequest::SetSeen {
+                    account_id: reference.account_id,
+                    folder_path: folder_path.to_string(),
+                    message_id: reference.message_id,
+                    uid: reference.uid,
+                    seen: true,
+                });
+            }
+        }
+        self.push_toast(
+            "notify-action-done",
+            ToastKind::Success,
+            "已标记为已读",
+            None,
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// 通知动作「回复 / 转发」：先打开引用的邮件，正文已缓存时直接进入写信
+    /// （复用 `start_reply` / `start_forward`）；未缓存时给出提示，由用户在
+    /// 阅读器中完成回复。
+    fn defer_notification_reply_or_forward(
+        &mut self,
+        reference: &MailNotificationRef,
+        forward: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ref tray) = self.tray {
+            tray.show_main_window();
+        }
+        let folder_path = self
+            .folders_by_account
+            .get(&reference.account_id)
+            .and_then(|folders| folders.iter().find(|f| f.id == reference.folder_id))
+            .map(|f| f.path.clone());
+        if let Some(folder_path) = folder_path {
+            self.select_message(
+                reference.account_id,
+                reference.message_id,
+                reference.uid,
+                false,
+                &folder_path,
+                cx,
+            );
+        }
+        // 本方法运行在 `HylkiApp::update` 内部（托盘轮询任务），写信窗口需要
+        // `Window`，故延后到下一 tick（与 `TrayCommand::NewCompose` 同一模式）。
+        let handle = self.window_handle;
+        let entity = cx.entity();
+        let message_id = reference.message_id;
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, cx| {
+                entity.update(cx, |this, cx| {
+                    if this.app_locked {
+                        return;
+                    }
+                    if let Some((detail, _)) = this.try_load_cached_detail(message_id) {
+                        if forward {
+                            this.start_forward(&detail, window, cx);
+                        } else {
+                            this.start_reply(&detail, window, cx);
+                        }
+                    } else {
+                        this.push_toast(
+                            "notify-action-reply",
+                            ToastKind::Info,
+                            "邮件正文尚未加载，请在阅读器中回复",
+                            None,
+                            cx,
+                        );
+                    }
+                });
+            });
+        });
     }
 
     pub(crate) fn has_app_lock_passcode(&self) -> bool {
@@ -7547,7 +7818,7 @@ impl HylkiApp {
         paths: Vec<std::path::PathBuf>,
         cx: &mut Context<Self>,
     ) {
-        let mut added = 0usize;
+        let mut added: Vec<String> = Vec::new();
         for path in paths {
             if path.is_dir() {
                 continue;
@@ -7556,18 +7827,411 @@ impl HylkiApp {
             if display.is_empty() || self.compose_attachments.contains(&display) {
                 continue;
             }
-            self.compose_attachments.push(display);
-            added += 1;
+            self.compose_attachments.push(display.clone());
+            added.push(display);
         }
-        if added > 0 {
+        if !added.is_empty() {
             self.push_compose_or_main_toast(
                 "compose-attach-drop",
                 ToastKind::Success,
-                format!("已添加 {added} 个附件"),
+                format!("已添加 {} 个附件", added.len()),
                 None,
                 cx,
             );
             self.cancel_draft_autosave();
+            self.maybe_prompt_cloud_upload(&added, cx);
+            cx.notify();
+        }
+    }
+
+    // ---- 审计第 18 项：超大附件转存 Nextcloud 并插入分享链接 ----
+
+    /// 当前可用的云盘账号：已启用的 Nextcloud（其他提供商本阶段暂未开放）。
+    fn ready_cloud_account(&self) -> Option<config::CloudStorageAccount> {
+        self.prefs
+            .cloud_accounts
+            .iter()
+            .find(|a| a.enabled && a.provider == "Nextcloud")
+            .cloned()
+    }
+
+    /// 附件统一入口的超阈值判断：本次新增附件合计体积超过自动上传阈值，
+    /// 且配置了可用的 Nextcloud 账号时，只挂出确认横幅（中文说明将上传并
+    /// 替换为分享链接），用户确认前不改动任何附件。
+    pub(crate) fn maybe_prompt_cloud_upload(
+        &mut self,
+        added_paths: &[String],
+        cx: &mut Context<Self>,
+    ) {
+        if added_paths.is_empty() {
+            return;
+        }
+        self.compose_cloud_prompt = None;
+        let has_ready_account = self.ready_cloud_account().is_some();
+        let total_bytes: u64 = added_paths
+            .iter()
+            .map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+            .sum();
+        if cloud_nextcloud::cloud_prompt_decision(
+            self.prefs.cloud_auto_upload_threshold_mb,
+            has_ready_account,
+            total_bytes,
+        ) == CloudPromptDecision::Prompt
+        {
+            self.compose_cloud_prompt = Some(added_paths.to_vec());
+            cx.notify();
+        }
+    }
+
+    /// 用户确认：逐个把待上传附件转存云盘（后台线程），确认前原附件一律保留。
+    pub(crate) fn confirm_cloud_upload(&mut self, cx: &mut Context<Self>) {
+        let Some(paths) = self.compose_cloud_prompt.take() else {
+            return;
+        };
+        let Some(account) = self.ready_cloud_account() else {
+            return;
+        };
+        let generation = self.compose_session_generation;
+        self.compose_cloud_busy += paths.len();
+        for path in paths {
+            self.spawn_cloud_upload(account.clone(), path, generation, cx);
+        }
+        cx.notify();
+    }
+
+    /// 用户取消：保留全部原附件并撤下提示条。
+    pub(crate) fn dismiss_cloud_upload(&mut self, cx: &mut Context<Self>) {
+        if self.compose_cloud_prompt.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// 后台上传单个附件；成功后把分享链接追加到草稿正文并移除对应普通附件。
+    ///
+    /// 失败、取消或草稿会话已切换时保留原附件；过期上传结果（代际号不匹配）
+    /// 一律丢弃，不触碰当前写信内容。
+    fn spawn_cloud_upload(
+        &mut self,
+        account: config::CloudStorageAccount,
+        path: String,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let uploaded = secrets::load_cloud_secret(account.id)
+                        .and_then(|secret| {
+                            secret.ok_or_else(|| {
+                                "云账号尚未配置密码（应用密码），请到设置中补填".to_string()
+                            })
+                        })
+                        .and_then(|secret| {
+                            cloud_nextcloud::upload_and_share(
+                                &account.server_url,
+                                &account.username,
+                                &account.bucket_or_path,
+                                &secret,
+                                std::path::Path::new(&path),
+                            )
+                        });
+                    (path, uploaded)
+                })
+                .await;
+            let Ok(handle) = this.update(cx, |app, _| {
+                app.compose_cloud_busy = app.compose_cloud_busy.saturating_sub(1);
+                app.compose_window.unwrap_or(app.window_handle)
+            }) else {
+                return;
+            };
+            let _ = handle.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |app, cx| {
+                    let (path, result) = outcome;
+                    // 草稿会话已切换：丢弃过期上传结果，不改动当前写信内容。
+                    if cloud_nextcloud::upload_result_is_stale(
+                        generation,
+                        app.compose_session_generation,
+                    ) {
+                        return;
+                    }
+                    match result {
+                        Ok(share) => {
+                            app.compose_attachments.retain(|p| *p != path);
+                            let line = cloud_nextcloud::compose_link_line(
+                                &share.file_name,
+                                &share.url,
+                                share.size_bytes,
+                            );
+                            let current = app.compose_body.read(cx).value().to_string();
+                            let mut updated = current.trim_end().to_string();
+                            if updated.is_empty() {
+                                updated = line;
+                            } else {
+                                updated.push_str("\n\n");
+                                updated.push_str(&line);
+                            }
+                            app.compose_body
+                                .update(cx, |s, cx| s.set_value(updated, window, cx));
+                            app.schedule_draft_autosave(cx);
+                            app.push_compose_or_main_toast(
+                                "cloud-upload-done",
+                                ToastKind::Success,
+                                format!("已上传 {} 并插入分享链接", share.file_name),
+                                None,
+                                cx,
+                            );
+                        }
+                        Err(err) => {
+                            // 上传失败：保留原附件，仅给出明确提示。
+                            app.push_compose_or_main_toast(
+                                "cloud-upload-fail",
+                                ToastKind::Error,
+                                format!("云盘上传失败，已保留原附件：{err}"),
+                                None,
+                                cx,
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    // ---- 审计第 19 项：翻译（LibreTranslate 最小闭环） ----
+
+    /// 共享后台任务：决策放行后在后台执行器跑一次真实翻译请求，
+    /// 回 UI 线程后按目标端写回状态；写信会话已切换的过期回包直接丢弃。
+    fn spawn_translation_job(
+        &mut self,
+        plan: kitemail_mail_core::translate::TranslatePlan,
+        text: String,
+        target: TranslateTarget,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { kitemail_mail_core::translate::run_translation(&plan, &text) })
+                .await;
+            let _ = this.update(cx, |app, cx| match target {
+                TranslateTarget::Reader(msg_id) => {
+                    app.finish_reader_translation(msg_id, generation, result, cx);
+                }
+                TranslateTarget::Composer => {
+                    app.finish_compose_translation(generation, result, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 阅读端入口：点「翻译正文」后按偏好决策，放行则后台翻译整段正文
+    /// （不含历史引用；原生卡片暂无选中提取能力，回包卡片上会注明）。
+    pub(crate) fn request_reader_translation(
+        &mut self,
+        msg_id: u32,
+        body_text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let text = crate::ui::translate::translate_main_body(body_text);
+        let prefs = &self.prefs;
+        let decision = kitemail_mail_core::translate::decide(
+            &prefs.translation_engine,
+            &prefs.translation_api_url,
+            &prefs.translation_target_language,
+            true,
+            prefs.translation_offer_reader,
+            prefs.translation_offer_composer,
+            kitemail_mail_core::translate::Surface::Reader,
+            &text,
+        );
+        match decision {
+            kitemail_mail_core::translate::Decision::Blocked(reason) => {
+                self.push_toast(
+                    "translate-blocked",
+                    ToastKind::Warning,
+                    reason.message(),
+                    None,
+                    cx,
+                );
+            }
+            kitemail_mail_core::translate::Decision::Plan(plan) => {
+                self.reader_translation_generation += 1;
+                let generation = self.reader_translation_generation;
+                self.reader_translation = Some(crate::ui::translate::ReaderTranslationState {
+                    msg_id,
+                    generation,
+                    run: crate::ui::translate::TranslateRunState::Loading,
+                    show_translation: true,
+                });
+                self.spawn_translation_job(
+                    plan,
+                    text,
+                    TranslateTarget::Reader(msg_id),
+                    generation,
+                    cx,
+                );
+                cx.notify();
+            }
+        }
+    }
+
+    /// 阅读端回包：邮件 ID 或代际任一变化（切走邮件 / 又发起新请求）即丢弃。
+    fn finish_reader_translation(
+        &mut self,
+        msg_id: u32,
+        generation: u64,
+        result: Result<String, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.reader_translation.as_mut() else {
+            return;
+        };
+        if state.msg_id != msg_id || state.generation != generation {
+            return;
+        }
+        state.run = match result {
+            Ok(text) => crate::ui::translate::TranslateRunState::Done(text),
+            Err(err) => crate::ui::translate::TranslateRunState::Failed(err),
+        };
+        cx.notify();
+    }
+
+    /// 译文 / 原文回切。
+    pub(crate) fn toggle_reader_translation_visibility(&mut self, cx: &mut Context<Self>) {
+        if let Some(state) = self.reader_translation.as_mut() {
+            state.show_translation = !state.show_translation;
+            cx.notify();
+        }
+    }
+
+    /// 收起阅读端译文卡片。
+    pub(crate) fn dismiss_reader_translation(&mut self, cx: &mut Context<Self>) {
+        if self.reader_translation.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// 写信端入口：拆出 `-- ` 签名块后翻译正文；先出预览，用户确认才应用。
+    pub(crate) fn request_compose_translation(&mut self, cx: &mut Context<Self>) {
+        let body = self.compose_body.read(cx).value().to_string();
+        let (main, _signature) = kitemail_mail_core::translate::split_signature(&body);
+        let prefs = &self.prefs;
+        let decision = kitemail_mail_core::translate::decide(
+            &prefs.translation_engine,
+            &prefs.translation_api_url,
+            &prefs.translation_target_language,
+            true,
+            prefs.translation_offer_reader,
+            prefs.translation_offer_composer,
+            kitemail_mail_core::translate::Surface::Composer,
+            &main,
+        );
+        match decision {
+            kitemail_mail_core::translate::Decision::Blocked(reason) => {
+                self.push_compose_or_main_toast(
+                    "compose-translate-blocked",
+                    ToastKind::Warning,
+                    reason.message(),
+                    None,
+                    cx,
+                );
+            }
+            kitemail_mail_core::translate::Decision::Plan(plan) => {
+                self.compose_translation_generation += 1;
+                let generation = self.compose_translation_generation;
+                self.compose_translation = Some(crate::ui::translate::ComposeTranslationState {
+                    generation,
+                    run: crate::ui::translate::TranslateRunState::Loading,
+                    original_body: body,
+                    translated_body: String::new(),
+                    applied: false,
+                });
+                self.spawn_translation_job(plan, main, TranslateTarget::Composer, generation, cx);
+                cx.notify();
+            }
+        }
+    }
+
+    /// 写信端回包：代际不匹配（写信会话已切换 / 又发起新请求）即丢弃；
+    /// 成功时把签名块原样接回译文末尾，进入「先预览再应用」状态。
+    fn finish_compose_translation(
+        &mut self,
+        generation: u64,
+        result: Result<String, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.compose_translation.as_mut() else {
+            return;
+        };
+        if state.generation != generation {
+            return;
+        }
+        state.run = match result {
+            Ok(text) => {
+                let signature =
+                    kitemail_mail_core::translate::split_signature(&state.original_body).1;
+                state.translated_body =
+                    kitemail_mail_core::translate::reattach_signature(&text, signature.as_deref());
+                crate::ui::translate::TranslateRunState::Done(state.translated_body.clone())
+            }
+            Err(err) => crate::ui::translate::TranslateRunState::Failed(err),
+        };
+        cx.notify();
+    }
+
+    /// 应用译文：替换写信正文；签名块在翻译前已拆出、此处原样接回，
+    /// 不受译文影响。原文保留在状态里供撤销。
+    pub(crate) fn apply_compose_translation(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut state) = self.compose_translation.clone() else {
+            return;
+        };
+        if state.applied {
+            return;
+        }
+        let crate::ui::translate::TranslateRunState::Done(translated) = state.run.clone() else {
+            return;
+        };
+        if translated.is_empty() {
+            return;
+        }
+        state.applied = true;
+        self.compose_translation = Some(state);
+        self.compose_body
+            .update(cx, |s, cx| s.set_value(translated, window, cx));
+        self.schedule_draft_autosave(cx);
+        cx.notify();
+    }
+
+    /// 撤销：把写信正文恢复为翻译前的原文（译文卡片保留，可再次应用）。
+    pub(crate) fn undo_compose_translation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.compose_translation.as_ref() else {
+            return;
+        };
+        if !state.applied {
+            return;
+        }
+        let original = state.original_body.clone();
+        if let Some(state) = self.compose_translation.as_mut() {
+            state.applied = false;
+        }
+        self.compose_body
+            .update(cx, |s, cx| s.set_value(original, window, cx));
+        self.schedule_draft_autosave(cx);
+        cx.notify();
+    }
+
+    /// 放弃写信端译文预览。
+    pub(crate) fn dismiss_compose_translation(&mut self, cx: &mut Context<Self>) {
+        if self.compose_translation.take().is_some() {
             cx.notify();
         }
     }
@@ -7898,6 +8562,13 @@ impl HylkiApp {
         self.compose_session_generation += 1;
         self.compose_split = false;
         self.compose_preview = false;
+        // 离开写信会话：撤下超阈值云盘上传提示；仍在后台上传的结果因代际号
+        // 变化会被丢弃，不改动后续写信内容。
+        self.compose_cloud_prompt = None;
+        // 审计第 19 项：写信端翻译预览同样随会话结束撤下；仍在途的翻译回包
+        // 因代际号变化会被丢弃。
+        self.compose_translation = None;
+        self.compose_translation_generation += 1;
         #[cfg(windows)]
         {
             if let Some((_, ref host)) = self.compose_preview_webview {
@@ -8623,13 +9294,16 @@ impl HylkiApp {
                     if app.compose_session_generation != generation {
                         return;
                     }
+                    let mut added: Vec<String> = Vec::new();
                     for file in files {
                         let p = file.to_string_lossy().to_string();
                         if !app.compose_attachments.contains(&p) {
-                            app.compose_attachments.push(p);
+                            app.compose_attachments.push(p.clone());
+                            added.push(p);
                         }
                     }
                     app.schedule_draft_autosave(cx);
+                    app.maybe_prompt_cloud_upload(&added, cx);
                     cx.notify();
                 });
             }

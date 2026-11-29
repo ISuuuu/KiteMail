@@ -16,6 +16,7 @@ use kitemail_mail_core::config::{
     self, AppPreferences, CloudStorageAccount, ContactSourceEntry, FilterField, FilterMatch,
     FilterRule, PgpKeyEntry, SmartFolderConfig,
 };
+use kitemail_mail_core::secrets;
 use kitemail_mail_core::MailRequest;
 
 use crate::app::HylkiApp;
@@ -29,9 +30,9 @@ use crate::ui::preferences::SettingsWindow;
 
 const CLOUD_PROVIDERS: &[(&str, &str)] = &[
     ("Nextcloud", "Nextcloud"),
-    ("WebDAV", "WebDAV"),
-    ("Amazon S3 / 兼容对象存储", "S3"),
-    ("Dropbox", "Dropbox"),
+    ("WebDAV（暂未开放）", "WebDAV"),
+    ("Amazon S3 / 兼容对象存储（暂未开放）", "S3"),
+    ("Dropbox（暂未开放）", "Dropbox"),
 ];
 
 const CLOUD_THRESHOLD_OPTIONS: &[(&str, u32)] = &[
@@ -614,12 +615,14 @@ pub(crate) fn render_cloud_storage(
     let app_th = app_entity.clone();
     let policy_group = setting_group(
         "超大附件自动转存",
-        Some("写信附件体积超过阈值时提示上传到云盘并插入分享链接"),
+        Some(
+            "写信附件体积超过阈值时提示上传到 Nextcloud 云盘并插入只读分享链接（确认前保留原附件）",
+        ),
         CARD_MAX_WIDTH,
         vec![setting_row(
             "pref-cloud-threshold",
             "自动上传阈值",
-            Some("支持 Nextcloud / WebDAV / S3 / Dropbox"),
+            Some("当前仅 Nextcloud 已开放，其他提供商暂未开放"),
             combo_button(
                 "cb-cloud-threshold",
                 threshold_label,
@@ -650,6 +653,9 @@ pub(crate) fn render_cloud_storage(
             let app_del = app_entity.clone();
             let id = acc.id;
             let sub = format!("{} · {} ({})", acc.provider, acc.server_url, acc.username);
+            let status = win.cloud_status.get(&id).cloned();
+            let is_nextcloud = acc.provider == "Nextcloud";
+            let acc_for_test = acc.clone();
             rows.push(
                 h_flex()
                     .w_full()
@@ -678,13 +684,38 @@ pub(crate) fn render_cloud_storage(
                                     .text_color(p.text_muted)
                                     .truncate()
                                     .child(SharedString::from(sub)),
-                            ),
+                            )
+                            .when_some(status, |row, (ok, msg)| {
+                                row.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(if ok { p.accent } else { p.danger })
+                                        .truncate()
+                                        .child(msg),
+                                )
+                            }),
                     )
                     .child(
                         h_flex()
                             .gap_2()
                             .flex_shrink_0()
                             .items_center()
+                            .when(is_nextcloud, |bar| {
+                                bar.child(
+                                    Button::new(("cloud-test", idx))
+                                        .ghost()
+                                        .compact()
+                                        .disabled(demo_mode || win.cloud_testing)
+                                        .label("测试连接")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.run_cloud_connection_test(
+                                                acc_for_test.clone(),
+                                                None,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            })
                             .child(
                                 Switch::new(("cloud-sw", idx))
                                     .checked(acc.enabled)
@@ -720,6 +751,8 @@ pub(crate) fn render_cloud_storage(
                                                 &config::data_dir(),
                                                 &app.prefs,
                                             );
+                                            // 密码只存在系统凭据管理器，删除账号时同步清除。
+                                            let _ = secrets::delete_cloud_secret(id);
                                             cx.notify();
                                         });
                                     })),
@@ -735,6 +768,7 @@ pub(crate) fn render_cloud_storage(
         .find(|(_, v)| *v == win.cloud_provider)
         .copied()
         .unwrap_or(("Nextcloud", "Nextcloud"));
+    let provider_is_nextcloud = win.cloud_provider == "Nextcloud";
     let win_cp = cx.entity();
     let app_add = app_entity.clone();
     rows.push(
@@ -786,20 +820,83 @@ pub(crate) fn render_cloud_storage(
                 h_flex()
                     .w_full()
                     .gap_2()
+                    .child(div().flex_1().child(Input::new(&win.cloud_password_input))),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
                     .items_center()
                     .child(
                         div()
                             .flex_1()
                             .child(Input::new(&win.cloud_bucket_input).cleanable(true)),
                     )
+                    .when(provider_is_nextcloud, |row| {
+                        row.child(
+                            Button::new("cloud-form-test-btn")
+                                .ghost()
+                                .compact()
+                                .disabled(demo_mode || win.cloud_testing)
+                                .label("测试连接")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let server_url =
+                                        this.cloud_url_input.read(cx).value().trim().to_string();
+                                    let username =
+                                        this.cloud_user_input.read(cx).value().trim().to_string();
+                                    let bucket_or_path =
+                                        this.cloud_bucket_input.read(cx).value().trim().to_string();
+                                    let password = this
+                                        .cloud_password_input
+                                        .read(cx)
+                                        .value()
+                                        .trim()
+                                        .to_string();
+                                    if server_url.is_empty() || username.is_empty() {
+                                        this.cloud_feedback =
+                                            Some((false, "请先填写服务器地址与用户名".into()));
+                                        cx.notify();
+                                        return;
+                                    }
+                                    if password.is_empty() {
+                                        this.cloud_feedback =
+                                            Some((false, "请先填写密码（应用密码）".into()));
+                                        cx.notify();
+                                        return;
+                                    }
+                                    // 未保存表单只探测连接，不写入凭据管理器。
+                                    this.test_cloud_form_connection(
+                                        CloudStorageAccount {
+                                            id: 0,
+                                            provider: this.cloud_provider.clone(),
+                                            name: "（未保存表单）".to_string(),
+                                            server_url,
+                                            username,
+                                            bucket_or_path,
+                                            enabled: false,
+                                        },
+                                        password,
+                                        cx,
+                                    );
+                                })),
+                        )
+                    })
                     .child(
                         Button::new("cloud-add-btn")
                             .primary()
                             .compact()
-                            .disabled(demo_mode)
+                            .disabled(demo_mode || !provider_is_nextcloud)
                             .icon(IconName::Plus)
                             .label("添加云盘")
                             .on_click(cx.listener(move |this, _, window, cx| {
+                                if this.cloud_provider != "Nextcloud" {
+                                    this.cloud_feedback = Some((
+                                        false,
+                                        "该提供商暂未开放，当前仅支持 Nextcloud".into(),
+                                    ));
+                                    cx.notify();
+                                    return;
+                                }
                                 let name =
                                     this.cloud_name_input.read(cx).value().trim().to_string();
                                 let url = this.cloud_url_input.read(cx).value().trim().to_string();
@@ -813,7 +910,14 @@ pub(crate) fn render_cloud_storage(
                                     this.cloud_user_input.read(cx).value().trim().to_string();
                                 let bucket =
                                     this.cloud_bucket_input.read(cx).value().trim().to_string();
+                                let password = this
+                                    .cloud_password_input
+                                    .read(cx)
+                                    .value()
+                                    .trim()
+                                    .to_string();
                                 let provider = this.cloud_provider.clone();
+                                let mut new_account = None;
                                 app_add.update(cx, |app, cx| {
                                     let next_id = app
                                         .prefs
@@ -823,7 +927,7 @@ pub(crate) fn render_cloud_storage(
                                         .max()
                                         .unwrap_or(0)
                                         + 1;
-                                    app.prefs.cloud_accounts.push(CloudStorageAccount {
+                                    let account = CloudStorageAccount {
                                         id: next_id,
                                         provider,
                                         name,
@@ -831,26 +935,34 @@ pub(crate) fn render_cloud_storage(
                                         username: user,
                                         bucket_or_path: bucket,
                                         enabled: true,
-                                    });
+                                    };
+                                    new_account = Some(account.clone());
+                                    app.prefs.cloud_accounts.push(account);
                                     let _ = config::save_preferences_in(
                                         &config::data_dir(),
                                         &app.prefs,
                                     );
                                     cx.notify();
                                 });
-                                this.cloud_name_input
-                                    .update(cx, |s, cx| s.set_value("", window, cx));
-                                this.cloud_url_input
-                                    .update(cx, |s, cx| s.set_value("", window, cx));
-                                this.cloud_user_input
-                                    .update(cx, |s, cx| s.set_value("", window, cx));
-                                this.cloud_bucket_input
-                                    .update(cx, |s, cx| s.set_value("", window, cx));
+                                this.clear_cloud_form(window, cx);
                                 this.cloud_feedback = Some((true, "已添加云存储账号配置".into()));
+                                // 添加后立即异步测试连接，结果回显到条目状态与页内反馈。
+                                if let Some(account) = new_account {
+                                    let secret = (!password.is_empty()).then_some(password);
+                                    this.run_cloud_connection_test(account, secret, cx);
+                                }
                                 cx.notify();
                             })),
                     ),
             )
+            .when(!provider_is_nextcloud, |form| {
+                form.child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_muted)
+                        .child("该提供商暂未开放，当前仅支持 Nextcloud；请选择 Nextcloud 再添加。"),
+                )
+            })
             .into_any_element(),
     );
 
@@ -2150,7 +2262,9 @@ pub(crate) fn render_translation(
 
     let app_eng = app_entity.clone();
     let app_tgt = app_entity.clone();
-    let app_save = app_entity.clone();
+    // 审计第 19 项：只有已接入的引擎（本阶段 LibreTranslate）才允许保存 / 测试。
+    let engine_wired =
+        kitemail_mail_core::translate::EngineKind::from_config(&prefs.translation_engine).is_some();
 
     let engine_group = setting_group(
         "翻译引擎",
@@ -2199,27 +2313,52 @@ pub(crate) fn render_translation(
                                 .child(Input::new(&win.trans_key_input).cleanable(true)),
                         ),
                 )
+                // 审计第 19 项：保存（地址 + API Key 真实落盘）与测试服务
+                //（发一次真实翻译请求验证），都真实成功才反馈。
                 .child(
-                    h_flex().w_full().justify_end().child(
-                        Button::new("trans-save-btn")
-                            .outline()
-                            .compact()
-                            .disabled(demo_mode)
-                            .label("保存服务地址")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let url = this.trans_url_input.read(cx).value().trim().to_string();
-                                app_save.update(cx, |app, cx| {
-                                    app.prefs.translation_api_url = url;
-                                    let _ = config::save_preferences_in(
-                                        &config::data_dir(),
-                                        &app.prefs,
-                                    );
-                                    cx.notify();
-                                });
-                                this.trans_feedback = Some((true, "已保存翻译服务地址配置".into()));
-                                cx.notify();
-                            })),
-                    ),
+                    h_flex()
+                        .w_full()
+                        .justify_end()
+                        .gap_1p5()
+                        .child(
+                            Button::new("trans-test-btn")
+                                .outline()
+                                .compact()
+                                .disabled(demo_mode || !engine_wired || win.trans_testing)
+                                .label(if win.trans_testing {
+                                    "正在测试…"
+                                } else {
+                                    "测试服务"
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.test_translation_service(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("trans-save-btn")
+                                .outline()
+                                .compact()
+                                .disabled(demo_mode || !engine_wired || win.trans_testing)
+                                .label("保存服务地址与密钥")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.save_translation_config(cx);
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_muted)
+                        .child(if engine_wired {
+                            SharedString::from(
+                                "LibreTranslate：服务地址如 http://127.0.0.1:5000；\
+                                 自建无鉴权部署可不填 API Key。保存后即可在阅读器与写信器使用翻译。",
+                            )
+                        } else {
+                            SharedString::from(
+                                "请先在上方选择已接入的翻译引擎（LibreTranslate）后再保存或测试。",
+                            )
+                        }),
                 )
                 .into_any_element(),
         ],

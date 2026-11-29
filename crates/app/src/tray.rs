@@ -7,8 +7,38 @@
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
-/// 托盘图标 / 菜单触发的用户动作。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+use kitemail_mail_core::config::NotificationButton;
+
+use crate::sysnotify::MailNotificationRef;
+
+/// 一条待展示的新邮件通知载荷。带动作按钮 + 邮件引用时优先走系统
+/// toast（可点击动作），失败或不带动作时回退 `Shell_NotifyIconW` 气泡。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Notice {
+    pub(crate) title: String,
+    pub(crate) body: String,
+    pub(crate) silent: bool,
+    pub(crate) actions: Vec<NotificationButton>,
+    pub(crate) reference: Option<MailNotificationRef>,
+}
+
+impl Notice {
+    /// 仅标题正文（无动作按钮）的最简通知，等价于旧气泡载荷。
+    pub(crate) fn plain(title: &str, body: &str, silent: bool) -> Self {
+        Self {
+            title: title.to_string(),
+            body: body.to_string(),
+            silent,
+            actions: Vec::new(),
+            reference: None,
+        }
+    }
+}
+
+/// 托盘图标 / 菜单 / 系统通知触发的用户动作。
+///
+/// 注意：携带数据的 `NotificationAction` 使其不再 `Copy`，按值传递即可。
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TrayCommand {
     ShowWindow,
     NewCompose,
@@ -16,6 +46,8 @@ pub(crate) enum TrayCommand {
     LockNow,
     SystemLockOrSuspend,
     Quit,
+    /// 系统通知激活（默认点击 / 动作按钮），参数只含动作 ID 与邮件本地引用。
+    NotificationAction(crate::sysnotify::ToastActivation),
 }
 
 /// 构造托盘图标悬停提示文案。
@@ -341,10 +373,12 @@ mod win {
         tx: Sender<TrayCommand>,
         hicon: Hicon,
         taskbar_created_msg: u32,
-        pending_balloon: Arc<Mutex<Option<(String, String, bool)>>>,
+        pending_balloon: Arc<Mutex<Option<Notice>>>,
         pending_tooltip: Arc<Mutex<Option<String>>>,
         lock_enabled: Arc<AtomicBool>,
         tooltip: String,
+        /// WinRT 系统通知（toast）管理器；创建失败时为 `None`，全部走气泡。
+        toast: Option<crate::sysnotify::ToastManager>,
     }
 
     impl TrayWindowState {
@@ -475,8 +509,24 @@ mod win {
                         .lock()
                         .ok()
                         .and_then(|mut guard| guard.take());
-                    if let Some((title, body, silent)) = next {
-                        state.show_balloon(hwnd, &title, &body, silent);
+                    if let Some(notice) = next {
+                        // 单封邮件 + 偏好动作按钮时优先走系统 toast（可点击动作，
+                        // 激活事件经 TrayCommand::NotificationAction 回主循环）；
+                        // toast 不可用或失败则回退现有气泡。
+                        let via_toast = match (&state.toast, notice.reference.as_ref()) {
+                            (Some(toast), Some(reference)) if !notice.actions.is_empty() => toast
+                                .show(
+                                    &notice.title,
+                                    &notice.body,
+                                    &notice.actions,
+                                    reference,
+                                    notice.silent,
+                                ),
+                            _ => false,
+                        };
+                        if !via_toast {
+                            state.show_balloon(hwnd, &notice.title, &notice.body, notice.silent);
+                        }
                     }
                     return 0;
                 }
@@ -582,7 +632,7 @@ mod win {
         rx: Mutex<Receiver<TrayCommand>>,
         tray_hwnd: Arc<AtomicUsize>,
         main_hwnd: AtomicUsize,
-        pending_balloon: Arc<Mutex<Option<(String, String, bool)>>>,
+        pending_balloon: Arc<Mutex<Option<Notice>>>,
         pending_tooltip: Arc<Mutex<Option<String>>>,
         lock_enabled: Arc<AtomicBool>,
         thread: Mutex<Option<JoinHandle<()>>>,
@@ -593,13 +643,12 @@ mod win {
             let (tx, rx) = mpsc::channel();
             let tray_hwnd = Arc::new(AtomicUsize::new(0));
             let tray_hwnd_bg = Arc::clone(&tray_hwnd);
-            let pending_balloon = Arc::new(Mutex::new(None));
+            let pending_balloon = Arc::new(Mutex::new(None::<Notice>));
             let pending_balloon_bg = Arc::clone(&pending_balloon);
             let pending_tooltip = Arc::new(Mutex::new(None));
             let pending_tooltip_bg = Arc::clone(&pending_tooltip);
             let lock_enabled = Arc::new(AtomicBool::new(false));
             let lock_enabled_bg = Arc::clone(&lock_enabled);
-
             let thread = std::thread::Builder::new()
                 .name("kitemail-win-tray".to_string())
                 .spawn(move || unsafe {
@@ -653,6 +702,10 @@ mod win {
                     let taskbar_msg_name = to_wide_null("TaskbarCreated");
                     let taskbar_created_msg = RegisterWindowMessageW(taskbar_msg_name.as_ptr());
 
+                    // WinRT 系统通知管理器在托盘线程创建（windows-core 会自动
+                    // 完成 MTA 初始化）；失败时为 None，通知全部走气泡回退。
+                    let toast = crate::sysnotify::ToastManager::new(tx.clone());
+
                     let state = Box::new(TrayWindowState {
                         tx,
                         hicon,
@@ -661,6 +714,7 @@ mod win {
                         pending_tooltip: pending_tooltip_bg,
                         lock_enabled: lock_enabled_bg,
                         tooltip: "KiteMail".to_string(),
+                        toast,
                     });
                     let state_ptr = Box::into_raw(state);
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
@@ -762,12 +816,35 @@ mod win {
         /// `silent` 为真时附带 `NIIF_NOSOUND`：系统不为气泡发声，提示音只由
         /// 应用按「新邮件提示音」开关播放，避免系统默认音绕过开关。
         pub(crate) fn show_notification(&self, title: &str, body: &str, silent: bool) {
+            self.post_notice(Notice::plain(title, body, silent));
+        }
+
+        /// 弹出单封新邮件的系统通知（优先 WinRT toast，带动作按钮；失败回退
+        /// `Shell_NotifyIconW` 气泡，气泡只展示标题正文）。
+        pub(crate) fn show_notification_with_actions(
+            &self,
+            title: &str,
+            body: &str,
+            silent: bool,
+            actions: &[NotificationButton],
+            reference: &MailNotificationRef,
+        ) {
+            self.post_notice(Notice {
+                title: title.to_string(),
+                body: body.to_string(),
+                silent,
+                actions: actions.to_vec(),
+                reference: Some(reference.clone()),
+            });
+        }
+
+        fn post_notice(&self, notice: Notice) {
             let hwnd = self.tray_hwnd.load(Ordering::Acquire) as Hwnd;
             if hwnd.is_null() || hwnd as usize == SHUTDOWN_REQUESTED {
                 return;
             }
             if let Ok(mut guard) = self.pending_balloon.lock() {
-                *guard = Some((title.to_string(), body.to_string(), silent));
+                *guard = Some(notice);
             }
             unsafe {
                 PostMessageW(hwnd, WM_TRAY_BALLOON, 0, 0);
@@ -872,6 +949,16 @@ mod stub {
             false
         }
         pub(crate) fn show_notification(&self, _title: &str, _body: &str, _silent: bool) {}
+        pub(crate) fn show_notification_with_actions(
+            &self,
+            title: &str,
+            body: &str,
+            silent: bool,
+            _actions: &[NotificationButton],
+            _reference: &MailNotificationRef,
+        ) {
+            self.show_notification(title, body, silent);
+        }
         pub(crate) fn set_tooltip(&self, _tooltip: String) {}
         pub(crate) fn set_lock_enabled(&self, _enabled: bool) {}
         pub(crate) fn drain_commands(&self) -> Vec<TrayCommand> {

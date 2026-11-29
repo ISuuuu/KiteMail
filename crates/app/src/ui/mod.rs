@@ -24,5 +24,7 @@ pub(crate) mod reader;
 pub(crate) mod reader_toolbar;
 pub(crate) mod sidebar;
 pub(crate) mod toast;
+/// 审计第 19 项：翻译两端共用的状态模型与阅读卡片渲染。
+pub(crate) mod translate;
 pub(crate) mod welcome;
 pub(crate) mod window_controls;
