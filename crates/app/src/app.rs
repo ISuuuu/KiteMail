@@ -2106,6 +2106,10 @@ impl HylkiApp {
         // 启动时按偏好里的视图排序覆盖恢复当前视图的有效排序。
         app.resolve_list_sort_for_current_view();
 
+        // 审计第 7 项：把旧偏好里的侧栏隐藏文件夹记录迁移进账号配置
+        // （账号配置成功落盘后才清理旧记录，失败留待下次启动或首次操作重试）。
+        app.migrate_legacy_hidden_folders(cx);
+
         // 启动视图非统一收件箱时立即请求对应列表（LoadAllCached 只覆盖收件箱）。
         if app.current_view != CurrentView::UnifiedInbox {
             app.reload_current_page(cx);
@@ -12029,6 +12033,104 @@ impl HylkiApp {
         self.settings_window = None;
         self.settings_window_opening = false;
         self.settings_toasts = WindowToastQueue::default();
+    }
+
+    /// 审计第 7 项：隐藏 / 恢复文件夹的唯一保存操作。
+    ///
+    /// 生效来源是 `AccountConfig.hidden_folders`（键为账号 ID + 远端完整路径）。
+    /// 账号表单、右键隐藏与右键恢复都走这里，写入磁盘后完整侧栏与图标窄轨读同一份
+    /// 账号配置，两条渲染路径同时刷新。
+    pub(crate) fn set_folder_hidden(
+        &mut self,
+        account_id: u32,
+        path: &str,
+        hidden: bool,
+        cx: &mut Context<Self>,
+    ) {
+        // 首次操作前先把旧偏好记录迁移走，避免新写入的状态又被旧数据盖回去。
+        self.migrate_legacy_hidden_folders(cx);
+        let Some(account) = self.accounts.iter_mut().find(|a| a.id == account_id) else {
+            return;
+        };
+        if !account.set_folder_hidden(path, hidden) {
+            return;
+        }
+        let account = account.clone();
+        self.save_hidden_folders(&account, cx);
+        cx.notify();
+    }
+
+    /// 审计第 7 项：取消该账号全部隐藏文件夹（账号右键「显示全部隐藏文件夹」）。
+    pub(crate) fn show_all_hidden_folders(&mut self, account_id: u32, cx: &mut Context<Self>) {
+        self.migrate_legacy_hidden_folders(cx);
+        let Some(account) = self.accounts.iter_mut().find(|a| a.id == account_id) else {
+            return;
+        };
+        if !account.clear_hidden_folders() {
+            return;
+        }
+        let account = account.clone();
+        self.save_hidden_folders(&account, cx);
+        cx.notify();
+    }
+
+    /// 隐藏列表落盘：只改 `accounts.toml` 中该账号的 `hidden_folders`，
+    /// 不触碰凭据与其他账号设置。
+    fn save_hidden_folders(&mut self, account: &AccountConfig, cx: &mut Context<Self>) {
+        if self.demo_mode {
+            return;
+        }
+        if let Err(e) = config::upsert_account_in(&config::data_dir(), account.clone()) {
+            self.push_settings_or_main_toast(
+                "hidden-folders-save-fail",
+                ToastKind::Error,
+                e,
+                None,
+                cx,
+            );
+        }
+    }
+
+    /// 审计第 7 项：启动或首次操作时把旧偏好 `prefs.sidebar_hidden_folders`
+    /// 按账号合并进 `AccountConfig.hidden_folders` 并去重。
+    ///
+    /// 只有账号配置成功落盘后才清理旧记录；失败时保留旧记录，下次启动或操作时重试，
+    /// 不会出现「旧记录已删、账号配置没写进去」而丢失用户隐藏列表的情况。
+    /// 指向已删除账号的旧记录按 mail-core 里的说明（见
+    /// [`config::migrate_sidebar_hidden_folders`]）一并丢弃。
+    pub(crate) fn migrate_legacy_hidden_folders(&mut self, cx: &mut Context<Self>) {
+        if self.demo_mode || self.prefs.sidebar_hidden_folders.is_empty() {
+            return;
+        }
+        let outcome = config::migrate_sidebar_hidden_folders(&mut self.accounts, &self.prefs);
+        let pending: Vec<AccountConfig> = self
+            .accounts
+            .iter()
+            .filter(|a| outcome.changed_account_ids.contains(&a.id))
+            .cloned()
+            .collect();
+        let data_dir = config::data_dir();
+        let mut failure: Option<String> = None;
+        for account in pending {
+            if let Err(e) = config::upsert_account_in(&data_dir, account) {
+                failure = Some(e);
+                break;
+            }
+        }
+        if let Some(e) = failure {
+            self.push_settings_or_main_toast(
+                "hidden-folders-migrate-fail",
+                ToastKind::Error,
+                format!("{e}（旧版隐藏文件夹记录已保留，下次启动或操作时重试）"),
+                None,
+                cx,
+            );
+            return;
+        }
+        self.mutate_preferences(cx, |prefs| config::commit_hidden_folder_migration(prefs));
+        if outcome.migrated > 0 {
+            self.status_line = SharedString::from("已把旧版侧栏隐藏文件夹记录迁移到账号设置");
+        }
     }
 
     /// 应用偏好变更并统一触发对应副作用与原子落盘。

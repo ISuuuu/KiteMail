@@ -203,6 +203,34 @@ impl AccountConfig {
     pub fn reply_signature(&self) -> (String, bool) {
         self.resolve_signature(self.default_reply_signature)
     }
+
+    /// 该账号是否隐藏了远端完整路径为 `path` 的文件夹。
+    ///
+    /// 这是隐藏状态的唯一生效来源（审计第 7 项）：侧栏完整列表、图标窄轨与账号表单
+    /// 都读这一份数据，键为「账号 ID + 远端完整路径」，与文件夹显示名无关，
+    /// 因此不同账号下的同名文件夹互不影响。
+    ///
+    /// 注意：**隐藏 ≠ 停止后台预取 ≠ 删除本地数据**。隐藏只让侧栏不渲染该行，
+    /// 同步与后台预取仍照常覆盖它，本地缓存也不受影响。若以后要复刻 Linux 的
+    /// 「同步时排除隐藏文件夹」，后台文件夹选择器应调用本方法（或读 `hidden_folders`），
+    /// 不要再另存一份隐藏列表。
+    pub fn is_folder_hidden(&self, path: &str) -> bool {
+        self.hidden_folders.iter().any(|p| p == path)
+    }
+
+    /// 设置远端完整路径 `path` 的隐藏状态，返回是否真的发生了变化（重复写入不产生变化）。
+    pub fn set_folder_hidden(&mut self, path: &str, hidden: bool) -> bool {
+        set_path_hidden(&mut self.hidden_folders, path, hidden)
+    }
+
+    /// 取消本账号全部隐藏文件夹，返回是否真的发生了变化。
+    pub fn clear_hidden_folders(&mut self) -> bool {
+        if self.hidden_folders.is_empty() {
+            return false;
+        }
+        self.hidden_folders.clear();
+        true
+    }
 }
 
 impl Default for AccountConfig {
@@ -795,6 +823,11 @@ pub struct AppPreferences {
     #[serde(default)]
     pub sidebar_favorite_folders: Vec<SidebarFolderRef>,
     /// WP-07：隐藏文件夹（不渲染在侧边栏账号树中）。
+    ///
+    /// 已废弃（审计第 7 项）：隐藏状态的唯一生效来源是 [`AccountConfig::hidden_folders`]。
+    /// 本字段只用于把旧版本写入的记录迁移进账号配置，见
+    /// [`migrate_sidebar_hidden_folders`] / [`commit_hidden_folder_migration`]；
+    /// 迁移完成后保留为空，不再参与侧栏判定。
     #[serde(default)]
     pub sidebar_hidden_folders: Vec<SidebarFolderRef>,
     /// WP-07：自定义文件夹的特殊角色指定（覆盖按路径推断的角色分类）。
@@ -2427,6 +2460,73 @@ pub fn save_accounts_in(dir: &Path, accounts: &[AccountConfig]) -> Result<(), St
     };
     let text = toml::to_string_pretty(&data).map_err(|e| format!("序列化账号配置失败: {e}"))?;
     atomic_write_file(dir, &path, &text, "账号配置", false)
+}
+
+/// 审计第 7 项：在隐藏文件夹路径列表里设置 `path` 的状态，返回是否真的发生了变化。
+///
+/// 账号表单的勾选、侧栏右键隐藏 / 恢复共用这一份语义：键是远端完整路径，
+/// 重复写入不产生变化，避免出现重复项。
+pub fn set_path_hidden(paths: &mut Vec<String>, path: &str, hidden: bool) -> bool {
+    let present = paths.iter().any(|p| p == path);
+    if present == hidden {
+        return false;
+    }
+    if hidden {
+        paths.push(path.to_string());
+    } else {
+        paths.retain(|p| p != path);
+    }
+    true
+}
+
+/// 审计第 7 项：旧偏好隐藏记录迁移进账号配置的结果。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HiddenFolderMigration {
+    /// 成功并入账号配置的旧记录数（已存在于账号配置的重复项也计入）。
+    pub migrated: usize,
+    /// 找不到对应账号、按「丢弃」策略处理的旧记录。
+    pub dropped: Vec<SidebarFolderRef>,
+    /// `hidden_folders` 真正被改动的账号 ID（调用方据此落盘）。
+    pub changed_account_ids: Vec<u32>,
+}
+
+/// 审计第 7 项：把旧偏好 `prefs.sidebar_hidden_folders` 按账号合并进
+/// `accounts[*].hidden_folders`，键为「账号 ID + 远端完整路径」，重复项去重。
+///
+/// 只改动 `accounts`，**不清旧记录**：必须等调用方把账号配置成功落盘后，
+/// 再调用 [`commit_hidden_folder_migration`] 清理，避免落盘失败丢掉用户的隐藏列表。
+///
+/// 旧记录指向已不存在的账号 ID 时按「丢弃」处理：账号配置里没有可写入的位置，
+/// 保留下来永远不会生效，反而会在这个 ID 被复用时误隐藏新账号的文件夹。
+pub fn migrate_sidebar_hidden_folders(
+    accounts: &mut [AccountConfig],
+    prefs: &AppPreferences,
+) -> HiddenFolderMigration {
+    let mut outcome = HiddenFolderMigration::default();
+    let mut seen: Vec<(u32, String)> = Vec::new();
+    for legacy in &prefs.sidebar_hidden_folders {
+        let Some(account) = accounts.iter_mut().find(|a| a.id == legacy.account_id) else {
+            outcome.dropped.push(legacy.clone());
+            continue;
+        };
+        let key = (legacy.account_id, legacy.path.clone());
+        if !seen.contains(&key) {
+            seen.push(key);
+            outcome.migrated += 1;
+        }
+        if account.set_folder_hidden(&legacy.path, true)
+            && !outcome.changed_account_ids.contains(&legacy.account_id)
+        {
+            outcome.changed_account_ids.push(legacy.account_id);
+        }
+    }
+    outcome
+}
+
+/// 审计第 7 项：账号配置成功落盘后清空旧偏好的隐藏记录
+/// （已迁移的记录与按策略丢弃的无效记录一并清理）。
+pub fn commit_hidden_folder_migration(prefs: &mut AppPreferences) {
+    prefs.sidebar_hidden_folders.clear();
 }
 
 /// Current portable settings backup bundle version.
@@ -4223,5 +4323,179 @@ smtp_separate_credentials = false
         assert!(!exported.contains("hash"));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    /// 审计第 7 项：隐藏状态的键是「账号 ID + 远端完整路径」，同名不同路径互不影响。
+    #[test]
+    fn hidden_folder_key_is_account_plus_remote_path() {
+        let mut a = AccountConfig {
+            id: 1,
+            email: "a@example.com".to_string(),
+            ..Default::default()
+        };
+        let mut b = AccountConfig {
+            id: 2,
+            email: "b@example.com".to_string(),
+            ..Default::default()
+        };
+
+        // 两个账号都有名为 2024 的文件夹，但远端完整路径不同。
+        assert!(a.set_folder_hidden("Work/2024", true));
+        assert!(b.set_folder_hidden("Archive/2024", true));
+        assert!(a.is_folder_hidden("Work/2024"));
+        assert!(!a.is_folder_hidden("Archive/2024"));
+        assert!(b.is_folder_hidden("Archive/2024"));
+        assert!(!b.is_folder_hidden("Work/2024"));
+
+        // 同路径重复写入不产生变化，恢复后该账号另一条记录保留。
+        assert!(!a.set_folder_hidden("Work/2024", true));
+        assert!(a.set_folder_hidden("Work/2025", true));
+        assert!(a.set_folder_hidden("Work/2024", false));
+        assert!(!a.is_folder_hidden("Work/2024"));
+        assert!(a.is_folder_hidden("Work/2025"));
+        assert!(!a.set_folder_hidden("Work/2024", false));
+
+        // 整账号恢复只影响自己。
+        assert!(a.clear_hidden_folders());
+        assert!(a.hidden_folders.is_empty());
+        assert!(b.is_folder_hidden("Archive/2024"));
+        assert!(!a.clear_hidden_folders());
+    }
+
+    /// 审计第 7 项：旧偏好记录按账号合并进账号配置并去重。
+    #[test]
+    fn legacy_sidebar_hidden_folders_merge_per_account_and_dedupe() {
+        let mut accounts = vec![
+            AccountConfig {
+                id: 1,
+                email: "a@example.com".to_string(),
+                // 账号配置里已有该路径：迁移只补齐缺失项，不产生重复。
+                hidden_folders: vec!["Work/2024".to_string()],
+                ..Default::default()
+            },
+            AccountConfig {
+                id: 2,
+                email: "b@example.com".to_string(),
+                ..Default::default()
+            },
+        ];
+        let mut prefs = AppPreferences::default();
+        prefs.sidebar_hidden_folders = vec![
+            SidebarFolderRef {
+                account_id: 1,
+                path: "Work/2024".to_string(),
+            },
+            SidebarFolderRef {
+                account_id: 1,
+                path: "Work/2025".to_string(),
+            },
+            // 同一账号的重复旧记录。
+            SidebarFolderRef {
+                account_id: 1,
+                path: "Work/2025".to_string(),
+            },
+            SidebarFolderRef {
+                account_id: 2,
+                path: "Work/2025".to_string(),
+            },
+        ];
+
+        let outcome = migrate_sidebar_hidden_folders(&mut accounts, &prefs);
+        assert_eq!(outcome.migrated, 3);
+        assert!(outcome.dropped.is_empty());
+        assert_eq!(outcome.changed_account_ids, vec![1, 2]);
+        // 两个账号各自的「Work/2025」互不影响，`Work/2024` 没有被写重。
+        assert_eq!(accounts[0].hidden_folders, vec!["Work/2024", "Work/2025"]);
+        assert_eq!(accounts[1].hidden_folders, vec!["Work/2025"]);
+        // 迁移阶段不动旧偏好。
+        assert_eq!(prefs.sidebar_hidden_folders.len(), 4);
+    }
+
+    /// 审计第 7 项：账号配置全部已是目标状态时不需要落盘，但仍按「已迁移」处理。
+    #[test]
+    fn legacy_hidden_folders_already_present_needs_no_write() {
+        let mut accounts = vec![AccountConfig {
+            id: 1,
+            email: "a@example.com".to_string(),
+            hidden_folders: vec!["Work/2024".to_string()],
+            ..Default::default()
+        }];
+        let mut prefs = AppPreferences::default();
+        prefs.sidebar_hidden_folders = vec![SidebarFolderRef {
+            account_id: 1,
+            path: "Work/2024".to_string(),
+        }];
+
+        let outcome = migrate_sidebar_hidden_folders(&mut accounts, &prefs);
+        assert_eq!(outcome.migrated, 1);
+        assert!(outcome.changed_account_ids.is_empty());
+        assert!(outcome.dropped.is_empty());
+
+        // 无账号改动也说明旧记录已处理完，落盘成功后可以清理。
+        commit_hidden_folder_migration(&mut prefs);
+        assert!(prefs.sidebar_hidden_folders.is_empty());
+    }
+
+    /// 审计第 7 项：迁移成功后旧记录被清理，重复执行是幂等的。
+    #[test]
+    fn commit_clears_legacy_records_after_successful_save() {
+        let mut accounts = vec![AccountConfig {
+            id: 1,
+            email: "a@example.com".to_string(),
+            ..Default::default()
+        }];
+        let mut prefs = AppPreferences::default();
+        prefs.sidebar_hidden_folders = vec![SidebarFolderRef {
+            account_id: 1,
+            path: "Work/2024".to_string(),
+        }];
+
+        let outcome = migrate_sidebar_hidden_folders(&mut accounts, &prefs);
+        assert_eq!(outcome.changed_account_ids, vec![1]);
+        // 模拟账号配置落盘成功，然后清理旧记录。
+        commit_hidden_folder_migration(&mut prefs);
+        assert!(prefs.sidebar_hidden_folders.is_empty());
+        assert!(accounts[0].is_folder_hidden("Work/2024"));
+
+        // 第二轮迁移读到空旧记录，什么都不做。
+        let again = migrate_sidebar_hidden_folders(&mut accounts, &prefs);
+        assert_eq!(again, HiddenFolderMigration::default());
+    }
+
+    /// 审计第 7 项：指向已删除账号的旧记录按策略丢弃，不影响其他账号。
+    #[test]
+    fn legacy_hidden_folders_for_missing_account_are_dropped() {
+        let mut accounts = vec![AccountConfig {
+            id: 1,
+            email: "a@example.com".to_string(),
+            ..Default::default()
+        }];
+        let mut prefs = AppPreferences::default();
+        prefs.sidebar_hidden_folders = vec![
+            SidebarFolderRef {
+                account_id: 1,
+                path: "Work/2024".to_string(),
+            },
+            SidebarFolderRef {
+                account_id: 42,
+                path: "Old/2024".to_string(),
+            },
+        ];
+
+        let outcome = migrate_sidebar_hidden_folders(&mut accounts, &prefs);
+        assert_eq!(outcome.migrated, 1);
+        assert_eq!(
+            outcome.dropped,
+            vec![SidebarFolderRef {
+                account_id: 42,
+                path: "Old/2024".to_string(),
+            }]
+        );
+        assert_eq!(accounts[0].hidden_folders, vec!["Work/2024"]);
+        // 丢弃项也不留在账号配置里。
+        assert!(!accounts[0].is_folder_hidden("Old/2024"));
+
+        commit_hidden_folder_migration(&mut prefs);
+        assert!(prefs.sidebar_hidden_folders.is_empty());
     }
 }
