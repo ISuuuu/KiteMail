@@ -16,6 +16,7 @@ mod network_cost;
 mod reader_thread_doc;
 mod single_instance;
 mod sound;
+mod sysnotify;
 mod theme;
 mod tray;
 mod ui;

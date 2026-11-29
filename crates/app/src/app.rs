@@ -34,7 +34,10 @@ use kitemail_mail_core::app_lock::{
 use kitemail_mail_core::cache::{
     sanitize_filename, CachedAttachment, KnownContact, MailDirSwitchMode,
 };
-use kitemail_mail_core::config::{self, AccountConfig, AppPreferences, SettingsBackupBundle};
+use kitemail_mail_core::config::{
+    self, AccountConfig, AppPreferences, NotificationButton, NotificationButtons,
+    SettingsBackupBundle,
+};
 use kitemail_mail_core::demo::{
     DemoStore, DEMO_ARCHIVE_ID, DEMO_DRAFTS_ID, DEMO_INBOX_ID, DEMO_SENT_ID,
 };
@@ -53,6 +56,7 @@ use kitemail_mail_core::{
 use crate::compose_schedule::{self, LaterPreset};
 use crate::network_cost;
 use crate::sound;
+use crate::sysnotify::{self, MailNotificationRef, ToastActivation};
 use crate::theme;
 use crate::tray::{self, TrayCommand, TrayHandle};
 use crate::ui::attachment_drawer::{
@@ -157,6 +161,15 @@ fn compose_session_active(right_mode: RightPaneMode, compose_detached: bool) -> 
 
 fn should_use_compose_split(split: bool, reply_inline: bool, has_selected_message: bool) -> bool {
     split && reply_inline && has_selected_message
+}
+
+/// 新邮件通知的预览信息（审计第 16 项）：文案（发件人 / 主题）之外，
+/// 携带最新一封未读邮件的本地引用（账号 + 文件夹 + 邮件 ID + UID），
+/// 单封通知的动作按钮据此把激活路由回对应邮件。
+struct NotifyPreview {
+    sender: String,
+    subject: String,
+    reference: MailNotificationRef,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2573,7 +2586,7 @@ impl HylkiApp {
         let mut refresh_thread_accounts: HashSet<u32> = HashSet::new();
         let mut total_new_unread: u32 = 0;
         let mut notify_account_id: Option<u32> = None;
-        let mut latest_unread_preview: Option<(String, String)> = None;
+        let mut latest_unread_preview: Option<NotifyPreview> = None;
 
         for evt in events {
             // 发信提示音只在 worker 确认服务端已接收（`DraftSent`）后播放一次；
@@ -2793,7 +2806,16 @@ impl HylkiApp {
                             } else {
                                 name
                             };
-                            latest_unread_preview = Some((from, msg.subject.clone()));
+                            latest_unread_preview = Some(NotifyPreview {
+                                sender: from,
+                                subject: msg.subject.clone(),
+                                reference: MailNotificationRef::new(
+                                    msg.account_id,
+                                    msg.folder_id,
+                                    msg.id,
+                                    msg.uid,
+                                ),
+                            });
                         }
                     }
                     // 仅当事件页与当前视图匹配时才采用；统一视图（星标/已发送/归档）
@@ -4156,7 +4178,10 @@ impl HylkiApp {
                         .map(|id| self.account_email_for(id))
                         .filter(|s| !s.is_empty());
                     let (sender, subject) = match latest_unread_preview.as_ref() {
-                        Some((s, subj)) => (Some(s.as_str()), Some(subj.as_str())),
+                        Some(preview) => (
+                            Some(preview.sender.as_str()),
+                            Some(preview.subject.as_str()),
+                        ),
                         None => (None, None),
                     };
                     let (title, body) = tray::format_new_mail_notification(
@@ -4170,7 +4195,38 @@ impl HylkiApp {
                     // 新信合并成一条气泡，这里不再逐封触发。气泡恒要求系统静音，
                     // 声音只由应用按随包音源播放（开关关闭时完全不出声）。
                     let sound_plan = sound::new_mail_plan(self.prefs.notification_sound_enabled);
-                    tray.show_notification(&title, &body, sound_plan.balloon_silent);
+                    // 审计第 16 项：单封新邮件且引用与通知账号一致时，按用户偏好
+                    // 渲染动作按钮（最多 3 个），走 WinRT toast；多封合并通知只
+                    // 显示摘要、不带动作；锁定 / 无引用 / toast 不可用回退气泡。
+                    let actions = sysnotify::select_notification_actions(
+                        &NotificationButtons::from_list(&self.prefs.notification_buttons),
+                    );
+                    let reference = latest_unread_preview.as_ref().and_then(|preview| {
+                        if notify_account_id == Some(preview.reference.account_id) {
+                            Some(preview.reference.clone())
+                        } else {
+                            None
+                        }
+                    });
+                    let use_action_buttons = reference.as_ref().is_some_and(|r| {
+                        sysnotify::should_render_action_buttons(
+                            total_new_unread,
+                            Some(r),
+                            self.app_locked,
+                            &actions,
+                        )
+                    });
+                    if let (true, Some(reference)) = (use_action_buttons, reference.as_ref()) {
+                        tray.show_notification_with_actions(
+                            &title,
+                            &body,
+                            sound_plan.balloon_silent,
+                            &actions,
+                            reference,
+                        );
+                    } else {
+                        tray.show_notification(&title, &body, sound_plan.balloon_silent);
+                    }
                     if sound_plan.play {
                         sound::play_new_mail(&self.prefs.notification_sound);
                     }
@@ -4543,7 +4599,190 @@ impl HylkiApp {
             TrayCommand::Quit => {
                 self.quit_app(cx);
             }
+            TrayCommand::NotificationAction(activation) => {
+                self.handle_notification_activation(activation, cx);
+            }
         }
+    }
+
+    /// 系统通知激活（审计第 16 项）：根据参数里的邮件本地引用重新定位邮件
+    /// 并调用已有邮件动作；锁屏拒绝执行，引用失效时反馈。
+    fn handle_notification_activation(
+        &mut self,
+        activation: ToastActivation,
+        cx: &mut Context<Self>,
+    ) {
+        if self.app_locked {
+            // 锁屏边界：锁定期间通知动作一律拒绝执行。
+            self.push_toast(
+                "notify-action-locked",
+                ToastKind::Info,
+                "应用已锁定，通知操作已忽略",
+                None,
+                cx,
+            );
+            return;
+        }
+        let reference = &activation.reference;
+        // 引用有效性：账号仍存在、引用的文件夹仍在；缓存正文可核对时再核对账号。
+        let folder_path = self
+            .folders_by_account
+            .get(&reference.account_id)
+            .and_then(|folders| folders.iter().find(|f| f.id == reference.folder_id))
+            .map(|f| f.path.clone());
+        let account_still_matches = self
+            .try_load_cached_detail(reference.message_id)
+            .map(|(detail, _)| detail.account_id == reference.account_id)
+            .unwrap_or(true);
+        let Some(folder_path) = folder_path else {
+            self.push_notification_action_stale_toast(cx);
+            return;
+        };
+        if !account_still_matches || !self.accounts.iter().any(|a| a.id == reference.account_id) {
+            self.push_notification_action_stale_toast(cx);
+            return;
+        }
+        match activation.button {
+            None => self.open_message_from_notification(reference, &folder_path, cx),
+            Some(NotificationButton::MarkRead) => {
+                self.mark_notification_message_read(reference, &folder_path, cx);
+            }
+            Some(NotificationButton::Archive) => {
+                self.archive_message(reference.account_id, reference.message_id, cx);
+            }
+            Some(NotificationButton::Delete) => {
+                self.delete_message(reference.account_id, reference.message_id, cx);
+            }
+            Some(NotificationButton::Spam) => {
+                self.mark_spam_message(reference.account_id, reference.message_id, cx);
+            }
+            Some(NotificationButton::Reply) => {
+                self.defer_notification_reply_or_forward(reference, false, cx);
+            }
+            Some(NotificationButton::Forward) => {
+                self.defer_notification_reply_or_forward(reference, true, cx);
+            }
+        }
+    }
+
+    fn push_notification_action_stale_toast(&mut self, cx: &mut Context<Self>) {
+        self.push_toast(
+            "notify-action-stale",
+            ToastKind::Info,
+            "通知引用的邮件已移动或失效",
+            None,
+            cx,
+        );
+    }
+
+    /// 通知默认点击：前置主窗口并在阅读器中打开引用的邮件（与列表点击同一
+    /// `select_message` 路径，不绕过任何业务权限）。
+    fn open_message_from_notification(
+        &mut self,
+        reference: &MailNotificationRef,
+        folder_path: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ref tray) = self.tray {
+            tray.show_main_window();
+        }
+        // 新信通知对应的邮件在发布时仍未读；即使期间已被读过，
+        // 传 unread=true 最多再发一次 SetSeen(true)，无副作用。
+        self.select_message(
+            reference.account_id,
+            reference.message_id,
+            reference.uid,
+            true,
+            folder_path,
+            cx,
+        );
+    }
+
+    /// 通知动作「标记为已读」：复用现有 `MailRequest::SetSeen` 路径。
+    fn mark_notification_message_read(
+        &mut self,
+        reference: &MailNotificationRef,
+        folder_path: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_local_seen_state(reference.message_id, true);
+        if !self.demo_mode {
+            if let Some(ref w) = self.worker {
+                w.send(MailRequest::SetSeen {
+                    account_id: reference.account_id,
+                    folder_path: folder_path.to_string(),
+                    message_id: reference.message_id,
+                    uid: reference.uid,
+                    seen: true,
+                });
+            }
+        }
+        self.push_toast(
+            "notify-action-done",
+            ToastKind::Success,
+            "已标记为已读",
+            None,
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// 通知动作「回复 / 转发」：先打开引用的邮件，正文已缓存时直接进入写信
+    /// （复用 `start_reply` / `start_forward`）；未缓存时给出提示，由用户在
+    /// 阅读器中完成回复。
+    fn defer_notification_reply_or_forward(
+        &mut self,
+        reference: &MailNotificationRef,
+        forward: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ref tray) = self.tray {
+            tray.show_main_window();
+        }
+        let folder_path = self
+            .folders_by_account
+            .get(&reference.account_id)
+            .and_then(|folders| folders.iter().find(|f| f.id == reference.folder_id))
+            .map(|f| f.path.clone());
+        if let Some(folder_path) = folder_path {
+            self.select_message(
+                reference.account_id,
+                reference.message_id,
+                reference.uid,
+                false,
+                &folder_path,
+                cx,
+            );
+        }
+        // 本方法运行在 `HylkiApp::update` 内部（托盘轮询任务），写信窗口需要
+        // `Window`，故延后到下一 tick（与 `TrayCommand::NewCompose` 同一模式）。
+        let handle = self.window_handle;
+        let entity = cx.entity();
+        let message_id = reference.message_id;
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, cx| {
+                entity.update(cx, |this, cx| {
+                    if this.app_locked {
+                        return;
+                    }
+                    if let Some((detail, _)) = this.try_load_cached_detail(message_id) {
+                        if forward {
+                            this.start_forward(&detail, window, cx);
+                        } else {
+                            this.start_reply(&detail, window, cx);
+                        }
+                    } else {
+                        this.push_toast(
+                            "notify-action-reply",
+                            ToastKind::Info,
+                            "邮件正文尚未加载，请在阅读器中回复",
+                            None,
+                            cx,
+                        );
+                    }
+                });
+            });
+        });
     }
 
     pub(crate) fn has_app_lock_passcode(&self) -> bool {
