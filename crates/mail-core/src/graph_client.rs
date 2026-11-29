@@ -58,7 +58,7 @@ fn format_graph_error(err: ureq::Error) -> String {
 }
 
 /// Stable positive 32-bit local UID derived from a Graph message ID string.
-fn uid_from_remote_id(remote_id: &str) -> u32 {
+pub(crate) fn remote_id_uid(remote_id: &str) -> u32 {
     let mut hash: u64 = 0xcbf29ce484222325;
     for b in remote_id.as_bytes() {
         hash ^= *b as u64;
@@ -392,7 +392,7 @@ fn parse_graph_messages_json(
             let Some(remote_id) = msg["id"].as_str() else {
                 continue;
             };
-            let uid = uid_from_remote_id(remote_id);
+            let uid = remote_id_uid(remote_id);
             let message_id = msg["internetMessageId"]
                 .as_str()
                 .unwrap_or_default()
@@ -747,6 +747,88 @@ pub fn fetch_raw_message(access_token: &str, remote_id: &str) -> Result<Vec<u8>,
         .read_to_end(&mut bytes)
         .map_err(|e| format!("读取 Graph 原始邮件失败: {e}"))?;
     Ok(bytes)
+}
+
+/// 自动清空（审计第 5 项）用：列出 `folder` 中 `receivedDateTime` 不晚于
+/// `before`（RFC 3339）的邮件 ID，最多 `limit` 封，其余留给下一轮。
+/// 服务端接收时间是 Graph 的权威日期，不依赖本地缓存的排序。
+pub fn list_messages_received_before(
+    access_token: &str,
+    folder_id: &str,
+    before: &str,
+    limit: usize,
+) -> Result<Vec<String>, String> {
+    let url = expired_list_url(folder_id, before, limit);
+    let resp = graph_agent()
+        .get(&url)
+        .timeout(std::time::Duration::from_secs(20))
+        .set("Authorization", &format!("Bearer {access_token}"))
+        .call()
+        .map_err(format_graph_error)
+        .and_then(require_graph_success)?;
+    let json: serde_json::Value = resp
+        .into_json()
+        .map_err(|e| format!("解析 Graph 超期邮件列表失败: {e}"))?;
+    Ok(message_ids_from_json(&json))
+}
+
+/// 超期邮件列表的请求 URL：路径里带 `folder_id`，因此只会列出目标文件夹内的邮件。
+fn expired_list_url(folder_id: &str, before: &str, limit: usize) -> String {
+    let encoded_folder = urlencoding_segment(folder_id);
+    let top = limit.clamp(1, 250);
+    format!(
+        "{GRAPH_BASE}/mailFolders/{encoded_folder}/messages?\
+         $filter=receivedDateTime%20le%20{before}&$select=id&$top={top}"
+    )
+}
+
+/// 从 Graph 列表响应里取邮件 ID（缺 `value` 时返回空）。
+fn message_ids_from_json(json: &serde_json::Value) -> Vec<String> {
+    json["value"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item["id"].as_str())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 在 `folder` 内永久删除一封邮件（`permanentDelete`，需要 `Mail.ReadWrite`）。
+///
+/// 只有服务端返回 `204 No Content` 才算成功：其他状态（含 4xx/5xx）一律按错误返回，
+/// 由调用方保留本地记录、下一轮再试。`folder` 出现在路径里，删除动作被限定在
+/// 目标文件夹内的这一封邮件上。
+pub fn permanent_delete_in_folder(
+    access_token: &str,
+    folder_id: &str,
+    remote_id: &str,
+) -> Result<(), String> {
+    let encoded_folder = urlencoding_segment(folder_id);
+    let encoded_id = urlencoding_segment(remote_id);
+    let url =
+        format!("{GRAPH_BASE}/mailFolders/{encoded_folder}/messages/{encoded_id}/permanentDelete");
+    let resp = graph_agent()
+        .post(&url)
+        .timeout(std::time::Duration::from_secs(20))
+        .set("Authorization", &format!("Bearer {access_token}"))
+        .call()
+        .map_err(format_graph_error)?;
+    permanent_delete_outcome(resp.status())
+}
+
+/// [`permanent_delete_in_folder`] 的状态判定：只有 `204 No Content` 才算服务端确认删除。
+///
+/// 其他状态（`200`、`202`、4xx、5xx、3xx）一律按「未确认」处理，调用方必须保留本地
+/// 记录、下一轮再试——这样「`204` 之后才清缓存」是一条可单测的纯决策。
+pub(crate) fn permanent_delete_outcome(status: u16) -> Result<(), String> {
+    if status == 204 {
+        Ok(())
+    } else {
+        Err(format!("Graph 永久删除未返回 204 (HTTP {status})"))
+    }
 }
 
 /// F-3 撤销：按 `internetMessageId` 在 `current_folder_id` 中检索邮件并移回
@@ -1176,5 +1258,42 @@ mod graph_url_security_tests {
         assert_eq!(urlencoding_segment("."), "%2E");
         assert_eq!(urlencoding_segment(".."), "%2E%2E");
         assert!(fetch_folder_headers_next("secret", "https://evil.test/").is_err());
+    }
+
+    /// 自动清空：只有 `204 No Content` 才算服务端确认永久删除，
+    /// 其他状态一律视为未确认（调用方据此保留本地缓存与计数）。
+    #[test]
+    fn auto_empty_permanent_delete_requires_204() {
+        assert!(permanent_delete_outcome(204).is_ok());
+        for status in [200, 202, 301, 400, 403, 404, 429, 500, 503] {
+            assert!(
+                permanent_delete_outcome(status).is_err(),
+                "HTTP {status} 不应被视为已删除"
+            );
+        }
+    }
+
+    /// 自动清空的列表请求必须落在目标文件夹路径下，并按 `receivedDateTime` 截止时间过滤。
+    #[test]
+    fn auto_empty_list_url_is_scoped_to_the_folder_and_the_cutoff() {
+        let url = expired_list_url("AAMkAD/deleted.items", "2026-08-01T00:00:00Z", 500);
+        let expected_prefix = concat!(
+            "https://graph.microsoft.com/v1.0/me/",
+            "mailFolders/AAMkAD%2Fdeleted.items/messages?"
+        );
+        assert!(url.starts_with(expected_prefix), "{url}");
+        assert!(
+            url.contains("$filter=receivedDateTime%20le%202026-08-01T00:00:00Z"),
+            "{url}"
+        );
+        // 单页上限被夹到 Graph 允许的 1..=250。
+        assert!(url.contains("$top=250"), "{url}");
+        assert!(expired_list_url("inbox", "2026-08-01T00:00:00Z", 0).contains("$top=1"));
+
+        let json = serde_json::json!({
+            "value": [{ "id": "a" }, { "b": 1 }, { "id": "c" }]
+        });
+        assert_eq!(message_ids_from_json(&json), vec!["a", "c"]);
+        assert!(message_ids_from_json(&serde_json::json!({})).is_empty());
     }
 }

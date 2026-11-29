@@ -1917,6 +1917,93 @@ pub async fn delete_message(
     Ok(())
 }
 
+/// 自动清空（审计第 5 项）用的整箱精确删除。
+///
+/// 只在 `folder_path` 里按 UID 动手：
+/// 1. `UID SEARCH BEFORE <日期>` 由服务端按内部日期（邮件到达服务器那天）挑出超期邮件，
+///    因此完全不用本地缓存下判断，也不会误删刚移进废纸篓的新邮件；
+/// 2. 对命中的 UID 分批打 `\Deleted`，再用 `UID EXPUNGE <集合>` 只清除这一批。
+///
+/// 因此本文件夹里早已带 `\Deleted` 的无关邮件、以及别的文件夹里的邮件都不会被顺带
+/// 清掉；服务器不支持 UIDPLUS / IMAP4rev2 时直接返回错误（调用方保留本地记录），
+/// 绝不退化成整箱 `EXPUNGE`。返回值是服务端确认清除的 UID。
+pub async fn delete_expired_in_folder(
+    account: &AccountConfig,
+    password: &str,
+    folder_path: &str,
+    days: u32,
+) -> Result<Vec<u32>, String> {
+    if days == 0 {
+        return Ok(Vec::new());
+    }
+    let mut session = connect_imap(account, password).await?;
+    session
+        .select(folder_path)
+        .await
+        .map_err(|e| format!("打开文件夹 {folder_path} 失败: {e}"))?;
+    require_targeted_expunge(&mut session).await?;
+    let before = imap_before_date(days);
+    let found = session
+        .uid_search(format!("BEFORE {before}"))
+        .await
+        .map_err(|e| format!("搜索 {folder_path} 中的超期邮件失败: {e}"))?;
+    let mut uids: Vec<u32> = found.into_iter().collect();
+    uids.sort_unstable();
+    // 一轮最多清 AUTO_EMPTY_IMAP_LIMIT 封，剩下的留给下一轮：一次账号同步不该因为它
+    // 在后台占用连接太久（UID EXPUNGE 会重排整个邮箱的序号）。
+    uids.truncate(AUTO_EMPTY_IMAP_LIMIT);
+    let mut confirmed: Vec<u32> = Vec::new();
+    for chunk in uids.chunks(AUTO_EMPTY_UID_BATCH) {
+        auto_empty_expunge_uids(&mut session, chunk).await?;
+        confirmed.extend_from_slice(chunk);
+    }
+    let _ = session.logout().await;
+    Ok(confirmed)
+}
+
+/// [`delete_expired_in_folder`] 的单批实现：只对 `uids` 里这些 UID 打删除标志并
+/// `UID EXPUNGE`，别的带 `\Deleted` 的邮件不受影响。
+async fn auto_empty_expunge_uids<T>(
+    session: &mut async_imap::Session<T>,
+    uids: &[u32],
+) -> Result<(), String>
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + std::fmt::Debug + Send,
+{
+    if uids.is_empty() {
+        return Ok(());
+    }
+    let set = uid_set(uids);
+    session
+        .run_command_and_check_ok(format!("UID STORE {set} +FLAGS.SILENT (\\Deleted)"))
+        .await
+        .map_err(|e| format!("标记超期邮件删除失败: {e}"))?;
+    session
+        .run_command_and_check_ok(format!("UID EXPUNGE {set}"))
+        .await
+        .map_err(|e| format!("清除超期邮件失败: {e}"))
+}
+
+/// 自动清空单批 UID 的条数上限：一条 `UID STORE` / `UID EXPUNGE` 命令行不会过长。
+const AUTO_EMPTY_UID_BATCH: usize = 200;
+
+/// 一轮自动清空最多删除的邮件数（其余留给下一轮）。
+const AUTO_EMPTY_IMAP_LIMIT: usize = 1000;
+
+/// 把 UID 列表拼成 IMAP 集合（`1,2,3`）。
+fn uid_set(uids: &[u32]) -> String {
+    uids.iter()
+        .map(|uid| uid.to_string())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// IMAP `SEARCH BEFORE` 用的日期（`1-Aug-2026`，日不补零；比较的是服务端内部日期）。
+pub fn imap_before_date(days: u32) -> String {
+    let cutoff = chrono::Utc::now() - chrono::Duration::days(i64::from(days));
+    cutoff.format("%-d-%b-%Y").to_string()
+}
+
 /// Append a sent RFC 822 message copy to `sent_folder_path` as an independent post-send step.
 pub async fn append_sent_message(
     account: &AccountConfig,
@@ -4277,5 +4364,92 @@ mod tests {
         assert!(!stripped.contains("tracker.example"));
         assert!(!stripped.contains("cdn.example/b.png"));
         assert!(!stripped.contains("<script>"));
+    }
+
+    /// 自动清空只对服务端挑出的 UID 打删除标志并 `UID EXPUNGE`，
+    /// 本文件夹里早被标 `\Deleted` 的无关邮件不会被顺带清掉（不是整箱 EXPUNGE）。
+    #[tokio::test]
+    async fn auto_empty_expunge_sends_only_the_given_uids() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (client, server) = tokio::io::duplex(4096);
+        let server_task = tokio::spawn(async move {
+            let mut io = BufReader::new(server);
+            let mut seen: Vec<String> = Vec::new();
+            // LOGIN
+            let mut line = String::new();
+            io.read_line(&mut line).await.unwrap();
+            let (tag, _) = line.trim_end().split_once(' ').unwrap();
+            io.get_mut()
+                .write_all(format!("{tag} OK logged in\r\n").as_bytes())
+                .await
+                .unwrap();
+            for _ in 0..2 {
+                let mut line = String::new();
+                io.read_line(&mut line).await.unwrap();
+                let (tag, cmd) = line.trim_end().split_once(' ').unwrap();
+                seen.push(cmd.to_string());
+                io.get_mut()
+                    .write_all(format!("{tag} OK done\r\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+            let mut extra = String::new();
+            assert_eq!(io.read_line(&mut extra).await.unwrap(), 0);
+            seen
+        });
+        let mut session = async_imap::Client::new(client)
+            .login("test", "test")
+            .await
+            .unwrap();
+        super::auto_empty_expunge_uids(&mut session, &[7, 8])
+            .await
+            .unwrap();
+        drop(session);
+        assert_eq!(
+            server_task.await.unwrap(),
+            vec![
+                "UID STORE 7,8 +FLAGS.SILENT (\\Deleted)".to_string(),
+                "UID EXPUNGE 7,8".to_string(),
+            ]
+        );
+    }
+
+    /// 空集合什么都不发：不能把整箱邮件连带清除。
+    #[tokio::test]
+    async fn auto_empty_expunge_skips_an_empty_set() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (client, server) = tokio::io::duplex(2048);
+        let server_task = tokio::spawn(async move {
+            let mut io = BufReader::new(server);
+            let mut line = String::new();
+            io.read_line(&mut line).await.unwrap();
+            let (tag, _) = line.trim_end().split_once(' ').unwrap();
+            io.get_mut()
+                .write_all(format!("{tag} OK logged in\r\n").as_bytes())
+                .await
+                .unwrap();
+            let mut extra = String::new();
+            assert_eq!(io.read_line(&mut extra).await.unwrap(), 0);
+        });
+        let mut session = async_imap::Client::new(client)
+            .login("test", "test")
+            .await
+            .unwrap();
+        super::auto_empty_expunge_uids(&mut session, &[])
+            .await
+            .unwrap();
+        drop(session);
+        server_task.await.unwrap();
+    }
+
+    /// `SEARCH BEFORE` 要的是 `1-Aug-2026` 这种不补零的日期。
+    #[test]
+    fn auto_empty_before_date_is_well_formed() {
+        let date = super::imap_before_date(7);
+        let parts: Vec<&str> = date.split('-').collect();
+        assert_eq!(parts.len(), 3, "{date}");
+        assert_eq!(parts[1].len(), 3, "{date}");
+        assert!(!date.starts_with('0'), "{date}");
+        assert_eq!(super::uid_set(&[3, 1, 2]), "3,1,2");
     }
 }
