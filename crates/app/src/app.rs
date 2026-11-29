@@ -923,6 +923,8 @@ pub(crate) struct HylkiApp {
     pub(crate) demo_mode: bool,
     pub(crate) demo_store: Arc<DemoStore>,
     pub(crate) worker: Option<Arc<MailWorkerHandle>>,
+    /// 审计第 21 项：MCP 本地命名管道服务句柄（启用设置时启动，禁用 / 退出时关闭）。
+    pub(crate) mcp: Option<Arc<kitemail_mail_core::mcp::McpServerHandle>>,
     pub(crate) accounts: Vec<AccountConfig>,
     pub(crate) folders_by_account: BTreeMap<u32, Vec<FolderSummary>>,
     /// `0` means Unified Inbox across all accounts.
@@ -1644,6 +1646,7 @@ impl HylkiApp {
                 demo_mode: true,
                 demo_store,
                 worker: None,
+                mcp: None,
                 accounts: vec![demo_acc],
                 folders_by_account,
                 selected_folder_id: DEMO_INBOX_ID,
@@ -1980,6 +1983,7 @@ impl HylkiApp {
             demo_mode: false,
             demo_store,
             worker,
+            mcp: None,
             accounts: existing_accounts,
             folders_by_account: BTreeMap::new(),
             selected_folder_id: start_folder_id,
@@ -2233,6 +2237,11 @@ impl HylkiApp {
         // 审计第 7 项：把旧偏好里的侧栏隐藏文件夹记录迁移进账号配置
         // （账号配置成功落盘后才清理旧记录，失败留待下次启动或首次操作重试）。
         app.migrate_legacy_hidden_folders(cx);
+
+        // 审计第 21 项：偏好里启用了 MCP 时随应用启动本地命名管道服务。
+        if app.prefs.mcp_enabled && !app.demo_mode {
+            app.sync_mcp_server(cx);
+        }
 
         // 启动视图非统一收件箱时立即请求对应列表（LoadAllCached 只覆盖收件箱）。
         if app.current_view != CurrentView::UnifiedInbox {
@@ -4853,6 +4862,7 @@ impl HylkiApp {
         self.lock_cooldown_until = None;
         if self.app_lock_hash.is_none() {
             self.app_locked = false;
+            self.sync_mcp_lock();
             self.lock_error = None;
             self.lock_verifying = false;
             if !self.demo_mode {
@@ -4954,6 +4964,7 @@ impl HylkiApp {
         }
 
         self.app_locked = true;
+        self.sync_mcp_lock();
         crate::app_log::log("INFO", "app_lock", "应用已进入锁定状态");
         if !self.demo_mode {
             if let Err(err) = app_lock::set_lock_persisted_in(&config::data_dir(), true) {
@@ -5014,6 +5025,7 @@ impl HylkiApp {
         }
         let Some(stored_hash) = self.app_lock_hash.clone() else {
             self.app_locked = false;
+            self.sync_mcp_lock();
             self.lock_error = None;
             cx.notify();
             return;
@@ -5041,6 +5053,7 @@ impl HylkiApp {
                 });
                 if matched {
                     app.app_locked = false;
+                    app.sync_mcp_lock();
                     if !app.demo_mode {
                         if let Err(err) =
                             app_lock::set_lock_persisted_in(&config::data_dir(), false)
@@ -5154,6 +5167,10 @@ impl HylkiApp {
                 cx.notify();
                 return;
             }
+        }
+        // 审计第 21 项：退出时立即关闭 MCP 命名管道监听并清理连接。
+        if let Some(ref srv) = self.mcp {
+            srv.shutdown();
         }
         self.shutdown_tray();
         cx.quit();
@@ -13629,7 +13646,58 @@ impl HylkiApp {
             }
             self.maybe_drive_backfill(cx);
         }
+        // 审计第 21 项：MCP 偏好变更即时生效 —— 能力开关仅更新共享状态，
+        // 启用 / 路径变更重启本地命名管道监听。
+        if self.prefs.mcp_enabled != prev.mcp_enabled
+            || self.prefs.mcp_socket_path != prev.mcp_socket_path
+            || self.prefs.mcp_allow_read != prev.mcp_allow_read
+            || self.prefs.mcp_allow_search != prev.mcp_allow_search
+            || self.prefs.mcp_allow_draft != prev.mcp_allow_draft
+            || self.prefs.mcp_allow_modify_flags != prev.mcp_allow_modify_flags
+        {
+            self.sync_mcp_server(cx);
+        }
         cx.notify();
+    }
+
+    /// 审计第 21 项：按当前 MCP 偏好同步本地命名管道服务生命周期。
+    fn sync_mcp_server(&mut self, cx: &mut Context<Self>) {
+        let caps = kitemail_mail_core::mcp::McpCaps::from_prefs(&self.prefs);
+        let path = kitemail_mail_core::mcp::normalize_pipe_path(&self.prefs.mcp_socket_path);
+        let enabled = self.prefs.mcp_enabled && !self.demo_mode;
+        if let Some(ref srv) = self.mcp {
+            srv.set_caps(caps);
+            if !enabled || srv.status().path != path {
+                srv.shutdown();
+                self.mcp = None;
+            }
+        }
+        if enabled && self.mcp.is_none() {
+            match kitemail_mail_core::mcp::McpServerHandle::start(
+                config::data_dir(),
+                path,
+                caps,
+                self.app_locked,
+            ) {
+                Ok(srv) => self.mcp = Some(srv),
+                Err(message) => {
+                    self.push_settings_or_main_toast(
+                        "mcp-start-failed",
+                        ToastKind::Error,
+                        message,
+                        None,
+                        cx,
+                    );
+                }
+            }
+        }
+    }
+
+    /// 审计第 21 项：把当前锁屏状态同步给 MCP 服务（下一次请求即时生效）。
+    pub(crate) fn sync_mcp_lock(&self) {
+        if let Some(ref srv) = self.mcp {
+            srv.set_locked(self.app_locked);
+        }
     }
 
     pub(crate) fn set_push_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
