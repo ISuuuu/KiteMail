@@ -299,14 +299,26 @@ pub(crate) fn fetch_inbox_counts(access_token: &str) -> Result<(u32, usize), Str
 
 /// Fetch recent message headers from a Graph folder.
 /// Returns `(items, next_link)` where `next_link` is Graph's `@odata.nextLink` when more pages exist.
+///
+/// `since` 是历史下载窗口（审计第 6 项）的 `receivedDateTime` 下限（RFC 3339）：
+/// 设了就把 `$filter` 带进首页请求，后续 `@odata.nextLink` 会原样保留它，
+/// 因此后台分页自然停在下限处；`None` 表示不限（全部历史，用户显式请求也走这条）。
 pub fn fetch_folder_headers(
     access_token: &str,
     folder_graph_id: &str,
+    since: Option<&str>,
 ) -> Result<(Vec<(CachedHeaderInput, String)>, Option<String>), String> {
     let encoded_folder = urlencoding_segment(folder_graph_id);
+    let filter = match since {
+        Some(floor) => format!(
+            "&$filter={}",
+            urlencoding_segment(&format!("receivedDateTime ge {floor}"))
+        ),
+        None => String::new(),
+    };
     let url = format!(
         "{GRAPH_BASE}/mailFolders/{encoded_folder}/messages?\
-         $top=100&$orderby=receivedDateTime%20desc&\
+         $top=100&$orderby=receivedDateTime%20desc{filter}&\
          $select=id,subject,from,toRecipients,ccRecipients,receivedDateTime,isRead,flag,hasAttachments,bodyPreview,internetMessageId,conversationId"
     );
     fetch_headers_from_url(access_token, &url)

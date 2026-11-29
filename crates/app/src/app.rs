@@ -1182,8 +1182,9 @@ pub(crate) struct HylkiApp {
     gallery_preview_pending: Option<u32>,
     /// F-7 退订横幅待确认的邮件 ID（横幅内二次确认；切换邮件时清除）。
     pub(crate) pending_unsubscribe: Option<u32>,
-    /// 后台自动刷新到期时刻（`None` 表示待重算；demo 模式不轮询）。
-    auto_sync_deadline: Option<Instant>,
+    /// 各账号上一轮同步完成时刻，供按账号轮询周期判定到期（审计第 6 项；
+    /// demo 模式不轮询）。停用 / 删除的账号不保留。
+    poll_last_sync: HashMap<u32, Instant>,
     /// Windows 系统托盘句柄（退出时显式销毁图标避免残留）。
     pub(crate) tray: Option<Arc<TrayHandle>>,
     /// 主窗口句柄（供托盘菜单触发写信 / 退出前保存窗口几何）。
@@ -1746,7 +1747,13 @@ impl HylkiApp {
                 contacts_query: String::new(),
                 gallery_preview_pending: None,
                 pending_unsubscribe: None,
-                auto_sync_deadline: None,
+                // 审计第 6 项：启动已发过一轮全账号同步，这里按同一时刻起算，
+                // 免得自动轮询在启动 30 秒后又来一次。
+                poll_last_sync: existing_accounts
+                    .iter()
+                    .filter(|a| a.enabled)
+                    .map(|a| (a.id, Instant::now()))
+                    .collect(),
                 tray,
                 window_handle,
                 last_unread_by_account: BTreeMap::new(),
@@ -2064,7 +2071,7 @@ impl HylkiApp {
             contacts_query: String::new(),
             gallery_preview_pending: None,
             pending_unsubscribe: None,
-            auto_sync_deadline: None,
+            poll_last_sync: HashMap::new(),
             tray,
             window_handle,
             last_unread_by_account: BTreeMap::new(),
@@ -2540,6 +2547,8 @@ impl HylkiApp {
                 }
                 WorkerEvent::AccountDeleted { account_id } => {
                     self.accounts.retain(|a| a.id != account_id);
+                    // 审计第 6 项：账号删除后清理它的轮询到期记录。
+                    self.poll_last_sync.remove(&account_id);
                     self.folders_by_account.remove(&account_id);
                     self.outbox_by_account.remove(&account_id);
                     self.last_unread_by_account.remove(&account_id);
@@ -2585,7 +2594,14 @@ impl HylkiApp {
                     );
                 }
                 WorkerEvent::AccountsUpdated { accounts } => {
-                    self.accounts = accounts;
+                    // 审计第 6 项：账号保存 / 启停 / 删除后重算按账号轮询的到期记录。
+                    let prev_accounts = std::mem::replace(&mut self.accounts, accounts);
+                    self.poll_last_sync = refresh_poll_schedule(
+                        &self.accounts,
+                        &prev_accounts,
+                        &self.poll_last_sync,
+                        Instant::now(),
+                    );
                     if !self
                         .accounts
                         .iter()
@@ -3391,6 +3407,9 @@ impl HylkiApp {
                     user_initiated,
                     failed_folders,
                 } => {
+                    // 审计第 6 项：推送 / 定时 / 手动同步都算这一轮完成，按账号轮询
+                    // 从这里重新起算，避免刚同步完又被定时器判到期（重复同步）。
+                    self.poll_last_sync.insert(account_id, Instant::now());
                     self.syncing_accounts.remove(&account_id);
                     if failed_folders.is_empty() {
                         self.account_sync_errors.remove(&account_id);
@@ -12220,7 +12239,11 @@ impl HylkiApp {
             theme::apply(self.theme_id, self.dark_mode, cx);
         }
         if sync_changed {
-            self.auto_sync_deadline = None;
+            // 全局轮询间隔改了：各账号的到期时间按新间隔重算（保留已有同步时刻）。
+            let now = Instant::now();
+            for last in self.poll_last_sync.values_mut() {
+                *last = now;
+            }
         }
         if page_size_changed {
             self.reset_list_pagination();
@@ -12692,24 +12715,141 @@ impl HylkiApp {
         }
         cx.notify();
     }
+}
 
-    /// 后台定时刷新 tick（每 30 秒醒来，到期发 `SyncAllAccounts`）。
+/// 单个账号的定时轮询参数：已把账号覆盖与全局间隔折算成「有效间隔分钟」。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PollAccount {
+    pub(crate) id: u32,
+    /// 有效间隔分钟；`None` = 该账号不做定时轮询（`Some(0)` 覆盖或全局手动）。
+    pub(crate) interval_minutes: Option<u32>,
+}
+
+/// 账号的有效轮询间隔（审计第 6 项）。
+///
+/// `Some(正数)` 覆盖全局，`None` 继承全局，`Some(0)` 停止该账号的定时轮询
+/// （实时推送仍按推送开关独立生效）。全局为 0（仅手动）时继承者也不轮询。
+pub(crate) fn effective_poll_minutes(account: &AccountConfig, global_minutes: u32) -> Option<u32> {
+    match account.sync_interval_minutes {
+        Some(0) => None,
+        Some(minutes) => Some(minutes),
+        None if global_minutes == 0 => None,
+        None => Some(global_minutes),
+    }
+}
+
+/// 本轮到期、需要发单账号同步的账号 ID（审计第 6 项）。
+///
+/// 纯函数：给定账号列表、全局间隔（含各账号的 `sync_interval_minutes` 覆盖）、
+/// 上一轮同步时刻与当前时间，返回本轮要同步的账号 ID。停用账号永不入列；
+/// 没有同步记录（新账号 / 刚清理过）视为到期。
+pub(crate) fn poll_due_accounts(
+    accounts: &[AccountConfig],
+    global_minutes: u32,
+    last_sync: &HashMap<u32, Instant>,
+    now: Instant,
+) -> Vec<u32> {
+    let polls: Vec<PollAccount> = accounts
+        .iter()
+        .filter(|acc| acc.enabled)
+        .map(|acc| PollAccount {
+            id: acc.id,
+            interval_minutes: effective_poll_minutes(acc, global_minutes),
+        })
+        .collect();
+    due_poll_accounts(&polls, last_sync, now)
+}
+
+/// 本轮到期、需要发单账号同步的账号 ID（审计第 6 项）。
+///
+/// 纯函数：给定各账号的有效间隔、上一轮同步时刻与当前时间，返回到期账号。
+/// 没有同步记录（新账号 / 刚清理过）视为到期；`interval_minutes` 为 `None`
+/// 的账号永不入列。
+pub(crate) fn due_poll_accounts(
+    accounts: &[PollAccount],
+    last_sync: &HashMap<u32, Instant>,
+    now: Instant,
+) -> Vec<u32> {
+    accounts
+        .iter()
+        .filter_map(|acc| {
+            let interval = Duration::from_secs(u64::from(acc.interval_minutes?) * 60);
+            match last_sync.get(&acc.id) {
+                Some(last) => (now >= *last + interval).then_some(acc.id),
+                None => Some(acc.id),
+            }
+        })
+        .collect()
+}
+
+/// 账号列表变化后维护轮询时刻表（审计第 6 项）：停用或删除的账号清理记录；
+/// 新账号、以及轮询周期改过的账号从 `now` 重新起算一个周期。
+pub(crate) fn refresh_poll_schedule(
+    accounts: &[AccountConfig],
+    prev_accounts: &[AccountConfig],
+    prev_last_sync: &HashMap<u32, Instant>,
+    now: Instant,
+) -> HashMap<u32, Instant> {
+    let mut next = HashMap::new();
+    for acc in accounts.iter().filter(|a| a.enabled) {
+        let unchanged = prev_accounts
+            .iter()
+            .find(|old| old.id == acc.id)
+            .is_some_and(|old| old.sync_interval_minutes == acc.sync_interval_minutes);
+        match prev_last_sync.get(&acc.id) {
+            Some(last) if unchanged => {
+                next.insert(acc.id, *last);
+            }
+            // 新账号 / 周期改过 / 刚重新启用：从现在重新起算。
+            _ => {
+                next.insert(acc.id, now);
+            }
+        }
+    }
+    next
+}
+
+impl HylkiApp {
+    /// 后台定时刷新 tick（每 30 秒醒来，按账号轮询周期发**单账号**同步）。
+    ///
+    /// 轮询基线是全局 `auto_sync_minutes`：账号的 `sync_interval_minutes` 为
+    /// `Some(正数)` 时覆盖它，`None` 继承全局，`Some(0)` 表示该账号只手动同步。
+    /// 实时推送不受这里影响，仍由账号 / 全局推送开关独立决定。到期后只发
+    /// `SyncAccount`，与手动同步、推送同时到达时由 worker 的防重入合并。
     fn auto_sync_tick(&mut self) {
-        if self.demo_mode || self.prefs.auto_sync_minutes == 0 {
+        if self.demo_mode {
+            return;
+        }
+        let now = Instant::now();
+        // 停用 / 删除的账号不再保留同步时刻（避免重新启用时沿用旧的到期判断）。
+        let live: HashSet<u32> = self
+            .accounts
+            .iter()
+            .filter(|acc| acc.enabled)
+            .map(|acc| acc.id)
+            .collect();
+        self.poll_last_sync.retain(|id, _| live.contains(id));
+        let due = poll_due_accounts(
+            &self.accounts,
+            self.prefs.auto_sync_minutes,
+            &self.poll_last_sync,
+            now,
+        );
+        if due.is_empty() {
             return;
         }
         let Some(ref w) = self.worker else {
             return;
         };
-        let interval = Duration::from_secs(u64::from(self.prefs.auto_sync_minutes) * 60);
-        let now = Instant::now();
-        let deadline = self.auto_sync_deadline.unwrap_or(now + interval);
-        self.auto_sync_deadline = Some(deadline);
-        if now >= deadline {
-            w.send(MailRequest::SyncAllAccounts {
+        for account_id in due {
+            // 先记时刻再发请求：即使同步失败或排队中被合并，也要等满一个周期再试。
+            self.poll_last_sync.insert(account_id, now);
+            self.syncing_accounts.insert(account_id);
+            self.account_sync_errors.remove(&account_id);
+            w.send(MailRequest::SyncAccount {
+                account_id,
                 user_initiated: false,
             });
-            self.auto_sync_deadline = Some(now + interval);
         }
     }
 
@@ -15928,6 +16068,250 @@ pub(crate) fn compose_demo_eml(detail: &MessageDetail) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- 审计第 6 项：按账号轮询周期 ----
+
+    fn poll_account(id: u32, interval_minutes: Option<u32>) -> PollAccount {
+        PollAccount {
+            id,
+            interval_minutes,
+        }
+    }
+
+    /// `Some(正数)` 覆盖全局：账号 1 每 5 分钟，账号 2 继承全局 60 分钟。
+    #[test]
+    fn poll_due_honours_account_override() {
+        let accounts = [
+            poll_account(
+                1,
+                effective_poll_minutes(
+                    &AccountConfig {
+                        id: 1,
+                        sync_interval_minutes: Some(5),
+                        ..Default::default()
+                    },
+                    60,
+                ),
+            ),
+            poll_account(
+                2,
+                effective_poll_minutes(
+                    &AccountConfig {
+                        id: 2,
+                        sync_interval_minutes: None,
+                        ..Default::default()
+                    },
+                    60,
+                ),
+            ),
+        ];
+        assert_eq!(accounts[0].interval_minutes, Some(5));
+        assert_eq!(accounts[1].interval_minutes, Some(60));
+
+        let t0 = Instant::now();
+        let mut last = HashMap::new();
+        last.insert(1u32, t0);
+        last.insert(2u32, t0);
+
+        // 6 分钟后只有 5 分钟周期的账号到期。
+        assert_eq!(
+            due_poll_accounts(&accounts, &last, t0 + Duration::from_secs(360)),
+            vec![1]
+        );
+        // 60 分钟后两个都到期。
+        assert_eq!(
+            due_poll_accounts(&accounts, &last, t0 + Duration::from_secs(3600)),
+            vec![1, 2]
+        );
+    }
+
+    /// `Some(0)` 停止该账号的定时轮询；全局 0（仅手动）时继承者也不轮询。
+    #[test]
+    fn poll_due_stops_at_zero_and_manual_global() {
+        let stopped = effective_poll_minutes(
+            &AccountConfig {
+                id: 1,
+                sync_interval_minutes: Some(0),
+                ..Default::default()
+            },
+            5,
+        );
+        assert_eq!(stopped, None);
+        let inherited_manual = effective_poll_minutes(
+            &AccountConfig {
+                id: 2,
+                sync_interval_minutes: None,
+                ..Default::default()
+            },
+            0,
+        );
+        assert_eq!(inherited_manual, None);
+
+        let accounts = [poll_account(1, stopped), poll_account(2, inherited_manual)];
+        let t0 = Instant::now();
+        // 没有同步记录也不再自动入列：只手动同步的账号不该被定时器叫醒。
+        assert!(due_poll_accounts(&accounts, &HashMap::new(), t0).is_empty());
+        assert!(
+            due_poll_accounts(&accounts, &HashMap::new(), t0 + Duration::from_secs(86_400))
+                .is_empty()
+        );
+    }
+
+    /// 全局手动时不轮询，但账号级 `Some(正数)` 仍按自己的周期覆盖全局。
+    #[test]
+    fn poll_override_beats_manual_global() {
+        let minutes = effective_poll_minutes(
+            &AccountConfig {
+                id: 3,
+                sync_interval_minutes: Some(15),
+                ..Default::default()
+            },
+            0,
+        );
+        assert_eq!(minutes, Some(15));
+    }
+
+    /// 禁用 / 删除的账号不进到期表；编辑过的账号从当前时刻重新起算。
+    #[test]
+    fn poll_schedule_drops_disabled_and_recomputes_edited() {
+        let t0 = Instant::now();
+        let mut prev = HashMap::new();
+        prev.insert(1u32, t0);
+        prev.insert(2u32, t0);
+        prev.insert(3u32, t0);
+
+        let before = [
+            AccountConfig {
+                id: 1,
+                sync_interval_minutes: Some(30),
+                ..Default::default()
+            },
+            AccountConfig {
+                id: 2,
+                sync_interval_minutes: None,
+                enabled: false,
+                ..Default::default()
+            },
+            AccountConfig {
+                id: 3,
+                sync_interval_minutes: None,
+                ..Default::default()
+            },
+        ];
+        // 1 改成每 5 分钟；2 被停用；3 保持不变；4 是新增账号。
+        let after = [
+            AccountConfig {
+                id: 1,
+                sync_interval_minutes: Some(5),
+                ..Default::default()
+            },
+            AccountConfig {
+                id: 2,
+                enabled: false,
+                ..Default::default()
+            },
+            AccountConfig {
+                id: 3,
+                sync_interval_minutes: None,
+                ..Default::default()
+            },
+            AccountConfig {
+                id: 4,
+                ..Default::default()
+            },
+        ];
+        let now = t0 + Duration::from_secs(60);
+        let next = refresh_poll_schedule(&after, &before, &prev, now);
+        assert!(!next.contains_key(&2), "停用账号不进到期表");
+        assert_eq!(next.get(&1), Some(&now), "改过周期后重新起算");
+        assert_eq!(next.get(&3), Some(&t0), "未变的账号沿用原记录");
+        assert_eq!(next.get(&4), Some(&now), "新账号从此刻起算");
+
+        // 停用账号对应的旧记录也一并清掉。
+        assert_eq!(next.len(), 3);
+    }
+
+    /// 推送与定时同时到达：推送同步完成后本轮完成时间被刷新，定时器不再补一次。
+    #[test]
+    fn poll_tick_skips_account_synced_by_push() {
+        let t0 = Instant::now();
+        let accounts = [poll_account(1, Some(5))];
+        let mut last = HashMap::new();
+        last.insert(1u32, t0);
+        // 5 分钟到点前，推送已经完成一次同步（`AccountSyncFinished` 刷新了时刻）。
+        let pushed_at = t0 + Duration::from_secs(120);
+        last.insert(1u32, pushed_at);
+        assert!(due_poll_accounts(&accounts, &last, t0 + Duration::from_secs(300)).is_empty());
+        // 推送那次之后满一个周期才轮到定时轮询。
+        assert_eq!(
+            due_poll_accounts(&accounts, &last, pushed_at + Duration::from_secs(300)),
+            vec![1]
+        );
+    }
+
+    /// 两个账号不同频率：各自按时钟到期，互不牵连。
+    #[test]
+    fn poll_due_two_accounts_keep_their_own_clock() {
+        let accounts = [poll_account(1, Some(1)), poll_account(2, Some(30))];
+        let t0 = Instant::now();
+        let mut last = HashMap::new();
+        last.insert(1u32, t0);
+        last.insert(2u32, t0);
+        assert_eq!(
+            due_poll_accounts(&accounts, &last, t0 + Duration::from_secs(60)),
+            vec![1]
+        );
+        assert_eq!(
+            due_poll_accounts(&accounts, &last, t0 + Duration::from_secs(120)),
+            vec![1]
+        );
+        assert_eq!(
+            due_poll_accounts(&accounts, &last, t0 + Duration::from_secs(1800)),
+            vec![1, 2]
+        );
+    }
+
+    /// 同一条判定走账号配置入口：覆盖值、全局间隔与停用状态一起生效。
+    #[test]
+    fn poll_due_from_account_configs() {
+        let accounts = [
+            AccountConfig {
+                id: 1,
+                sync_interval_minutes: Some(1),
+                ..Default::default()
+            },
+            AccountConfig {
+                id: 2,
+                sync_interval_minutes: Some(30),
+                ..Default::default()
+            },
+            AccountConfig {
+                id: 3,
+                sync_interval_minutes: Some(1),
+                enabled: false,
+                ..Default::default()
+            },
+            AccountConfig {
+                id: 4,
+                sync_interval_minutes: Some(0),
+                ..Default::default()
+            },
+        ];
+        let t0 = Instant::now();
+        let mut last = HashMap::new();
+        for id in [1u32, 2, 3, 4] {
+            last.insert(id, t0);
+        }
+        // 停用（3）与仅手动（4）都不入列；1 分钟周期的 1 先到期。
+        assert_eq!(
+            poll_due_accounts(&accounts, 5, &last, t0 + Duration::from_secs(60)),
+            vec![1]
+        );
+        assert_eq!(
+            poll_due_accounts(&accounts, 5, &last, t0 + Duration::from_secs(1800)),
+            vec![1, 2]
+        );
+    }
 
     // ---- WP-10-3 正文格式与语法插入 ----
 

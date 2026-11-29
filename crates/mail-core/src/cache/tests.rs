@@ -2356,6 +2356,48 @@ fn remote_cursor_and_incremental_older_batch_preserve_cached_history() {
     assert_eq!(reloaded[0].total_count, 5);
 }
 
+/// 审计第 6 项：后台预取正文与「最早缓存时间」都按历史下载窗口下限生效，
+/// `None` 表示不限；窗口外的老邮件不再被自动预取，但仍留在缓存里。
+#[test]
+fn download_window_floor_limits_background_prefetch() {
+    let mut cache = CacheStore::open_in_memory().unwrap();
+    let archive = cache.sync_folders(1, &[folder("归档", "Archive")]).unwrap()[0].id;
+    cache
+        .commit_folder_headers(
+            1,
+            archive,
+            1,
+            &[sample_header(9, "旧邮件"), sample_header(10, "新邮件")],
+            None,
+        )
+        .unwrap();
+    // sample_header 的 date_ts 是 1_700_000_000 + uid。
+    let oldest = cache.folder_oldest_received_ts(archive).unwrap();
+    assert_eq!(oldest, Some(1_700_000_009));
+
+    // 下限早于全部缓存：两封都待预取。
+    let all = cache
+        .list_unindexed_messages(archive, 5, Some(1_700_000_000))
+        .unwrap();
+    assert_eq!(all.len(), 2);
+    // 下限只放行较新的那封。
+    let recent = cache
+        .list_unindexed_messages(archive, 5, Some(1_700_000_010))
+        .unwrap();
+    assert_eq!(
+        recent.iter().map(|(_, uid, _)| *uid).collect::<Vec<_>>(),
+        vec![10]
+    );
+    // 不限窗口：与原来一致。
+    assert_eq!(
+        cache
+            .list_unindexed_messages(archive, 5, None)
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
 #[test]
 fn background_search_text_covers_cached_archive_without_marking_body_loaded() {
     let mut cache = CacheStore::open_in_memory().unwrap();
@@ -2364,7 +2406,7 @@ fn background_search_text_covers_cached_archive_without_marking_body_loaded() {
         .commit_folder_headers(1, archive, 1, &[sample_header(9, "旧邮件")], None)
         .unwrap();
 
-    let pending = cache.list_unindexed_messages(archive, 5).unwrap();
+    let pending = cache.list_unindexed_messages(archive, 5, None).unwrap();
     assert_eq!(pending.len(), 1);
     let (id, uid, _) = pending[0];
     assert_eq!(uid, 9);
@@ -2376,7 +2418,7 @@ fn background_search_text_covers_cached_archive_without_marking_body_loaded() {
     let text = format!("{}末尾合同 archivecode", "正文开头".repeat(1500));
     cache.store_index_text(id, &text).unwrap();
     assert!(cache
-        .list_unindexed_messages(archive, 5)
+        .list_unindexed_messages(archive, 5, None)
         .unwrap()
         .is_empty());
     assert!(cache.list_backfill_folders().unwrap().is_empty());
@@ -2404,7 +2446,13 @@ fn background_search_text_covers_cached_archive_without_marking_body_loaded() {
             .total,
         0
     );
-    assert_eq!(cache.list_unindexed_messages(archive, 5).unwrap().len(), 1);
+    assert_eq!(
+        cache
+            .list_unindexed_messages(archive, 5, None)
+            .unwrap()
+            .len(),
+        1
+    );
 
     cache.store_index_text(id, "stalesearchexample").unwrap();
     cache

@@ -866,6 +866,37 @@ async fn handle_change_mail_data_dir(
 const FOLDER_SYNC_COOLDOWN: Duration = Duration::from_secs(15);
 const SERVER_SAVES_SENT_SYNC_DELAY: Duration = Duration::from_millis(1500);
 
+/// 账号级同步防重入（审计第 6 项）。
+///
+/// 定时轮询（每 N 分钟）与实时推送（IDLE / Graph 轮询）都会发
+/// `SyncAccount { user_initiated: false }`，两者同时到达时没必要排两次队：
+/// 同一账号已有排队或正在跑的同步时，后来的自动同步合并到那一次。
+/// 用户手动触发的同步不合并，保证「点了就同步」。
+#[derive(Default)]
+struct AccountSyncDedupe {
+    in_flight: HashSet<u32>,
+}
+
+impl AccountSyncDedupe {
+    /// 占位。`auto == true` 且已有同一账号的同步时返回 false（本轮跳过）。
+    fn try_begin(&mut self, account_id: u32, auto: bool) -> bool {
+        if auto && self.in_flight.contains(&account_id) {
+            return false;
+        }
+        self.in_flight.insert(account_id);
+        true
+    }
+
+    /// 同步结束（成功、失败或提前返回都算）后释放占位。
+    fn finish(&mut self, account_id: u32) {
+        self.in_flight.remove(&account_id);
+    }
+
+    fn clear(&mut self) {
+        self.in_flight.clear();
+    }
+}
+
 /// 协调单文件夹静默同步的去重、短冷却与脏标记绕过。
 #[derive(Default)]
 struct FolderSyncCoordinator {
@@ -1292,6 +1323,8 @@ struct BackgroundTasks {
     tokens: SharedTokenCache,
     cache: Arc<tokio::sync::Mutex<Option<CacheStore>>>,
     sync_coord: Arc<std::sync::Mutex<FolderSyncCoordinator>>,
+    /// 账号级同步防重入（审计第 6 项）：定时轮询与实时推送可能同时到达。
+    account_syncs: Arc<std::sync::Mutex<AccountSyncDedupe>>,
     data_dir: PathBuf,
     evt_tx: EventSender,
 }
@@ -1304,6 +1337,7 @@ impl BackgroundTasks {
             tokens,
             cache: Arc::new(tokio::sync::Mutex::new(None)),
             sync_coord: Arc::new(std::sync::Mutex::new(FolderSyncCoordinator::default())),
+            account_syncs: Arc::new(std::sync::Mutex::new(AccountSyncDedupe::default())),
             data_dir,
             evt_tx,
         }
@@ -1324,6 +1358,9 @@ impl BackgroundTasks {
     fn clear_sync_coord(&self) {
         if let Ok(mut coord) = self.sync_coord.lock() {
             coord.clear();
+        }
+        if let Ok(mut dedupe) = self.account_syncs.lock() {
+            dedupe.clear();
         }
     }
 
@@ -1384,11 +1421,30 @@ impl BackgroundTasks {
         let Some(job) = BackgroundJob::from_request(req) else {
             return false;
         };
+        // 账号级防重入：自动同步（定时轮询 / 推送）在同一账号已有任务时合并掉。
+        let account_sync = match &job {
+            BackgroundJob::SyncAccount {
+                account_id,
+                user_initiated,
+            } => Some((*account_id, !*user_initiated)),
+            _ => None,
+        };
+        if let Some((account_id, auto)) = account_sync {
+            let begun = self
+                .account_syncs
+                .lock()
+                .map(|mut dedupe| dedupe.try_begin(account_id, auto))
+                .unwrap_or(true);
+            if !begun {
+                return true;
+            }
+        }
         let gate = Arc::clone(&self.gate);
         let backfill = Arc::clone(&self.backfill);
         let tokens = self.tokens.clone();
         let bg_cache = Arc::clone(&self.cache);
         let sync_coord = Arc::clone(&self.sync_coord);
+        let account_syncs = Arc::clone(&self.account_syncs);
         let data_dir = self.data_dir.clone();
         let evt_tx = self.evt_tx.clone();
         tokio::spawn(async move {
@@ -1404,6 +1460,11 @@ impl BackgroundTasks {
                 &evt_tx,
             )
             .await;
+            if let Some((account_id, _)) = account_sync {
+                if let Ok(mut dedupe) = account_syncs.lock() {
+                    dedupe.finish(account_id);
+                }
+            }
         });
         true
     }
@@ -5714,6 +5775,17 @@ async fn sync_folder_inner(
         .ok()
         .and_then(|list| list.into_iter().find(|f| f.id == folder_id).map(|f| f.name))
         .unwrap_or_else(|| folder_path.to_string());
+    // 历史下载窗口（审计第 6 项）：自动同步（启动、定时轮询、推送、后台索引）
+    // 只按账号的 `download_window_days` 拉取邮件头，`0` 表示全部历史。用户显式
+    // 同步与主动查看更早邮件不传下限，因此既有缓存与旧信分页都不受影响。
+    let window_days = if user_initiated {
+        0
+    } else {
+        account.download_window_days
+    };
+    let window_today = chrono::Utc::now().date_naive();
+    let imap_window = crate::download_window::imap_since(window_days, window_today);
+    let graph_window = crate::download_window::graph_since(window_days, window_today);
     let sync_res: Result<(), String> = match account.auth_backend {
         AuthBackend::MicrosoftGraphOAuth2 => {
             let token = match ensure_graph_token(tokens, account).await {
@@ -5740,7 +5812,7 @@ async fn sync_folder_inner(
             let token_for_headers = token.clone();
             let fp = folder_path.to_string();
             let fetched = tokio::task::spawn_blocking(move || {
-                graph_client::fetch_folder_headers(&token_for_headers, &fp)
+                graph_client::fetch_folder_headers(&token_for_headers, &fp, graph_window.as_deref())
             })
             .await
             .unwrap_or_else(|e| Err(format!("Graph 拉取邮件头任务异常: {e}")));
@@ -5808,6 +5880,7 @@ async fn sync_folder_inner(
                             &sec.imap_password,
                             folder_path,
                             Some((cached_validity, &cached_uids)),
+                            imap_window.as_deref(),
                         ),
                     )
                     .await
@@ -6178,10 +6251,24 @@ struct BackfillIndexState {
     abandoned: std::collections::HashSet<u32>,
     /// 上一批处理的文件夹：候选轮转的起点，避免大文件夹饿死其他账号。
     last_folder: Option<u32>,
+    /// 已到历史下载窗口下限（审计第 6 项）的文件夹：本次会话不再向更早分页。
+    /// 账号窗口天数变化后由 [`BackfillIndexState::sync_window_days`] 清空。
+    window_hold: std::collections::HashSet<u32>,
+    /// 生成 `window_hold` 时的账号窗口天数快照，用于识别「用户改大了窗口」。
+    window_days: Vec<(u32, u32)>,
     uid_snapshots: HashMap<u32, Option<(u32, Vec<u32>)>>,
 }
 
 impl BackfillIndexState {
+    /// 账号的历史下载窗口（天数）变化后，清空「已到窗口下限」的标记，让被停下的
+    /// 文件夹重新进入后台索引；扩大窗口因此不必重启客户端即可续跑。
+    fn sync_window_days(&mut self, days: Vec<(u32, u32)>) {
+        if self.window_days != days {
+            self.window_days = days;
+            self.window_hold.clear();
+        }
+    }
+
     /// 登记一次批次失败；连续失败达 [`BACKFILL_HISTORY_TRIES`] 时放弃该文件夹
     /// 本次会话（游标保留），返回是否刚刚被放弃。
     fn record_failure(&mut self, folder_id: u32) -> bool {
@@ -6216,6 +6303,7 @@ fn select_backfill_target(
         .iter()
         .filter(|(_, account_id, _)| allowed.contains(account_id))
         .filter(|(fid, _, _)| !state.abandoned.contains(fid))
+        .filter(|(fid, _, _)| !state.window_hold.contains(fid))
         .map(|(fid, _, _)| *fid)
         .collect();
     match state.last_folder {
@@ -6226,6 +6314,27 @@ fn select_backfill_target(
             .or_else(|| in_scope.first().copied()),
         None => in_scope.first().copied(),
     }
+}
+
+/// 历史下载窗口（审计第 6 项）：该文件夹是否已经走到账号窗口的下限。
+///
+/// `download_window_days == 0`（全部历史）永不停止；否则以「该文件夹最老的
+/// 缓存邮件」与窗口下限比较：已经缓存了比下限更早的邮件，就说明后台自动缓存
+/// 已经越过边界，不必再向更早分页。没有缓存邮件时不下结论（交给正常同步）。
+fn window_stops_older_paging(
+    cache: &CacheStore,
+    account: &AccountConfig,
+    folder_id: u32,
+    today: chrono::NaiveDate,
+) -> bool {
+    let days = account.download_window_days;
+    if days == 0 {
+        return false;
+    }
+    let Some(oldest) = cache.folder_oldest_received_ts(folder_id).ok().flatten() else {
+        return false;
+    };
+    !crate::download_window::within(days, oldest, today)
 }
 
 /// 任务四：后台历史索引批次。每批只处理一个收件箱文件夹的
@@ -6246,6 +6355,13 @@ async fn backfill_history_batch_inner(
         .filter(|a| a.enabled)
         .map(|a| a.id)
         .collect();
+    // 账号窗口天数变化（用户改大 / 改小历史下载范围）时重新评估窗口下限。
+    state.sync_window_days(
+        accounts
+            .iter()
+            .map(|a| (a.id, a.download_window_days))
+            .collect(),
+    );
     let folders = cache.list_backfill_folders().unwrap_or_default();
     let candidates: Vec<_> = folders
         .iter()
@@ -6309,16 +6425,42 @@ async fn backfill_history_batch_inner(
         return;
     }
 
+    // 历史下载窗口（审计第 6 项）：该文件夹已缓存邮件比窗口下限还早时，后台
+    // 不再向更早历史分页。游标保持不动，扩大窗口或用户主动查看更早邮件时照常继续。
+    let folder_account =
+        folders
+            .iter()
+            .find(|(id, _, _, _)| *id == fid)
+            .and_then(|(_, account_id, _, _)| {
+                accounts.iter().find(|a| a.id == *account_id && a.enabled)
+            });
+    let window_hold = folder_account.is_some_and(|account| {
+        window_stops_older_paging(cache, account, fid, chrono::Utc::now().date_naive())
+    });
+    if window_hold {
+        state.window_hold.insert(fid);
+    }
+
     // 一次请求在同一 IMAP 会话内批量补一批正文（最多 10 封），落盘成功后由界面续排下一批。
-    let has_older = cache
-        .folder_remote_cursor(fid)
-        .ok()
-        .flatten()
-        .is_some_and(|(_, _, more, _, _, _)| more);
+    // 已到窗口下限时把「还有更早历史」当作已完成，转为补齐窗口内缓存的正文。
+    let has_older = !window_hold
+        && cache
+            .folder_remote_cursor(fid)
+            .ok()
+            .flatten()
+            .is_some_and(|(_, _, more, _, _, _)| more);
     let missing = if has_older {
         Vec::new()
     } else {
-        cache.list_unindexed_messages(fid, 10).unwrap_or_default()
+        let body_since = folder_account.and_then(|account| {
+            crate::download_window::floor_timestamp(
+                account.download_window_days,
+                chrono::Utc::now().date_naive(),
+            )
+        });
+        cache
+            .list_unindexed_messages(fid, 10, body_since)
+            .unwrap_or_default()
     };
     if !missing.is_empty() {
         let Some((_, account_id, path, _)) = folders.iter().find(|(id, _, _, _)| *id == fid) else {
@@ -6470,6 +6612,26 @@ async fn backfill_history_batch_inner(
             fetched_count: stored_count,
             body_only: true,
             has_more_remote: select_backfill_target(&remaining, &allowed, state).is_some(),
+        });
+        return;
+    }
+
+    if window_hold {
+        // 已到历史下载窗口下限：本轮不请求更早历史，游标保持不动（界面仍可显式
+        // 加载更早邮件，扩大窗口后下一轮自动续跑）。这里排除当前文件夹，避免
+        // 后台在一批批空转。
+        let remaining: Vec<_> = cache
+            .list_backfill_folders()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(id, account, path, _)| (id, account, path))
+            .collect();
+        let _ = evt_tx.send(WorkerEvent::BackfillHistoryBatchDone {
+            folder_id: fid,
+            fetched_count: 0,
+            body_only: false,
+            has_more_remote: select_backfill_target(&remaining, &allowed, state)
+                .is_some_and(|next| next != fid),
         });
         return;
     }
@@ -7176,6 +7338,58 @@ mod tests {
         assert!(super::needs_target_credential_check(&edited, &[old]));
     }
     use super::*;
+
+    /// 审计第 6 项：定时轮询与实时推送同时到达时，同一账号只排一次同步；
+    /// 用户手动同步不合并。
+    #[test]
+    fn account_sync_dedupe_merges_concurrent_auto_sync() {
+        let mut dedupe = AccountSyncDedupe::default();
+        // 定时轮询先到，占位成功。
+        assert!(dedupe.try_begin(7, true));
+        // 推送紧接着到达：合并到已经排队的同步，不再重复排队。
+        assert!(!dedupe.try_begin(7, true));
+        // 其他账号互不影响。
+        assert!(dedupe.try_begin(8, true));
+        // 用户手动同步即使在同一账号也不被吞掉。
+        assert!(dedupe.try_begin(7, false));
+        // 同步结束释放占位后，下一次自动同步照常放行。
+        dedupe.finish(7);
+        dedupe.finish(8);
+        assert!(dedupe.try_begin(7, true));
+        dedupe.clear();
+        assert!(dedupe.try_begin(7, true));
+    }
+
+    /// 审计第 6 项：到窗口下限的文件夹退出后台候选；账号窗口天数变化后
+    /// （用户在界面改大范围）重新回到候选，不必重启客户端。
+    #[test]
+    fn backfill_window_hold_follows_account_window_days() {
+        let mut state = BackfillIndexState::default();
+        state.sync_window_days(vec![(1, 30)]);
+        state.window_hold.insert(11);
+        let candidates = [(11, 1, "INBOX".to_string()), (12, 1, "Archive".to_string())];
+        let allowed: std::collections::HashSet<u32> = [1].into_iter().collect();
+        assert_eq!(
+            select_backfill_target(&candidates, &allowed, &state),
+            Some(12)
+        );
+
+        // 窗口天数没变：保持停下。
+        state.sync_window_days(vec![(1, 30)]);
+        assert_eq!(
+            select_backfill_target(&candidates, &allowed, &state),
+            Some(12)
+        );
+
+        // 用户把窗口改大（30 → 365）：清空停下的标记，11 重新进入轮转。
+        state.sync_window_days(vec![(1, 365)]);
+        assert!(state.window_hold.is_empty());
+        state.last_folder = None;
+        assert_eq!(
+            select_backfill_target(&candidates, &allowed, &state),
+            Some(11)
+        );
+    }
 
     #[cfg(windows)]
     #[test]

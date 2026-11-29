@@ -9,6 +9,7 @@ pub mod cache;
 pub mod config;
 pub mod contacts_io;
 pub mod demo;
+pub mod download_window;
 pub mod filter_plan;
 pub mod graph_client;
 pub mod imap_client;

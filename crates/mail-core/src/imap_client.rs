@@ -399,16 +399,18 @@ pub async fn fetch_folder_headers(
     folder_path: &str,
 ) -> Result<(u32, Vec<CachedHeaderInput>, Vec<u32>), String> {
     let (uid_validity, headers, live_uids, _) =
-        fetch_folder_headers_with_flags(account, password, folder_path).await?;
+        fetch_folder_headers_with_flags(account, password, folder_path, None).await?;
     Ok((uid_validity, headers, live_uids))
 }
 
 /// Fetch folder UIDVALIDITY, newest `MAX_INITIAL_FETCH` headers, full live UID list,
 /// and lightweight `UID SEARCH FLAGGED` / `UID SEARCH UNSEEN` snapshots.
+/// `since` 为 `SINCE` 搜索的日期下限（历史下载窗口，审计第 6 项），`None` = 全部历史。
 pub async fn fetch_folder_headers_with_flags(
     account: &AccountConfig,
     password: &str,
     folder_path: &str,
+    since: Option<&str>,
 ) -> Result<
     (
         u32,
@@ -418,14 +420,20 @@ pub async fn fetch_folder_headers_with_flags(
     ),
     String,
 > {
-    fetch_folder_headers_incremental(account, password, folder_path, None).await
+    fetch_folder_headers_incremental(account, password, folder_path, None, since).await
 }
 
+/// `since` 为 IMAP `SINCE <日期>` 的时间下限（历史下载窗口，审计第 6 项）：
+/// 只拉取下限当天的邮件头，`None` 表示不限（全部历史）。
+///
+/// 注意：`live_uids` 始终是全量 UID 列表（用于缓存对账，窗口外的老邮件不会被
+/// 当成服务器已删除），窗口只收窄本次要拉取邮件头的 UID 集合。
 pub(crate) async fn fetch_folder_headers_incremental(
     account: &AccountConfig,
     password: &str,
     folder_path: &str,
     cached: Option<(u32, &HashSet<u32>)>,
+    since: Option<&str>,
 ) -> Result<
     (
         u32,
@@ -471,7 +479,25 @@ pub(crate) async fn fetch_folder_headers_incremental(
         _ => None,
     };
 
-    let target_uids = select_sync_uids(&live_uids, uid_validity, cached, flag_snapshot.is_some());
+    // 历史下载窗口：`SINCE` 只用来收窄本次拉取的邮件头，`live_uids` 保持全量。
+    // 搜索失败时退回不减窗口（宁可多拉，不因窗口丢同步）。
+    let window_uids = match since {
+        Some(date) => {
+            match tokio::time::timeout(IO_TIMEOUT, session.uid_search(&format!("SINCE {date}")))
+                .await
+            {
+                Ok(Ok(found)) => Some(found),
+                _ => None,
+            }
+        }
+        None => None,
+    };
+
+    let mut target_uids =
+        select_sync_uids(&live_uids, uid_validity, cached, flag_snapshot.is_some());
+    if let Some(ref window) = window_uids {
+        target_uids.retain(|uid| window.contains(uid));
+    }
     let headers = fetch_headers_for_uids(&mut session, &target_uids).await?;
     let _ = session.logout().await;
 
