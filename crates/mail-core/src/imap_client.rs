@@ -15,6 +15,7 @@ use tokio::net::TcpStream;
 
 use crate::cache::{CachedAttachmentInput, CachedHeaderInput, RemoteFolder};
 use crate::config::{AccountConfig, SecurityMode};
+use crate::receipt::ReceiptRequest;
 use crate::{FetchedMessageBody, AUTO_CACHE_ATTACHMENT_MAX_BYTES};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(20);
@@ -1110,9 +1111,14 @@ fn decode_binary_section(raw: &[u8], mime_type: &str, transfer_encoding: &str) -
         .unwrap_or_else(|| raw.to_vec())
 }
 
-fn parse_header_metadata(header_bytes: &[u8]) -> (Option<String>, bool, Option<String>) {
+/// 只拉分段正文时额外请求的信头字段：一键退订、发件人校验结论与已读回执请求。
+const PARTIAL_FETCH_HEADER_FIELDS: &str = "BODY.PEEK[HEADER.FIELDS (LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST AUTHENTICATION-RESULTS DISPOSITION-NOTIFICATION-TO RETURN-PATH ORIGINAL-RECIPIENT)]";
+
+fn parse_header_metadata(
+    header_bytes: &[u8],
+) -> (Option<String>, bool, Option<String>, Option<ReceiptRequest>) {
     if header_bytes.is_empty() {
-        return (None, false, None);
+        return (None, false, None, None);
     }
     let mut msg_bytes = Vec::with_capacity(header_bytes.len() + 4);
     msg_bytes.extend_from_slice(header_bytes);
@@ -1120,7 +1126,7 @@ fn parse_header_metadata(header_bytes: &[u8]) -> (Option<String>, bool, Option<S
         msg_bytes.extend_from_slice(b"\r\n\r\n");
     }
     let Some(parsed) = MessageParser::default().parse(&msg_bytes) else {
-        return (None, false, None);
+        return (None, false, None, None);
     };
     let unsubscribe_url =
         raw_header_value(parsed.header_raw("List-Unsubscribe").unwrap_or_default())
@@ -1139,7 +1145,13 @@ fn parse_header_metadata(header_bytes: &[u8]) -> (Option<String>, bool, Option<S
     )
     .map(str::to_string)
     .filter(|v| !v.is_empty());
-    (unsubscribe_url, unsubscribe_one_click, auth_results)
+    let receipt = crate::receipt::detect(&parsed);
+    (
+        unsubscribe_url,
+        unsubscribe_one_click,
+        auth_results,
+        receipt,
+    )
 }
 
 /// Parse complete RFC 822 message bytes into [`FetchedMessageBody`], caching all
@@ -1197,6 +1209,7 @@ pub(crate) fn parse_rfc822_message(bytes: &[u8]) -> Result<FetchedMessageBody, S
     )
     .map(str::to_string)
     .filter(|v| !v.is_empty());
+    let receipt = crate::receipt::detect(&parsed);
 
     Ok(FetchedMessageBody {
         body_text,
@@ -1205,6 +1218,7 @@ pub(crate) fn parse_rfc822_message(bytes: &[u8]) -> Result<FetchedMessageBody, S
         unsubscribe_url,
         unsubscribe_one_click,
         auth_results,
+        receipt,
     })
 }
 
@@ -1277,10 +1291,7 @@ pub async fn fetch_message_body(
                     body_and_att_items.push(format!("BODY.PEEK[{s}]"));
                 }
             }
-            let mut items_with_headers = vec![
-                "BODY.PEEK[HEADER.FIELDS (LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST AUTHENTICATION-RESULTS)]"
-                    .to_string(),
-            ];
+            let mut items_with_headers = vec![PARTIAL_FETCH_HEADER_FIELDS.to_string()];
             items_with_headers.extend(body_and_att_items.iter().cloned());
 
             let fetch_has_any_body = |fetches: &[async_imap::types::Fetch]| -> bool {
@@ -1399,7 +1410,7 @@ pub async fn fetch_message_body(
                         });
                     }
 
-                    let (unsubscribe_url, unsubscribe_one_click, auth_results) =
+                    let (unsubscribe_url, unsubscribe_one_click, auth_results, receipt) =
                         parse_header_metadata(header_bytes);
                     let _ = tokio::time::timeout(IO_TIMEOUT, session.logout()).await;
                     return Ok(FetchedMessageBody {
@@ -1409,6 +1420,7 @@ pub async fn fetch_message_body(
                         unsubscribe_url,
                         unsubscribe_one_click,
                         auth_results,
+                        receipt,
                     });
                 }
             }

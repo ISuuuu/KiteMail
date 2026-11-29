@@ -171,6 +171,12 @@ pub struct ThreadMessage {
     pub uid: u32,
     #[serde(default)]
     pub folder_path: String,
+    /// 已读回执请求（结构化信头解析结果；旧缓存为 `None`）。
+    #[serde(default)]
+    pub receipt: Option<crate::receipt::ReceiptRequest>,
+    /// 该邮件的回执处理结果（已发 / 已拒绝 / 待投递）。
+    #[serde(default)]
+    pub receipt_answer: Option<crate::receipt::ReceiptAnswer>,
 }
 
 /// Full message payload shown in the reading pane.
@@ -212,6 +218,13 @@ pub struct MessageDetail {
     /// 空表示缓存中没有该头（旧数据或服务商未写），UI 不显示验证徽标。
     #[serde(default)]
     pub auth_results: Option<String>,
+    /// 已读回执（RFC 8098）：从真实信头（`Disposition-Notification-To` /
+    /// `Return-Path` / `Original-Recipient`）结构化提取的请求；无该头时为 `None`。
+    #[serde(default)]
+    pub receipt: Option<crate::receipt::ReceiptRequest>,
+    /// 已读回执的处理结果（`None` 表示还没处理过）。按账号 + 稳定邮件标识持久化。
+    #[serde(default)]
+    pub receipt_answer: Option<crate::receipt::ReceiptAnswer>,
 }
 
 /// 一次完整正文抓取（IMAP `RFC822` / Graph 消息）解析出的载荷；
@@ -225,6 +238,8 @@ pub struct FetchedMessageBody {
     pub unsubscribe_one_click: bool,
     /// `Authentication-Results` 头原文（收件方网关写入的校验结论）。
     pub auth_results: Option<String>,
+    /// 已读回执请求（`Disposition-Notification-To` 等真实信头解析结果）。
+    pub receipt: Option<crate::receipt::ReceiptRequest>,
 }
 
 /// 用户手动维护的联系人（`user_contacts` 表行）；`id == 0` 表示待插入的新联系人。
@@ -1003,6 +1018,17 @@ pub enum MailRequest {
         /// 随目录切换一并导入的关联账号配置（来自目标目录上级配置库）。
         import_accounts: Vec<config::AccountConfig>,
     },
+    /// 已读回执（RFC 8098）：对一封邮件的回执请求给出答复。
+    ///
+    /// `send == false` 只记录「不发送」（此后不再询问）；`send == true` 构造 MDN
+    /// 并投递，服务端确认受理后才记为已发，失败留在「待投递」以便重试。
+    AnswerReadReceipt {
+        account_id: u32,
+        message_id: u32,
+        send: bool,
+        /// 由策略 `always` 自动触发（写进 MDN 的 `MDN-sent-automatically`）。
+        automatic: bool,
+    },
 }
 
 /// Events emitted from the mail worker back to the GPUI frontend.
@@ -1141,6 +1167,14 @@ pub enum WorkerEvent {
         account_id: u32,
         message_id: u32,
         message: String,
+    },
+    /// 已读回执的答复结果：`answer` 是落盘后的状态（失败留在 `Pending` 可重试，
+    /// 未落盘为 `None`），`result` 只在投递失败时带原因。
+    ReceiptAnswered {
+        account_id: u32,
+        message_id: u32,
+        answer: Option<receipt::ReceiptAnswer>,
+        result: Result<(), String>,
     },
     AttachmentSaved {
         path: std::path::PathBuf,

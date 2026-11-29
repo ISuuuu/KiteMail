@@ -614,7 +614,7 @@ pub fn fetch_message_body(
     };
 
     // F-7 一键退订：internetMessageHeaders 中查找退订相关头（名称大小写不敏感）。
-    let (unsubscribe_url, unsubscribe_one_click, auth_results) =
+    let (unsubscribe_url, unsubscribe_one_click, auth_results, receipt) =
         parse_graph_headers(&json["internetMessageHeaders"]);
 
     Ok(FetchedMessageBody {
@@ -624,10 +624,18 @@ pub fn fetch_message_body(
         unsubscribe_url,
         unsubscribe_one_click,
         auth_results,
+        receipt,
     })
 }
 
-fn parse_graph_headers(headers: &serde_json::Value) -> (Option<String>, bool, Option<String>) {
+fn parse_graph_headers(
+    headers: &serde_json::Value,
+) -> (
+    Option<String>,
+    bool,
+    Option<String>,
+    Option<crate::receipt::ReceiptRequest>,
+) {
     let header_value = |name: &str| -> Option<String> {
         headers
             .as_array()?
@@ -645,7 +653,19 @@ fn parse_graph_headers(headers: &serde_json::Value) -> (Option<String>, bool, Op
         .map(|v| crate::cache::is_one_click_post(&v))
         .unwrap_or(false);
     let auth_results = header_value("Authentication-Results").filter(|v| !v.is_empty());
-    (unsubscribe_url, unsubscribe_one_click, auth_results)
+    // 已读回执：Graph 只在 internetMessageHeaders 上暴露真实信头，解析入口与 IMAP 一致。
+    let receipt = crate::receipt::from_headers(
+        header_value("Disposition-Notification-To").as_deref(),
+        header_value("Return-Path").as_deref(),
+        header_value("Original-Recipient").as_deref(),
+        header_value("Message-ID").as_deref().unwrap_or_default(),
+    );
+    (
+        unsubscribe_url,
+        unsubscribe_one_click,
+        auth_results,
+        receipt,
+    )
 }
 
 /// On-demand download of a single Graph file attachment's raw bytes.
@@ -715,7 +735,7 @@ pub fn fetch_index_text(
     };
     let has_attachments = json["hasAttachments"].as_bool().unwrap_or(false);
     let full = if !has_attachments {
-        let (unsubscribe_url, unsubscribe_one_click, auth_results) =
+        let (unsubscribe_url, unsubscribe_one_click, auth_results, receipt) =
             parse_graph_headers(&json["internetMessageHeaders"]);
         Some(FetchedMessageBody {
             body_text: text.clone(),
@@ -724,6 +744,7 @@ pub fn fetch_index_text(
             unsubscribe_url,
             unsubscribe_one_click,
             auth_results,
+            receipt,
         })
     } else {
         None
@@ -950,6 +971,34 @@ pub fn send_message(
         Err(ureq::Error::Transport(t)) => {
             SendOutcome::Uncertain(format!("Graph 网络中断，发送结果待确认: {:?}", t.kind()))
         }
+    }
+}
+
+/// 发送一段已构造好的原始 MIME（RFC 8098 的 MDN 回执）。
+///
+/// Microsoft Graph 的 `sendMail` 支持直接用 MIME：请求体是 Base64 编码的整封 MIME，
+/// `Content-Type` 必须是 `text/plain`（见 Graph「发送 MIME 邮件」文档）。
+pub fn send_raw_mime(access_token: &str, mime: &[u8]) -> SendOutcome {
+    let body = base64::engine::general_purpose::STANDARD.encode(mime);
+    let url = format!("{GRAPH_BASE}/sendMail");
+    match graph_agent()
+        .post(&url)
+        .set("Authorization", &format!("Bearer {access_token}"))
+        .set("Content-Type", "text/plain")
+        .send_string(&body)
+    {
+        Ok(response) => graph_send_success(response),
+        Err(ureq::Error::Status(code, _)) => {
+            if code >= 500 {
+                SendOutcome::Uncertain(format!("Graph 回执发送结果待确认 (HTTP {code})"))
+            } else {
+                SendOutcome::Failed(format!("Graph 拒绝回执 (HTTP {code})"))
+            }
+        }
+        Err(ureq::Error::Transport(t)) => SendOutcome::Uncertain(format!(
+            "Graph 网络中断，回执发送结果待确认: {:?}",
+            t.kind()
+        )),
     }
 }
 

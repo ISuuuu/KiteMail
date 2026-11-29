@@ -423,6 +423,7 @@ impl AccountDb {
                     answered INTEGER NOT NULL DEFAULT 0,
                     forwarded INTEGER NOT NULL DEFAULT 0,
                     snoozed_until_ts INTEGER NOT NULL DEFAULT 0,
+                    receipt_request TEXT NOT NULL DEFAULT '',
                     UNIQUE(folder_id, uid)
                 );
 
@@ -432,6 +433,12 @@ impl AccountDb {
                     ON messages(message_id);
                 CREATE INDEX IF NOT EXISTS idx_messages_thread_subj
                     ON messages(thread_subject, date_ts DESC, uid DESC);
+
+                CREATE TABLE IF NOT EXISTS receipt_answers (
+                    message_key TEXT PRIMARY KEY,
+                    state TEXT NOT NULL DEFAULT '',
+                    at INTEGER NOT NULL DEFAULT 0
+                );
 
                 CREATE TABLE IF NOT EXISTS attachments (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -482,6 +489,7 @@ impl AccountDb {
             ("messages", "forwarded", "INTEGER NOT NULL DEFAULT 0"),
             ("messages", "snoozed_until_ts", "INTEGER NOT NULL DEFAULT 0"),
             ("messages", "thread_subject", "TEXT NOT NULL DEFAULT ''"),
+            ("messages", "receipt_request", "TEXT NOT NULL DEFAULT ''"),
             ("attachments", "storage_path", "TEXT NOT NULL DEFAULT ''"),
             ("attachments", "downloaded", "INTEGER NOT NULL DEFAULT 1"),
             ("attachments", "remote_part", "TEXT NOT NULL DEFAULT ''"),
@@ -2640,6 +2648,51 @@ impl AccountDb {
         Ok(out)
     }
 
+    /// 全部回执处理状态（键见 [`crate::receipt::answer_key`]）。表本身很小，一次读全。
+    pub(crate) fn receipt_answers(&self) -> HashMap<String, crate::receipt::ReceiptAnswer> {
+        let mut out: HashMap<String, crate::receipt::ReceiptAnswer> = HashMap::new();
+        let Ok(mut stmt) = self
+            .mail_conn
+            .prepare("SELECT message_key, state FROM receipt_answers")
+        else {
+            return out;
+        };
+        let Ok(rows) = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        }) else {
+            return out;
+        };
+        for (key, state) in rows.flatten() {
+            if let Some(state) = crate::receipt::ReceiptAnswer::parse(&state) {
+                out.insert(key, state);
+            }
+        }
+        out
+    }
+
+    /// 记录一封邮件的回执处理结果：账号由账号库本身限定，键是稳定的 RFC Message-ID。
+    pub(crate) fn set_receipt_answer(
+        &mut self,
+        key: &str,
+        state: crate::receipt::ReceiptAnswer,
+    ) -> Result<(), String> {
+        if key.trim().is_empty() {
+            return Err("缺少稳定邮件标识，无法记录回执状态".to_string());
+        }
+        self.mail_conn
+            .execute(
+                "
+                INSERT INTO receipt_answers (message_key, state, at) VALUES (?1, ?2, ?3)
+                ON CONFLICT(message_key) DO UPDATE SET
+                    state = excluded.state,
+                    at = excluded.at
+                ",
+                params![key, state.as_str(), chrono::Utc::now().timestamp()],
+            )
+            .map_err(|e| format!("保存回执处理状态失败: {e}"))?;
+        Ok(())
+    }
+
     pub(crate) fn get_message_detail_ordered(
         &self,
         local_msg_id: u32,
@@ -2651,7 +2704,8 @@ impl AccountDb {
                 "
                 SELECT m.id, m.folder_id, m.uid, m.message_id, m.sender, m.recipients,
                        m.subject, m.date_ts, m.date_display, m.body_loaded, m.flagged, f.path,
-                       m.list_unsubscribe, m.list_unsubscribe_post, m.auth_results, m.cc
+                       m.list_unsubscribe, m.list_unsubscribe_post, m.auth_results, m.cc,
+                       m.receipt_request
                 FROM messages m
                 JOIN folders f ON f.id = m.folder_id
                 WHERE m.id = ?1
@@ -2677,6 +2731,7 @@ impl AccountDb {
                         row.get::<_, i32>(13)? != 0,
                         (!auth_results.trim().is_empty()).then_some(auth_results),
                         row.get::<_, String>(15)?,
+                        row.get::<_, String>(16)?,
                     ))
                 },
             )
@@ -2700,6 +2755,7 @@ impl AccountDb {
             unsubscribe_one_click,
             auth_results,
             cc,
+            receipt_request,
         )) = row
         else {
             return Ok(None);
@@ -2718,6 +2774,12 @@ impl AccountDb {
             .unwrap_or_default();
         let ext_id = self.encode(local_id)?;
         let ext_folder_id = self.encode(local_folder_id)?;
+        let receipt = decode_receipt_request(&receipt_request);
+        let receipt_answer = receipt.as_ref().and_then(|r| {
+            self.receipt_answers()
+                .get(&crate::receipt::answer_key(&r.message_id, local_id))
+                .copied()
+        });
         let detail = MessageDetail {
             id: ext_id,
             account_id: self.account_id,
@@ -2739,6 +2801,8 @@ impl AccountDb {
             unsubscribe_url,
             unsubscribe_one_click,
             auth_results,
+            receipt,
+            receipt_answer,
         };
         Ok(Some((detail, uid, body_loaded)))
     }
@@ -2813,6 +2877,7 @@ impl AccountDb {
             preview: String,
             unread: bool,
             flagged: bool,
+            receipt_request: String,
         }
 
         let anchor_info: Option<(u32, String, String, String)> = if local_anchor_id != 0 {
@@ -2865,6 +2930,7 @@ impl AccountDb {
                 unread: row.get::<_, i32>(15)? != 0,
                 flagged: row.get::<_, i32>(16)? != 0,
                 cc: row.get(17)?,
+                receipt_request: row.get(18)?,
             })
         };
 
@@ -2884,7 +2950,7 @@ impl AccountDb {
                     SELECT m.id, m.folder_id, f.name, f.path, m.uid, m.message_id,
                            m.in_reply_to, m.references_header, m.sender, m.recipients,
                            m.subject, m.date_ts, m.date_display, m.body_loaded,
-                           m.preview, m.unread, m.flagged, m.cc
+                           m.preview, m.unread, m.flagged, m.cc, m.receipt_request
                     FROM messages m
                     JOIN folders f ON f.id = m.folder_id
                     WHERE m.id IN ({placeholders})
@@ -2923,7 +2989,7 @@ impl AccountDb {
                     SELECT m.id, m.folder_id, f.name, f.path, m.uid, m.message_id,
                            m.in_reply_to, m.references_header, m.sender, m.recipients,
                            m.subject, m.date_ts, m.date_display, m.body_loaded,
-                           m.preview, m.unread, m.flagged, m.cc
+                           m.preview, m.unread, m.flagged, m.cc, m.receipt_request
                     FROM messages m
                     JOIN folders f ON f.id = m.folder_id
                     WHERE m.thread_subject = ?1
@@ -2951,7 +3017,7 @@ impl AccountDb {
                         SELECT m.id, m.folder_id, f.name, f.path, m.uid, m.message_id,
                                m.in_reply_to, m.references_header, m.sender, m.recipients,
                                m.subject, m.date_ts, m.date_display, m.body_loaded,
-                               m.preview, m.unread, m.flagged, m.cc
+                               m.preview, m.unread, m.flagged, m.cc, m.receipt_request
                         FROM messages m
                         JOIN folders f ON f.id = m.folder_id
                         WHERE m.id = ?1 AND m.thread_subject = ?2
@@ -3061,6 +3127,7 @@ impl AccountDb {
             .map(|r| r.id)
             .collect();
         let bodies_map = self.load_content_bodies_map(&body_ids)?;
+        let receipt_answers = self.receipt_answers();
 
         let mut out = Vec::with_capacity(deduped.len());
         for row in deduped {
@@ -3073,6 +3140,12 @@ impl AccountDb {
                 (row.preview, None)
             };
             let attachments = self.list_attachments(row.id).unwrap_or_default();
+            let receipt = decode_receipt_request(&row.receipt_request);
+            let receipt_answer = receipt.as_ref().and_then(|r| {
+                receipt_answers
+                    .get(&crate::receipt::answer_key(&r.message_id, row.id))
+                    .copied()
+            });
             out.push(ThreadMessage {
                 id: self.encode(row.id)?,
                 rfc_message_id: row.rfc_message_id,
@@ -3090,6 +3163,8 @@ impl AccountDb {
                 attachments,
                 uid: row.uid,
                 folder_path: row.folder_path,
+                receipt,
+                receipt_answer,
             });
         }
         Ok(out)
@@ -3146,6 +3221,7 @@ impl AccountDb {
         unsubscribe_url: Option<&str>,
         unsubscribe_one_click: bool,
         auth_results: Option<&str>,
+        receipt: Option<&crate::receipt::ReceiptRequest>,
     ) -> Result<(), String> {
         // Step 1: commit body into lazy content.db first so mail.db never flags body_loaded=1 before body is durable.
         {
@@ -3179,6 +3255,7 @@ impl AccountDb {
             unsubscribe_url,
             unsubscribe_one_click,
             auth_results,
+            receipt,
         ) {
             Ok(old_paths) => {
                 delete_attachment_files(self.attachments_dir.as_deref(), &old_paths);
@@ -3207,6 +3284,7 @@ impl AccountDb {
             unsubscribe_url,
             unsubscribe_one_click,
             auth_results,
+            receipt,
         ) {
             Ok(old_paths) => {
                 delete_attachment_files(self.attachments_dir.as_deref(), &old_paths);
@@ -4499,6 +4577,15 @@ fn c_from(c: Connection) -> Connection {
     c
 }
 
+/// 缓存里的回执请求（空串表示该邮件没有请求，旧数据缺失该列时同样为空）。
+fn decode_receipt_request(raw: &str) -> Option<crate::receipt::ReceiptRequest> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    serde_json::from_str(trimmed).ok()
+}
+
 pub(crate) struct CopiedMessagePayload {
     message_id: String,
     in_reply_to: String,
@@ -4602,10 +4689,15 @@ fn store_body_step2(
     unsubscribe_url: Option<&str>,
     unsubscribe_one_click: bool,
     auth_results: Option<&str>,
+    receipt: Option<&crate::receipt::ReceiptRequest>,
 ) -> Result<Vec<String>, String> {
     let tx = mail_conn
         .transaction()
         .map_err(|e| format!("开启正文缓存事务失败: {e}"))?;
+
+    let receipt_json = receipt
+        .and_then(|r| serde_json::to_string(r).ok())
+        .unwrap_or_default();
 
     tx.execute(
         "
@@ -4616,7 +4708,8 @@ fn store_body_step2(
             has_attachment = CASE WHEN ?2 > 0 THEN 1 ELSE has_attachment END,
             list_unsubscribe = ?4,
             list_unsubscribe_post = ?5,
-            auth_results = ?6
+            auth_results = ?6,
+            receipt_request = ?7
         WHERE id = ?3
         ",
         params![
@@ -4626,6 +4719,7 @@ fn store_body_step2(
             unsubscribe_url.unwrap_or_default(),
             unsubscribe_one_click as i64,
             auth_results.unwrap_or_default(),
+            receipt_json,
         ],
     )
     .map_err(|e| format!("保存邮件正文索引失败: {e}"))?;

@@ -313,6 +313,53 @@ pub async fn send_message_with_raw(
     }
 }
 
+/// 发送一段已构造好的原始 MIME（RFC 8098 的 MDN 回执）。
+///
+/// 信封的收发件人单独给出（回执的 `To` 是请求回执的地址，信封发件人是本人身份），
+/// 信体与信头一字不改地交给服务器，避免被复用为普通发信模板。
+pub async fn send_raw_message(
+    account: &AccountConfig,
+    password: &str,
+    from_addr: &str,
+    to_addr: &str,
+    raw: &[u8],
+) -> SendOutcome {
+    let from: lettre::Address = match from_addr.trim().parse() {
+        Ok(addr) => addr,
+        Err(e) => return SendOutcome::Failed(format!("回执发件人地址无效: {e}")),
+    };
+    let mut rcpts: Vec<lettre::Address> = Vec::new();
+    for part in to_addr.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let addr: lettre::Address = match part.parse() {
+            Ok(addr) => addr,
+            Err(e) => return SendOutcome::Failed(format!("回执收件人地址无效 ({part}): {e}")),
+        };
+        rcpts.push(addr);
+    }
+    let envelope = match lettre::address::Envelope::new(Some(from), rcpts) {
+        Ok(envelope) => envelope,
+        Err(e) => return SendOutcome::Failed(format!("回执信封无效: {e}")),
+    };
+    let transport = match build_transport(account, password) {
+        Ok(t) => t,
+        Err(e) => return SendOutcome::Failed(e),
+    };
+    match transport.send_raw(&envelope, raw).await {
+        Ok(_) => SendOutcome::Accepted,
+        Err(e) => {
+            if e.is_transient() || e.is_timeout() || e.is_client() {
+                SendOutcome::Uncertain(format!("回执发送结果待确认（传输未收到最终回执）: {e}"))
+            } else {
+                SendOutcome::Failed(format!("SMTP 拒绝回执: {e}"))
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

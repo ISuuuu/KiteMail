@@ -3022,6 +3022,7 @@ fn store_message_body_persists_unsubscribe_headers() {
             Some("https://lists.example.com/unsub"),
             true,
             None,
+            None,
         )
         .unwrap();
     let (detail, _, _) = store.get_message_detail(msg_id).unwrap().unwrap();
@@ -5005,6 +5006,7 @@ fn store_message_body_auto_recovers_corrupted_fts_index() {
             None,
             false,
             None,
+            None,
         )
         .unwrap();
     cache
@@ -5015,6 +5017,7 @@ fn store_message_body_auto_recovers_corrupted_fts_index() {
             &[],
             None,
             false,
+            None,
             None,
         )
         .unwrap();
@@ -5052,6 +5055,7 @@ fn store_message_body_auto_recovers_corrupted_fts_index() {
             )],
             None,
             false,
+            None,
             None,
         )
         .unwrap();
@@ -5095,5 +5099,80 @@ fn store_message_body_auto_recovers_corrupted_fts_index() {
     });
 
     drop(cache);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn receipt_request_and_answer_survive_restart_without_being_marked_sent() {
+    use crate::receipt::{ReceiptAnswer, ReceiptRequest};
+
+    let dir = temp_cache_dir("receipt-answer");
+    let msg_id;
+    {
+        let mut store = CacheStore::open_for_data_dir(&dir).unwrap();
+        store.sync_folders(1, &[folder("收件箱", "INBOX")]).unwrap();
+        let inbox_id = store.find_inbox_folder(1).unwrap().unwrap().0;
+        store
+            .commit_folder_headers(1, inbox_id, 1, &[sample_header(1, "需要回执")], None)
+            .unwrap();
+        msg_id = store.list_messages_page(inbox_id, "", 0, 10).unwrap().items[0].id;
+        let request = ReceiptRequest {
+            to: "alice@example.com".to_string(),
+            matches_return_path: true,
+            original_recipient: "rfc822;bob@example.com".to_string(),
+            message_id: "msg-1@example.com".to_string(),
+        };
+        store
+            .store_message_body_with_html(
+                msg_id,
+                "正文",
+                None,
+                &[],
+                None,
+                false,
+                None,
+                Some(&request),
+            )
+            .unwrap();
+
+        let (detail, _, _) = store.get_message_detail(msg_id).unwrap().unwrap();
+        assert_eq!(detail.receipt.as_ref(), Some(&request));
+        assert_eq!(detail.receipt_answer, None, "还没处理过时不应有答复状态");
+        assert_eq!(
+            detail
+                .thread_messages
+                .iter()
+                .find(|m| m.id == msg_id)
+                .and_then(|m| m.receipt.clone()),
+            Some(request.clone()),
+            "会话卡片同样要暴露结构化回执请求"
+        );
+
+        // 投递失败时只落「待投递」：既不是成功也不能被当成没处理过。
+        store
+            .set_receipt_answer(msg_id, "msg-1@example.com", ReceiptAnswer::Pending)
+            .unwrap();
+        let (detail, _, _) = store.get_message_detail(msg_id).unwrap().unwrap();
+        assert_eq!(detail.receipt_answer, Some(ReceiptAnswer::Pending));
+    }
+
+    // 重新打开（模拟重启）：状态仍在，「待投递」不会被当成已发。
+    {
+        let mut store = CacheStore::open_for_data_dir_existing(&dir).unwrap();
+        let (detail, _, _) = store.get_message_detail(msg_id).unwrap().unwrap();
+        assert_eq!(detail.receipt_answer, Some(ReceiptAnswer::Pending));
+        assert_ne!(detail.receipt_answer, Some(ReceiptAnswer::Sent));
+
+        // 拒绝后同样持久化，重复打开都不再询问。
+        store
+            .set_receipt_answer(msg_id, "msg-1@example.com", ReceiptAnswer::Refused)
+            .unwrap();
+    }
+    {
+        let store = CacheStore::open_for_data_dir_existing(&dir).unwrap();
+        let (detail, _, _) = store.get_message_detail(msg_id).unwrap().unwrap();
+        assert_eq!(detail.receipt_answer, Some(ReceiptAnswer::Refused));
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
 }

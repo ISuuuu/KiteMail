@@ -39,6 +39,7 @@ use kitemail_mail_core::demo::{
     DemoStore, DEMO_ARCHIVE_ID, DEMO_DRAFTS_ID, DEMO_INBOX_ID, DEMO_SENT_ID,
 };
 use kitemail_mail_core::markup::ComposeFormat;
+use kitemail_mail_core::receipt::ReceiptAnswer;
 use kitemail_mail_core::secrets;
 use kitemail_mail_core::signature;
 use kitemail_mail_core::worker::MailWorkerHandle;
@@ -350,6 +351,47 @@ impl Render for BelowDrag {
 impl Render for ComposeSplitDrag {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
+    }
+}
+
+/// 回执卡片的显示状态（原生阅读器、WebView 卡片与独立阅读窗共用同一判定）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ReceiptCardState {
+    /// 显示「发送回执 / 不发送」。
+    pub(crate) ask: bool,
+    /// 上次投递未确认，显示「重试发送 / 不发送」。
+    pub(crate) retry: bool,
+}
+
+impl ReceiptCardState {
+    /// 卡片是否要出现在阅读器里。
+    pub(crate) fn visible(self) -> bool {
+        self.ask || self.retry
+    }
+}
+
+/// 把回执判定映射成卡片状态（纯函数：`receipt_card` 只负责取事实与派发）。
+///
+/// `Pending` 表示上次投递未确认：此时只给「重试 / 不发送」，不再自动重发；
+/// 垃圾邮件、已发出与本人发信的邮件连重试入口都不给。
+fn receipt_card_state(
+    action: kitemail_mail_core::receipt::ReceiptAction,
+    answer: Option<kitemail_mail_core::receipt::ReceiptAnswer>,
+    facts: kitemail_mail_core::receipt::ReceiptFacts,
+    card_visible: bool,
+) -> ReceiptCardState {
+    use kitemail_mail_core::receipt::{ReceiptAction, ReceiptAnswer, ReceiptPolicy};
+    let retry = action == ReceiptAction::Suppress
+        && answer == Some(ReceiptAnswer::Pending)
+        && !facts.outgoing
+        && !facts.junk
+        && !facts.from_self
+        && !facts.keyless
+        && facts.policy != ReceiptPolicy::Never
+        && card_visible;
+    ReceiptCardState {
+        ask: action.shows_card() && card_visible,
+        retry,
     }
 }
 
@@ -1182,6 +1224,9 @@ pub(crate) struct HylkiApp {
     gallery_preview_pending: Option<u32>,
     /// F-7 退订横幅待确认的邮件 ID（横幅内二次确认；切换邮件时清除）。
     pub(crate) pending_unsubscribe: Option<u32>,
+    /// 已读回执正在投递的邮件（账号 + 消息 ID）：
+    /// 界面重复渲染时不再重复派发，直到 worker 回执到达。
+    pub(crate) receipt_inflight: HashSet<(u32, u32)>,
     /// 后台自动刷新到期时刻（`None` 表示待重算；demo 模式不轮询）。
     auto_sync_deadline: Option<Instant>,
     /// Windows 系统托盘句柄（退出时显式销毁图标避免残留）。
@@ -1746,6 +1791,7 @@ impl HylkiApp {
                 contacts_query: String::new(),
                 gallery_preview_pending: None,
                 pending_unsubscribe: None,
+                receipt_inflight: HashSet::new(),
                 auto_sync_deadline: None,
                 tray,
                 window_handle,
@@ -2064,6 +2110,7 @@ impl HylkiApp {
             contacts_query: String::new(),
             gallery_preview_pending: None,
             pending_unsubscribe: None,
+            receipt_inflight: HashSet::new(),
             auto_sync_deadline: None,
             tray,
             window_handle,
@@ -2808,6 +2855,49 @@ impl HylkiApp {
                             self.pending_row_action = Some((msg_id, action));
                         }
                     }
+                }
+                WorkerEvent::ReceiptAnswered {
+                    account_id,
+                    message_id,
+                    answer,
+                    result,
+                } => {
+                    self.receipt_inflight.remove(&(account_id, message_id));
+                    if let Some(state) = answer {
+                        // 回执卡片按新的处理状态重绘：会话卡片与单封详情同步。
+                        if let Some(detail) = self.selected_message.as_mut().filter(|d| {
+                            d.id == message_id
+                                || d.thread_messages.iter().any(|m| m.id == message_id)
+                        }) {
+                            if detail.id == message_id {
+                                detail.receipt_answer = Some(state);
+                            }
+                            for tm in detail.thread_messages.iter_mut() {
+                                if tm.id == message_id {
+                                    tm.receipt_answer = Some(state);
+                                }
+                            }
+                            self.selected_detail_rev = self.selected_detail_rev.wrapping_add(1);
+                        }
+                    }
+                    match result {
+                        Ok(()) if answer == Some(ReceiptAnswer::Sent) => self.push_toast(
+                            "read-receipt",
+                            ToastKind::Success,
+                            "已读回执已发送",
+                            None,
+                            cx,
+                        ),
+                        Ok(()) => {}
+                        Err(message) => self.push_toast(
+                            "read-receipt",
+                            ToastKind::Error,
+                            format!("已读回执未发出：{message}"),
+                            None,
+                            cx,
+                        ),
+                    }
+                    cx.notify();
                 }
                 WorkerEvent::RawMessageFetched { message_id, bytes } => {
                     // B-2：.eml 原始字节已取回，弹系统保存对话框写出「主题.eml」。
@@ -5292,9 +5382,11 @@ impl HylkiApp {
                     cx.notify();
                 }
             }
-            WebViewAction::CardMdn { msg_id, send: _ } => {
+            WebViewAction::CardMdn { msg_id, send } => {
+                // WebView 卡片的「发送回执 / 不发送」与原生卡片走同一入口。
                 if find_tm(msg_id).is_some() {
-                    cx.notify();
+                    let account_id = detail.account_id;
+                    self.answer_read_receipt(account_id, msg_id, send, false, cx);
                 }
             }
             WebViewAction::ScrollAnchor { .. } => {}
@@ -5690,6 +5782,8 @@ impl HylkiApp {
             unsubscribe_url: None,
             unsubscribe_one_click: false,
             auth_results: None,
+            receipt: None,
+            receipt_answer: None,
         };
         self.selected_message_is_placeholder = true;
         self.selected_message = Some(placeholder);
@@ -11454,6 +11548,139 @@ impl HylkiApp {
 
     // ---- F-7 一键退订 ----
 
+    // ---- 已读回执（RFC 8098）：三个阅读入口的统一处理 ----
+
+    /// 账号的全部发信身份（主地址 + 别名）；判定与发信都按此比对。
+    pub(crate) fn account_identities(&self, account_id: u32) -> Vec<String> {
+        self.accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .map(kitemail_mail_core::receipt::account_identities)
+            .unwrap_or_default()
+    }
+
+    /// 主窗当前详情里某封邮件的回执处理状态：外层 `None` 表示这封邮件不在当前详情中。
+    ///
+    /// 独立阅读窗没有自己的 worker 通道，靠它把 worker 写回的状态同步到本地卡片。
+    pub(crate) fn receipt_answer_for(
+        &self,
+        message_id: u32,
+    ) -> Option<Option<kitemail_mail_core::receipt::ReceiptAnswer>> {
+        let detail = self.selected_message.as_ref()?;
+        if detail.id == message_id {
+            return Some(detail.receipt_answer);
+        }
+        detail
+            .thread_messages
+            .iter()
+            .find(|m| m.id == message_id)
+            .map(|m| m.receipt_answer)
+    }
+
+    /// 查验一封邮件的回执请求：卡片是否显示，以及是否需要自动发送。
+    ///
+    /// 原生阅读器卡片、WebView 会话卡片与独立阅读窗都调用这里，保证三处
+    /// 的显示与自动发送判定完全一致；`card_visible` 表示该卡片此刻真的在屏幕上
+    /// （折叠卡片、隐藏的阅读器传 `false`）。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn receipt_card(
+        &mut self,
+        account_id: u32,
+        message_id: u32,
+        request: Option<&kitemail_mail_core::receipt::ReceiptRequest>,
+        answer: Option<kitemail_mail_core::receipt::ReceiptAnswer>,
+        folder_path: &str,
+        sender: &str,
+        to: &str,
+        cc: &str,
+        card_visible: bool,
+    ) -> ReceiptCardState {
+        use kitemail_mail_core::receipt::{self, ReceiptAction};
+        let Some(request) = request else {
+            return ReceiptCardState::default();
+        };
+        // 正在投递时先不画卡片，等 worker 回执到达后按新的处理状态重绘。
+        if self.receipt_inflight.contains(&(account_id, message_id)) {
+            return ReceiptCardState::default();
+        }
+        let policy = receipt::ReceiptPolicy::parse(&self.prefs.read_receipt_policy);
+        let identities = self.account_identities(account_id);
+        let (outgoing, junk) = receipt::folder_flags(folder_path);
+        let (sender_addr, _) = split_sender(sender);
+        let facts = receipt::ReceiptFacts {
+            policy,
+            answered: answer.is_some(),
+            outgoing,
+            junk,
+            from_self: identities
+                .iter()
+                .any(|own| own.eq_ignore_ascii_case(sender_addr.trim())),
+            card_visible,
+            self_addressed: receipt::contains_identity(&format!("{to}, {cc}"), &identities),
+            keyless: request.message_id.trim().is_empty(),
+        };
+        let action = receipt::decide(Some(request), facts);
+        if action == ReceiptAction::AutoSend {
+            self.dispatch_read_receipt(account_id, message_id);
+            return ReceiptCardState::default();
+        }
+        receipt_card_state(action, answer, facts, card_visible)
+    }
+
+    /// 派发一次自动回执投递（策略 `always` 且四个前提齐备时），并记为在途。
+    fn dispatch_read_receipt(&mut self, account_id: u32, message_id: u32) {
+        if !self.receipt_inflight.insert((account_id, message_id)) {
+            return;
+        }
+        if let Some(ref w) = self.worker {
+            w.send(MailRequest::AnswerReadReceipt {
+                account_id,
+                message_id,
+                send: true,
+                automatic: true,
+            });
+        } else {
+            self.receipt_inflight.remove(&(account_id, message_id));
+        }
+    }
+
+    /// 回执卡片上的「发送回执 / 不发送 / 重试」点击入口。
+    pub(crate) fn answer_read_receipt(
+        &mut self,
+        account_id: u32,
+        message_id: u32,
+        send: bool,
+        automatic: bool,
+        cx: &mut Context<Self>,
+    ) {
+        // 先记为在途：卡片立刻消失，重复渲染与连点都不会重复派发。
+        if !self.receipt_inflight.insert((account_id, message_id)) {
+            return;
+        }
+        if let Some(ref w) = self.worker {
+            w.send(MailRequest::AnswerReadReceipt {
+                account_id,
+                message_id,
+                send,
+                automatic,
+            });
+        } else {
+            self.receipt_inflight.remove(&(account_id, message_id));
+            // 没有 worker 时「不发送」也要就地生效，避免卡片反复出现。
+            if !send {
+                if let Some(detail) = self
+                    .selected_message
+                    .as_mut()
+                    .filter(|d| d.id == message_id)
+                {
+                    detail.receipt_answer =
+                        Some(kitemail_mail_core::receipt::ReceiptAnswer::Refused);
+                }
+            }
+        }
+        cx.notify();
+    }
+
     /// 退订横幅「退订」按钮：进入卡内二次确认（对齐原版 confirm 流程）。
     #[allow(dead_code)]
     pub(crate) fn request_unsubscribe(&mut self, message_id: u32, cx: &mut Context<Self>) {
@@ -15329,6 +15556,8 @@ pub(crate) fn build_thread_card_detail(
         } else {
             None
         },
+        receipt: tm.receipt.clone(),
+        receipt_answer: tm.receipt_answer,
     }
 }
 
@@ -16197,6 +16426,8 @@ mod tests {
             attachments: Vec::new(),
             uid: id,
             folder_path: "INBOX".to_string(),
+            receipt: None,
+            receipt_answer: None,
         };
         let detail = MessageDetail {
             id: 2,
@@ -16225,6 +16456,8 @@ mod tests {
             unsubscribe_url: None,
             unsubscribe_one_click: false,
             auth_results: None,
+            receipt: None,
+            receipt_answer: None,
         };
 
         let folded_all = compute_default_collapsed_cards(&detail, true, "all_but_newest");
@@ -16581,6 +16814,8 @@ mod tests {
             unsubscribe_url: None,
             unsubscribe_one_click: false,
             auth_results: None,
+            receipt: None,
+            receipt_answer: None,
         };
         let bytes = compose_demo_eml(&detail);
         let text = String::from_utf8(bytes).unwrap();
@@ -16748,6 +16983,8 @@ mod tests {
                 attachments: Vec::new(),
                 uid,
                 folder_path: folder_path.to_string(),
+                receipt: None,
+                receipt_answer: None,
             }
         };
         let detail = MessageDetail {
@@ -16778,6 +17015,8 @@ mod tests {
             unsubscribe_url: None,
             unsubscribe_one_click: false,
             auth_results: None,
+            receipt: None,
+            receipt_answer: None,
         };
         let targets = collect_same_folder_unread_thread_targets(&detail);
         assert_eq!(
@@ -16830,6 +17069,8 @@ mod tests {
             attachments: Vec::new(),
             uid: id,
             folder_path: "INBOX".to_string(),
+            receipt: None,
+            receipt_answer: None,
         };
         let items = vec![mk_summary(100, 1), mk_summary(200, 3), mk_summary(300, 1)];
         let selected_old_card = MessageDetail {
@@ -16853,6 +17094,8 @@ mod tests {
             unsubscribe_url: None,
             unsubscribe_one_click: false,
             auth_results: None,
+            receipt: None,
+            receipt_answer: None,
         };
         let selected_direct = MessageDetail {
             id: 300,
@@ -17158,5 +17401,78 @@ mod tests {
             "Work",
             None,
         ));
+    }
+
+    fn mdn_facts() -> kitemail_mail_core::receipt::ReceiptFacts {
+        kitemail_mail_core::receipt::ReceiptFacts {
+            policy: kitemail_mail_core::receipt::ReceiptPolicy::Always,
+            card_visible: true,
+            self_addressed: true,
+            ..Default::default()
+        }
+    }
+
+    /// 卡片状态映射：询问 / 重试 / 不显示三种结果互斥。
+    #[test]
+    fn receipt_card_state_maps_ask_retry_and_suppress() {
+        use kitemail_mail_core::receipt::{ReceiptAction, ReceiptAnswer};
+        let state = receipt_card_state(ReceiptAction::Ask, None, mdn_facts(), true);
+        assert!(state.ask && !state.retry && state.visible());
+
+        // 折叠卡片和隐藏的阅读器不显示任何回执 UI。
+        let state = receipt_card_state(ReceiptAction::Ask, None, mdn_facts(), false);
+        assert!(!state.visible());
+
+        // 上次投递未确认：只给重试，不再自动重发。
+        let state = receipt_card_state(
+            ReceiptAction::Suppress,
+            Some(ReceiptAnswer::Pending),
+            mdn_facts(),
+            true,
+        );
+        assert!(!state.ask && state.retry && state.visible());
+
+        // 已发 / 已拒绝：卡片彻底消失。
+        for answer in [ReceiptAnswer::Sent, ReceiptAnswer::Refused] {
+            let state =
+                receipt_card_state(ReceiptAction::Suppress, Some(answer), mdn_facts(), true);
+            assert!(!state.visible(), "{answer:?} 之后不应再询问");
+        }
+    }
+
+    /// 垃圾邮件、已发出、本人发信与缺稳定 ID 的邮件不给重试入口。
+    #[test]
+    fn receipt_card_state_never_offers_retry_for_untrusted_sources() {
+        use kitemail_mail_core::receipt::ReceiptAnswer;
+        for facts in [
+            kitemail_mail_core::receipt::ReceiptFacts {
+                junk: true,
+                ..mdn_facts()
+            },
+            kitemail_mail_core::receipt::ReceiptFacts {
+                outgoing: true,
+                ..mdn_facts()
+            },
+            kitemail_mail_core::receipt::ReceiptFacts {
+                from_self: true,
+                ..mdn_facts()
+            },
+            kitemail_mail_core::receipt::ReceiptFacts {
+                keyless: true,
+                ..mdn_facts()
+            },
+            kitemail_mail_core::receipt::ReceiptFacts {
+                policy: kitemail_mail_core::receipt::ReceiptPolicy::Never,
+                ..mdn_facts()
+            },
+        ] {
+            let state = receipt_card_state(
+                kitemail_mail_core::receipt::ReceiptAction::Suppress,
+                Some(ReceiptAnswer::Pending),
+                facts,
+                true,
+            );
+            assert!(!state.visible(), "{facts:?} 不应出现重试卡片");
+        }
     }
 }

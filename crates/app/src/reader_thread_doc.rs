@@ -17,7 +17,7 @@ use kitemail_mail_core::imap_client::{plain_text_to_html, strip_remote_images_fo
 use kitemail_mail_core::verify::{check_sender_summary, SenderTrust};
 use kitemail_mail_core::{MessageDetail, ThreadMessage};
 
-use crate::app::split_sender;
+use crate::app::{split_sender, ReceiptCardState};
 use crate::theme::{self, css_hex_color, HylkiPalette};
 use crate::ui::avatar::avatar_badge_spec;
 use crate::ui::reader::{first_snippet_line, format_raw_source, recipient_list};
@@ -34,6 +34,8 @@ pub(crate) struct ThreadCardRenderInput<'a> {
     pub eml_exporting: bool,
     pub auth_results: Option<&'a str>,
     pub unsubscribe_url: Option<&'a str>,
+    /// 已读回执卡片状态（与原生阅读器同一判定，见 `HylkiApp::receipt_card`）。
+    pub receipt_card: ReceiptCardState,
 }
 
 pub(crate) struct ThreadDocContext<'a> {
@@ -49,7 +51,6 @@ pub(crate) struct ThreadDocContext<'a> {
     pub always_show_recipients: bool,
     pub card_attachments: bool,
     pub demo_mode: bool,
-    pub read_receipt_policy: &'a str,
     pub initial_anchor: Option<(u32, i32)>,
 }
 
@@ -326,8 +327,6 @@ pub(crate) fn build_thread_document(ctx: &ThreadDocContext<'_>) -> (Vec<u8>, boo
             .attachments
             .iter()
             .any(|a| a.filename.to_ascii_lowercase().ends_with(".ics"));
-        let has_mdn_header = ctx.read_receipt_policy != "never"
-            && kitemail_mail_core::receipt::detect_raw(tm.body_text.as_bytes()).is_some();
 
         let (body_html_block, blocked_images) = if card.show_raw_source {
             let raw = format_raw_source(
@@ -491,11 +490,24 @@ pub(crate) fn build_thread_document(ctx: &ThreadDocContext<'_>) -> (Vec<u8>, boo
             );
         }
 
-        if has_mdn_header {
+        if card.receipt_card.visible() && !card.is_collapsed {
+            let title = if card.receipt_card.retry {
+                "已读回执尚未送达（可重试）"
+            } else {
+                "发件人请求已读回执（RFC 8098）"
+            };
+            let send_label = if card.receipt_card.retry {
+                "重试发送"
+            } else {
+                "发送回执"
+            };
             let _ = write!(
                 cards_html,
-                "<div class=\"km-banner\"><span>发件人请求已读回执（RFC 8098）</span><div class=\"km-btn-group\"><button type=\"button\" class=\"km-btn\" data-action=\"mdn\" data-decision=\"send\" data-msg-id=\"{}\">发送回执</button><button type=\"button\" class=\"km-btn ghost\" data-action=\"mdn\" data-decision=\"ignore\" data-msg-id=\"{}\">忽略</button></div></div>",
-                tm.id, tm.id
+                "<div class=\"km-banner\"><span>{}</span><div class=\"km-btn-group\"><button type=\"button\" class=\"km-btn\" data-action=\"mdn\" data-decision=\"send\" data-msg-id=\"{}\">{}</button><button type=\"button\" class=\"km-btn ghost\" data-action=\"mdn\" data-decision=\"ignore\" data-msg-id=\"{}\">不发送</button></div></div>",
+                escape_html(title),
+                tm.id,
+                escape_html(send_label),
+                tm.id
             );
         }
 
@@ -628,6 +640,8 @@ mod tests {
             attachments: Vec::new(),
             uid: id,
             folder_path: "INBOX".to_string(),
+            receipt: None,
+            receipt_answer: None,
         }
     }
 
@@ -653,6 +667,8 @@ mod tests {
             unsubscribe_url: None,
             unsubscribe_one_click: false,
             auth_results: None,
+            receipt: None,
+            receipt_answer: None,
         }
     }
 
@@ -676,6 +692,7 @@ mod tests {
                 eml_exporting: false,
                 auth_results: None,
                 unsubscribe_url: None,
+                receipt_card: ReceiptCardState::default(),
             },
             ThreadCardRenderInput {
                 message: &msgs[1],
@@ -688,6 +705,7 @@ mod tests {
                 eml_exporting: false,
                 auth_results: None,
                 unsubscribe_url: None,
+                receipt_card: ReceiptCardState::default(),
             },
         ];
         let ctx = ThreadDocContext {
@@ -703,7 +721,6 @@ mod tests {
             always_show_recipients: false,
             card_attachments: true,
             demo_mode: false,
-            read_receipt_policy: "ask",
             initial_anchor: None,
         };
         let (bytes, any_remote) = build_thread_document(&ctx);
@@ -748,6 +765,7 @@ mod tests {
                 eml_exporting: false,
                 auth_results: None,
                 unsubscribe_url: None,
+                receipt_card: ReceiptCardState::default(),
             },
             ThreadCardRenderInput {
                 message: &msgs[1],
@@ -760,6 +778,7 @@ mod tests {
                 eml_exporting: false,
                 auth_results: None,
                 unsubscribe_url: None,
+                receipt_card: ReceiptCardState::default(),
             },
         ];
         let ctx = ThreadDocContext {
@@ -775,7 +794,6 @@ mod tests {
             always_show_recipients: false,
             card_attachments: true,
             demo_mode: false,
-            read_receipt_policy: "ask",
             initial_anchor: Some((2, 40)),
         };
         let (bytes, any_remote) = build_thread_document(&ctx);
@@ -818,6 +836,7 @@ mod tests {
                 eml_exporting: false,
                 auth_results: None,
                 unsubscribe_url: None,
+                receipt_card: ReceiptCardState::default(),
             },
             ThreadCardRenderInput {
                 message: &msgs[1],
@@ -830,6 +849,7 @@ mod tests {
                 eml_exporting: false,
                 auth_results: None,
                 unsubscribe_url: None,
+                receipt_card: ReceiptCardState::default(),
             },
         ];
         let ctx = ThreadDocContext {
@@ -845,7 +865,6 @@ mod tests {
             always_show_recipients: false,
             card_attachments: true,
             demo_mode: false,
-            read_receipt_policy: "ask",
             initial_anchor: None,
         };
         let (bytes, any_remote) = build_thread_document(&ctx);
@@ -880,6 +899,7 @@ mod tests {
             eml_exporting: false,
             auth_results: None,
             unsubscribe_url: None,
+            receipt_card: ReceiptCardState::default(),
         }];
         let palette = crate::theme::palette_for("system", false);
         let ctx = ThreadDocContext {
@@ -895,7 +915,6 @@ mod tests {
             always_show_recipients: false,
             card_attachments: true,
             demo_mode: false,
-            read_receipt_policy: "ask",
             initial_anchor: None,
         };
         let (bytes, any_remote) = build_thread_document(&ctx);
@@ -907,5 +926,80 @@ mod tests {
         assert!(doc.contains("&lt;table class=&quot;mail-wrap&quot;&gt;"));
         assert!(doc.contains("data:image/png;base64,AAA"));
         assert!(!doc.contains("tracker.example/open.png"));
+    }
+    fn render_receipt_card(card: ReceiptCardState, collapsed: bool) -> String {
+        let msgs = vec![sample_thread_msg(1, Some("<p>正文</p>"), "带请求")];
+        let detail = sample_detail(msgs.clone());
+        let palette = crate::theme::palette_for("system", false);
+        let inputs = vec![ThreadCardRenderInput {
+            message: &msgs[0],
+            is_current: true,
+            is_collapsed: collapsed,
+            show_raw_source: false,
+            block_remote: true,
+            card_dark: false,
+            card_pending: false,
+            eml_exporting: false,
+            auth_results: None,
+            unsubscribe_url: None,
+            receipt_card: card,
+        }];
+        let ctx = ThreadDocContext {
+            detail: &detail,
+            cards: &inputs,
+            palette: &palette,
+            app_dark_mode: false,
+            zoom_percent: 100,
+            ui_text_scale_percent: 100,
+            date_style: "relative",
+            clock_style: "24h",
+            show_remote_banner: true,
+            always_show_recipients: false,
+            card_attachments: true,
+            demo_mode: false,
+            initial_anchor: None,
+        };
+        let (bytes, _) = build_thread_document(&ctx);
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn receipt_banner_follows_the_shared_receipt_state() {
+        // ask：显示「发送回执 / 不发送」，并把决定回传宿主。
+        let doc = render_receipt_card(
+            ReceiptCardState {
+                ask: true,
+                retry: false,
+            },
+            false,
+        );
+        assert!(doc.contains("data-action=\"mdn\" data-decision=\"send\""));
+        assert!(doc.contains(">发送回执</button>"));
+        assert!(doc.contains(">不发送</button>"));
+
+        // retry：上次没送达，文案改成重试。
+        let doc = render_receipt_card(
+            ReceiptCardState {
+                ask: false,
+                retry: true,
+            },
+            false,
+        );
+        assert!(doc.contains("已读回执尚未送达（可重试）"));
+        assert!(doc.contains(">重试发送</button>"));
+
+        // 无请求 / 已处理（suppress）：完全没有卡片。
+        let doc = render_receipt_card(ReceiptCardState::default(), false);
+        assert!(!doc.contains("data-action=\"mdn\""));
+
+        // 折叠卡片不显示徽标，与原生阅读器一致。
+        let doc = render_receipt_card(
+            ReceiptCardState {
+                ask: true,
+                retry: false,
+            },
+            true,
+        );
+        assert!(!doc.contains("data-action=\"mdn\""));
     }
 }
