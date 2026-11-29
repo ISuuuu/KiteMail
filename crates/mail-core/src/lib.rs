@@ -30,6 +30,8 @@ pub mod signature;
 pub mod smtp_client;
 pub mod snooze;
 pub mod strip;
+#[cfg(windows)]
+mod sysdate;
 pub mod update;
 pub mod verify;
 pub mod worker;
@@ -1242,8 +1244,9 @@ pub enum WorkerEvent {
 
 /// Format a Unix timestamp for message list rows according to `date_style` and `clock_style`.
 ///
-/// When both styles are `"system"` and `fallback` is non-empty, preserves `fallback` verbatim so
-/// existing display formatting stays untouched.
+/// 显式设置只覆盖自己那一项；`"system"` 跟随系统（Windows 下读
+/// `GetDateFormatEx` / `GetTimeFormatEx` 的本地写法）。只有缺有效时间戳、
+/// 或系统格式读不出来时，才把 `fallback` 原样交回。
 pub fn format_message_date(
     date_ts: i64,
     fallback: &str,
@@ -1251,20 +1254,9 @@ pub fn format_message_date(
     clock_style: &str,
     now_ts: i64,
 ) -> String {
-    if date_style == "system" && clock_style == "system" && !fallback.is_empty() {
-        return fallback.to_string();
-    }
-    if date_ts <= 0 {
-        return fallback.to_string();
-    }
-    let Some(msg_dt) = chrono::DateTime::from_timestamp(date_ts, 0) else {
+    let Some((local_msg, local_now)) = local_pair(date_ts, now_ts) else {
         return fallback.to_string();
     };
-    let Some(now_dt) = chrono::DateTime::from_timestamp(now_ts, 0) else {
-        return fallback.to_string();
-    };
-    let local_msg = msg_dt.with_timezone(&chrono::Local);
-    let local_now = now_dt.with_timezone(&chrono::Local);
     if local_msg.date_naive() == local_now.date_naive() {
         return format_clock_part(&local_msg, clock_style);
     }
@@ -1282,9 +1274,7 @@ pub fn format_message_datetime(
     date_style: &str,
     clock_style: &str,
 ) -> String {
-    if date_style == "system" && clock_style == "system" && !fallback.is_empty() {
-        return fallback.to_string();
-    }
+    // 无有效时间戳：与列表行一致，把预格式化字符串原样交回。
     if date_ts <= 0 {
         return fallback.to_string();
     }
@@ -1297,16 +1287,143 @@ pub fn format_message_datetime(
     format!("{date_part} {time_part}")
 }
 
+/// 消息时间与「现在」的本地时间；时间戳缺失或超出范围时 `None`。
+fn local_pair(
+    date_ts: i64,
+    now_ts: i64,
+) -> Option<(
+    chrono::DateTime<chrono::Local>,
+    chrono::DateTime<chrono::Local>,
+)> {
+    // 无有效时间戳：只有这一种情况才该退回预格式化字符串。
+    if date_ts <= 0 {
+        return None;
+    }
+    let msg_dt = chrono::DateTime::from_timestamp(date_ts, 0)?;
+    let now_dt = chrono::DateTime::from_timestamp(now_ts, 0)?;
+    Some((
+        msg_dt.with_timezone(&chrono::Local),
+        now_dt.with_timezone(&chrono::Local),
+    ))
+}
+
 fn format_clock_part(dt: &chrono::DateTime<chrono::Local>, clock_style: &str) -> String {
     use chrono::Timelike;
     match clock_style {
+        // 显式制式写死英文 AM/PM：界面的其他时间标签也用同一写法。
         "12h" => {
             let (is_pm, hour12) = dt.hour12();
             let suffix = if is_pm { "PM" } else { "AM" };
             format!("{hour12}:{:02} {suffix}", dt.minute())
         }
-        _ => dt.format("%H:%M").to_string(),
+        "24h" => dt.format("%H:%M").to_string(),
+        // 跟随系统：12／24 小时与 AM/PM 写法都由桌面决定；读不出来退回 24 小时。
+        _ => system_clock(dt).unwrap_or_else(|| dt.format("%H:%M").to_string()),
     }
+}
+
+/// 日期字段的排列顺序。「跟随系统」时由系统短日期探测得出。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DateOrder {
+    MonthFirst,
+    DayFirst,
+    YearFirst,
+}
+
+/// 系统短日期的写法：字段顺序，以及日与月之间是否带点（德语 `25.12.2026`）。
+#[derive(Clone, Copy, Debug)]
+struct SystemDateStyle {
+    order: DateOrder,
+    day_dot: bool,
+}
+
+/// 从系统短日期里读字段顺序：25 日与 12 月不会互相混淆，谁先出现谁在前。
+/// 认不出的写法返回 `None`，让调用方退回固定数字格式。
+fn date_order_from_probe(probe: &str) -> Option<DateOrder> {
+    let day = probe.find("25");
+    let month = probe.find("12");
+    let year = probe.find("2026");
+    match (year, day, month) {
+        (Some(y), Some(d), Some(m)) if y < d && y < m => Some(DateOrder::YearFirst),
+        (_, Some(d), Some(m)) if d < m => Some(DateOrder::DayFirst),
+        (_, Some(_), Some(_)) => Some(DateOrder::MonthFirst),
+        _ => None,
+    }
+}
+
+/// 按系统顺序拼出日期部分；`year` 为空即「当年只写月日」。
+fn assemble_date(
+    style: SystemDateStyle,
+    month: u32,
+    month_name: &str,
+    day: u32,
+    year: Option<i32>,
+) -> String {
+    match (style.order, year) {
+        (DateOrder::YearFirst, Some(y)) => format!("{y}-{month:02}-{day:02}"),
+        (DateOrder::YearFirst, None) => format!("{month:02}-{day:02}"),
+        (DateOrder::MonthFirst, Some(y)) => format!("{month_name} {day}, {y}"),
+        (DateOrder::MonthFirst, None) => format!("{month_name} {day}"),
+        (DateOrder::DayFirst, Some(y)) if style.day_dot => format!("{day}. {month_name} {y}"),
+        (DateOrder::DayFirst, Some(y)) => format!("{day} {month_name} {y}"),
+        (DateOrder::DayFirst, None) if style.day_dot => format!("{day}. {month_name}"),
+        (DateOrder::DayFirst, None) => format!("{day} {month_name}"),
+    }
+}
+
+/// 「跟随系统」的日期部分；系统格式读不出来时 `None`。
+fn system_date_part(dt: &chrono::DateTime<chrono::Local>, with_year: bool) -> Option<String> {
+    use chrono::Datelike;
+    let style = system_date_style()?;
+    // 年首顺序（中日韩等）写数字月，用不上本地月份名。
+    let month_name = match style.order {
+        DateOrder::YearFirst => String::new(),
+        _ => system_month_name(dt.month())?,
+    };
+    Some(assemble_date(
+        style,
+        dt.month(),
+        &month_name,
+        dt.day(),
+        with_year.then_some(dt.year()),
+    ))
+}
+
+/// 系统日期 / 时钟的读取入口：非 Windows 平台没有可比对的设置，直接 `None`。
+#[cfg(windows)]
+fn system_date_style() -> Option<SystemDateStyle> {
+    sysdate::style()
+}
+
+#[cfg(not(windows))]
+fn system_date_style() -> Option<SystemDateStyle> {
+    None
+}
+
+#[cfg(windows)]
+fn system_month_name(month: u32) -> Option<String> {
+    sysdate::month_name(month)
+}
+
+#[cfg(not(windows))]
+fn system_month_name(_month: u32) -> Option<String> {
+    None
+}
+
+#[cfg(windows)]
+fn system_clock(dt: &chrono::DateTime<chrono::Local>) -> Option<String> {
+    sysdate::clock(dt)
+}
+
+#[cfg(not(windows))]
+fn system_clock(_dt: &chrono::DateTime<chrono::Local>) -> Option<String> {
+    None
+}
+
+/// 压掉系统格式里多余的空白（有些区域给月份补空格）与首尾空白。
+#[cfg(windows)]
+fn collapse_spaces(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn month_abbr(month: u32) -> &'static str {
@@ -1334,7 +1451,8 @@ fn format_month_day_part(dt: &chrono::DateTime<chrono::Local>, date_style: &str)
         "month_first" => format!("{} {d}", month_abbr(m)),
         "day_first" => format!("{d} {}", month_abbr(m)),
         "year_first" => format!("{m:02}-{d:02}"),
-        _ => format!("{m:02}-{d:02}"),
+        // 跟随系统：顺序取本机写法，年月日版式仍与本应用其他日期一致。
+        _ => system_date_part(dt, false).unwrap_or_else(|| format!("{m:02}-{d:02}")),
     }
 }
 
@@ -1347,7 +1465,7 @@ fn format_year_month_day_part(dt: &chrono::DateTime<chrono::Local>, date_style: 
         "month_first" => format!("{} {d}, {y}", month_abbr(m)),
         "day_first" => format!("{d} {} {y}", month_abbr(m)),
         "year_first" => format!("{y}-{m:02}-{d:02}"),
-        _ => format!("{y}-{m:02}-{d:02}"),
+        _ => system_date_part(dt, true).unwrap_or_else(|| format!("{y}-{m:02}-{d:02}")),
     }
 }
 
@@ -1533,10 +1651,10 @@ mod tests {
             .unwrap()
             .timestamp();
 
-        assert_eq!(
-            format_message_date(ts, "原始日期", "system", "system", now_next_year),
-            "原始日期"
-        );
+        // 有有效时间戳就按系统格式写，不再把预格式化字符串原样交回。
+        let system_date = format_message_date(ts, "原始日期", "system", "system", now_next_year);
+        assert_ne!(system_date, "原始日期");
+        assert!(system_date.contains("23"), "{system_date}");
         assert_eq!(
             format_message_date(ts, "fallback", "system", "12h", now_same_day),
             "5:40 PM"
@@ -1560,6 +1678,130 @@ mod tests {
         assert_eq!(
             format_message_datetime(ts, "fallback", "day_first", "12h"),
             "23 Aug 2025 5:40 PM"
+        );
+    }
+
+    /// 测试用本地时间（不受机器时区影响：`Local` 里取到的就是同一个钟点）。
+    fn local_at(y: i32, m: u32, d: u32, h: u32, min: u32) -> chrono::DateTime<chrono::Local> {
+        use chrono::TimeZone;
+        chrono::Local
+            .with_ymd_and_hms(y, m, d, h, min, 0)
+            .single()
+            .unwrap()
+    }
+
+    #[test]
+    fn date_order_reads_day_month_and_year_first_from_probe() {
+        // 系统短日期里谁先出现，谁就是本机放在前面的字段。
+        assert_eq!(
+            date_order_from_probe("12/25/2026"),
+            Some(DateOrder::MonthFirst)
+        );
+        assert_eq!(
+            date_order_from_probe("25.12.2026"),
+            Some(DateOrder::DayFirst)
+        );
+        assert_eq!(
+            date_order_from_probe("25/12/2026"),
+            Some(DateOrder::DayFirst)
+        );
+        assert_eq!(
+            date_order_from_probe("2026年12月25日"),
+            Some(DateOrder::YearFirst)
+        );
+        assert_eq!(
+            date_order_from_probe("2026-12-25"),
+            Some(DateOrder::YearFirst)
+        );
+        // 认不出的写法交给固定格式。
+        assert_eq!(date_order_from_probe(""), None);
+        assert_eq!(date_order_from_probe("25 Dec"), None);
+    }
+
+    #[test]
+    fn assembled_date_follows_the_detected_order() {
+        let month_first = SystemDateStyle {
+            order: DateOrder::MonthFirst,
+            day_dot: false,
+        };
+        let day_first = SystemDateStyle {
+            order: DateOrder::DayFirst,
+            day_dot: false,
+        };
+        let day_dot = SystemDateStyle {
+            order: DateOrder::DayFirst,
+            day_dot: true,
+        };
+        let year_first = SystemDateStyle {
+            order: DateOrder::YearFirst,
+            day_dot: false,
+        };
+        // 月 / 日 / 年。
+        assert_eq!(
+            assemble_date(month_first, 8, "Aug", 23, Some(2025)),
+            "Aug 23, 2025"
+        );
+        // 当年只写月日。
+        assert_eq!(assemble_date(month_first, 8, "Aug", 23, None), "Aug 23");
+        // 日 / 月 / 年，德语式日与月之间带点。
+        assert_eq!(
+            assemble_date(day_first, 8, "Aug", 23, Some(2025)),
+            "23 Aug 2025"
+        );
+        assert_eq!(assemble_date(day_dot, 8, "Aug", 23, None), "23. Aug");
+        // 年 / 月 / 日写数字。
+        assert_eq!(assemble_date(year_first, 8, "", 23, None), "08-23");
+        assert_eq!(
+            assemble_date(year_first, 8, "", 23, Some(2025)),
+            "2025-08-23"
+        );
+    }
+
+    #[test]
+    fn system_clock_follows_the_machine_dial() {
+        let dt = local_at(2025, 8, 23, 17, 40);
+        // 系统时钟：24 小时制写 17:40、12 小时制写 5:40 PM，两种都是「跟随系统」。
+        let system = format_clock_part(&dt, "system");
+        assert!(system.contains("40"), "{system}");
+        assert!(system.contains("17") || system.contains('5'), "{system}");
+        // 显式制式不受系统设置影响。
+        assert_eq!(format_clock_part(&dt, "24h"), "17:40");
+        assert_eq!(format_clock_part(&dt, "12h"), "5:40 PM");
+        // 无桌面 / 读取失败时不 panic，仍给出可读时间。
+        assert!(!format_clock_part(&dt, "system").is_empty());
+    }
+
+    #[test]
+    fn explicit_date_keeps_the_system_clock() {
+        let ts = local_at(2025, 8, 23, 17, 40).timestamp();
+        // 日期显式、时钟跟随系统：日期部分不被系统顺序改写，时钟仍按系统制式。
+        let mixed = format_message_datetime(ts, "fallback", "day_first", "system");
+        assert!(mixed.starts_with("23 Aug 2025 "), "{mixed}");
+        assert!(mixed.len() > "23 Aug 2025 ".len(), "{mixed}");
+        assert_eq!(
+            format_message_datetime(ts, "fallback", "day_first", "24h"),
+            "23 Aug 2025 17:40"
+        );
+        // 日期跟随系统、时钟显式，同一时间戳两条路径都可用。
+        let mixed_clock = format_message_datetime(ts, "fallback", "system", "12h");
+        assert!(mixed_clock.ends_with("5:40 PM"), "{mixed_clock}");
+        assert!(mixed_clock.contains("23"), "{mixed_clock}");
+    }
+
+    #[test]
+    fn missing_timestamp_falls_back_without_panicking() {
+        // 缺有效时间戳：静默退回预格式化字符串，列表 / 阅读 / 打印三处一致。
+        assert_eq!(
+            format_message_date(0, "原始日期", "system", "system", 1_770_000_000),
+            "原始日期"
+        );
+        assert_eq!(
+            format_message_datetime(0, "原始日期", "system", "system"),
+            "原始日期"
+        );
+        assert_eq!(
+            format_message_datetime(-1, "原始日期", "day_first", "12h"),
+            "原始日期"
         );
     }
 
