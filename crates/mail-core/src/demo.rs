@@ -954,6 +954,8 @@ impl DemoStore {
                     attachments: attachments.clone(),
                     uid: summary.uid,
                     folder_path: folder_path.clone(),
+                    receipt: None,
+                    receipt_answer: None,
                 },
                 ThreadMessage {
                     id: 90_001,
@@ -972,6 +974,8 @@ impl DemoStore {
                     attachments: Vec::new(),
                     uid: 90_001,
                     folder_path: folder_path.clone(),
+                    receipt: None,
+                    receipt_answer: None,
                 },
             ],
             3 => vec![
@@ -992,6 +996,8 @@ impl DemoStore {
                     attachments: attachments.clone(),
                     uid: summary.uid,
                     folder_path: folder_path.clone(),
+                    receipt: None,
+                    receipt_answer: None,
                 },
                 ThreadMessage {
                     id: 90_002,
@@ -1010,6 +1016,8 @@ impl DemoStore {
                     attachments: Vec::new(),
                     uid: 90_002,
                     folder_path: folder_path.clone(),
+                    receipt: None,
+                    receipt_answer: None,
                 },
             ],
             _ => Vec::new(),
@@ -1047,6 +1055,8 @@ impl DemoStore {
             unsubscribe_url,
             unsubscribe_one_click,
             auth_results: None,
+            receipt: None,
+            receipt_answer: None,
         })
     }
 }

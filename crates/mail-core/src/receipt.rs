@@ -2,6 +2,127 @@
 
 use serde::{Deserialize, Serialize};
 
+/// 回执策略（偏好 `read_receipt_policy`：`never` / `ask` / `always`）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReceiptPolicy {
+    /// 不问也不发：隐藏卡片并拦截任何发送动作。
+    Never,
+    /// 显示卡片，由用户选择「发送回执」或「不发送」。
+    #[default]
+    Ask,
+    /// 卡片显示时对满足 RFC 8098 条件的请求自动发送。
+    Always,
+}
+
+impl ReceiptPolicy {
+    /// 偏好里的字符串只认 `never` / `always`，其余（含空串与未知值）按 `ask`。
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "never" => Self::Never,
+            "always" => Self::Always,
+            _ => Self::Ask,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Never => "never",
+            Self::Ask => "ask",
+            Self::Always => "always",
+        }
+    }
+}
+
+/// 按「账号 + 稳定邮件标识」持久化的处理结果；只有服务端确认受理后才算 `Sent`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReceiptAnswer {
+    /// 已发起投递、尚未确认受理（重启后仍可重试，不会被当成已发）。
+    Pending,
+    Sent,
+    Refused,
+}
+
+impl ReceiptAnswer {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Sent => "sent",
+            Self::Refused => "refused",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "pending" => Some(Self::Pending),
+            "sent" => Some(Self::Sent),
+            "refused" => Some(Self::Refused),
+            _ => None,
+        }
+    }
+}
+
+/// 一张回执卡片该怎么处理。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReceiptAction {
+    /// 不显示卡片，并拦截任何发送动作。
+    Suppress,
+    /// 显示卡片，等用户选择发送或拒绝。
+    Ask,
+    /// 卡片已展示且满足自动发送的全部条件。
+    AutoSend,
+}
+
+impl ReceiptAction {
+    /// 卡片是否应出现在阅读器里（自动发送时不留卡片）。
+    pub fn shows_card(self) -> bool {
+        matches!(self, Self::Ask)
+    }
+}
+
+/// [`decide`] 的输入：全部由调用方按账号与邮件现查，便于单测覆盖各种组合。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ReceiptFacts {
+    pub policy: ReceiptPolicy,
+    /// 这封邮件已经回过、被拒绝，或正在投递。
+    pub answered: bool,
+    /// 位于已发送 / 草稿 / 模板文件夹，或正由发件箱投递。
+    pub outgoing: bool,
+    /// 垃圾邮件或废纸篓：回执等于告诉发件人地址有人在读。
+    pub junk: bool,
+    /// 发件人就是本账号身份之一（自己发出的邮件）。
+    pub from_self: bool,
+    /// 卡片此刻真实展示在屏幕上（折叠卡片、关闭的阅读器为 false）。
+    pub card_visible: bool,
+    /// 本人身份出现在 To / Cc（确实写给本人，而不是只在 Bcc 或邮件列表里）。
+    pub self_addressed: bool,
+    /// 缺少稳定的邮件标识（RFC Message-ID），无法可靠记录处理状态。
+    pub keyless: bool,
+}
+
+/// 统一判定：`never` 一律隐藏并拦截；`ask` 交给用户；`always` 只在卡片已显示、
+/// 回执地址与 `Return-Path` 一致、本人确实在 To/Cc 且从未处理过时自动发送。
+pub fn decide(request: Option<&ReceiptRequest>, facts: ReceiptFacts) -> ReceiptAction {
+    if request.is_none()
+        || facts.keyless
+        || facts.answered
+        || facts.outgoing
+        || facts.junk
+        || facts.from_self
+        || facts.policy == ReceiptPolicy::Never
+    {
+        return ReceiptAction::Suppress;
+    }
+    if facts.policy == ReceiptPolicy::Always
+        && facts.card_visible
+        && request.is_some_and(|r| r.matches_return_path)
+        && facts.self_addressed
+    {
+        return ReceiptAction::AutoSend;
+    }
+    ReceiptAction::Ask
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReceiptRequest {
     pub to: String,
@@ -60,14 +181,52 @@ fn addresses(value: &str) -> Vec<String> {
     out
 }
 
-pub fn detect(parsed: &mail_parser::Message) -> Option<ReceiptRequest> {
-    let to = addresses(&raw_header(parsed, "Disposition-Notification-To")?);
+/// 地址列表（`To` / `Cc` / `Disposition-Notification-To` 等头值）里的邮箱地址。
+pub fn address_list(value: &str) -> Vec<String> {
+    addresses(&unfold_header(value))
+}
+
+/// 地址列表里是否出现本账号的任一身份（大小写不敏感）。
+pub fn contains_identity(value: &str, identities: &[String]) -> bool {
+    addresses(&unfold_header(value))
+        .iter()
+        .any(|addr| identities.iter().any(|own| own.eq_ignore_ascii_case(addr)))
+}
+
+/// 账号的全部发信身份（主地址 + 别名），回执判定与发信都按同一份列表比对。
+pub fn account_identities(account: &crate::config::AccountConfig) -> Vec<String> {
+    let mut out = vec![account.email.trim().to_string()];
+    for alias in &account.aliases {
+        let addr = alias.email.trim();
+        if !addr.is_empty() && !out.iter().any(|own| own.eq_ignore_ascii_case(addr)) {
+            out.push(addr.to_string());
+        }
+    }
+    out
+}
+
+fn clean_message_id(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches('<')
+        .trim_end_matches('>')
+        .trim()
+        .to_string()
+}
+
+/// 从已经解开的信头值组装回执请求：IMAP 原始 MIME、IMAP `HEADER.FIELDS`
+/// 与 Graph `internetMessageHeaders` 都走这里，保证三方解析结果一致。
+pub fn from_headers(
+    notification_to: Option<&str>,
+    return_path: Option<&str>,
+    original_recipient: Option<&str>,
+    message_id: &str,
+) -> Option<ReceiptRequest> {
+    let to = addresses(&unfold_header(notification_to.unwrap_or_default()));
     if to.is_empty() {
         return None;
     }
-    let return_path = raw_header(parsed, "Return-Path")
-        .map(|v| addresses(&v))
-        .unwrap_or_default();
+    let return_path = addresses(&unfold_header(return_path.unwrap_or_default()));
+    // RFC 8098 (2.1)：回执地址只在「唯一且与 Return-Path 一致」时才可能是本人的。
     let matches_return_path = to.len() == 1
         && return_path
             .first()
@@ -75,9 +234,51 @@ pub fn detect(parsed: &mail_parser::Message) -> Option<ReceiptRequest> {
     Some(ReceiptRequest {
         to: to.join(", "),
         matches_return_path,
-        original_recipient: raw_header(parsed, "Original-Recipient").unwrap_or_default(),
-        message_id: parsed.message_id().unwrap_or_default().to_string(),
+        original_recipient: unfold_header(original_recipient.unwrap_or_default()),
+        message_id: clean_message_id(message_id),
     })
+}
+
+/// 回执处理状态的持久化键：优先 RFC Message-ID，缺失时退回本地邮件 ID。
+pub fn answer_key(rfc_message_id: &str, local_id: u32) -> String {
+    let clean = clean_message_id(rfc_message_id).to_ascii_lowercase();
+    if clean.is_empty() {
+        format!("local:{local_id}")
+    } else {
+        format!("mid:{clean}")
+    }
+}
+
+/// 文件夹角色：`(自己发出的, 垃圾或废纸篓)`。
+///
+/// 已发送 / 草稿 / 模板 / 发件箱不自动回执（那是我自己发出的信），
+/// 垃圾邮件与废纸篓同理：回执等于告诉对方地址有人在读。
+pub fn folder_flags(path: &str) -> (bool, bool) {
+    let upper = path.to_ascii_uppercase();
+    let outgoing = upper.contains("SENT")
+        || upper.contains("DRAFT")
+        || upper.contains("TEMPLATE")
+        || upper.contains("OUTBOX")
+        || upper.contains("已发送")
+        || upper.contains("草稿");
+    let junk = upper.contains("JUNK")
+        || upper.contains("SPAM")
+        || upper.contains("BULK")
+        || upper.contains("TRASH")
+        || upper.contains("DELETED")
+        || upper.contains("垃圾")
+        || upper.contains("已删除");
+    (outgoing, junk)
+}
+
+pub fn detect(parsed: &mail_parser::Message) -> Option<ReceiptRequest> {
+    let to = raw_header(parsed, "Disposition-Notification-To")?;
+    from_headers(
+        Some(&to),
+        raw_header(parsed, "Return-Path").as_deref(),
+        raw_header(parsed, "Original-Recipient").as_deref(),
+        parsed.message_id().unwrap_or_default(),
+    )
 }
 
 pub fn detect_raw(raw: &[u8]) -> Option<ReceiptRequest> {
@@ -186,7 +387,13 @@ pub fn report_fields(
     } else {
         "MDN-sent-manually"
     };
-    out.push_str(&format!("Disposition: manual-action/{mode}; displayed\r\n"));
+    // RFC 8098 (3.2.6)：自动发出写 `automatic-action`，用户点的写 `manual-action`。
+    let action = if automatic {
+        "automatic-action"
+    } else {
+        "manual-action"
+    };
+    out.push_str(&format!("Disposition: {action}/{mode}; displayed\r\n"));
     out
 }
 
@@ -254,5 +461,279 @@ mod tests {
         assert!(mdn.contains("message/disposition-notification"));
         assert!(mdn.contains("Original-Message-ID: <msg-1@example.org>"));
         assert!(mdn.contains("MDN-sent-manually; displayed"));
+    }
+
+    fn parse(raw: &str) -> mail_parser::Message<'_> {
+        MessageParser::default()
+            .parse(raw.as_bytes())
+            .expect("fixture parses")
+    }
+
+    fn request(to: &str) -> ReceiptRequest {
+        ReceiptRequest {
+            to: "ann@example.org".to_string(),
+            matches_return_path: to == "match",
+            original_recipient: String::new(),
+            message_id: "msg-1@example.org".to_string(),
+        }
+    }
+
+    fn always_facts() -> ReceiptFacts {
+        ReceiptFacts {
+            policy: ReceiptPolicy::Always,
+            answered: false,
+            outgoing: false,
+            junk: false,
+            from_self: false,
+            card_visible: true,
+            self_addressed: true,
+            keyless: false,
+        }
+    }
+
+    #[test]
+    fn detects_folded_real_world_header_and_unfolds_it() {
+        let parsed = parse(concat!(
+            "Return-Path: <bounces+42@lists.example.org>\r\n",
+            "Disposition-Notification-To: \"Ann\"\r\n",
+            "\t<ann@example.org>\r\n",
+            "Message-ID: <msg-1@example.org>\r\n",
+            "From: Ann <ann@example.org>\r\n",
+            "Subject: 周报\r\n\r\n正文\r\n"
+        ));
+        let req = detect(&parsed).expect("folded header still parses");
+        assert_eq!(req.to, "ann@example.org");
+        // 回执地址与 Return-Path 不同：不能自动发送（邮件经由列表转发）。
+        assert!(!req.matches_return_path);
+        assert_eq!(req.message_id, "msg-1@example.org");
+    }
+
+    #[test]
+    fn missing_or_malformed_receipt_headers_yield_none() {
+        let no_header = parse("From: Ann <ann@example.org>\r\nSubject: 无请求\r\n\r\n正文\r\n");
+        assert!(detect(&no_header).is_none());
+
+        let empty_value = parse("Disposition-Notification-To: \r\nSubject: 空值\r\n\r\n正文\r\n");
+        assert!(detect(&empty_value).is_none());
+
+        let garbage = parse("Disposition-Notification-To: 请回执\r\n\r\n正文\r\n");
+        assert!(detect(&garbage).is_none());
+
+        let two_addrs = parse(concat!(
+            "Return-Path: <ann@example.org>\r\n",
+            "Disposition-Notification-To: ann@example.org, bob@example.org\r\n",
+            "\r\n正文\r\n"
+        ));
+        let req = detect(&two_addrs).expect("两个地址仍能解析");
+        assert_eq!(req.to, "ann@example.org, bob@example.org");
+        assert!(
+            !req.matches_return_path,
+            "多个地址时不可能与 Return-Path 唯一匹配"
+        );
+    }
+
+    #[test]
+    fn header_only_fetch_yields_the_same_request_as_full_message() {
+        let headers = concat!(
+            "Return-Path: <ann@example.org>\r\n",
+            "Disposition-Notification-To: Ann <ann@example.org>\r\n",
+            "Message-ID: <msg-1@example.org>\r\n",
+            "Subject: 只有信头\r\n"
+        );
+        let full_raw = format!("{headers}\r\n正文\r\n");
+        let partial_raw = format!("{headers}\r\n\r\n");
+        let full = parse(&full_raw);
+        let partial = parse(&partial_raw);
+        assert_eq!(detect(&full), detect(&partial));
+        assert!(detect(&partial).is_some_and(|r| r.matches_return_path));
+    }
+
+    #[test]
+    fn graph_header_values_build_the_same_request() {
+        let from_graph = from_headers(
+            Some("Ann <ann@example.org>"),
+            Some("<ann@example.org>"),
+            Some("rfc822;ann@example.org"),
+            "<msg-1@example.org>",
+        )
+        .expect("Graph 头同样能解析");
+        let from_imap = detect(&parse(concat!(
+            "Return-Path: <ann@example.org>\r\n",
+            "Disposition-Notification-To: Ann <ann@example.org>\r\n",
+            "Original-Recipient: rfc822;ann@example.org\r\n",
+            "Message-ID: <msg-1@example.org>\r\n",
+            "\r\n正文\r\n"
+        )))
+        .expect("IMAP 头能解析");
+        assert_eq!(from_graph, from_imap);
+    }
+
+    #[test]
+    fn never_policy_hides_card_and_blocks_send() {
+        let req = request("match");
+        let action = decide(
+            Some(&req),
+            ReceiptFacts {
+                policy: ReceiptPolicy::Never,
+                ..always_facts()
+            },
+        );
+        assert_eq!(action, ReceiptAction::Suppress);
+        assert!(!action.shows_card());
+    }
+
+    #[test]
+    fn ask_policy_shows_card_even_when_everything_matches() {
+        let req = request("match");
+        let action = decide(
+            Some(&req),
+            ReceiptFacts {
+                policy: ReceiptPolicy::Ask,
+                ..always_facts()
+            },
+        );
+        assert_eq!(action, ReceiptAction::Ask);
+        assert!(action.shows_card());
+    }
+
+    #[test]
+    fn always_policy_sends_automatically_only_with_all_four_conditions() {
+        let req = request("match");
+        assert_eq!(decide(Some(&req), always_facts()), ReceiptAction::AutoSend);
+
+        // 条件一：卡片没有真正显示在屏幕上（折叠卡片 / 阅读器关闭）。
+        assert_eq!(
+            decide(
+                Some(&req),
+                ReceiptFacts {
+                    card_visible: false,
+                    ..always_facts()
+                }
+            ),
+            ReceiptAction::Ask
+        );
+        // 条件二：回执地址与 Return-Path 不一致。
+        assert_eq!(
+            decide(Some(&request("other")), always_facts()),
+            ReceiptAction::Ask
+        );
+        // 条件三：本人身份不在 To / Cc（只在 Bcc 或邮件列表里）。
+        assert_eq!(
+            decide(
+                Some(&req),
+                ReceiptFacts {
+                    self_addressed: false,
+                    ..always_facts()
+                }
+            ),
+            ReceiptAction::Ask
+        );
+        // 条件四：这封邮件已经处理过（已发 / 已拒绝 / 待投递）。
+        assert_eq!(
+            decide(
+                Some(&req),
+                ReceiptFacts {
+                    answered: true,
+                    ..always_facts()
+                }
+            ),
+            ReceiptAction::Suppress
+        );
+    }
+
+    #[test]
+    fn junk_outgoing_and_own_mail_never_get_a_receipt() {
+        let req = request("match");
+        for facts in [
+            ReceiptFacts {
+                junk: true,
+                ..always_facts()
+            },
+            ReceiptFacts {
+                outgoing: true,
+                ..always_facts()
+            },
+            ReceiptFacts {
+                from_self: true,
+                ..always_facts()
+            },
+            ReceiptFacts {
+                keyless: true,
+                ..always_facts()
+            },
+        ] {
+            assert_eq!(decide(Some(&req), facts), ReceiptAction::Suppress);
+        }
+        assert_eq!(decide(None, always_facts()), ReceiptAction::Suppress);
+    }
+
+    #[test]
+    fn repeated_open_stops_after_the_first_automatic_send() {
+        let req = request("match");
+        // 第一次打开：卡片已显示、四条件齐备 → 自动发送。
+        assert_eq!(decide(Some(&req), always_facts()), ReceiptAction::AutoSend);
+        // 发送前先落「待投递」，此后重复打开都不再自动发送。
+        assert_eq!(
+            decide(
+                Some(&req),
+                ReceiptFacts {
+                    answered: true,
+                    ..always_facts()
+                }
+            ),
+            ReceiptAction::Suppress
+        );
+    }
+
+    #[test]
+    fn identity_helpers_compare_addresses_case_insensitively() {
+        let identities = vec!["Bob@Example.com".to_string()];
+        assert!(contains_identity(
+            "bob@example.com, carol@example.com",
+            &identities
+        ));
+        assert!(contains_identity(
+            "Carol <carol@example.com>, BOB <bob@example.com>",
+            &identities
+        ));
+        assert!(!contains_identity("carol@example.com", &identities));
+        assert!(!contains_identity("", &identities));
+    }
+
+    #[test]
+    fn mdn_mime_is_a_multipart_report_with_disposition_notification() {
+        let req = request("match");
+        let mdn = build_mdn_raw("bob@example.com", "周报", &req, true);
+        assert!(mdn.contains(
+            "Content-Type: multipart/report; report-type=disposition-notification; boundary="
+        ));
+        assert!(mdn.contains("Content-Type: message/disposition-notification"));
+        assert!(mdn.contains("Reporting-UA: KiteMail"));
+        assert!(mdn.contains("Final-Recipient: rfc822;bob@example.com"));
+        assert!(mdn.contains("Original-Message-ID: <msg-1@example.org>"));
+        assert!(mdn.contains("Disposition: automatic-action/MDN-sent-automatically; displayed"));
+        assert!(mdn.trim_end().ends_with("--"));
+        assert!(mdn.starts_with("From: <bob@example.com>"));
+        assert!(mdn.contains("To: ann@example.org"));
+    }
+
+    #[test]
+    fn answer_key_prefers_the_rfc_message_id_and_falls_back_to_local_id() {
+        assert_eq!(answer_key("<ABC@Example.org>", 7), "mid:abc@example.org");
+        assert_eq!(answer_key("abc@example.org", 7), "mid:abc@example.org");
+        assert_eq!(answer_key("   ", 7), "local:7");
+        assert_eq!(ReceiptAnswer::parse("sent"), Some(ReceiptAnswer::Sent));
+        assert_eq!(
+            ReceiptAnswer::parse("REFUSED"),
+            Some(ReceiptAnswer::Refused)
+        );
+        assert_eq!(
+            ReceiptAnswer::parse("pending"),
+            Some(ReceiptAnswer::Pending)
+        );
+        assert_eq!(ReceiptAnswer::parse("bogus"), None);
+        assert_eq!(ReceiptPolicy::parse("always"), ReceiptPolicy::Always);
+        assert_eq!(ReceiptPolicy::parse("Never"), ReceiptPolicy::Never);
+        assert_eq!(ReceiptPolicy::parse(""), ReceiptPolicy::Ask);
     }
 }

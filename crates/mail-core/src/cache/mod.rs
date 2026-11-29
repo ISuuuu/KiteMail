@@ -1788,6 +1788,7 @@ impl CacheStore {
             None,
             false,
             None,
+            None,
         )
     }
 
@@ -1800,6 +1801,7 @@ impl CacheStore {
         unsubscribe_url: Option<&str>,
         unsubscribe_one_click: bool,
         auth_results: Option<&str>,
+        receipt: Option<&crate::receipt::ReceiptRequest>,
     ) -> Result<(), String> {
         let Some((account_id, local_msg_id)) = self.resolve_scoped_account(message_id)? else {
             return Err("无法定位邮件所属账号".to_string());
@@ -1813,7 +1815,35 @@ impl CacheStore {
             unsubscribe_url,
             unsubscribe_one_click,
             auth_results,
+            receipt,
         )
+    }
+
+    /// 回执处理状态的持久化键（与账号库内部使用的一致）：优先 RFC Message-ID。
+    pub fn receipt_answer_key(&self, message_id: u32, rfc_message_id: &str) -> String {
+        let local = self
+            .resolve_scoped_account(message_id)
+            .ok()
+            .flatten()
+            .map(|(_, local_id)| local_id)
+            .unwrap_or(0);
+        crate::receipt::answer_key(rfc_message_id, local)
+    }
+
+    /// 记录一封邮件的回执处理结果（已发 / 已拒绝 / 待投递），按账号与稳定邮件标识落盘。
+    pub fn set_receipt_answer(
+        &mut self,
+        message_id: u32,
+        rfc_message_id: &str,
+        state: crate::receipt::ReceiptAnswer,
+    ) -> Result<String, String> {
+        let Some((account_id, local_id)) = self.resolve_scoped_account(message_id)? else {
+            return Err("无法定位邮件所属账号".to_string());
+        };
+        let key = crate::receipt::answer_key(rfc_message_id, local_id);
+        let mut db = self.open_or_get_account_for_write(account_id)?;
+        db.set_receipt_answer(&key, state)?;
+        Ok(key)
     }
 
     pub fn clear_message_bodies(&mut self) -> Result<usize, String> {

@@ -28,7 +28,7 @@ use kitemail_mail_core::imap_client::{plain_text_to_html, sanitize_html_for_disp
 use kitemail_mail_core::mime::{split_quoted_html, split_quoted_plain};
 use kitemail_mail_core::{AttachmentMeta, MailRequest, MessageDetail, ThreadMessage};
 
-use crate::app::{split_sender, HylkiApp, READER_OVERFLOW_BREAKPOINT};
+use crate::app::{split_sender, HylkiApp, ReceiptCardState, READER_OVERFLOW_BREAKPOINT};
 use crate::theme;
 use crate::ui::attachment_drawer::{self, AttachmentDrawerDrag, DrawerAttachment};
 use crate::ui::message_window::LinkPreviewTooltip;
@@ -394,6 +394,8 @@ fn render_message_card(
     cc: &str,
     // 收件方网关写入的 `Authentication-Results` 头（无则不做真实性判定）。
     auth_results: Option<&str>,
+    // 已读回执卡片的状态（由 `HylkiApp::receipt_card` 统一判定）。
+    receipt_card: ReceiptCardState,
     date_display: &str,
     date_ts: i64,
     date_style: &str,
@@ -470,9 +472,6 @@ fn render_message_card(
     let has_ics_attachment = attachments
         .iter()
         .any(|a| a.filename.to_ascii_lowercase().ends_with(".ics"));
-    let read_receipt_policy = app.prefs.read_receipt_policy.clone();
-    let has_mdn_header = read_receipt_policy != "never"
-        && kitemail_mail_core::receipt::detect_raw(body_text.as_bytes()).is_some();
 
     // 折叠态：紧凑显示展开箭头 + 头像 + 发件人 + 单行摘要 + 时间 + 更多菜单。
     if is_collapsed {
@@ -859,7 +858,17 @@ fn render_message_card(
                     ),
             )
         })
-        .when(has_mdn_header, |card| {
+        .when(receipt_card.visible(), |card| {
+            let send_label = if receipt_card.retry {
+                "重试发送"
+            } else {
+                "发送回执"
+            };
+            let title = if receipt_card.retry {
+                "已读回执尚未送达（可重试）"
+            } else {
+                "发件人请求已读回执（RFC 8098）"
+            };
             card.child(
                 h_flex()
                     .px_3()
@@ -875,7 +884,7 @@ fn render_message_card(
                         div()
                             .text_xs()
                             .text_color(p.text)
-                            .child("发件人请求已读回执（RFC 8098）"),
+                            .child(SharedString::from(title)),
                     )
                     .child(
                         h_flex()
@@ -884,18 +893,22 @@ fn render_message_card(
                                 Button::new(("send-mdn", msg_id))
                                     .outline()
                                     .compact()
-                                    .label("发送回执")
-                                    .on_click(cx.listener(|_this, _, _, cx| {
-                                        cx.notify();
+                                    .label(send_label)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.answer_read_receipt(
+                                            account_id, msg_id, true, false, cx,
+                                        );
                                     })),
                             )
                             .child(
                                 Button::new(("ignore-mdn", msg_id))
                                     .ghost()
                                     .compact()
-                                    .label("忽略")
-                                    .on_click(cx.listener(|_this, _, _, cx| {
-                                        cx.notify();
+                                    .label("不发送")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.answer_read_receipt(
+                                            account_id, msg_id, false, false, cx,
+                                        );
                                     })),
                             ),
                     ),
@@ -1477,6 +1490,13 @@ pub(crate) fn render_with_pane_top(
                     .contains(&tm.id)
                     .hash(&mut hasher);
                 (!app.remote_images_allowed(tm.id)).hash(&mut hasher);
+                // 回执卡片随请求与处理状态（已发 / 已拒绝 / 待投递）重建文档。
+                tm.receipt.is_some().hash(&mut hasher);
+                tm.receipt_answer.map(|a| a.as_str()).hash(&mut hasher);
+                // 投递在途时卡片要先消失，等 worker 回执再按新状态重建。
+                app.receipt_inflight
+                    .contains(&(detail.account_id, tm.id))
+                    .hash(&mut hasher);
                 let card_dark = app
                     .message_bg_picks
                     .get(&tm.id)
@@ -1508,16 +1528,32 @@ pub(crate) fn render_with_pane_top(
                 .iter()
                 .map(|tm| {
                     let is_current = tm.id == detail.id;
+                    let is_collapsed = app.collapsed_thread_cards.contains(&tm.id);
                     let card_dark = app
                         .message_bg_picks
                         .get(&tm.id)
                         .copied()
                         .or(forced_theme_bg)
                         .unwrap_or(app.dark_mode);
+                    let receipt_card = app.receipt_card(
+                        detail.account_id,
+                        tm.id,
+                        tm.receipt.as_ref(),
+                        tm.receipt_answer,
+                        if is_current {
+                            detail.folder_path.as_str()
+                        } else {
+                            tm.folder_path.as_str()
+                        },
+                        &tm.sender,
+                        &tm.recipients,
+                        &tm.cc,
+                        !is_collapsed,
+                    );
                     ThreadCardRenderInput {
                         message: tm,
                         is_current,
-                        is_collapsed: app.collapsed_thread_cards.contains(&tm.id),
+                        is_collapsed,
                         show_raw_source: app.raw_source_message_ids.contains(&tm.id),
                         block_remote: !app.remote_images_allowed(tm.id),
                         card_dark,
@@ -1533,6 +1569,7 @@ pub(crate) fn render_with_pane_top(
                         } else {
                             None
                         },
+                        receipt_card,
                     }
                 })
                 .collect();
@@ -1553,7 +1590,6 @@ pub(crate) fn render_with_pane_top(
                 always_show_recipients,
                 card_attachments,
                 demo_mode: app.demo_mode,
-                read_receipt_policy: &app.prefs.read_receipt_policy,
                 initial_anchor,
             };
             let (document, any_remote_allowed) = build_thread_document(&ctx);
@@ -1712,6 +1748,22 @@ pub(crate) fn render_with_pane_top(
                     } else {
                         BodyView::Native
                     };
+                    // 已读回执：三个阅读入口共用同一判定（卡片可见才可能自动发送）。
+                    let receipt_card = app.receipt_card(
+                        detail.account_id,
+                        tm.id,
+                        tm.receipt.as_ref(),
+                        tm.receipt_answer,
+                        if is_anchor {
+                            detail.folder_path.as_str()
+                        } else {
+                            tm.folder_path.as_str()
+                        },
+                        &tm.sender,
+                        &tm.recipients,
+                        &tm.cc,
+                        !is_collapsed,
+                    );
                     render_message_card(
                         detail.account_id,
                         tm.id,
@@ -1725,6 +1777,7 @@ pub(crate) fn render_with_pane_top(
                         } else {
                             None
                         },
+                        receipt_card,
                         &tm.date_display,
                         tm.date_ts,
                         &date_style,
@@ -1770,6 +1823,17 @@ pub(crate) fn render_with_pane_top(
             eml_exporting,
             cx,
         );
+        let receipt_card = app.receipt_card(
+            detail.account_id,
+            detail.id,
+            detail.receipt.as_ref(),
+            detail.receipt_answer,
+            &detail.folder_path,
+            &detail.sender,
+            &detail.recipients,
+            &detail.cc,
+            !is_collapsed,
+        );
         vec![render_message_card(
             detail.account_id,
             detail.id,
@@ -1779,6 +1843,7 @@ pub(crate) fn render_with_pane_top(
             &detail.recipients,
             &detail.cc,
             detail.auth_results.as_deref(),
+            receipt_card,
             &detail.date_display,
             detail.date_ts,
             &date_style,

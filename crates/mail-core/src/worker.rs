@@ -2476,6 +2476,7 @@ async fn handle_request(
                                     fetched.unsubscribe_url.as_deref(),
                                     fetched.unsubscribe_one_click,
                                     fetched.auth_results.as_deref(),
+                                    fetched.receipt.as_ref(),
                                 )?;
                                 c.get_message_detail_ordered(message_id, newest_first)
                             })
@@ -2569,6 +2570,18 @@ async fn handle_request(
                     });
                 }
             }
+        }
+
+        MailRequest::AnswerReadReceipt {
+            account_id,
+            message_id,
+            send,
+            automatic,
+        } => {
+            answer_read_receipt(
+                data_dir, cache, tokens, account_id, message_id, send, automatic, evt_tx,
+            )
+            .await;
         }
 
         MailRequest::SetSeen {
@@ -6419,6 +6432,7 @@ async fn backfill_history_batch_inner(
                             full.unsubscribe_url.as_deref(),
                             full.unsubscribe_one_click,
                             full.auth_results.as_deref(),
+                            full.receipt.as_ref(),
                         )
                         .is_ok()
                     {
@@ -6616,6 +6630,163 @@ async fn deliver_due_outbox(
             data_dir, cache, tokens, account_id, outbox_id, background, evt_tx,
         )
         .await;
+    }
+}
+
+/// 已读回执（RFC 8098）：记录答复，并在需要时构造 MDN 投递。
+///
+/// 状态机：`Pending`（已发起投递、未确认）→ `Sent`（服务端确认受理）/
+/// 保留 `Pending`（失败可重试）；拒绝直接写 `Refused`，此后不再询问。
+#[allow(clippy::too_many_arguments)]
+async fn answer_read_receipt(
+    data_dir: &PathBuf,
+    cache: &mut CacheStore,
+    tokens: &SharedTokenCache,
+    account_id: u32,
+    message_id: u32,
+    send: bool,
+    automatic: bool,
+    evt_tx: &EventSender,
+) {
+    let emit = |answer: Option<crate::receipt::ReceiptAnswer>, result: Result<(), String>| {
+        let _ = evt_tx.send(WorkerEvent::ReceiptAnswered {
+            account_id,
+            message_id,
+            answer,
+            result,
+        });
+    };
+
+    let newest_first = pref_thread_newest_first(data_dir);
+    // 每条退出路径都要回一个事件：界面靠它解除「在途」标记，否则卡片永久消失。
+    let detail = match cache.get_message_detail_ordered(message_id, newest_first) {
+        Ok(Some((detail, _, _))) => detail,
+        Ok(None) => {
+            eprintln!("已读回执: 本地缓存找不到邮件 {message_id}，跳过");
+            emit(None, Ok(()));
+            return;
+        }
+        Err(e) => {
+            eprintln!("已读回执: 读取邮件详情失败: {e}");
+            emit(None, Ok(()));
+            return;
+        }
+    };
+    let Some(mut request) = detail.receipt.clone() else {
+        eprintln!("已读回执: 邮件 {message_id} 没有回执请求，跳过");
+        emit(None, Ok(()));
+        return;
+    };
+    // 回执里的 Original-Message-ID 以信头为准，缺失时退回本地缓存的 RFC Message-ID。
+    if request.message_id.trim().is_empty() {
+        request.message_id = detail
+            .rfc_message_id
+            .trim()
+            .trim_matches(|c| c == '<' || c == '>')
+            .to_string();
+    }
+    let key_mid = request.message_id.clone();
+
+    if !send {
+        match cache.set_receipt_answer(message_id, &key_mid, crate::receipt::ReceiptAnswer::Refused)
+        {
+            Ok(_) => emit(Some(crate::receipt::ReceiptAnswer::Refused), Ok(())),
+            Err(e) => emit(None, Err(e)),
+        }
+        return;
+    }
+
+    // `never` 一律拦截发送；已发出或已拒绝的不再重复投递（幂等）。
+    let policy = config::load_preferences_in(data_dir)
+        .map(|p| crate::receipt::ReceiptPolicy::parse(&p.read_receipt_policy))
+        .unwrap_or(crate::receipt::ReceiptPolicy::Ask);
+    if policy == crate::receipt::ReceiptPolicy::Never {
+        emit(None, Err("已读回执策略为 never，已拦截发送".to_string()));
+        return;
+    }
+    if matches!(
+        detail.receipt_answer,
+        Some(crate::receipt::ReceiptAnswer::Sent | crate::receipt::ReceiptAnswer::Refused)
+    ) {
+        // 已经处理过：回报现有状态，界面按它重绘即可。
+        emit(detail.receipt_answer, Ok(()));
+        return;
+    }
+
+    let Ok(account) = load_account_config(data_dir, account_id) else {
+        emit(None, Err("缺少账号配置，无法发送已读回执".to_string()));
+        return;
+    };
+
+    // 先落「待投递」：重启后仍可重试，且不会被误当成已发。
+    if let Err(e) =
+        cache.set_receipt_answer(message_id, &key_mid, crate::receipt::ReceiptAnswer::Pending)
+    {
+        emit(None, Err(e));
+        return;
+    }
+
+    // 回执从「来信实际投递到的本人身份」发出（To/Cc 中的账号地址或别名）。
+    let identities = crate::receipt::account_identities(&account);
+    let from = crate::receipt::address_list(&format!("{}, {}", detail.recipients, detail.cc))
+        .into_iter()
+        .find(|addr| identities.iter().any(|own| own.eq_ignore_ascii_case(addr)))
+        .unwrap_or_else(|| account.email.clone());
+    let subject = if detail.subject.trim().is_empty() {
+        "已读回执".to_string()
+    } else {
+        format!("已读: {}", detail.subject.trim())
+    };
+    let mdn = crate::receipt::build_mdn_raw(&from, &subject, &request, automatic);
+    let raw = mdn.into_bytes();
+
+    let outcome = match account.auth_backend {
+        AuthBackend::MicrosoftGraphOAuth2 => match ensure_graph_token(tokens, &account).await {
+            Ok(token) => {
+                let raw_cl = raw.clone();
+                tokio::task::spawn_blocking(move || graph_client::send_raw_mime(&token, &raw_cl))
+                    .await
+                    .unwrap_or_else(|e| {
+                        SendOutcome::Uncertain(format!("Graph 回执发送任务异常: {e}"))
+                    })
+            }
+            Err(e) => SendOutcome::Failed(e),
+        },
+        AuthBackend::Password => {
+            match secrets::load_account_secrets_for_config_in(data_dir, &account) {
+                Ok(secrets) => {
+                    let smtp_pwd = if account.smtp_separate_credentials {
+                        secrets
+                            .smtp_password
+                            .as_deref()
+                            .filter(|password| !password.is_empty())
+                            .unwrap_or("")
+                    } else {
+                        secrets.imap_password.as_str()
+                    };
+                    smtp_client::send_raw_message(&account, smtp_pwd, &from, &request.to, &raw)
+                        .await
+                }
+                Err(e) => SendOutcome::Failed(e),
+            }
+        }
+    };
+
+    match outcome {
+        SendOutcome::Accepted => {
+            match cache.set_receipt_answer(
+                message_id,
+                &key_mid,
+                crate::receipt::ReceiptAnswer::Sent,
+            ) {
+                Ok(_) => emit(Some(crate::receipt::ReceiptAnswer::Sent), Ok(())),
+                Err(e) => emit(Some(crate::receipt::ReceiptAnswer::Pending), Err(e)),
+            }
+        }
+        // 失败留在「待投递」：不标成功，用户可以再次发送。
+        SendOutcome::Failed(e) | SendOutcome::Uncertain(e) => {
+            emit(Some(crate::receipt::ReceiptAnswer::Pending), Err(e))
+        }
     }
 }
 
@@ -8599,5 +8770,216 @@ mod tests {
         // 确认之后才清掉剩下这封，最终只剩期限内的新邮件。
         assert_eq!(apply_auto_empty_removals(&mut cache, &plan, &[5, 6]), 1);
         assert_eq!(cache.list_folders(1).unwrap()[0].total_count, 1);
+    }
+
+    /// 造一封「发件人请求回执」的缓存邮件，并把 `policy` 写进同一数据目录的偏好。
+    fn receipt_fixture(root: &std::path::Path, policy: &str) -> (CacheStore, u32) {
+        use crate::cache::{CachedHeaderInput, RemoteFolder};
+        let mut cache = CacheStore::open_for_data_dir(root).unwrap();
+        cache
+            .sync_account_registry(&[AccountConfig {
+                id: 1,
+                email: "bob@example.com".into(),
+                ..Default::default()
+            }])
+            .unwrap();
+        let folders = cache
+            .sync_folders(
+                1,
+                &[RemoteFolder {
+                    name: "收件箱".into(),
+                    path: "INBOX".into(),
+                    unread_count: 0,
+                    total_count: 0,
+                }],
+            )
+            .unwrap();
+        let inbox_id = folders[0].id;
+        let headers = vec![CachedHeaderInput {
+            uid: 7,
+            message_id: "<mdn-7@example.com>".into(),
+            in_reply_to: String::new(),
+            references_header: String::new(),
+            sender: "Alice <alice@example.com>".into(),
+            recipients: "bob@example.com".into(),
+            cc: String::new(),
+            subject: "周报".into(),
+            preview: String::new(),
+            date_ts: 1,
+            date_display: String::new(),
+            unread: true,
+            flagged: false,
+            has_attachment: false,
+        }];
+        cache
+            .commit_folder_headers(1, inbox_id, 8, &headers, None)
+            .unwrap();
+        let msg_id = cache.list_messages_page(inbox_id, "", 0, 10).unwrap().items[0].id;
+        let request = crate::receipt::ReceiptRequest {
+            to: "alice@example.com".into(),
+            matches_return_path: true,
+            original_recipient: "rfc822;bob@example.com".into(),
+            message_id: "mdn-7@example.com".into(),
+        };
+        cache
+            .store_message_body_with_html(
+                msg_id,
+                "正文",
+                None,
+                &[],
+                None,
+                false,
+                None,
+                Some(&request),
+            )
+            .unwrap();
+        config::save_preferences_in(
+            root,
+            &crate::config::AppPreferences {
+                read_receipt_policy: policy.to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        (cache, msg_id)
+    }
+
+    fn receipt_temp_dir(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("kitemail-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn receipt_event(rx: std::sync::mpsc::Receiver<WorkerEvent>) -> WorkerEvent {
+        rx.try_recv().expect("每条路径都必须回一个事件解除在途标记")
+    }
+
+    #[tokio::test]
+    async fn receipt_policy_never_blocks_the_send_and_records_no_answer() {
+        let root = receipt_temp_dir("receipt-never");
+        let (mut cache, msg_id) = receipt_fixture(&root, "never");
+        let (tx, rx) = mpsc::channel();
+        let evt = EventSender::new(tx, None);
+        answer_read_receipt(
+            &root,
+            &mut cache,
+            &SharedTokenCache::default(),
+            1,
+            msg_id,
+            true,
+            true,
+            &evt,
+        )
+        .await;
+        match receipt_event(rx) {
+            WorkerEvent::ReceiptAnswered { answer, result, .. } => {
+                assert_eq!(answer, None, "被拦截时不落任何处理状态");
+                assert!(result.is_err(), "拦截要回显原因");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        let (detail, _, _) = cache.get_message_detail(msg_id).unwrap().unwrap();
+        assert!(detail.receipt.is_some());
+        assert_eq!(detail.receipt_answer, None, "never 下不能标已发");
+        drop(cache);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn receipt_send_failure_stays_pending_and_never_reports_success() {
+        let root = receipt_temp_dir("receipt-fail");
+        let (mut cache, msg_id) = receipt_fixture(&root, "always");
+        // 没有可用的 SMTP 主机：投递必然失败，用来验证「失败不标成功」。
+        config::save_accounts_in(
+            &root,
+            &[AccountConfig {
+                id: 1,
+                email: "bob@example.com".into(),
+                smtp_host: String::new(),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        let (tx, rx) = mpsc::channel();
+        let evt = EventSender::new(tx, None);
+        answer_read_receipt(
+            &root,
+            &mut cache,
+            &SharedTokenCache::default(),
+            1,
+            msg_id,
+            true,
+            true,
+            &evt,
+        )
+        .await;
+        match receipt_event(rx) {
+            WorkerEvent::ReceiptAnswered { answer, result, .. } => {
+                assert_eq!(answer, Some(crate::receipt::ReceiptAnswer::Pending));
+                assert!(result.is_err(), "失败必须回显原因");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        let (detail, _, _) = cache.get_message_detail(msg_id).unwrap().unwrap();
+        assert_eq!(
+            detail.receipt_answer,
+            Some(crate::receipt::ReceiptAnswer::Pending),
+            "发送失败只留在「待投递」，重启后可重试"
+        );
+        assert_ne!(
+            detail.receipt_answer,
+            Some(crate::receipt::ReceiptAnswer::Sent)
+        );
+        drop(cache);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn receipt_refusal_is_persisted_so_reopening_never_asks_again() {
+        let root = receipt_temp_dir("receipt-refuse");
+        let (mut cache, msg_id) = receipt_fixture(&root, "ask");
+        let (tx, rx) = mpsc::channel();
+        let evt = EventSender::new(tx, None);
+        answer_read_receipt(
+            &root,
+            &mut cache,
+            &SharedTokenCache::default(),
+            1,
+            msg_id,
+            false,
+            false,
+            &evt,
+        )
+        .await;
+        match receipt_event(rx) {
+            WorkerEvent::ReceiptAnswered { answer, result, .. } => {
+                assert_eq!(answer, Some(crate::receipt::ReceiptAnswer::Refused));
+                assert!(result.is_ok());
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        drop(cache);
+        // 重新打开数据目录（模拟重启与再次打开邮件）：拒绝状态仍在，判定为不再询问。
+        let cache = CacheStore::open_for_data_dir_existing(&root).unwrap();
+        let (detail, _, _) = cache.get_message_detail(msg_id).unwrap().unwrap();
+        assert_eq!(
+            detail.receipt_answer,
+            Some(crate::receipt::ReceiptAnswer::Refused)
+        );
+        let request = detail.receipt.clone().unwrap();
+        let action = crate::receipt::decide(
+            Some(&request),
+            crate::receipt::ReceiptFacts {
+                policy: crate::receipt::ReceiptPolicy::Always,
+                answered: detail.receipt_answer.is_some(),
+                card_visible: true,
+                self_addressed: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(action, crate::receipt::ReceiptAction::Suppress);
+        drop(cache);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

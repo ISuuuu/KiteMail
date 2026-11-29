@@ -25,7 +25,7 @@ use kitemail_mail_core::imap_client::{plain_text_to_html, sanitize_html_for_disp
 use kitemail_mail_core::mime::{split_quoted_html, split_quoted_plain};
 use kitemail_mail_core::{format_message_datetime, MessageDetail};
 
-use crate::app::{split_sender, HylkiApp, PopoutReplyKind};
+use crate::app::{split_sender, HylkiApp, PopoutReplyKind, ReceiptCardState};
 use crate::theme;
 use crate::ui::toast::{self, ToastAction, ToastActionKind, ToastKind, WindowToastQueue};
 use crate::ui::{avatar, print_preview, reader, window_controls};
@@ -50,6 +50,8 @@ pub(crate) struct MessageWindow {
     print_preview: Option<print_preview::PrintPreviewState>,
     webview: Option<Rc<WebViewHost>>,
     webview_appearance: Option<(DocumentAppearance, bool)>,
+    /// 已读回执卡片状态（与主阅读器共用 `HylkiApp::receipt_card` 判定）。
+    receipt_card: ReceiptCardState,
     toasts: WindowToastQueue,
     last_rem_scale: u32,
 }
@@ -101,6 +103,22 @@ impl MessageWindow {
         window.set_rem_size(px(16.0 * initial_scale as f32 / 100.0));
 
         let msg_id = detail.id;
+        // 独立阅读窗本身就把卡片摆在屏幕上：满足 always 时在此自动发送。
+        let receipt_card = app_entity
+            .update(cx, |app, _| {
+                app.receipt_card(
+                    detail.account_id,
+                    detail.id,
+                    detail.receipt.as_ref(),
+                    detail.receipt_answer,
+                    &detail.folder_path,
+                    &detail.sender,
+                    &detail.recipients,
+                    &detail.cc,
+                    true,
+                )
+            })
+            .unwrap_or_default();
         let app_for_close = app_entity.clone();
         let this_handle = window.window_handle();
         window.on_window_should_close(cx, move |_, cx| {
@@ -131,30 +149,70 @@ impl MessageWindow {
             .detach();
         if let Some(app) = app_entity.upgrade() {
             cx.observe(&app, |this, app, cx| {
-                let app_ref = app.read(cx);
-                let remote_changed = this.webview_appearance.is_some_and(|(_, allowed)| {
-                    app_ref.remote_images_allowed(this.detail.id) != allowed
-                });
-                let next_prefs = &app_ref.prefs;
-                let prefs_changed = this.prefs.reader_zoom_percent
-                    != next_prefs.reader_zoom_percent
-                    || this.prefs.message_theme != next_prefs.message_theme
-                    || this.prefs.date_style != next_prefs.date_style
-                    || this.prefs.clock_style != next_prefs.clock_style
-                    || this.prefs.show_remote_banner != next_prefs.show_remote_banner
-                    || this.prefs.clean_links != next_prefs.clean_links
-                    || this.prefs.block_remote_images != next_prefs.block_remote_images
-                    || this.prefs.ui_text_scale_percent != next_prefs.ui_text_scale_percent;
-                let dark_changed = this.webview_appearance.is_some_and(|(appearance, _)| {
-                    let forced_dark = match next_prefs.message_theme.as_str() {
-                        "light" => Some(false),
-                        "dark" => Some(true),
-                        _ => None,
-                    };
-                    forced_dark.unwrap_or(app_ref.dark_mode) != appearance.dark
-                });
-                if prefs_changed {
-                    this.prefs = next_prefs.clone();
+                let message_id = this.detail.id;
+                let (remote_changed, prefs_changed, dark_changed, answer_changed) = {
+                    let app_ref = app.read(cx);
+                    let remote_changed = this.webview_appearance.is_some_and(|(_, allowed)| {
+                        app_ref.remote_images_allowed(this.detail.id) != allowed
+                    });
+                    let next_prefs = &app_ref.prefs;
+                    let prefs_changed = this.prefs.reader_zoom_percent
+                        != next_prefs.reader_zoom_percent
+                        || this.prefs.message_theme != next_prefs.message_theme
+                        || this.prefs.date_style != next_prefs.date_style
+                        || this.prefs.clock_style != next_prefs.clock_style
+                        || this.prefs.show_remote_banner != next_prefs.show_remote_banner
+                        || this.prefs.clean_links != next_prefs.clean_links
+                        || this.prefs.block_remote_images != next_prefs.block_remote_images
+                        || this.prefs.ui_text_scale_percent != next_prefs.ui_text_scale_percent;
+                    let dark_changed = this.webview_appearance.is_some_and(|(appearance, _)| {
+                        let forced_dark = match next_prefs.message_theme.as_str() {
+                            "light" => Some(false),
+                            "dark" => Some(true),
+                            _ => None,
+                        };
+                        forced_dark.unwrap_or(app_ref.dark_mode) != appearance.dark
+                    });
+                    // 回执的处理结果由主窗从 worker 写回，这里据此重算卡片。
+                    let answer_changed = app_ref
+                        .receipt_answer_for(message_id)
+                        .is_some_and(|answer| answer != this.detail.receipt_answer);
+                    if prefs_changed {
+                        this.prefs = next_prefs.clone();
+                    }
+                    (remote_changed, prefs_changed, dark_changed, answer_changed)
+                };
+                if answer_changed {
+                    // 先读回最新的处理状态，再按它重算卡片（失败时出现「重试」）。
+                    let answer = this
+                        .app_entity
+                        .update(cx, |app, _| app.receipt_answer_for(message_id))
+                        .ok()
+                        .flatten();
+                    if let Some(answer) = answer {
+                        this.detail.receipt_answer = answer;
+                        let account_id = this.detail.account_id;
+                        let request = this.detail.receipt.clone();
+                        let folder_path = this.detail.folder_path.clone();
+                        let sender = this.detail.sender.clone();
+                        let to = this.detail.recipients.clone();
+                        let cc = this.detail.cc.clone();
+                        let state = this.app_entity.update(cx, |app, _| {
+                            app.receipt_card(
+                                account_id,
+                                message_id,
+                                request.as_ref(),
+                                answer,
+                                &folder_path,
+                                &sender,
+                                &to,
+                                &cc,
+                                true,
+                            )
+                        });
+                        this.receipt_card = state.unwrap_or_default();
+                        cx.notify();
+                    }
                 }
                 if remote_changed || prefs_changed || dark_changed {
                     cx.notify();
@@ -179,6 +237,7 @@ impl MessageWindow {
             print_preview: None,
             webview: None,
             webview_appearance: None,
+            receipt_card,
             toasts: WindowToastQueue::default(),
             last_rem_scale: initial_scale,
         }
@@ -974,6 +1033,82 @@ impl Render for MessageWindow {
                                 ),
                         )
                     })
+            })
+            // 已读回执卡片：与主阅读器同一判定，按钮走同一个处理入口。
+            .when(self.receipt_card.visible(), |root| {
+                let send_label = if self.receipt_card.retry {
+                    "重试发送"
+                } else {
+                    "发送回执"
+                };
+                let title = if self.receipt_card.retry {
+                    "已读回执尚未送达（可重试）"
+                } else {
+                    "发件人请求已读回执（RFC 8098）"
+                };
+                root.child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .mx_6()
+                        .mb_3()
+                        .px_3()
+                        .py_1p5()
+                        .gap_2()
+                        .items_center()
+                        .justify_between()
+                        .rounded(px(8.0))
+                        .bg(canvas)
+                        .border_1()
+                        .border_color(border)
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.text)
+                                .child(SharedString::from(title)),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .child(
+                                    Button::new("popout-mdn-send")
+                                        .outline()
+                                        .compact()
+                                        .label(send_label)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let account_id = this.detail.account_id;
+                                            let id = this.detail.id;
+                                            let _ = this.app_entity.update(cx, |app, cx| {
+                                                app.answer_read_receipt(
+                                                    account_id, id, true, false, cx,
+                                                );
+                                            });
+                                            this.detail.receipt_answer =
+                                                Some(kitemail_mail_core::receipt::ReceiptAnswer::Pending);
+                                            this.receipt_card = ReceiptCardState::default();
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("popout-mdn-ignore")
+                                        .ghost()
+                                        .compact()
+                                        .label("不发送")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let account_id = this.detail.account_id;
+                                            let id = this.detail.id;
+                                            let _ = this.app_entity.update(cx, |app, cx| {
+                                                app.answer_read_receipt(
+                                                    account_id, id, false, false, cx,
+                                                );
+                                            });
+                                            this.detail.receipt_answer =
+                                                Some(kitemail_mail_core::receipt::ReceiptAnswer::Refused);
+                                            this.receipt_card = ReceiptCardState::default();
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
             })
             // 邮件正文滚动区。
             .when(body_view == BodyView::Loading, |root| {
