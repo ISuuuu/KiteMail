@@ -986,6 +986,17 @@ impl CacheStore {
         db.folder_cached_uids(local_fid)
     }
 
+    /// 列出 `folder_id` 内已缓存邮件的 `(message_id, sender)`（屏蔽名单存量扫描用）。
+    pub fn folder_message_senders(&self, folder_id: u32) -> Result<Vec<(u32, String)>, String> {
+        let Some((account_id, local_fid)) = self.resolve_scoped_account(folder_id)? else {
+            return Ok(Vec::new());
+        };
+        let Some(db) = self.open_existing_account_for_read(account_id)? else {
+            return Ok(Vec::new());
+        };
+        db.folder_message_senders(local_fid)
+    }
+
     /// Commit a batch of synced headers and folder UIDVALIDITY in a single transaction.
     pub fn commit_folder_headers(
         &mut self,

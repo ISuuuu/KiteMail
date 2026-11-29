@@ -939,6 +939,9 @@ pub enum MailRequest {
         folder_id: u32,
         folder_path: String,
     },
+    /// 屏蔽发件人名单变更后的存量清理：worker 扫描各账号收件箱，把命中邮件
+    /// 移入该账号有效废纸篓（界面线程不再直接开库扫描）。
+    SweepBlockedSenders,
     /// 切换邮件数据存储目录（复用目标目录已有邮件或迁移当前邮件）。
     ChangeMailDataDir {
         /// `None` 表示恢复默认目录（`<app_data_dir>\mail`）。
