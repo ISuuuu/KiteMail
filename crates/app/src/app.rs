@@ -2143,6 +2143,12 @@ impl HylkiApp {
     /// webview 放回来——主窗口在设置等另一个窗口激活期间不一定继续出帧，只靠
     /// 下一个绘制帧恢复会让正文空白一段时间。
     pub(crate) fn set_reader_popup_open(&mut self, open: bool) {
+        // 已经让位时不再重拍：此刻屏幕上还盖着菜单 / 弹窗，重拍会把它们一起
+        // 拍进正文快照。模态弹窗仍占用正文时也不撤销让位——右键菜单关闭紧跟
+        // 在弹窗打开之后，别让那次回调提前把快照丢掉。
+        if open == self.reader_popup_open || (!open && self.reader_modal_occludes()) {
+            return;
+        }
         self.reader_popup_open = open;
         #[cfg(windows)]
         {
@@ -2156,8 +2162,16 @@ impl HylkiApp {
         }
     }
 
+    /// 居中确认弹窗是否占用正文（菜单类浮层另由 `set_reader_popup_open` 驱动）。
+    ///
+    /// 这类弹窗同样得让 WebView2 让位，但直接把子窗口藏掉会在遮罩下留出空白；
+    /// 打开时改走与菜单一致的快照顶替，正文看起来只是被压暗。
+    pub(crate) fn reader_modal_occludes(&self) -> bool {
+        self.pending_remove_account.is_some() || self.pending_empty_folder.is_some()
+    }
+
     #[cfg(windows)]
-    fn reader_webview_base_visible(&self) -> bool {
+    pub(crate) fn reader_webview_base_visible(&self) -> bool {
         self.main_view == MainContentView::Mail
             && self.selected_message.is_some()
             && self.right_mode == RightPaneMode::Reader
@@ -10901,12 +10915,14 @@ impl HylkiApp {
         cx: &mut Context<Self>,
     ) {
         self.pending_empty_folder = Some((account_id, folder_id, folder_path, folder_name));
+        self.set_reader_popup_open(true);
         cx.notify();
     }
 
     /// 取消「清空文件夹」确认。
     pub(crate) fn cancel_empty_folder(&mut self, cx: &mut Context<Self>) {
         self.pending_empty_folder = None;
+        self.set_reader_popup_open(false);
         cx.notify();
     }
 
@@ -10915,6 +10931,7 @@ impl HylkiApp {
         let Some((account_id, folder_id, folder_path, _)) = self.pending_empty_folder.take() else {
             return;
         };
+        self.set_reader_popup_open(false);
         if self.current_view == CurrentView::AccountFolder && self.selected_folder_id == folder_id {
             self.current_page.items.clear();
             self.current_page.total = 0;
@@ -10950,18 +10967,21 @@ impl HylkiApp {
             return;
         }
         self.pending_remove_account = Some((account_id, account_label));
+        self.set_reader_popup_open(true);
         cx.notify();
     }
 
     /// 取消「移除账号」确认。
     pub(crate) fn cancel_remove_account(&mut self, cx: &mut Context<Self>) {
         self.pending_remove_account = None;
+        self.set_reader_popup_open(false);
         cx.notify();
     }
 
     /// 确认移除账号：调用 `delete_account` 清理配置、缓存与凭据。
     pub(crate) fn confirm_remove_account(&mut self, cx: &mut Context<Self>) {
         if let Some((account_id, _)) = self.pending_remove_account.take() {
+            self.set_reader_popup_open(false);
             self.delete_account(account_id, cx);
         }
     }

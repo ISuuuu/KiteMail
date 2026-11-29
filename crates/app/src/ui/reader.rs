@@ -1090,7 +1090,8 @@ fn render_message_card(
             #[cfg(windows)]
             {
                 let host = app.reader_webview.as_ref().unwrap().clone();
-                let visible = !app.reader_webview_yields_to_popup();
+                let visible =
+                    app.reader_webview_base_visible() && !app.reader_webview_yields_to_popup();
                 let (version, _) = host.load_status();
                 if let Some(snapshot) = host.popup_snapshot() {
                     // 浮层打开期间：同一布局位置换成正文快照，尺寸与子窗口一致。
@@ -2413,7 +2414,8 @@ pub(crate) fn render_with_pane_top(
                 if body_view == BodyView::Html {
                     let host = app.reader_webview.as_ref().unwrap().clone();
                     let (version, _) = host.load_status();
-                    let visible = !app.reader_webview_yields_to_popup();
+                    let visible =
+                        app.reader_webview_base_visible() && !app.reader_webview_yields_to_popup();
                     let scale_factor = window.scale_factor();
                     let app_reserved_strip_px = app.reader_webview_bottom_clearance_px();
                     if let Some(snapshot) = host.popup_snapshot() {
