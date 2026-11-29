@@ -863,7 +863,13 @@ fn filtered_section(
                     .hover(move |s| s.bg(soft))
                     .when(selected, |r| r.bg(soft))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.apply_sidebar_query_shortcut(query.to_string(), window, cx);
+                        this.apply_sidebar_query_shortcut(
+                            query.to_string(),
+                            None,
+                            None,
+                            window,
+                            cx,
+                        );
                     }))
                     .child(Icon::new(icon).with_size(px(14.0)).text_color(if selected {
                         accent
@@ -895,7 +901,6 @@ fn smart_folders_section(
     let text = p.text;
     let muted = p.text_muted;
     let accent = p.accent;
-    let current_q = app.search_query.trim();
     v_flex()
         .pb_1()
         .gap_0p5()
@@ -937,12 +942,14 @@ fn smart_folders_section(
                 ),
         )
         .when(!collapsed, |col| {
-            col.children(app.prefs.smart_folders.iter().enumerate().map(|(idx, sf)| {
-                let query = sf.query.clone();
+            col.children(app.prefs.smart_folders.iter().map(|sf| {
+                let folder_id = sf.id;
                 let name = sf.name.clone();
-                let selected = !query.trim().is_empty() && current_q == query.trim();
+                let icon = crate::app::smart_folder_icon(&sf.icon);
+                // 选中态按智能文件夹 ID 比较（不再比较查询文本）。
+                let selected = app.active_smart_folder_id == Some(folder_id);
                 h_flex()
-                    .id(("smart-folder", idx))
+                    .id(("smart-folder", folder_id))
                     .h(px(NAV_ROW_HEIGHT))
                     .pl(px(24.0))
                     .pr_2()
@@ -953,13 +960,13 @@ fn smart_folders_section(
                     .hover(move |s| s.bg(soft))
                     .when(selected, |r| r.bg(soft))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.apply_sidebar_query_shortcut(query.clone(), window, cx);
+                        this.open_smart_folder(folder_id, window, cx);
                     }))
-                    .child(
-                        Icon::new(IconName::Folder)
-                            .with_size(px(14.0))
-                            .text_color(if selected { accent } else { muted }),
-                    )
+                    .child(Icon::new(icon).with_size(px(14.0)).text_color(if selected {
+                        accent
+                    } else {
+                        muted
+                    }))
                     .child(
                         div()
                             .flex_1()
@@ -1048,7 +1055,7 @@ fn tags_section(
                     .hover(move |s| s.bg(soft))
                     .when(selected, |r| r.bg(soft))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.apply_sidebar_query_shortcut(query.clone(), window, cx);
+                        this.apply_sidebar_query_shortcut(query.clone(), None, None, window, cx);
                     }))
                     .child(div().rounded_full().size(px(8.0)).flex_shrink_0().bg(dot))
                     .child(

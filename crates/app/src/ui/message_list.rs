@@ -2078,6 +2078,9 @@ fn render_search_bar(
                     s.set_value("", window, cx);
                 });
                 this.search_query = String::new();
+                // Esc 清空搜索：同时清除智能文件夹激活状态与绑定账号作用域。
+                this.active_smart_folder_id = None;
+                this.search_account_id = None;
                 this.clear_server_search();
                 this.reset_list_pagination();
                 this.reload_current_page(cx);
