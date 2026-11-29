@@ -279,6 +279,8 @@ pub(crate) struct SettingsWindow {
     pub(crate) pgp_email_input: Entity<InputState>,
     pub(crate) pgp_fp_input: Entity<InputState>,
     pub(crate) pgp_feedback: Option<(bool, SharedString)>,
+    /// OpenPGP 引擎探测结果（`Some((ok, 描述))`；点击「检测本机引擎」后更新）。
+    pub(crate) pgp_engine_status: Option<(bool, SharedString)>,
     pub(crate) cloud_provider: String,
     pub(crate) cloud_name_input: Entity<InputState>,
     pub(crate) cloud_url_input: Entity<InputState>,
@@ -554,6 +556,7 @@ impl SettingsWindow {
             pgp_email_input,
             pgp_fp_input,
             pgp_feedback: None,
+            pgp_engine_status: None,
             cloud_provider: "Nextcloud".to_string(),
             cloud_name_input,
             cloud_url_input,

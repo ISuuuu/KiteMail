@@ -843,6 +843,13 @@ pub struct AppPreferences {
     /// WP-06 OpenPGP：本地登记的 PGP 密钥列表与邮箱绑定策略。
     #[serde(default)]
     pub pgp_keys: Vec<PgpKeyEntry>,
+    /// WP-06 OpenPGP：发件加密策略（`"never"` / `"auto"` / `"require"`，默认 `"auto"`）。
+    /// `auto` 下收件人缺钥或引擎不可用时回退明文；`require` 下直接拦截发送并保留草稿。
+    #[serde(default = "default_openpgp_outbound_policy")]
+    pub openpgp_outbound_policy: String,
+    /// WP-06 OpenPGP：收到加密邮件时自动调用本机 GnuPG 解密/验签（默认开启）。
+    #[serde(default = "default_true")]
+    pub openpgp_inbound_decrypt: bool,
     /// WP-06 云存储：超大附件自动转存云盘阈值（MB，默认 25）。
     #[serde(default = "default_cloud_threshold_mb")]
     pub cloud_auto_upload_threshold_mb: u32,
@@ -910,6 +917,10 @@ pub struct AppPreferences {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_openpgp_outbound_policy() -> String {
+    "auto".to_string()
 }
 
 fn default_ui_text_scale_percent() -> u32 {
@@ -1381,6 +1392,8 @@ impl Default for AppPreferences {
             openpgp_wkd_lookup: false,
             openpgp_keyserver_lookup: false,
             pgp_keys: Vec::new(),
+            openpgp_outbound_policy: default_openpgp_outbound_policy(),
+            openpgp_inbound_decrypt: true,
             cloud_auto_upload_threshold_mb: default_cloud_threshold_mb(),
             cloud_accounts: Vec::new(),
             contacts_auto_collect_senders: true,

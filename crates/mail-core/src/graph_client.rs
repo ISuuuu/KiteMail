@@ -642,6 +642,7 @@ pub fn fetch_message_body(
             &sender_headers,
             trusted_receivers,
         )),
+        pgp_status: None,
     })
 }
 
@@ -776,6 +777,7 @@ pub fn fetch_index_text(
                 &sender_headers,
                 trusted_receivers,
             )),
+            pgp_status: None,
         })
     } else {
         None

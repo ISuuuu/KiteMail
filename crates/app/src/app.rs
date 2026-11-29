@@ -5982,6 +5982,7 @@ impl HylkiApp {
             receipt: None,
             receipt_answer: None,
             sender_check: None,
+            pgp_status: None,
         };
         self.selected_message_is_placeholder = true;
         self.selected_message = Some(placeholder);
@@ -16278,6 +16279,11 @@ pub(crate) fn build_thread_card_detail(
         } else {
             None
         },
+        pgp_status: if is_anchor {
+            detail.pgp_status.clone()
+        } else {
+            None
+        },
         receipt: tm.receipt.clone(),
         receipt_answer: tm.receipt_answer,
     }
@@ -17507,6 +17513,7 @@ mod tests {
             receipt: None,
             receipt_answer: None,
             sender_check: None,
+            pgp_status: None,
         };
 
         let folded_all = compute_default_collapsed_cards(&detail, true, "all_but_newest");
@@ -17862,6 +17869,7 @@ mod tests {
             receipt: None,
             receipt_answer: None,
             sender_check: None,
+            pgp_status: None,
         };
         let bytes = compose_demo_eml(&detail);
         let text = String::from_utf8(bytes).unwrap();
@@ -18064,6 +18072,7 @@ mod tests {
             receipt: None,
             receipt_answer: None,
             sender_check: None,
+            pgp_status: None,
         };
         let targets = collect_same_folder_unread_thread_targets(&detail);
         assert_eq!(
@@ -18144,6 +18153,7 @@ mod tests {
             receipt: None,
             receipt_answer: None,
             sender_check: None,
+            pgp_status: None,
         };
         let selected_direct = MessageDetail {
             id: 300,

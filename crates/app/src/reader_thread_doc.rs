@@ -484,6 +484,17 @@ pub(crate) fn build_thread_document(ctx: &ThreadDocContext<'_>) -> (Vec<u8>, boo
             );
         }
 
+        // OpenPGP 收件处理状态条（审计第 17 项）：仅当前邮件卡片展示。
+        if card.is_current {
+            if let Some(pgp_status) = ctx.detail.pgp_status.as_ref() {
+                let _ = write!(
+                    cards_html,
+                    "<div class=\"km-banner km-banner-accent\"><span>🔐 {}</span></div>",
+                    escape_html(&pgp_status.summary)
+                );
+            }
+        }
+
         if card.receipt_card.visible() && !card.is_collapsed {
             let title = if card.receipt_card.retry {
                 "已读回执尚未送达（可重试）"
@@ -662,6 +673,7 @@ mod tests {
             unsubscribe_one_click: false,
             auth_results: None,
             sender_check: None,
+            pgp_status: None,
             receipt: None,
             receipt_answer: None,
         }

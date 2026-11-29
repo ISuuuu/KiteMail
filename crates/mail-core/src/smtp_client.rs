@@ -88,6 +88,22 @@ fn parse_mailbox_list(raw: &str, label: &str) -> Result<Vec<Mailbox>, String> {
     Ok(mailboxes)
 }
 
+/// 解析发件身份：`from_addr` 非空时覆盖账号默认身份。
+fn resolve_from_mailbox(account: &AccountConfig, from_addr: &str) -> Result<Mailbox, String> {
+    let from_str = if from_addr.trim().is_empty() {
+        if account.display_name.trim().is_empty() {
+            account.email.clone()
+        } else {
+            format!("{} <{}>", account.display_name.trim(), account.email.trim())
+        }
+    } else {
+        from_addr.trim().to_string()
+    };
+    from_str
+        .parse()
+        .map_err(|e| format!("发件人地址格式无效: {e}"))
+}
+
 /// Build and send an email (with optional reply headers and file attachments).
 #[allow(clippy::too_many_arguments)]
 pub async fn send_message(
@@ -117,6 +133,7 @@ pub async fn send_message(
         reply_to,
         body_html,
         attachment_paths,
+        None,
     )
     .await
     .0
@@ -209,18 +226,7 @@ fn build_envelope(
     from_addr: &str,
     reply_to: &str,
 ) -> Result<lettre::message::MessageBuilder, String> {
-    let from_str = if from_addr.trim().is_empty() {
-        if account.display_name.trim().is_empty() {
-            account.email.clone()
-        } else {
-            format!("{} <{}>", account.display_name.trim(), account.email.trim())
-        }
-    } else {
-        from_addr.trim().to_string()
-    };
-    let from_mailbox: Mailbox = from_str
-        .parse()
-        .map_err(|e| format!("发件人地址格式无效: {e}"))?;
+    let from_mailbox = resolve_from_mailbox(account, from_addr)?;
     let to_mailboxes = parse_mailbox_list(to_addr, "收件人")?;
     if to_mailboxes.is_empty() {
         return Err("收件人地址不能为空".to_string());
@@ -253,11 +259,37 @@ fn build_envelope(
     Ok(builder)
 }
 
+/// 构造 OpenPGP 封装后 `send_raw` 用的 SMTP 信封（收件人 = To + Cc + Bcc）。
+fn build_smtp_envelope(
+    account: &AccountConfig,
+    to_addr: &str,
+    cc_addrs: &str,
+    bcc_addrs: &str,
+    from_addr: &str,
+) -> Result<lettre::address::Envelope, String> {
+    let from = resolve_from_mailbox(account, from_addr)?.email;
+    let mut rcpts = Vec::new();
+    for (raw, label) in [(to_addr, "收件人"), (cc_addrs, "抄送"), (bcc_addrs, "密送")] {
+        for mailbox in parse_mailbox_list(raw, label)? {
+            rcpts.push(mailbox.email);
+        }
+    }
+    if rcpts.is_empty() {
+        return Err("收件人地址不能为空".to_string());
+    }
+    lettre::address::Envelope::new(Some(from), rcpts)
+        .map_err(|e| format!("OpenPGP 发信信封无效: {e}"))
+}
+
 /// Build and send an email, also returning the serialized RFC 822 bytes when accepted
 /// so the caller can independently append a Sent copy via IMAP.
 ///
 /// `from_addr` 非空时覆盖账号默认身份（对齐原版写信器的自定义 From / 别名），
 /// `reply_to` 非空时写入 `Reply-To` 信头。
+///
+/// `pgp_plan`（审计第 17 项）为 `Some` 时，在进入传输前用本机 GnuPG 对整封
+/// MIME 做签名/加密封装（PGP/MIME），实际发出的是封装后的密文；封装失败时
+/// 返回 `SendOutcome::Failed`，草稿保留可编辑。
 #[allow(clippy::too_many_arguments)]
 pub async fn send_message_with_raw(
     account: &AccountConfig,
@@ -272,6 +304,7 @@ pub async fn send_message_with_raw(
     reply_to: &str,
     body_html: Option<&str>,
     attachment_paths: &[String],
+    pgp_plan: Option<crate::pgp::SealPlan>,
 ) -> (SendOutcome, Option<Vec<u8>>) {
     let builder = match build_envelope(
         account,
@@ -291,23 +324,55 @@ pub async fn send_message_with_raw(
         Ok(m) => m,
         Err(e) => return (SendOutcome::Failed(e), None),
     };
-    let raw_rfc822 = email.formatted();
-
     let transport = match build_transport(account, password) {
         Ok(t) => t,
         Err(e) => return (SendOutcome::Failed(e), None),
     };
 
-    match transport.send(email).await {
-        Ok(_) => (SendOutcome::Accepted, Some(raw_rfc822)),
-        Err(e) => {
-            if e.is_transient() || e.is_timeout() || e.is_client() {
-                (
-                    SendOutcome::Uncertain(format!("发送结果待确认（传输未收到最终回执）: {e}")),
-                    None,
-                )
-            } else {
-                (SendOutcome::Failed(format!("SMTP 发送被拒绝: {e}")), None)
+    if let Some(plan) = pgp_plan {
+        let raw_rfc822 = email.formatted();
+        let sealed =
+            match tokio::task::spawn_blocking(move || crate::pgp::seal_message(raw_rfc822, &plan))
+                .await
+            {
+                Ok(Ok(sealed)) => sealed,
+                Ok(Err(e)) => return (SendOutcome::Failed(format!("OpenPGP 处理失败: {e}")), None),
+                Err(e) => return (SendOutcome::Failed(format!("OpenPGP 任务异常: {e}")), None),
+            };
+        let envelope = match build_smtp_envelope(account, to_addr, cc_addrs, bcc_addrs, from_addr) {
+            Ok(envelope) => envelope,
+            Err(e) => return (SendOutcome::Failed(e), None),
+        };
+        match transport.send_raw(&envelope, &sealed).await {
+            Ok(_) => (SendOutcome::Accepted, Some(sealed)),
+            Err(e) => {
+                if e.is_transient() || e.is_timeout() || e.is_client() {
+                    (
+                        SendOutcome::Uncertain(format!(
+                            "发送结果待确认（传输未收到最终回执）: {e}"
+                        )),
+                        None,
+                    )
+                } else {
+                    (SendOutcome::Failed(format!("SMTP 发送被拒绝: {e}")), None)
+                }
+            }
+        }
+    } else {
+        let raw_rfc822 = email.formatted();
+        match transport.send(email).await {
+            Ok(_) => (SendOutcome::Accepted, Some(raw_rfc822)),
+            Err(e) => {
+                if e.is_transient() || e.is_timeout() || e.is_client() {
+                    (
+                        SendOutcome::Uncertain(format!(
+                            "发送结果待确认（传输未收到最终回执）: {e}"
+                        )),
+                        None,
+                    )
+                } else {
+                    (SendOutcome::Failed(format!("SMTP 发送被拒绝: {e}")), None)
+                }
             }
         }
     }

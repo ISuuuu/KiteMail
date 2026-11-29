@@ -425,6 +425,7 @@ impl AccountDb {
                     snoozed_until_ts INTEGER NOT NULL DEFAULT 0,
                     receipt_request TEXT NOT NULL DEFAULT '',
                     sender_check TEXT NOT NULL DEFAULT '',
+                    pgp_status TEXT NOT NULL DEFAULT '',
                     UNIQUE(folder_id, uid)
                 );
 
@@ -492,6 +493,7 @@ impl AccountDb {
             ("messages", "thread_subject", "TEXT NOT NULL DEFAULT ''"),
             ("messages", "receipt_request", "TEXT NOT NULL DEFAULT ''"),
             ("messages", "sender_check", "TEXT NOT NULL DEFAULT ''"),
+            ("messages", "pgp_status", "TEXT NOT NULL DEFAULT ''"),
             ("attachments", "storage_path", "TEXT NOT NULL DEFAULT ''"),
             ("attachments", "downloaded", "INTEGER NOT NULL DEFAULT 1"),
             ("attachments", "remote_part", "TEXT NOT NULL DEFAULT ''"),
@@ -2727,7 +2729,7 @@ impl AccountDb {
                 SELECT m.id, m.folder_id, m.uid, m.message_id, m.sender, m.recipients,
                        m.subject, m.date_ts, m.date_display, m.body_loaded, m.flagged, f.path,
                        m.list_unsubscribe, m.list_unsubscribe_post, m.auth_results, m.cc,
-                       m.receipt_request, m.sender_check
+                       m.receipt_request, m.sender_check, m.pgp_status
                 FROM messages m
                 JOIN folders f ON f.id = m.folder_id
                 WHERE m.id = ?1
@@ -2755,6 +2757,7 @@ impl AccountDb {
                         row.get::<_, String>(15)?,
                         row.get::<_, String>(16)?,
                         row.get::<_, String>(17)?,
+                        row.get::<_, String>(18)?,
                     ))
                 },
             )
@@ -2780,6 +2783,7 @@ impl AccountDb {
             cc,
             receipt_request,
             sender_check_raw,
+            pgp_status_raw,
         )) = row
         else {
             return Ok(None);
@@ -2828,6 +2832,7 @@ impl AccountDb {
             receipt,
             receipt_answer,
             sender_check: decode_sender_check(&sender_check_raw),
+            pgp_status: decode_pgp_status(&pgp_status_raw),
         };
         Ok(Some((detail, uid, body_loaded)))
     }
@@ -3322,6 +3327,23 @@ impl AccountDb {
                 "提交正文缓存事务失败（自动修复后仍失败）: {retry_err}"
             )),
         }
+    }
+
+    /// 记录一封邮件的 OpenPGP 收件处理状态（`None` 语义用空 JSON / 不写实现）。
+    pub(crate) fn store_message_pgp_status(
+        &self,
+        local_msg_id: u32,
+        status: &crate::pgp::PgpInboundStatus,
+    ) -> Result<(), String> {
+        let json =
+            serde_json::to_string(status).map_err(|e| format!("序列化 OpenPGP 状态失败: {e}"))?;
+        self.mail_conn
+            .execute(
+                "UPDATE messages SET pgp_status = ?2 WHERE id = ?1",
+                params![local_msg_id, json],
+            )
+            .map_err(|e| format!("保存 OpenPGP 状态失败: {e}"))?;
+        Ok(())
     }
 
     /// Rebuild `messages_index_fts` (and repair B-tree indexes / `messages_fts` if needed)
@@ -4616,6 +4638,15 @@ fn decode_receipt_request(raw: &str) -> Option<crate::receipt::ReceiptRequest> {
 
 /// 旧缓存 / 未抓取正文的行没有结构化 SenderCheck，返回 `None`（UI 显示「未核验」）。
 fn decode_sender_check(raw: &str) -> Option<crate::verify::SenderCheck> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    serde_json::from_str(trimmed).ok()
+}
+
+/// 旧缓存 / 未命中 OpenPGP 的邮件行没有 PgpInboundStatus，返回 `None`。
+fn decode_pgp_status(raw: &str) -> Option<crate::pgp::PgpInboundStatus> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
