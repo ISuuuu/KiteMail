@@ -536,7 +536,7 @@ pub(crate) const SEARCH_ITEMS: &[PrefSearchItem] = &[
         tab: PrefTab::General,
         row_id: "pref-metered-save-data",
         title: "按流量计费连接省流",
-        subtitle: "使用按流量计费的网络时仅收取新邮件，不预取其余内容",
+        subtitle: "计费网络下暂停后台历史索引与未主动请求的远程图片，保留手动同步、打开正文、下载与发信",
         keywords: "metered connection save data network 按流量计费 省流 网络",
     },
     PrefSearchItem {

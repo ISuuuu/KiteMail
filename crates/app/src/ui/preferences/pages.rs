@@ -601,7 +601,7 @@ fn render_general(
                     &app_entity,
                     "pref-metered-save-data",
                     "按流量计费连接省流",
-                    Some("使用按流量计费的网络时仅收取新邮件，不预取其余内容"),
+                    Some("系统判定为按流量计费的网络（固定流量 / 按量计费 / 接近或超出流量上限 / 漫游）时，暂停后台历史索引与未主动请求的远程图片加载；手动同步、打开邮件正文、主动下载附件与发信不受影响。网络状态未知时按普通网络处理"),
                     prefs.metered_save_data,
                     false,
                     is_hit(win, "pref-metered-save-data"),
