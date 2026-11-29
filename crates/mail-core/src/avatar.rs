@@ -208,22 +208,196 @@ pub fn favicon_candidates(domain: &str) -> Vec<String> {
     ]
 }
 
-/// Resolve a cached brand logo or Gravatar image file from `cache_dir` if present.
-pub fn cached_avatar_path(cache_dir: &Path, email: &str) -> Option<PathBuf> {
-    if let Some(domain) = domain_of(email) {
-        if !is_mailbox_domain(&domain) {
-            let bimi = cache_dir.join("logos").join(format!("{domain}.img"));
-            if bimi.is_file() {
-                return Some(bimi);
-            }
+/// 发件人头像来源。原生阅读器、列表、独立窗与 HTML 卡片共用这一套分层，
+/// 只有后两个来源受 `use_gravatar` / `sender_logos` 开关控制。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AvatarSource {
+    /// 本地联系人照片（不联网，应用内暂未存储照片，保留该层）。
+    ContactPhoto,
+    /// 随应用打包的内置品牌占位（不联网）。
+    BuiltinBrand,
+    /// 远程公司徽标（按域名抓取的站点图标）。
+    SenderLogo,
+    /// Gravatar 缓存（按邮箱哈希抓取）。
+    Gravatar,
+}
+
+impl AvatarSource {
+    /// 来源标识，用于缓存键与后台队列去重。
+    pub fn key_prefix(self) -> &'static str {
+        match self {
+            AvatarSource::ContactPhoto => "contact",
+            AvatarSource::BuiltinBrand => "brand",
+            AvatarSource::SenderLogo => "logo",
+            AvatarSource::Gravatar => "gravatar",
         }
     }
-    let hash = gravatar_hash(email);
-    let grav = cache_dir.join("avatars").join(format!("{hash}.img"));
-    if grav.is_file() {
-        return Some(grav);
+
+    /// 是否为需要联网的远程来源。
+    pub fn is_remote(self) -> bool {
+        matches!(self, AvatarSource::SenderLogo | AvatarSource::Gravatar)
     }
-    None
+}
+
+/// 两个远程头像来源的开关（对应偏好 `use_gravatar`、`sender_logos`）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AvatarSourcePrefs {
+    pub use_gravatar: bool,
+    pub sender_logos: bool,
+}
+
+impl AvatarSourcePrefs {
+    pub fn new(use_gravatar: bool, sender_logos: bool) -> Self {
+        Self {
+            use_gravatar,
+            sender_logos,
+        }
+    }
+
+    /// 该来源是否允许使用：内置占位与本地联系人照片不受开关影响。
+    pub fn allows(self, source: AvatarSource) -> bool {
+        match source {
+            AvatarSource::ContactPhoto | AvatarSource::BuiltinBrand => true,
+            AvatarSource::SenderLogo => self.sender_logos,
+            AvatarSource::Gravatar => self.use_gravatar,
+        }
+    }
+}
+
+/// 来源与「地址或域」组成的缓存 / 队列键；非远程来源没有键。
+///
+/// 键里带来源前缀，避免把公司徽标缓存当成 Gravatar 命中（反之亦然）。
+pub fn avatar_cache_key(source: AvatarSource, email: &str) -> Option<String> {
+    match source {
+        AvatarSource::SenderLogo => {
+            let domain = domain_of(email)?;
+            if is_mailbox_domain(&domain) {
+                return None;
+            }
+            Some(format!("{}-{}", source.key_prefix(), domain))
+        }
+        AvatarSource::Gravatar => {
+            let trimmed = email.trim();
+            if !trimmed.contains('@') {
+                return None;
+            }
+            Some(format!(
+                "{}-{}",
+                source.key_prefix(),
+                gravatar_hash(trimmed)
+            ))
+        }
+        AvatarSource::ContactPhoto | AvatarSource::BuiltinBrand => None,
+    }
+}
+
+/// 按开关得出要依次尝试的来源层级（首字母兜底由界面自行处理）。
+///
+/// 顺序：本地联系人照片 → 内置品牌占位 → 公司徽标 → Gravatar；内置占位排在远程来源
+/// 之前，已知品牌不再发起网络请求。
+pub fn avatar_source_ladder(prefs: AvatarSourcePrefs, email: &str) -> Vec<AvatarSource> {
+    let has_email = email.trim().contains('@');
+    let mut ladder = vec![AvatarSource::ContactPhoto];
+    if has_email {
+        ladder.push(AvatarSource::BuiltinBrand);
+    }
+    for source in [AvatarSource::SenderLogo, AvatarSource::Gravatar] {
+        if prefs.allows(source) && avatar_cache_key(source, email).is_some() {
+            ladder.push(source);
+        }
+    }
+    ladder
+}
+
+/// 该来源的磁盘缓存文件（只有远程来源落盘；旧的无来源文件名不再命中，
+/// 由来源重新建立缓存键后抓取）。
+pub fn cached_source_path(cache_dir: &Path, email: &str, source: AvatarSource) -> Option<PathBuf> {
+    let key = avatar_cache_key(source, email)?;
+    let (dir, name) = match source {
+        AvatarSource::SenderLogo => ("logos", format!("{key}.img")),
+        AvatarSource::Gravatar => ("avatars", format!("{key}.img")),
+        AvatarSource::ContactPhoto | AvatarSource::BuiltinBrand => return None,
+    };
+    let path = cache_dir.join(dir).join(name);
+    path.is_file().then_some(path)
+}
+
+/// 栅格图片字节按魔数给出 MIME 类型；只认已知格式，避免把任意响应体当图片解码。
+pub fn raster_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.starts_with(b"BM") {
+        Some("image/bmp")
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+fn supported_raster(bytes: &[u8]) -> bool {
+    raster_mime(bytes).is_some()
+}
+
+/// 把缓存里的栅格图片转成 data URI，供 HTML 会话卡片复用同一份头像缓存。
+pub fn raster_data_uri(bytes: &[u8]) -> Option<String> {
+    use base64::Engine as _;
+    let mime = raster_mime(bytes)?;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    Some(format!("data:{mime};base64,{encoded}"))
+}
+
+/// 抓取发件人域名的公司徽标并缓存（`sender_logos` 打开时才调用）。
+///
+/// 依次尝试站点图标候选地址；全部失败时写 `.miss` 标记，本会话内不再重复请求由调用方
+/// 的后台队列去重负责。
+pub fn fetch_and_cache_logo(cache_dir: &Path, email: &str) -> Result<Option<PathBuf>, String> {
+    let key = match avatar_cache_key(AvatarSource::SenderLogo, email) {
+        Some(key) => key,
+        None => return Ok(None),
+    };
+    let logos_dir = cache_dir.join("logos");
+    std::fs::create_dir_all(&logos_dir).map_err(|e| e.to_string())?;
+    let dest = logos_dir.join(format!("{key}.img"));
+    let miss = logos_dir.join(format!("{key}.miss"));
+    if dest.is_file() {
+        return Ok(Some(dest));
+    }
+    if miss.is_file() {
+        return Ok(None);
+    }
+    let domain = match domain_of(email) {
+        Some(domain) => domain,
+        None => return Ok(None),
+    };
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(5))
+        .build();
+    for url in favicon_candidates(&domain) {
+        match agent.get(&url).call() {
+            Ok(resp) if resp.status() == 200 => {
+                use std::io::Read;
+                let mut bytes = Vec::new();
+                resp.into_reader()
+                    .take(512 * 1024)
+                    .read_to_end(&mut bytes)
+                    .map_err(|e| e.to_string())?;
+                if supported_raster(&bytes) {
+                    std::fs::write(&dest, &bytes).map_err(|e| e.to_string())?;
+                    return Ok(Some(dest));
+                }
+            }
+            Ok(_) => continue,
+            Err(ureq::Error::Status(_, _)) => continue,
+            Err(e) => return Err(format!("公司徽标请求失败: {e}")),
+        }
+    }
+    let _ = std::fs::write(&miss, b"");
+    Ok(None)
 }
 
 /// Fetch Gravatar image bytes (when `use_gravatar` is enabled) and cache to disk.
@@ -234,9 +408,10 @@ pub fn fetch_and_cache_gravatar(
 ) -> Result<Option<PathBuf>, String> {
     let avatars_dir = cache_dir.join("avatars");
     std::fs::create_dir_all(&avatars_dir).map_err(|e| e.to_string())?;
-    let hash = gravatar_hash(email);
-    let dest = avatars_dir.join(format!("{hash}.img"));
-    let miss = avatars_dir.join(format!("{hash}.miss"));
+    let key = avatar_cache_key(AvatarSource::Gravatar, email)
+        .ok_or_else(|| "Gravatar 需要有效邮箱地址".to_string())?;
+    let dest = avatars_dir.join(format!("{key}.img"));
+    let miss = avatars_dir.join(format!("{key}.miss"));
     if dest.is_file() {
         return Ok(Some(dest));
     }
@@ -294,5 +469,112 @@ mod tests {
         let url = gravatar_url("Alice@Example.com ", 96);
         assert!(url.starts_with("https://gravatar.com/avatar/"));
         assert!(url.ends_with("?s=96&d=404"));
+    }
+
+    #[test]
+    fn raster_data_uri_only_accepts_images() {
+        let uri = raster_data_uri(b"\x89PNG\r\n\x1a\nrest").unwrap();
+        assert!(uri.starts_with("data:image/png;base64,"));
+        // 非图片响应体（例如代理返回的 HTML）不能进 HTML 卡片。
+        assert!(raster_data_uri(b"<html></html>").is_none());
+    }
+
+    #[test]
+    fn ladder_skips_disabled_remote_sources() {
+        // 两个开关都关闭：只剩本地层面，不应产出任何远程来源。
+        let ladder = avatar_source_ladder(AvatarSourcePrefs::new(false, false), "ceo@acme.com");
+        assert!(ladder.contains(&AvatarSource::ContactPhoto));
+        assert!(ladder.contains(&AvatarSource::BuiltinBrand));
+        assert!(!ladder.contains(&AvatarSource::SenderLogo));
+        assert!(!ladder.contains(&AvatarSource::Gravatar));
+    }
+
+    #[test]
+    fn ladder_offsets_each_switch_independently() {
+        // 只开 Gravatar。
+        let gravatar_only =
+            avatar_source_ladder(AvatarSourcePrefs::new(true, false), "ceo@acme.com");
+        assert!(gravatar_only.contains(&AvatarSource::Gravatar));
+        assert!(!gravatar_only.contains(&AvatarSource::SenderLogo));
+        // 只开公司徽标。
+        let logo_only = avatar_source_ladder(AvatarSourcePrefs::new(false, true), "ceo@acme.com");
+        assert!(logo_only.contains(&AvatarSource::SenderLogo));
+        assert!(!logo_only.contains(&AvatarSource::Gravatar));
+        // 都打开：顺序仍是内置占位 → 公司徽标 → Gravatar。
+        let both = avatar_source_ladder(AvatarSourcePrefs::new(true, true), "ceo@acme.com");
+        assert_eq!(
+            both,
+            vec![
+                AvatarSource::ContactPhoto,
+                AvatarSource::BuiltinBrand,
+                AvatarSource::SenderLogo,
+                AvatarSource::Gravatar
+            ]
+        );
+        // 内置占位与联系人照片不受开关影响。
+        for prefs in [
+            AvatarSourcePrefs::new(false, false),
+            AvatarSourcePrefs::new(true, true),
+        ] {
+            assert!(prefs.allows(AvatarSource::ContactPhoto));
+            assert!(prefs.allows(AvatarSource::BuiltinBrand));
+        }
+    }
+
+    #[test]
+    fn ladder_skips_logo_for_mailbox_domains_and_invalid_addresses() {
+        let prefs = AvatarSourcePrefs::new(true, true);
+        let ladder = avatar_source_ladder(prefs, "alice@gmail.com");
+        assert!(!ladder.contains(&AvatarSource::SenderLogo));
+        assert!(ladder.contains(&AvatarSource::Gravatar));
+        // 没有域名的地址既不能排公司徽标，也没有 Gravatar 键。
+        let no_domain = avatar_source_ladder(prefs, "not-an-address");
+        assert!(!no_domain.contains(&AvatarSource::SenderLogo));
+        assert!(!no_domain.contains(&AvatarSource::Gravatar));
+        assert!(!no_domain.contains(&AvatarSource::BuiltinBrand));
+    }
+
+    #[test]
+    fn cache_keys_carry_source_tag() {
+        let logo = avatar_cache_key(AvatarSource::SenderLogo, "ceo@mail.acme.com").unwrap();
+        let gravatar = avatar_cache_key(AvatarSource::Gravatar, "ceo@mail.acme.com").unwrap();
+        assert!(logo.starts_with("logo-"));
+        assert!(logo.ends_with("acme.com"));
+        assert!(gravatar.starts_with("gravatar-"));
+        assert!(gravatar.ends_with(&gravatar_hash("ceo@mail.acme.com")));
+        assert_ne!(logo, gravatar);
+        // 非远程来源不落盘、不进队列。
+        assert!(avatar_cache_key(AvatarSource::ContactPhoto, "ceo@acme.com").is_none());
+        assert!(avatar_cache_key(AvatarSource::BuiltinBrand, "ceo@acme.com").is_none());
+    }
+
+    #[test]
+    fn cached_paths_are_per_source() {
+        let dir = std::env::temp_dir().join(format!("hylki-avatar-source-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let email = "ceo@mail.acme.com";
+        // 没有任何缓存时两个来源都不命中。
+        assert!(cached_source_path(&dir, email, AvatarSource::SenderLogo).is_none());
+        assert!(cached_source_path(&dir, email, AvatarSource::Gravatar).is_none());
+
+        let logo_dir = dir.join("logos");
+        std::fs::create_dir_all(&logo_dir).unwrap();
+        std::fs::write(logo_dir.join("logo-acme.com.img"), b"png").unwrap();
+        let logo_path = cached_source_path(&dir, email, AvatarSource::SenderLogo).unwrap();
+        assert!(logo_path.starts_with(&logo_dir));
+        // 只有徽标缓存，不能当成 Gravatar 命中。
+        assert!(cached_source_path(&dir, email, AvatarSource::Gravatar).is_none());
+
+        let avatar_dir = dir.join("avatars");
+        std::fs::create_dir_all(&avatar_dir).unwrap();
+        std::fs::write(
+            avatar_dir.join(format!("gravatar-{}.img", gravatar_hash(email))),
+            b"png",
+        )
+        .unwrap();
+        let gravatar_path = cached_source_path(&dir, email, AvatarSource::Gravatar).unwrap();
+        assert!(gravatar_path.starts_with(&avatar_dir));
+        assert_ne!(logo_path, gravatar_path);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
