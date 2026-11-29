@@ -1,0 +1,409 @@
+//! 阅读器工具栏（第 10 项）：按 `prefs.reader_toolbar()` 生成左组、右组与溢出菜单，
+//! 主阅读器（`ui/reader.rs`）与独立阅读窗（`ui/message_window.rs`）共用同一套解析
+//! 与渲染。折叠按阅读器窗格可用宽度判定，左组始终保留，右组按配置顺序进入 ⋯。
+
+use std::rc::Rc;
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::menu::{DropdownMenu, PopupMenu};
+use gpui_kit::component::{Disableable, Selectable};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::{AnyElement, App, Context, IntoElement, SharedString, Window};
+use kitemail_mail_core::config::{ReaderToolbarLayout, ToolbarItem};
+
+/// 单个紧凑图标按钮（含间距）在顶栏里占的宽度估算。
+const ITEM_PITCH: f32 = 34.0;
+/// 顶栏固定开销：内边距、拖拽空白与窗口控制按钮。
+const BAR_CHROME: f32 = 170.0;
+
+/// 折叠后的分组结果（纯数据，便于单测）。
+///
+/// - `left`：始终平铺在顶栏左侧的一组，顺序即配置顺序。
+/// - `right`：未折叠时平铺在右侧的一组。
+/// - `overflow`：折叠时右组的同一份顺序，作为 ⋯ 菜单项。
+///
+/// 不在布局任何一组里的按钮（隐藏项）不会出现在这三个列表中。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ReaderToolbarPlan {
+    pub left: Vec<ToolbarItem>,
+    pub right: Vec<ToolbarItem>,
+    pub overflow: Vec<ToolbarItem>,
+}
+
+/// 按布局与折叠状态生成左组 / 右组 / 溢出菜单项；顺序严格按配置。
+pub(crate) fn plan(layout: &ReaderToolbarLayout, folded: bool) -> ReaderToolbarPlan {
+    if folded {
+        ReaderToolbarPlan {
+            left: layout.left.clone(),
+            right: Vec::new(),
+            overflow: layout.right.clone(),
+        }
+    } else {
+        ReaderToolbarPlan {
+            left: layout.left.clone(),
+            right: layout.right.clone(),
+            overflow: Vec::new(),
+        }
+    }
+}
+
+/// 平铺当前布局所需的阅读器窗格最小宽度。`extra` 是配置之外的固定工具按钮
+/// （复制正文、新窗口等）数量。
+pub(crate) fn fold_threshold(layout: &ReaderToolbarLayout, extra: usize) -> f32 {
+    let count = (layout.left.len() + layout.right.len() + extra) as f32;
+    BAR_CHROME + count * ITEM_PITCH
+}
+
+/// 阅读器窗格可用宽度（不是整个窗口宽度）：右侧分栏要减掉左栏与列表，
+/// 阅读器在下方时只减左栏（列表与阅读器等宽）。
+pub(crate) fn pane_width(
+    window_width: f32,
+    sidebar_width: f32,
+    list_width: f32,
+    reader_below: bool,
+) -> f32 {
+    let rest = (window_width - sidebar_width).max(0.0);
+    if reader_below {
+        rest
+    } else {
+        (rest - list_width).max(0.0)
+    }
+}
+
+/// 当前邮件对象与各动作的可用条件。
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ToolbarContext {
+    /// 有当前邮件（阅读器已选中、独立窗有详情）。
+    pub has_message: bool,
+    pub flagged: bool,
+    pub unread: bool,
+    /// 演示模式不支持服务端归档 / 删除 / 移动。
+    pub demo_mode: bool,
+    /// 页内查找是否打开（用于按钮选中态）。
+    pub find_open: bool,
+    /// 有自定义标签可打。
+    pub has_tags: bool,
+    /// 有可移动的目标文件夹。
+    pub has_folders: bool,
+}
+
+/// 单个按钮的解析结果：图标、标签、可用条件、是否带子菜单与选中态。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ToolbarItemSpec {
+    pub icon: IconName,
+    pub label: &'static str,
+    pub enabled: bool,
+    pub selected: bool,
+    /// 「移动到」「标签」走子菜单，其余直接触发动作。
+    pub menu: bool,
+}
+
+/// 按 `ToolbarItem` 解析动作、可用条件与当前邮件对象；`None` 表示当前渲染不出来
+/// （GPUI 尚无「稍后处理」、没有标签或没有可移动的目标文件夹），该项在工具栏与
+/// 溢出菜单都不出现。
+pub(crate) fn item_spec(item: ToolbarItem, ctx: &ToolbarContext) -> Option<ToolbarItemSpec> {
+    use ToolbarItem as T;
+    let spec = |icon, label, enabled, menu, selected| ToolbarItemSpec {
+        icon,
+        label,
+        enabled,
+        selected,
+        menu,
+    };
+    let has_message = ctx.has_message;
+    Some(match item {
+        T::Reply => spec(IconName::Reply, "回复", has_message, false, false),
+        T::ReplyAll => spec(IconName::ReplyAll, "回复全部", has_message, false, false),
+        T::Forward => spec(IconName::Forward, "转发", has_message, false, false),
+        T::Star => spec(
+            if ctx.flagged {
+                IconName::StarFill
+            } else {
+                IconName::Star
+            },
+            if ctx.flagged {
+                "取消星标"
+            } else {
+                "加星标"
+            },
+            has_message,
+            false,
+            ctx.flagged,
+        ),
+        T::Archive => spec(
+            IconName::Archive,
+            "归档",
+            has_message && !ctx.demo_mode,
+            false,
+            false,
+        ),
+        // GPUI 尚未实现稍后处理：配置里保留该项，但没有任何宿主能渲染它。
+        T::Snooze => return None,
+        T::Delete => spec(
+            IconName::Trash,
+            "删除",
+            has_message && !ctx.demo_mode,
+            false,
+            false,
+        ),
+        T::Spam => spec(
+            IconName::Ban,
+            "标记为垃圾邮件",
+            has_message && !ctx.demo_mode,
+            false,
+            false,
+        ),
+        T::ReadUnread => spec(
+            if ctx.unread {
+                IconName::MailOpen
+            } else {
+                IconName::Mail
+            },
+            if ctx.unread {
+                "标记为已读"
+            } else {
+                "标记为未读"
+            },
+            has_message,
+            false,
+            false,
+        ),
+        // 没有标签 / 没有目标文件夹时与 Linux 一致：不显示这一项。
+        T::Tags => {
+            if !ctx.has_tags {
+                return None;
+            }
+            spec(IconName::Tag, "标签", has_message, true, false)
+        }
+        T::MoveTo => {
+            if !ctx.has_folders || ctx.demo_mode {
+                return None;
+            }
+            spec(
+                IconName::FolderClosed,
+                "移动到文件夹...",
+                has_message,
+                true,
+                false,
+            )
+        }
+        T::Find => spec(
+            IconName::Search,
+            "页内查找 (Ctrl+F)",
+            true,
+            false,
+            ctx.find_open,
+        ),
+        T::Print => spec(
+            IconName::FileText,
+            "打印 / 导出 PDF",
+            has_message,
+            false,
+            false,
+        ),
+    })
+}
+
+/// 按钮被按下时宿主执行的动作（主阅读器 / 独立阅读窗各自实现）。
+pub(crate) type ToolbarPress = Rc<dyn Fn(ToolbarItem, &mut Window, &mut App)>;
+
+/// 「移动到」「标签」这类带子菜单的按钮由宿主构建菜单内容。
+pub(crate) type ToolbarMenuBuilder =
+    Rc<dyn Fn(ToolbarItem, PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
+
+/// 一组按钮的渲染参数。
+pub(crate) struct ToolbarRender {
+    pub context: ToolbarContext,
+    pub id_prefix: &'static str,
+    pub press: ToolbarPress,
+    pub menu: Option<ToolbarMenuBuilder>,
+    /// 子菜单开合回调（阅读器据此暂停快捷键处理）。
+    pub on_menu_open: Option<Rc<dyn Fn(bool, &mut Window, &mut App)>>,
+}
+
+/// 按给定顺序渲染一组按钮；隐藏项与宿主不支持的项跳过。
+pub(crate) fn render_items(items: &[ToolbarItem], r: &ToolbarRender) -> Vec<AnyElement> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(spec) = item_spec(*item, &r.context) else {
+            continue;
+        };
+        let id = format!("{}-{}", r.id_prefix, item.key());
+        let button = Button::new(SharedString::from(id))
+            .ghost()
+            .compact()
+            .icon(spec.icon)
+            .tooltip(spec.label)
+            .disabled(!spec.enabled)
+            .when(spec.selected, |b| b.selected(true));
+        let element: AnyElement = match (spec.menu, r.menu.as_ref()) {
+            (true, Some(builder)) => {
+                let builder = builder.clone();
+                let open = r.on_menu_open.clone();
+                let it = *item;
+                let button =
+                    button.dropdown_menu(move |menu, window, cx| builder(it, menu, window, cx));
+                match open {
+                    Some(open) => button
+                        .on_open_change(move |is_open, window, cx| open(*is_open, window, cx))
+                        .into_any_element(),
+                    None => button.into_any_element(),
+                }
+            }
+            _ => {
+                let press = r.press.clone();
+                let it = *item;
+                button
+                    .on_click(move |_, window, cx| press(it, window, cx))
+                    .into_any_element()
+            }
+        };
+        out.push(element);
+    }
+    out
+}
+
+/// 把折叠后的右组按配置顺序追加到 ⋯ 菜单；隐藏项与不支持的项同样不出现。
+pub(crate) fn append_overflow(
+    menu: PopupMenu,
+    plan: &ReaderToolbarPlan,
+    context: &ToolbarContext,
+    press: &ToolbarPress,
+) -> PopupMenu {
+    let mut menu = menu;
+    for item in &plan.overflow {
+        let Some(spec) = item_spec(*item, context) else {
+            continue;
+        };
+        let press = press.clone();
+        let it = *item;
+        menu = menu.item(
+            gpui_kit::component::menu::PopupMenuItem::new(spec.label)
+                .icon(gpui_kit::component::Icon::new(spec.icon))
+                .disabled(!spec.enabled)
+                .on_click(move |_, window, cx| press(it, window, cx)),
+        );
+    }
+    menu
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kitemail_mail_core::config::ToolbarSide;
+
+    fn default_layout() -> ReaderToolbarLayout {
+        ReaderToolbarLayout::default()
+    }
+
+    /// 移组：右组按钮放到左组指定位置后，左组按新顺序平铺，右组不再包含它；
+    /// 左组满员时先腾一个位置再放入。
+    #[test]
+    fn moving_item_between_groups_follows_layout() {
+        let mut layout = default_layout();
+        // 左组默认已满（LEFT_MAX）：先把「回复」隐藏腾出位置。
+        layout.place(ToolbarItem::Reply, None, 0);
+        layout.place(ToolbarItem::Find, Some(ToolbarSide::Left), 0);
+        let p = plan(&layout, false);
+        assert_eq!(p.left.first(), Some(&ToolbarItem::Find));
+        assert!(!p.right.contains(&ToolbarItem::Find));
+        assert!(p.overflow.is_empty());
+
+        // 反向：左组的星标移到右组末尾。
+        let mut layout = default_layout();
+        let end = layout.right.len();
+        layout.place(ToolbarItem::Star, Some(ToolbarSide::Right), end);
+        let p = plan(&layout, false);
+        assert_eq!(p.right.last(), Some(&ToolbarItem::Star));
+        assert!(!p.left.contains(&ToolbarItem::Star));
+    }
+
+    /// 上移 / 下移只在所属组内换位，并原样反映到平铺顺序。
+    #[test]
+    fn moving_item_within_group_keeps_order() {
+        let mut layout = default_layout();
+        layout.move_within(ToolbarItem::Archive, -1);
+        let p = plan(&layout, false);
+        assert_eq!(
+            p.left.iter().position(|i| *i == ToolbarItem::Archive),
+            Some(3) // 原本在下标 4，上移一位
+        );
+        assert_eq!(p.left.get(2), Some(&ToolbarItem::Forward));
+
+        let mut layout = default_layout();
+        layout.move_within(ToolbarItem::Snooze, 1);
+        let p = plan(&layout, false);
+        assert_eq!(p.right.first(), Some(&ToolbarItem::Tags));
+        assert_eq!(p.right.get(1), Some(&ToolbarItem::Snooze));
+    }
+
+    /// 隐藏项（两组都不含）既不在正常工具栏，也不在溢出菜单。
+    #[test]
+    fn hidden_item_never_rendered() {
+        let mut layout = default_layout();
+        layout.place(ToolbarItem::Print, None, 0);
+        let p = plan(&layout, true);
+        assert!(!p.left.contains(&ToolbarItem::Print));
+        assert!(!p.right.contains(&ToolbarItem::Print));
+        assert!(!p.overflow.contains(&ToolbarItem::Print));
+        // 折叠后 ⋯ 里的项都能解析到动作，隐藏项一个都不出现。
+        let ctx = ToolbarContext {
+            has_message: true,
+            has_folders: true,
+            has_tags: true,
+            ..ToolbarContext::default()
+        };
+        let labels: Vec<_> = p
+            .overflow
+            .iter()
+            .filter_map(|i| item_spec(*i, &ctx))
+            .map(|s| s.label)
+            .collect();
+        assert!(!labels.contains(&"打印 / 导出 PDF"));
+    }
+
+    /// 恢复默认：默认布局分组与顺序固定，折叠后右组顺序不变地进入 ⋯。
+    #[test]
+    fn default_layout_and_fold_keep_right_order() {
+        let layout = default_layout();
+        let flat = plan(&layout, false);
+        let folded = plan(&layout, true);
+        assert_eq!(flat.left, layout.left);
+        assert_eq!(flat.right, layout.right);
+        assert_eq!(folded.left, layout.left);
+        assert!(folded.right.is_empty());
+        assert_eq!(folded.overflow, flat.right);
+    }
+
+    /// 按窗格宽度折叠：阈值之内右组平铺，低于阈值时右组整组进 ⋯。
+    #[test]
+    fn fold_by_pane_width_keeps_group_order() {
+        let layout = default_layout();
+        let needed = fold_threshold(&layout, 2);
+        let wide = pane_width(1400.0, 240.0, 360.0, false);
+        let narrow = pane_width(900.0, 240.0, 360.0, false);
+        assert!(wide >= needed);
+        assert!(narrow < needed);
+        assert_eq!(plan(&layout, narrow < needed).overflow, layout.right);
+        // 阅读器在下方时列表与阅读器等宽，宽度只减左栏。
+        assert_eq!(pane_width(900.0, 240.0, 360.0, true), 660.0);
+    }
+
+    /// 不支持的项（Snooze）解析为空，宿主也不会为它生成按钮。
+    #[test]
+    fn unsupported_item_is_not_rendered() {
+        let ctx = ToolbarContext {
+            has_message: true,
+            ..ToolbarContext::default()
+        };
+        assert!(item_spec(ToolbarItem::Snooze, &ctx).is_none());
+        // 没有标签 / 目标文件夹时同样不出现。
+        assert!(item_spec(ToolbarItem::Tags, &ctx).is_none());
+        assert!(item_spec(ToolbarItem::MoveTo, &ctx).is_none());
+        // 没有当前邮件时动作置灰但仍占位（保持配置顺序）。
+        let idle = ToolbarContext::default();
+        let spec = item_spec(ToolbarItem::Reply, &idle).expect("回复按钮仍占位");
+        assert!(!spec.enabled);
+    }
+}

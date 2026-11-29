@@ -11,6 +11,7 @@ use std::rc::Rc;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::text::{RangeHighlight, TextView, TextViewState};
 use gpui_kit::component::Icon;
@@ -28,7 +29,7 @@ use kitemail_mail_core::{format_message_datetime, MessageDetail};
 use crate::app::{split_sender, HylkiApp, PopoutReplyKind, ReceiptCardState};
 use crate::theme;
 use crate::ui::toast::{self, ToastAction, ToastActionKind, ToastKind, WindowToastQueue};
-use crate::ui::{avatar, print_preview, reader, window_controls};
+use crate::ui::{avatar, print_preview, reader, reader_toolbar, window_controls};
 use crate::webview_host::{
     build_body_document, supports_document, BodyView, DocumentAppearance, WebViewHost,
 };
@@ -38,6 +39,8 @@ pub(crate) struct MessageWindow {
     detail: MessageDetail,
     app_entity: WeakEntity<HylkiApp>,
     prefs: AppPreferences,
+    /// 当前邮件的未读状态（工具栏「已读 / 未读」按钮与标签联动）。
+    unread: bool,
     prefer_plain: bool,
     expanded_quote_ids: HashSet<u32>,
     find_open: bool,
@@ -94,6 +97,7 @@ impl MessageWindow {
 
     pub(crate) fn new(
         detail: MessageDetail,
+        unread: bool,
         app_entity: WeakEntity<HylkiApp>,
         prefs: AppPreferences,
         window: &mut Window,
@@ -164,7 +168,12 @@ impl MessageWindow {
                         || this.prefs.show_remote_banner != next_prefs.show_remote_banner
                         || this.prefs.clean_links != next_prefs.clean_links
                         || this.prefs.block_remote_images != next_prefs.block_remote_images
-                        || this.prefs.ui_text_scale_percent != next_prefs.ui_text_scale_percent;
+                        || this.prefs.ui_text_scale_percent != next_prefs.ui_text_scale_percent
+                        // 第 10 项：工具栏布局变化要立刻反映到独立阅读窗。
+                        || this.prefs.reader_toolbar_left != next_prefs.reader_toolbar_left
+                        || this.prefs.reader_toolbar_right != next_prefs.reader_toolbar_right
+                        || this.prefs.reader_toolbar_fold_right
+                            != next_prefs.reader_toolbar_fold_right;
                     let dark_changed = this.webview_appearance.is_some_and(|(appearance, _)| {
                         let forced_dark = match next_prefs.message_theme.as_str() {
                             "light" => Some(false),
@@ -225,6 +234,7 @@ impl MessageWindow {
             detail,
             app_entity,
             prefs,
+            unread,
             prefer_plain: false,
             expanded_quote_ids: HashSet::new(),
             find_open: false,
@@ -265,6 +275,101 @@ impl MessageWindow {
             .detach();
         }
         cx.notify();
+    }
+
+    /// 工具栏「回复 / 全部回复 / 转发」：交给主窗写信，成功后关闭本窗。
+    fn compose_from_here(
+        &mut self,
+        kind: PopoutReplyKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let d = self.detail.clone();
+        let started = self
+            .app_entity
+            .update(cx, |app, cx| {
+                app.start_popout_compose_from_message(d, kind, cx)
+            })
+            .unwrap_or(false);
+        if started {
+            window.remove_window();
+        } else {
+            self.push_toast(
+                "popout-compose-busy",
+                ToastKind::Warning,
+                "当前已有正在编辑的邮件，请先完成或保存后再回复",
+                Some(ToastAction {
+                    label: "回到当前草稿".into(),
+                    primary: true,
+                    kind: ToastActionKind::FocusActiveCompose,
+                }),
+                cx,
+            );
+        }
+    }
+
+    /// 第 10 项：工具栏按钮的统一分发（按 `ToolbarItem` 落到与主阅读器相同的动作，
+    /// 作用于本窗当前邮件）。归档 / 删除 / 标垃圾完成后关闭本窗。
+    fn run_toolbar_item(
+        &mut self,
+        item: config::ToolbarItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use config::ToolbarItem as T;
+        let d = self.detail.clone();
+        match item {
+            T::Reply => self.compose_from_here(PopoutReplyKind::Reply, window, cx),
+            T::ReplyAll => self.compose_from_here(PopoutReplyKind::ReplyAll, window, cx),
+            T::Forward => self.compose_from_here(PopoutReplyKind::Forward, window, cx),
+            T::Star => {
+                self.detail.flagged = !self.detail.flagged;
+                let d = self.detail.clone();
+                let _ = self
+                    .app_entity
+                    .update(cx, |app, cx| app.toggle_flagged(&d, cx));
+                cx.notify();
+            }
+            T::ReadUnread => {
+                let seen = self.unread;
+                self.unread = !seen;
+                let _ = self
+                    .app_entity
+                    .update(cx, |app, cx| app.set_seen_for_message(&d, seen, cx));
+                cx.notify();
+            }
+            T::Archive => {
+                let _ = self.app_entity.update(cx, |app, cx| {
+                    app.archive_message(d.account_id, d.id, cx);
+                });
+                window.remove_window();
+            }
+            T::Delete => {
+                let _ = self.app_entity.update(cx, |app, cx| {
+                    app.delete_message(d.account_id, d.id, cx);
+                });
+                window.remove_window();
+            }
+            T::Spam => {
+                let _ = self.app_entity.update(cx, |app, cx| {
+                    app.mark_spam_message(d.account_id, d.id, cx);
+                });
+                window.remove_window();
+            }
+            // 「移动到」「标签」由子菜单处理；「稍后处理」尚未实现。
+            T::MoveTo | T::Tags | T::Snooze => {}
+            T::Find => self.toggle_find(window, cx),
+            T::Print => {
+                let pp = print_preview::PrintPreviewState::new(d);
+                let date_style = self.prefs.date_style.clone();
+                let clock_style = self.prefs.clock_style.clone();
+                cx.background_executor()
+                    .spawn(async move {
+                        let _ = print_preview::launch_system_print(&pp, &date_style, &clock_style);
+                    })
+                    .detach();
+            }
+        }
     }
 
     fn toggle_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -559,11 +664,103 @@ impl Render for MessageWindow {
         let text_state = body_view_is_native.then(|| self.ensure_text_state(d.id, &main_html, cx));
         let win_controls =
             window_controls::render_standalone_window_controls("popout-wc", window, cx);
-        let d_reply = d.clone();
-        let d_reply_all = d.clone();
-        let d_fwd = d.clone();
-        let d_star = d.clone();
-        let d_print = d.clone();
+        // 第 10 项：与主阅读器共用 `prefs.reader_toolbar()` 的分组与排序；折叠按
+        // 本窗宽度判定，右组折叠后按原顺序进入「⋯」。
+        let layout = self.prefs.reader_toolbar();
+        let extra_actions = 1;
+        let folded = self.prefs.reader_toolbar_fold_right
+            || window.viewport_size().width.as_f32()
+                < reader_toolbar::fold_threshold(&layout, extra_actions);
+        let tb_plan = reader_toolbar::plan(&layout, folded);
+        let (has_tags, tags, move_folders, demo_mode) = match self.app_entity.upgrade() {
+            Some(app) => {
+                let a = app.read(cx);
+                (
+                    !a.available_tags.is_empty(),
+                    a.available_tags
+                        .iter()
+                        .map(|t| t.name.clone())
+                        .collect::<Vec<String>>(),
+                    a.folders_by_account
+                        .get(&d.account_id)
+                        .map(|list| {
+                            list.iter()
+                                .map(|f| (f.name.clone(), f.path.clone()))
+                                .collect::<Vec<(String, String)>>()
+                        })
+                        .unwrap_or_default(),
+                    a.demo_mode,
+                )
+            }
+            None => (false, Vec::new(), Vec::new(), false),
+        };
+        let tb_context = reader_toolbar::ToolbarContext {
+            has_message: true,
+            flagged: d.flagged,
+            unread: self.unread,
+            demo_mode,
+            find_open: self.find_open,
+            has_tags,
+            has_folders: !move_folders.is_empty(),
+        };
+        let tb_press: reader_toolbar::ToolbarPress = {
+            let entity = cx.entity();
+            Rc::new(move |item, window, cx| {
+                entity.update(cx, |this, cx| this.run_toolbar_item(item, window, cx));
+            })
+        };
+        let tb_menu: reader_toolbar::ToolbarMenuBuilder = {
+            // 子菜单动作落回主窗实体（移动 / 打标签都走主窗已有请求）。
+            let entity = self.app_entity.clone();
+            let folders = move_folders.clone();
+            let current_folder = d.folder_path.clone();
+            let account_id = d.account_id;
+            let message_id = d.id;
+            let tags = tags.clone();
+            Rc::new(move |item, mut menu, _, _| match item {
+                config::ToolbarItem::MoveTo => {
+                    if folders.is_empty() {
+                        return menu.item(PopupMenuItem::new("暂无可用文件夹").disabled(true));
+                    }
+                    for (folder_name, folder_path) in &folders {
+                        let is_current = *folder_path == current_folder;
+                        let target_path = folder_path.clone();
+                        let entity_for_item = entity.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(folder_name.clone())
+                                .disabled(is_current)
+                                .when(is_current, |item| item.icon(Icon::new(IconName::Check)))
+                                .on_click(move |_, _, cx| {
+                                    let path = target_path.clone();
+                                    let _ = entity_for_item.update(cx, |app, cx| {
+                                        app.move_message(account_id, message_id, path, cx);
+                                    });
+                                }),
+                        );
+                    }
+                    menu
+                }
+                config::ToolbarItem::Tags => {
+                    if tags.is_empty() {
+                        return menu.item(PopupMenuItem::new("暂无标签").disabled(true));
+                    }
+                    for name in &tags {
+                        let tag = name.clone();
+                        let entity_for_item = entity.clone();
+                        menu = menu.item(PopupMenuItem::new(name.clone()).on_click(
+                            move |_, _, cx| {
+                                let tag = tag.clone();
+                                let _ = entity_for_item.update(cx, |app, cx| {
+                                    app.toggle_message_tag(account_id, message_id, &tag, cx);
+                                });
+                            },
+                        ));
+                    }
+                    menu
+                }
+                _ => menu,
+            })
+        };
 
         v_flex()
             .size_full()
@@ -593,178 +790,81 @@ impl Render for MessageWindow {
                     .items_center()
                     .border_b_1()
                     .border_color(border)
-                    .child(
-                        Button::new("popout-reply")
-                            .ghost()
-                            .compact()
-                            .icon(IconName::Reply)
-                            .tooltip("回复")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                let d = d_reply.clone();
-                                let started = this
-                                    .app_entity
-                                    .update(cx, |app, cx| {
-                                        app.start_popout_compose_from_message(
-                                            d,
-                                            PopoutReplyKind::Reply,
-                                            cx,
-                                        )
-                                    })
-                                    .unwrap_or(false);
-                                if started {
-                                    window.remove_window();
-                                } else {
-                                    this.push_toast(
-                                        "popout-compose-busy",
-                                        ToastKind::Warning,
-                                        "当前已有正在编辑的邮件，请先完成或保存后再回复",
-                                        Some(ToastAction {
-                                            label: "回到当前草稿".into(),
-                                            primary: true,
-                                            kind: ToastActionKind::FocusActiveCompose,
-                                        }),
-                                        cx,
-                                    );
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new("popout-reply-all")
-                            .ghost()
-                            .compact()
-                            .icon(IconName::ReplyAll)
-                            .tooltip("回复全部")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                let d = d_reply_all.clone();
-                                let started = this
-                                    .app_entity
-                                    .update(cx, |app, cx| {
-                                        app.start_popout_compose_from_message(
-                                            d,
-                                            PopoutReplyKind::ReplyAll,
-                                            cx,
-                                        )
-                                    })
-                                    .unwrap_or(false);
-                                if started {
-                                    window.remove_window();
-                                } else {
-                                    this.push_toast(
-                                        "popout-compose-busy",
-                                        ToastKind::Warning,
-                                        "当前已有正在编辑的邮件，请先完成或保存后再回复",
-                                        Some(ToastAction {
-                                            label: "回到当前草稿".into(),
-                                            primary: true,
-                                            kind: ToastActionKind::FocusActiveCompose,
-                                        }),
-                                        cx,
-                                    );
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new("popout-forward")
-                            .ghost()
-                            .compact()
-                            .icon(IconName::Forward)
-                            .tooltip("转发")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                let d = d_fwd.clone();
-                                let started = this
-                                    .app_entity
-                                    .update(cx, |app, cx| {
-                                        app.start_popout_compose_from_message(
-                                            d,
-                                            PopoutReplyKind::Forward,
-                                            cx,
-                                        )
-                                    })
-                                    .unwrap_or(false);
-                                if started {
-                                    window.remove_window();
-                                } else {
-                                    this.push_toast(
-                                        "popout-compose-busy",
-                                        ToastKind::Warning,
-                                        "当前已有正在编辑的邮件，请先完成或保存后再回复",
-                                        Some(ToastAction {
-                                            label: "回到当前草稿".into(),
-                                            primary: true,
-                                            kind: ToastActionKind::FocusActiveCompose,
-                                        }),
-                                        cx,
-                                    );
-                                }
-                            })),
-                    )
+                    // 第 10 项：与主阅读器共用同一份布局与渲染，宽度不同时折叠结果
+                    // 可以不同，但分组与顺序一致。
                     .child({
-                        let app_w = self.app_entity.clone();
-                        let flagged = d.flagged;
-                        Button::new("popout-star")
-                            .ghost()
-                            .compact()
-                            .icon(if flagged {
-                                IconName::StarFill
-                            } else {
-                                IconName::Star
-                            })
-                            .when(flagged, |b| b.text_color(theme::star_gold()))
-                            .tooltip("星标")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.detail.flagged = !this.detail.flagged;
-                                let d = d_star.clone();
-                                let _ = app_w.update(cx, |app, cx| {
-                                    app.toggle_flagged(&d, cx);
-                                });
-                                cx.notify();
-                            }))
+                        let render = reader_toolbar::ToolbarRender {
+                            context: tb_context,
+                            id_prefix: "popout",
+                            press: tb_press.clone(),
+                            menu: Some(tb_menu.clone()),
+                            on_menu_open: None,
+                        };
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .children(reader_toolbar::render_items(&tb_plan.left, &render))
                     })
                     .child(window_controls::drag_spacer())
-                    .child(
-                        Button::new("popout-find")
-                            .ghost()
-                            .compact()
-                            .icon(IconName::Search)
-                            .selected(self.find_open)
-                            .tooltip("页内查找 (Ctrl+F)")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_find(window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("popout-print")
-                            .ghost()
-                            .compact()
-                            .icon(IconName::FileText)
-                            .tooltip("打印 / 导出 PDF")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let pp = print_preview::PrintPreviewState::new(d_print.clone());
-                                let date_style = this.prefs.date_style.clone();
-                                let clock_style = this.prefs.clock_style.clone();
-                                cx.background_executor()
-                                    .spawn(async move {
-                                        let _ = print_preview::launch_system_print(
-                                            &pp,
-                                            &date_style,
-                                            &clock_style,
-                                        );
-                                    })
-                                    .detach();
-                            })),
-                    )
-                    .child(
-                        Button::new("popout-plain")
-                            .ghost()
-                            .compact()
-                            .icon(IconName::BookText)
-                            .selected(self.prefer_plain)
-                            .tooltip("阅读视图")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.prefer_plain = !this.prefer_plain;
-                                cx.notify();
-                            })),
-                    )
+                    .children(if folded {
+                        Vec::new()
+                    } else {
+                        let render = reader_toolbar::ToolbarRender {
+                            context: tb_context,
+                            id_prefix: "popout",
+                            press: tb_press.clone(),
+                            menu: Some(tb_menu.clone()),
+                            on_menu_open: None,
+                        };
+                        reader_toolbar::render_items(&tb_plan.right, &render)
+                    })
+                    // 配置之外的固定工具：阅读视图开关（同样参与折叠）。
+                    .when(!folded, |el| {
+                        el.child(
+                            Button::new("popout-plain")
+                                .ghost()
+                                .compact()
+                                .icon(IconName::BookText)
+                                .selected(self.prefer_plain)
+                                .tooltip("阅读视图")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.prefer_plain = !this.prefer_plain;
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .when(folded, |el| {
+                        let fold_plan = tb_plan.clone();
+                        let fold_context = tb_context;
+                        let fold_press = tb_press.clone();
+                        let plain_entity = cx.entity();
+                        el.child(
+                            Button::new("popout-overflow")
+                                .ghost()
+                                .compact()
+                                .icon(IconName::Ellipsis)
+                                .tooltip("更多邮件操作")
+                                .dropdown_menu(move |menu, _, _| {
+                                    let menu = reader_toolbar::append_overflow(
+                                        menu,
+                                        &fold_plan,
+                                        &fold_context,
+                                        &fold_press,
+                                    );
+                                    let plain_entity = plain_entity.clone();
+                                    menu.separator().item(
+                                        PopupMenuItem::new("阅读视图")
+                                            .icon(Icon::new(IconName::BookText))
+                                            .on_click(move |_, _, cx| {
+                                                plain_entity.update(cx, |this, cx| {
+                                                    this.prefer_plain = !this.prefer_plain;
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    )
+                                }),
+                        )
+                    })
                     .child(win_controls),
             )
             // 页内查找条。

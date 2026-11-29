@@ -1,7 +1,6 @@
 //! 右栏阅读态（方案文档第三节 1.3）：
-//! - 顶部操作栏 48px：左侧回复 / 回复全部 / 转发 / 星标 / 归档 / 删除；
-//!   右侧标记已读/未读（双向动态切换）+ 复制正文；窗口过窄（<880px，B-5）时
-//!   上述右侧低频动作收进「⋯」下拉菜单。
+//! - 顶部操作栏 48px：左组 / 右组按 `prefs.reader_toolbar()` 分组与排序（第 10 项），
+//!   折叠按阅读器窗格可用宽度判定，折叠时右组按原顺序进入「⋯」下拉菜单。
 //! - 标题区（内边距 16px 24px 8px）：所属账号邮箱胶囊（浅蓝底蓝字圆角）
 //!   + 阅读视图开关与单封邮件亮 / 暗背景切换（B-5）+ 20px 粗体主题。
 //! - 卡片式正文（外层滚动、内边距 12px 24px 24px）：阅读器正文底色
@@ -10,6 +9,8 @@
 //!   （B-2：标为未读 / 星标切换 / 归档 / 删除 / 导出为 .eml / 复制正文 / 查看原文）；
 //!   正文行高 1.6；附件条：横向圆角附件小卡片（接 SaveAttachment + rfd）。
 //! - 空状态：居中淡色邮箱图标 + 「选择一封邮件查看正文」。
+
+use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -24,14 +25,16 @@ use gpui_kit::{
     div, px, AppContext, Context, DragMoveEvent, Entity, InteractiveElement, IntoElement,
     ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
 };
+use kitemail_mail_core::config;
 use kitemail_mail_core::imap_client::{plain_text_to_html, sanitize_html_for_display_with_options};
 use kitemail_mail_core::mime::{split_quoted_html, split_quoted_plain};
 use kitemail_mail_core::{AttachmentMeta, MailRequest, MessageDetail, ThreadMessage};
 
-use crate::app::{split_sender, HylkiApp, ReceiptCardState, READER_OVERFLOW_BREAKPOINT};
+use crate::app::{split_sender, HylkiApp, ReceiptCardState};
 use crate::theme;
 use crate::ui::attachment_drawer::{self, AttachmentDrawerDrag, DrawerAttachment};
 use crate::ui::message_window::LinkPreviewTooltip;
+use crate::ui::reader_toolbar;
 use crate::ui::{avatar, window_controls};
 use crate::webview_host::BodyView;
 
@@ -1276,10 +1279,8 @@ pub(crate) fn render_with_pane_top(
     // 避坑清单第 4 条：render 开头先把语义色 Copy 出来。
     let p = theme::current(cx);
     let (canvas, border, muted_fg, accent) = (p.canvas, p.border, p.text_muted, p.accent);
-    // B-5：窗口宽度低于阈值、偏好「始终折叠」或专注模式偏好触发折叠时收进「⋯」菜单。
-    let narrow_topbar = app.prefs.reader_toolbar_fold_right
-        || (app.focus_mode && app.prefs.focus_fold_toolbar)
-        || window.viewport_size().width.as_f32() < READER_OVERFLOW_BREAKPOINT;
+    // B-5 / 第 10 项：折叠判定（偏好「始终折叠」、专注模式与阅读器窗格宽度）要等
+    // 当前邮件与配置算好后再做，见下方 `tb_plan`。
     let entity_for_overflow = cx.entity();
     let win_controls = window_controls::render_window_controls("reader-wc", window, cx);
 
@@ -1936,6 +1937,99 @@ pub(crate) fn render_with_pane_top(
     let find_active = app.reader_find_active_match;
     let find_total = app.reader_find_total_matches;
 
+    // 第 10 项：按 `prefs.reader_toolbar()` 生成左组 / 右组 / 溢出菜单，折叠按
+    // 阅读器窗格可用宽度（不是整个窗口宽度）判定；「始终折叠」与专注模式折叠走
+    // 同一个渲染条件。配置之外的固定工具（复制正文、新窗口）也参与折叠。
+    let layout = app.prefs.reader_toolbar();
+    let extra_actions = 2;
+    let folded = app.prefs.reader_toolbar_fold_right
+        || (app.focus_mode && app.prefs.focus_fold_toolbar)
+        || app.reader_pane_width(window) < reader_toolbar::fold_threshold(&layout, extra_actions);
+    let tb_plan = reader_toolbar::plan(&layout, folded);
+    let move_account_id = detail.account_id;
+    let move_message_id = detail.id;
+    let current_folder_path = detail.folder_path.clone();
+    let account_folders: Vec<(String, String)> = app
+        .folders_by_account
+        .get(&move_account_id)
+        .map(|list| {
+            list.iter()
+                .map(|f| (f.name.clone(), f.path.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let tb_context = reader_toolbar::ToolbarContext {
+        has_message: true,
+        flagged,
+        unread: is_unread,
+        demo_mode: app.demo_mode,
+        find_open,
+        has_tags: !app.available_tags.is_empty(),
+        has_folders: !account_folders.is_empty(),
+    };
+    let tb_press: reader_toolbar::ToolbarPress = {
+        let entity = cx.entity();
+        Rc::new(move |item, window, cx| {
+            entity.update(cx, |app, cx| app.run_reader_toolbar_item(item, window, cx));
+        })
+    };
+    let tb_menu: reader_toolbar::ToolbarMenuBuilder = {
+        let entity = cx.entity();
+        let folders = account_folders.clone();
+        let current_folder = current_folder_path.clone();
+        let tags: Vec<String> = app.available_tags.iter().map(|t| t.name.clone()).collect();
+        Rc::new(move |item, mut menu, _, _| match item {
+            config::ToolbarItem::MoveTo => {
+                if folders.is_empty() {
+                    return menu.item(PopupMenuItem::new("暂无可用文件夹").disabled(true));
+                }
+                for (folder_name, folder_path) in &folders {
+                    let is_current = *folder_path == current_folder;
+                    let target_path = folder_path.clone();
+                    let entity_for_item = entity.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(folder_name.clone())
+                            .disabled(is_current)
+                            .when(is_current, |item| item.icon(Icon::new(IconName::Check)))
+                            .on_click(move |_, _, cx| {
+                                let path = target_path.clone();
+                                entity_for_item.update(cx, |app, cx| {
+                                    app.move_message(move_account_id, move_message_id, path, cx);
+                                });
+                            }),
+                    );
+                }
+                menu
+            }
+            config::ToolbarItem::Tags => {
+                if tags.is_empty() {
+                    return menu.item(PopupMenuItem::new("暂无标签").disabled(true));
+                }
+                for name in &tags {
+                    let tag = name.clone();
+                    let entity_for_item = entity.clone();
+                    menu = menu.item(PopupMenuItem::new(name.clone()).on_click(move |_, _, cx| {
+                        let tag = tag.clone();
+                        entity_for_item.update(cx, |app, cx| {
+                            app.toggle_message_tag(move_account_id, move_message_id, &tag, cx);
+                        });
+                    }));
+                }
+                menu
+            }
+            _ => menu,
+        })
+    };
+    let tb_menu_open: Rc<dyn Fn(bool, &mut Window, &mut gpui_kit::App)> = {
+        let entity = cx.entity();
+        Rc::new(move |open, _, cx| {
+            entity.update(cx, |app, cx| {
+                app.set_reader_popup_open(open);
+                cx.notify();
+            });
+        })
+    };
+
     v_flex()
         .flex_1()
         .min_w_0()
@@ -1958,197 +2052,48 @@ pub(crate) fn render_with_pane_top(
                 .items_center()
                 .border_b_1()
                 .border_color(border)
-                .child(
+                // 第 10 项：左组按 `prefs.reader_toolbar()` 的顺序平铺，始终显示；
+                // 隐藏项与宿主不支持的项不会出现。
+                .child({
+                    let render = reader_toolbar::ToolbarRender {
+                        context: tb_context,
+                        id_prefix: "reader",
+                        press: tb_press.clone(),
+                        menu: Some(tb_menu.clone()),
+                        on_menu_open: Some(tb_menu_open.clone()),
+                    };
                     h_flex()
                         .gap_1()
                         .items_center()
-                        .child(
-                            action_button("reader-reply", IconName::Reply, "回复").on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    if let Some(detail) = this.selected_message.clone() {
-                                        this.start_reply(&detail, window, cx);
-                                    }
-                                }),
-                            ),
-                        )
-                        .child(
-                            action_button("reader-reply-all", IconName::ReplyAll, "回复全部")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    if let Some(detail) = this.selected_message.clone() {
-                                        this.start_reply_all(&detail, window, cx);
-                                    }
-                                })),
-                        )
-                        .child(
-                            action_button("reader-forward", IconName::Forward, "转发").on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    if let Some(detail) = this.selected_message.clone() {
-                                        this.start_forward(&detail, window, cx);
-                                    }
-                                }),
-                            ),
-                        )
-                        .child(
-                            Button::new("reader-star")
-                                .ghost()
-                                .compact()
-                                .icon(if flagged {
-                                    IconName::StarFill
-                                } else {
-                                    IconName::Star
-                                })
-                                // 激活（已加星标）时统一用琥珀金星标色。
-                                .when(flagged, |btn| btn.text_color(theme::star_gold()))
-                                .tooltip(if flagged { "取消星标" } else { "加星标" })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(detail) = this.selected_message.clone() {
-                                        this.toggle_flagged(&detail, cx);
-                                    }
-                                })),
-                        )
-                        // 迭代 2：归档 / 删除 / 标垃圾 / 移动到文件夹接线（IMAP MOVE / Graph move）；
-                        // 演示模式不支持服务端移动，隐藏这些入口。
-                        .when(!app.demo_mode, |el| {
-                            let move_account_id = detail.account_id;
-                            let move_message_id = detail.id;
-                            let current_folder_path = detail.folder_path.clone();
-                            let account_folders: Vec<(String, String)> = app
-                                .folders_by_account
-                                .get(&move_account_id)
-                                .map(|list| {
-                                    list.iter()
-                                        .map(|f| (f.name.clone(), f.path.clone()))
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            let move_entity = cx.entity();
-                            let popup_entity = cx.entity();
-                            el.child(
-                                action_button("reader-archive", IconName::Archive, "归档")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.archive_selected(cx);
-                                    })),
-                            )
-                            .child(
-                                action_button("reader-spam", IconName::Ban, "标记为垃圾邮件")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.mark_spam_selected(cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("reader-move-to")
-                                    .ghost()
-                                    .compact()
-                                    .icon(IconName::FolderClosed)
-                                    .tooltip("移动到文件夹...")
-                                    .dropdown_menu(move |mut menu, _, _| {
-                                        if account_folders.is_empty() {
-                                            menu = menu.item(
-                                                PopupMenuItem::new("暂无可用文件夹").disabled(true),
-                                            );
-                                            return menu;
-                                        }
-                                        for (folder_name, folder_path) in &account_folders {
-                                            let is_current = *folder_path == current_folder_path;
-                                            let target_path = folder_path.clone();
-                                            let entity_for_item = move_entity.clone();
-                                            menu = menu.item(
-                                                PopupMenuItem::new(folder_name.clone())
-                                                    .disabled(is_current)
-                                                    .when(is_current, |item| {
-                                                        item.icon(Icon::new(IconName::Check))
-                                                    })
-                                                    .on_click(move |_, _, cx| {
-                                                        let path = target_path.clone();
-                                                        entity_for_item.update(cx, |this, cx| {
-                                                            this.move_message(
-                                                                move_account_id,
-                                                                move_message_id,
-                                                                path,
-                                                                cx,
-                                                            );
-                                                        });
-                                                    }),
-                                            );
-                                        }
-                                        menu
-                                    })
-                                    .on_open_change(move |open, _, cx| {
-                                        popup_entity.update(cx, |app, cx| {
-                                            app.set_reader_popup_open(*open);
-                                            cx.notify();
-                                        });
-                                    }),
-                            )
-                            .child(
-                                action_button("reader-delete", IconName::Trash, "删除").on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.delete_selected(cx);
-                                    }),
-                                ),
-                            )
-                        }),
-                )
+                        .children(reader_toolbar::render_items(&tb_plan.left, &render))
+                })
                 .child(window_controls::drag_spacer())
-                // 右侧操作组：动态标记已读/未读 + 复制正文（严格放在 48px 顶栏内）。
-                // 缩放改为 Ctrl+= / Ctrl+- / Ctrl+0 快捷键 + 标题区缩放胶囊（S-8），不再常驻顶栏。
-                // B-5：HTML/纯文本切换升级为标题区「阅读视图」按钮（低频且与阅读视图语义重合）；
-                // 窗口宽度低于 READER_OVERFLOW_BREAKPOINT（880px，≈三栏最小宽度之和的下限）
-                // 时剩余低频动作收进「⋯」下拉，宽窗口仍平铺（对齐原版 reader 顶栏折叠 #475）。
+                // 第 10 项：右组按同一配置顺序平铺；折叠时（「始终折叠」/ 专注模式 /
+                // 阅读器窗格放不下）整组按原顺序进入「⋯」菜单。
                 .child(
                     h_flex()
                         .gap_1()
                         .pr_1()
                         .items_center()
-                        .when(!narrow_topbar, |el| {
+                        .children(if folded {
+                            Vec::new()
+                        } else {
+                            let render = reader_toolbar::ToolbarRender {
+                                context: tb_context,
+                                id_prefix: "reader",
+                                press: tb_press.clone(),
+                                menu: Some(tb_menu.clone()),
+                                on_menu_open: Some(tb_menu_open.clone()),
+                            };
+                            reader_toolbar::render_items(&tb_plan.right, &render)
+                        })
+                        // 配置之外的固定工具：复制正文 / 在新窗口打开（同样参与折叠）。
+                        .when(!folded, |el| {
                             el.child(
-                                Button::new("reader-toggle-seen")
-                                    .ghost()
-                                    .compact()
-                                    .icon(if is_unread {
-                                        IconName::MailOpen
-                                    } else {
-                                        IconName::Mail
-                                    })
-                                    .tooltip(if is_unread {
-                                        "标记为已读"
-                                    } else {
-                                        "标记为未读"
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_message_seen(cx);
-                                    })),
-                            )
-                            .child(
                                 action_button("reader-copy-body", IconName::Copy, "复制正文")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.copy_selected_body(cx);
                                     })),
-                            )
-                            .child(
-                                Button::new("reader-find-btn")
-                                    .ghost()
-                                    .compact()
-                                    .icon(IconName::Search)
-                                    .selected(find_open)
-                                    .tooltip("页内查找 (Ctrl+F)")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.toggle_reader_find(window, cx);
-                                    })),
-                            )
-                            .child(
-                                action_button(
-                                    "reader-print-btn",
-                                    IconName::FileText,
-                                    "打印 / 导出 PDF",
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        if let Some(detail) = this.selected_message.clone() {
-                                            this.open_print_preview(detail, cx);
-                                        }
-                                    },
-                                )),
                             )
                             .child(
                                 action_button(
@@ -2165,8 +2110,13 @@ pub(crate) fn render_with_pane_top(
                                 )),
                             )
                         })
-                        .when(narrow_topbar, |el| {
+                        .when(folded, |el| {
                             let popup_entity = cx.entity();
+                            let fold_plan = tb_plan.clone();
+                            let fold_context = tb_context;
+                            let fold_press = tb_press.clone();
+                            let e_copy = entity_for_overflow.clone();
+                            let e_pop = entity_for_overflow.clone();
                             el.child(
                                 Button::new("reader-overflow")
                                     .ghost()
@@ -2174,73 +2124,37 @@ pub(crate) fn render_with_pane_top(
                                     .icon(IconName::Ellipsis)
                                     .tooltip("更多邮件操作")
                                     .dropdown_menu(move |menu, _, _| {
-                                        let e_seen = entity_for_overflow.clone();
-                                        let e_copy = entity_for_overflow.clone();
-                                        let e_find = entity_for_overflow.clone();
-                                        let e_print = entity_for_overflow.clone();
-                                        let e_pop = entity_for_overflow.clone();
-                                        menu.item(
-                                            PopupMenuItem::new(if is_unread {
-                                                "标记为已读"
-                                            } else {
-                                                "标记为未读"
-                                            })
-                                            .icon(Icon::new(if is_unread {
-                                                IconName::MailOpen
-                                            } else {
-                                                IconName::Mail
-                                            }))
-                                            .on_click(move |_, _, cx| {
-                                                e_seen.update(cx, |app, cx| {
-                                                    app.toggle_message_seen(cx);
-                                                });
-                                            }),
-                                        )
-                                        .item(
-                                            PopupMenuItem::new("复制正文")
-                                                .icon(Icon::new(IconName::Copy))
-                                                .on_click(move |_, _, cx| {
-                                                    e_copy.update(cx, |app, cx| {
-                                                        app.copy_selected_body(cx);
-                                                    });
-                                                }),
-                                        )
-                                        .separator()
-                                        .item(
-                                            PopupMenuItem::new("页内查找 (Ctrl+F)")
-                                                .icon(Icon::new(IconName::Search))
-                                                .on_click(move |_, window, cx| {
-                                                    e_find.update(cx, |app, cx| {
-                                                        app.toggle_reader_find(window, cx);
-                                                    });
-                                                }),
-                                        )
-                                        .item(
-                                            PopupMenuItem::new("打印 / 导出 PDF")
-                                                .icon(Icon::new(IconName::FileText))
-                                                .on_click(move |_, _, cx| {
-                                                    e_print.update(cx, |app, cx| {
-                                                        if let Some(d) =
-                                                            app.selected_message.clone()
-                                                        {
-                                                            app.open_print_preview(d, cx);
-                                                        }
-                                                    });
-                                                }),
-                                        )
-                                        .item(
-                                            PopupMenuItem::new("在新窗口打开邮件")
-                                                .icon(Icon::new(IconName::ExternalLink))
-                                                .on_click(move |_, _, cx| {
-                                                    e_pop.update(cx, |app, cx| {
-                                                        if let Some(d) =
-                                                            app.selected_message.clone()
-                                                        {
-                                                            app.pop_out_message_window(d, cx);
-                                                        }
-                                                    });
-                                                }),
-                                        )
+                                        let menu = reader_toolbar::append_overflow(
+                                            menu,
+                                            &fold_plan,
+                                            &fold_context,
+                                            &fold_press,
+                                        );
+                                        let e_copy = e_copy.clone();
+                                        let e_pop = e_pop.clone();
+                                        menu.separator()
+                                            .item(
+                                                PopupMenuItem::new("复制正文")
+                                                    .icon(Icon::new(IconName::Copy))
+                                                    .on_click(move |_, _, cx| {
+                                                        e_copy.update(cx, |app, cx| {
+                                                            app.copy_selected_body(cx);
+                                                        });
+                                                    }),
+                                            )
+                                            .item(
+                                                PopupMenuItem::new("在新窗口打开邮件")
+                                                    .icon(Icon::new(IconName::ExternalLink))
+                                                    .on_click(move |_, _, cx| {
+                                                        e_pop.update(cx, |app, cx| {
+                                                            if let Some(d) =
+                                                                app.selected_message.clone()
+                                                            {
+                                                                app.pop_out_message_window(d, cx);
+                                                            }
+                                                        });
+                                                    }),
+                                            )
                                     })
                                     .on_open_change(move |open, _, cx| {
                                         popup_entity.update(cx, |app, cx| {
