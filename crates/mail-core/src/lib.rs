@@ -36,6 +36,7 @@ pub mod snooze;
 pub mod strip;
 #[cfg(windows)]
 mod sysdate;
+pub mod translate;
 pub mod update;
 pub mod verify;
 pub mod worker;

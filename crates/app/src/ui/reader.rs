@@ -824,6 +824,11 @@ fn render_message_card(
                     ),
             )
         })
+        // 审计第 19 项：翻译入口与可折叠译文卡片（偏好开关打开且引擎接入时出现）。
+        .when_some(
+            crate::ui::translate::render_reader_section(app, msg_id, body_text, p, cx),
+            |card, section| card.child(section),
+        )
         .when_some(spoof_banner, |card, warning| {
             card.child(
                 h_flex()

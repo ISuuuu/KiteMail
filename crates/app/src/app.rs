@@ -911,6 +911,13 @@ pub(crate) enum PendingRowAction {
     ViewSource,
 }
 
+/// 审计第 19 项：翻译任务落到哪一端（决定回包写入哪份状态）。
+#[derive(Clone, Copy, Debug)]
+enum TranslateTarget {
+    Reader(u32),
+    Composer,
+}
+
 pub(crate) struct HylkiApp {
     pub(crate) focus_handle: FocusHandle,
     pub(crate) demo_mode: bool,
@@ -1050,6 +1057,14 @@ pub(crate) struct HylkiApp {
     pub(crate) compose_cloud_prompt: Option<Vec<String>>,
     /// 审计第 18 项：正在上传到云盘的附件数（用于写信页「正在上传」状态条）。
     pub(crate) compose_cloud_busy: usize,
+    /// 审计第 19 项：阅读端翻译状态（按邮件 ID 绑定的一张可折叠译文卡片）。
+    pub(crate) reader_translation: Option<crate::ui::translate::ReaderTranslationState>,
+    /// 审计第 19 项：阅读端翻译请求代际（发起新请求即推进，过期回包丢弃）。
+    reader_translation_generation: u64,
+    /// 审计第 19 项：写信端翻译预览状态（先预览译文再应用，可撤销恢复原文）。
+    pub(crate) compose_translation: Option<crate::ui::translate::ComposeTranslationState>,
+    /// 审计第 19 项：写信端翻译请求代际（写信会话切换后过期回包丢弃）。
+    compose_translation_generation: u64,
     /// 写信字段内联校验错误与模板保存内联错误。
     pub(crate) compose_field_errors: ComposeFieldErrors,
     pub(crate) compose_template_error: Option<SharedString>,
@@ -1709,6 +1724,10 @@ impl HylkiApp {
                 compose_attachment_reminder: None,
                 compose_cloud_prompt: None,
                 compose_cloud_busy: 0,
+                reader_translation: None,
+                reader_translation_generation: 0,
+                compose_translation: None,
+                compose_translation_generation: 0,
                 compose_field_errors: ComposeFieldErrors::default(),
                 compose_template_error: None,
                 cfg_feedback: None,
@@ -2050,6 +2069,10 @@ impl HylkiApp {
             compose_attachment_reminder: None,
             compose_cloud_prompt: None,
             compose_cloud_busy: 0,
+            reader_translation: None,
+            reader_translation_generation: 0,
+            compose_translation: None,
+            compose_translation_generation: 0,
             compose_field_errors: ComposeFieldErrors::default(),
             compose_template_error: None,
             cfg_feedback: None,
@@ -7976,6 +7999,242 @@ impl HylkiApp {
         .detach();
     }
 
+    // ---- 审计第 19 项：翻译（LibreTranslate 最小闭环） ----
+
+    /// 共享后台任务：决策放行后在后台执行器跑一次真实翻译请求，
+    /// 回 UI 线程后按目标端写回状态；写信会话已切换的过期回包直接丢弃。
+    fn spawn_translation_job(
+        &mut self,
+        plan: kitemail_mail_core::translate::TranslatePlan,
+        text: String,
+        target: TranslateTarget,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { kitemail_mail_core::translate::run_translation(&plan, &text) })
+                .await;
+            let _ = this.update(cx, |app, cx| match target {
+                TranslateTarget::Reader(msg_id) => {
+                    app.finish_reader_translation(msg_id, generation, result, cx);
+                }
+                TranslateTarget::Composer => {
+                    app.finish_compose_translation(generation, result, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 阅读端入口：点「翻译正文」后按偏好决策，放行则后台翻译整段正文
+    /// （不含历史引用；原生卡片暂无选中提取能力，回包卡片上会注明）。
+    pub(crate) fn request_reader_translation(
+        &mut self,
+        msg_id: u32,
+        body_text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let text = crate::ui::translate::translate_main_body(body_text);
+        let prefs = &self.prefs;
+        let decision = kitemail_mail_core::translate::decide(
+            &prefs.translation_engine,
+            &prefs.translation_api_url,
+            &prefs.translation_target_language,
+            true,
+            prefs.translation_offer_reader,
+            prefs.translation_offer_composer,
+            kitemail_mail_core::translate::Surface::Reader,
+            &text,
+        );
+        match decision {
+            kitemail_mail_core::translate::Decision::Blocked(reason) => {
+                self.push_toast(
+                    "translate-blocked",
+                    ToastKind::Warning,
+                    reason.message(),
+                    None,
+                    cx,
+                );
+            }
+            kitemail_mail_core::translate::Decision::Plan(plan) => {
+                self.reader_translation_generation += 1;
+                let generation = self.reader_translation_generation;
+                self.reader_translation = Some(crate::ui::translate::ReaderTranslationState {
+                    msg_id,
+                    generation,
+                    run: crate::ui::translate::TranslateRunState::Loading,
+                    show_translation: true,
+                });
+                self.spawn_translation_job(
+                    plan,
+                    text,
+                    TranslateTarget::Reader(msg_id),
+                    generation,
+                    cx,
+                );
+                cx.notify();
+            }
+        }
+    }
+
+    /// 阅读端回包：邮件 ID 或代际任一变化（切走邮件 / 又发起新请求）即丢弃。
+    fn finish_reader_translation(
+        &mut self,
+        msg_id: u32,
+        generation: u64,
+        result: Result<String, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.reader_translation.as_mut() else {
+            return;
+        };
+        if state.msg_id != msg_id || state.generation != generation {
+            return;
+        }
+        state.run = match result {
+            Ok(text) => crate::ui::translate::TranslateRunState::Done(text),
+            Err(err) => crate::ui::translate::TranslateRunState::Failed(err),
+        };
+        cx.notify();
+    }
+
+    /// 译文 / 原文回切。
+    pub(crate) fn toggle_reader_translation_visibility(&mut self, cx: &mut Context<Self>) {
+        if let Some(state) = self.reader_translation.as_mut() {
+            state.show_translation = !state.show_translation;
+            cx.notify();
+        }
+    }
+
+    /// 收起阅读端译文卡片。
+    pub(crate) fn dismiss_reader_translation(&mut self, cx: &mut Context<Self>) {
+        if self.reader_translation.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// 写信端入口：拆出 `-- ` 签名块后翻译正文；先出预览，用户确认才应用。
+    pub(crate) fn request_compose_translation(&mut self, cx: &mut Context<Self>) {
+        let body = self.compose_body.read(cx).value().to_string();
+        let (main, _signature) = kitemail_mail_core::translate::split_signature(&body);
+        let prefs = &self.prefs;
+        let decision = kitemail_mail_core::translate::decide(
+            &prefs.translation_engine,
+            &prefs.translation_api_url,
+            &prefs.translation_target_language,
+            true,
+            prefs.translation_offer_reader,
+            prefs.translation_offer_composer,
+            kitemail_mail_core::translate::Surface::Composer,
+            &main,
+        );
+        match decision {
+            kitemail_mail_core::translate::Decision::Blocked(reason) => {
+                self.push_compose_or_main_toast(
+                    "compose-translate-blocked",
+                    ToastKind::Warning,
+                    reason.message(),
+                    None,
+                    cx,
+                );
+            }
+            kitemail_mail_core::translate::Decision::Plan(plan) => {
+                self.compose_translation_generation += 1;
+                let generation = self.compose_translation_generation;
+                self.compose_translation = Some(crate::ui::translate::ComposeTranslationState {
+                    generation,
+                    run: crate::ui::translate::TranslateRunState::Loading,
+                    original_body: body,
+                    translated_body: String::new(),
+                    applied: false,
+                });
+                self.spawn_translation_job(plan, main, TranslateTarget::Composer, generation, cx);
+                cx.notify();
+            }
+        }
+    }
+
+    /// 写信端回包：代际不匹配（写信会话已切换 / 又发起新请求）即丢弃；
+    /// 成功时把签名块原样接回译文末尾，进入「先预览再应用」状态。
+    fn finish_compose_translation(
+        &mut self,
+        generation: u64,
+        result: Result<String, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.compose_translation.as_mut() else {
+            return;
+        };
+        if state.generation != generation {
+            return;
+        }
+        state.run = match result {
+            Ok(text) => {
+                let signature =
+                    kitemail_mail_core::translate::split_signature(&state.original_body).1;
+                state.translated_body =
+                    kitemail_mail_core::translate::reattach_signature(&text, signature.as_deref());
+                crate::ui::translate::TranslateRunState::Done(state.translated_body.clone())
+            }
+            Err(err) => crate::ui::translate::TranslateRunState::Failed(err),
+        };
+        cx.notify();
+    }
+
+    /// 应用译文：替换写信正文；签名块在翻译前已拆出、此处原样接回，
+    /// 不受译文影响。原文保留在状态里供撤销。
+    pub(crate) fn apply_compose_translation(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut state) = self.compose_translation.clone() else {
+            return;
+        };
+        if state.applied {
+            return;
+        }
+        let crate::ui::translate::TranslateRunState::Done(translated) = state.run.clone() else {
+            return;
+        };
+        if translated.is_empty() {
+            return;
+        }
+        state.applied = true;
+        self.compose_translation = Some(state);
+        self.compose_body
+            .update(cx, |s, cx| s.set_value(translated, window, cx));
+        self.schedule_draft_autosave(cx);
+        cx.notify();
+    }
+
+    /// 撤销：把写信正文恢复为翻译前的原文（译文卡片保留，可再次应用）。
+    pub(crate) fn undo_compose_translation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.compose_translation.as_ref() else {
+            return;
+        };
+        if !state.applied {
+            return;
+        }
+        let original = state.original_body.clone();
+        if let Some(state) = self.compose_translation.as_mut() {
+            state.applied = false;
+        }
+        self.compose_body
+            .update(cx, |s, cx| s.set_value(original, window, cx));
+        self.schedule_draft_autosave(cx);
+        cx.notify();
+    }
+
+    /// 放弃写信端译文预览。
+    pub(crate) fn dismiss_compose_translation(&mut self, cx: &mut Context<Self>) {
+        if self.compose_translation.take().is_some() {
+            cx.notify();
+        }
+    }
+
     // ---- WP-10-5：写信模板（Save as Template） ----
 
     /// 把模板内容填回写信器：收件人、主题、正文、正文格式与附件一并恢复。
@@ -8305,6 +8564,10 @@ impl HylkiApp {
         // 离开写信会话：撤下超阈值云盘上传提示；仍在后台上传的结果因代际号
         // 变化会被丢弃，不改动后续写信内容。
         self.compose_cloud_prompt = None;
+        // 审计第 19 项：写信端翻译预览同样随会话结束撤下；仍在途的翻译回包
+        // 因代际号变化会被丢弃。
+        self.compose_translation = None;
+        self.compose_translation_generation += 1;
         #[cfg(windows)]
         {
             if let Some((_, ref host)) = self.compose_preview_webview {
