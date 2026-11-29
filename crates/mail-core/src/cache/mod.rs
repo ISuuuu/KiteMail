@@ -960,10 +960,12 @@ impl CacheStore {
     }
 
     /// 返回一批仍缺少可搜索正文的邮件，包括升级前缓存的邮件头。
+    /// `since_ts` 为历史下载窗口下限（审计第 6 项），`None` 表示不限。
     pub fn list_unindexed_messages(
         &self,
         folder_id: u32,
         limit: usize,
+        since_ts: Option<i64>,
     ) -> Result<Vec<(u32, u32, String)>, String> {
         let Some((account_id, local_fid)) = self.resolve_scoped_account(folder_id)? else {
             return Ok(Vec::new());
@@ -971,7 +973,19 @@ impl CacheStore {
         let Some(db) = self.open_existing_account_for_read(account_id)? else {
             return Ok(Vec::new());
         };
-        db.list_unindexed_messages(local_fid, limit)
+        db.list_unindexed_messages(local_fid, limit, since_ts)
+    }
+
+    /// 该文件夹已缓存邮件里最早的接收时间（Unix 秒；无缓存为 `None`）。
+    /// 后台历史索引用它判断是否已到历史下载窗口下限（审计第 6 项）。
+    pub fn folder_oldest_received_ts(&self, folder_id: u32) -> Result<Option<i64>, String> {
+        let Some((account_id, local_fid)) = self.resolve_scoped_account(folder_id)? else {
+            return Ok(None);
+        };
+        let Some(db) = self.open_existing_account_for_read(account_id)? else {
+            return Ok(None);
+        };
+        db.folder_oldest_received_ts(local_fid)
     }
 
     /// 保存独立的搜索正文，空串表示已检查此邮件。

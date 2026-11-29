@@ -970,17 +970,21 @@ impl AccountDb {
         &self,
         local_folder_id: u32,
         limit: usize,
+        since_ts: Option<i64>,
     ) -> Result<Vec<(u32, u32, String)>, String> {
         let mut stmt = self
             .mail_conn
             .prepare(
+                // `since_ts` 是历史下载窗口（审计第 6 项）的下限：只预取窗口内的正文，
+                // `None` 时不加限制（全部缓存）。
                 "SELECT id, uid, remote_id FROM messages
                  WHERE folder_id = ?1 AND body_loaded = 0 AND index_text IS NULL
+                   AND date_ts >= COALESCE(?3, date_ts)
                  ORDER BY id LIMIT ?2",
             )
             .map_err(|e| format!("查询待索引邮件失败: {e}"))?;
         let rows = stmt
-            .query_map(params![local_folder_id, limit as i64], |row| {
+            .query_map(params![local_folder_id, limit as i64, since_ts], |row| {
                 Ok((
                     row.get::<_, u32>(0)?,
                     row.get::<_, u32>(1)?,
@@ -995,6 +999,22 @@ impl AccountDb {
             out.push((self.encode(local_msg_id)?, uid, remote_id));
         }
         Ok(out)
+    }
+
+    /// 该文件夹已缓存邮件里最早的 `date_ts`（Unix 秒）。历史下载窗口（审计
+    /// 第 6 项）用它判断后台历史索引是否已经走到窗口下限：已经缓存了比下限
+    /// 更早的邮件，就不必再向更早分页。
+    pub(crate) fn folder_oldest_received_ts(
+        &self,
+        local_folder_id: u32,
+    ) -> Result<Option<i64>, String> {
+        self.mail_conn
+            .query_row(
+                "SELECT MIN(date_ts) FROM messages WHERE folder_id = ?1",
+                params![local_folder_id],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .map_err(|e| format!("读取文件夹最早邮件时间失败: {e}"))
     }
 
     pub(crate) fn store_index_text(&self, local_msg_id: u32, text: &str) -> Result<(), String> {
