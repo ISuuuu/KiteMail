@@ -3344,6 +3344,42 @@ impl HylkiApp {
                         }
                     }
                 }
+                WorkerEvent::FilterRulesFinished {
+                    account_id: _,
+                    report,
+                } => {
+                    // 自动执行只回报有结果的那些轮次；手动运行总会回来，反馈写进
+                    // 设置页的过滤器反馈条。
+                    let text = SharedString::from(report.summary());
+                    let ok = report.failed == 0;
+                    self.with_settings_window(cx, move |win, _, cx| {
+                        win.filter_feedback = Some((ok, text.clone()));
+                        cx.notify();
+                    });
+                    if report.manual {
+                        self.push_settings_or_main_toast(
+                            "filter-run-report",
+                            if ok {
+                                ToastKind::Success
+                            } else {
+                                ToastKind::Warning
+                            },
+                            report.summary(),
+                            None,
+                            cx,
+                        );
+                    } else if report.failed > 0 {
+                        // 自动执行只在有失败时打扰：失败动作已保留邮件真实状态。
+                        self.push_settings_or_main_toast(
+                            "filter-auto-report",
+                            ToastKind::Warning,
+                            report.summary(),
+                            None,
+                            cx,
+                        );
+                    }
+                    cx.notify();
+                }
                 WorkerEvent::AccountSyncFinished {
                     account_id,
                     user_initiated,

@@ -1079,6 +1079,70 @@ impl AccountDb {
             .collect()
     }
 
+    /// 过滤规则候选邮件：只带出匹配与动作判定需要的列（正文另走
+    /// [`Self::message_body_texts`]，避免一次把所有正文读进内存）。
+    pub(crate) fn folder_filter_candidates(
+        &self,
+        local_folder_id: u32,
+        folder_path: &str,
+    ) -> Result<Vec<super::FilterCandidateRow>, String> {
+        let mut stmt = self
+            .mail_conn
+            .prepare(
+                "
+                SELECT id, uid, sender, recipients, cc, subject, preview, tags,
+                       message_id, date_ts, unread, flagged, body_loaded
+                FROM messages
+                WHERE folder_id = ?1
+                ORDER BY date_ts DESC, uid DESC
+                ",
+            )
+            .map_err(|e| format!("查询过滤规则候选邮件失败: {e}"))?;
+        let rows = stmt
+            .query_map(params![local_folder_id], |row| {
+                Ok((
+                    row.get::<_, u32>(0)?,
+                    super::FilterCandidateRow {
+                        message_id: 0,
+                        uid: row.get::<_, u32>(1)?,
+                        sender: row.get::<_, String>(2)?,
+                        recipients: row.get::<_, String>(3)?,
+                        cc: row.get::<_, String>(4)?,
+                        subject: row.get::<_, String>(5)?,
+                        preview: row.get::<_, String>(6)?,
+                        tags: row.get::<_, String>(7)?,
+                        rfc_message_id: row.get::<_, String>(8)?,
+                        date_ts: row.get::<_, i64>(9)?,
+                        unread: row.get::<_, i64>(10)? != 0,
+                        flagged: row.get::<_, i64>(11)? != 0,
+                        body_loaded: row.get::<_, i64>(12)? != 0,
+                        folder_path: folder_path.to_string(),
+                    },
+                ))
+            })
+            .map_err(|e| format!("遍历过滤规则候选邮件失败: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("解析过滤规则候选邮件失败: {e}"))?;
+        rows.into_iter()
+            .map(|(local_id, mut row)| {
+                row.message_id = self.encode(local_id)?;
+                Ok(row)
+            })
+            .collect()
+    }
+
+    /// 读取指定邮件已缓存的正文纯文本（只含 `message_bodies` 里已有的行）。
+    pub(crate) fn message_body_texts(
+        &self,
+        local_msg_ids: &[u32],
+    ) -> Result<HashMap<u32, String>, String> {
+        Ok(self
+            .load_content_bodies_map(local_msg_ids)?
+            .into_iter()
+            .map(|(id, (text, _html))| (id, text))
+            .collect())
+    }
+
     pub(crate) fn commit_folder_headers_with_remote(
         &mut self,
         local_folder_id: u32,
@@ -3557,145 +3621,6 @@ impl AccountDb {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("解析联系人来源失败: {e}"))?;
         Ok(rows)
-    }
-
-    pub(crate) fn apply_filter_rules(
-        &mut self,
-        account_email: &str,
-        rules: &[&crate::config::FilterRule],
-    ) -> Result<usize, String> {
-        use crate::config::{FilterField, FilterMatch};
-
-        let matching_rules: Vec<&&crate::config::FilterRule> = rules
-            .iter()
-            .filter(|r| {
-                r.account_email.trim().is_empty()
-                    || r.account_email.trim().eq_ignore_ascii_case(account_email)
-            })
-            .collect();
-        if matching_rules.is_empty() {
-            return Ok(0);
-        }
-
-        let needs_body = matching_rules
-            .iter()
-            .any(|r| matches!(r.field, FilterField::Body));
-
-        let rows: Vec<(u32, i64, String, String, String, String, bool, bool, bool)> = {
-            let mut stmt = self
-                .mail_conn
-                .prepare(
-                    "
-                    SELECT m.id, m.folder_id, m.sender, m.recipients, m.subject,
-                           m.preview, m.unread, m.flagged, m.body_loaded
-                    FROM messages m
-                    ",
-                )
-                .map_err(|e| format!("读取缓存邮件失败: {e}"))?;
-            let collected = stmt
-                .query_map([], |row| {
-                    Ok((
-                        row.get::<_, u32>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, String>(5)?,
-                        row.get::<_, i64>(6)? != 0,
-                        row.get::<_, i64>(7)? != 0,
-                        row.get::<_, i64>(8)? != 0,
-                    ))
-                })
-                .map_err(|e| format!("遍历缓存邮件失败: {e}"))?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| format!("解析邮件行失败: {e}"))?;
-            collected
-        };
-
-        let bodies_map = if needs_body {
-            let ids: Vec<u32> = rows.iter().filter(|r| r.8).map(|r| r.0).collect();
-            self.load_content_bodies_map(&ids)?
-        } else {
-            HashMap::new()
-        };
-
-        let mut updated = 0usize;
-        for (msg_id, folder_id, sender, recipients, subject, preview, unread, flagged, _) in rows {
-            let body_for_rule = bodies_map
-                .get(&msg_id)
-                .map(|(t, _)| t.as_str())
-                .unwrap_or(preview.as_str());
-            for rule in &matching_rules {
-                let haystack = match rule.field {
-                    FilterField::From => sender.as_str(),
-                    FilterField::To => recipients.as_str(),
-                    FilterField::Subject => subject.as_str(),
-                    FilterField::Body => body_for_rule,
-                }
-                .to_lowercase();
-                let needle = rule.value.trim().to_lowercase();
-                let matched = match rule.matcher {
-                    FilterMatch::Contains => haystack.contains(&needle),
-                    FilterMatch::Equals => haystack.trim() == needle,
-                    FilterMatch::StartsWith => haystack.trim_start().starts_with(&needle),
-                    FilterMatch::EndsWith => haystack.trim_end().ends_with(&needle),
-                };
-                if !matched {
-                    continue;
-                }
-
-                let mut changed = false;
-                if rule.mark_read && unread {
-                    self.mail_conn
-                        .execute(
-                            "UPDATE messages SET unread = 0 WHERE id = ?1",
-                            params![msg_id],
-                        )
-                        .map_err(|e| format!("过滤器标记已读失败: {e}"))?;
-                    changed = true;
-                }
-                if rule.star && !flagged {
-                    self.mail_conn
-                        .execute(
-                            "UPDATE messages SET flagged = 1 WHERE id = ?1",
-                            params![msg_id],
-                        )
-                        .map_err(|e| format!("过滤器标星失败: {e}"))?;
-                    changed = true;
-                }
-                let target_folder = if !rule.move_to_folder.trim().is_empty() {
-                    Some(rule.move_to_folder.trim())
-                } else if rule.archive {
-                    Some("Archive")
-                } else {
-                    None
-                };
-                if let Some(target) = target_folder {
-                    if let Some(dest_id) = self
-                        .mail_conn
-                        .query_row(
-                            "SELECT id FROM folders WHERE (LOWER(path) = LOWER(?1) OR LOWER(name) = LOWER(?1)) LIMIT 1",
-                            params![target],
-                            |r| r.get::<_, i64>(0),
-                        )
-                        .optional()
-                        .map_err(|e| format!("查询目标文件夹失败: {e}"))?
-                    {
-                        if dest_id != folder_id {
-                            let _ = self.mail_conn.execute(
-                                "UPDATE messages SET folder_id = ?1 WHERE id = ?2",
-                                params![dest_id, msg_id],
-                            );
-                            changed = true;
-                        }
-                    }
-                }
-                if changed {
-                    updated += 1;
-                }
-            }
-        }
-        Ok(updated)
     }
 
     pub(crate) fn remove_message(&mut self, local_msg_id: u32) -> Result<Option<u32>, String> {

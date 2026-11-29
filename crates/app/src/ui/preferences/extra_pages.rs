@@ -16,6 +16,7 @@ use kitemail_mail_core::config::{
     self, AppPreferences, CloudStorageAccount, ContactSourceEntry, FilterField, FilterMatch,
     FilterRule, PgpKeyEntry, SmartFolderConfig,
 };
+use kitemail_mail_core::MailRequest;
 
 use crate::app::HylkiApp;
 use crate::theme::HylkiPalette;
@@ -1655,12 +1656,12 @@ pub(crate) fn render_filters(
 
     let run_group = setting_group(
         "立即运行",
-        Some("对本地 SQLite 缓存的现有邮件执行已启用的过滤规则（标为已读 / 标星 / 移动或归档）"),
+        Some("由后台 worker 按已启用规则处理现有邮件（打标签 / 标为已读 / 标星 / 移动或归档 / 转发），完成后回报扫描、命中与失败数"),
         CARD_MAX_WIDTH,
         vec![setting_row(
             "pref-filters-manage",
             "在现有邮件上运行过滤器",
-            Some("仅处理已开启的规则"),
+            Some("仅处理已开启的规则；正文条件需要正文已缓存，缺正文的邮件留待下次"),
             Button::new("flt-run-now")
                 .outline()
                 .compact()
@@ -1668,23 +1669,21 @@ pub(crate) fn render_filters(
                 .icon(IconName::Play)
                 .label("立即在现有邮件上运行")
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    let (rules, accs) = {
-                        let app = app_run.read(cx);
-                        (app.prefs.filter_rules.clone(), app.accounts.clone())
-                    };
-                    match CacheStore::open_for_data_dir(&config::data_dir())
-                        .and_then(|mut store| store.apply_filter_rules(&rules, &accs))
-                    {
-                        Ok(count) => {
-                            this.filter_feedback = Some((
-                                true,
-                                SharedString::from(format!("已扫描本地缓存，更新 {count} 封邮件")),
-                            ));
+                    // 界面线程不再直接开库扫描：交给 worker 执行并回报结果。
+                    let mut sent = false;
+                    app_run.update(cx, |app, _cx| {
+                        if let Some(ref w) = app.worker {
+                            w.send(MailRequest::RunFilterRules {
+                                folder_ids: Vec::new(),
+                            });
+                            sent = true;
                         }
-                        Err(e) => {
-                            this.filter_feedback = Some((false, SharedString::from(e)));
-                        }
-                    }
+                    });
+                    this.filter_feedback = Some(if sent {
+                        (true, SharedString::from("已在后台开始运行过滤规则…"))
+                    } else {
+                        (false, SharedString::from("邮件后台尚未就绪，请稍后再试"))
+                    });
                     cx.notify();
                 }))
                 .into_any_element(),
@@ -1695,13 +1694,55 @@ pub(crate) fn render_filters(
         p,
     );
 
+    // 历史规则里可能早已填了转发目标却从未真正投递，因此在用户明确确认前
+    // worker 只统计「本应转发」，不会静默开跑。
+    let forward_pending_confirm = !prefs.filter_forward_delivery_confirmed
+        && prefs
+            .filter_rules
+            .iter()
+            .any(|r| r.enabled && !r.forward_to.trim().is_empty());
+    let mut groups = vec![run_group];
+    if forward_pending_confirm {
+        let app_confirm = app_entity.clone();
+        groups.push(setting_group(
+            "自动转发",
+            Some("至少有 1 条启用的规则配置了转发目标。确认前不会真实发信，规则只会记录「本应转发」的邮件"),
+            CARD_MAX_WIDTH,
+            vec![setting_row(
+                "pref-filters-forward-confirm",
+                "允许按规则自动转发",
+                Some("开启后新到达的匹配邮件会通过发件箱投递到转发目标；同一封邮件同一目标只转发一次"),
+                Button::new("flt-forward-confirm")
+                    .primary()
+                    .compact()
+                    .disabled(demo_mode)
+                    .icon(IconName::Check)
+                    .label("确认启用自动转发")
+                    .on_click(cx.listener(move |_this, _, _, cx| {
+                        app_confirm.update(cx, |app, cx| {
+                            app.mutate_preferences(cx, |prefs| {
+                                prefs.filter_forward_delivery_confirmed = true;
+                            });
+                            cx.notify();
+                        });
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                demo_mode,
+                win.highlighted_row_id == Some("pref-filters-forward-confirm"),
+                p,
+            )],
+            p,
+        ));
+    }
+
     v_flex()
         .w_full()
         .gap_5()
         .when_some(feedback_banner(win.filter_feedback.as_ref(), p), |el, b| {
             el.child(b)
         })
-        .child(run_group)
+        .children(groups)
         .child(setting_group(
             "自动化规则列表",
             None,

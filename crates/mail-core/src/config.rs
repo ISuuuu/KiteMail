@@ -825,6 +825,12 @@ pub struct AppPreferences {
     /// WP-06 过滤器：自动化邮件过滤规则列表。
     #[serde(default)]
     pub filter_rules: Vec<FilterRule>,
+    /// WP-06 过滤器：用户已确认按规则真实投递自动转发。
+    ///
+    /// 历史规则可能早已填了转发目标却从未真正投递，因此默认关闭；确认前
+    /// worker 只统计「本应转发」的邮件，不会静默开跑。
+    #[serde(default)]
+    pub filter_forward_delivery_confirmed: bool,
     /// WP-06 智能文件夹：基于搜索表达式的动态虚拟文件夹列表。
     #[serde(default)]
     pub smart_folders: Vec<SmartFolderConfig>,
@@ -1341,6 +1347,7 @@ impl Default for AppPreferences {
             contacts_auto_collect_senders: true,
             contact_sources: Vec::new(),
             filter_rules: Vec::new(),
+            filter_forward_delivery_confirmed: false,
             smart_folders: Vec::new(),
             translation_engine: default_translation_engine(),
             translation_api_url: String::new(),

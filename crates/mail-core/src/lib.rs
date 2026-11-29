@@ -8,6 +8,7 @@ pub mod cache;
 pub mod config;
 pub mod contacts_io;
 pub mod demo;
+pub mod filter_plan;
 pub mod graph_client;
 pub mod imap_client;
 pub mod inline;
@@ -620,6 +621,53 @@ pub enum UndoOutboxOutcome {
     NotFound,
 }
 
+/// 一次过滤规则运行的结果统计（自动执行与手动运行共用）。
+///
+/// 计数的口径以真实执行结果为准：动作失败时保留邮件真实状态，并计入
+/// `failed`，不把失败当作成功。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FilterRunReport {
+    /// 交给规划器的邮件数。
+    pub scanned: usize,
+    /// 至少命中一条规则的邮件数。
+    pub matched: usize,
+    /// 全部动作成功的邮件数。
+    pub succeeded: usize,
+    /// 有动作失败的邮件数（邮件状态按实际结果保留）。
+    pub failed: usize,
+    /// 缺正文进入待处理、下次同步再求值的邮件数。
+    pub deferred: usize,
+    /// 已发起的自动转发数。
+    pub forwarded: usize,
+    /// 是否由用户手动触发。
+    pub manual: bool,
+}
+
+impl FilterRunReport {
+    /// 是否发生了需要告诉用户的事（没有命中与待处理时不打扰界面）。
+    pub fn has_news(&self) -> bool {
+        self.scanned > 0 && (self.matched > 0 || self.deferred > 0 || self.failed > 0)
+    }
+
+    /// 一行中文摘要，供状态栏与设置页反馈使用。
+    pub fn summary(&self) -> String {
+        let mut text = format!(
+            "过滤规则：扫描 {} 封，命中 {} 封，成功 {} 封",
+            self.scanned, self.matched, self.succeeded
+        );
+        if self.failed > 0 {
+            text.push_str(&format!("，失败 {} 封（已保留原状态）", self.failed));
+        }
+        if self.deferred > 0 {
+            text.push_str(&format!("，待正文 {} 封", self.deferred));
+        }
+        if self.forwarded > 0 {
+            text.push_str(&format!("，已转发 {} 封", self.forwarded));
+        }
+        text
+    }
+}
+
 /// Commands sent from the GPUI frontend to the mail worker.
 #[derive(Clone, Debug)]
 pub enum MailRequest {
@@ -942,6 +990,11 @@ pub enum MailRequest {
     /// 屏蔽发件人名单变更后的存量清理：worker 扫描各账号收件箱，把命中邮件
     /// 移入该账号有效废纸篓（界面线程不再直接开库扫描）。
     SweepBlockedSenders,
+    /// 手动在现有邮件上运行过滤规则：`folder_ids` 为空表示各启用账号的收件箱，
+    /// 否则只处理这些文件夹（`folder_id` 需属于某个启用账号）。
+    RunFilterRules {
+        folder_ids: Vec<u32>,
+    },
     /// 切换邮件数据存储目录（复用目标目录已有邮件或迁移当前邮件）。
     ChangeMailDataDir {
         /// `None` 表示恢复默认目录（`<app_data_dir>\mail`）。
@@ -1064,6 +1117,12 @@ pub enum WorkerEvent {
         folder_id: u32,
         folder_path: String,
         folder_name: String,
+    },
+    /// 过滤规则运行结果（收件箱同步后的自动执行与设置页的手动运行共用）。
+    FilterRulesFinished {
+        /// 涉及账号；手动运行覆盖多个账号时为 `None`。
+        account_id: Option<u32>,
+        report: FilterRunReport,
     },
     /// 单账号同步结束，携带未成功同步的文件夹详情，避免笼统报「同步完成」。
     AccountSyncFinished {
