@@ -1272,16 +1272,21 @@ pub(crate) fn parse_rfc822_message(
         auth_results,
         receipt,
         sender_check,
+        pgp_status: None,
     })
 }
 
 /// Fetch message body and auto-cached attachments for `uid` in `folder_path` using
 /// `BODY.PEEK` so server `\Seen` flags are only updated explicitly by `SetSeen`.
+///
+/// `pgp_decrypt` 来自全局 OpenPGP 偏好：命中 PGP/MIME 或内联 armor 且开关开启时，
+/// 调用本机 GnuPG 解密/验签并把结果写入 `FetchedMessageBody::pgp_status`。
 pub async fn fetch_message_body(
     account: &AccountConfig,
     password: &str,
     folder_path: &str,
     uid: u32,
+    pgp_decrypt: bool,
 ) -> Result<FetchedMessageBody, String> {
     let trusted_receivers =
         crate::verify::trusted_receiver_domains(&crate::verify::account_receiver_domains(account));
@@ -1473,7 +1478,7 @@ pub async fn fetch_message_body(
                         sender_check,
                     ) = parse_header_metadata(header_bytes, &trusted_receivers);
                     let _ = tokio::time::timeout(IO_TIMEOUT, session.logout()).await;
-                    return Ok(FetchedMessageBody {
+                    let mut fetched = FetchedMessageBody {
                         body_text,
                         body_html,
                         attachments,
@@ -1482,7 +1487,11 @@ pub async fn fetch_message_body(
                         auth_results,
                         receipt,
                         sender_check,
-                    });
+                        pgp_status: None,
+                    };
+                    // 按段拉取拿不到完整原文，仅检测正文里的内联 PGP armor。
+                    crate::pgp::apply_inbound_async(&mut fetched, None, pgp_decrypt).await;
+                    return Ok(fetched);
                 }
             }
         }
@@ -1510,7 +1519,10 @@ pub async fn fetch_message_body(
     let _ = tokio::time::timeout(IO_TIMEOUT, session.logout()).await;
 
     let bytes = raw_body.ok_or_else(|| format!("服务器未返回 UID {uid} 的邮件内容"))?;
-    parse_rfc822_message(&bytes, &trusted_receivers)
+    let mut fetched = parse_rfc822_message(&bytes, &trusted_receivers)?;
+    // 有完整原文：PGP/MIME（multipart/encrypted）与内联 armor 都能检测。
+    crate::pgp::apply_inbound_async(&mut fetched, Some(&bytes), pgp_decrypt).await;
+    Ok(fetched)
 }
 
 /// On-demand download of a single MIME attachment section via `BODY.PEEK[{section}]`,

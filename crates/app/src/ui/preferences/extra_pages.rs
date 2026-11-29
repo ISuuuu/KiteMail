@@ -161,15 +161,127 @@ pub(crate) fn render_openpgp(
     };
     let hl = win.highlighted_row_id;
 
+    let engine_row = win
+        .pgp_engine_status
+        .clone()
+        .map(|(ok, text)| {
+            let icon = if ok { "✔ " } else { "✖ " };
+            div()
+                .px_4()
+                .py_2()
+                .text_xs()
+                .text_color(if ok { p.text } else { p.text_muted })
+                .child(SharedString::from(format!("当前引擎：{icon}{text}")))
+        })
+        .unwrap_or_else(|| {
+            div()
+                .px_4()
+                .py_2()
+                .text_xs()
+                .text_color(p.text_muted)
+                .child(SharedString::from(
+                    "尚未检测本机 GnuPG 引擎（加解密与密钥环读取均通过 gpg 命令行完成）",
+                ))
+        });
+
     let policy_group = setting_group(
-        "密钥查询策略",
-        Some("发信时自动查找收件人公钥（本地元信息与策略持久化；Windows 端尚未内置 GnuPG/Sequoia 加解密引擎）"),
+        "OpenPGP 引擎与发件策略",
+        Some("收发加解密由本机 GnuPG（gpg）执行；WKD / 密钥服务器查找仅在开关开启时发起外部请求"),
         CARD_MAX_WIDTH,
         vec![
             setting_row(
+                "pref-openpgp-engine",
+                "本机 GnuPG 引擎",
+                Some("检测 gpg.exe（PATH 与常见安装路径），读取版本与真实密钥环"),
+                Button::new("pgp-detect-btn")
+                    .outline()
+                    .compact()
+                    .disabled(demo_mode)
+                    .label("检测本机引擎")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.pgp_engine_status =
+                            match kitemail_mail_core::pgp::detect_engine() {
+                                Ok(engine) => {
+                                    let text = match kitemail_mail_core::pgp::list_keys(&engine) {
+                                        Ok(keys) => {
+                                            let secret_count =
+                                                keys.iter().filter(|k| k.has_secret).count();
+                                            format!(
+                                                "{} · 密钥 {} 把（含私钥 {} 把）",
+                                                engine.describe(),
+                                                keys.len(),
+                                                secret_count
+                                            )
+                                        }
+                                        Err(e) => format!("{}（密钥环读取失败：{e}）", engine.describe()),
+                                    };
+                                    Some((true, SharedString::from(text)))
+                                }
+                                Err(e) => Some((false, SharedString::from(e))),
+                            };
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                demo_mode,
+                hl == Some("pref-openpgp-engine"),
+                p,
+            ),
+            setting_row(
+                "pref-openpgp-policy",
+                "发件加密策略",
+                Some("从不=全部明文；自动=收件人缺钥或引擎不可用时回退明文；必须=缺钥即拦截发送并保留草稿。Graph 账号暂不支持 OpenPGP 封装"),
+                Button::new("pgp-policy-cycle")
+                    .outline()
+                    .compact()
+                    .disabled(demo_mode)
+                    .label(match kitemail_mail_core::pgp::parse_outbound_policy(
+                        &prefs.openpgp_outbound_policy,
+                    ) {
+                        kitemail_mail_core::pgp::PgpOutboundPolicy::Never => "策略: 从不",
+                        kitemail_mail_core::pgp::PgpOutboundPolicy::Auto => "策略: 自动",
+                        kitemail_mail_core::pgp::PgpOutboundPolicy::Require => "策略: 必须",
+                    })
+                    .on_click({
+                        let app_entity = app_entity.clone();
+                        cx.listener(move |_, _, _, cx| {
+                            app_entity.update(cx, |app, cx| {
+                                let next = match kitemail_mail_core::pgp::parse_outbound_policy(
+                                    &app.prefs.openpgp_outbound_policy,
+                                ) {
+                                    kitemail_mail_core::pgp::PgpOutboundPolicy::Never => "auto",
+                                    kitemail_mail_core::pgp::PgpOutboundPolicy::Auto => "require",
+                                    kitemail_mail_core::pgp::PgpOutboundPolicy::Require => "never",
+                                };
+                                app.prefs.openpgp_outbound_policy = next.to_string();
+                                let _ = config::save_preferences_in(&config::data_dir(), &app.prefs);
+                                cx.notify();
+                            });
+                        })
+                    })
+                    .into_any_element(),
+                demo_mode,
+                hl == Some("pref-openpgp-policy"),
+                p,
+            ),
+            setting_row(
+                "pref-openpgp-inbound",
+                "收到加密邮件时自动解密 / 验签",
+                Some("命中 PGP/MIME 或内联 PGP 且本机引擎可用时调用 gpg 处理，结果在阅读器顶部显示状态条"),
+                pref_switch(
+                    "sw-openpgp-inbound",
+                    prefs.openpgp_inbound_decrypt,
+                    demo_mode,
+                    app_entity.clone(),
+                    |p, v| p.openpgp_inbound_decrypt = v,
+                ),
+                demo_mode,
+                hl == Some("pref-openpgp-inbound"),
+                p,
+            ),
+            setting_row(
                 "pref-openpgp-wkd",
                 "通过 WKD 查询收件人公钥",
-                Some("向收件人域名发起 Web Key Directory 查询"),
+                Some("向收件人域名发起 Web Key Directory 查询（经本机 gpg；关闭时不发起任何外部请求）"),
                 pref_switch(
                     "sw-openpgp-wkd",
                     prefs.openpgp_wkd_lookup,
@@ -184,7 +296,7 @@ pub(crate) fn render_openpgp(
             setting_row(
                 "pref-openpgp-keyserver",
                 "同时查询 keys.openpgp.org",
-                Some("从公共 OpenPGP 密钥服务器拉取公钥"),
+                Some("从公共 OpenPGP 密钥服务器拉取公钥（经本机 gpg；失败静默）"),
                 pref_switch(
                     "sw-openpgp-keyserver",
                     prefs.openpgp_keyserver_lookup,
@@ -382,11 +494,38 @@ pub(crate) fn render_openpgp(
                                 }
                                 let name = this.pgp_name_input.read(cx).value().trim().to_string();
                                 let mut fp = this.pgp_fp_input.read(cx).value().trim().to_string();
+                                // 本地登记标识（用户未填指纹）走老路径；填了指纹则先
+                                // 与真实密钥环核对，核对通过才标记「已绑定/含私钥」。
+                                let mut has_secret = true;
+                                let bound_note;
                                 if fp.is_empty() {
                                     fp = format!(
                                         "LOCAL-{:08X}",
                                         chrono::Utc::now().timestamp() as u32
                                     );
+                                    bound_note =
+                                        "本地登记标识（未填写指纹，未与密钥环绑定）".to_string();
+                                } else {
+                                    match kitemail_mail_core::pgp::detect_engine() {
+                                        Ok(engine) => {
+                                            let binding = kitemail_mail_core::pgp::check_binding(
+                                                &engine, &fp, &email,
+                                            );
+                                            if binding.matched {
+                                                has_secret = binding.has_secret;
+                                                bound_note = binding.message;
+                                            } else {
+                                                bound_note = format!(
+                                                    "{}（已保存登记，未绑定真实密钥）",
+                                                    binding.message
+                                                );
+                                            }
+                                        }
+                                        Err(e) => {
+                                            bound_note =
+                                                format!("未找到 GnuPG 引擎，无法核对指纹：{e}");
+                                        }
+                                    }
                                 }
                                 app_add.update(cx, |app, cx| {
                                     let next_id =
@@ -397,7 +536,7 @@ pub(crate) fn render_openpgp(
                                         name,
                                         email,
                                         fingerprint: fp,
-                                        has_secret: true,
+                                        has_secret,
                                         trusted: true,
                                         sign_by_default: false,
                                         encrypt_by_default: false,
@@ -419,7 +558,7 @@ pub(crate) fn render_openpgp(
                                     .update(cx, |s, cx| s.set_value("", window, cx));
                                 this.pgp_feedback = Some((
                                     true,
-                                    "已保存密钥元信息（实际加解密待 Windows PGP 引擎接入）".into(),
+                                    SharedString::from(format!("已保存密钥登记。{bound_note}")),
                                 ));
                                 cx.notify();
                             })),
@@ -434,6 +573,13 @@ pub(crate) fn render_openpgp(
         .when_some(feedback_banner(win.pgp_feedback.as_ref(), p), |el, b| {
             el.child(b)
         })
+        .child(setting_group(
+            "引擎状态",
+            Some("加解密、验签与密钥环读取均通过本机 gpg 命令行完成（无口令密钥优先支持）"),
+            CARD_MAX_WIDTH,
+            vec![engine_row.into_any_element()],
+            p,
+        ))
         .child(policy_group)
         .child(setting_group(
             "已登记密钥列表",

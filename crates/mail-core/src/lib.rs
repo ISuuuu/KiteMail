@@ -23,6 +23,7 @@ pub mod markup;
 pub mod merge;
 pub mod mime;
 pub mod oauth;
+pub mod pgp;
 pub mod pop3;
 pub mod privacy;
 mod proxy;
@@ -233,6 +234,9 @@ pub struct MessageDetail {
     /// UI 按「未核验」处理）。
     #[serde(default)]
     pub sender_check: Option<crate::verify::SenderCheck>,
+    /// OpenPGP 收件处理状态（检测/解密/验签结果；旧缓存或未命中为 `None`）。
+    #[serde(default)]
+    pub pgp_status: Option<crate::pgp::PgpInboundStatus>,
 }
 
 /// 一次完整正文抓取（IMAP `RFC822` / Graph 消息）解析出的载荷；
@@ -252,6 +256,8 @@ pub struct FetchedMessageBody {
     /// Return-Path / Authentication-Results 与可信接收域计算并随正文落库；
     /// 旧缓存为 `None`，详情载入时按「未核验」显示。
     pub sender_check: Option<crate::verify::SenderCheck>,
+    /// OpenPGP 收件处理状态（抓取路径检测/解密/验签的结果）。
+    pub pgp_status: Option<crate::pgp::PgpInboundStatus>,
 }
 
 /// 用户手动维护的联系人（`user_contacts` 表行）；`id == 0` 表示待插入的新联系人。
