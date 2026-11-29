@@ -11,6 +11,8 @@ pub(crate) mod command_palette;
 pub(crate) mod compose;
 pub(crate) mod compose_window;
 pub(crate) mod contacts;
+/// 审计第 9 项：专注模式细项的「有效状态」解析（侧栏与列表共用）。
+pub(crate) mod effective_state;
 pub(crate) mod gallery;
 pub(crate) mod lock_screen;
 pub(crate) mod message_list;

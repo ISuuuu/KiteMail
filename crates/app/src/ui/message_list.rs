@@ -38,6 +38,7 @@ use crate::app::{
     ColumnResizeDrag, CurrentView, HylkiApp, PendingRowAction, ReaderPosition, RightPaneMode,
 };
 use crate::theme;
+use crate::ui::effective_state::EffectiveList;
 use crate::ui::{avatar, window_controls};
 
 /// WP-08：快捷标签槽位（1..9）。
@@ -529,8 +530,17 @@ fn row_context_menu(
     })
 }
 
-fn row_is_wide(app: &HylkiApp, drafts_view: bool) -> bool {
-    !drafts_view && (app.list_wide || app.prefs.list_layout == "wide")
+/// 列表布局与行内细项全部读第 9 项的有效状态：普通模式的「经典双行」不再被
+/// 宽度产生的 `list_wide` 覆盖，专注 `自动` 布局的宽度迟滞在有效状态里完成。
+/// 列头与行共用同一份列集合（专注隐藏星标 / 附件图标时连列头一起去掉）。
+fn visible_columns(app: &HylkiApp, list: &EffectiveList) -> Vec<ListColumn> {
+    app.prefs
+        .list_columns_shown()
+        .into_iter()
+        .filter(|col| !(matches!(col, ListColumn::Star) && !list.show_stars))
+        .filter(|col| !(matches!(col, ListColumn::Attachment) && !list.show_attachment_icons))
+        .filter(|col| !(matches!(col, ListColumn::Subject) && !list.show_subject))
+        .collect()
 }
 
 fn column_sort_for(col: ListColumn, current_sort: MessageSort) -> MessageSort {
@@ -608,15 +618,43 @@ fn column_resizable(col: ListColumn) -> bool {
     )
 }
 
-/// WP-08：宽表列头栏（`.list-headings-bar`）：显示 `config.list_columns`，点击排序，拖拽分隔线调宽。
+/// 卡片行内的标签胶囊（行内与文本下方两种位置共用同一套样式）。
+fn tag_pills(
+    tags: &[String],
+    active_sel: bool,
+    p: &theme::HylkiPalette,
+) -> Vec<gpui_kit::AnyElement> {
+    tags.iter()
+        .take(2)
+        .map(|t| {
+            div()
+                .flex_shrink_0()
+                .px_1p5()
+                .py_0p5()
+                .rounded_full()
+                .text_size(px(10.0))
+                .bg(if active_sel {
+                    p.accent_fg.opacity(0.20)
+                } else {
+                    p.accent_soft()
+                })
+                .text_color(if active_sel { p.accent_fg } else { p.accent })
+                .child(SharedString::from(t.clone()))
+                .into_any_element()
+        })
+        .collect()
+}
+
+/// WP-08：宽表列头栏（`.list-headings-bar`）：显示有效列集合，点击排序，拖拽分隔线调宽。
 fn render_headings_bar(
     app: &HylkiApp,
     p: &theme::HylkiPalette,
+    list: &EffectiveList,
     cx: &mut Context<HylkiApp>,
 ) -> gpui_kit::AnyElement {
-    let columns = app.prefs.list_columns_shown();
+    let columns = visible_columns(app, list);
     let current_sort = app.list_sort;
-    let show_avatars = app.prefs.show_avatars;
+    let show_avatars = list.show_avatars;
     let show_recipients = app.list_view_shows_recipients();
 
     let mut bar = h_flex()
@@ -733,11 +771,14 @@ fn message_row(
     show_account_tag: bool,
     list_focused: bool,
     kbd_cursor: bool,
-    is_wide: bool,
+    list: &EffectiveList,
     now_ts: i64,
     p: &theme::HylkiPalette,
     cx: &mut Context<HylkiApp>,
 ) -> ContextMenu<Stateful<Div>> {
+    // 行内细项（布局 / 头像 / 主题 / 标签 / 摘要 / 星标 / 附件）统一读有效状态，
+    // 与列头、摘要区域共用同一份，避免各入口各自读偏好。
+    let is_wide = list.layout.is_single_line();
     let account_id = msg.account_id;
     let msg_id = msg.id;
     let uid = msg.uid;
@@ -777,8 +818,8 @@ fn message_row(
         sender_email
     };
     // 偏好「列表密度」：紧凑模式行高约 64px 且隐藏摘要行（方案文档五.2）；
-    // L-2：列表拖宽 ≥600px 时自动切换单行表格模式（对齐原版 LIST_WIDE_ON，迟滞在 app.rs）。
-    let compact = app.prefs.compact_list || app.list_wide;
+    // 第 9 项：密度与布局分开，专注模式的列表布局不再改写普通紧凑密度。
+    let compact = list.compact;
     // WP-01：选中行双态（对齐 Linux theme.rs install_scheme_css 高优先级动态
     // 样式与 styles.css row:selected 区块）：列表持焦点时选中行是 100% accent
     // 纯色底，行上文字 / 图标全部反白 accent_fg；焦点离开列表（阅读器 / 写信
@@ -916,7 +957,7 @@ fn message_row(
 
     let row = if is_wide {
         let mut r = row_base
-            .when(app.prefs.show_avatars, |el| {
+            .when(list.show_avatars, |el| {
                 el.child(avatar::avatar(&display_name, &avatar_key, 18.0))
             })
             .child(
@@ -937,7 +978,7 @@ fn message_row(
                         )
                     }),
             );
-        let columns = app.prefs.list_columns_shown();
+        let columns = visible_columns(app, list);
         for col in columns {
             let width = app.column_width(col);
             let cell = match col {
@@ -1176,7 +1217,7 @@ fn message_row(
                     .flex_shrink_0()
                     .items_center()
                     .gap_1()
-                    .when(app.prefs.show_avatars, |el| {
+                    .when(list.show_avatars, |el| {
                         el.child(avatar::avatar(&display_name, &avatar_key, 36.0))
                     })
                     .child(
@@ -1235,25 +1276,28 @@ fn message_row(
                                     .flex_shrink_0()
                                     .gap_1()
                                     .items_center()
-                                    .when(msg.flagged, |icons| {
+                                    .when(msg.flagged && list.show_stars, |icons| {
                                         icons.child(
                                             Icon::new(IconName::StarFill)
                                                 .with_size(px(13.0))
                                                 .text_color(theme::star_gold()),
                                         )
                                     })
-                                    .when(msg.has_attachment, |icons| {
-                                        icons.child(
-                                            Icon::new(IconName::Paperclip)
-                                                .with_size(px(13.0))
-                                                // WP-01：聚焦选中行附件图标反白 accent_fg。
-                                                .text_color(if active_sel {
-                                                    p.accent_fg
-                                                } else {
-                                                    p.text_muted
-                                                }),
-                                        )
-                                    })
+                                    .when(
+                                        msg.has_attachment && list.show_attachment_icons,
+                                        |icons| {
+                                            icons.child(
+                                                Icon::new(IconName::Paperclip)
+                                                    .with_size(px(13.0))
+                                                    // WP-01：聚焦选中行附件图标反白 accent_fg。
+                                                    .text_color(if active_sel {
+                                                        p.accent_fg
+                                                    } else {
+                                                        p.text_muted
+                                                    }),
+                                            )
+                                        },
+                                    )
                                     .child(
                                         div()
                                             .text_xs()
@@ -1305,51 +1349,53 @@ fn message_row(
                     )
                     // 第 2 行：主题（未读加粗；已读 85% 透明度，复刻原版 .message-subject 层次；
                     // WP-01：聚焦选中行反白 accent_fg，覆盖已读的 85% 透明度）。
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_sm()
-                                    .truncate()
-                                    .font_weight(if unread {
-                                        gpui_kit::FontWeight::SEMIBOLD
-                                    } else {
-                                        gpui_kit::FontWeight::NORMAL
-                                    })
-                                    .text_color(if active_sel {
-                                        p.accent_fg
-                                    } else if unread {
-                                        p.text
-                                    } else {
-                                        p.text.opacity(0.85)
-                                    })
-                                    .child(SharedString::from(msg.subject.clone())),
+                    // 第 9 项：专注「隐藏主题」时整行连同行内标签一起不渲染。
+                    .when(list.show_subject, |col| {
+                        let mut subject_row = h_flex().items_center().gap_1().child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_sm()
+                                .truncate()
+                                .font_weight(if unread {
+                                    gpui_kit::FontWeight::SEMIBOLD
+                                } else {
+                                    gpui_kit::FontWeight::NORMAL
+                                })
+                                .text_color(if active_sel {
+                                    p.accent_fg
+                                } else if unread {
+                                    p.text
+                                } else {
+                                    p.text.opacity(0.85)
+                                })
+                                .child(SharedString::from(msg.subject.clone())),
+                        );
+                        // 标签位置按普通 / 专注各自的标签布局规则：普通模式与专注
+                        // 默认同行显示，只有专注「标签置于文本下方」才另起一行。
+                        if list.show_tags && !list.tags_below {
+                            subject_row = subject_row.children(tag_pills(&msg.tags, active_sel, p));
+                        }
+                        col.child(subject_row)
+                    })
+                    .when(
+                        list.show_subject
+                            && list.show_tags
+                            && list.tags_below
+                            && !msg.tags.is_empty(),
+                        |col| {
+                            col.child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .children(tag_pills(&msg.tags, active_sel, p)),
                             )
-                            .when(app.prefs.focus_show_tags && !msg.tags.is_empty(), |el| {
-                                el.children(msg.tags.iter().take(2).map(|t| {
-                                    div()
-                                        .flex_shrink_0()
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded_full()
-                                        .text_size(px(10.0))
-                                        .bg(if active_sel {
-                                            p.accent_fg.opacity(0.20)
-                                        } else {
-                                            p.accent_soft()
-                                        })
-                                        .text_color(if active_sel { p.accent_fg } else { p.accent })
-                                        .child(SharedString::from(t.clone()))
-                                }))
-                            }),
+                        },
                     )
-                    // 第 3 行：摘要 + 多账号小胶囊标签；紧凑密度下隐藏。
-                    .when(!compact, |row| {
-                        let preview_lines = app.prefs.list_preview_lines.clamp(1, 3);
+                    // 第 3 行：摘要 + 多账号小胶囊标签；紧凑密度下隐藏，
+                    // 摘要条数为 0 时整行跳过渲染（专注模式可设 0 行）。
+                    .when(!compact && list.preview_lines > 0, |row| {
+                        let preview_lines = list.preview_lines as u32;
                         row.child(
                             h_flex()
                                 .items_center()
@@ -1450,7 +1496,15 @@ pub(crate) fn render(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    let is_wide = row_is_wide(app, drafts_view);
+    // 第 9 项：列表的布局 / 列头 / 摘要 / 行内细项全部来自同一份有效状态。
+    let eff_state = app.effective_state();
+    let list_eff = eff_state.list;
+    let is_wide = !drafts_view && list_eff.layout.is_single_line();
+    // 草稿视图没有列头语义，行始终按卡片呈现。
+    let draft_list = EffectiveList {
+        layout: crate::ui::effective_state::EffectiveListLayout::Cards,
+        ..list_eff
+    };
     let draft_rows: Vec<gpui_kit::AnyElement> = if drafts_view {
         app.drafts
             .iter()
@@ -1466,7 +1520,7 @@ pub(crate) fn render(
                     list_focused,
                     // 草稿行不参与键盘游标（无选择语义）。
                     false,
-                    false,
+                    &draft_list,
                     now_ts,
                     &p,
                     cx,
@@ -1606,7 +1660,7 @@ pub(crate) fn render(
                     show_account_tag,
                     list_focused,
                     kbd_cursor,
-                    is_wide,
+                    &list_eff,
                     now_ts,
                     &p,
                     cx,
@@ -1677,7 +1731,7 @@ pub(crate) fn render(
                                 show_account_tag,
                                 list_focused,
                                 child_kbd,
-                                is_wide,
+                                &list_eff,
                                 now_ts,
                                 &p,
                                 cx,
@@ -1788,6 +1842,20 @@ pub(crate) fn render(
                 .items_center()
                 .border_b_1()
                 .border_color(border)
+                // 审计第 9 项：整栏隐藏时侧栏主菜单一并消失，列表头部保留一个
+                // 退出专注入口（与 Ctrl+Shift+F 同一路径），避免无出口。
+                .when(list_eff.focused && !eff_state.sidebar.visible, |el| {
+                    el.child(
+                        Button::new("list-exit-focus")
+                            .ghost()
+                            .compact()
+                            .icon(IconName::X)
+                            .tooltip("退出专注模式（Ctrl+Shift+F）")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_focus_mode(cx);
+                            })),
+                    )
+                })
                 .child(
                     Button::new("list-toggle-sidebar")
                         .ghost()
@@ -1804,19 +1872,23 @@ pub(crate) fn render(
                             this.toggle_sidebar(cx);
                         })),
                 )
-                .child(
-                    Button::new("list-search-toggle")
-                        .ghost()
-                        .compact()
-                        .icon(IconName::Search)
-                        .tooltip("搜索邮件（Ctrl+F）")
-                        .selected(search_open)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            // 再点 🔍 收起（有搜索词时范围胶囊行保持显示）。
-                            this.search_open = !this.search_open;
-                            cx.notify();
-                        })),
-                )
+                // 第 9 项：专注「折叠列表头部」时搜索与计数收进 ⋯，只留侧栏
+                // 开关与排序筛选入口（后者本身即列表的 ⋯ 菜单）。
+                .when(!list_eff.header_collapsed, |el| {
+                    el.child(
+                        Button::new("list-search-toggle")
+                            .ghost()
+                            .compact()
+                            .icon(IconName::Search)
+                            .tooltip("搜索邮件（Ctrl+F）")
+                            .selected(search_open)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                // 再点 🔍 收起（有搜索词时范围胶囊行保持显示）。
+                                this.search_open = !this.search_open;
+                                cx.notify();
+                            })),
+                    )
+                })
                 .child(
                     h_flex()
                         .flex_1()
@@ -1824,12 +1896,14 @@ pub(crate) fn render(
                         .h_full()
                         .items_center()
                         .window_control_area(WindowControlArea::Drag)
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(muted_fg)
-                                .child(SharedString::from(count_text)),
-                        ),
+                        .when(!list_eff.header_collapsed, |el| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted_fg)
+                                    .child(SharedString::from(count_text)),
+                            )
+                        }),
                 )
                 .when(is_unified_list, |el| el.child(filter_menu_button))
                 // L-6：阅读器不在右侧（下方 / 关闭）时本顶栏即窗口顶栏，承载
@@ -1856,11 +1930,11 @@ pub(crate) fn render(
         .when(show_bulk_bar && !bulk_bottom, |el| {
             el.child(render_bulk_bar(bulk_count, bulk_demo_mode, false, &p, cx))
         })
-        // WP-08：宽表列头栏（.list-headings-bar）。
-        .when(
-            !drafts_view && is_wide && app.prefs.list_show_headings,
-            |el| el.child(render_headings_bar(app, &p, cx)),
-        )
+        // WP-08：宽表列头栏（.list-headings-bar）；显示条件读有效状态
+        // （单行布局 + 普通 / 专注各自的列标题开关）。
+        .when(is_wide && list_eff.show_headings, |el| {
+            el.child(render_headings_bar(app, &p, &list_eff, cx))
+        })
         // 列表（滚到底部自动预加载下一批 100 条）。
         .child(
             div()
