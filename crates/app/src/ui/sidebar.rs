@@ -300,13 +300,11 @@ fn partition_folders<'a>(
     account_id: u32,
     folders: &'a [FolderSummary],
     special_roles: &[SidebarFolderRole],
-    hidden: &[SidebarFolderRef],
+    hidden: &[String],
 ) -> (Vec<(&'a FolderSummary, FolderRole)>, Vec<&'a FolderSummary>) {
-    let is_hidden = |path: &str| {
-        hidden
-            .iter()
-            .any(|h| h.account_id == account_id && h.path == path)
-    };
+    // 审计第 7 项：隐藏列表取自该账号的 `AccountConfig.hidden_folders`（键为远端完整路径），
+    // 与文件夹显示名无关，因此不同账号下的同名文件夹互不影响。
+    let is_hidden = |path: &str| hidden.iter().any(|h| h == path);
     let mut roles = Vec::new();
     let mut customs = Vec::new();
     for f in folders {
@@ -1302,12 +1300,9 @@ fn folder_context_menu(
                 let path = folder_path.clone();
                 move |_, _, cx| {
                     e.update(cx, |this, cx| {
-                        this.mutate_preferences(cx, |prefs| {
-                            prefs.sidebar_hidden_folders.push(SidebarFolderRef {
-                                account_id: acc_id,
-                                path: path.clone(),
-                            });
-                        });
+                        // 审计第 7 项：右键隐藏与账号表单、恢复入口共用同一个保存操作，
+                        // 写入账号配置后两条侧栏渲染路径立即刷新。
+                        this.set_folder_hidden(acc_id, &path, true, cx);
                     });
                 }
             }))
@@ -1546,7 +1541,7 @@ fn account_context_menu_spec(
     acc: &AccountConfig,
     folders: &[FolderSummary],
     special_roles: &[SidebarFolderRole],
-    hidden_folders: &[SidebarFolderRef],
+    hidden_folders: &[String],
     demo_mode: bool,
 ) -> AccountContextMenuSpec {
     let paths: Vec<&str> = folders.iter().map(|f| f.path.as_str()).collect();
@@ -1554,10 +1549,8 @@ fn account_context_menu_spec(
         .map(|f| (f.id, f.path));
     let delimiter = detect_delimiter(&paths).unwrap_or('/');
     let is_graph = acc.auth_backend == AuthBackend::MicrosoftGraphOAuth2;
-    let hidden_count = hidden_folders
-        .iter()
-        .filter(|h| h.account_id == acc.id)
-        .count();
+    // 审计第 7 项：隐藏数量直接取该账号的 `AccountConfig.hidden_folders`。
+    let hidden_count = hidden_folders.len();
     AccountContextMenuSpec {
         account_id: acc.id,
         account_label: acc.display_label(),
@@ -1633,11 +1626,8 @@ fn account_context_menu(
             PopupMenuItem::new(format!("显示全部隐藏文件夹 ({})", spec.hidden_count)).on_click(
                 move |_, _, cx| {
                     e_unhide.update(cx, |this, cx| {
-                        this.mutate_preferences(cx, |prefs| {
-                            prefs
-                                .sidebar_hidden_folders
-                                .retain(|h| h.account_id != acc_id);
-                        });
+                        // 审计第 7 项：恢复与隐藏共用同一个保存操作（写账号配置）。
+                        this.show_all_hidden_folders(acc_id, cx);
                     });
                 },
             ),
@@ -1686,7 +1676,7 @@ fn account_section(
         acc,
         folders,
         &app.prefs.sidebar_special_roles,
-        &app.prefs.sidebar_hidden_folders,
+        &acc.hidden_folders,
         app.demo_mode,
     );
     let acc_menu_entity = cx.entity();
@@ -1822,7 +1812,7 @@ fn account_section(
                 acc_id,
                 folders,
                 &app.prefs.sidebar_special_roles,
-                &app.prefs.sidebar_hidden_folders,
+                &acc.hidden_folders,
             );
             let mut section = section.children(roles.iter().map(|(folder, role)| {
                 account_folder_row(app, acc_id, folder, Some(*role), 0, false, p, cx)
@@ -3167,7 +3157,7 @@ pub(crate) fn render_collapsed(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gp
                             acc,
                             acc_folders,
                             &app.prefs.sidebar_special_roles,
-                            &app.prefs.sidebar_hidden_folders,
+                            &acc.hidden_folders,
                             demo_mode,
                         );
                         let rail_menu_entity = cx.entity();
@@ -3376,16 +3366,50 @@ mod tests {
             folder(5, "Trash", "Trash"),
             folder(6, "Archived 2024", "Archive/2024"),
         ];
-        let hidden = vec![SidebarFolderRef {
-            account_id: 1,
-            path: "Archive/2024".to_string(),
-        }];
+        // 审计第 7 项：隐藏列表按账号已过滤，元素是远端完整路径。
+        let hidden = vec!["Archive/2024".to_string()];
         let (roles, customs) = partition_folders(1, &folders, &[], &hidden);
         let role_paths: Vec<&str> = roles.iter().map(|(f, _)| f.path.as_str()).collect();
         assert_eq!(role_paths, vec!["INBOX", "Sent", "Archive", "Trash"]);
         // 隐藏文件夹整行剔除，剩余自定义只有 Projects。
         let custom_paths: Vec<&str> = customs.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(custom_paths, vec!["Projects"]);
+    }
+
+    /// 审计第 7 项：完整侧栏（`partition_folders`）与图标窄轨的账号菜单
+    /// （`account_context_menu_spec`）读同一份 `AccountConfig.hidden_folders`，
+    /// 同名不同路径的文件夹互不影响。
+    #[test]
+    fn account_hidden_paths_drive_both_sidebar_paths() {
+        let folders = vec![
+            folder(1, "INBOX", "INBOX"),
+            folder(2, "2024", "Work/2024"),
+            folder(3, "2024", "Clients/2024"),
+        ];
+        let acc = AccountConfig {
+            id: 1,
+            email: "work@example.com".to_string(),
+            hidden_folders: vec!["Work/2024".to_string()],
+            ..Default::default()
+        };
+
+        let (roles, customs) = partition_folders(1, &folders, &[], &acc.hidden_folders);
+        assert_eq!(
+            roles
+                .iter()
+                .map(|(f, _)| f.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["INBOX"]
+        );
+        // 只隐藏 Work/2024，另一个路径下同名的 2024 文件夹仍在。
+        assert_eq!(
+            customs.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
+            vec!["Clients/2024"]
+        );
+
+        let spec = account_context_menu_spec(&acc, &folders, &[], &acc.hidden_folders, false);
+        assert_eq!(spec.hidden_count, acc.hidden_folders.len());
+        assert_eq!(spec.hidden_count, 1);
     }
 
     #[test]
@@ -3470,16 +3494,7 @@ mod tests {
             folder(10, "收件箱", "INBOX"),
             folder(11, "Projects", "INBOX.Projects"),
         ];
-        let hidden = vec![
-            SidebarFolderRef {
-                account_id: 7,
-                path: "INBOX.Projects".to_string(),
-            },
-            SidebarFolderRef {
-                account_id: 99,
-                path: "Other".to_string(),
-            },
-        ];
+        let hidden = vec!["INBOX.Projects".to_string()];
         let spec = account_context_menu_spec(&imap_acc, &folders, &[], &hidden, false);
         assert_eq!(spec.account_id, 7);
         assert_eq!(spec.account_label, "工作邮箱");

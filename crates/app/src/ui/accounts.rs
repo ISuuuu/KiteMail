@@ -3626,22 +3626,14 @@ pub(crate) fn render_editor_page(
                             .disabled(demo_mode)
                             .on_click(move |checked, _, cx| {
                                 let _ = win_for_hf.update(cx, |win, cx| {
-                                    if *checked {
-                                        if !win
-                                            .account_form
-                                            .hidden_folders
-                                            .iter()
-                                            .any(|p| p == &path_for_toggle)
-                                        {
-                                            win.account_form
-                                                .hidden_folders
-                                                .push(path_for_toggle.clone());
-                                        }
-                                    } else {
-                                        win.account_form
-                                            .hidden_folders
-                                            .retain(|p| p != &path_for_toggle);
-                                    }
+                                    // 审计第 7 项：与侧栏右键隐藏 / 恢复共用同一份语义，
+                                    // 结果落在 `AccountConfig.hidden_folders`（唯一的生效来源），
+                                    // 保存账号后完整侧栏与图标窄轨立即同步。
+                                    config::set_path_hidden(
+                                        &mut win.account_form.hidden_folders,
+                                        &path_for_toggle,
+                                        *checked,
+                                    );
                                     cx.notify();
                                 });
                             }),
