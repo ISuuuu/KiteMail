@@ -1,0 +1,782 @@
+//! 审计第 20 项：CardDAV 通讯录同步最小闭环（凭据验证 → 发现地址簿 → 拉取 vCard）。
+//!
+//! 与设置页解耦：界面层在后台线程调用 [`test_connection`] / [`sync_source_in_data_dir`]，
+//! worker 在账号同步成功后经 [`sync_enabled_sources_auto`] 自动触发（带冷却期）。
+//! 纯函数（XML 片段提取、vCard 解析、冷却判定）均可单测。凭据由 [`crate::secrets`]
+//! 按来源 ID 存入 Windows 凭据管理器，不落配置文件、不随备份导出（备份只打包
+//! TOML 配置文件）。
+//!
+//! 参考 Linux 原版实现（hylki 415fd1b `src/contacts/carddav.rs`）：
+//! * 验证：`PROPFIND {base}` `Depth: 0`，`current-user-principal`。
+//! * 发现：`PROPFIND {principal}` `Depth: 0` 取 `addressbook-home-set`，
+//!   再 `PROPFIND {home-set}` `Depth: 1` 列出含 `addressbook` 资源类型的集合；
+//!   直接给出地址簿 URL 时回退对 `{base}` 做 `Depth: 1` 枚举。
+//! * 拉取：对地址簿发 `REPORT`（`addressbook-query`，`Depth: 1`）取全量 vCard。
+//!
+//! 只支持 vCard 的 FN / N / EMAIL / TEL 最小子集；quoted-printable 编码的
+//! 属性值保守跳过。
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use crate::cache::global_db::RemoteContactRow;
+use crate::cache::CacheStore;
+use crate::config::ContactSourceEntry;
+
+/// 探测/枚举请求超时；联系人集合通常不大，全量拉取放宽到 2 分钟。
+const PROBE_TIMEOUT_SECS: u64 = 30;
+const FETCH_TIMEOUT_SECS: u64 = 120;
+
+/// 自动同步成功后的最短间隔（30 分钟），避免每次账号同步都全量拉取。
+const AUTO_SUCCESS_COOLDOWN_SECS: u64 = 30 * 60;
+/// 自动同步失败后的冷却期（5 分钟），失败重试有节制。
+const AUTO_FAILURE_COOLDOWN_SECS: u64 = 5 * 60;
+
+/// 与某个 CardDAV 来源建立会话所需的最小信息（不含密码，密码从凭据管理器读取）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CardDavSource {
+    pub id: u32,
+    pub server_url: String,
+    pub username: String,
+}
+
+impl CardDavSource {
+    pub fn from_entry(entry: &ContactSourceEntry) -> Self {
+        Self {
+            id: entry.id,
+            server_url: entry.server_url.trim().trim_end_matches('/').to_string(),
+            username: entry.username.trim().to_string(),
+        }
+    }
+}
+
+/// 一次 CardDAV 同步的结果统计。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CardDavSyncOutcome {
+    /// 成功解析出联系人的名片数。
+    pub cards: usize,
+    /// 写入本地远端联系人缓存的邮箱条目数。
+    pub contacts: usize,
+}
+
+// ---------------------------------------------------------------------------
+// URL 与 XML 纯函数
+// ---------------------------------------------------------------------------
+
+/// 规范化 CardDAV 服务地址：去首尾空白与结尾斜杠（保留用户给出的完整路径）。
+pub fn normalize_server_url(url: &str) -> String {
+    url.trim().trim_end_matches('/').to_string()
+}
+
+/// 用基准 URL 解析多状态应答里的相对 `href`，解析失败时回退字符串拼接。
+pub fn resolve_href(base: &str, href: &str) -> String {
+    let href = href.trim();
+    if href.is_empty() {
+        return base.to_string();
+    }
+    if href.starts_with("http://") || href.starts_with("https://") {
+        return href.to_string();
+    }
+    if let Ok(parsed) = url::Url::parse(base) {
+        if let Ok(joined) = parsed.join(href) {
+            return joined.to_string();
+        }
+    }
+    let base = normalize_server_url(base);
+    if let Some(stripped) = href.strip_prefix('/') {
+        format!("{base}/{stripped}")
+    } else {
+        format!("{base}/{href}")
+    }
+}
+
+/// 取标签名的本地部分（`d:response` → `response`，忽略命名空间前缀与属性）。
+fn local_tag_name(tag: &str) -> &str {
+    let name = tag.split_whitespace().next().unwrap_or(tag);
+    name.rsplit(':').next().unwrap_or(name)
+}
+
+/// 在 `xml` 中查找下一个开标签（跳过闭合 / 注释 / 处理指令），
+/// 返回 `(起始偏移, 标签 `>` 后偏移, 是否自闭合)`。
+fn find_open_tag(xml: &str, local: &str) -> Option<(usize, usize, bool)> {
+    let mut search_from = 0;
+    while let Some(rel) = xml[search_from..].find('<') {
+        let start = search_from + rel;
+        let after = &xml[start + 1..];
+        if after.starts_with('/') || after.starts_with('!') || after.starts_with('?') {
+            search_from = start + 1;
+            continue;
+        }
+        let Some(gt_rel) = after.find('>') else {
+            return None;
+        };
+        let gt = start + 1 + gt_rel;
+        let raw_tag = &xml[start + 1..gt];
+        let self_closing = raw_tag.ends_with('/');
+        let raw_tag = raw_tag.trim_end_matches('/');
+        if local_tag_name(raw_tag).eq_ignore_ascii_case(local) {
+            return Some((start, gt, self_closing));
+        }
+        search_from = gt + 1;
+    }
+    None
+}
+
+/// 在 `xml` 中查找匹配本地名的闭合标签起始偏移（下一个 `</`）。
+fn find_close_tag(xml: &str, local: &str) -> Option<usize> {
+    let mut from = 0;
+    while let Some(rel) = xml[from..].find("</") {
+        let at = from + rel;
+        let Some(gt_rel) = xml[at..].find('>') else {
+            return None;
+        };
+        let gt = at + gt_rel;
+        let raw = xml[at + 2..gt].trim();
+        if local_tag_name(raw).eq_ignore_ascii_case(local) {
+            return Some(at);
+        }
+        from = gt + 1;
+    }
+    None
+}
+
+/// 提取所有本地名为 `local` 的元素的内部文本（忽略命名空间前缀；
+/// 自闭合元素返回空串）。CardDAV 多状态应答的同名元素不嵌套，足够用。
+pub fn find_elements(xml: &str, local: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some((_, tag_end, self_closing)) = find_open_tag(rest, local) {
+        if self_closing {
+            out.push(String::new());
+            rest = &rest[tag_end + 1..];
+            continue;
+        }
+        let body_start = tag_end + 1;
+        match find_close_tag(&rest[body_start..], local) {
+            Some(close_rel) => {
+                out.push(rest[body_start..body_start + close_rel].to_string());
+                rest = &rest[body_start + close_rel..];
+            }
+            None => break,
+        }
+    }
+    out
+}
+
+/// 取第一个匹配元素的内部文本（已去 CDATA 包裹并做 XML 反转义）。
+pub fn first_inner(xml: &str, local: &str) -> Option<String> {
+    let raw = find_elements(xml, local).into_iter().next()?;
+    Some(unescape_xml(&strip_cdata(&raw)))
+}
+
+/// 去掉 CDATA 包裹（原地保留其余文本）。
+fn strip_cdata(s: &str) -> String {
+    let t = s.trim();
+    if let Some(inner) = t
+        .strip_prefix("<![CDATA[")
+        .and_then(|body| body.strip_suffix("]]>"))
+    {
+        inner.to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+/// 最小 XML 反转义（CardDAV 应答用到的五个预定义实体）。
+pub fn unescape_xml(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    // `&amp;` 放最后，避免把刚还原出来的实体再解一遍。
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+// ---------------------------------------------------------------------------
+// vCard 解析（FN / N / EMAIL / TEL 最小子集）
+// ---------------------------------------------------------------------------
+
+/// 从一张 vCard 解析出的最小联系人信息。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ParsedVCard {
+    pub display_name: String,
+    pub emails: Vec<String>,
+    pub phone: String,
+}
+
+/// 解析单张 vCard 文本：支持折叠行（续行以空格 / 制表符开头）、
+/// 属性参数（`EMAIL;TYPE=INTERNET:…`）、多个 EMAIL 与 TEL、
+/// 缺 FN 时用 N（`Last;First`）推导显示名；quoted-printable 编码的
+/// 属性值保守跳过。没有可用邮箱时返回 `None`（调用方丢弃该名片）。
+pub fn parse_vcard(text: &str) -> Option<ParsedVCard> {
+    let mut unfolded = String::new();
+    for line in text.lines() {
+        if line.starts_with(' ') || line.starts_with('\t') {
+            unfolded.push_str(line.trim_start_matches([' ', '\t']));
+        } else {
+            if !unfolded.is_empty() {
+                unfolded.push('\n');
+            }
+            unfolded.push_str(line);
+        }
+    }
+
+    let mut display_name = String::new();
+    let mut structured_name = String::new();
+    let mut emails = Vec::new();
+    let mut phone = String::new();
+    for line in unfolded.lines() {
+        let line = line.trim_end_matches('\r');
+        let Some(colon) = line.find(':') else {
+            continue;
+        };
+        let (head, value): (&str, &str) = (line[..colon].trim(), line[colon + 1..].trim());
+        let mut head_parts = head.split(';');
+        let prop_full = head_parts.next().unwrap_or("").trim().to_ascii_uppercase();
+        let prop = prop_full
+            .rsplit_once('.')
+            .map(|(_, p)| p.to_string())
+            .unwrap_or(prop_full);
+        if head_parts.any(|param| {
+            let param = param.trim().to_ascii_uppercase();
+            param == "ENCODING=QUOTED-PRINTABLE" || param.starts_with("ENCODING=QUOTED")
+        }) {
+            continue;
+        }
+        let value = value.trim();
+        match prop.as_str() {
+            "FN" => display_name = value.to_string(),
+            "N" => structured_name = value.to_string(),
+            "EMAIL" => {
+                if value.contains('@') && !value.contains(' ') {
+                    emails.push(value.to_string());
+                }
+            }
+            "TEL" => {
+                if phone.is_empty() && !value.is_empty() {
+                    phone = value.to_string();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if display_name.is_empty() {
+        display_name = display_name_from_n(&structured_name);
+    }
+    if emails.is_empty() {
+        return None;
+    }
+    Some(ParsedVCard {
+        display_name,
+        emails,
+        phone,
+    })
+}
+
+/// 从 `N` 结构化名（`Last;First;Middle;Prefix;Suffix`）推导显示名。
+pub fn display_name_from_n(n: &str) -> String {
+    let parts: Vec<&str> = n.split(';').map(str::trim).collect();
+    let last = parts.first().copied().unwrap_or("");
+    let first = parts.get(1).copied().unwrap_or("");
+    match (first.is_empty(), last.is_empty()) {
+        (false, false) => format!("{first} {last}"),
+        (false, true) => first.to_string(),
+        (true, false) => last.to_string(),
+        (true, true) => String::new(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP（PROPFIND / REPORT）
+// ---------------------------------------------------------------------------
+
+fn http_agent(timeout_secs: u64) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(timeout_secs))
+        .build()
+}
+
+fn basic_auth_header(username: &str, password: &str) -> String {
+    use base64::Engine as _;
+    let raw = format!("{}:{}", username.trim(), password);
+    format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(raw.as_bytes())
+    )
+}
+
+/// 发一个 DAV 请求并读取正文；401 / 404 与其余错误都给出中文提示。
+fn dav_request(
+    agent: &ureq::Agent,
+    method: &str,
+    url: &str,
+    authz: &str,
+    depth: &str,
+    body: &str,
+) -> Result<String, String> {
+    match agent
+        .request(method, url)
+        .set("Authorization", authz)
+        .set("Depth", depth)
+        .set("Content-Type", "application/xml; charset=utf-8")
+        .send_string(body)
+    {
+        Ok(resp) => resp
+            .into_string()
+            .map_err(|e| format!("无法读取服务端应答：{e}")),
+        Err(ureq::Error::Status(401, _)) => Err("用户名或密码不正确".to_string()),
+        Err(ureq::Error::Status(404, _)) => Err(format!("服务端未找到该地址（404）：{url}")),
+        Err(ureq::Error::Status(code, _)) => Err(format!("{method} 请求失败（HTTP {code}）")),
+        Err(ureq::Error::Transport(t)) => Err(format!("{method} 请求失败：{t}")),
+    }
+}
+
+/// 验证凭据：`PROPFIND` `Depth: 0` 请求 `current-user-principal`，
+/// 能拿到多状态应答（含 principal href）即视为鉴权通过。
+pub fn verify_credentials(server_url: &str, username: &str, password: &str) -> Result<(), String> {
+    let base = normalize_server_url(server_url);
+    if base.is_empty() || !base.starts_with("http") {
+        return Err("请先填写有效的 CardDAV 服务器地址".to_string());
+    }
+    let body = dav_request(
+        &http_agent(PROBE_TIMEOUT_SECS),
+        "PROPFIND",
+        &base,
+        &basic_auth_header(username, password),
+        "0",
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<d:propfind xmlns:d="DAV:"><d:prop><d:current-user-principal/></d:prop></d:propfind>"#,
+    )?;
+    if first_inner(&body, "current-user-principal").is_none() {
+        return Err(
+            "服务端有应答，但不是 CardDAV 格式，请确认地址指向 CardDAV 服务根目录".to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// 发现地址簿：优先走 principal → `addressbook-home-set` → `Depth: 1` 枚举；
+/// 服务器直接给出地址簿 URL 时回退对服务地址本身做 `Depth: 1` 枚举。
+/// 返回 `(地址簿 URL, 显示名)` 列表。
+pub fn discover_addressbooks(
+    server_url: &str,
+    username: &str,
+    password: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let base = normalize_server_url(server_url);
+    let authz = basic_auth_header(username, password);
+    let agent = http_agent(PROBE_TIMEOUT_SECS);
+
+    let mut candidates: Vec<String> = Vec::new();
+    let principal_body = dav_request(
+        &agent,
+        "PROPFIND",
+        &base,
+        &authz,
+        "0",
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<d:propfind xmlns:d="DAV:"><d:prop><d:current-user-principal/></d:prop></d:propfind>"#,
+    )?;
+    if let Some(principal_href) = first_inner(&principal_body, "href") {
+        let principal_url = resolve_href(&base, &principal_href);
+        if let Ok(home_body) = dav_request(
+            &agent,
+            "PROPFIND",
+            &principal_url,
+            &authz,
+            "0",
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<d:propfind xmlns:d="DAV:" xmlns:card="urn:ietf:params:xml:ns:carddav">
+  <d:prop><card:addressbook-home-set/></d:prop>
+</d:propfind>"#,
+        ) {
+            for href in find_elements(&home_body, "addressbook-home-set")
+                .iter()
+                .filter_map(|block| first_inner(block, "href"))
+            {
+                candidates.push(resolve_href(&base, &href));
+            }
+        }
+    }
+    candidates.push(base.clone());
+
+    for candidate in &candidates {
+        let Ok(listing) = dav_request(
+            &agent,
+            "PROPFIND",
+            candidate,
+            &authz,
+            "1",
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:displayname/></d:prop></d:propfind>"#,
+        ) else {
+            continue;
+        };
+        let mut books = Vec::new();
+        for block in find_elements(&listing, "response") {
+            if find_open_tag(&block, "addressbook").is_none() {
+                continue;
+            }
+            let href = match first_inner(&block, "href") {
+                Some(href) => href,
+                None => continue,
+            };
+            let name = first_inner(&block, "displayname").unwrap_or_default();
+            books.push((resolve_href(candidate, &href), name));
+        }
+        if !books.is_empty() {
+            return Ok(books);
+        }
+    }
+    Ok(Vec::new())
+}
+
+/// 用 `addressbook-query` REPORT 拉取地址簿全量 vCard，返回 `(资源 UID, vCard 文本)`。
+pub fn fetch_vcards(
+    addressbook_url: &str,
+    username: &str,
+    password: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let authz = basic_auth_header(username, password);
+    let body = dav_request(
+        &http_agent(FETCH_TIMEOUT_SECS),
+        "REPORT",
+        addressbook_url,
+        &authz,
+        "1",
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<c:addressbook-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav">
+  <d:prop><d:getetag/><c:address-data/></d:prop>
+</c:addressbook-query>"#,
+    )?;
+    let mut out = Vec::new();
+    for block in find_elements(&body, "response") {
+        let Some(href) = first_inner(&block, "href") else {
+            continue;
+        };
+        let Some(vcard) = first_inner(&block, "address-data") else {
+            continue;
+        };
+        if vcard.trim().is_empty() {
+            continue;
+        }
+        out.push((href, vcard));
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// 同步编排（凭据管理器 + 本地远端联系人缓存）
+// ---------------------------------------------------------------------------
+
+/// 测试连接（设置页「测试连接」）：凭据从凭据管理器读取，
+/// 成功返回发现的地址簿数量。
+pub fn test_connection(source: &ContactSourceEntry) -> Result<usize, String> {
+    let src = CardDavSource::from_entry(source);
+    let password = crate::secrets::load_carddav_secret(src.id)?.unwrap_or_default();
+    verify_credentials(&src.server_url, &src.username, &password)?;
+    let books = discover_addressbooks(&src.server_url, &src.username, &password)?;
+    Ok(books.len())
+}
+
+/// 拉取并解析远端 vCard（不落库），返回待写入的远端联系人行。
+fn fetch_remote_rows(
+    source: &CardDavSource,
+    password: &str,
+) -> Result<Vec<RemoteContactRow>, String> {
+    verify_credentials(&source.server_url, &source.username, password)?;
+    let books = discover_addressbooks(&source.server_url, &source.username, password)?;
+    let Some((book_url, _)) = books.first() else {
+        return Err("服务器上未发现可用的地址簿".to_string());
+    };
+    let vcards = fetch_vcards(book_url, &source.username, password)?;
+    let mut rows = Vec::new();
+    for (uid, text) in vcards {
+        let Some(card) = parse_vcard(&text) else {
+            continue;
+        };
+        for email in card.emails {
+            rows.push(RemoteContactRow {
+                remote_uid: uid.clone(),
+                display_name: card.display_name.clone(),
+                email,
+                phone: card.phone.clone(),
+            });
+        }
+    }
+    Ok(rows)
+}
+
+/// 立即同步单个来源到本地缓存（设置页「立即同步」）；
+/// 打开独立的缓存连接写入 `remote_contacts` 表，返回中文结果摘要。
+pub fn sync_source_in_data_dir(
+    source: &ContactSourceEntry,
+    data_dir: &Path,
+) -> Result<String, String> {
+    let src = CardDavSource::from_entry(source);
+    let password = crate::secrets::load_carddav_secret(src.id)?.unwrap_or_default();
+    let mut cache = CacheStore::open_for_data_dir(data_dir)?;
+    let rows = fetch_remote_rows(&src, &password)?;
+    let stored = cache.replace_remote_contacts(src.id, &rows)?;
+    Ok(format!(
+        "同步完成：{} 个联系人条目（新增/更新 {} 条）",
+        rows.len(),
+        stored
+    ))
+}
+
+/// 删除来源时的本地清理：移除该来源的远端联系人缓存
+/// （凭据由调用方一并经 [`crate::secrets::delete_carddav_secret`] 删除）。
+/// 停用（不删除）不走这里：缓存保留，只是查询不再纳入该来源。
+pub fn delete_source_local_cache(source_id: u32, data_dir: &Path) -> Result<(), String> {
+    let mut cache = CacheStore::open_for_data_dir(data_dir)?;
+    cache.delete_remote_contacts_for_source(source_id)
+}
+
+/// 自动同步冷却状态：来源 ID → 最近一次自动尝试（时间，是否成功）。
+fn auto_attempt_log() -> &'static std::sync::Mutex<HashMap<u32, (Instant, bool)>> {
+    static LOG: std::sync::OnceLock<std::sync::Mutex<HashMap<u32, (Instant, bool)>>> =
+        std::sync::OnceLock::new();
+    LOG.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// 冷却判定（纯函数，可单测）：上次成功后 30 分钟内、上次失败后 5 分钟内
+/// 不再自动重试；`last` 为 `None` 表示从未尝试。
+pub fn auto_sync_due(
+    last: Option<(Instant, bool)>,
+    now: Instant,
+    success_cooldown: Duration,
+    failure_cooldown: Duration,
+) -> bool {
+    match last {
+        None => true,
+        Some((at, ok)) => {
+            let cooldown = if ok {
+                success_cooldown
+            } else {
+                failure_cooldown
+            };
+            now.duration_since(at) >= cooldown
+        }
+    }
+}
+
+/// worker 侧自动同步全部启用的 CardDAV 来源：在账号同步成功后调用，
+/// 带冷却期；每个来源的结果经 `notify` 回报（中文状态行）。
+pub fn sync_enabled_sources_auto(
+    sources: &[ContactSourceEntry],
+    data_dir: &Path,
+    notify: &dyn Fn(String),
+) {
+    let enabled: Vec<&ContactSourceEntry> = sources.iter().filter(|s| s.enabled).collect();
+    if enabled.is_empty() {
+        return;
+    }
+    let mut cache = match CacheStore::open_for_data_dir(data_dir) {
+        Ok(c) => c,
+        Err(e) => {
+            notify(format!("通讯录同步失败：{e}"));
+            return;
+        }
+    };
+    for source in enabled {
+        let now = Instant::now();
+        let last = auto_attempt_log()
+            .lock()
+            .ok()
+            .and_then(|log| log.get(&source.id).copied());
+        if !auto_sync_due(
+            last,
+            now,
+            Duration::from_secs(AUTO_SUCCESS_COOLDOWN_SECS),
+            Duration::from_secs(AUTO_FAILURE_COOLDOWN_SECS),
+        ) {
+            continue;
+        }
+        let src = CardDavSource::from_entry(source);
+        let result = (|| -> Result<usize, String> {
+            let password = crate::secrets::load_carddav_secret(src.id)?.unwrap_or_default();
+            let rows = fetch_remote_rows(&src, &password)?;
+            cache.replace_remote_contacts(src.id, &rows)
+        })();
+        match result {
+            Ok(stored) => {
+                record_auto_attempt(source.id, true);
+                notify(format!(
+                    "通讯录「{}」自动同步完成：更新 {} 条",
+                    source.name, stored
+                ));
+            }
+            Err(e) => {
+                record_auto_attempt(source.id, false);
+                notify(format!("通讯录「{}」同步失败：{e}", source.name));
+            }
+        }
+    }
+}
+
+fn record_auto_attempt(source_id: u32, ok: bool) {
+    if let Ok(mut log) = auto_attempt_log().lock() {
+        log.insert(source_id, (Instant::now(), ok));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_url_normalization_trims_slashes_and_whitespace() {
+        assert_eq!(
+            normalize_server_url(" https://dav.example.com/ "),
+            "https://dav.example.com"
+        );
+        assert_eq!(
+            normalize_server_url("https://host/remote.php/dav/addressbooks/user/"),
+            "https://host/remote.php/dav/addressbooks/user"
+        );
+    }
+
+    #[test]
+    fn href_resolution_handles_absolute_relative_and_rooted() {
+        let base = "https://dav.example.com/remote.php/dav";
+        assert_eq!(
+            resolve_href(base, "https://other.example.com/x"),
+            "https://other.example.com/x"
+        );
+        assert_eq!(
+            resolve_href(base, "/remote.php/dav/addressbooks/u/contacts/"),
+            "https://dav.example.com/remote.php/dav/addressbooks/u/contacts/"
+        );
+        // RFC 3986 相对引用：基准路径无尾斜杠时替换最后一段。
+        assert_eq!(
+            resolve_href(base, "a/b"),
+            "https://dav.example.com/remote.php/a/b"
+        );
+    }
+
+    #[test]
+    fn xml_helpers_ignore_prefixes_and_unescape() {
+        let xml = r#"<d:multistatus>
+  <d:response><d:href>/a</d:href><d:propstat><d:prop><d:displayname>A &amp; B</d:displayname></d:prop></d:propstat></d:response>
+  <d:response><d:href>/b</d:href></d:response>
+</d:multistatus>"#;
+        let responses = find_elements(xml, "response");
+        assert_eq!(responses.len(), 2);
+        assert_eq!(
+            first_inner(&responses[0], "displayname").as_deref(),
+            Some("A & B")
+        );
+        assert_eq!(first_inner(&responses[0], "href").as_deref(), Some("/a"));
+        assert_eq!(first_inner(&responses[1], "href").as_deref(), Some("/b"));
+        assert_eq!(find_elements(xml, "current-user-principal").len(), 0);
+    }
+
+    #[test]
+    fn xml_helpers_handle_self_closing_and_cdata() {
+        let xml = "<d:propfind xmlns:d=\"DAV:\"><d:prop><d:current-user-principal/></d:prop></d:propfind>";
+        assert_eq!(
+            find_elements(xml, "current-user-principal"),
+            vec![String::new()]
+        );
+        let cdata = "<card:address-data><![CDATA[BEGIN:VCARD]]></card:address-data>";
+        assert_eq!(
+            first_inner(cdata, "address-data").as_deref(),
+            Some("BEGIN:VCARD")
+        );
+    }
+
+    #[test]
+    fn vcard_parse_supports_multiple_emails_and_params() {
+        let text = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:林晓明\r\nN:林;晓明;;;\r\nEMAIL;TYPE=INTERNET:xm@example.com\r\nEMAIL;TYPE=HOME:xm@example.org\r\nTEL;TYPE=CELL:+86 138 0000 0000\r\nEND:VCARD";
+        let card = parse_vcard(text).expect("has emails");
+        assert_eq!(card.display_name, "林晓明");
+        assert_eq!(
+            card.emails,
+            vec!["xm@example.com".to_string(), "xm@example.org".to_string()]
+        );
+        assert_eq!(card.phone, "+86 138 0000 0000");
+    }
+
+    #[test]
+    fn vcard_parse_falls_back_to_structured_name_and_unfolds_lines() {
+        let text = "BEGIN:VCARD\r\nVERSION:4.0\r\nN:Chen;Xiao\r\nEMAIL:x@example.com\r\nEND:VCARD";
+        let card = parse_vcard(text).expect("has email");
+        assert_eq!(card.display_name, "Xiao Chen");
+        assert_eq!(card.emails, vec!["x@example.com".to_string()]);
+    }
+
+    #[test]
+    fn vcard_parse_skips_quoted_printable_values() {
+        // quoted-printable 编码的 FN 无法就地解码：整条属性跳过，N 兜底。
+        let text = "BEGIN:VCARD\r\nFN;ENCODING=QUOTED-PRINTABLE:=E6=9E=97=E6=99=93=E6=98=8E\r\nN:Li;San\r\nEMAIL;ENCODING=QUOTED-PRINTABLE:qp@example.com\r\nEMAIL:plain@example.com\r\nEND:VCARD";
+        let card = parse_vcard(text).expect("has plain email");
+        assert_eq!(card.display_name, "San Li");
+        assert_eq!(card.emails, vec!["plain@example.com".to_string()]);
+    }
+
+    #[test]
+    fn vcard_parse_rejects_cards_without_usable_email() {
+        assert_eq!(parse_vcard("BEGIN:VCARD\r\nFN:无邮箱\r\nEND:VCARD"), None);
+        assert_eq!(parse_vcard(""), None);
+        // 缺 FN 且缺 N：显示名回空，但仍可用邮箱补全。
+        let card = parse_vcard("BEGIN:VCARD\r\nEMAIL:bare@example.com\r\nEND:VCARD").expect("bare");
+        assert_eq!(card.display_name, "");
+        assert_eq!(card.emails, vec!["bare@example.com".to_string()]);
+    }
+
+    #[test]
+    fn auto_sync_cooldown_is_spared_for_recent_attempts() {
+        let success_cooldown = Duration::from_secs(1800);
+        let failure_cooldown = Duration::from_secs(300);
+        let now = Instant::now();
+        assert!(auto_sync_due(None, now, success_cooldown, failure_cooldown));
+        // 上次失败：5 分钟冷却期内不重试，期满再试。
+        assert!(!auto_sync_due(
+            Some((now - Duration::from_secs(299), false)),
+            now,
+            success_cooldown,
+            failure_cooldown
+        ));
+        assert!(auto_sync_due(
+            Some((now - Duration::from_secs(301), false)),
+            now,
+            success_cooldown,
+            failure_cooldown
+        ));
+        // 上次成功：30 分钟冷却期内不重试，期满再试。
+        assert!(!auto_sync_due(
+            Some((now - Duration::from_secs(1799), true)),
+            now,
+            success_cooldown,
+            failure_cooldown
+        ));
+        assert!(auto_sync_due(
+            Some((now - Duration::from_secs(1801), true)),
+            now,
+            success_cooldown,
+            failure_cooldown
+        ));
+    }
+
+    #[test]
+    fn source_entry_mapping_trims_fields() {
+        let entry = ContactSourceEntry {
+            id: 3,
+            provider: "CardDAV".into(),
+            name: "通讯录".into(),
+            server_url: " https://dav.example.com/ ".into(),
+            username: " alice ".into(),
+            enabled: true,
+        };
+        let src = CardDavSource::from_entry(&entry);
+        assert_eq!(src.id, 3);
+        assert_eq!(src.server_url, "https://dav.example.com");
+        assert_eq!(src.username, "alice");
+    }
+}
