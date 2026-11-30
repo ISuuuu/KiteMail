@@ -30,8 +30,11 @@ const MAX_BODY_CSS_HEIGHT: f32 = 5000.0;
 
 /// 当前可展示的 Blitz 正文帧。
 pub(crate) struct BlitzBody {
-    /// 渲染请求编号（邮件、正文版本、外观、宽度、DPI 的哈希）。
+    /// 渲染请求编号（邮件、正文版本、外观、宽度、DPI、远图授权的哈希）。
     pub(crate) key: u64,
+    /// 该帧对应的邮件 ID 与正文版本，用于同一封邮件重绘期间保留旧帧避免白屏闪烁。
+    pub(crate) message_id: u32,
+    pub(crate) revision: u64,
     /// 已编码的像素；`img()` 会在绘制时按当前渲染器栅格化。
     pub(crate) image: Arc<gpui_kit::Image>,
     /// 排版逻辑宽度（CSS px）。
@@ -144,7 +147,7 @@ pub(crate) fn request_body(
         return BlitzView::Fallback;
     }
     if app.reader_blitz_request == Some(key) {
-        return BlitzView::Pending;
+        return pending_view(app.reader_blitz.as_ref(), message_id, revision);
     }
 
     // 预检：超出预算直接回退，不进入后台渲染。
@@ -189,7 +192,17 @@ pub(crate) fn request_body(
         });
     })
     .detach();
-    BlitzView::Pending
+    pending_view(app.reader_blitz.as_ref(), message_id, revision)
+}
+
+/// 后台重新渲染期间：同一封邮件（如点「显示本次图片」、改主题/缩放）继续展示上一帧，
+/// 切到其他邮件时再显示空白加载占位，避免页面先闪白再出图。
+fn pending_view(current: Option<&BlitzBody>, message_id: u32, revision: u64) -> BlitzView {
+    if current.is_some_and(|body| body.message_id == message_id && body.revision == revision) {
+        BlitzView::Show
+    } else {
+        BlitzView::Pending
+    }
 }
 
 impl HylkiApp {
@@ -212,6 +225,8 @@ impl HylkiApp {
             Ok(rendered) => {
                 self.reader_blitz = Some(BlitzBody {
                     key,
+                    message_id,
+                    revision,
                     image: Arc::new(gpui_kit::Image::from_bytes(
                         gpui_kit::ImageFormat::Bmp,
                         rendered.bmp,
@@ -224,6 +239,7 @@ impl HylkiApp {
             }
             Err(reason) => {
                 let _ = self.blitz_fallback(key, message_id, revision, reason, elapsed_ms, cx);
+                cx.notify();
             }
         }
     }
@@ -591,5 +607,25 @@ mod tests {
         assert_eq!(sniff_image_mime(b"BM1234"), Some("image/bmp"));
         assert_eq!(sniff_image_mime(b"<svg></svg>"), None);
         assert_eq!(sniff_image_mime(b"<html>404</html>"), None);
+    }
+
+    #[test]
+    fn pending_view_keeps_same_message_frame_without_blank_flash() {
+        let frame = BlitzBody {
+            key: 1,
+            message_id: 42,
+            revision: 3,
+            image: Arc::new(gpui_kit::Image::from_bytes(
+                gpui_kit::ImageFormat::Png,
+                Vec::new(),
+            )),
+            css_width: BODY_CSS_WIDTH,
+            css_height: 100.0,
+            links: Vec::new(),
+        };
+        assert_eq!(pending_view(Some(&frame), 42, 3), BlitzView::Show);
+        assert_eq!(pending_view(Some(&frame), 43, 3), BlitzView::Pending);
+        assert_eq!(pending_view(Some(&frame), 42, 4), BlitzView::Pending);
+        assert_eq!(pending_view(None, 42, 3), BlitzView::Pending);
     }
 }
