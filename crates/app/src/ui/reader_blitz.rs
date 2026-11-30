@@ -64,6 +64,7 @@ struct Rendered {
 struct Job {
     html: String,
     images: Vec<blitz_render::InlineImage>,
+    remote_images: Vec<mail_body::RemoteImageRef>,
     /// 画布宽度（物理像素）。
     width_px: u32,
     /// 物理像素 / CSS 像素。
@@ -76,7 +77,7 @@ struct Job {
 /// 单封正文的渲染引擎选择。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BodyRoute {
-    /// 原生 GPUI 正文（正文不可渲染，或需要显示已授权的远程图片）。
+    /// 原生 GPUI 正文（正文不可渲染，或失败回退）。
     Native,
     /// 离屏 Blitz 渲染；不兼容或渲染失败时由 `BlitzView::Fallback` 回到 GPUI。
     Blitz,
@@ -84,36 +85,28 @@ pub(crate) enum BodyRoute {
     Webview2,
 }
 
-/// 三路选择：有效引擎、正文资格与远程图片授权。
+/// 三路选择：正文资格与有效引擎。
 ///
-/// 已授权的远图交给原生正文（沿用现有图片授权与计费策略）；未授权时仍尝试
-/// Blitz，由预处理和资源入口拦截外部请求。外链样式和字体不算原生远图，
-/// 一并留给 Blitz 拦截。
-pub(crate) fn body_route(
-    renderer: MailBodyRenderer,
-    html: Option<&str>,
-    eligible: bool,
-    remote_images_allowed: bool,
-) -> BodyRoute {
+/// 无论是否允许远程图片，可渲染的 HTML 在 Blitz 模式下都留在 Blitz：
+/// 未授权时拦截外链，已授权时在后台代取远图并保留完整 CSS 样式排版。
+pub(crate) fn body_route(renderer: MailBodyRenderer, eligible: bool) -> BodyRoute {
     if !eligible {
         return BodyRoute::Native;
     }
     if renderer.resolve() != MailBodyRenderer::Blitz {
         return BodyRoute::Webview2;
     }
-    if remote_images_allowed && html.is_some_and(mail_body::has_native_remote_images) {
-        return BodyRoute::Native;
-    }
     BodyRoute::Blitz
 }
 
-/// 计算渲染请求编号；外观、宽度与 DPI 变化都要重新渲染。
+/// 计算渲染请求编号；外观、宽度、DPI 与远程图片放行状态变化都要重新渲染。
 pub(crate) fn request_key(
     message_id: u32,
     revision: u64,
     dark: bool,
     zoom_percent: u32,
     dpi: f32,
+    allow_remote_images: bool,
 ) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -122,10 +115,12 @@ pub(crate) fn request_key(
     dark.hash(&mut hasher);
     zoom_percent.hash(&mut hasher);
     dpi.to_bits().hash(&mut hasher);
+    allow_remote_images.hash(&mut hasher);
     hasher.finish()
 }
 
 /// 取当前帧，必要时启动后台渲染。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn request_body(
     app: &mut HylkiApp,
     key: u64,
@@ -135,6 +130,7 @@ pub(crate) fn request_body(
     dark: bool,
     zoom_percent: u32,
     dpi: f32,
+    allow_remote_images: bool,
     cx: &mut Context<HylkiApp>,
 ) -> BlitzView {
     if app
@@ -151,8 +147,8 @@ pub(crate) fn request_body(
         return BlitzView::Pending;
     }
 
-    // 预检：超出预算或命中已知排版缺口直接回退，不进入后台渲染。
-    let prepared = mail_body::preprocess_for_blitz(html);
+    // 预检：超出预算直接回退，不进入后台渲染。
+    let prepared = mail_body::preprocess_for_blitz_with_options(html, allow_remote_images);
     if prepared.over_budget {
         return app.blitz_fallback(
             key,
@@ -165,9 +161,11 @@ pub(crate) fn request_body(
     }
     let scale = (dpi * (zoom_percent.clamp(50, 250) as f32) / 100.0).max(0.5);
     let background = theme::reader_body_colors(dark).0.to_rgb();
+    let images = inline_images(&prepared.html);
     let job = Job {
-        html: prepared.html.clone(),
-        images: inline_images(&prepared.html),
+        html: prepared.html,
+        images,
+        remote_images: prepared.remote_images,
         width_px: (BODY_CSS_WIDTH * scale).round().max(1.0) as u32,
         scale,
         background: (
@@ -299,8 +297,15 @@ pub(crate) fn render_body(
         .into_any_element()
 }
 
-/// 在后台线程完成两遍渲染：先量内容高度，再按实际高度出图并合成背景。
-fn render_job(job: Job) -> Result<Rendered, BlitzFallbackReason> {
+/// 在后台线程完成远程图片拉取与两遍渲染：先量内容高度，再按实际高度出图并合成背景。
+fn render_job(mut job: Job) -> Result<Rendered, BlitzFallbackReason> {
+    if !job.remote_images.is_empty() {
+        let remaining = mail_body::BLITZ_MAX_INLINE_IMAGES.saturating_sub(job.images.len());
+        if remaining > 0 {
+            job.images
+                .extend(fetch_remote_images(&job.remote_images, remaining));
+        }
+    }
     let limits = blitz_render::RenderLimits {
         max_canvas_pixels: 20_000_000,
         ..Default::default()
@@ -408,6 +413,86 @@ fn inline_images(html: &str) -> Vec<blitz_render::InlineImage> {
     images
 }
 
+/// 并发拉取已授权的远程图片并按头部嗅探格式；单张失败时静默跳过，不中断正文渲染。
+fn fetch_remote_images(
+    refs: &[mail_body::RemoteImageRef],
+    max_count: usize,
+) -> Vec<blitz_render::InlineImage> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    const MAX_CONCURRENT_FETCHES: usize = 6;
+
+    let limit = refs.len().min(max_count);
+    if limit == 0 {
+        return Vec::new();
+    }
+    let slice = &refs[..limit];
+    let next = AtomicUsize::new(0);
+    let results: Mutex<Vec<Option<blitz_render::InlineImage>>> =
+        Mutex::new(vec![None; slice.len()]);
+
+    let workers = slice.len().min(MAX_CONCURRENT_FETCHES);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let idx = next.fetch_add(1, Ordering::Relaxed);
+                if idx >= slice.len() {
+                    break;
+                }
+                let item = &slice[idx];
+                let Ok((status, _content_type, bytes)) =
+                    kitemail_mail_core::remote_http::fetch_remote_image(&item.remote_url)
+                else {
+                    continue;
+                };
+                if !(200..300).contains(&status)
+                    || bytes.is_empty()
+                    || bytes.len() > mail_body::BLITZ_MAX_INLINE_IMAGE_BYTES
+                {
+                    continue;
+                }
+                let Some(mime) = sniff_image_mime(&bytes) else {
+                    continue;
+                };
+                if let Ok(mut guard) = results.lock() {
+                    guard[idx] = Some(blitz_render::InlineImage {
+                        url: item.inline_url.clone(),
+                        mime: mime.to_owned(),
+                        bytes,
+                    });
+                }
+            });
+        }
+    });
+
+    results
+        .into_inner()
+        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("image/png");
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.starts_with(b"BM") {
+        return Some("image/bmp");
+    }
+    None
+}
+
 /// 把预乘 alpha 的 RGBA 合成到信纸背景上，打包成 32 位 BGRA 未压缩 BMP。
 fn bmp_from_premultiplied_rgba(
     width: u32,
@@ -460,24 +545,17 @@ fn bmp_from_premultiplied_rgba(
 mod tests {
     use super::*;
 
-    const PLAIN: &str = "<p>hello</p>";
-    const REMOTE: &str = r#"<p><img src="https://example.com/a.png"></p>"#;
-    const CSS_ONLY: &str = "<link rel=\"stylesheet\" href=\"https://example.com/a.css\"><style>p{background:url(https://example.com/b.png)}</style><p>x</p>";
-
     #[test]
     fn engine_choice_follows_effective_renderer() {
         assert_eq!(
-            body_route(MailBodyRenderer::FollowDefault, Some(PLAIN), true, false),
+            body_route(MailBodyRenderer::FollowDefault, true),
             BodyRoute::Webview2
         );
         assert_eq!(
-            body_route(MailBodyRenderer::Webview2, Some(PLAIN), true, false),
+            body_route(MailBodyRenderer::Webview2, true),
             BodyRoute::Webview2
         );
-        assert_eq!(
-            body_route(MailBodyRenderer::Blitz, Some(PLAIN), true, false),
-            BodyRoute::Blitz
-        );
+        assert_eq!(body_route(MailBodyRenderer::Blitz, true), BodyRoute::Blitz);
     }
 
     #[test]
@@ -487,38 +565,31 @@ mod tests {
             MailBodyRenderer::Blitz,
             MailBodyRenderer::Webview2,
         ] {
-            assert_eq!(
-                body_route(renderer, Some(PLAIN), false, true),
-                BodyRoute::Native
-            );
-            assert_eq!(body_route(renderer, None, false, true), BodyRoute::Native);
+            assert_eq!(body_route(renderer, false), BodyRoute::Native);
         }
     }
 
     #[test]
-    fn blitz_hands_allowed_remote_images_to_native() {
-        // 未授权：仍走 Blitz，外链由预处理和资源入口拦截。
-        assert_eq!(
-            body_route(MailBodyRenderer::Blitz, Some(REMOTE), true, false),
-            BodyRoute::Blitz
-        );
-        // 已授权：交回 GPUI 原生正文加载图片。
-        assert_eq!(
-            body_route(MailBodyRenderer::Blitz, Some(REMOTE), true, true),
-            BodyRoute::Native
-        );
-        // WebView2 引擎不参与这三路分流。
-        assert_eq!(
-            body_route(MailBodyRenderer::Webview2, Some(REMOTE), true, true),
-            BodyRoute::Webview2
-        );
+    fn request_key_changes_when_remote_images_allowed_changes() {
+        let blocked = request_key(10, 1, false, 100, 1.0, false);
+        let allowed = request_key(10, 1, false, 100, 1.0, true);
+        assert_ne!(blocked, allowed);
     }
 
     #[test]
-    fn external_stylesheet_or_css_url_stays_in_blitz() {
+    fn sniffs_supported_image_formats() {
         assert_eq!(
-            body_route(MailBodyRenderer::Blitz, Some(CSS_ONLY), true, true),
-            BodyRoute::Blitz
+            sniff_image_mime(b"\x89PNG\r\n\x1a\nrest"),
+            Some("image/png")
         );
+        assert_eq!(
+            sniff_image_mime(&[0xFF, 0xD8, 0xFF, 0xE0]),
+            Some("image/jpeg")
+        );
+        assert_eq!(sniff_image_mime(b"GIF89a..."), Some("image/gif"));
+        assert_eq!(sniff_image_mime(b"RIFF1234WEBP"), Some("image/webp"));
+        assert_eq!(sniff_image_mime(b"BM1234"), Some("image/bmp"));
+        assert_eq!(sniff_image_mime(b"<svg></svg>"), None);
+        assert_eq!(sniff_image_mime(b"<html>404</html>"), None);
     }
 }

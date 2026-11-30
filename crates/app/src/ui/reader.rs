@@ -1381,13 +1381,8 @@ pub(crate) fn render_with_pane_top(
             .copied()
             .or(forced_theme_bg);
         let dark = forced_dark.unwrap_or(app.dark_mode);
-        // 实验功能：按有效引擎做三路选择；GPUI 只接需要显示已授权远图的正文。
-        let route = crate::ui::reader_blitz::body_route(
-            app.prefs.mail_body_renderer,
-            html,
-            eligible,
-            !block_remote,
-        );
+        // 实验功能：按有效引擎做三路选择；允许远程图片后仍留在 Blitz，保留完整样式。
+        let route = crate::ui::reader_blitz::body_route(app.prefs.mail_body_renderer, eligible);
         let blitz_html = html.filter(|_| route == crate::ui::reader_blitz::BodyRoute::Blitz);
         let blitz_key = blitz_html.map(|_| {
             crate::ui::reader_blitz::request_key(
@@ -1396,6 +1391,7 @@ pub(crate) fn render_with_pane_top(
                 dark,
                 zoom_percent,
                 window.scale_factor(),
+                !block_remote,
             )
         });
         let eligible = route == crate::ui::reader_blitz::BodyRoute::Webview2;
@@ -1480,6 +1476,7 @@ pub(crate) fn render_with_pane_top(
                 dark,
                 zoom_percent,
                 window.scale_factor(),
+                !block_remote,
                 cx,
             ) {
                 crate::ui::reader_blitz::BlitzView::Show => BodyView::Blitz,

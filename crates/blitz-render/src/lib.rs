@@ -243,6 +243,10 @@ pub fn render(request: &RenderRequest) -> Result<RenderOutput, RenderError> {
 
     document.handle_messages();
     document.resolve(0.0);
+    // CSS background-image 等样式触发的图片请求在首次 resolve 时才发出，
+    // 同步资源表会立刻回包，再收一次消息并重算即可让图片在首帧生效。
+    document.handle_messages();
+    document.resolve(0.0);
 
     if request.viewport.scroll_y > 0.0 {
         document.set_viewport_scroll(Point {
@@ -401,4 +405,80 @@ fn is_inside(document: &BaseDocument, node_id: NodeId, ancestor_id: NodeId) -> b
         current = node.parent.and_then(|parent| document.get_node(parent));
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn solid_png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let img = ::image::RgbaImage::from_pixel(width, height, ::image::Rgba(rgba));
+        img.write_to(
+            &mut std::io::Cursor::new(&mut buf),
+            ::image::ImageFormat::Png,
+        )
+        .unwrap();
+        buf
+    }
+
+    #[test]
+    fn renders_inline_mapped_img_and_css_background_while_keeping_styles() {
+        let html = r#"<!DOCTYPE html>
+<html>
+<head><style>
+  body { margin: 0; background: #101010; }
+  .bg { width: 24px; height: 24px; background-image: url("inline://mail/remote-1"); }
+</style></head>
+<body>
+  <img src="inline://mail/remote-0" width="20" height="20">
+  <div class="bg"></div>
+  <img src="inline://mail/missing" width="10" height="10">
+</body>
+</html>"#;
+        let output = render(&RenderRequest {
+            html: html.to_owned(),
+            viewport: ViewportSpec {
+                width: 100,
+                height: 100,
+                scale_factor: 1.0,
+                color_scheme: ColorScheme::Dark,
+                scroll_y: 0.0,
+            },
+            images: vec![
+                InlineImage {
+                    url: "inline://mail/remote-0".to_owned(),
+                    mime: "image/png".to_owned(),
+                    bytes: solid_png(20, 20, [255, 0, 0, 255]),
+                },
+                InlineImage {
+                    url: "inline://mail/remote-1".to_owned(),
+                    mime: "image/png".to_owned(),
+                    bytes: solid_png(24, 24, [0, 255, 0, 255]),
+                },
+            ],
+            limits: RenderLimits::default(),
+        })
+        .unwrap();
+
+        // <img> 占 20px + .bg 占 24px + 缺失占位，内容高度应至少覆盖前两块图。
+        assert!(output.content_height >= 44.0);
+        // 像素中既有背景色 #101010，也有红图与绿图。
+        let has_red = output
+            .pixels
+            .chunks_exact(4)
+            .any(|px| px[0] > 240 && px[1] < 20 && px[2] < 20 && px[3] > 240);
+        let has_green = output
+            .pixels
+            .chunks_exact(4)
+            .any(|px| px[0] < 20 && px[1] > 240 && px[2] < 20 && px[3] > 240);
+        assert!(
+            has_red,
+            "expected red pixels from inline://mail/remote-0 img"
+        );
+        assert!(
+            has_green,
+            "expected green pixels from inline://mail/remote-1 css background-image"
+        );
+    }
 }
