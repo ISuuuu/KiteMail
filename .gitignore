@@ -17,3 +17,5 @@ oauth.toml
 __pycache__/
 File
 debug/
+
+.workbuddy
