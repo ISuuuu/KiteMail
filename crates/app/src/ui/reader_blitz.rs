@@ -7,13 +7,16 @@
 //! 首期按固定逻辑宽度排版，整封正文渲染成一张图，垂直滚动交给外层容器；
 //! 长正文超过画布预算时按 `resource_limit` 回退。
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::{
-    div, px, Context, ImageSource, InteractiveElement, IntoElement, ObjectFit, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, StyledImage as _,
+    div, px, Context, ImageSource, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement, Pixels, Point, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage as _, Window,
 };
 use kitemail_mail_core::config::MailBodyRenderer;
 use kitemail_mail_core::mail_body;
@@ -43,6 +46,43 @@ pub(crate) struct BlitzBody {
     pub(crate) css_height: f32,
     /// 链接命中矩形，坐标是 CSS px 的文档坐标。
     pub(crate) links: Vec<blitz_render::LinkRect>,
+    /// 可选择文本索引。
+    pub(crate) text_index: Arc<blitz_render::TextIndex>,
+    /// 最近一次绘制时画框左上角在窗口中的坐标，用于鼠标坐标换算。
+    pub(crate) frame_origin: Rc<Cell<Option<Point<Pixels>>>>,
+}
+
+/// Blitz 正文的文本选区与拖拽状态。
+#[derive(Default)]
+pub(crate) struct BlitzSelectionState {
+    body_key: u64,
+    anchor: Option<(f32, f32)>,
+    dragging: bool,
+    moved: bool,
+    press_window_pos: Option<Point<Pixels>>,
+    selection: Option<blitz_render::TextSelection>,
+}
+
+impl BlitzSelectionState {
+    fn active_selection(&self, body_key: u64) -> Option<&blitz_render::TextSelection> {
+        (self.body_key == body_key)
+            .then_some(self.selection.as_ref())
+            .flatten()
+            .filter(|sel| !sel.is_empty())
+    }
+
+    pub(crate) fn should_suppress_link_click(&self, body_key: u64) -> bool {
+        self.body_key == body_key
+            && (self.moved || self.selection.as_ref().is_some_and(|s| !s.is_empty()))
+    }
+
+    fn clear(&mut self) {
+        self.anchor = None;
+        self.dragging = false;
+        self.moved = false;
+        self.press_window_pos = None;
+        self.selection = None;
+    }
 }
 
 /// 调用方根据它决定正文走 Blitz、等待还是已经回退。
@@ -61,6 +101,7 @@ struct Rendered {
     bmp: Vec<u8>,
     css_height: f32,
     links: Vec<blitz_render::LinkRect>,
+    text_index: blitz_render::TextIndex,
 }
 
 /// 渲染任务输入。全部字段都可跨线程移动。
@@ -234,7 +275,13 @@ impl HylkiApp {
                     css_width: BODY_CSS_WIDTH,
                     css_height: rendered.css_height,
                     links: rendered.links,
+                    text_index: Arc::new(rendered.text_index),
+                    frame_origin: Rc::new(Cell::new(None)),
                 });
+                if self.reader_blitz_selection.body_key != key {
+                    self.reader_blitz_selection.body_key = key;
+                    self.reader_blitz_selection.clear();
+                }
                 cx.notify();
             }
             Err(reason) => {
@@ -262,9 +309,117 @@ impl HylkiApp {
         }
         BlitzView::Fallback
     }
+
+    fn blitz_doc_point(&self, window_pos: Point<Pixels>, zoom: f32) -> Option<(u64, f32, f32)> {
+        let body = self.reader_blitz.as_ref()?;
+        let origin = body.frame_origin.get()?;
+        let x = ((window_pos.x - origin.x).as_f32() / zoom).clamp(0.0, body.css_width);
+        let y = ((window_pos.y - origin.y).as_f32() / zoom).clamp(0.0, body.css_height);
+        Some((body.key, x, y))
+    }
+
+    fn blitz_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        zoom: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.reader_blitz_focus.focus(window, cx);
+        let Some((key, doc_x, doc_y)) = self.blitz_doc_point(event.position, zoom) else {
+            return;
+        };
+        let Some(body) = self.reader_blitz.as_ref() else {
+            return;
+        };
+        self.reader_blitz_selection.body_key = key;
+        self.reader_blitz_selection.clear();
+        self.reader_blitz_selection.press_window_pos = Some(event.position);
+
+        if event.click_count >= 3 {
+            self.reader_blitz_selection.selection = Some(body.text_index.select_line(doc_x, doc_y));
+        } else if event.click_count == 2 {
+            self.reader_blitz_selection.selection = Some(body.text_index.select_word(doc_x, doc_y));
+        } else {
+            self.reader_blitz_selection.anchor = Some((doc_x, doc_y));
+            self.reader_blitz_selection.dragging = true;
+        }
+        cx.notify();
+    }
+
+    fn blitz_mouse_move(&mut self, event: &MouseMoveEvent, zoom: f32, cx: &mut Context<Self>) {
+        if !self.reader_blitz_selection.dragging {
+            return;
+        }
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.reader_blitz_selection.dragging = false;
+            return;
+        }
+        let Some((key, doc_x, doc_y)) = self.blitz_doc_point(event.position, zoom) else {
+            return;
+        };
+        if self.reader_blitz_selection.body_key != key {
+            self.reader_blitz_selection.dragging = false;
+            return;
+        }
+        let Some((ax, ay)) = self.reader_blitz_selection.anchor else {
+            return;
+        };
+        if let Some(press_pos) = self.reader_blitz_selection.press_window_pos {
+            let dx = (event.position.x - press_pos.x).as_f32();
+            let dy = (event.position.y - press_pos.y).as_f32();
+            if dx * dx + dy * dy > 16.0 {
+                self.reader_blitz_selection.moved = true;
+            }
+        }
+        let Some(body) = self.reader_blitz.as_ref() else {
+            return;
+        };
+        self.reader_blitz_selection.selection =
+            Some(body.text_index.select_range(ax, ay, doc_x, doc_y));
+        cx.notify();
+    }
+
+    fn blitz_mouse_up(&mut self, _cx: &mut Context<Self>) {
+        self.reader_blitz_selection.dragging = false;
+    }
+
+    fn reader_blitz_selected_text(&self) -> Option<String> {
+        let body = self.reader_blitz.as_ref()?;
+        self.reader_blitz_selection
+            .active_selection(body.key)
+            .map(|sel| sel.text.clone())
+    }
+
+    fn select_all_blitz_body(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(body) = self.reader_blitz.as_ref() else {
+            return false;
+        };
+        self.reader_blitz_selection.body_key = body.key;
+        self.reader_blitz_selection.clear();
+        self.reader_blitz_selection.selection = Some(body.text_index.select_all());
+        cx.notify();
+        true
+    }
+
+    fn clear_blitz_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(body) = self.reader_blitz.as_ref() else {
+            return false;
+        };
+        if self
+            .reader_blitz_selection
+            .active_selection(body.key)
+            .is_none()
+        {
+            return false;
+        }
+        self.reader_blitz_selection.clear();
+        cx.notify();
+        true
+    }
 }
 
-/// 正文图像与链接热区（调用方保证当前帧存在且 key 匹配）。
+/// 正文图像、文本选区与链接热区（调用方保证当前帧存在且 key 匹配）。
 pub(crate) fn render_body(
     app: &HylkiApp,
     zoom_percent: u32,
@@ -276,6 +431,11 @@ pub(crate) fn render_body(
     let zoom = (zoom_percent.clamp(50, 250) as f32) / 100.0;
     let width = px(body.css_width * zoom);
     let height = px(body.css_height.max(1.0) * zoom);
+    let body_key = body.key;
+    let frame_origin = body.frame_origin.clone();
+    let selection_bg = theme::palette_for(app.theme_id, app.dark_mode)
+        .accent
+        .opacity(0.28);
 
     let image = gpui_kit::img(ImageSource::Image(body.image.clone()))
         .absolute()
@@ -285,7 +445,58 @@ pub(crate) fn render_body(
         .h(height)
         .object_fit(ObjectFit::Fill);
 
-    let mut frame = div().relative().w(width).h(height).child(image);
+    let origin_tracker = gpui_kit::canvas(
+        move |bounds, _, _| {
+            frame_origin.set(Some(bounds.origin));
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .left(px(0.0))
+    .top(px(0.0))
+    .w(width)
+    .h(height);
+
+    let mut frame = div()
+        .id("reader-blitz-frame")
+        .relative()
+        .w(width)
+        .h(height)
+        .cursor_text()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                this.blitz_mouse_down(event, zoom, window, cx);
+            }),
+        )
+        .on_mouse_move(
+            cx.listener(move |this, event: &MouseMoveEvent, _window, cx| {
+                this.blitz_mouse_move(event, zoom, cx);
+            }),
+        )
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|this, _event, _window, cx| {
+                this.blitz_mouse_up(cx);
+            }),
+        )
+        .child(origin_tracker)
+        .child(image);
+
+    if let Some(selection) = app.reader_blitz_selection.active_selection(body_key) {
+        for rect in &selection.rects {
+            frame = frame.child(
+                div()
+                    .absolute()
+                    .left(px(rect.x * zoom))
+                    .top(px(rect.y * zoom))
+                    .w(px(rect.width * zoom))
+                    .h(px(rect.height * zoom))
+                    .bg(selection_bg),
+            );
+        }
+    }
+
     for (index, link) in body.links.iter().enumerate() {
         let href = SharedString::from(link.href.clone());
         let weak = cx.entity().downgrade();
@@ -297,14 +508,47 @@ pub(crate) fn render_body(
                 .top(px(link.y * zoom))
                 .w(px(link.width * zoom))
                 .h(px(link.height * zoom))
+                .cursor_pointer()
                 .on_click(move |event, _window, cx| {
-                    HylkiApp::open_clicked_mail_link(&weak, &href, event, cx);
+                    let suppressed = weak.upgrade().is_some_and(|app| {
+                        app.read(cx)
+                            .reader_blitz_selection
+                            .should_suppress_link_click(body_key)
+                    });
+                    if !suppressed {
+                        HylkiApp::open_clicked_mail_link(&weak, &href, event, cx);
+                    }
                 }),
         );
     }
 
     div()
         .id("reader-blitz-scroll")
+        .track_focus(&app.reader_blitz_focus)
+        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+            let mods = &event.keystroke.modifiers;
+            let action_mod = mods.control || mods.platform;
+            if action_mod
+                && !mods.alt
+                && !mods.shift
+                && event.keystroke.key.eq_ignore_ascii_case("c")
+            {
+                if let Some(text) = this.reader_blitz_selected_text() {
+                    this.copy_text_to_clipboard(text, cx);
+                    cx.stop_propagation();
+                }
+            } else if action_mod
+                && !mods.alt
+                && !mods.shift
+                && event.keystroke.key.eq_ignore_ascii_case("a")
+            {
+                if this.select_all_blitz_body(cx) {
+                    cx.stop_propagation();
+                }
+            } else if event.keystroke.key == "escape" && this.clear_blitz_selection(cx) {
+                cx.stop_propagation();
+            }
+        }))
         .flex_1()
         .min_h_0()
         .w_full()
@@ -376,6 +620,7 @@ fn render_job(mut job: Job) -> Result<Rendered, BlitzFallbackReason> {
         bmp,
         css_height: output.content_height.max(1.0),
         links: output.links,
+        text_index: output.text_index,
     })
 }
 
@@ -622,6 +867,8 @@ mod tests {
             css_width: BODY_CSS_WIDTH,
             css_height: 100.0,
             links: Vec::new(),
+            text_index: Arc::new(blitz_render::TextIndex::default()),
+            frame_origin: Rc::new(Cell::new(None)),
         };
         assert_eq!(pending_view(Some(&frame), 42, 3), BlitzView::Show);
         assert_eq!(pending_view(Some(&frame), 43, 3), BlitzView::Pending);

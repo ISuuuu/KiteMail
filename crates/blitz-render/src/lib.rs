@@ -32,8 +32,10 @@ use parley::PositionedLayoutItem;
 
 mod image;
 mod net;
+mod selection;
 
 pub use image::{BlockedReason, BlockedResource};
+pub use selection::{SelectionRect, TextIndex, TextSelection};
 
 /// 相对 URL 的基准地址。使用不会对应任何真实协议的自定义 scheme，
 /// 相对路径会被解析成 inline://mail/<path>，只有调用方显式提供了同名 key 才能命中。
@@ -161,6 +163,8 @@ pub struct RenderOutput {
     pub content_height: f32,
     /// 文档中的链接。
     pub links: Vec<LinkRect>,
+    /// 文档中的可选择文本索引。
+    pub text_index: TextIndex,
     /// 被拦截或校验未通过的资源。
     pub blocked_resources: Vec<BlockedResource>,
 }
@@ -257,6 +261,7 @@ pub fn render(request: &RenderRequest) -> Result<RenderOutput, RenderError> {
 
     let content_height = document.root_element().final_layout().size.height;
     let links = collect_links(&document);
+    let text_index = TextIndex::collect(&document);
 
     blocked.append(&mut std::mem::take(&mut *blocked_handle.lock().unwrap()));
 
@@ -275,6 +280,7 @@ pub fn render(request: &RenderRequest) -> Result<RenderOutput, RenderError> {
         pixels,
         content_height,
         links,
+        text_index,
         blocked_resources: blocked,
     })
 }

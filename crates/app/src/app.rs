@@ -1182,6 +1182,10 @@ pub(crate) struct HylkiApp {
     pub(crate) reader_text_states: HashMap<u32, (String, Entity<TextViewState>)>,
     /// 实验功能：Blitz 正文当前帧（默认关闭，仅 Windows 单封正文使用）。
     pub(crate) reader_blitz: Option<crate::ui::reader_blitz::BlitzBody>,
+    /// Blitz 正文的文本选区与拖拽状态。
+    pub(crate) reader_blitz_selection: crate::ui::reader_blitz::BlitzSelectionState,
+    /// Blitz 正文容器焦点句柄（用于 Ctrl+C / Ctrl+A / Esc）。
+    pub(crate) reader_blitz_focus: FocusHandle,
     /// 在途的 Blitz 渲染请求编号；用于丢弃切信后晚到的结果。
     pub(crate) reader_blitz_request: Option<u64>,
     /// 已经回退过的请求编号，避免每帧重复发起渲染。
@@ -1803,6 +1807,8 @@ impl HylkiApp {
                 reader_find_total_matches: 0,
                 reader_text_states: HashMap::new(),
                 reader_blitz: None,
+                reader_blitz_selection: crate::ui::reader_blitz::BlitzSelectionState::default(),
+                reader_blitz_focus: cx.focus_handle(),
                 reader_blitz_request: None,
                 reader_blitz_failed: None,
                 reader_blitz_dedup: crate::mail_renderer::FallbackNoticeDedup::default(),
@@ -2155,6 +2161,8 @@ impl HylkiApp {
             reader_find_total_matches: 0,
             reader_text_states: HashMap::new(),
             reader_blitz: None,
+            reader_blitz_selection: crate::ui::reader_blitz::BlitzSelectionState::default(),
+            reader_blitz_focus: cx.focus_handle(),
             reader_blitz_request: None,
             reader_blitz_failed: None,
             reader_blitz_dedup: crate::mail_renderer::FallbackNoticeDedup::default(),
