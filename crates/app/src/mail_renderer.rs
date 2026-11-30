@@ -12,79 +12,29 @@ const RENDERER_BLITZ: &str = "blitz";
 /// 日志字段里回退后实际引擎的固定取值。
 const RENDERER_GPUI: &str = "gpui";
 
-/// Blitz 渲染失败时可确定的发生阶段。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FallbackStage {
-    Parse,
-    Layout,
-    Paint,
-}
-
-impl FallbackStage {
-    /// 日志字段取值（对齐文档固定的 parse / layout / paint）。
-    pub(crate) fn log_value(self) -> &'static str {
-        match self {
-            Self::Parse => "parse",
-            Self::Layout => "layout",
-            Self::Paint => "paint",
-        }
-    }
-
-    /// Toast 文案里的中文阶段名。
-    fn toast_label(self) -> &'static str {
-        match self {
-            Self::Parse => "解析",
-            Self::Layout => "布局",
-            Self::Paint => "绘制",
-        }
-    }
-}
-
 /// 从 Blitz 切到 GPUI 简化正文的原因码。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BlitzFallbackReason {
-    /// 命中已知不支持的排版（如表格布局）。
-    UnsupportedLayout,
     /// 超出 Blitz 的输入大小或像素预算。
     ResourceLimit,
-    /// 渲染超时。
-    RenderTimeout,
-    /// 渲染失败；已知失败阶段时附带阶段，供文案与日志说明。
-    RenderError(Option<FallbackStage>),
+    /// 渲染失败。
+    RenderError,
 }
 
 impl BlitzFallbackReason {
     /// 日志固定原因码。
     pub(crate) fn code(self) -> &'static str {
         match self {
-            Self::UnsupportedLayout => "unsupported_layout",
             Self::ResourceLimit => "resource_limit",
-            Self::RenderTimeout => "render_timeout",
-            Self::RenderError(_) => "render_error",
-        }
-    }
-
-    /// 可确定的失败阶段（仅渲染失败时可能已知）。
-    pub(crate) fn stage(self) -> Option<FallbackStage> {
-        match self {
-            Self::RenderError(stage) => stage,
-            _ => None,
+            Self::RenderError => "render_error",
         }
     }
 
     /// 固定 Toast 文案模板。
     pub(crate) fn toast_message(self) -> String {
         match self {
-            Self::UnsupportedLayout => "这封邮件使用了 Blitz 暂不支持的排版，已用简化阅读显示。",
-            Self::ResourceLimit => "这封邮件超出了 Blitz 的渲染大小上限，已用简化阅读显示。",
-            Self::RenderTimeout => "Blitz 渲染这封邮件超时，已用简化阅读显示。",
-            Self::RenderError(None) => "Blitz 处理这封邮件失败，已用简化阅读显示。",
-            Self::RenderError(Some(stage)) => {
-                return format!(
-                    "Blitz {}这封邮件失败，已用简化阅读显示。",
-                    stage.toast_label()
-                );
-            }
+            Self::ResourceLimit => "这封邮件超出 Blitz 的渲染大小上限，已用简化阅读显示。",
+            Self::RenderError => "Blitz 渲染这封邮件失败，已用简化阅读显示。",
         }
         .to_string()
     }
@@ -102,19 +52,13 @@ impl BlitzFallback {
         Self { reason, elapsed_ms }
     }
 
-    /// 固定日志 detail：`from=blitz to=gpui reason=… elapsed_ms=…`，
-    /// 已知失败阶段时追加 `stage=…`。
+    /// 固定日志 detail：`from=blitz to=gpui reason=… elapsed_ms=…`。
     pub(crate) fn log_detail(&self) -> String {
-        let mut detail = format!(
+        format!(
             "from={RENDERER_BLITZ} to={RENDERER_GPUI} reason={} elapsed_ms={}",
             self.reason.code(),
             self.elapsed_ms
-        );
-        if let Some(stage) = self.reason.stage() {
-            detail.push_str(" stage=");
-            detail.push_str(stage.log_value());
-        }
-        detail
+        )
     }
 }
 
@@ -163,70 +107,29 @@ mod tests {
     #[test]
     fn toast_messages_follow_plan_table() {
         assert_eq!(
-            BlitzFallbackReason::UnsupportedLayout.toast_message(),
-            "这封邮件使用了 Blitz 暂不支持的排版，已用简化阅读显示。"
-        );
-        assert_eq!(
             BlitzFallbackReason::ResourceLimit.toast_message(),
-            "这封邮件超出了 Blitz 的渲染大小上限，已用简化阅读显示。"
+            "这封邮件超出 Blitz 的渲染大小上限，已用简化阅读显示。"
         );
         assert_eq!(
-            BlitzFallbackReason::RenderTimeout.toast_message(),
-            "Blitz 渲染这封邮件超时，已用简化阅读显示。"
-        );
-        assert_eq!(
-            BlitzFallbackReason::RenderError(None).toast_message(),
-            "Blitz 处理这封邮件失败，已用简化阅读显示。"
-        );
-    }
-
-    #[test]
-    fn render_error_message_names_known_stage() {
-        assert_eq!(
-            BlitzFallbackReason::RenderError(Some(FallbackStage::Parse)).toast_message(),
-            "Blitz 解析这封邮件失败，已用简化阅读显示。"
-        );
-        assert_eq!(
-            BlitzFallbackReason::RenderError(Some(FallbackStage::Layout)).toast_message(),
-            "Blitz 布局这封邮件失败，已用简化阅读显示。"
-        );
-        assert_eq!(
-            BlitzFallbackReason::RenderError(Some(FallbackStage::Paint)).toast_message(),
-            "Blitz 绘制这封邮件失败，已用简化阅读显示。"
+            BlitzFallbackReason::RenderError.toast_message(),
+            "Blitz 渲染这封邮件失败，已用简化阅读显示。"
         );
     }
 
     #[test]
     fn reason_codes_match_plan() {
-        assert_eq!(
-            BlitzFallbackReason::UnsupportedLayout.code(),
-            "unsupported_layout"
-        );
         assert_eq!(BlitzFallbackReason::ResourceLimit.code(), "resource_limit");
-        assert_eq!(BlitzFallbackReason::RenderTimeout.code(), "render_timeout");
-        assert_eq!(
-            BlitzFallbackReason::RenderError(Some(FallbackStage::Paint)).code(),
-            "render_error"
-        );
+        assert_eq!(BlitzFallbackReason::RenderError.code(), "render_error");
     }
 
     #[test]
     fn log_detail_uses_fixed_fields() {
         assert_eq!(
-            BlitzFallback::new(BlitzFallbackReason::RenderTimeout, 800).log_detail(),
-            "from=blitz to=gpui reason=render_timeout elapsed_ms=800"
+            BlitzFallback::new(BlitzFallbackReason::ResourceLimit, 800).log_detail(),
+            "from=blitz to=gpui reason=resource_limit elapsed_ms=800"
         );
         assert_eq!(
-            BlitzFallback::new(
-                BlitzFallbackReason::RenderError(Some(FallbackStage::Layout)),
-                12
-            )
-            .log_detail(),
-            "from=blitz to=gpui reason=render_error elapsed_ms=12 stage=layout"
-        );
-        // 未确定阶段时不输出 stage 字段。
-        assert_eq!(
-            BlitzFallback::new(BlitzFallbackReason::RenderError(None), 3).log_detail(),
+            BlitzFallback::new(BlitzFallbackReason::RenderError, 3).log_detail(),
             "from=blitz to=gpui reason=render_error elapsed_ms=3"
         );
     }

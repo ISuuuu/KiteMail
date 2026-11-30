@@ -15,6 +15,7 @@ use gpui_kit::{
     div, px, Context, ImageSource, InteractiveElement, IntoElement, ObjectFit, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, StyledImage as _,
 };
+use kitemail_mail_core::config::MailBodyRenderer;
 use kitemail_mail_core::mail_body;
 
 use crate::mail_renderer::{BlitzFallbackReason, MailBodyKey};
@@ -72,14 +73,38 @@ struct Job {
     dark: bool,
 }
 
-/// 单封正文是否需要 Blitz 渲染：开关打开、有可渲染的 HTML，且不含远图。
+/// 单封正文的渲染引擎选择。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BodyRoute {
+    /// 原生 GPUI 正文（正文不可渲染，或需要显示已授权的远程图片）。
+    Native,
+    /// 离屏 Blitz 渲染；不兼容或渲染失败时由 `BlitzView::Fallback` 回到 GPUI。
+    Blitz,
+    /// WebView2 文档。
+    Webview2,
+}
+
+/// 三路选择：有效引擎、正文资格与远程图片授权。
 ///
-/// 远图邮件首期继续走 GPUI 正文，由现有图片授权与计费策略处理，不算回退。
-pub(crate) fn blitz_candidate(app: &HylkiApp, html: Option<&str>, eligible: bool) -> bool {
-    eligible
-        && app.prefs.mail_body_renderer.resolve()
-            == kitemail_mail_core::config::MailBodyRenderer::Blitz
-        && html.is_some_and(|html| !mail_body::has_remote_images(html))
+/// 已授权的远图交给原生正文（沿用现有图片授权与计费策略）；未授权时仍尝试
+/// Blitz，由预处理和资源入口拦截外部请求。外链样式和字体不算原生远图，
+/// 一并留给 Blitz 拦截。
+pub(crate) fn body_route(
+    renderer: MailBodyRenderer,
+    html: Option<&str>,
+    eligible: bool,
+    remote_images_allowed: bool,
+) -> BodyRoute {
+    if !eligible {
+        return BodyRoute::Native;
+    }
+    if renderer.resolve() != MailBodyRenderer::Blitz {
+        return BodyRoute::Webview2;
+    }
+    if remote_images_allowed && html.is_some_and(mail_body::has_native_remote_images) {
+        return BodyRoute::Native;
+    }
+    BodyRoute::Blitz
 }
 
 /// 计算渲染请求编号；外观、宽度与 DPI 变化都要重新渲染。
@@ -138,17 +163,6 @@ pub(crate) fn request_body(
             cx,
         );
     }
-    if prepared.unsupported_layout {
-        return app.blitz_fallback(
-            key,
-            message_id,
-            revision,
-            BlitzFallbackReason::UnsupportedLayout,
-            0,
-            cx,
-        );
-    }
-
     let scale = (dpi * (zoom_percent.clamp(50, 250) as f32) / 100.0).max(0.5);
     let background = theme::reader_body_colors(dark).0.to_rgb();
     let job = Job {
@@ -335,9 +349,7 @@ fn render_job(job: Job) -> Result<Rendered, BlitzFallbackReason> {
 
     let bmp =
         bmp_from_premultiplied_rgba(output.width, output.height, &output.pixels, job.background)
-            .ok_or(BlitzFallbackReason::RenderError(Some(
-                crate::mail_renderer::FallbackStage::Paint,
-            )))?;
+            .ok_or(BlitzFallbackReason::RenderError)?;
 
     Ok(Rendered {
         bmp,
@@ -350,7 +362,7 @@ fn render_job(job: Job) -> Result<Rendered, BlitzFallbackReason> {
 fn map_error(error: blitz_render::RenderError) -> BlitzFallbackReason {
     match error {
         blitz_render::RenderError::HtmlTooLarge { .. } => BlitzFallbackReason::ResourceLimit,
-        blitz_render::RenderError::InvalidViewport { .. } => BlitzFallbackReason::RenderError(None),
+        blitz_render::RenderError::InvalidViewport { .. } => BlitzFallbackReason::RenderError,
     }
 }
 
@@ -442,4 +454,71 @@ fn bmp_from_premultiplied_rgba(
         bmp.push(255);
     }
     Some(bmp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PLAIN: &str = "<p>hello</p>";
+    const REMOTE: &str = r#"<p><img src="https://example.com/a.png"></p>"#;
+    const CSS_ONLY: &str = "<link rel=\"stylesheet\" href=\"https://example.com/a.css\"><style>p{background:url(https://example.com/b.png)}</style><p>x</p>";
+
+    #[test]
+    fn engine_choice_follows_effective_renderer() {
+        assert_eq!(
+            body_route(MailBodyRenderer::FollowDefault, Some(PLAIN), true, false),
+            BodyRoute::Webview2
+        );
+        assert_eq!(
+            body_route(MailBodyRenderer::Webview2, Some(PLAIN), true, false),
+            BodyRoute::Webview2
+        );
+        assert_eq!(
+            body_route(MailBodyRenderer::Blitz, Some(PLAIN), true, false),
+            BodyRoute::Blitz
+        );
+    }
+
+    #[test]
+    fn ineligible_body_stays_native_in_every_engine() {
+        for renderer in [
+            MailBodyRenderer::FollowDefault,
+            MailBodyRenderer::Blitz,
+            MailBodyRenderer::Webview2,
+        ] {
+            assert_eq!(
+                body_route(renderer, Some(PLAIN), false, true),
+                BodyRoute::Native
+            );
+            assert_eq!(body_route(renderer, None, false, true), BodyRoute::Native);
+        }
+    }
+
+    #[test]
+    fn blitz_hands_allowed_remote_images_to_native() {
+        // 未授权：仍走 Blitz，外链由预处理和资源入口拦截。
+        assert_eq!(
+            body_route(MailBodyRenderer::Blitz, Some(REMOTE), true, false),
+            BodyRoute::Blitz
+        );
+        // 已授权：交回 GPUI 原生正文加载图片。
+        assert_eq!(
+            body_route(MailBodyRenderer::Blitz, Some(REMOTE), true, true),
+            BodyRoute::Native
+        );
+        // WebView2 引擎不参与这三路分流。
+        assert_eq!(
+            body_route(MailBodyRenderer::Webview2, Some(REMOTE), true, true),
+            BodyRoute::Webview2
+        );
+    }
+
+    #[test]
+    fn external_stylesheet_or_css_url_stays_in_blitz() {
+        assert_eq!(
+            body_route(MailBodyRenderer::Blitz, Some(CSS_ONLY), true, true),
+            BodyRoute::Blitz
+        );
+    }
 }

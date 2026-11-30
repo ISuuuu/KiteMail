@@ -8,8 +8,8 @@
 //!   CSS / 字体；`cid:` 内联图片引用原样保留，交给资源入口查表。
 //! - [`BlitzResources`] 只接收通过格式校验、且在大小和像素预算内的内联图片，
 //!   供 Blitz 自定义资源入口按 `cid:` 取字节。
-//! - [`has_remote_images`] / [`has_unsupported_layout`] 给调用方做回退判定：
-//!   含远图的邮件走现有 GPUI 正文路径，命中已知排版缺口的邮件直接简化阅读。
+//! - [`has_native_remote_images`] / [`has_unsupported_layout`] 给调用方做分流与诊断：
+//!   含已授权远图的邮件交回 GPUI 原生正文；嵌套表格等排版缺口只记录，不再预先回退。
 
 /// 预处理后交给 Blitz 排版的正文。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,7 +18,7 @@ pub struct PreparedBody {
     pub html: String,
     /// 预处理时拦下的外链图片数量（`<img>`、`srcset`、CSS `url()`）。
     pub blocked_remote_images: usize,
-    /// 是否含嵌套表格这类已知不兼容的排版，供回退使用。
+    /// 是否含嵌套表格这类已知不兼容的排版；仅作诊断，不再据此预先回退。
     pub unsupported_layout: bool,
     /// 清洗后的正文字节数是否仍超出 [`BLITZ_MAX_HTML_BYTES`]。
     pub over_budget: bool,
@@ -42,7 +42,10 @@ pub const BLITZ_MAX_INLINE_IMAGES: usize = 64;
 /// 保留结构与样式（`<style>`、`style=`、`<table>`），只移除会执行代码、
 /// 提交表单、自动导航或外发请求的部分。`cid:` 与 `data:` 图片保留。
 pub fn preprocess_for_blitz(html: &str) -> PreparedBody {
-    let mut out = String::with_capacity(html.len());
+    let mut out = String::with_capacity(html.len() + 32);
+    // 统一补上 HTML5 文档声明：没有 DOCTYPE 的正文会让解析器在 Initial 模式
+    // 先看到 <html> 而记一条恢复错误；统一成标准 HTML5 文档头最省事。
+    out.push_str("<!DOCTYPE html>\n");
     let mut blocked_remote_images = 0usize;
     let mut table_depth = 0usize;
     let mut unsupported_layout = false;
@@ -95,6 +98,16 @@ pub fn preprocess_for_blitz(html: &str) -> PreparedBody {
         let tag = sanitize_open_tag(inner, &mut blocked_remote_images);
 
         match name.as_str() {
+            // XML 声明和 XHTML DOCTYPE 一律按 HTML5 处理，原文声明直接丢弃。
+            "?xml" => {
+                pos = tag_end;
+                continue;
+            }
+            "!doctype" => {
+                // 文档声明已统一补在开头，这里丢弃原始 DOCTYPE（Blitz 本身也会丢掉它）。
+                pos = tag_end;
+                continue;
+            }
             // 脚本和嵌入文档整块丢弃，连同其中的回退内容。
             "script" => {
                 pos = skip_raw_block(html, tag_end, b"</script");
@@ -218,6 +231,58 @@ pub fn has_remote_images(html: &str) -> bool {
         pos = tag_end;
     }
     false
+}
+
+/// 正文是否引用了原生正文视图会去加载的远程图片（<img> 的 src / srcset 等）。
+///
+/// 与 [`has_remote_images`] 的区别：外链 <link> 和 CSS url() 不算，它们交给
+/// Blitz 的资源入口拦截；这里只判断原生正文确实会取图的引用，供 GPUI 分流使用。
+pub fn has_native_remote_images(html: &str) -> bool {
+    let mut pos = 0usize;
+    while pos < html.len() {
+        let Some(rel) = html[pos..].find('<') else {
+            return false;
+        };
+        let start = pos + rel;
+        if html[start..].starts_with("<!--") {
+            pos = html[start + 4..]
+                .find("-->")
+                .map(|d| start + 4 + d + 3)
+                .unwrap_or(html.len());
+            continue;
+        }
+        let Some(tag_end) = find_tag_end(html, start + 1) else {
+            return false;
+        };
+        let inner = &html[start + 1..tag_end - 1];
+        let trimmed = inner.trim_start();
+        if !trimmed.starts_with('/') && tag_name(trimmed) == "img" && img_has_remote_source(inner) {
+            return true;
+        }
+        pos = tag_end;
+    }
+    false
+}
+
+/// <img> 的资源属性是否指向外部地址。
+fn img_has_remote_source(inner: &str) -> bool {
+    let mut found = false;
+    each_attr(inner, |name, value| {
+        if found {
+            return;
+        }
+        let Some(value) = value.map(str::trim) else {
+            return;
+        };
+        let lower = name.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "src" | "srcset" | "data-src" | "data-original" | "lowsrc" | "dynsrc"
+        ) {
+            found = attr_is_external(&lower, value);
+        }
+    });
+    found
 }
 
 /// 正文是否含嵌套表格等已知不兼容的排版。
@@ -791,6 +856,45 @@ mod tests {
         assert!(body.html.contains("background-image: none"));
         assert!(has_remote_images(html));
         assert!(!has_remote_images(&body.html));
+    }
+
+    #[test]
+    fn native_remote_images_ignore_stylesheets_and_css_urls() {
+        assert!(has_native_remote_images(
+            r#"<p><img src="https://tracker.example/p.png"></p>"#
+        ));
+        assert!(has_native_remote_images(
+            r#"<p><img src="cid:logo@kitemail" srcset="https://cdn.example/a.png 2x"></p>"#
+        ));
+        assert!(!has_native_remote_images(
+            r#"<link rel="stylesheet" href="https://cdn.example/a.css"><style>p{background:url(https://cdn.example/b.png)}</style><p>x</p>"#
+        ));
+        assert!(!has_native_remote_images(
+            r#"<p><img src="cid:logo@kitemail"></p>"#
+        ));
+        assert!(!has_native_remote_images(
+            r#"<!-- <img src="https://tracker.example/p.png"> -->"#
+        ));
+    }
+
+    #[test]
+    fn adds_html5_doctype_when_missing() {
+        let body =
+            preprocess_for_blitz("<html><body><table><tr><td>x</td></tr></table></body></html>");
+        assert!(body.html.starts_with("<!DOCTYPE html>\n"));
+        assert_eq!(body.html.matches("<!DOCTYPE").count(), 1);
+    }
+
+    #[test]
+    fn normalizes_doctype_and_xml_prolog_for_html5_parsing() {
+        let html = "<?xml version=\"1.0\"?><!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Transitional//EN\" \"http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd\"><html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p>x</p></body></html>";
+        let body = preprocess_for_blitz(html);
+        // DOCTYPE 必须独占首行，且首行不能带 xhtml（统一按 HTML5 解析）。
+        let first = body.html.lines().next().unwrap_or_default();
+        assert_eq!(first, "<!DOCTYPE html>");
+        assert!(!first.to_ascii_lowercase().contains("xhtml"));
+        assert!(!body.html.to_ascii_lowercase().starts_with("<?xml"));
+        assert!(body.html.contains("<p>x</p>"));
     }
 
     #[test]

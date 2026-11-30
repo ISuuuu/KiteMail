@@ -41,6 +41,12 @@ pub(crate) fn apply_mail_body_renderer(
     if let Err(e) = config::save_preferences_in(&config::data_dir(), &app.prefs) {
         app.prefs.mail_body_renderer = prev;
         app.push_settings_or_main_toast("prefs-save-fail", ToastKind::Error, e, None, cx);
+    } else {
+        // 切到 Blitz 后，主窗在途的单封 WebView2 文档标识立即失效。
+        #[cfg(windows)]
+        if next.resolve() != MailBodyRenderer::Webview2 {
+            app.reader_webview_key = None;
+        }
     }
     cx.notify();
 }

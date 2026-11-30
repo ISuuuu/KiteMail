@@ -1252,6 +1252,12 @@ fn webview_eligible(
         && !collapsed
 }
 
+/// 多封会话是否走 WebView2 容器：仅在有效引擎为 WebView2 且未切纯文本时。
+#[cfg(windows)]
+fn thread_uses_webview(renderer: config::MailBodyRenderer, prefer_plain: bool) -> bool {
+    !prefer_plain && renderer.resolve() == config::MailBodyRenderer::Webview2
+}
+
 pub(crate) fn render(
     app: &mut HylkiApp,
     window: &Window,
@@ -1375,9 +1381,14 @@ pub(crate) fn render_with_pane_top(
             .copied()
             .or(forced_theme_bg);
         let dark = forced_dark.unwrap_or(app.dark_mode);
-        // 实验功能：有效引擎为 Blitz 时，单封正文改走离屏渲染；含远图的邮件仍走 GPUI 正文。
-        let blitz_html =
-            html.filter(|_| crate::ui::reader_blitz::blitz_candidate(app, html, eligible));
+        // 实验功能：按有效引擎做三路选择；GPUI 只接需要显示已授权远图的正文。
+        let route = crate::ui::reader_blitz::body_route(
+            app.prefs.mail_body_renderer,
+            html,
+            eligible,
+            !block_remote,
+        );
+        let blitz_html = html.filter(|_| route == crate::ui::reader_blitz::BodyRoute::Blitz);
         let blitz_key = blitz_html.map(|_| {
             crate::ui::reader_blitz::request_key(
                 detail.id,
@@ -1387,7 +1398,7 @@ pub(crate) fn render_with_pane_top(
                 window.scale_factor(),
             )
         });
-        let eligible = eligible && blitz_html.is_none();
+        let eligible = route == crate::ui::reader_blitz::BodyRoute::Webview2;
         let (background, foreground) = theme::reader_body_colors(dark);
         let appearance = DocumentAppearance {
             dark,
@@ -1404,6 +1415,13 @@ pub(crate) fn render_with_pane_top(
             false.hash(&mut hasher);
             hasher.finish()
         });
+        // 有效引擎不再是 WebView2：解除主阅读器对宿主的持有，交给 Drop 关闭子窗口。
+        if app.prefs.mail_body_renderer.resolve() != config::MailBodyRenderer::Webview2 {
+            app.reader_webview_key = None;
+            if let Some(host) = app.reader_webview.take() {
+                cx.defer_in(window, move |_, _, _| drop(host));
+            }
+        }
         if key.is_none() && app.reader_webview_key.take().is_some() {
             if let Some(host) = app.reader_webview.clone() {
                 cx.defer_in(window, move |this, _, _| {
@@ -1425,6 +1443,7 @@ pub(crate) fn render_with_pane_top(
             cx.defer_in(window, move |this, window, cx| {
                 if this.reader_webview_key != Some(key)
                     || this.selected_message.as_ref().map(|message| message.id) != Some(message_id)
+                    || this.prefs.mail_body_renderer.resolve() != config::MailBodyRenderer::Webview2
                 {
                     return;
                 }
@@ -1476,7 +1495,10 @@ pub(crate) fn render_with_pane_top(
         use crate::webview_host::DocumentMode;
         use std::hash::{Hash, Hasher};
 
-        let thread_eligible = !prefer_plain;
+        // 实验开启时多封会话也不再使用 WebView2：改由下面的 GPUI 卡片显示。
+        let engine_uses_webview =
+            app.prefs.mail_body_renderer.resolve() == config::MailBodyRenderer::Webview2;
+        let thread_eligible = thread_uses_webview(app.prefs.mail_body_renderer, prefer_plain);
         let current_folds =
             crate::app::sorted_thread_collapsed_ids(&detail, &app.collapsed_thread_cards);
         let current_meta_hash = {
@@ -1536,6 +1558,16 @@ pub(crate) fn render_with_pane_top(
             hasher.finish()
         });
 
+        // 有效引擎不是 WebView2：多封会话也不用 WebView2，释放主阅读器宿主。
+        if !engine_uses_webview {
+            app.reader_webview_key = None;
+            app.reader_webview_is_thread = false;
+            app.reader_thread_synced_folds = None;
+            app.reader_thread_synced_meta = None;
+            if let Some(host) = app.reader_webview.take() {
+                cx.defer_in(window, move |_, _, _| drop(host));
+            }
+        }
         if key.is_none() && app.reader_webview_key.take().is_some() {
             app.reader_webview_is_thread = false;
             app.reader_thread_synced_folds = None;
@@ -2524,6 +2556,17 @@ pub(crate) fn render_with_pane_top(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn threads_use_webview_only_for_webview2_engine() {
+        use kitemail_mail_core::config::MailBodyRenderer;
+        assert!(thread_uses_webview(MailBodyRenderer::Webview2, false));
+        assert!(thread_uses_webview(MailBodyRenderer::FollowDefault, false));
+        assert!(!thread_uses_webview(MailBodyRenderer::Blitz, false));
+        // 纯文本模式本来就不用 WebView2。
+        assert!(!thread_uses_webview(MailBodyRenderer::Webview2, true));
+    }
 
     #[cfg(windows)]
     #[test]

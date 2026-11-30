@@ -2336,12 +2336,13 @@ impl HylkiApp {
     ) {
         let fallback = crate::mail_renderer::BlitzFallback::new(reason, elapsed_ms);
         crate::app_log::log_mail_renderer_fallback("main", &fallback);
+        // 回退提示需要用户能看清原因，停留时间比普通短暂提示更长。
         self.toasts.push_with_duration(
             crate::mail_renderer::FALLBACK_TOAST_KEY,
             ToastKind::Warning,
             SharedString::from(reason.toast_message()),
             None,
-            TRANSIENT_TOAST_DURATION,
+            Duration::from_secs(10),
         );
         self.ensure_toast_expiry_tick(cx);
         cx.notify();
@@ -15204,6 +15205,50 @@ impl HylkiApp {
     }
 }
 
+/// 启动预热是否应创建 WebView2 宿主：仅当有效引擎为 WebView2 且尚未创建。
+#[cfg(windows)]
+fn should_warm_reader_webview(
+    renderer: config::MailBodyRenderer,
+    host_exists: bool,
+    scheduled: bool,
+) -> bool {
+    !scheduled && !host_exists && renderer.resolve() == config::MailBodyRenderer::Webview2
+}
+
+#[cfg(all(test, windows))]
+mod reader_warmup_tests {
+    use super::*;
+
+    #[test]
+    fn warmup_only_for_webview2_without_host() {
+        assert!(should_warm_reader_webview(
+            config::MailBodyRenderer::FollowDefault,
+            false,
+            false
+        ));
+        assert!(should_warm_reader_webview(
+            config::MailBodyRenderer::Webview2,
+            false,
+            false
+        ));
+        assert!(!should_warm_reader_webview(
+            config::MailBodyRenderer::Blitz,
+            false,
+            false
+        ));
+        assert!(!should_warm_reader_webview(
+            config::MailBodyRenderer::Webview2,
+            true,
+            false
+        ));
+        assert!(!should_warm_reader_webview(
+            config::MailBodyRenderer::Webview2,
+            false,
+            true
+        ));
+    }
+}
+
 impl Render for HylkiApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.last_rem_scale != self.prefs.ui_text_scale_percent {
@@ -15223,7 +15268,11 @@ impl Render for HylkiApp {
         }
         self.retain_current_reader_text_states();
         #[cfg(windows)]
-        if !self.reader_webview_warmup_scheduled && self.reader_webview.is_none() {
+        if should_warm_reader_webview(
+            self.prefs.mail_body_renderer,
+            self.reader_webview.is_some(),
+            self.reader_webview_warmup_scheduled,
+        ) {
             self.reader_webview_warmup_scheduled = true;
             let handle = self.window_handle;
             cx.spawn(async move |this, cx| {
@@ -15233,7 +15282,14 @@ impl Render for HylkiApp {
                 let _ = cx.update(|cx| {
                     let _ = handle.update(cx, |_, window, cx| {
                         let _ = this.update(cx, |app, cx| {
-                            let _ = app.ensure_reader_webview(window, cx);
+                            // 等待期间用户可能已切到 Blitz：回调里按最新偏好和宿主再核验一次。
+                            if should_warm_reader_webview(
+                                app.prefs.mail_body_renderer,
+                                app.reader_webview.is_some(),
+                                false,
+                            ) {
+                                let _ = app.ensure_reader_webview(window, cx);
+                            }
                         });
                     });
                 });
@@ -15246,11 +15302,19 @@ impl Render for HylkiApp {
             self.reader_thread_synced_folds = None;
             self.reader_thread_synced_meta = None;
             self.reader_thread_scroll_anchor = None;
-            if self.reader_webview_key.take().is_some() {
+            // 有效引擎不是 WebView2 时，空阅读器里的预热宿主也要释放。
+            let release_for_engine =
+                self.prefs.mail_body_renderer.resolve() != config::MailBodyRenderer::Webview2;
+            if release_for_engine {
+                self.reader_webview_key = None;
+            }
+            if (release_for_engine || self.reader_webview_key.take().is_some())
+                && self.reader_webview.is_some()
+            {
                 if let Some(host) = self.reader_webview.clone() {
                     cx.defer_in(window, move |this, _, _| {
                         if this.reader_webview_key.is_none() {
-                            if host.retire_for_remote_reload(false) {
+                            if release_for_engine || host.retire_for_remote_reload(false) {
                                 this.reader_webview = None;
                             } else {
                                 host.unload_and_suspend();
