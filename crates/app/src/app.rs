@@ -1180,6 +1180,14 @@ pub(crate) struct HylkiApp {
     pub(crate) reader_find_active_match: usize,
     pub(crate) reader_find_total_matches: usize,
     pub(crate) reader_text_states: HashMap<u32, (String, Entity<TextViewState>)>,
+    /// 实验功能：Blitz 正文当前帧（默认关闭，仅 Windows 单封正文使用）。
+    pub(crate) reader_blitz: Option<crate::ui::reader_blitz::BlitzBody>,
+    /// 在途的 Blitz 渲染请求编号；用于丢弃切信后晚到的结果。
+    pub(crate) reader_blitz_request: Option<u64>,
+    /// 已经回退过的请求编号，避免每帧重复发起渲染。
+    pub(crate) reader_blitz_failed: Option<u64>,
+    /// 回退提示去重：同一份正文只弹一次 Toast。
+    pub(crate) reader_blitz_dedup: crate::mail_renderer::FallbackNoticeDedup,
     pub(crate) reader_body_cache: HashMap<u32, CachedReaderBody>,
     #[cfg(windows)]
     pub(crate) reader_webview: Option<std::rc::Rc<crate::webview_host::WebViewHost>>,
@@ -1794,6 +1802,10 @@ impl HylkiApp {
                 reader_find_active_match: 0,
                 reader_find_total_matches: 0,
                 reader_text_states: HashMap::new(),
+                reader_blitz: None,
+                reader_blitz_request: None,
+                reader_blitz_failed: None,
+                reader_blitz_dedup: crate::mail_renderer::FallbackNoticeDedup::default(),
                 reader_body_cache: HashMap::new(),
                 #[cfg(windows)]
                 reader_webview: None,
@@ -2142,6 +2154,10 @@ impl HylkiApp {
             reader_find_active_match: 0,
             reader_find_total_matches: 0,
             reader_text_states: HashMap::new(),
+            reader_blitz: None,
+            reader_blitz_request: None,
+            reader_blitz_failed: None,
+            reader_blitz_dedup: crate::mail_renderer::FallbackNoticeDedup::default(),
             reader_body_cache: HashMap::new(),
             #[cfg(windows)]
             reader_webview: None,
@@ -2305,6 +2321,28 @@ impl HylkiApp {
         crate::app_log::log_toast("main", &key, kind, message.as_ref(), None);
         self.toasts
             .push_with_duration(key, kind, message, action, duration);
+        self.ensure_toast_expiry_tick(cx);
+        cx.notify();
+    }
+
+    /// Blitz 正文回退到 GPUI 简化正文：写一条结构化 WARN，再弹一次固定文案的 Toast。
+    ///
+    /// 不走 `push_toast`，因为那条入口会再写一遍不带诊断字段的日志。
+    pub(crate) fn push_blitz_fallback_toast(
+        &mut self,
+        reason: crate::mail_renderer::BlitzFallbackReason,
+        elapsed_ms: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let fallback = crate::mail_renderer::BlitzFallback::new(reason, elapsed_ms);
+        crate::app_log::log_mail_renderer_fallback("main", &fallback);
+        self.toasts.push_with_duration(
+            crate::mail_renderer::FALLBACK_TOAST_KEY,
+            ToastKind::Warning,
+            SharedString::from(reason.toast_message()),
+            None,
+            TRANSIENT_TOAST_DURATION,
+        );
         self.ensure_toast_expiry_tick(cx);
         cx.notify();
     }

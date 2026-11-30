@@ -636,6 +636,8 @@ pub(crate) enum BodyView {
     Native,
     Loading,
     Html,
+    /// 实验功能：正文由 Blitz 离屏渲染成图像显示。
+    Blitz,
 }
 
 impl BodyView {

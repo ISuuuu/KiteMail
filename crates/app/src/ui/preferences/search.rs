@@ -323,6 +323,13 @@ pub(crate) const SEARCH_ITEMS: &[PrefSearchItem] = &[
         subtitle: "保持上次选择、打开邮件时默认开启或始终显示完整富文本",
         keywords: "reader default mode remember on off 简化视图 默认 纯文本",
     },
+    PrefSearchItem {
+        tab: PrefTab::Reading,
+        row_id: "pref-mail-renderer",
+        title: "使用 Blitz 渲染邮件正文",
+        subtitle: "优先用 Blitz 显示单封 HTML 邮件，遇到不兼容时用简化阅读显示",
+        keywords: "blitz renderer html body webview2 experimental 实验性功能 正文渲染 邮件正文",
+    },
     // ---- 写信 ----
     PrefSearchItem {
         tab: PrefTab::Composing,
@@ -791,6 +798,19 @@ mod tests {
             .any(|item| item.tab == PrefTab::Privacy && item.row_id == "pref-app-lock-status"));
         let pwd_hits = filter_search_items("密码");
         assert!(pwd_hits.iter().any(|item| item.tab == PrefTab::Privacy));
+    }
+
+    /// 步骤 1：实验开关可用「Blitz」「实验性功能」「正文渲染」检索到。
+    #[test]
+    fn search_finds_blitz_renderer_switch() {
+        for query in ["Blitz", "实验性功能", "正文渲染"] {
+            assert!(
+                filter_search_items(query)
+                    .iter()
+                    .any(|item| item.row_id == "pref-mail-renderer"),
+                "missing pref-mail-renderer for query {query}"
+            );
+        }
     }
 
     #[test]

@@ -5,9 +5,12 @@
 //! - 步骤 3：Sync & AI（即时推送、远程图片拦截、发件人头像、桌面通知、AI 翻译提示）
 //! - 步骤 4：Ready（配置摘要与「进入收件箱 / 演示模式」）
 
+use std::cell::Cell;
+
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::separator::Separator;
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{h_flex, v_flex, Icon, Selectable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
@@ -16,9 +19,17 @@ use gpui_kit::{
     Window,
 };
 
+use kitemail_mail_core::config::MailBodyRenderer;
+
 use crate::app::{HylkiApp, ReaderPosition};
 use crate::ui::accounts::{ProviderKind, ACCOUNT_PROVIDERS};
+use crate::ui::preferences::pages::apply_mail_body_renderer;
 use crate::ui::window_controls;
+
+thread_local! {
+    /// 「实验性功能」分组的展开状态：默认收起，仅本次向导会话内记忆。
+    static EXPERIMENT_GROUP_OPEN: Cell<bool> = const { Cell::new(false) };
+}
 
 /// 欢迎卡片最大宽度。
 const CARD_MAX_WIDTH: f32 = 560.0;
@@ -355,10 +366,94 @@ fn render_step_add_account(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_k
         .into_any_element()
 }
 
+/// 步骤 3 末尾的「实验性功能」分组：默认收起，展开后可切换 Blitz 正文渲染。
+fn render_experiment_group(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::AnyElement {
+    let open = EXPERIMENT_GROUP_OPEN.with(|flag| flag.get());
+    let blitz_enabled = app.prefs.mail_body_renderer.resolve() == MailBodyRenderer::Blitz;
+    let app_entity = cx.entity();
+
+    v_flex()
+        .w_full()
+        .gap_2()
+        .child(
+            Button::new("welcome-experiment-toggle")
+                .custom(
+                    ButtonCustomVariant::new(cx)
+                        .foreground(hx(CARD_TEXT))
+                        .hover(hx(0xf9fafb)),
+                )
+                .label("实验性功能")
+                .icon(if open {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .w_full()
+                .on_click(cx.listener(|_, _, _, cx| {
+                    EXPERIMENT_GROUP_OPEN.with(|flag| flag.set(!flag.get()));
+                    cx.notify();
+                })),
+        )
+        .when(open, |el| {
+            el.child(
+                v_flex()
+                    .w_full()
+                    .gap_1()
+                    .p_3()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(hx(CARD_BORDER))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_3()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(hx(CARD_TEXT))
+                                            .child("使用 Blitz 渲染邮件正文"),
+                                    )
+                                    .child(
+                                        div().text_xs().text_color(hx(CARD_MUTED)).child(
+                                            "优先用 Blitz 显示单封 HTML 邮件，遇到不兼容时用简化阅读显示",
+                                        ),
+                                    ),
+                            )
+                            .child(
+                                Switch::new("welcome-blitz-renderer")
+                                    .checked(blitz_enabled)
+                                    .on_click(move |next: &bool, _, cx| {
+                                        let next = if *next {
+                                            MailBodyRenderer::Blitz
+                                        } else {
+                                            MailBodyRenderer::Webview2
+                                        };
+                                        app_entity.update(cx, |app, cx| {
+                                            apply_mail_body_renderer(app, next, cx);
+                                        });
+                                    }),
+                            ),
+                    ),
+            )
+        })
+        .into_any_element()
+}
+
 /// 渲染步骤 3：Sync & AI。
 fn render_step_sync_ai(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::AnyElement {
     v_flex()
+        .id("welcome-sync-ai-body")
         .w_full()
+        .max_h(px(320.0))
+        .overflow_y_scroll()
         .gap_2()
         .child(pref_toggle_row(
             "w-pref-push",
@@ -417,6 +512,7 @@ fn render_step_sync_ai(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::
             },
             cx,
         ))
+        .child(render_experiment_group(app, cx))
         .into_any_element()
 }
 

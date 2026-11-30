@@ -12,6 +12,7 @@ mod app;
 mod app_log;
 mod autostart;
 mod compose_schedule;
+mod mail_renderer;
 mod network_cost;
 mod reader_thread_doc;
 mod single_instance;

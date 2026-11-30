@@ -1094,6 +1094,9 @@ fn render_message_card(
                     .min_h_0(),
             )
         })
+        .when(body_view == BodyView::Blitz, |card| {
+            card.child(crate::ui::reader_blitz::render_body(app, zoom_percent, cx))
+        })
         .when(body_view == BodyView::Html, |card| {
             #[cfg(windows)]
             {
@@ -1372,6 +1375,19 @@ pub(crate) fn render_with_pane_top(
             .copied()
             .or(forced_theme_bg);
         let dark = forced_dark.unwrap_or(app.dark_mode);
+        // 实验功能：有效引擎为 Blitz 时，单封正文改走离屏渲染；含远图的邮件仍走 GPUI 正文。
+        let blitz_html =
+            html.filter(|_| crate::ui::reader_blitz::blitz_candidate(app, html, eligible));
+        let blitz_key = blitz_html.map(|_| {
+            crate::ui::reader_blitz::request_key(
+                detail.id,
+                app.selected_detail_rev,
+                dark,
+                zoom_percent,
+                window.scale_factor(),
+            )
+        });
+        let eligible = eligible && blitz_html.is_none();
         let (background, foreground) = theme::reader_body_colors(dark);
         let appearance = DocumentAppearance {
             dark,
@@ -1425,7 +1441,7 @@ pub(crate) fn render_with_pane_top(
                 cx.notify();
             });
         }
-        let view = BodyView::for_document(
+        let mut view = BodyView::for_document(
             eligible && unobscured,
             new_key.is_some(),
             app.reader_webview.as_deref(),
@@ -1434,6 +1450,23 @@ pub(crate) fn render_with_pane_top(
             if view != BodyView::Html || app.reader_webview_yields_to_popup() {
                 cx.defer_in(window, move |_, _, _| host.set_visible(false));
             }
+        }
+        if let (Some(key), Some(html), true) = (blitz_key, blitz_html, unobscured) {
+            view = match crate::ui::reader_blitz::request_body(
+                app,
+                key,
+                detail.id,
+                app.selected_detail_rev,
+                html,
+                dark,
+                zoom_percent,
+                window.scale_factor(),
+                cx,
+            ) {
+                crate::ui::reader_blitz::BlitzView::Show => BodyView::Blitz,
+                crate::ui::reader_blitz::BlitzView::Pending => BodyView::Loading,
+                crate::ui::reader_blitz::BlitzView::Fallback => BodyView::Native,
+            };
         }
         view
     } else {

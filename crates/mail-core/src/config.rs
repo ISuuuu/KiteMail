@@ -392,6 +392,32 @@ pub struct SmartFolderConfig {
     pub account_email: String,
 }
 
+/// 邮件正文渲染引擎偏好（Blitz 实验期三态）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MailBodyRenderer {
+    /// 跟随应用默认引擎；旧配置缺少该字段时也按此处理。
+    #[default]
+    FollowDefault,
+    /// 使用 Blitz 实验渲染器。
+    Blitz,
+    /// 使用 WebView2 渲染器。
+    Webview2,
+}
+
+/// 实验期应用默认的正文渲染引擎（Blitz 验收通过后只需改这里）。
+pub const DEFAULT_MAIL_BODY_RENDERER: MailBodyRenderer = MailBodyRenderer::Webview2;
+
+impl MailBodyRenderer {
+    /// 把保存的三态偏好解析成实际使用的引擎；实验期 `follow_default` 指向 WebView2。
+    pub fn resolve(self) -> Self {
+        match self {
+            Self::FollowDefault => DEFAULT_MAIL_BODY_RENDERER,
+            engine => engine,
+        }
+    }
+}
+
 /// User interface & sync preferences persisted in `preferences.toml`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -620,6 +646,9 @@ pub struct AppPreferences {
     /// Reader body zoom percentage (`50..=250`, default `100`).
     #[serde(default = "default_reader_zoom_percent")]
     pub reader_zoom_percent: u32,
+    /// 邮件正文渲染引擎：`follow_default` / `blitz` / `webview2`（实验期默认关闭 Blitz）。
+    #[serde(default)]
+    pub mail_body_renderer: MailBodyRenderer,
     /// Enable the Gmail-style single-key shortcuts (`j` / `r` / `a` ...);
     /// Ctrl combos always work regardless of this flag.
     #[serde(default = "default_true")]
@@ -1321,6 +1350,7 @@ impl Default for AppPreferences {
             status_bar_top: false,
             allowed_remote_senders: Vec::new(),
             reader_zoom_percent: 100,
+            mail_body_renderer: MailBodyRenderer::FollowDefault,
             single_key_shortcuts: true,
             sidebar_width: None,
             list_width: None,
@@ -4524,5 +4554,59 @@ smtp_separate_credentials = false
 
         commit_hidden_folder_migration(&mut prefs);
         assert!(prefs.sidebar_hidden_folders.is_empty());
+    }
+
+    /// 步骤 1：正文渲染器三态偏好覆盖旧配置缺字段、解析结果与 TOML 往返。
+    #[test]
+    fn mail_body_renderer_preference_covers_legacy_and_roundtrip() {
+        // 缺字段的旧配置按 follow_default 处理，实验期解析为 WebView2。
+        let legacy: AppPreferences =
+            toml::from_str("theme_id = \"system\"\n").expect("parse legacy preferences");
+        assert_eq!(legacy.mail_body_renderer, MailBodyRenderer::FollowDefault);
+        assert_eq!(
+            legacy.mail_body_renderer.resolve(),
+            MailBodyRenderer::Webview2
+        );
+        assert_eq!(
+            AppPreferences::default().mail_body_renderer,
+            MailBodyRenderer::FollowDefault
+        );
+
+        // 三态都以可读字符串读回。
+        for (raw, expected) in [
+            ("follow_default", MailBodyRenderer::FollowDefault),
+            ("blitz", MailBodyRenderer::Blitz),
+            ("webview2", MailBodyRenderer::Webview2),
+        ] {
+            let parsed: AppPreferences = toml::from_str(&format!(
+                "theme_id = \"system\"\nmail_body_renderer = \"{raw}\"\n"
+            ))
+            .expect("parse mail_body_renderer");
+            assert_eq!(parsed.mail_body_renderer, expected);
+        }
+
+        // 三态各自的解析结果：只有 follow_default 被实验期默认值改写。
+        assert_eq!(
+            MailBodyRenderer::FollowDefault.resolve(),
+            MailBodyRenderer::Webview2
+        );
+        assert_eq!(MailBodyRenderer::Blitz.resolve(), MailBodyRenderer::Blitz);
+        assert_eq!(
+            MailBodyRenderer::Webview2.resolve(),
+            MailBodyRenderer::Webview2
+        );
+
+        // 落盘为可读字符串，重启后按原值读回。
+        let base = std::env::temp_dir().join("hylki test 正文渲染器偏好");
+        let _ = fs::remove_dir_all(&base);
+        let prefs = AppPreferences {
+            mail_body_renderer: MailBodyRenderer::Blitz,
+            ..AppPreferences::default()
+        };
+        save_preferences_in(&base, &prefs).expect("save preferences");
+        let text = fs::read_to_string(preferences_file_in(&base)).expect("read preferences.toml");
+        assert!(text.contains("mail_body_renderer = \"blitz\""));
+        assert_eq!(load_preferences_in(&base).expect("load preferences"), prefs);
+        let _ = fs::remove_dir_all(&base);
     }
 }

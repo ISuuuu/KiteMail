@@ -20,6 +20,7 @@ pub mod invite;
 pub mod jmap;
 pub mod link_clean;
 pub mod local;
+pub mod mail_body;
 pub mod markup;
 pub mod mcp;
 pub mod merge;

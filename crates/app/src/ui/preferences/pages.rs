@@ -12,8 +12,8 @@ use gpui_kit::{
     ParentElement, ScrollAnchor, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use kitemail_mail_core::config::{
-    self, ListColumn, NotificationButton, NotificationButtons, ToolbarItem, ToolbarSide,
-    DEFAULT_ATTACHMENT_KEYWORDS, UI_TEXT_SCALE_STEPS,
+    self, ListColumn, MailBodyRenderer, NotificationButton, NotificationButtons, ToolbarItem,
+    ToolbarSide, DEFAULT_ATTACHMENT_KEYWORDS, UI_TEXT_SCALE_STEPS,
 };
 
 use crate::app::HylkiApp;
@@ -24,6 +24,26 @@ use crate::ui::preferences::widgets::{
     theme_gallery, CARDS_WIDE_MAX_WIDTH, CARD_MAX_WIDTH,
 };
 use crate::ui::preferences::{extra_pages, AppLockFormMode, PrefTab, SettingsWindow};
+use crate::ui::toast::ToastKind;
+
+/// 实验性「Blitz 渲染邮件正文」的统一保存入口（欢迎向导与阅读设置共用）：
+/// 先写入内存与 `preferences.toml`；落盘失败时恢复旧值并提示错误。
+pub(crate) fn apply_mail_body_renderer(
+    app: &mut HylkiApp,
+    next: MailBodyRenderer,
+    cx: &mut Context<HylkiApp>,
+) {
+    if app.prefs.mail_body_renderer == next {
+        return;
+    }
+    let prev = app.prefs.mail_body_renderer;
+    app.prefs.mail_body_renderer = next;
+    if let Err(e) = config::save_preferences_in(&config::data_dir(), &app.prefs) {
+        app.prefs.mail_body_renderer = prev;
+        app.push_settings_or_main_toast("prefs-save-fail", ToastKind::Error, e, None, cx);
+    }
+    cx.notify();
+}
 
 const PAGE_SIZE_OPTIONS: &[(&str, usize)] = &[
     ("50 封 / 页", 50),
@@ -2302,6 +2322,7 @@ fn render_reading(
     cx: &mut Context<SettingsWindow>,
 ) -> AnyElement {
     let prefs = app_entity.read(cx).prefs.clone();
+    let blitz_enabled = prefs.mail_body_renderer.resolve() == MailBodyRenderer::Blitz;
     let a_mark = app_entity.clone();
     let a_pos = app_entity.clone();
     let a_card = app_entity.clone();
@@ -2312,6 +2333,7 @@ fn render_reading(
     let a_vsw = app_entity.clone();
     let a_def = app_entity.clone();
     let a_zoom = app_entity.clone();
+    let a_renderer = app_entity.clone();
 
     v_flex()
         .w_full()
@@ -2565,6 +2587,35 @@ fn render_reading(
                     p,
                 ),
             ],
+            p,
+        ))
+        .child(setting_group(
+            "实验性功能",
+            Some("实验开关，可随时关闭；遇到不兼容的邮件会自动改用简化阅读显示"),
+            CARD_MAX_WIDTH,
+            vec![setting_row(
+                "pref-mail-renderer",
+                "使用 Blitz 渲染邮件正文",
+                Some("优先用 Blitz 显示单封 HTML 邮件，遇到不兼容时用简化阅读显示"),
+                bool_switch(
+                    "sw-mail-renderer",
+                    blitz_enabled,
+                    false,
+                    move |val, _, cx| {
+                        let next = if val {
+                            MailBodyRenderer::Blitz
+                        } else {
+                            MailBodyRenderer::Webview2
+                        };
+                        a_renderer.update(cx, |app, cx| {
+                            apply_mail_body_renderer(app, next, cx);
+                        });
+                    },
+                ),
+                false,
+                is_hit(win, "pref-mail-renderer"),
+                p,
+            )],
             p,
         ))
         .into_any_element()

@@ -86,6 +86,21 @@ pub(crate) fn log_toast(
     log(level, "toast", &text);
 }
 
+/// 记录一次 Blitz → GPUI 正文回退：固定 WARN 级别与固定诊断字段（见 `mail_renderer`）。
+#[allow(dead_code)] // 步骤 4 的阅读器调用点接入前暂无调用者
+pub(crate) fn log_mail_renderer_fallback(
+    channel: &str,
+    fallback: &crate::mail_renderer::BlitzFallback,
+) {
+    log_toast(
+        channel,
+        crate::mail_renderer::FALLBACK_TOAST_KEY,
+        ToastKind::Warning,
+        &fallback.reason.toast_message(),
+        Some(&fallback.log_detail()),
+    );
+}
+
 /// 安装全局 Panic Hook，崩溃时将线程与位置信息写入本地日志。
 pub(crate) fn install_panic_hook() {
     let previous = std::panic::take_hook();
