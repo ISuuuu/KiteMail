@@ -63,7 +63,7 @@ impl NavGroup {
     }
 }
 
-/// 偏好设置 22 个独立分页枚举（严格对齐 Linux 版两分组结构）。
+/// 偏好设置 23 个独立分页枚举（严格对齐 Linux 版两分组结构）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PrefTab {
     MailAccounts,
@@ -88,6 +88,7 @@ pub(crate) enum PrefTab {
     DateTime,
     System,
     Backup,
+    Experimental,
 }
 
 impl PrefTab {
@@ -114,6 +115,7 @@ impl PrefTab {
         Self::DateTime,
         Self::System,
         Self::Backup,
+        Self::Experimental,
     ];
 
     pub(crate) fn group(self) -> NavGroup {
@@ -155,6 +157,7 @@ impl PrefTab {
             Self::DateTime => "日期和时间",
             Self::System => "系统",
             Self::Backup => "备份",
+            Self::Experimental => "实验性功能",
         }
     }
 
@@ -184,6 +187,7 @@ impl PrefTab {
             Self::DateTime => "统一配置日期年月顺序与 12 / 24 小时时间格式",
             Self::System => "查看本地配置/缓存根目录、清理缓存与版本引擎信息",
             Self::Backup => "导出或导入便携 TOML 配置与账号服务器参数备份",
+            Self::Experimental => "",
         }
     }
 
@@ -211,6 +215,7 @@ impl PrefTab {
             Self::DateTime => IconName::Info,
             Self::System => IconName::HardDrive,
             Self::Backup => IconName::Archive,
+            Self::Experimental => IconName::Settings2,
         }
     }
 }
@@ -2996,7 +3001,8 @@ impl Render for SettingsWindow {
         };
 
         let header = self.render_content_header(narrow, &p, cx);
-        let show_tab_subtitle = self.active_tab != PrefTab::MailAccounts;
+        let show_tab_subtitle =
+            self.active_tab != PrefTab::MailAccounts && !self.active_tab.subtitle().is_empty();
         let show_unsaved_banner = self.active_tab == PrefTab::MailAccounts
             && self.account_editor_open
             && self.pending_leave_action.is_some();
@@ -3143,7 +3149,7 @@ mod tests {
 
     #[test]
     fn pref_tab_groups_and_sidebar_width_match_linux_spec() {
-        assert_eq!(PrefTab::ALL.len(), 22);
+        assert_eq!(PrefTab::ALL.len(), 23);
         assert_eq!(
             PrefTab::ALL
                 .iter()
@@ -3156,7 +3162,7 @@ mod tests {
                 .iter()
                 .filter(|t| t.group() == NavGroup::Settings)
                 .count(),
-            13
+            14
         );
         assert_eq!(compute_sidebar_width(500.0), 180.0);
         assert!((compute_sidebar_width(920.0) - 248.4).abs() < 0.01);

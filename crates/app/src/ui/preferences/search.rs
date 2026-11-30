@@ -323,8 +323,9 @@ pub(crate) const SEARCH_ITEMS: &[PrefSearchItem] = &[
         subtitle: "保持上次选择、打开邮件时默认开启或始终显示完整富文本",
         keywords: "reader default mode remember on off 简化视图 默认 纯文本",
     },
+    // ---- 实验性功能 ----
     PrefSearchItem {
-        tab: PrefTab::Reading,
+        tab: PrefTab::Experimental,
         row_id: "pref-mail-renderer",
         title: "使用 Blitz 渲染邮件正文",
         subtitle: "优先用 Blitz 显示单封 HTML 邮件，遇到不兼容时用简化阅读显示",

@@ -354,6 +354,7 @@ pub(crate) fn render_tab(
         PrefTab::DateTime => render_date_time(win, app_entity, p, cx),
         PrefTab::System => render_system(win, app_entity, p, cx),
         PrefTab::Backup => render_backup(win, app_entity, p, window, cx),
+        PrefTab::Experimental => render_experimental(win, app_entity, p, cx),
     };
 
     if let Some(anchor) = scroll_anchor {
@@ -2328,7 +2329,6 @@ fn render_reading(
     cx: &mut Context<SettingsWindow>,
 ) -> AnyElement {
     let prefs = app_entity.read(cx).prefs.clone();
-    let blitz_enabled = prefs.mail_body_renderer.resolve() == MailBodyRenderer::Blitz;
     let a_mark = app_entity.clone();
     let a_pos = app_entity.clone();
     let a_card = app_entity.clone();
@@ -2339,7 +2339,6 @@ fn render_reading(
     let a_vsw = app_entity.clone();
     let a_def = app_entity.clone();
     let a_zoom = app_entity.clone();
-    let a_renderer = app_entity.clone();
 
     v_flex()
         .w_full()
@@ -2595,9 +2594,26 @@ fn render_reading(
             ],
             p,
         ))
+        .into_any_element()
+}
+
+fn render_experimental(
+    win: &SettingsWindow,
+    app_entity: Entity<HylkiApp>,
+    p: &HylkiPalette,
+    cx: &mut Context<SettingsWindow>,
+) -> AnyElement {
+    let prefs = app_entity.read(cx).prefs.clone();
+    let blitz_enabled = prefs.mail_body_renderer.resolve() == MailBodyRenderer::Blitz;
+    let a_renderer = app_entity.clone();
+
+    v_flex()
+        .w_full()
+        .max_w(px(CARD_MAX_WIDTH))
+        .gap_5()
         .child(setting_group(
             "实验性功能",
-            Some("实验开关，可随时关闭；遇到不兼容的邮件会自动改用简化阅读显示"),
+            None,
             CARD_MAX_WIDTH,
             vec![setting_row(
                 "pref-mail-renderer",
