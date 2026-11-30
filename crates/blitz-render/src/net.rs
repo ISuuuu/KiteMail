@@ -1,10 +1,8 @@
 //! 只读内存图片的资源入口：拦截一切外部资源。
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use blitz_dom::net::Resource;
-use blitz_traits::net::{BoxedHandler, Bytes, NetProvider, Request, SharedCallback};
+use blitz_traits::net::{Bytes, NetHandler, NetProvider, Request};
 
 use crate::image::{is_allowed_scheme, BlockedResource, MAX_BLOCKED};
 use crate::BlockedReason;
@@ -13,18 +11,13 @@ use crate::BlockedReason;
 pub(crate) struct InlineImageProvider {
     images: HashMap<String, Arc<Vec<u8>>>,
     blocked: Arc<Mutex<Vec<BlockedResource>>>,
-    callback: SharedCallback<Resource>,
 }
 
 impl InlineImageProvider {
-    pub(crate) fn new(
-        images: HashMap<String, Arc<Vec<u8>>>,
-        callback: SharedCallback<Resource>,
-    ) -> Self {
+    pub(crate) fn new(images: HashMap<String, Arc<Vec<u8>>>) -> Self {
         Self {
             images,
             blocked: Arc::new(Mutex::new(Vec::new())),
-            callback,
         }
     }
 
@@ -44,21 +37,21 @@ impl InlineImageProvider {
     }
 }
 
-impl NetProvider<Resource> for InlineImageProvider {
-    fn fetch(&self, doc_id: usize, request: Request, handler: BoxedHandler<Resource>) {
+impl NetProvider for InlineImageProvider {
+    fn fetch(&self, _doc_id: usize, request: Request, handler: Box<dyn NetHandler>) {
         let url = request.url.to_string();
         if !is_allowed_scheme(&request.url) {
             self.block(&url, BlockedReason::SchemeNotAllowed);
+            handler.error(url, "scheme not allowed".to_owned());
             return;
         }
 
         match self.images.get(&url) {
-            Some(bytes) => handler.bytes(
-                doc_id,
-                Bytes::from(bytes.as_slice().to_vec()),
-                Arc::clone(&self.callback),
-            ),
-            None => self.block(&url, BlockedReason::NotProvided),
+            Some(bytes) => handler.bytes(url, Bytes::from(bytes.as_slice().to_vec())),
+            None => {
+                self.block(&url, BlockedReason::NotProvided);
+                handler.error(url, "resource not provided".to_owned());
+            }
         }
     }
 }

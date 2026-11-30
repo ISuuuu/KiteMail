@@ -20,14 +20,13 @@
 //! 尺寸等于请求的视口物理像素尺寸。合成到不透明背景时按
 //! out = src + dst * (1 - src.a) 计算。
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use anyrender::ImageRenderer;
 use anyrender_vello_cpu::VelloCpuImageRenderer;
-use blitz_dom::net::Resource;
-use blitz_dom::{local_name, BaseDocument, DocumentConfig, Node, Point};
+use blitz_dom::{local_name, BaseDocument, DocumentConfig, Node, NodeId, Point};
 use blitz_html::HtmlDocument;
-use blitz_traits::net::{NetProvider, SharedCallback};
+use blitz_traits::net::NetProvider;
 use blitz_traits::shell::{ColorScheme as BlitzColorScheme, Viewport};
 use parley::PositionedLayoutItem;
 
@@ -217,18 +216,9 @@ pub fn render(request: &RenderRequest) -> Result<RenderOutput, RenderError> {
 
     let (images, mut blocked) = image::prepare(request.images.as_slice(), limits);
 
-    // Blitz 的 NetProvider 在解析阶段同步回调。这里把拿到的资源先排队，
-    // 等文档解析完再交给文档，避免在 fetch 里借用文档。
-    let queue: Arc<Mutex<Vec<Resource>>> = Arc::new(Mutex::new(Vec::new()));
-    let callback: SharedCallback<Resource> = Arc::new({
-        let queue = Arc::clone(&queue);
-        move |_doc_id: usize, result: Result<Resource, Option<String>>| {
-            if let Ok(resource) = result {
-                queue.lock().unwrap().push(resource);
-            }
-        }
-    });
-    let provider = net::InlineImageProvider::new(images, callback);
+    // 资源入口只认调用方提供的内存图片；请求响应由 Blitz 自己的 handler
+    // 转成 DocumentEvent，解析完统一 drain 给文档。
+    let provider = net::InlineImageProvider::new(images);
     let blocked_handle = provider.blocked_handle();
 
     let viewport = Viewport {
@@ -246,15 +236,12 @@ pub fn render(request: &RenderRequest) -> Result<RenderOutput, RenderError> {
         DocumentConfig {
             viewport: Some(viewport),
             base_url: Some(BASE_URL.to_owned()),
-            net_provider: Some(Arc::new(provider) as Arc<dyn NetProvider<Resource>>),
+            net_provider: Some(Arc::new(provider) as Arc<dyn NetProvider>),
             ..Default::default()
         },
     );
 
-    for resource in queue.lock().unwrap().drain(..) {
-        document.load_resource(resource);
-    }
-
+    document.handle_messages();
     document.resolve(0.0);
 
     if request.viewport.scroll_y > 0.0 {
@@ -264,7 +251,7 @@ pub fn render(request: &RenderRequest) -> Result<RenderOutput, RenderError> {
         });
     }
 
-    let content_height = document.root_element().final_layout.size.height;
+    let content_height = document.root_element().final_layout().size.height;
     let links = collect_links(&document);
 
     blocked.append(&mut std::mem::take(&mut *blocked_handle.lock().unwrap()));
@@ -274,7 +261,7 @@ pub fn render(request: &RenderRequest) -> Result<RenderOutput, RenderError> {
     let mut renderer = VelloCpuImageRenderer::new(width, height);
     let mut pixels = Vec::new();
     renderer.render_to_vec(
-        |scene| blitz_paint::paint_scene(scene, &document, scale, width, height),
+        |scene| blitz_paint::paint_scene(scene, &mut document, scale, width, height, 0, 0),
         &mut pixels,
     );
 
@@ -335,7 +322,7 @@ fn collect_links(document: &BaseDocument) -> Vec<LinkRect> {
 
 /// 块级链接直接用排版尺寸；内联链接在 taffy 里的尺寸是 0，要从内联文本布局里取包围盒。
 fn link_rect(document: &BaseDocument, anchor: &Node, href: &str) -> Option<LinkRect> {
-    let size = anchor.final_layout.size;
+    let size = anchor.final_layout().size;
     if size.width > 0.0 && size.height > 0.0 {
         let position = anchor.absolute_position(0.0, 0.0);
         return Some(LinkRect {
@@ -355,7 +342,7 @@ fn link_rect(document: &BaseDocument, anchor: &Node, href: &str) -> Option<LinkR
     }
 
     let origin = root.absolute_position(0.0, 0.0);
-    let padding_border = root.final_layout.padding + root.final_layout.border;
+    let padding_border = root.final_layout().padding + root.final_layout().border;
     let origin_x = origin.x as f64 + padding_border.left as f64;
     let origin_y = origin.y as f64 + padding_border.top as f64;
 
@@ -368,7 +355,7 @@ fn link_rect(document: &BaseDocument, anchor: &Node, href: &str) -> Option<LinkR
             if !is_inside(document, glyph_run.style().brush.id, anchor.id) {
                 continue;
             }
-            let metrics = glyph_run.run().metrics();
+            let metrics = glyph_run.run().font_metrics();
             let x0 = origin_x + glyph_run.offset() as f64 / scale;
             let x1 = x0 + glyph_run.advance() as f64 / scale;
             let baseline = origin_y + glyph_run.baseline() as f64 / scale;
@@ -405,7 +392,7 @@ fn inline_root<'doc>(document: &'doc BaseDocument, node: &'doc Node) -> Option<&
 }
 
 /// node_id 是否就是 ancestor_id 本身或其后代（链接里嵌套 span 时文字 run 记在内层节点上）。
-fn is_inside(document: &BaseDocument, node_id: usize, ancestor_id: usize) -> bool {
+fn is_inside(document: &BaseDocument, node_id: NodeId, ancestor_id: NodeId) -> bool {
     let mut current = document.get_node(node_id);
     while let Some(node) = current {
         if node.id == ancestor_id {
