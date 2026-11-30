@@ -11,6 +11,15 @@
 //! - [`has_native_remote_images`] / [`has_unsupported_layout`] 给调用方做分流与诊断：
 //!   含已授权远图的邮件交回 GPUI 原生正文；嵌套表格等排版缺口只记录，不再预先回退。
 
+/// 允许加载远程图片时，需要由调用方代取并映射进 Blitz 的远程图片条目。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteImageRef {
+    /// 改写后写入 HTML/CSS 的内联占位 URL（如 `inline://mail/remote-0`）。
+    pub inline_url: String,
+    /// 解码 HTML 实体并补全协议后的实际远程 HTTP(S) URL。
+    pub remote_url: String,
+}
+
 /// 预处理后交给 Blitz 排版的正文。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedBody {
@@ -18,6 +27,8 @@ pub struct PreparedBody {
     pub html: String,
     /// 预处理时拦下的外链图片数量（`<img>`、`srcset`、CSS `url()`）。
     pub blocked_remote_images: usize,
+    /// 允许加载远程图片时，被改写为 `inline://mail/remote-*` 的待取远程图片表（按首次出现顺序去重）。
+    pub remote_images: Vec<RemoteImageRef>,
     /// 是否含嵌套表格这类已知不兼容的排版；仅作诊断，不再据此预先回退。
     pub unsupported_layout: bool,
     /// 清洗后的正文字节数是否仍超出 [`BLITZ_MAX_HTML_BYTES`]。
@@ -37,16 +48,24 @@ pub const BLITZ_MAX_TOTAL_INLINE_IMAGE_PIXELS: u64 = 48_000_000;
 /// 单封正文的内联图片张数上限。
 pub const BLITZ_MAX_INLINE_IMAGES: usize = 64;
 
-/// 清洗 HTML 供 Blitz 排版。
+/// 清洗 HTML 供 Blitz 排版（默认拦截所有远程图片）。
 ///
 /// 保留结构与样式（`<style>`、`style=`、`<table>`），只移除会执行代码、
 /// 提交表单、自动导航或外发请求的部分。`cid:` 与 `data:` 图片保留。
 pub fn preprocess_for_blitz(html: &str) -> PreparedBody {
+    preprocess_for_blitz_with_options(html, false)
+}
+
+/// 清洗 HTML 供 Blitz 排版；`allow_remote_images` 为 `true` 时，把远程
+/// HTTP(S) 图片改写成 `inline://mail/remote-*` 占位地址并登记在 `remote_images`
+/// 中，保留完整标签与 CSS 样式，交由调用方代取后喂给 Blitz 内存资源表。
+pub fn preprocess_for_blitz_with_options(html: &str, allow_remote_images: bool) -> PreparedBody {
     let mut out = String::with_capacity(html.len() + 32);
     // 统一补上 HTML5 文档声明：没有 DOCTYPE 的正文会让解析器在 Initial 模式
     // 先看到 <html> 而记一条恢复错误；统一成标准 HTML5 文档头最省事。
     out.push_str("<!DOCTYPE html>\n");
     let mut blocked_remote_images = 0usize;
+    let mut remote_images = Vec::new();
     let mut table_depth = 0usize;
     let mut unsupported_layout = false;
     let mut pos = 0usize;
@@ -95,7 +114,13 @@ pub fn preprocess_for_blitz(html: &str) -> PreparedBody {
         }
 
         let name = tag_name(trimmed);
-        let tag = sanitize_open_tag(inner, &mut blocked_remote_images);
+        let tag = sanitize_open_tag(
+            inner,
+            &name,
+            allow_remote_images,
+            &mut blocked_remote_images,
+            &mut remote_images,
+        );
 
         match name.as_str() {
             // XML 声明和 XHTML DOCTYPE 一律按 HTML5 处理，原文声明直接丢弃。
@@ -149,7 +174,12 @@ pub fn preprocess_for_blitz(html: &str) -> PreparedBody {
                 out.push('<');
                 out.push_str(&tag.text);
                 out.push('>');
-                out.push_str(&sanitize_css(css, &mut blocked_remote_images));
+                out.push_str(&sanitize_css(
+                    css,
+                    allow_remote_images,
+                    &mut blocked_remote_images,
+                    &mut remote_images,
+                ));
                 out.push_str("</style>");
                 pos = match after {
                     Some(at) => find_tag_end(html, at + 1).unwrap_or(html.len()),
@@ -157,7 +187,7 @@ pub fn preprocess_for_blitz(html: &str) -> PreparedBody {
                 };
                 continue;
             }
-            // 远图整条丢弃，只留 cid:/data: 引用。
+            // 被拦下的远图整条丢弃，只留 cid:/data:/已改写的内联引用。
             "img" | "source" if tag.external_source => {
                 pos = tag_end;
                 continue;
@@ -181,6 +211,7 @@ pub fn preprocess_for_blitz(html: &str) -> PreparedBody {
     PreparedBody {
         html: out,
         blocked_remote_images,
+        remote_images,
         unsupported_layout,
         over_budget,
     }
@@ -431,14 +462,21 @@ struct SanitizedTag {
     external_source: bool,
 }
 
-/// 重建开标签属性：去掉事件属性、脚本地址和外链资源引用。
-fn sanitize_open_tag(inner: &str, blocked_remote_images: &mut usize) -> SanitizedTag {
+/// 重建开标签属性：去掉事件属性、脚本地址；外链图片按 `allow_remote_images` 拦截或改写。
+fn sanitize_open_tag(
+    inner: &str,
+    tag_name: &str,
+    allow_remote_images: bool,
+    blocked_remote_images: &mut usize,
+    remote_images: &mut Vec<RemoteImageRef>,
+) -> SanitizedTag {
     let name_end = inner
         .find(|c: char| c.is_ascii_whitespace() || c == '/')
         .unwrap_or(inner.len());
     let mut out = String::with_capacity(inner.len());
     out.push_str(&inner[..name_end]);
     let mut external_source = false;
+    let has_src = allow_remote_images && has_attr(inner, "src");
 
     each_attr(inner, |name, value| {
         let lower = name.to_ascii_lowercase();
@@ -455,11 +493,36 @@ fn sanitize_open_tag(inner: &str, blocked_remote_images: &mut usize) -> Sanitize
             return;
         }
         if lower == "style" {
-            let css = sanitize_css(value, blocked_remote_images);
+            let css = sanitize_css(
+                value,
+                allow_remote_images,
+                blocked_remote_images,
+                remote_images,
+            );
             push_attr(&mut out, name, &css);
             return;
         }
         if is_resource_attr(&lower) && attr_is_external(&lower, value) {
+            if allow_remote_images {
+                if lower == "srcset" {
+                    if has_src {
+                        // 已有 src 时只取 src，避免 srcset 的多倍图被重复下载或绕过映射。
+                        return;
+                    }
+                    if let Some(candidate) = first_srcset_url(value) {
+                        if let Some(inline_url) = register_remote_image(remote_images, candidate) {
+                            let target_attr = if tag_name == "img" { "src" } else { name };
+                            push_attr(&mut out, target_attr, &inline_url);
+                            return;
+                        }
+                    }
+                } else if matches!(lower.as_str(), "src" | "poster" | "background") {
+                    if let Some(inline_url) = register_remote_image(remote_images, value) {
+                        push_attr(&mut out, name, &inline_url);
+                        return;
+                    }
+                }
+            }
             *blocked_remote_images += 1;
             if matches!(
                 lower.as_str(),
@@ -478,11 +541,17 @@ fn sanitize_open_tag(inner: &str, blocked_remote_images: &mut usize) -> Sanitize
     }
 }
 
-/// 清洗 CSS：去掉 `@import`，把指向外链的 `url(...)` 换成 `none`。
-fn sanitize_css(css: &str, blocked_remote_images: &mut usize) -> String {
+/// 清洗 CSS：去掉 `@import`，外链 `url(...)` 按 `allow_remote_images` 换成 `none` 或 `inline://mail/remote-*`。
+fn sanitize_css(
+    css: &str,
+    allow_remote_images: bool,
+    blocked_remote_images: &mut usize,
+    remote_images: &mut Vec<RemoteImageRef>,
+) -> String {
     let lower = css.to_ascii_lowercase();
     let mut out = String::with_capacity(css.len());
     let mut pos = 0usize;
+    let mut in_font_face = false;
     while pos < css.len() {
         let rest = &lower[pos..];
         let import = rest.find("@import");
@@ -498,6 +567,7 @@ fn sanitize_css(css: &str, blocked_remote_images: &mut usize) -> String {
             break;
         };
         let at = pos + rel;
+        update_font_face_state(&lower[pos..at], &mut in_font_face);
         out.push_str(&css[pos..at]);
         if import == Some(rel) {
             // @import 整条规则丢掉，直到分号。
@@ -509,10 +579,18 @@ fn sanitize_css(css: &str, blocked_remote_images: &mut usize) -> String {
             .find(')')
             .map(|d| open + d + 1)
             .unwrap_or(css.len());
-        let target = css[open..close.saturating_sub(1)]
-            .trim()
-            .trim_matches(|c| c == '"' || c == '\'');
+        let raw_target = css[open..close.saturating_sub(1)].trim();
+        let target = trim_css_url_quotes(raw_target);
         if is_external_ref(target) {
+            if allow_remote_images && !in_font_face {
+                if let Some(inline_url) = register_remote_image(remote_images, target) {
+                    out.push_str("url(\"");
+                    out.push_str(&inline_url);
+                    out.push_str("\")");
+                    pos = close;
+                    continue;
+                }
+            }
             *blocked_remote_images += 1;
             out.push_str("none");
         } else {
@@ -525,8 +603,177 @@ fn sanitize_css(css: &str, blocked_remote_images: &mut usize) -> String {
 
 fn css_has_remote_image(css: &str) -> bool {
     let mut count = 0usize;
-    let _ = sanitize_css(css, &mut count);
+    let mut dummy = Vec::new();
+    let _ = sanitize_css(css, false, &mut count, &mut dummy);
     count > 0
+}
+
+fn update_font_face_state(gap_lower: &str, in_font_face: &mut bool) {
+    let mut rest = gap_lower;
+    while !rest.is_empty() {
+        if *in_font_face {
+            if let Some(end) = rest.find('}') {
+                *in_font_face = false;
+                rest = &rest[end + 1..];
+            } else {
+                break;
+            }
+        } else if let Some(at) = rest.find("@font-face") {
+            let after = &rest[at + "@font-face".len()..];
+            if let Some(close) = after.find('}') {
+                if after[..close].contains('{') {
+                    rest = &after[close + 1..];
+                    continue;
+                }
+            }
+            *in_font_face = true;
+            break;
+        } else {
+            break;
+        }
+    }
+}
+
+fn has_attr(inner: &str, target: &str) -> bool {
+    let mut found = false;
+    each_attr(inner, |name, value| {
+        if !found
+            && name.eq_ignore_ascii_case(target)
+            && value.is_some_and(|v| !v.trim().is_empty())
+        {
+            found = true;
+        }
+    });
+    found
+}
+
+fn first_srcset_url(value: &str) -> Option<&str> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .filter_map(|entry| entry.split_whitespace().next())
+        .next()
+}
+
+fn trim_css_url_quotes(mut raw: &str) -> &str {
+    loop {
+        let trimmed = raw.trim();
+        let next = if let Some(inner) = trimmed
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| {
+                trimmed
+                    .strip_prefix('\'')
+                    .and_then(|s| s.strip_suffix('\''))
+            })
+            .or_else(|| {
+                trimmed
+                    .strip_prefix("&quot;")
+                    .and_then(|s| s.strip_suffix("&quot;"))
+            })
+            .or_else(|| {
+                trimmed
+                    .strip_prefix("&#39;")
+                    .and_then(|s| s.strip_suffix("&#39;"))
+            })
+            .or_else(|| {
+                trimmed
+                    .strip_prefix("&apos;")
+                    .and_then(|s| s.strip_suffix("&apos;"))
+            })
+            .or_else(|| {
+                trimmed
+                    .strip_prefix("&#x27;")
+                    .and_then(|s| s.strip_suffix("&#x27;"))
+            }) {
+            inner
+        } else {
+            return trimmed;
+        };
+        raw = next;
+    }
+}
+
+fn register_remote_image(remote_images: &mut Vec<RemoteImageRef>, raw_url: &str) -> Option<String> {
+    let decoded = decode_html_entities(raw_url);
+    let trimmed = decoded.trim_matches(|c: char| c.is_control() || c.is_whitespace());
+    let lower = trimmed.to_ascii_lowercase();
+    let remote_url = if lower.starts_with("http://") || lower.starts_with("https://") {
+        trimmed.to_owned()
+    } else if lower.starts_with("//") {
+        format!("https:{trimmed}")
+    } else {
+        return None;
+    };
+    if is_non_image_asset_url(&remote_url) {
+        return None;
+    }
+    if let Some(existing) = remote_images
+        .iter()
+        .find(|item| item.remote_url == remote_url)
+    {
+        return Some(existing.inline_url.clone());
+    }
+    if remote_images.len() >= BLITZ_MAX_INLINE_IMAGES {
+        return None;
+    }
+    let inline_url = format!("inline://mail/remote-{}", remote_images.len());
+    remote_images.push(RemoteImageRef {
+        inline_url: inline_url.clone(),
+        remote_url,
+    });
+    Some(inline_url)
+}
+
+fn is_non_image_asset_url(url: &str) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let lower = path.to_ascii_lowercase();
+    [".woff2", ".woff", ".ttf", ".otf", ".eot", ".css", ".js"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+fn decode_html_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_owned();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp..];
+        let matched = if after.starts_with("&amp;") || after.starts_with("&AMP;") {
+            Some(("&", 5))
+        } else if after.starts_with("&#38;") {
+            Some(("&", 5))
+        } else if after.starts_with("&#x26;") || after.starts_with("&#X26;") {
+            Some(("&", 6))
+        } else if after.starts_with("&quot;") || after.starts_with("&QUOT;") {
+            Some(("\"", 6))
+        } else if after.starts_with("&#39;") {
+            Some(("'", 5))
+        } else if after.starts_with("&#x27;") || after.starts_with("&#X27;") {
+            Some(("'", 6))
+        } else if after.starts_with("&apos;") {
+            Some(("'", 6))
+        } else if after.starts_with("&lt;") {
+            Some(("<", 4))
+        } else if after.starts_with("&gt;") {
+            Some((">", 4))
+        } else {
+            None
+        };
+        if let Some((ch, len)) = matched {
+            out.push_str(ch);
+            rest = &after[len..];
+        } else {
+            out.push('&');
+            rest = &after[1..];
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// 标签里是否有指向外链的图片属性（`src`、`srcset`、`poster`、`style` 里的 url）。
@@ -856,6 +1103,49 @@ mod tests {
         assert!(body.html.contains("background-image: none"));
         assert!(has_remote_images(html));
         assert!(!has_remote_images(&body.html));
+        assert!(body.remote_images.is_empty());
+    }
+
+    #[test]
+    fn rewrites_allowed_remote_images_while_preserving_styles_and_blocking_unsafe_urls() {
+        let html = r#"<style>@font-face{font-family:F;src:url('https://cdn.example/f.woff2') format('woff2')}.hero{background-image:url(https://cdn.example/bg.png)}</style><p><img src="https://cdn.example/logo.png?w=200&amp;h=50" srcset="https://cdn.example/logo@2x.png 2x" width="200"><img src="https://cdn.example/logo.png?w=200&amp;h=50"><img srcset="//cdn.example/lazy.webp 1x, //cdn.example/lazy@2x.webp 2x"><img src="file:///C:/secret.png"></p><div style="background: url(&quot;https://cdn.example/bg.png&quot;)">ok</div>"#;
+        let body = preprocess_for_blitz_with_options(html, true);
+        assert_eq!(body.remote_images.len(), 3);
+        assert_eq!(
+            body.remote_images[0],
+            RemoteImageRef {
+                inline_url: "inline://mail/remote-0".to_string(),
+                remote_url: "https://cdn.example/bg.png".to_string(),
+            }
+        );
+        assert_eq!(
+            body.remote_images[1],
+            RemoteImageRef {
+                inline_url: "inline://mail/remote-1".to_string(),
+                remote_url: "https://cdn.example/logo.png?w=200&h=50".to_string(),
+            }
+        );
+        assert_eq!(
+            body.remote_images[2],
+            RemoteImageRef {
+                inline_url: "inline://mail/remote-2".to_string(),
+                remote_url: "https://cdn.example/lazy.webp".to_string(),
+            }
+        );
+        // 字体和 file:// 依然拦截。
+        assert_eq!(body.blocked_remote_images, 2);
+        assert!(!body.html.contains("cdn.example"));
+        assert!(!body.html.contains("secret.png"));
+        assert!(body
+            .html
+            .contains(r#"<img src="inline://mail/remote-1" width="200">"#));
+        assert!(body.html.contains(r#"<img src="inline://mail/remote-2">"#));
+        assert!(body
+            .html
+            .contains(r#"background-image:url("inline://mail/remote-0")"#));
+        assert!(body
+            .html
+            .contains(r#"style="background: url(&quot;inline://mail/remote-0&quot;)""#));
     }
 
     #[test]
