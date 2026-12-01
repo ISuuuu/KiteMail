@@ -5799,3 +5799,141 @@ fn known_contacts_merge_sets_remote_synced_and_account_removal_cleans_filter_rec
     drop(cache);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn auto_empty_candidates_track_entered_folder_at_without_reset_on_resync() {
+    let mut cache = CacheStore::open_in_memory().unwrap();
+    let folders = cache.sync_folders(1, &[folder("已删除", "Trash")]).unwrap();
+    let trash = folders[0].id;
+
+    // 一封 60 天前收到的旧邮件，在 t = 1_800_000_000 才首次进入废纸篓。
+    let mut old_mail = sample_header(10, "旧邮件进废纸篓");
+    old_mail.date_ts = 1_800_000_000 - 60 * 86_400;
+    cache
+        .commit_folder_headers_with_entered_at(
+            1,
+            trash,
+            1,
+            &[(old_mail.clone(), "graph-10".to_string())],
+            None,
+            1_800_000_000,
+        )
+        .unwrap();
+
+    // 之后再次同步该文件夹（状态变化或重拉），entered_folder_at 必须保持首次入夹时刻不变。
+    old_mail.unread = false;
+    cache
+        .commit_folder_headers_with_entered_at(
+            1,
+            trash,
+            1,
+            &[(old_mail, "graph-10".to_string())],
+            Some(&[10]),
+            1_800_500_000,
+        )
+        .unwrap();
+
+    let cands = cache.folder_auto_empty_candidates(trash).unwrap();
+    assert_eq!(cands.len(), 1);
+    assert_eq!(cands[0].uid, 10);
+    assert_eq!(cands[0].remote_id, "graph-10");
+    assert_eq!(cands[0].entered_folder_at, 1_800_000_000);
+}
+
+#[test]
+fn schema_v1_to_v2_migration_backfills_entered_folder_at() {
+    let dir = temp_cache_dir("entered-folder-at-v1-v2");
+    let acc_dir =
+        config::account_mail_dir_in(&config::resolve_mail_data_dir_in(&dir), "a@example.com")
+            .unwrap();
+    std::fs::create_dir_all(&acc_dir).unwrap();
+    let db_path = acc_dir.join("mail.db");
+
+    // 构造一个没有 entered_folder_at 列且 user_version = 1 的旧版 mail.db。
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE folders (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                path TEXT NOT NULL UNIQUE,
+                uid_validity INTEGER NOT NULL DEFAULT 0,
+                unread_count INTEGER NOT NULL DEFAULT 0,
+                total_count INTEGER NOT NULL DEFAULT 0,
+                is_inbox INTEGER NOT NULL DEFAULT 0,
+                has_more_remote INTEGER NOT NULL DEFAULT 0,
+                remote_next_link TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                folder_id INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+                uid INTEGER NOT NULL,
+                remote_id TEXT NOT NULL DEFAULT '',
+                message_id TEXT NOT NULL DEFAULT '',
+                in_reply_to TEXT NOT NULL DEFAULT '',
+                references_header TEXT NOT NULL DEFAULT '',
+                sender TEXT NOT NULL,
+                recipients TEXT NOT NULL DEFAULT '',
+                cc TEXT NOT NULL DEFAULT '',
+                subject TEXT NOT NULL,
+                thread_subject TEXT NOT NULL DEFAULT '',
+                preview TEXT NOT NULL DEFAULT '',
+                date_ts INTEGER NOT NULL DEFAULT 0,
+                date_display TEXT NOT NULL DEFAULT '',
+                unread INTEGER NOT NULL DEFAULT 1,
+                flagged INTEGER NOT NULL DEFAULT 0,
+                has_attachment INTEGER NOT NULL DEFAULT 0,
+                body_loaded INTEGER NOT NULL DEFAULT 0,
+                body_cached_at INTEGER NOT NULL DEFAULT 0,
+                index_text TEXT,
+                list_unsubscribe TEXT NOT NULL DEFAULT '',
+                list_unsubscribe_post INTEGER NOT NULL DEFAULT 0,
+                auth_results TEXT NOT NULL DEFAULT '',
+                importance INTEGER NOT NULL DEFAULT 0,
+                tags TEXT NOT NULL DEFAULT '',
+                answered INTEGER NOT NULL DEFAULT 0,
+                forwarded INTEGER NOT NULL DEFAULT 0,
+                snoozed_until_ts INTEGER NOT NULL DEFAULT 0,
+                receipt_request TEXT NOT NULL DEFAULT '',
+                sender_check TEXT NOT NULL DEFAULT '',
+                pgp_status TEXT NOT NULL DEFAULT '',
+                UNIQUE(folder_id, uid)
+            );
+            INSERT INTO folders (id, name, path, uid_validity, unread_count, total_count)
+            VALUES (1, '已删除', 'Trash', 1, 0, 1);
+            INSERT INTO messages (folder_id, uid, sender, subject, date_ts, unread)
+            VALUES (1, 99, 'a@example.com', '存量废纸篓邮件', 1500000000, 0);
+            PRAGMA user_version = 1;
+            ",
+        )
+        .unwrap();
+    }
+
+    let before_open = chrono::Utc::now().timestamp();
+    let mut cache = CacheStore::open_for_data_dir(&dir).unwrap();
+    cache
+        .sync_account_registry(&[crate::config::AccountConfig {
+            id: 1,
+            email: "a@example.com".to_string(),
+            ..Default::default()
+        }])
+        .unwrap();
+    let trash = cache.list_folders(1).unwrap()[0].id;
+    let cands = cache.folder_auto_empty_candidates(trash).unwrap();
+    assert_eq!(cands.len(), 1);
+    assert!(
+        cands[0].entered_folder_at >= before_open,
+        "旧库升级应以当前时间补齐存量 entered_folder_at，实得 {}",
+        cands[0].entered_folder_at
+    );
+    cache.with_account_mail_conn(1, |conn| {
+        let ver: i32 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 2);
+    });
+
+    drop(cache);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -992,6 +992,7 @@ fn migrate_one_account(
             })
             .map_err(|e| format!("遍历旧邮件失败: {e}"))?;
 
+        let entered_at = chrono::Utc::now().timestamp().max(1);
         let tx = acc_db
             .mail_conn
             .transaction()
@@ -1043,10 +1044,10 @@ fn migrate_one_account(
                     sender, recipients, cc, subject, thread_subject, preview, date_ts, date_display,
                     unread, flagged, has_attachment, body_loaded, body_cached_at, index_text,
                     list_unsubscribe, list_unsubscribe_post, auth_results,
-                    importance, tags, answered, forwarded, snoozed_until_ts
+                    importance, tags, answered, forwarded, snoozed_until_ts, entered_folder_at
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                    ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28
+                    ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29
                  )
                  ON CONFLICT(folder_id, uid) DO UPDATE SET
                     subject = excluded.subject,
@@ -1080,6 +1081,7 @@ fn migrate_one_account(
                     ans,
                     fwd,
                     snooze,
+                    entered_at,
                 ],
             )
             .map_err(|e| format!("迁移邮件失败 (UID {uid}): {e}"))?;

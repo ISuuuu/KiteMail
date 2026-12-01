@@ -138,9 +138,7 @@ fn pref_switch(
 ) -> AnyElement {
     bool_switch(id, checked, disabled, move |val, _, cx| {
         app_entity.update(cx, |app, cx| {
-            mutate(&mut app.prefs, val);
-            let _ = config::save_preferences_in(&config::data_dir(), &app.prefs);
-            cx.notify();
+            app.mutate_preferences(cx, |p| mutate(p, val));
         });
     })
 }
@@ -290,16 +288,20 @@ pub(crate) fn render_openpgp(
                         let app_entity = app_entity.clone();
                         cx.listener(move |_, _, _, cx| {
                             app_entity.update(cx, |app, cx| {
-                                let next = match kitemail_mail_core::pgp::parse_outbound_policy(
-                                    &app.prefs.openpgp_outbound_policy,
-                                ) {
-                                    kitemail_mail_core::pgp::PgpOutboundPolicy::Never => "auto",
-                                    kitemail_mail_core::pgp::PgpOutboundPolicy::Auto => "require",
-                                    kitemail_mail_core::pgp::PgpOutboundPolicy::Require => "never",
-                                };
-                                app.prefs.openpgp_outbound_policy = next.to_string();
-                                let _ = config::save_preferences_in(&config::data_dir(), &app.prefs);
-                                cx.notify();
+                                app.mutate_preferences(cx, |prefs| {
+                                    let next = match kitemail_mail_core::pgp::parse_outbound_policy(
+                                        &prefs.openpgp_outbound_policy,
+                                    ) {
+                                        kitemail_mail_core::pgp::PgpOutboundPolicy::Never => "auto",
+                                        kitemail_mail_core::pgp::PgpOutboundPolicy::Auto => {
+                                            "require"
+                                        }
+                                        kitemail_mail_core::pgp::PgpOutboundPolicy::Require => {
+                                            "never"
+                                        }
+                                    };
+                                    prefs.openpgp_outbound_policy = next.to_string();
+                                });
                             });
                         })
                     })
@@ -422,19 +424,15 @@ pub(crate) fn render_openpgp(
                                     .label(if k.trusted { "已信任" } else { "信任" })
                                     .on_click(cx.listener(move |_, _, _, cx| {
                                         app_trust.update(cx, |app, cx| {
-                                            if let Some(item) = app
-                                                .prefs
-                                                .pgp_keys
-                                                .iter_mut()
-                                                .find(|x| x.id == key_id)
-                                            {
-                                                item.trusted = !item.trusted;
-                                            }
-                                            let _ = config::save_preferences_in(
-                                                &config::data_dir(),
-                                                &app.prefs,
-                                            );
-                                            cx.notify();
+                                            app.mutate_preferences(cx, |prefs| {
+                                                if let Some(item) = prefs
+                                                    .pgp_keys
+                                                    .iter_mut()
+                                                    .find(|x| x.id == key_id)
+                                                {
+                                                    item.trusted = !item.trusted;
+                                                }
+                                            });
                                         });
                                     })),
                             )
@@ -450,19 +448,15 @@ pub(crate) fn render_openpgp(
                                     })
                                     .on_click(cx.listener(move |_, _, _, cx| {
                                         app_sign.update(cx, |app, cx| {
-                                            if let Some(item) = app
-                                                .prefs
-                                                .pgp_keys
-                                                .iter_mut()
-                                                .find(|x| x.id == key_id)
-                                            {
-                                                item.sign_by_default = !item.sign_by_default;
-                                            }
-                                            let _ = config::save_preferences_in(
-                                                &config::data_dir(),
-                                                &app.prefs,
-                                            );
-                                            cx.notify();
+                                            app.mutate_preferences(cx, |prefs| {
+                                                if let Some(item) = prefs
+                                                    .pgp_keys
+                                                    .iter_mut()
+                                                    .find(|x| x.id == key_id)
+                                                {
+                                                    item.sign_by_default = !item.sign_by_default;
+                                                }
+                                            });
                                         });
                                     })),
                             )
@@ -474,12 +468,9 @@ pub(crate) fn render_openpgp(
                                     .icon(IconName::Trash)
                                     .on_click(cx.listener(move |_, _, _, cx| {
                                         app_del.update(cx, |app, cx| {
-                                            app.prefs.pgp_keys.retain(|x| x.id != key_id);
-                                            let _ = config::save_preferences_in(
-                                                &config::data_dir(),
-                                                &app.prefs,
-                                            );
-                                            cx.notify();
+                                            app.mutate_preferences(cx, |prefs| {
+                                                prefs.pgp_keys.retain(|x| x.id != key_id);
+                                            });
                                         });
                                     })),
                             ),
@@ -554,33 +545,29 @@ pub(crate) fn render_openpgp(
                                         chrono::Utc::now().timestamp() as u32
                                     );
                                     let save_err = app_add.update(cx, |app, cx| {
-                                        let next_id = app
-                                            .prefs
-                                            .pgp_keys
-                                            .iter()
-                                            .map(|k| k.id)
-                                            .max()
-                                            .unwrap_or(0)
-                                            + 1;
-                                        app.prefs.pgp_keys.push(PgpKeyEntry {
-                                            id: next_id,
-                                            name,
-                                            email,
-                                            fingerprint: local_fp,
-                                            has_secret: false,
-                                            trusted: true,
-                                            sign_by_default: false,
-                                            encrypt_by_default: false,
-                                            created_at: chrono::Utc::now()
-                                                .format("%Y-%m-%d")
-                                                .to_string(),
-                                        });
-                                        let res = config::save_preferences_in(
-                                            &config::data_dir(),
-                                            &app.prefs,
-                                        );
-                                        cx.notify();
-                                        res.err()
+                                        app.try_mutate_preferences(cx, |prefs| {
+                                            let next_id = prefs
+                                                .pgp_keys
+                                                .iter()
+                                                .map(|k| k.id)
+                                                .max()
+                                                .unwrap_or(0)
+                                                + 1;
+                                            prefs.pgp_keys.push(PgpKeyEntry {
+                                                id: next_id,
+                                                name,
+                                                email,
+                                                fingerprint: local_fp,
+                                                has_secret: false,
+                                                trusted: true,
+                                                sign_by_default: false,
+                                                encrypt_by_default: false,
+                                                created_at: chrono::Utc::now()
+                                                    .format("%Y-%m-%d")
+                                                    .to_string(),
+                                            });
+                                        })
+                                        .err()
                                     });
                                     if let Some(err) = save_err {
                                         this.pgp_feedback = Some((
@@ -644,33 +631,29 @@ pub(crate) fn render_openpgp(
                                     let _ = this.update(cx, |this, cx| {
                                         this.pgp_busy = false;
                                         let save_err = app_for_save.update(cx, |app, cx| {
-                                            let next_id = app
-                                                .prefs
-                                                .pgp_keys
-                                                .iter()
-                                                .map(|k| k.id)
-                                                .max()
-                                                .unwrap_or(0)
-                                                + 1;
-                                            app.prefs.pgp_keys.push(PgpKeyEntry {
-                                                id: next_id,
-                                                name,
-                                                email,
-                                                fingerprint: fp,
-                                                has_secret,
-                                                trusted: true,
-                                                sign_by_default: false,
-                                                encrypt_by_default: false,
-                                                created_at: chrono::Utc::now()
-                                                    .format("%Y-%m-%d")
-                                                    .to_string(),
-                                            });
-                                            let res = config::save_preferences_in(
-                                                &config::data_dir(),
-                                                &app.prefs,
-                                            );
-                                            cx.notify();
-                                            res.err()
+                                            app.try_mutate_preferences(cx, |prefs| {
+                                                let next_id = prefs
+                                                    .pgp_keys
+                                                    .iter()
+                                                    .map(|k| k.id)
+                                                    .max()
+                                                    .unwrap_or(0)
+                                                    + 1;
+                                                prefs.pgp_keys.push(PgpKeyEntry {
+                                                    id: next_id,
+                                                    name,
+                                                    email,
+                                                    fingerprint: fp,
+                                                    has_secret,
+                                                    trusted: true,
+                                                    sign_by_default: false,
+                                                    encrypt_by_default: false,
+                                                    created_at: chrono::Utc::now()
+                                                        .format("%Y-%m-%d")
+                                                        .to_string(),
+                                                });
+                                            })
+                                            .err()
                                         });
                                         if let Some(err) = save_err {
                                             this.pgp_feedback = Some((
@@ -772,9 +755,9 @@ pub(crate) fn render_cloud_storage(
                 demo_mode,
                 move |val, _, cx| {
                     app_th.update(cx, |app, cx| {
-                        app.prefs.cloud_auto_upload_threshold_mb = val;
-                        let _ = config::save_preferences_in(&config::data_dir(), &app.prefs);
-                        cx.notify();
+                        app.mutate_preferences(cx, |prefs| {
+                            prefs.cloud_auto_upload_threshold_mb = val;
+                        });
                     });
                 },
             ),
@@ -861,20 +844,17 @@ pub(crate) fn render_cloud_storage(
                                     .checked(acc.enabled)
                                     .disabled(demo_mode)
                                     .on_click(cx.listener(move |_, checked, _, cx| {
+                                        let checked = *checked;
                                         app_tog.update(cx, |app, cx| {
-                                            if let Some(a) = app
-                                                .prefs
-                                                .cloud_accounts
-                                                .iter_mut()
-                                                .find(|x| x.id == id)
-                                            {
-                                                a.enabled = *checked;
-                                            }
-                                            let _ = config::save_preferences_in(
-                                                &config::data_dir(),
-                                                &app.prefs,
-                                            );
-                                            cx.notify();
+                                            app.mutate_preferences(cx, |prefs| {
+                                                if let Some(a) = prefs
+                                                    .cloud_accounts
+                                                    .iter_mut()
+                                                    .find(|x| x.id == id)
+                                                {
+                                                    a.enabled = checked;
+                                                }
+                                            });
                                         });
                                     })),
                             )
@@ -886,14 +866,15 @@ pub(crate) fn render_cloud_storage(
                                     .icon(IconName::Trash)
                                     .on_click(cx.listener(move |_, _, _, cx| {
                                         app_del.update(cx, |app, cx| {
-                                            app.prefs.cloud_accounts.retain(|x| x.id != id);
-                                            let _ = config::save_preferences_in(
-                                                &config::data_dir(),
-                                                &app.prefs,
-                                            );
-                                            // 密码只存在系统凭据管理器，删除账号时同步清除。
-                                            let _ = secrets::delete_cloud_secret(id);
-                                            cx.notify();
+                                            if app
+                                                .try_mutate_preferences(cx, |prefs| {
+                                                    prefs.cloud_accounts.retain(|x| x.id != id);
+                                                })
+                                                .is_ok()
+                                            {
+                                                // 密码只存在系统凭据管理器，删除账号时同步清除。
+                                                let _ = secrets::delete_cloud_secret(id);
+                                            }
                                         });
                                     })),
                             ),
@@ -1061,35 +1042,28 @@ pub(crate) fn render_cloud_storage(
                                     .to_string();
                                 let provider = this.cloud_provider.clone();
                                 let mut new_account = None;
-                                let mut save_err = None;
-                                app_add.update(cx, |app, cx| {
-                                    let next_id = app
-                                        .prefs
-                                        .cloud_accounts
-                                        .iter()
-                                        .map(|a| a.id)
-                                        .max()
-                                        .unwrap_or(0)
-                                        + 1;
-                                    let account = CloudStorageAccount {
-                                        id: next_id,
-                                        provider,
-                                        name,
-                                        server_url: url,
-                                        username: user,
-                                        bucket_or_path: bucket,
-                                        enabled: true,
-                                    };
-                                    app.prefs.cloud_accounts.push(account.clone());
-                                    if let Err(err) =
-                                        config::save_preferences_in(&config::data_dir(), &app.prefs)
-                                    {
-                                        app.prefs.cloud_accounts.retain(|a| a.id != next_id);
-                                        save_err = Some(err);
-                                    } else {
+                                let save_err = app_add.update(cx, |app, cx| {
+                                    app.try_mutate_preferences(cx, |prefs| {
+                                        let next_id = prefs
+                                            .cloud_accounts
+                                            .iter()
+                                            .map(|a| a.id)
+                                            .max()
+                                            .unwrap_or(0)
+                                            + 1;
+                                        let account = CloudStorageAccount {
+                                            id: next_id,
+                                            provider,
+                                            name,
+                                            server_url: url,
+                                            username: user,
+                                            bucket_or_path: bucket,
+                                            enabled: true,
+                                        };
+                                        prefs.cloud_accounts.push(account.clone());
                                         new_account = Some(account);
-                                    }
-                                    cx.notify();
+                                    })
+                                    .err()
                                 });
                                 if let Some(err) = save_err {
                                     this.cloud_feedback = Some((
@@ -1168,8 +1142,9 @@ pub(crate) fn render_contacts_sources(
                 demo_mode,
                 move |val, _, cx| {
                     app_entity_for_switch.update(cx, |app, cx| {
-                        app.prefs.contacts_auto_collect_senders = val;
-                        let _ = config::save_preferences_in(&config::data_dir(), &app.prefs);
+                        app.mutate_preferences(cx, |prefs| {
+                            prefs.contacts_auto_collect_senders = val;
+                        });
                         // 审计第 20 项：开关切换后立刻刷新补全候选缓存
                         //（worker 查询按新开关口径回发，事件侧同步过滤写信副本）。
                         if let Some(ref w) = app.worker {
@@ -1180,7 +1155,6 @@ pub(crate) fn render_contacts_sources(
                                 auto_collect: val,
                             });
                         }
-                        cx.notify();
                     });
                 },
             ),
@@ -1266,20 +1240,17 @@ pub(crate) fn render_contacts_sources(
                                     .checked(src.enabled)
                                     .disabled(demo_mode)
                                     .on_click(cx.listener(move |_, checked, _, cx| {
+                                        let checked = *checked;
                                         app_tog.update(cx, |app, cx| {
-                                            if let Some(s) = app
-                                                .prefs
-                                                .contact_sources
-                                                .iter_mut()
-                                                .find(|x| x.id == id)
-                                            {
-                                                s.enabled = *checked;
-                                            }
-                                            let _ = config::save_preferences_in(
-                                                &config::data_dir(),
-                                                &app.prefs,
-                                            );
-                                            cx.notify();
+                                            app.mutate_preferences(cx, |prefs| {
+                                                if let Some(s) = prefs
+                                                    .contact_sources
+                                                    .iter_mut()
+                                                    .find(|x| x.id == id)
+                                                {
+                                                    s.enabled = checked;
+                                                }
+                                            });
                                         });
                                     })),
                             )
@@ -1293,18 +1264,11 @@ pub(crate) fn render_contacts_sources(
                                         if this.cs_busy {
                                             return;
                                         }
-                                        let mut save_err = None;
-                                        app_del.update(cx, |app, cx| {
-                                            let backup = app.prefs.contact_sources.clone();
-                                            app.prefs.contact_sources.retain(|x| x.id != id);
-                                            if let Err(err) = config::save_preferences_in(
-                                                &config::data_dir(),
-                                                &app.prefs,
-                                            ) {
-                                                app.prefs.contact_sources = backup;
-                                                save_err = Some(err);
-                                            }
-                                            cx.notify();
+                                        let save_err = app_del.update(cx, |app, cx| {
+                                            app.try_mutate_preferences(cx, |prefs| {
+                                                prefs.contact_sources.retain(|x| x.id != id);
+                                            })
+                                            .err()
                                         });
                                         if let Some(err) = save_err {
                                             this.cs_feedback = Some((
@@ -1458,29 +1422,36 @@ pub(crate) fn render_contacts_sources(
                                 this.cs_password_input.read(cx).value().trim().to_string();
                             let provider = this.cs_provider.clone();
                             let mut new_source = None;
-                            app_add.update(cx, |app, cx| {
-                                let next_id = app
-                                    .prefs
-                                    .contact_sources
-                                    .iter()
-                                    .map(|s| s.id)
-                                    .max()
-                                    .unwrap_or(0)
-                                    + 1;
-                                let source = ContactSourceEntry {
-                                    id: next_id,
-                                    provider,
-                                    name,
-                                    server_url: url,
-                                    username: user,
-                                    enabled: true,
-                                };
-                                new_source = Some(source.clone());
-                                app.prefs.contact_sources.push(source);
-                                let _ =
-                                    config::save_preferences_in(&config::data_dir(), &app.prefs);
-                                cx.notify();
+                            let save_err = app_add.update(cx, |app, cx| {
+                                app.try_mutate_preferences(cx, |prefs| {
+                                    let next_id = prefs
+                                        .contact_sources
+                                        .iter()
+                                        .map(|s| s.id)
+                                        .max()
+                                        .unwrap_or(0)
+                                        + 1;
+                                    let source = ContactSourceEntry {
+                                        id: next_id,
+                                        provider,
+                                        name,
+                                        server_url: url,
+                                        username: user,
+                                        enabled: true,
+                                    };
+                                    new_source = Some(source.clone());
+                                    prefs.contact_sources.push(source);
+                                })
+                                .err()
                             });
+                            if let Some(err) = save_err {
+                                this.cs_feedback = Some((
+                                    false,
+                                    SharedString::from(format!("添加 CardDAV 通讯录源失败：{err}")),
+                                ));
+                                cx.notify();
+                                return;
+                            }
                             this.cs_name_input
                                 .update(cx, |s, cx| s.set_value("", window, cx));
                             this.cs_url_input
@@ -1925,20 +1896,17 @@ pub(crate) fn render_filters(
                                     .checked(rule.enabled)
                                     .disabled(demo_mode)
                                     .on_click(cx.listener(move |_, checked, _, cx| {
+                                        let checked = *checked;
                                         app_tog.update(cx, |app, cx| {
-                                            if let Some(r) = app
-                                                .prefs
-                                                .filter_rules
-                                                .iter_mut()
-                                                .find(|x| x.id == id)
-                                            {
-                                                r.enabled = *checked;
-                                            }
-                                            let _ = config::save_preferences_in(
-                                                &config::data_dir(),
-                                                &app.prefs,
-                                            );
-                                            cx.notify();
+                                            app.mutate_preferences(cx, |prefs| {
+                                                if let Some(r) = prefs
+                                                    .filter_rules
+                                                    .iter_mut()
+                                                    .find(|x| x.id == id)
+                                                {
+                                                    r.enabled = checked;
+                                                }
+                                            });
                                         });
                                     })),
                             )
@@ -1950,12 +1918,9 @@ pub(crate) fn render_filters(
                                     .icon(IconName::Trash)
                                     .on_click(cx.listener(move |_, _, _, cx| {
                                         app_del.update(cx, |app, cx| {
-                                            app.prefs.filter_rules.retain(|x| x.id != id);
-                                            let _ = config::save_preferences_in(
-                                                &config::data_dir(),
-                                                &app.prefs,
-                                            );
-                                            cx.notify();
+                                            app.mutate_preferences(cx, |prefs| {
+                                                prefs.filter_rules.retain(|x| x.id != id);
+                                            });
                                         });
                                     })),
                             ),
@@ -2166,24 +2131,29 @@ pub(crate) fn render_filters(
                                     apply_tag,
                                     forward_to,
                                 };
-                                app_add.update(cx, |app, cx| {
-                                    let next_id = app
-                                        .prefs
-                                        .filter_rules
-                                        .iter()
-                                        .map(|r| r.id)
-                                        .max()
-                                        .unwrap_or(0)
-                                        + 1;
-                                    let mut r = rule;
-                                    r.id = next_id;
-                                    app.prefs.filter_rules.push(r);
-                                    let _ = config::save_preferences_in(
-                                        &config::data_dir(),
-                                        &app.prefs,
-                                    );
-                                    cx.notify();
+                                let save_err = app_add.update(cx, |app, cx| {
+                                    app.try_mutate_preferences(cx, |prefs| {
+                                        let next_id = prefs
+                                            .filter_rules
+                                            .iter()
+                                            .map(|r| r.id)
+                                            .max()
+                                            .unwrap_or(0)
+                                            + 1;
+                                        let mut r = rule;
+                                        r.id = next_id;
+                                        prefs.filter_rules.push(r);
+                                    })
+                                    .err()
                                 });
+                                if let Some(err) = save_err {
+                                    this.filter_feedback = Some((
+                                        false,
+                                        SharedString::from(format!("保存过滤器规则失败：{err}")),
+                                    ));
+                                    cx.notify();
+                                    return;
+                                }
                                 this.filter_name_input
                                     .update(cx, |s, cx| s.set_value("", window, cx));
                                 this.filter_value_input
@@ -2370,12 +2340,9 @@ pub(crate) fn render_smart_folders(
                             .icon(IconName::Trash)
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 app_del.update(cx, |app, cx| {
-                                    app.prefs.smart_folders.retain(|x| x.id != id);
-                                    let _ = config::save_preferences_in(
-                                        &config::data_dir(),
-                                        &app.prefs,
-                                    );
-                                    cx.notify();
+                                    app.mutate_preferences(cx, |prefs| {
+                                        prefs.smart_folders.retain(|x| x.id != id);
+                                    });
                                 });
                             })),
                     )
@@ -2476,28 +2443,33 @@ pub(crate) fn render_smart_folders(
                                 }
                                 let icon = this.smart_icon.clone();
                                 let account_email = this.smart_account_email.clone();
-                                app_add.update(cx, |app, cx| {
-                                    let next_id = app
-                                        .prefs
-                                        .smart_folders
-                                        .iter()
-                                        .map(|s| s.id)
-                                        .max()
-                                        .unwrap_or(0)
-                                        + 1;
-                                    app.prefs.smart_folders.push(SmartFolderConfig {
-                                        id: next_id,
-                                        name,
-                                        icon,
-                                        query,
-                                        account_email,
-                                    });
-                                    let _ = config::save_preferences_in(
-                                        &config::data_dir(),
-                                        &app.prefs,
-                                    );
-                                    cx.notify();
+                                let save_err = app_add.update(cx, |app, cx| {
+                                    app.try_mutate_preferences(cx, |prefs| {
+                                        let next_id = prefs
+                                            .smart_folders
+                                            .iter()
+                                            .map(|s| s.id)
+                                            .max()
+                                            .unwrap_or(0)
+                                            + 1;
+                                        prefs.smart_folders.push(SmartFolderConfig {
+                                            id: next_id,
+                                            name,
+                                            icon,
+                                            query,
+                                            account_email,
+                                        });
+                                    })
+                                    .err()
                                 });
+                                if let Some(err) = save_err {
+                                    this.smart_feedback = Some((
+                                        false,
+                                        SharedString::from(format!("创建智能文件夹失败：{err}")),
+                                    ));
+                                    cx.notify();
+                                    return;
+                                }
                                 this.smart_name_input
                                     .update(cx, |s, cx| s.set_value("", window, cx));
                                 this.smart_query_input
@@ -2576,9 +2548,9 @@ pub(crate) fn render_translation(
                     demo_mode,
                     move |val, _, cx| {
                         app_eng.update(cx, |app, cx| {
-                            app.prefs.translation_engine = val.to_string();
-                            let _ = config::save_preferences_in(&config::data_dir(), &app.prefs);
-                            cx.notify();
+                            app.mutate_preferences(cx, |prefs| {
+                                prefs.translation_engine = val.to_string();
+                            });
                         });
                     },
                 ),
@@ -2685,9 +2657,9 @@ pub(crate) fn render_translation(
                     demo_mode,
                     move |val, _, cx| {
                         app_tgt.update(cx, |app, cx| {
-                            app.prefs.translation_target_language = val.to_string();
-                            let _ = config::save_preferences_in(&config::data_dir(), &app.prefs);
-                            cx.notify();
+                            app.mutate_preferences(cx, |prefs| {
+                                prefs.translation_target_language = val.to_string();
+                            });
                         });
                     },
                 ),

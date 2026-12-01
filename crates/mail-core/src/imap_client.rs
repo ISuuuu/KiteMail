@@ -2005,75 +2005,83 @@ pub async fn delete_message(
     Ok(())
 }
 
-/// 自动清空（审计第 5 项）用的整箱精确删除。
+/// 自动清空（审计第 5 项）用的精确 UID 清除。
 ///
-/// 只在 `folder_path` 里按 UID 动手：
-/// 1. `UID SEARCH BEFORE <日期>` 由服务端按内部接收日期（邮件到达服务器那天）挑出超期邮件，
-///    因此完全不用本地缓存下判断，也不会误删刚移进废纸篓的新邮件；
-/// 2. 对命中的 UID 分批打 `\Deleted`，再用 `UID EXPUNGE <集合>` 只清除这一批。
+/// 只在 `folder_path` 里按本地基于「移入文件夹时间」算出的超期 UID 动手：
+/// 1. 核对目标文件夹的 `UIDVALIDITY` 与本地缓存一致（若已变更则中止本轮，防止 UID 纪元错位误删）；
+/// 2. 对目标 UID 分批打 `\Deleted`，再用 `UID EXPUNGE <集合>` 只清除这一批。
 ///
 /// 因此本文件夹里早已带 `\Deleted` 的无关邮件、以及别的文件夹里的邮件都不会被顺带
 /// 清掉；服务器不支持 UIDPLUS / IMAP4rev2 时直接返回错误（调用方保留本地记录），
 /// 绝不退化成整箱 `EXPUNGE`。返回值是 `(服务端确认清除的 UID, 中途或前置步骤失败信息)`，
 /// 即使后续批次失败，前面已确认清除的 UID 仍会返回给调用方清理本地缓存。
-pub async fn delete_expired_in_folder(
+pub async fn delete_uids_in_folder(
     account: &AccountConfig,
     password: &str,
     folder_path: &str,
-    days: u32,
+    expected_uid_validity: u32,
+    uids: &[u32],
 ) -> (Vec<u32>, Option<String>) {
-    if days == 0 {
+    if uids.is_empty() {
         return (Vec::new(), None);
     }
     let mut session = match connect_imap(account, password).await {
         Ok(s) => s,
         Err(e) => return (Vec::new(), Some(e)),
     };
-    let res =
-        delete_expired_in_session(&mut session, folder_path, days, AUTO_EMPTY_UID_BATCH).await;
+    let res = delete_uids_in_session(
+        &mut session,
+        folder_path,
+        expected_uid_validity,
+        uids,
+        AUTO_EMPTY_UID_BATCH,
+    )
+    .await;
     let _ = tokio::time::timeout(IO_TIMEOUT, session.logout()).await;
     res
 }
 
-async fn delete_expired_in_session<T>(
+async fn delete_uids_in_session<T>(
     session: &mut async_imap::Session<T>,
     folder_path: &str,
-    days: u32,
+    expected_uid_validity: u32,
+    uids: &[u32],
     batch_size: usize,
 ) -> (Vec<u32>, Option<String>)
 where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + std::fmt::Debug + Send,
 {
-    if days == 0 {
+    let mut target_uids: Vec<u32> = uids.iter().copied().filter(|&u| u > 0).collect();
+    target_uids.sort_unstable();
+    target_uids.dedup();
+    if target_uids.is_empty() {
         return (Vec::new(), None);
     }
-    let select_res = tokio::time::timeout(IO_TIMEOUT, session.select(folder_path))
+    let mailbox = match tokio::time::timeout(IO_TIMEOUT, session.select(folder_path))
         .await
         .map_err(|_| format!("打开文件夹 {folder_path} 超时"))
-        .and_then(|r| r.map_err(|e| format!("打开文件夹 {folder_path} 失败: {e}")));
-    if let Err(e) = select_res {
-        return (Vec::new(), Some(e));
+        .and_then(|r| r.map_err(|e| format!("打开文件夹 {folder_path} 失败: {e}")))
+    {
+        Ok(m) => m,
+        Err(e) => return (Vec::new(), Some(e)),
+    };
+    let remote_validity = mailbox.uid_validity.unwrap_or(1);
+    if expected_uid_validity != 0 && remote_validity != expected_uid_validity {
+        return (
+            Vec::new(),
+            Some(format!(
+                "文件夹 {folder_path} UIDVALIDITY 已变化（本地 {expected_uid_validity}，远端 {remote_validity}），本轮取消自动清空"
+            )),
+        );
     }
     if let Err(e) = require_targeted_expunge(session).await {
         return (Vec::new(), Some(e));
     }
-    let before = imap_before_date(days);
-    let found =
-        match tokio::time::timeout(IO_TIMEOUT, session.uid_search(format!("BEFORE {before}")))
-            .await
-            .map_err(|_| format!("搜索 {folder_path} 中的超期邮件超时"))
-            .and_then(|r| r.map_err(|e| format!("搜索 {folder_path} 中的超期邮件失败: {e}")))
-        {
-            Ok(f) => f,
-            Err(e) => return (Vec::new(), Some(e)),
-        };
-    let mut uids: Vec<u32> = found.into_iter().collect();
-    uids.sort_unstable();
     // 一轮最多清 AUTO_EMPTY_IMAP_LIMIT 封，剩下的留给下一轮：一次账号同步不该因为它
     // 在后台占用连接太久（UID EXPUNGE 会重排整个邮箱的序号）。
-    uids.truncate(AUTO_EMPTY_IMAP_LIMIT);
+    target_uids.truncate(AUTO_EMPTY_IMAP_LIMIT);
     let mut confirmed: Vec<u32> = Vec::new();
-    for chunk in uids.chunks(batch_size.max(1)) {
+    for chunk in target_uids.chunks(batch_size.max(1)) {
         if let Err(e) = auto_empty_expunge_uids(session, chunk).await {
             return (confirmed, Some(e));
         }
@@ -2082,7 +2090,7 @@ where
     (confirmed, None)
 }
 
-/// [`delete_expired_in_folder`] 的单批实现：只对 `uids` 里这些 UID 打删除标志并
+/// [`delete_uids_in_folder`] 的单批实现：只对 `uids` 里这些 UID 打删除标志并
 /// `UID EXPUNGE`，别的带 `\Deleted` 的邮件不受影响。
 async fn auto_empty_expunge_uids<T>(
     session: &mut async_imap::Session<T>,
@@ -2123,12 +2131,6 @@ fn uid_set(uids: &[u32]) -> String {
         .map(|uid| uid.to_string())
         .collect::<Vec<_>>()
         .join(",")
-}
-
-/// IMAP `SEARCH BEFORE` 用的日期（`1-Aug-2026`，日不补零；比较的是服务端内部日期）。
-pub fn imap_before_date(days: u32) -> String {
-    let cutoff = chrono::Utc::now() - chrono::Duration::days(i64::from(days));
-    cutoff.format("%-d-%b-%Y").to_string()
 }
 
 /// Append a sent RFC 822 message copy to `sent_folder_path` as an independent post-send step.
@@ -5057,15 +5059,52 @@ mod tests {
         server_task.await.unwrap();
     }
 
-    /// `SEARCH BEFORE` 要的是 `1-Aug-2026` 这种不补零的日期。
     #[test]
-    fn auto_empty_before_date_is_well_formed() {
-        let date = super::imap_before_date(7);
-        let parts: Vec<&str> = date.split('-').collect();
-        assert_eq!(parts.len(), 3, "{date}");
-        assert_eq!(parts[1].len(), 3, "{date}");
-        assert!(!date.starts_with('0'), "{date}");
+    fn auto_empty_uid_set_is_comma_joined() {
         assert_eq!(super::uid_set(&[3, 1, 2]), "3,1,2");
+    }
+
+    #[tokio::test]
+    async fn auto_empty_aborts_when_uidvalidity_mismatch() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (client, server) = tokio::io::duplex(4096);
+        let server_task = tokio::spawn(async move {
+            let mut io = BufReader::new(server);
+            // LOGIN
+            let mut line = String::new();
+            io.read_line(&mut line).await.unwrap();
+            let (tag, _) = line.trim_end().split_once(' ').unwrap();
+            io.get_mut()
+                .write_all(format!("{tag} OK logged in\r\n").as_bytes())
+                .await
+                .unwrap();
+            // SELECT Trash (returns UIDVALIDITY 99, different from expected 42)
+            let mut line = String::new();
+            io.read_line(&mut line).await.unwrap();
+            let (tag, _) = line.trim_end().split_once(' ').unwrap();
+            io.get_mut()
+                .write_all(
+                    format!(
+                        "* 2 EXISTS\r\n* OK [UIDVALIDITY 99] UIDs valid\r\n{tag} OK [READ-WRITE] SELECT completed\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            // Must NOT receive CAPABILITY / UID STORE / UID EXPUNGE.
+            let mut extra = String::new();
+            assert_eq!(io.read_line(&mut extra).await.unwrap(), 0);
+        });
+        let mut session = async_imap::Client::new(client)
+            .login("test", "test")
+            .await
+            .unwrap();
+        let (confirmed, err) =
+            super::delete_uids_in_session(&mut session, "Trash", 42, &[7, 8], 10).await;
+        drop(session);
+        server_task.await.unwrap();
+        assert!(confirmed.is_empty());
+        assert!(err.is_some_and(|e| e.contains("UIDVALIDITY")));
     }
 
     #[test]
@@ -5078,16 +5117,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_expired_in_session_returns_confirmed_uids_on_midway_failure() {
+    async fn delete_uids_in_session_returns_confirmed_uids_on_midway_failure() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let (client, server) = tokio::io::duplex(4096);
         let server_task = tokio::spawn(async move {
             let mut io = BufReader::new(server);
-            let mut read_cmd = || {
-                // placeholder replaced below
-            };
-            let _ = &mut read_cmd;
-            for step in 0..8 {
+            for step in 0..7 {
                 let mut line = String::new();
                 if io.read_line(&mut line).await.unwrap() == 0 {
                     break;
@@ -5115,11 +5150,6 @@ mod tests {
                         )
                         .await
                         .unwrap();
-                } else if upper.starts_with("UID SEARCH ") {
-                    io.get_mut()
-                        .write_all(format!("* SEARCH 11 12 13\r\n{tag} OK search\r\n").as_bytes())
-                        .await
-                        .unwrap();
                 } else if upper.starts_with("UID STORE 11,12")
                     || upper.starts_with("UID EXPUNGE 11,12")
                 {
@@ -5143,7 +5173,8 @@ mod tests {
             .login("test", "test")
             .await
             .unwrap();
-        let (confirmed, err) = super::delete_expired_in_session(&mut session, "Trash", 7, 2).await;
+        let (confirmed, err) =
+            super::delete_uids_in_session(&mut session, "Trash", 0, &[11, 12, 13], 2).await;
         assert_eq!(confirmed, vec![11, 12]);
         assert!(err.is_some(), "中途失败应同时返回错误信息");
         drop(session);

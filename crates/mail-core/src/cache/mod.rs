@@ -1166,6 +1166,29 @@ impl CacheStore {
         db.commit_folder_headers_with_remote(local_fid, uid_validity, headers, prune_missing_uids)
     }
 
+    /// 供测试或精确控制入夹时间戳：提交同步邮件头并指定本次新插入行的 `entered_folder_at`。
+    pub fn commit_folder_headers_with_entered_at(
+        &mut self,
+        account_id: u32,
+        folder_id: u32,
+        uid_validity: u32,
+        headers: &[(CachedHeaderInput, String)],
+        prune_missing_uids: Option<&[u32]>,
+        entered_at: i64,
+    ) -> Result<(), String> {
+        let Some((_, local_fid)) = decode_scoped_id(folder_id) else {
+            return Err("无效的文件夹 ID".to_string());
+        };
+        let mut db = self.open_or_get_account_for_write(account_id)?;
+        db.commit_folder_headers_with_remote_at(
+            local_fid,
+            uid_validity,
+            headers,
+            prune_missing_uids,
+            entered_at,
+        )
+    }
+
     /// Reconcile `unread` and `flagged` state for all cached messages in `folder_id`.
     pub fn reconcile_folder_flags(
         &mut self,
@@ -2226,6 +2249,23 @@ impl CacheStore {
 
     pub fn delete_tag(&mut self, tag_id: u32) -> Result<bool, String> {
         self.global.delete_tag(tag_id)
+    }
+
+    /// 自动清空候选邮件（按移入文件夹时间升序，供超期永久删除决策使用）。
+    pub fn folder_auto_empty_candidates(
+        &self,
+        folder_id: u32,
+    ) -> Result<Vec<crate::auto_empty::AutoEmptyCandidate>, String> {
+        let Some((account_id, local_fid)) = self.resolve_scoped_account(folder_id)? else {
+            return Ok(Vec::new());
+        };
+        let Some(meta) = self.folder_meta(folder_id)? else {
+            return Ok(Vec::new());
+        };
+        let Some(db) = self.open_existing_account_for_read(account_id)? else {
+            return Ok(Vec::new());
+        };
+        db.folder_auto_empty_candidates(local_fid, &meta.0)
     }
 
     /// 过滤规则候选邮件（按本地缓存顺序，正文不在查询里搬运）。

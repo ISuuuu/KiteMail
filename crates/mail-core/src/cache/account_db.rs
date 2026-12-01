@@ -430,6 +430,7 @@ impl AccountDb {
                     receipt_request TEXT NOT NULL DEFAULT '',
                     sender_check TEXT NOT NULL DEFAULT '',
                     pgp_status TEXT NOT NULL DEFAULT '',
+                    entered_folder_at INTEGER NOT NULL DEFAULT 0,
                     UNIQUE(folder_id, uid)
                 );
 
@@ -496,6 +497,11 @@ impl AccountDb {
             ("messages", "receipt_request", "TEXT NOT NULL DEFAULT ''"),
             ("messages", "sender_check", "TEXT NOT NULL DEFAULT ''"),
             ("messages", "pgp_status", "TEXT NOT NULL DEFAULT ''"),
+            (
+                "messages",
+                "entered_folder_at",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
             ("attachments", "storage_path", "TEXT NOT NULL DEFAULT ''"),
             ("attachments", "downloaded", "INTEGER NOT NULL DEFAULT 1"),
             ("attachments", "remote_part", "TEXT NOT NULL DEFAULT ''"),
@@ -572,6 +578,20 @@ impl AccountDb {
                 .map_err(|e| format!("重建账号 FTS5 索引失败: {e}"))?;
             mail_conn
                 .execute("PRAGMA user_version = 1", [])
+                .map_err(|e| format!("更新账号索引库版本失败: {e}"))?;
+        }
+        if schema_version < 2 {
+            // 历史消息迁移到「按移入废纸篓/垃圾邮件时间清理」时，给存量行补齐当前时间戳，
+            // 避免旧版本升级后立即可按旧收信时间误删刚移入不久的邮件。
+            let now_ts = chrono::Utc::now().timestamp().max(1);
+            mail_conn
+                .execute(
+                    "UPDATE messages SET entered_folder_at = ?1 WHERE entered_folder_at <= 0",
+                    params![now_ts],
+                )
+                .map_err(|e| format!("初始化历史邮件入夹时间失败: {e}"))?;
+            mail_conn
+                .execute("PRAGMA user_version = 2", [])
                 .map_err(|e| format!("更新账号索引库版本失败: {e}"))?;
         }
         Ok(())
@@ -1142,6 +1162,48 @@ impl AccountDb {
             .collect()
     }
 
+    /// 自动清空候选邮件：只取定位远端与判定入夹期限必需的列。
+    pub(crate) fn folder_auto_empty_candidates(
+        &self,
+        local_folder_id: u32,
+        folder_path: &str,
+    ) -> Result<Vec<crate::auto_empty::AutoEmptyCandidate>, String> {
+        let mut stmt = self
+            .mail_conn
+            .prepare(
+                "
+                SELECT id, uid, remote_id, entered_folder_at
+                FROM messages
+                WHERE folder_id = ?1
+                ORDER BY entered_folder_at ASC, uid ASC
+                ",
+            )
+            .map_err(|e| format!("查询自动清空候选邮件失败: {e}"))?;
+        let rows = stmt
+            .query_map(params![local_folder_id], |row| {
+                Ok((
+                    row.get::<_, u32>(0)?,
+                    row.get::<_, u32>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })
+            .map_err(|e| format!("遍历自动清空候选邮件失败: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("解析自动清空候选邮件失败: {e}"))?;
+        rows.into_iter()
+            .map(|(local_id, uid, remote_id, entered_folder_at)| {
+                Ok(crate::auto_empty::AutoEmptyCandidate {
+                    message_id: self.encode(local_id)?,
+                    uid,
+                    remote_id,
+                    folder_path: folder_path.to_string(),
+                    entered_folder_at,
+                })
+            })
+            .collect()
+    }
+
     /// 过滤规则候选邮件：只带出匹配与动作判定需要的列（正文另走
     /// [`Self::message_body_texts`]，避免一次把所有正文读进内存）。
     pub(crate) fn folder_filter_candidates(
@@ -1213,12 +1275,32 @@ impl AccountDb {
         headers: &[(CachedHeaderInput, String)],
         prune_missing_uids: Option<&[u32]>,
     ) -> Result<(), String> {
+        let entered_at = chrono::Utc::now().timestamp().max(1);
+        self.commit_folder_headers_with_remote_at(
+            local_folder_id,
+            uid_validity,
+            headers,
+            prune_missing_uids,
+            entered_at,
+        )
+    }
+
+    pub(crate) fn commit_folder_headers_with_remote_at(
+        &mut self,
+        local_folder_id: u32,
+        uid_validity: u32,
+        headers: &[(CachedHeaderInput, String)],
+        prune_missing_uids: Option<&[u32]>,
+        entered_at: i64,
+    ) -> Result<(), String> {
+        let entered_at = entered_at.max(1);
         let (deleted_msg_ids, old_attachment_paths) = match commit_folder_headers_step(
             &mut self.mail_conn,
             local_folder_id,
             uid_validity,
             headers,
             prune_missing_uids,
+            entered_at,
         ) {
             Ok(res) => res,
             Err(err) if err.corrupt => {
@@ -1233,6 +1315,7 @@ impl AccountDb {
                     uid_validity,
                     headers,
                     prune_missing_uids,
+                    entered_at,
                 )
                 .map_err(|retry| {
                     format!(
@@ -4203,6 +4286,7 @@ impl AccountDb {
                 |row| row.get(0),
             )
             .unwrap_or(1);
+        let entered_at = chrono::Utc::now().timestamp().max(1);
         let inserted = tx
             .execute(
                 "
@@ -4211,18 +4295,18 @@ impl AccountDb {
                     sender, recipients, cc, subject, thread_subject, preview, date_ts, date_display,
                     unread, flagged, has_attachment, body_loaded, body_cached_at, index_text,
                     list_unsubscribe, list_unsubscribe_post, auth_results,
-                    importance, tags, answered, forwarded, snoozed_until_ts
+                    importance, tags, answered, forwarded, snoozed_until_ts, entered_folder_at
                 )
                 SELECT
                     ?1, ?2, '', message_id, in_reply_to, references_header,
                     sender, recipients, cc, subject, thread_subject, preview, date_ts, date_display,
                     unread, flagged, has_attachment, body_loaded, body_cached_at, index_text,
                     list_unsubscribe, list_unsubscribe_post, auth_results,
-                    importance, tags, answered, forwarded, snoozed_until_ts
+                    importance, tags, answered, forwarded, snoozed_until_ts, ?4
                 FROM messages
                 WHERE id = ?3
                 ",
-                params![target_folder_id, next_uid, local_msg_id],
+                params![target_folder_id, next_uid, local_msg_id, entered_at],
             )
             .map_err(|e| format!("复制邮件到本地缓存失败: {e}"))?;
 
@@ -4355,6 +4439,7 @@ impl AccountDb {
             )
             .unwrap_or(1);
 
+        let entered_at = chrono::Utc::now().timestamp().max(1);
         tx.execute(
             "
             INSERT INTO messages (
@@ -4362,11 +4447,11 @@ impl AccountDb {
                 sender, recipients, cc, subject, thread_subject, preview, date_ts, date_display,
                 unread, flagged, has_attachment, body_loaded, body_cached_at, index_text,
                 list_unsubscribe, list_unsubscribe_post, auth_results,
-                importance, tags, answered, forwarded, snoozed_until_ts
+                importance, tags, answered, forwarded, snoozed_until_ts, entered_folder_at
             )
             VALUES (
                 ?1, ?2, '', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-                ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27
+                ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28
             )
             ",
             params![
@@ -4397,6 +4482,7 @@ impl AccountDb {
                 payload.answered,
                 payload.forwarded,
                 payload.snoozed_until_ts,
+                entered_at,
             ],
         )
         .map_err(|e| format!("写入跨账号复制邮件失败: {e}"))?;
@@ -4625,6 +4711,7 @@ fn commit_folder_headers_step(
     uid_validity: u32,
     headers: &[(CachedHeaderInput, String)],
     prune_missing_uids: Option<&[u32]>,
+    entered_at: i64,
 ) -> Result<(Vec<u32>, Vec<String>), SqliteOpError> {
     let tx = mail_conn
         .transaction()
@@ -4740,9 +4827,9 @@ fn commit_folder_headers_step(
             INSERT INTO messages (
                 folder_id, uid, remote_id, message_id, in_reply_to, references_header,
                 sender, recipients, cc, subject, thread_subject, preview, date_ts, date_display,
-                unread, flagged, has_attachment
+                unread, flagged, has_attachment, entered_folder_at
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
             ON CONFLICT(folder_id, uid) DO UPDATE SET
                 remote_id = CASE
                     WHEN excluded.remote_id = '' THEN messages.remote_id
@@ -4770,7 +4857,11 @@ fn commit_folder_headers_step(
                 date_display = excluded.date_display,
                 unread = excluded.unread,
                 flagged = excluded.flagged,
-                has_attachment = excluded.has_attachment
+                has_attachment = excluded.has_attachment,
+                entered_folder_at = CASE
+                    WHEN messages.entered_folder_at <= 0 THEN excluded.entered_folder_at
+                    ELSE messages.entered_folder_at
+                END
             ",
             params![
                 local_folder_id,
@@ -4790,6 +4881,7 @@ fn commit_folder_headers_step(
                 item.unread as i32,
                 item.flagged as i32,
                 item.has_attachment as i32,
+                entered_at,
             ],
         )
         .map_err(|e| {

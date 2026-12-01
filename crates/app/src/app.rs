@@ -13804,7 +13804,33 @@ impl HylkiApp {
         self.apply_preferences_snapshot(&prev, cx);
     }
 
-    fn apply_preferences_snapshot(&mut self, prev: &AppPreferences, cx: &mut Context<Self>) {
+    /// 应用偏好变更并原子落盘；落盘失败时回滚内存变更、弹错误提示并返回 `Err`，
+    /// 供需要基于落盘结果做内联提示或阻止后续动作的设置页调用。
+    pub(crate) fn try_mutate_preferences(
+        &mut self,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut AppPreferences),
+    ) -> Result<(), String> {
+        let prev = self.prefs.clone();
+        f(&mut self.prefs);
+        self.normalize_preferences_bounds();
+        if let Err(e) = config::save_preferences_in(&config::data_dir(), &self.prefs) {
+            self.prefs = prev;
+            self.push_settings_or_main_toast(
+                "prefs-save-fail",
+                ToastKind::Error,
+                e.clone(),
+                None,
+                cx,
+            );
+            cx.notify();
+            return Err(e);
+        }
+        self.apply_preferences_side_effects(&prev, cx);
+        Ok(())
+    }
+
+    fn normalize_preferences_bounds(&mut self) {
         self.prefs.ui_text_scale_percent =
             config::clamp_ui_text_scale(self.prefs.ui_text_scale_percent);
         self.prefs.reader_zoom_percent = config::clamp_reader_zoom(self.prefs.reader_zoom_percent);
@@ -13813,11 +13839,19 @@ impl HylkiApp {
         self.prefs.app_lock_background_timeout =
             config::normalize_app_lock_background_timeout(&self.prefs.app_lock_background_timeout)
                 .to_string();
+    }
+
+    fn apply_preferences_snapshot(&mut self, prev: &AppPreferences, cx: &mut Context<Self>) {
+        self.normalize_preferences_bounds();
 
         if let Err(e) = config::save_preferences_in(&config::data_dir(), &self.prefs) {
             self.push_settings_or_main_toast("prefs-save-fail", ToastKind::Error, e, None, cx);
         }
 
+        self.apply_preferences_side_effects(prev, cx);
+    }
+
+    fn apply_preferences_side_effects(&mut self, prev: &AppPreferences, cx: &mut Context<Self>) {
         let page_size_changed = self.prefs.page_size != prev.page_size;
         let sync_changed = self.prefs.auto_sync_minutes != prev.auto_sync_minutes;
         let theme_changed =

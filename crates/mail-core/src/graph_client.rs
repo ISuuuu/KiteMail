@@ -831,53 +831,6 @@ pub fn fetch_raw_message(access_token: &str, remote_id: &str) -> Result<Vec<u8>,
     Ok(bytes)
 }
 
-/// 自动清空（审计第 5 项）用：列出 `folder` 中 `receivedDateTime` 严格早于
-/// `before`（RFC 3339）的邮件 ID，最多 `limit` 封，其余留给下一轮。
-/// 服务端接收时间是 Graph 的权威日期，不依赖本地缓存的排序。
-pub fn list_messages_received_before(
-    access_token: &str,
-    folder_id: &str,
-    before: &str,
-    limit: usize,
-) -> Result<Vec<String>, String> {
-    let url = expired_list_url(folder_id, before, limit);
-    let resp = graph_agent()
-        .get(&url)
-        .timeout(std::time::Duration::from_secs(20))
-        .set("Authorization", &format!("Bearer {access_token}"))
-        .call()
-        .map_err(format_graph_error)
-        .and_then(require_graph_success)?;
-    let json: serde_json::Value = resp
-        .into_json()
-        .map_err(|e| format!("解析 Graph 超期邮件列表失败: {e}"))?;
-    Ok(message_ids_from_json(&json))
-}
-
-/// 超期邮件列表的请求 URL：路径里带 `folder_id`，因此只会列出目标文件夹内的邮件。
-fn expired_list_url(folder_id: &str, before: &str, limit: usize) -> String {
-    let encoded_folder = urlencoding_segment(folder_id);
-    let top = limit.clamp(1, 250);
-    format!(
-        "{GRAPH_BASE}/mailFolders/{encoded_folder}/messages?\
-         $filter=receivedDateTime%20lt%20{before}&$select=id&$top={top}"
-    )
-}
-
-/// 从 Graph 列表响应里取邮件 ID（缺 `value` 时返回空）。
-fn message_ids_from_json(json: &serde_json::Value) -> Vec<String> {
-    json["value"]
-        .as_array()
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| item["id"].as_str())
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 /// 在 `folder` 内永久删除一封邮件（`permanentDelete`，需要 `Mail.ReadWrite`）。
 ///
 /// 只有服务端返回 `204 No Content` 才算成功：其他状态（含 4xx/5xx）一律按错误返回，
@@ -1382,30 +1335,6 @@ mod graph_url_security_tests {
                 "HTTP {status} 不应被视为已删除"
             );
         }
-    }
-
-    /// 自动清空的列表请求必须落在目标文件夹路径下，并按 `receivedDateTime` 截止时间过滤。
-    #[test]
-    fn auto_empty_list_url_is_scoped_to_the_folder_and_the_cutoff() {
-        let url = expired_list_url("AAMkAD/deleted.items", "2026-08-01T00:00:00Z", 500);
-        let expected_prefix = concat!(
-            "https://graph.microsoft.com/v1.0/me/",
-            "mailFolders/AAMkAD%2Fdeleted.items/messages?"
-        );
-        assert!(url.starts_with(expected_prefix), "{url}");
-        assert!(
-            url.contains("$filter=receivedDateTime%20lt%202026-08-01T00:00:00Z"),
-            "{url}"
-        );
-        // 单页上限被夹到 Graph 允许的 1..=250。
-        assert!(url.contains("$top=250"), "{url}");
-        assert!(expired_list_url("inbox", "2026-08-01T00:00:00Z", 0).contains("$top=1"));
-
-        let json = serde_json::json!({
-            "value": [{ "id": "a" }, { "b": 1 }, { "id": "c" }]
-        });
-        assert_eq!(message_ids_from_json(&json), vec!["a", "c"]);
-        assert!(message_ids_from_json(&serde_json::json!({})).is_empty());
     }
 
     #[test]

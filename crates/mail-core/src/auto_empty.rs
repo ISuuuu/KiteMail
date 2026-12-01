@@ -81,13 +81,14 @@ pub fn target_folder(
     crate::worker::resolve_account_role_folder(account, folders, Some(role.view()))
 }
 
-/// 本地缓存里的一条候选邮件（`received_ts` 取服务端接收时间 / 内部日期）。
+/// 本地缓存里的一条候选邮件（`entered_folder_at` 为该邮件首次进入目标文件夹的时间戳）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AutoEmptyCandidate {
     pub message_id: u32,
     pub uid: u32,
+    pub remote_id: String,
     pub folder_path: String,
-    pub received_ts: i64,
+    pub entered_folder_at: i64,
 }
 
 /// 一轮自动清空的决定：目标文件夹、期限与要删的邮件。
@@ -130,7 +131,7 @@ pub fn rfc3339(ts: i64) -> String {
 ///
 /// - `0` 天表示关闭，直接返回 `None`；
 /// - 只认目标文件夹里的邮件（其他文件夹、其他角色的废纸篓 / 垃圾邮件都不算）；
-/// - 只认早于期限的邮件，且要求有可信的接收时间（`received_ts > 0`）。
+/// - 只认移入时间早于期限的邮件，且要求有可信的入夹时间（`entered_folder_at > 0`）。
 pub fn plan_deletions(
     account: &AccountConfig,
     role: AutoEmptyRole,
@@ -154,7 +155,7 @@ pub fn plan_deletions(
     })
 }
 
-/// 从候选里挑出「就在 `folder_path` 里、且邮件接收时间早于期限」的邮件（按 UID 去重）。
+/// 从候选里挑出「就在 `folder_path` 里、且移入该文件夹的时间早于期限」的邮件（按 UID 去重）。
 pub fn select_due(
     folder_path: &str,
     cutoff_ts: i64,
@@ -164,7 +165,7 @@ pub fn select_due(
     candidates
         .iter()
         .filter(|c| c.folder_path == folder_path)
-        .filter(|c| c.received_ts > 0 && c.received_ts < cutoff_ts)
+        .filter(|c| c.entered_folder_at > 0 && c.entered_folder_at < cutoff_ts)
         .filter(|c| seen.insert(c.uid))
         .cloned()
         .collect()
@@ -331,12 +332,18 @@ mod tests {
         ]
     }
 
-    fn candidate(message_id: u32, uid: u32, path: &str, received_ts: i64) -> AutoEmptyCandidate {
+    fn candidate(
+        message_id: u32,
+        uid: u32,
+        path: &str,
+        entered_folder_at: i64,
+    ) -> AutoEmptyCandidate {
         AutoEmptyCandidate {
             message_id,
             uid,
+            remote_id: format!("graph-{uid}"),
             folder_path: path.to_string(),
-            received_ts,
+            entered_folder_at,
         }
     }
 
