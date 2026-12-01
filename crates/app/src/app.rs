@@ -16159,6 +16159,17 @@ impl Render for HylkiApp {
                 );
             }
             ActiveModal::About => {
+                let about_has_notes = self
+                    .update
+                    .info
+                    .as_ref()
+                    .and_then(|info| parse_update_notes(&info.notes))
+                    .is_some();
+                let about_height = if about_has_notes {
+                    px(640.0)
+                } else {
+                    px(540.0)
+                };
                 root = root.child(
                     div()
                         .absolute()
@@ -16183,10 +16194,10 @@ impl Render for HylkiApp {
                                 .p_4()
                                 .child(
                                     v_flex()
-                                        .w(px(480.0))
-                                        .h(px(620.0))
-                                        .bg(p.surface)
-                                        .rounded(px(12.0))
+                                        .w(px(500.0))
+                                        .h(about_height)
+                                        .bg(p.surface_raised)
+                                        .rounded(px(14.0))
                                         .border_1()
                                         .border_color(border)
                                         .shadow_xl()
@@ -16608,29 +16619,55 @@ fn about_modal(
     cx: &mut Context<HylkiApp>,
 ) -> gpui_kit::AnyElement {
     let (text, muted_fg, accent, accent_soft) = (p.text, p.text_muted, p.accent, p.accent_soft());
+    let wordmark_path = if app.dark_mode {
+        "welcome/kitemail-wordmark-white.png"
+    } else {
+        "welcome/kitemail-wordmark-black.png"
+    };
     let has_update = app.update.info.is_some();
     let busy = app.update.checking || app.update.downloading;
-    let update_status: SharedString = if app.update.downloading {
-        "正在下载更新包…".into()
-    } else if app.update.checking {
-        "正在检查更新…".into()
-    } else if let Some(error) = &app.update.error {
-        error.clone()
-    } else if let Some(info) = &app.update.info {
-        format!(
-            "发现新版本 v{}（当前 v{}）",
-            info.version, info.current_version
+    let (update_title, update_title_color, update_subtitle, update_subtitle_color): (
+        SharedString,
+        gpui_kit::Hsla,
+        SharedString,
+        gpui_kit::Hsla,
+    ) = if app.update.downloading {
+        (
+            "正在下载更新包…".into(),
+            text,
+            "下载完成后将提示安装".into(),
+            muted_fg,
         )
-        .into()
+    } else if app.update.checking {
+        (
+            "正在检查更新…".into(),
+            text,
+            "正在获取最新发布信息".into(),
+            muted_fg,
+        )
+    } else if let Some(error) = &app.update.error {
+        (
+            "更新检查失败".into(),
+            p.danger,
+            error.clone(),
+            p.danger.opacity(0.85),
+        )
+    } else if let Some(info) = &app.update.info {
+        (
+            format!("发现新版本 v{}", info.version).into(),
+            accent,
+            format!("当前安装版本 v{}", info.current_version).into(),
+            muted_fg,
+        )
     } else if let Some(status) = &app.update.status {
-        status.clone()
+        ("软件更新".into(), text, status.clone(), muted_fg)
     } else {
-        SharedString::default()
-    };
-    let update_status_color = if app.update.error.is_some() {
-        p.danger
-    } else {
-        muted_fg
+        (
+            "软件更新".into(),
+            text,
+            "点击右侧按钮检查新版本".into(),
+            muted_fg,
+        )
     };
     let update_button = if app.update.downloading {
         "正在下载…"
@@ -16641,6 +16678,11 @@ fn about_modal(
     } else {
         "检查更新"
     };
+    let new_version_badge: Option<SharedString> = app
+        .update
+        .info
+        .as_ref()
+        .map(|info| format!("v{}", info.version).into());
     let notes = app
         .update
         .info
@@ -16648,217 +16690,335 @@ fn about_modal(
         .and_then(|info| parse_update_notes(&info.notes));
     let repo = "https://github.com/ISuuuu/KiteMail";
     let issues = "https://github.com/ISuuuu/KiteMail/issues";
-    let license_url = "https://www.gnu.org/licenses/agpl-3.0.html";
-    let link_row =
-        |cx: &mut Context<HylkiApp>, id: &'static str, label: &'static str, url: &'static str| {
-            h_flex()
-                .w_full()
-                .justify_between()
-                .items_center()
-                .min_h(px(30.0))
-                .child(
-                    div()
-                        .text_sm()
-                        .truncate()
-                        .text_color(p.text)
-                        .child(SharedString::from(label)),
-                )
-                .child(
-                    Button::new(id)
-                        .outline()
-                        .compact()
-                        .label("打开")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_link(url, cx);
-                        })),
-                )
-        };
-    let scroll_inner = v_flex()
+    let link_row = |cx: &mut Context<HylkiApp>,
+                    id: &'static str,
+                    label: &'static str,
+                    subtitle: &'static str,
+                    url: &'static str| {
+        h_flex()
+            .w_full()
+            .px_3p5()
+            .py_2p5()
+            .gap_3()
+            .justify_between()
+            .items_center()
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .truncate()
+                            .text_color(p.text)
+                            .child(SharedString::from(label)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .truncate()
+                            .text_color(muted_fg)
+                            .child(SharedString::from(subtitle)),
+                    ),
+            )
+            .child(
+                Button::new(id)
+                    .outline()
+                    .compact()
+                    .icon(IconName::ExternalLink)
+                    .label("打开")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_link(url, cx);
+                    })),
+            )
+    };
+    let row_divider = || {
+        div()
+            .flex_shrink_0()
+            .w_full()
+            .h(px(1.0))
+            .bg(border.opacity(0.6))
+    };
+    let hero = v_flex()
+        .flex_shrink_0()
         .w_full()
-        .min_w_0()
-        .gap_2()
+        .px_6()
+        .pt_6()
+        .pb_5()
+        .bg(p.canvas)
+        .border_b_1()
+        .border_color(border.opacity(0.85))
+        .items_center()
+        .gap_2p5()
         .child(
-            v_flex().items_center().gap_1().child(
-                div()
-                    .text_2xl()
-                    .font_weight(gpui_kit::FontWeight::BOLD)
-                    .text_color(text)
-                    .child("KiteMail"),
-            ),
+            img(wordmark_path)
+                .h(px(30.0))
+                .object_fit(ObjectFit::Contain),
         )
         .child(
             div()
-                .mx_auto()
-                .px_2()
+                .px_2p5()
                 .py_0p5()
                 .rounded_full()
                 .bg(accent_soft)
+                .border_1()
+                .border_color(accent.opacity(0.22))
                 .text_xs()
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
                 .text_color(accent)
-                .child(SharedString::from(format!("版本 {}", app_version()))),
+                .child(SharedString::from(format!("版本 v{}", app_version()))),
         )
         .child(
             div()
                 .w_full()
                 .min_w_0()
-                .mt_1()
+                .pt_0p5()
                 .text_center()
                 .text_sm()
-                .text_color(muted_fg)
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .text_color(text)
                 .child("快速、注重隐私的原生 Windows 桌面邮件客户端"),
-        )
+        );
+
+    let scroll_inner = v_flex()
+        .w_full()
+        .min_w_0()
+        .gap_4()
         .child(
-            div()
+            v_flex()
                 .w_full()
                 .min_w_0()
-                .mt_1()
-                .text_center()
-                .text_xs()
-                .text_color(muted_fg)
-                .child("基于 Rust、GPUI 与 WebView2 构建（原 Hylki for Windows），独立派生自上游 Hylki。"),
-        )
-        .child(
-            div()
-                .w_full()
-                .min_w_0()
-                .mt_1()
-                .text_center()
-                .text_xs()
-                .text_color(muted_fg)
-                .child("本程序基于 GNU AGPL-3.0 或更新版本授权发布，不含任何形式的担保。"),
-        )
-        .child(div().flex_shrink_0().mt_3().w_full().h(px(1.0)).bg(border))
-        .child(
-            div()
-                .mt_2()
-                .text_sm()
-                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .text_color(accent)
-                .child("项目"),
-        )
-        .children([
-            link_row(cx, "about-link-repo", "源代码", repo),
-            link_row(cx, "about-link-issues", "问题反馈", issues),
-            link_row(
-                cx,
-                "about-link-license",
-                "许可证 (GNU AGPL v3)",
-                license_url,
-            ),
-        ])
-        .child(div().flex_shrink_0().mt_3().w_full().h(px(1.0)).bg(border))
-        .child(
-            div()
-                .mt_2()
-                .text_sm()
-                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .text_color(accent)
-                .child("更新"),
-        )
-        .child(
-            h_flex()
-                .w_full()
-                .justify_between()
-                .items_center()
-                .min_h(px(30.0))
-                .gap_3()
+                .gap_1p5()
                 .child(
                     div()
-                        .flex_1()
-                        .min_w_0()
+                        .px_0p5()
                         .text_xs()
-                        .text_color(update_status_color)
-                        .child(update_status),
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(accent)
+                        .child("项目"),
                 )
                 .child(
-                    Button::new("about-update")
-                        .outline()
-                        .compact()
-                        .disabled(busy)
-                        .label(update_button)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if this.update.info.is_some() {
-                                this.download_and_install_update(cx);
-                            } else {
-                                this.check_updates(true, cx);
-                            }
-                        })),
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .rounded(px(10.0))
+                        .bg(p.canvas)
+                        .border_1()
+                        .border_color(border)
+                        .overflow_hidden()
+                        .child(link_row(
+                            cx,
+                            "about-link-repo",
+                            "源代码",
+                            "GitHub 仓库 · ISuuuu/KiteMail",
+                            repo,
+                        ))
+                        .child(row_divider())
+                        .child(link_row(
+                            cx,
+                            "about-link-issues",
+                            "问题反馈",
+                            "提交 Bug 报告或功能建议",
+                            issues,
+                        )),
                 ),
         )
-        .when_some(notes, |el, blocks| {
-            el.child(
-                v_flex()
-                    .w_full()
-                    .min_w_0()
-                    .mt_1()
-                    .p_3()
-                    .rounded(px(8.0))
-                    .bg(p.canvas)
-                    .border_1()
-                    .border_color(border)
-                    .gap_1p5()
-                    .children(blocks.into_iter().map(|block| {
-                        match block {
-                            UpdateNoteBlock::Heading(heading) => div()
+        .child(
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .gap_1p5()
+                .child(
+                    div()
+                        .px_0p5()
+                        .text_xs()
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(accent)
+                        .child("更新"),
+                )
+                .child(
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .rounded(px(10.0))
+                        .bg(p.canvas)
+                        .border_1()
+                        .border_color(border)
+                        .p_3p5()
+                        .gap_3()
+                        .child(
+                            h_flex()
                                 .w_full()
-                                .min_w_0()
-                                .pt_0p5()
-                                .text_xs()
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .text_color(text)
-                                .child(SharedString::from(heading))
-                                .into_any_element(),
-                            UpdateNoteBlock::Bullet(item) => h_flex()
-                                .w_full()
-                                .min_w_0()
-                                .items_start()
-                                .gap_1p5()
+                                .justify_between()
+                                .items_center()
+                                .gap_3()
                                 .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .text_xs()
-                                        .text_color(muted_fg)
-                                        .child("•"),
-                                )
-                                .child(
-                                    div()
+                                    v_flex()
                                         .flex_1()
                                         .min_w_0()
-                                        .text_xs()
-                                        .text_color(muted_fg)
-                                        .child(SharedString::from(item)),
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .text_color(update_title_color)
+                                                .child(update_title),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(update_subtitle_color)
+                                                .child(update_subtitle),
+                                        ),
                                 )
-                                .into_any_element(),
-                            UpdateNoteBlock::Paragraph(para) => div()
-                                .w_full()
-                                .min_w_0()
-                                .text_xs()
-                                .text_color(muted_fg)
-                                .child(SharedString::from(para))
-                                .into_any_element(),
-                        }
-                    })),
-            )
-        })
-        .child(div().flex_shrink_0().mt_3().w_full().h(px(1.0)).bg(border))
-        .child(
-            div()
-                .w_full()
-                .min_w_0()
-                .mt_2()
-                .text_center()
-                .text_xs()
-                .text_color(muted_fg)
-                .child("感谢上游 Hylki 及所有贡献者与翻译者（详见仓库 data/CONTRIBUTORS 与 data/TRANSLATORS）"),
+                                .child(
+                                    Button::new("about-update")
+                                        .outline()
+                                        .compact()
+                                        .disabled(busy)
+                                        .label(update_button)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if this.update.info.is_some() {
+                                                this.download_and_install_update(cx);
+                                            } else {
+                                                this.check_updates(true, cx);
+                                            }
+                                        })),
+                                ),
+                        )
+                        .when_some(notes, |el, blocks| {
+                            el.child(
+                                v_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .rounded(px(8.0))
+                                    .bg(p.surface)
+                                    .border_1()
+                                    .border_color(border)
+                                    .overflow_hidden()
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .px_3()
+                                            .py_1p5()
+                                            .border_b_1()
+                                            .border_color(border.opacity(0.7))
+                                            .justify_between()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(text)
+                                                    .child("更新日志"),
+                                            )
+                                            .when_some(new_version_badge, |hdr, ver| {
+                                                hdr.child(
+                                                    div()
+                                                        .px_1p5()
+                                                        .py_0p5()
+                                                        .rounded(px(4.0))
+                                                        .bg(accent_soft)
+                                                        .text_xs()
+                                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                        .text_color(accent)
+                                                        .child(ver),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .id("about-changelog-scroll")
+                                            .w_full()
+                                            .min_w_0()
+                                            .max_h(px(160.0))
+                                            .overflow_y_scrollbar()
+                                            .p_3()
+                                            .gap_2()
+                                            .children(blocks.into_iter().map(|block| {
+                                                match block {
+                                                    UpdateNoteBlock::Heading(heading) => div()
+                                                        .w_full()
+                                                        .min_w_0()
+                                                        .pt_1()
+                                                        .text_xs()
+                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                        .text_color(text)
+                                                        .child(SharedString::from(heading))
+                                                        .into_any_element(),
+                                                    UpdateNoteBlock::Bullet(item) => h_flex()
+                                                        .w_full()
+                                                        .min_w_0()
+                                                        .items_start()
+                                                        .gap_1p5()
+                                                        .child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .text_xs()
+                                                                .text_color(accent)
+                                                                .child("•"),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .text_xs()
+                                                                .text_color(muted_fg)
+                                                                .child(SharedString::from(item)),
+                                                        )
+                                                        .into_any_element(),
+                                                    UpdateNoteBlock::Paragraph(para) => div()
+                                                        .w_full()
+                                                        .min_w_0()
+                                                        .text_xs()
+                                                        .text_color(muted_fg)
+                                                        .child(SharedString::from(para))
+                                                        .into_any_element(),
+                                                }
+                                            })),
+                                    ),
+                            )
+                        }),
+                ),
         )
         .child(
-            div()
+            v_flex()
                 .w_full()
                 .min_w_0()
-                .text_center()
-                .text_xs()
-                .text_color(muted_fg)
-                .child("Upstream © 2026 Hyprlab · AGPL-3.0-or-later"),
+                .pt_3()
+                .border_t_1()
+                .border_color(border.opacity(0.6))
+                .gap_1()
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_center()
+                        .text_xs()
+                        .text_color(muted_fg.opacity(0.9))
+                        .child("基于 Rust、GPUI 与 WebView2 构建 · GNU AGPL-3.0 开源协议"),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_center()
+                        .text_xs()
+                        .text_color(muted_fg.opacity(0.8))
+                        .child("感谢上游 Hylki 及所有贡献者与翻译者"),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .pt_0p5()
+                        .text_center()
+                        .text_xs()
+                        .text_color(muted_fg.opacity(0.7))
+                        .child("KiteMail © 2026 ISuuuu"),
+                ),
         );
     let body = div()
         .id("about-scroll")
@@ -16866,33 +17026,26 @@ fn about_modal(
         .min_h_0()
         .overflow_y_scrollbar()
         .px_6()
-        .pb_5()
+        .py_4()
         .child(scroll_inner);
 
     v_flex()
+        .relative()
         .flex_1()
         .min_h_0()
-        .child(
-            h_flex()
-                .flex_shrink_0()
-                .w_full()
-                .px_6()
-                .pt_4()
-                .pb_1()
-                .justify_between()
-                .items_center()
-                .child(div())
-                .child(
-                    Button::new("about-close")
-                        .ghost()
-                        .compact()
-                        .icon(IconName::X)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.close_modal(cx);
-                        })),
-                ),
-        )
+        .child(hero)
         .child(body)
+        .child(
+            div().absolute().top(px(12.0)).right(px(12.0)).child(
+                Button::new("about-close")
+                    .ghost()
+                    .compact()
+                    .icon(IconName::X)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.close_modal(cx);
+                    })),
+            ),
+        )
         .into_any_element()
 }
 
