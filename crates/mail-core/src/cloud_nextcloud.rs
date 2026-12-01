@@ -80,6 +80,17 @@ pub fn normalize_base_url(url: &str) -> String {
     base.trim_end_matches('/').to_string()
 }
 
+/// 校验并规范化 Nextcloud 服务地址：仅允许合法 `http://` / `https://` URL 且须含有效主机名。
+pub fn validate_base_url(raw: &str) -> Result<String, String> {
+    let base = normalize_base_url(raw);
+    let parsed = url::Url::parse(&base)
+        .map_err(|_| "请填写有效的 Nextcloud 服务器地址（需为 http:// 或 https://）".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err("Nextcloud 服务器地址仅支持 http:// 或 https:// 协议".to_string());
+    }
+    Ok(base)
+}
+
 /// 对 URL 路径段做百分号编码（保留 RFC 3986 非保留字符）。
 pub fn percent_encode_segment(segment: &str) -> String {
     let mut out = String::with_capacity(segment.len());
@@ -130,6 +141,20 @@ pub fn basic_auth_header(username: &str, password: &str) -> String {
     )
 }
 
+/// 构造 OCS `POST /shares` 的 `path` 表单参数（未二次 percent-encode，由表单编码层统一编码）。
+pub fn ocs_share_path(remote_dir: &str, remote_name: &str) -> String {
+    let parts: Vec<&str> = remote_dir
+        .split(['/', '\\'])
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && *p != "." && *p != "..")
+        .collect();
+    if parts.is_empty() {
+        format!("/{remote_name}")
+    } else {
+        format!("{}/{remote_name}", parts.join("/"))
+    }
+}
+
 /// 同名文件已被占用时给文件名加时间戳：`report.pdf` → `report-<stamp>.pdf`。
 pub fn stamped_file_name(name: &str, stamp: &str) -> String {
     match name.rsplit_once('.') {
@@ -153,7 +178,7 @@ pub fn parse_ocs_user_displayname(body: &str) -> Option<String> {
     (!name.is_empty()).then(|| name.to_string())
 }
 
-/// 从 OCS 分享应答提取公开链接；失败时带上服务端 `meta.message`。
+/// 从 OCS 分享应答提取公开链接；失败时带上服务端 `meta.message`，并校验链接为合法 `http(s)://`。
 pub fn extract_share_url(body: &str) -> Result<String, String> {
     let v: Value = serde_json::from_str(body).map_err(|e| format!("无法解析分享应答：{e}"))?;
     let url = v
@@ -161,7 +186,8 @@ pub fn extract_share_url(body: &str) -> Result<String, String> {
         .and_then(|ocs| ocs.get("data"))
         .and_then(|data| data.get("url"))
         .and_then(Value::as_str)
-        .unwrap_or("");
+        .unwrap_or("")
+        .trim();
     if url.is_empty() {
         let msg = v
             .get("ocs")
@@ -170,6 +196,10 @@ pub fn extract_share_url(body: &str) -> Result<String, String> {
             .and_then(Value::as_str)
             .unwrap_or("服务端未返回链接");
         return Err(format!("已上传，但创建分享链接失败：{msg}"));
+    }
+    let parsed = url::Url::parse(url).map_err(|_| "服务端返回的分享链接格式无效".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err("服务端返回的分享链接协议不受支持（仅允许 http/https）".to_string());
     }
     Ok(url.to_string())
 }
@@ -190,12 +220,42 @@ pub fn human_size(bytes: u64) -> String {
     }
 }
 
+fn escape_markdown_link_label(label: &str) -> String {
+    let mut out = String::with_capacity(label.len());
+    for ch in label.chars() {
+        match ch {
+            '[' | ']' | '(' | ')' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '\r' | '\n' => out.push(' '),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn escape_markdown_link_url(url: &str) -> String {
+    let mut out = String::with_capacity(url.len());
+    for ch in url.chars() {
+        match ch {
+            '(' => out.push_str("%28"),
+            ')' => out.push_str("%29"),
+            '[' => out.push_str("%5B"),
+            ']' => out.push_str("%5D"),
+            '\r' | '\n' => {}
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 /// 插入草稿正文末尾的分享链接行（纯文本格式）。
 pub fn compose_link_line(file_name: &str, url: &str, size_bytes: u64) -> String {
     format!(
         "📎 [{}]({})（{}，云盘分享链接，只读）",
-        file_name,
-        url,
+        escape_markdown_link_label(file_name),
+        escape_markdown_link_url(url),
         human_size(size_bytes)
     )
 }
@@ -211,6 +271,7 @@ pub struct ShareOutcome {
 fn http_agent(timeout_secs: u64) -> ureq::Agent {
     ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(timeout_secs))
+        .redirects(0)
         .build()
 }
 
@@ -223,10 +284,10 @@ fn http_err(what: &str, err: ureq::Error) -> String {
 
 /// 探测 Nextcloud 账号：请求 OCS `cloud/user` 端点，成功返回显示名。
 pub fn verify_nextcloud(base: &str, username: &str, password: &str) -> Result<String, String> {
-    let base = normalize_base_url(base);
-    if base.is_empty() || username.trim().is_empty() || password.is_empty() {
+    if normalize_base_url(base).is_empty() || username.trim().is_empty() || password.is_empty() {
         return Err("请先填写服务器地址、用户名和密码（应用密码）".to_string());
     }
+    let base = validate_base_url(base)?;
     let url = format!("{base}/ocs/v2.php/cloud/user?format=json");
     let body = http_agent(PROBE_TIMEOUT_SECS)
         .get(&url)
@@ -243,17 +304,19 @@ pub fn verify_nextcloud(base: &str, username: &str, password: &str) -> Result<St
         .ok_or_else(|| "服务端有应答，但不是 Nextcloud 格式，请确认地址指向站点根目录".to_string())
 }
 
-/// 本地文件元信息：文件名与字节数，上传前先校验。
-fn local_file_meta(path: &Path) -> Result<(String, u64), String> {
+/// 先打开本地文件句柄再读取其元信息，消除 `metadata` 与 `open` 之间的 TOCTOU。
+fn open_local_file_with_meta(path: &Path) -> Result<(std::fs::File, String, u64), String> {
     let name = path
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "文件没有可用的文件名".to_string())?;
-    let size = std::fs::metadata(path)
+    let file = std::fs::File::open(path).map_err(|e| format!("无法读取文件 {name}：{e}"))?;
+    let size = file
+        .metadata()
         .map_err(|e| format!("无法读取文件 {name}：{e}"))?
         .len();
-    Ok((name, size))
+    Ok((file, name, size))
 }
 
 /// 上传 `path` 到账号的远程目录并创建只读公开分享链接。
@@ -266,21 +329,22 @@ pub fn upload_and_share(
     password: &str,
     path: &Path,
 ) -> Result<ShareOutcome, String> {
-    let base = normalize_base_url(base);
-    if base.is_empty() || username.trim().is_empty() || password.is_empty() {
+    if normalize_base_url(base).is_empty() || username.trim().is_empty() || password.is_empty() {
         return Err("云账号配置不完整：缺少服务器地址、用户名或密码".to_string());
     }
-    let (name, size) = local_file_meta(path)?;
+    let base = validate_base_url(base)?;
+    let (mut file, name, size) = open_local_file_with_meta(path)?;
     let root = webdav_files_root(&base, username);
     let authz = basic_auth_header(username, password);
     let dir = encoded_remote_dir(remote_dir);
-    let agent = http_agent(HTTP_TIMEOUT_SECS);
+    let probe_agent = http_agent(PROBE_TIMEOUT_SECS);
+    let upload_agent = http_agent(HTTP_TIMEOUT_SECS);
 
-    make_folders(&agent, &root, &dir, &authz)?;
+    make_folders(&probe_agent, &root, &dir, &authz)?;
 
     // 同名占用检测：HEAD 命中即换时间戳名，避免覆盖他人文件。
     let mut remote_name = name.clone();
-    let probe = agent
+    let probe = probe_agent
         .head(&format!(
             "{root}{dir}/{}",
             percent_encode_segment(&remote_name)
@@ -293,8 +357,7 @@ pub fn upload_and_share(
     }
 
     let target = format!("{root}{dir}/{}", percent_encode_segment(&remote_name));
-    let mut file = std::fs::File::open(path).map_err(|e| format!("无法读取文件 {name}：{e}"))?;
-    agent
+    upload_agent
         .put(&target)
         .set("Authorization", &authz)
         .set("Content-Length", &size.to_string())
@@ -302,13 +365,9 @@ pub fn upload_and_share(
         .send(&mut file)
         .map_err(|e| http_err(&format!("上传 {name}"), e))?;
 
-    // OCS 公开链接：shareType=3 公开、permissions=1 只读。
-    let share_path = format!(
-        "{}/{}",
-        encoded_remote_dir(remote_dir).trim_start_matches('/'),
-        percent_encode_segment(&remote_name)
-    );
-    let share_body = agent
+    // OCS 公开链接：shareType=3 公开、permissions=1 只读；传未二次编码的规范路径。
+    let share_path = ocs_share_path(remote_dir, &remote_name);
+    let share_body = probe_agent
         .post(&format!(
             "{base}/ocs/v2.php/apps/files_sharing/api/v1/shares?format=json"
         ))
@@ -474,5 +533,28 @@ mod tests {
         assert_eq!(human_size(512), "512 B");
         assert_eq!(human_size(1024), "1.0 KB");
         assert_eq!(human_size(25 * MB), "25.0 MB");
+    }
+
+    #[test]
+    fn validates_urls_avoids_double_encoding_and_escapes_markdown() {
+        assert_eq!(
+            validate_base_url("https://cloud.example.com/remote.php/dav").unwrap(),
+            "https://cloud.example.com"
+        );
+        assert!(validate_base_url("file:///c:/secret").is_err());
+        assert!(validate_base_url("ftp://cloud.example.com").is_err());
+
+        assert_eq!(
+            ocs_share_path("邮件附件/2026", "report 1.pdf"),
+            "邮件附件/2026/report 1.pdf"
+        );
+        assert_eq!(ocs_share_path("", "report 1.pdf"), "/report 1.pdf");
+
+        let bad_scheme = r#"{"ocs":{"data":{"url":"javascript:alert(1)"}}}"#;
+        assert!(extract_share_url(bad_scheme).is_err());
+
+        let escaped = compose_link_line("a[b](c).pdf", "https://c.example.com/s/(x)[y]", 1024);
+        assert!(escaped.contains(r"a\[b\]\(c\).pdf"));
+        assert!(escaped.contains("https://c.example.com/s/%28x%29%5By%5D"));
     }
 }

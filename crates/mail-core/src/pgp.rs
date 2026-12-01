@@ -75,8 +75,8 @@ fn engine_candidate_paths() -> Vec<PathBuf> {
 pub fn detect_engine() -> Result<GnupgEngine, String> {
     for candidate in engine_candidate_paths() {
         let output = match run_gpg(&candidate, &["--version"], None) {
-            Ok(out) => out,
-            Err(_) => continue,
+            Ok(out) if out.status.success() => out,
+            _ => continue,
         };
         let first_line = output.stdout_lines().into_iter().next().unwrap_or_default();
         if let Some(version) = parse_gpg_version(&first_line) {
@@ -105,6 +105,7 @@ pub fn parse_gpg_version(first_line: &str) -> Option<String> {
 // ---------------------------------------------------------------------------
 
 struct ProcOutput {
+    status: std::process::ExitStatus,
     stdout: Vec<u8>,
     stderr: String,
 }
@@ -122,82 +123,136 @@ impl ProcOutput {
     }
 }
 
-/// 统一的 gpg 子进程调用：stdin/stdout/stderr 全部走临时文件，
-/// 超时强杀、UTF-8 输出。不使用管道，避免 gpg-agent / keyboxd 等
-/// 孙进程继承管道句柄导致读 EOF 永不到来（Windows 下经典死锁）。
+/// RAII 临时文件守卫：离开作用域时先覆写全零，再删除文件，降低明文/密文残留风险。
+struct TempGpgFile {
+    path: PathBuf,
+}
+
+impl TempGpgFile {
+    fn create_new(path: PathBuf) -> Result<(Self, std::fs::File), String> {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|e| format!("创建 gpg 临时文件失败: {e}"))?;
+        Ok((Self { path }, file))
+    }
+}
+
+impl Drop for TempGpgFile {
+    fn drop(&mut self) {
+        if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(&self.path) {
+            use std::io::{Seek, SeekFrom, Write};
+            if let Ok(meta) = f.metadata() {
+                let len = meta.len() as usize;
+                if len > 0 {
+                    let _ = f.seek(SeekFrom::Start(0));
+                    let zeros = [0u8; 4096];
+                    let mut remaining = len;
+                    while remaining > 0 {
+                        let chunk = remaining.min(zeros.len());
+                        if f.write_all(&zeros[..chunk]).is_err() {
+                            break;
+                        }
+                        remaining -= chunk;
+                    }
+                    let _ = f.flush();
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn gpg_temp_dir() -> Result<PathBuf, String> {
+    let base = if cfg!(test) {
+        std::env::temp_dir().join(format!("kitemail-gpg-test-{}", std::process::id()))
+    } else {
+        crate::config::data_dir().join("gpg-tmp")
+    };
+    std::fs::create_dir_all(&base).map_err(|e| format!("创建 gpg 私有临时目录失败: {e}"))?;
+    Ok(base)
+}
+
+fn random_hex(byte_len: usize) -> Result<String, String> {
+    let mut buf = vec![0u8; byte_len];
+    getrandom::getrandom(&mut buf).map_err(|e| format!("生成随机标识失败: {e}"))?;
+    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// 统一的 gpg 子进程调用：stdin/stdout/stderr 全部走私有临时文件（随机名 + `create_new` + Drop 覆零删除），
+/// 超时强杀、UTF-8 输出。Windows 下禁用控制台窗口弹出。
 fn run_gpg(
     binary: &std::path::Path,
     args: &[&str],
     stdin: Option<&[u8]>,
 ) -> Result<ProcOutput, String> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-
-    let temp_dir = std::env::temp_dir();
-    let tag = format!(
-        "kitemail-gpg-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    );
+    let temp_dir = gpg_temp_dir()?;
+    let tag = format!("kitemail-gpg-{}", random_hex(16)?);
     let stdin_path = temp_dir.join(format!("{tag}.in"));
     let stdout_path = temp_dir.join(format!("{tag}.out"));
     let stderr_path = temp_dir.join(format!("{tag}.err"));
 
+    let _stdin_guard = if let Some(data) = stdin {
+        use std::io::Write;
+        let (guard, mut f) = TempGpgFile::create_new(stdin_path.clone())?;
+        f.write_all(data)
+            .map_err(|e| format!("写入 gpg 输入临时文件失败: {e}"))?;
+        f.flush()
+            .map_err(|e| format!("刷新 gpg 输入临时文件失败: {e}"))?;
+        Some(guard)
+    } else {
+        None
+    };
+    let (_stdout_guard, stdout_file) = TempGpgFile::create_new(stdout_path.clone())?;
+    let (_stderr_guard, stderr_file) = TempGpgFile::create_new(stderr_path.clone())?;
+
     let mut command = Command::new(binary);
     command.args(args);
-    match stdin {
-        Some(data) => {
-            std::fs::write(&stdin_path, data)
-                .map_err(|e| format!("写入 gpg 输入临时文件失败: {e}"))?;
-            let file = std::fs::File::open(&stdin_path)
-                .map_err(|e| format!("打开 gpg 输入临时文件失败: {e}"))?;
-            command.stdin(Stdio::from(file));
-        }
-        None => {
-            command.stdin(Stdio::null());
-        }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
     }
-    let stdout_file = std::fs::File::create(&stdout_path)
-        .map_err(|e| format!("创建 gpg 输出临时文件失败: {e}"))?;
-    let stderr_file = std::fs::File::create(&stderr_path)
-        .map_err(|e| format!("创建 gpg 错误临时文件失败: {e}"))?;
+    if stdin.is_some() {
+        let file = std::fs::File::open(&stdin_path)
+            .map_err(|e| format!("打开 gpg 输入临时文件失败: {e}"))?;
+        command.stdin(Stdio::from(file));
+    } else {
+        command.stdin(Stdio::null());
+    }
     command
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file));
 
-    let result = (|| -> Result<ProcOutput, String> {
-        let mut child = command
-            .spawn()
-            .map_err(|e| format!("启动 gpg 失败 ({}): {e}", binary.display()))?;
-        let deadline = Instant::now() + GPG_TIMEOUT;
-        loop {
-            match child.try_wait() {
-                Ok(Some(_status)) => break,
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err("gpg 执行超时".to_string());
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("启动 gpg 失败 ({}): {e}", binary.display()))?;
+    drop(command);
+    let deadline = Instant::now() + GPG_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("gpg 执行超时".to_string());
                 }
-                Err(e) => return Err(format!("等待 gpg 退出失败: {e}")),
+                std::thread::sleep(Duration::from_millis(20));
             }
+            Err(e) => return Err(format!("等待 gpg 退出失败: {e}")),
         }
-        let stdout = std::fs::read(&stdout_path).unwrap_or_default();
-        let stderr_raw = std::fs::read(&stderr_path).unwrap_or_default();
-        let stderr = String::from_utf8_lossy(&stderr_raw).into_owned();
-        if stdout.is_empty() && stderr.trim().is_empty() {
-            return Err("gpg 未产生任何输出".to_string());
-        }
-        Ok(ProcOutput { stdout, stderr })
-    })();
-
-    let _ = std::fs::remove_file(&stdin_path);
-    let _ = std::fs::remove_file(&stdout_path);
-    let _ = std::fs::remove_file(&stderr_path);
-    result
+    };
+    let stdout = std::fs::read(&stdout_path).unwrap_or_default();
+    let stderr_raw = std::fs::read(&stderr_path).unwrap_or_default();
+    let stderr = String::from_utf8_lossy(&stderr_raw).into_owned();
+    Ok(ProcOutput {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -223,6 +278,18 @@ impl DiscoveredKey {
                 .iter()
                 .any(|e| e.trim().to_ascii_lowercase() == target)
     }
+
+    /// 排除过期（`e`）、吊销（`r`）、禁用（`d`）与无效（`i`）密钥。
+    pub fn is_usable(&self) -> bool {
+        !matches!(
+            self.validity.trim().to_ascii_lowercase().as_str(),
+            "e" | "r" | "d" | "i"
+        )
+    }
+}
+
+pub fn is_full_fingerprint(fp: &str) -> bool {
+    fp.len() == 40 && fp.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// 解析 `gpg --with-colons --list-keys` 输出（纯函数）。
@@ -248,15 +315,22 @@ pub fn parse_colon_key_listing(output: &str) -> Vec<DiscoveredKey> {
                 .then(|| candidate.to_ascii_uppercase())
                 .unwrap_or_default();
                 expect_fpr = true;
+                let raw_validity = fields
+                    .get(1)
+                    .map(|f| f.trim())
+                    .unwrap_or_default()
+                    .to_string();
+                let disabled_cap = fields.get(11).is_some_and(|cap| cap.contains('D'));
+                let validity = if disabled_cap && raw_validity != "r" && raw_validity != "e" {
+                    "d".to_string()
+                } else {
+                    raw_validity
+                };
                 current = Some(DiscoveredKey {
                     fingerprint,
                     emails: Vec::new(),
                     has_secret: fields[0] == "sec",
-                    validity: fields
-                        .get(1)
-                        .map(|f| f.trim())
-                        .unwrap_or_default()
-                        .to_string(),
+                    validity,
                 });
             }
             "sub" | "ssb" => {
@@ -343,6 +417,11 @@ pub fn list_keys(engine: &GnupgEngine) -> Result<Vec<DiscoveredKey>, String> {
         ],
         None,
     )?;
+    if !public.status.success() {
+        return Err(
+            gpg_error_hint(&public.stderr).unwrap_or_else(|| "gpg 列出公钥失败".to_string())
+        );
+    }
     let mut keys = parse_colon_key_listing(&public.stdout_string());
 
     let secret = run_gpg(
@@ -356,6 +435,11 @@ pub fn list_keys(engine: &GnupgEngine) -> Result<Vec<DiscoveredKey>, String> {
         ],
         None,
     )?;
+    if !secret.status.success() {
+        return Err(
+            gpg_error_hint(&secret.stderr).unwrap_or_else(|| "gpg 列出私钥失败".to_string())
+        );
+    }
     let secret_fps: Vec<String> = parse_colon_key_listing(&secret.stdout_string())
         .into_iter()
         .map(|k| k.fingerprint)
@@ -391,8 +475,9 @@ pub fn check_binding(engine: &GnupgEngine, fingerprint: &str, email: &str) -> Bi
     };
     let fp = normalize_fingerprint(fingerprint);
     let matched = keys.iter().find(|k| {
-        (!fp.is_empty() && k.fingerprint == fp)
-            || (!email.trim().is_empty() && k.matches_email(email))
+        k.is_usable()
+            && ((!fp.is_empty() && k.fingerprint == fp)
+                || (!email.trim().is_empty() && k.matches_email(email)))
     });
     match matched {
         Some(k) => BindingCheck {
@@ -420,7 +505,47 @@ pub fn check_binding(engine: &GnupgEngine, fingerprint: &str, email: &str) -> Bi
 // 密钥发现开关（WKD / 公钥服务器）
 // ---------------------------------------------------------------------------
 
-/// 按开关尝试为收件人查找公钥。开关关闭时绝不发起外部请求；
+/// 严格校验收件人邮箱格式：禁止以 `-` 开头、空白、控制字符，且须符合合法 `local@domain.tld` 形式。
+pub fn is_valid_recipient_email(email: &str) -> bool {
+    if email.is_empty()
+        || email.len() > 254
+        || email.starts_with('-')
+        || email.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_ascii_control()
+                || matches!(c, '<' | '>' | ';' | ',' | '"' | '\'' | '\\' | '(' | ')')
+        })
+    {
+        return false;
+    }
+    let Some((local, domain)) = email.split_once('@') else {
+        return false;
+    };
+    if local.is_empty()
+        || local.len() > 64
+        || local.starts_with('.')
+        || local.ends_with('.')
+        || local.contains("..")
+        || domain.contains('@')
+    {
+        return false;
+    }
+    let labels: Vec<&str> = domain.split('.').collect();
+    if labels.len() < 2
+        || !labels.iter().all(|l| {
+            (1..=63).contains(&l.len())
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+    {
+        return false;
+    }
+    let tld = labels[labels.len() - 1];
+    tld.len() >= 2 && !tld.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// 按开关尝试为收件人查找公钥。开关关闭或邮箱格式非法时绝不发起外部请求；
 /// 查找失败一律静默（返回 false），不阻塞发信流程。
 pub fn lookup_recipient_key(
     engine: &GnupgEngine,
@@ -429,6 +554,10 @@ pub fn lookup_recipient_key(
     keyserver_enabled: bool,
 ) -> bool {
     if !wkd_enabled && !keyserver_enabled {
+        return false;
+    }
+    let trimmed = email.trim();
+    if !is_valid_recipient_email(trimmed) {
         return false;
     }
     let mut sources: Vec<&str> = Vec::new();
@@ -447,11 +576,12 @@ pub fn lookup_recipient_key(
             "--auto-key-locate",
             &method,
             "--locate-keys",
-            email,
+            "--",
+            trimmed,
         ],
         None,
     ) {
-        Ok(_) => true,
+        Ok(out) => out.status.success(),
         Err(_) => false,
     }
 }
@@ -502,41 +632,87 @@ pub fn extract_armor(text: &str) -> Option<String> {
     Some(rest[..end].to_string())
 }
 
-/// 从原始 MIME 字节中检测 RFC 3156 PGP/MIME 密文（纯函数，尽力而为）：
-/// 优先提取 armor 密文块；无 armor 时若顶层声明 `multipart/encrypted`
-/// protocol="application/pgp-encrypted"，则取解析出的 octet-stream 段。
-pub fn detect_mime_pgp_payload(raw: &[u8]) -> Option<Vec<u8>> {
-    if raw.len() > MAX_PGP_PAYLOAD_BYTES {
+fn extract_pure_inline_armor(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.starts_with(ARMOR_BEGIN) && trimmed.ends_with(ARMOR_END) {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+fn find_multipart_encrypted_payload<'a>(
+    parsed: &'a mail_parser::Message<'a>,
+    part_id: usize,
+) -> Option<Vec<u8>> {
+    let part = parsed.part(part_id)?;
+    if part.is_content_type("multipart", "encrypted") {
+        let is_pgp = part
+            .content_type()
+            .and_then(|ct| ct.attribute("protocol"))
+            .is_some_and(|p| p.trim().eq_ignore_ascii_case("application/pgp-encrypted"));
+        if is_pgp {
+            if let mail_parser::PartType::Multipart(children) = &part.body {
+                let has_version = children.iter().any(|&cid| {
+                    parsed
+                        .part(cid)
+                        .is_some_and(|c| c.is_content_type("application", "pgp-encrypted"))
+                });
+                if has_version {
+                    for &cid in children {
+                        if let Some(child) = parsed.part(cid) {
+                            if child.is_content_type("application", "octet-stream") {
+                                let contents = child.contents();
+                                if !contents.is_empty() {
+                                    return Some(contents.to_vec());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         return None;
     }
-    let text = String::from_utf8_lossy(raw);
-    if let Some(armor) = extract_armor(&text) {
-        return Some(armor.into_bytes());
-    }
-    let lower = text.to_ascii_lowercase();
-    if !lower.contains(r#"protocol="application/pgp-encrypted""#) {
-        return None;
-    }
-    let parsed = mail_parser::MessageParser::default().parse(raw)?;
-    for att in parsed.attachments() {
-        if att.is_content_type("application", "octet-stream") {
-            let contents = att.contents();
-            if !contents.is_empty() {
-                return Some(contents.to_vec());
+    if let mail_parser::PartType::Multipart(children) = &part.body {
+        for &cid in children {
+            if let Some(found) = find_multipart_encrypted_payload(parsed, cid) {
+                return Some(found);
             }
         }
     }
     None
 }
 
-/// 收件链路总入口：优先检测 PGP/MIME 原文，其次检测正文里的内联 armor。
+/// 从原始 MIME 字节中严格按 MIME 结构检测 RFC 3156 `multipart/encrypted`
+/// （`protocol="application/pgp-encrypted"`），或在非 multipart 单段纯文本正文时识别纯内联 PGP 块；
+/// 不再对任意 RFC 822 原文全文正则抓取 armor 替换整封邮件。
+pub fn detect_mime_pgp_payload(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() > MAX_PGP_PAYLOAD_BYTES {
+        return None;
+    }
+    let parsed = mail_parser::MessageParser::default().parse(raw)?;
+    if let Some(bytes) = find_multipart_encrypted_payload(&parsed, 0) {
+        return Some(bytes);
+    }
+    let root = parsed.root_part();
+    if let mail_parser::PartType::Text(text) = &root.body {
+        if let Some(armor) = extract_pure_inline_armor(text) {
+            return Some(armor.into_bytes());
+        }
+    }
+    None
+}
+
+/// 收件链路总入口：优先检测 PGP/MIME 原文，其次检测纯内联 PGP 正文。
 pub fn detect_inbound_payload(body_text: &str, raw_mime: Option<&[u8]>) -> Option<PgpPayload> {
     if let Some(raw) = raw_mime {
         if let Some(bytes) = detect_mime_pgp_payload(raw) {
             return Some(PgpPayload::MimePart(bytes));
         }
+        return None;
     }
-    extract_armor(body_text).map(PgpPayload::Inline)
+    extract_pure_inline_armor(body_text).map(PgpPayload::Inline)
 }
 
 struct InboundOutcome {
@@ -597,10 +773,11 @@ fn process_inbound(payload: &PgpPayload, decrypt_enabled: bool) -> InboundOutcom
         Err(e) => return InboundOutcome::undecryptable(encrypted, e),
     };
 
+    let decryption_ok = is_decryption_successful(output.status.success(), &output.stderr);
     let plain = output.stdout_string();
-    if plain.trim().is_empty() {
+    if !decryption_ok || plain.trim().is_empty() {
         let reason = gpg_error_hint(&output.stderr)
-            .unwrap_or_else(|| "gpg 未返回明文（可能需要口令或私钥不可用）".to_string());
+            .unwrap_or_else(|| "gpg 解密失败或完整性校验未通过".to_string());
         return InboundOutcome::undecryptable(encrypted, reason);
     }
 
@@ -623,23 +800,60 @@ fn process_inbound(payload: &PgpPayload, decrypt_enabled: bool) -> InboundOutcom
     }
 }
 
-/// 从 `--status-fd 2` 输出解析验签结论（纯函数）。
-pub fn parse_decrypt_status(status_text: &str) -> PgpSignatureState {
+fn is_decryption_successful(exit_success: bool, status_text: &str) -> bool {
+    let mut has_decryption_okay = false;
+    let mut has_decryption_failed = false;
+    let mut has_badmdc = false;
     for line in status_text.lines() {
         let Some(rest) = line.strip_prefix("[GNUPG:] ") else {
             continue;
         };
-        let mut fields = rest.split_whitespace();
-        match fields.next().unwrap_or_default() {
-            "GOODSIG" | "TRUST_UNDEFINED" => return PgpSignatureState::Valid,
-            "BADSIG" => return PgpSignatureState::Invalid,
-            "NO_PUBKEY" | "ERRSIG" | "EXPKEYSIG" | "REVKEYSIG" => {
-                return PgpSignatureState::MissingKey;
-            }
+        match rest.split_whitespace().next().unwrap_or_default() {
+            "DECRYPTION_OKAY" => has_decryption_okay = true,
+            "DECRYPTION_FAILED" => has_decryption_failed = true,
+            "BADMDC" => has_badmdc = true,
             _ => {}
         }
     }
-    PgpSignatureState::None
+    (exit_success || has_decryption_okay) && !has_decryption_failed && !has_badmdc
+}
+
+/// 从 `--status-fd 2` 输出扫描全部 `[GNUPG:]` 状态行并得出验签结论（纯函数）。
+/// 仅当存在 `GOODSIG` 与 `VALIDSIG` 且不存在任何 `BADSIG` / `ERRSIG` / `EXPSIG` / `EXPKEYSIG` / `REVKEYSIG` 时才判定 `Valid`。
+pub fn parse_decrypt_status(status_text: &str) -> PgpSignatureState {
+    let mut has_goodsig = false;
+    let mut has_validsig = false;
+    let mut has_invalid = false;
+    let mut has_errsig = false;
+    let mut has_no_pubkey = false;
+
+    for line in status_text.lines() {
+        let Some(rest) = line.strip_prefix("[GNUPG:] ") else {
+            continue;
+        };
+        match rest.split_whitespace().next().unwrap_or_default() {
+            "GOODSIG" => has_goodsig = true,
+            "VALIDSIG" => has_validsig = true,
+            "BADSIG" | "EXPSIG" | "EXPKEYSIG" | "REVKEYSIG" => has_invalid = true,
+            "ERRSIG" => has_errsig = true,
+            "NO_PUBKEY" => has_no_pubkey = true,
+            _ => {}
+        }
+    }
+
+    if has_invalid {
+        PgpSignatureState::Invalid
+    } else if has_no_pubkey {
+        PgpSignatureState::MissingKey
+    } else if has_errsig {
+        PgpSignatureState::Unknown
+    } else if has_goodsig && has_validsig {
+        PgpSignatureState::Valid
+    } else if has_goodsig {
+        PgpSignatureState::Unknown
+    } else {
+        PgpSignatureState::None
+    }
 }
 
 /// 从 gpg stderr 提炼一句可读的失败原因。
@@ -831,9 +1045,18 @@ pub fn plan_outbound(
     recipients: &[String],
 ) -> Result<OutboundPreparation, String> {
     let policy = parse_outbound_policy(&prefs.openpgp_outbound_policy);
-    let want_sign = prefs.pgp_keys.iter().any(|k| k.sign_by_default);
-    let want_encrypt =
-        prefs.pgp_keys.iter().any(|k| k.encrypt_by_default) || policy == PgpOutboundPolicy::Require;
+    let sender_norm = sender_email.trim().to_ascii_lowercase();
+    let want_sign = !sender_norm.is_empty()
+        && prefs
+            .pgp_keys
+            .iter()
+            .any(|k| k.sign_by_default && k.email.trim().to_ascii_lowercase() == sender_norm);
+    let want_encrypt = (!sender_norm.is_empty()
+        && prefs
+            .pgp_keys
+            .iter()
+            .any(|k| k.encrypt_by_default && k.email.trim().to_ascii_lowercase() == sender_norm))
+        || policy == PgpOutboundPolicy::Require;
     if policy == PgpOutboundPolicy::Never || (!want_sign && !want_encrypt) {
         return Ok(OutboundPreparation {
             plan: None,
@@ -841,27 +1064,36 @@ pub fn plan_outbound(
         });
     }
 
-    let engine = detect_engine().map_err(|e| format!("OpenPGP 引擎不可用：{e}"))?;
+    let engine = match detect_engine() {
+        Ok(engine) => engine,
+        Err(e) => {
+            let decision = decide_outbound(policy, false, None, &[], want_sign, want_encrypt);
+            if !decision.sendable {
+                return Err(format!("OpenPGP 引擎不可用：{e}"));
+            }
+            return Ok(OutboundPreparation {
+                plan: None,
+                note: Some(decision.detail),
+            });
+        }
+    };
     let mut keys = list_keys(&engine).map_err(|e| format!("读取 OpenPGP 密钥环失败：{e}"))?;
 
-    let mut recipient_status: Vec<OutboundKeyStatus> = recipients
+    let mut recipient_fps: Vec<Option<String>> = recipients
         .iter()
-        .map(|email| OutboundKeyStatus {
-            email: email.clone(),
-            key_found: keys.iter().any(|k| k.matches_email(email)),
-        })
+        .map(|email| resolve_recipient_fingerprint(email, &keys))
         .collect();
 
     // 密钥发现开关：仅在开启时尝试 WKD / keyserver，失败静默。
-    let lookup_needed = recipient_status.iter().any(|r| !r.key_found);
+    let lookup_needed = recipient_fps.iter().any(Option::is_none);
     if lookup_needed && (prefs.openpgp_wkd_lookup || prefs.openpgp_keyserver_lookup) {
-        for r in &mut recipient_status {
-            if r.key_found {
+        for (idx, email) in recipients.iter().enumerate() {
+            if recipient_fps[idx].is_some() {
                 continue;
             }
             let _ = lookup_recipient_key(
                 &engine,
-                &r.email,
+                email,
                 prefs.openpgp_wkd_lookup,
                 prefs.openpgp_keyserver_lookup,
             );
@@ -869,12 +1101,21 @@ pub fn plan_outbound(
         if let Ok(refreshed) = list_keys(&engine) {
             keys = refreshed;
         }
-        for r in &mut recipient_status {
-            r.key_found = keys.iter().any(|k| k.matches_email(&r.email));
+        for (idx, email) in recipients.iter().enumerate() {
+            recipient_fps[idx] = resolve_recipient_fingerprint(email, &keys);
         }
     }
 
-    // 签名私钥：登记项指纹与真实密钥环核对通过（且含私钥）才可签名。
+    let recipient_status: Vec<OutboundKeyStatus> = recipients
+        .iter()
+        .zip(recipient_fps.iter())
+        .map(|(email, fp)| OutboundKeyStatus {
+            email: email.clone(),
+            key_found: fp.is_some(),
+        })
+        .collect();
+
+    // 签名私钥：登记项指纹与真实密钥环核对通过（可用且含私钥）才可签名。
     let sign_fingerprint = resolve_sign_fingerprint(prefs, sender_email, &keys);
 
     let decision = decide_outbound(
@@ -889,6 +1130,18 @@ pub fn plan_outbound(
         return Err(decision.detail);
     }
 
+    let mut encrypt_to: Vec<String> = recipient_fps.into_iter().flatten().collect();
+    if matches!(
+        decision.action,
+        OutboundAction::EncryptOnly | OutboundAction::SignAndEncrypt
+    ) {
+        if let Some(self_fp) = resolve_sender_encrypt_fingerprint(prefs, sender_email, &keys) {
+            if !encrypt_to.contains(&self_fp) {
+                encrypt_to.push(self_fp);
+            }
+        }
+    }
+
     let plan = match decision.action {
         OutboundAction::Plain => None,
         OutboundAction::SignOnly => Some(SealPlan {
@@ -896,11 +1149,11 @@ pub fn plan_outbound(
             sign_fingerprint: sign_fingerprint.clone(),
         }),
         OutboundAction::EncryptOnly => Some(SealPlan {
-            encrypt_to: recipients.to_vec(),
+            encrypt_to,
             sign_fingerprint: None,
         }),
         OutboundAction::SignAndEncrypt => Some(SealPlan {
-            encrypt_to: recipients.to_vec(),
+            encrypt_to,
             sign_fingerprint,
         }),
     };
@@ -911,12 +1164,43 @@ pub fn plan_outbound(
     })
 }
 
+fn resolve_recipient_fingerprint(email: &str, keys: &[DiscoveredKey]) -> Option<String> {
+    keys.iter()
+        .find(|k| k.is_usable() && k.matches_email(email) && is_full_fingerprint(&k.fingerprint))
+        .map(|k| k.fingerprint.clone())
+}
+
+fn resolve_sender_encrypt_fingerprint(
+    prefs: &crate::config::AppPreferences,
+    sender_email: &str,
+    keys: &[DiscoveredKey],
+) -> Option<String> {
+    let sender_norm = sender_email.trim().to_ascii_lowercase();
+    if sender_norm.is_empty() {
+        return None;
+    }
+    for entry in &prefs.pgp_keys {
+        if entry.email.trim().to_ascii_lowercase() != sender_norm {
+            continue;
+        }
+        let fp = normalize_fingerprint(&entry.fingerprint);
+        if is_full_fingerprint(&fp) && keys.iter().any(|k| k.is_usable() && k.fingerprint == fp) {
+            return Some(fp);
+        }
+    }
+    keys.iter()
+        .find(|k| {
+            k.is_usable() && k.matches_email(sender_email) && is_full_fingerprint(&k.fingerprint)
+        })
+        .map(|k| k.fingerprint.clone())
+}
+
 fn resolve_sign_fingerprint(
     prefs: &crate::config::AppPreferences,
     sender_email: &str,
     keys: &[DiscoveredKey],
 ) -> Option<String> {
-    // 先按登记项：邮箱匹配 + 指纹在密钥环中真实存在且含私钥。
+    // 先按登记项：邮箱匹配 + 指纹在密钥环中真实存在、可用且含私钥。
     for entry in &prefs.pgp_keys {
         if !entry.sign_by_default {
             continue;
@@ -926,13 +1210,23 @@ fn resolve_sign_fingerprint(
             continue;
         }
         let fp = normalize_fingerprint(&entry.fingerprint);
-        if let Some(k) = keys.iter().find(|k| k.fingerprint == fp && k.has_secret) {
+        if let Some(k) = keys.iter().find(|k| {
+            k.is_usable()
+                && k.has_secret
+                && is_full_fingerprint(&k.fingerprint)
+                && k.fingerprint == fp
+        }) {
             return Some(k.fingerprint.clone());
         }
     }
-    // 兜底：密钥环里直接绑定发件人邮箱且含私钥的密钥。
+    // 兜底：密钥环里直接绑定发件人邮箱、可用且含私钥的密钥。
     keys.iter()
-        .find(|k| k.has_secret && k.matches_email(sender_email))
+        .find(|k| {
+            k.is_usable()
+                && k.has_secret
+                && is_full_fingerprint(&k.fingerprint)
+                && k.matches_email(sender_email)
+        })
         .map(|k| k.fingerprint.clone())
 }
 
@@ -1009,25 +1303,26 @@ pub(crate) fn split_mime_parts(raw: &[u8]) -> Result<MimeSplit, String> {
     })
 }
 
-const PGP_MIME_BOUNDARY: &str = "kitemail-pgp-boundary";
-const PGP_SIGNED_BOUNDARY: &str = "kitemail-pgp-signed-boundary";
+fn generate_boundary(prefix: &str) -> Result<String, String> {
+    Ok(format!("{prefix}-{}", random_hex(12)?))
+}
 
 /// 生成 RFC 3156 `multipart/encrypted` 信体（纯函数）。
-pub(crate) fn build_encrypted_body(armored: &str) -> String {
+pub(crate) fn build_encrypted_body(armored: &str, boundary: &str) -> String {
     format!(
         "--{b}\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--{b}\r\nContent-Type: application/octet-stream\r\n\r\n{armored}\r\n--{b}--\r\n",
-        b = PGP_MIME_BOUNDARY,
+        b = boundary,
         armored = armored.trim_end_matches(['\r', '\n'])
     )
 }
 
-/// 生成 RFC 3156 `multipart/signed` 信体（纯函数）。
-pub(crate) fn build_signed_body(entity: &[u8], signature: &str) -> String {
+/// 生成 RFC 3156 `multipart/signed` 信体（纯函数；保留已签名实体尾部换行以免破坏签名）。
+pub(crate) fn build_signed_body(entity: &[u8], signature: &str, boundary: &str) -> String {
     let entity_text = String::from_utf8_lossy(entity);
     format!(
         "--{b}\r\n{entity}\r\n--{b}\r\nContent-Type: application/pgp-signature\r\n\r\n{sig}\r\n--{b}--\r\n",
-        b = PGP_SIGNED_BOUNDARY,
-        entity = entity_text.trim_end_matches(['\r', '\n']),
+        b = boundary,
+        entity = entity_text,
         sig = signature.trim_end_matches(['\r', '\n'])
     )
 }
@@ -1064,6 +1359,9 @@ pub fn seal_message(raw: Vec<u8>, plan: &SealPlan) -> Result<Vec<u8>, String> {
         let Some(fp) = plan.sign_fingerprint.as_deref() else {
             return Err("签名计划缺少私钥指纹".to_string());
         };
+        if fp.starts_with('-') {
+            return Err("签名私钥指纹无效".to_string());
+        }
         let canonical = canonicalize_crlf(&entity);
         let output = run_gpg(
             &engine.binary,
@@ -1073,6 +1371,8 @@ pub fn seal_message(raw: Vec<u8>, plan: &SealPlan) -> Result<Vec<u8>, String> {
                 "--pinentry-mode",
                 "loopback",
                 "--armor",
+                "--digest-algo",
+                "SHA256",
                 "--local-user",
                 fp,
                 "--detach-sign",
@@ -1080,15 +1380,22 @@ pub fn seal_message(raw: Vec<u8>, plan: &SealPlan) -> Result<Vec<u8>, String> {
             Some(&canonical),
         )
         .map_err(|e| format!("gpg 签名失败：{e}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "gpg 签名失败：{}",
+                gpg_error_hint(&output.stderr).unwrap_or_else(|| "子进程返回非零状态".to_string())
+            ));
+        }
         let signature = output.stdout_string();
         if !signature.contains("-----BEGIN PGP SIGNATURE-----") {
             return Err("gpg 未返回签名块".to_string());
         }
-        let body = build_signed_body(&canonical, &signature);
+        let boundary = generate_boundary("kitemail-pgp-signed")?;
+        let body = build_signed_body(&canonical, &signature, &boundary);
         Ok(reassemble_mime(
-            &headers,
+            headers,
             &format!(
-                "Content-Type: multipart/signed; protocol=\"application/pgp-signature\"; micalg=pgp-sha256; boundary=\"{PGP_SIGNED_BOUNDARY}\""
+                "Content-Type: multipart/signed; protocol=\"application/pgp-signature\"; micalg=pgp-sha256; boundary=\"{boundary}\""
             ),
             &body,
         ))
@@ -1104,10 +1411,18 @@ pub fn seal_message(raw: Vec<u8>, plan: &SealPlan) -> Result<Vec<u8>, String> {
             "always".into(),
         ];
         for recipient in &plan.encrypt_to {
+            if recipient.trim().is_empty() || recipient.trim().starts_with('-') {
+                return Err("加密收件人标识无效".to_string());
+            }
             args.push("--recipient".into());
             args.push(recipient.clone());
         }
         if let Some(fp) = plan.sign_fingerprint.as_deref() {
+            if fp.starts_with('-') {
+                return Err("签名私钥指纹无效".to_string());
+            }
+            args.push("--digest-algo".into());
+            args.push("SHA256".into());
             args.push("--sign".into());
             args.push("--local-user".into());
             args.push(fp.to_string());
@@ -1116,15 +1431,22 @@ pub fn seal_message(raw: Vec<u8>, plan: &SealPlan) -> Result<Vec<u8>, String> {
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let output = run_gpg(&engine.binary, &arg_refs, Some(&entity))
             .map_err(|e| format!("gpg 加密失败：{e}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "gpg 加密失败：{}",
+                gpg_error_hint(&output.stderr).unwrap_or_else(|| "子进程返回非零状态".to_string())
+            ));
+        }
         let armored = output.stdout_string();
         if !armored.contains("-----BEGIN PGP MESSAGE-----") {
             return Err("gpg 未返回加密块".to_string());
         }
-        let body = build_encrypted_body(&armored);
+        let boundary = generate_boundary("kitemail-pgp")?;
+        let body = build_encrypted_body(&armored, &boundary);
         Ok(reassemble_mime(
-            &headers,
+            headers,
             &format!(
-                "Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=\"{PGP_MIME_BOUNDARY}\""
+                "Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=\"{boundary}\""
             ),
             &body,
         ))
@@ -1219,16 +1541,46 @@ mod tests {
 
     #[test]
     fn decrypt_status_parsing_covers_good_bad_and_missing() {
-        let good = "[GNUPG:] ENC_TO ABCD 1 0\n[GNUPG:] GOODSIG ABC1 Alice\n";
+        let good = "[GNUPG:] ENC_TO ABCD 1 0\n[GNUPG:] GOODSIG ABC1 Alice\n[GNUPG:] VALIDSIG ABC1 2026-01-01 1700000000\n";
         assert_eq!(parse_decrypt_status(good), PgpSignatureState::Valid);
+        // 仅 GOODSIG 没有 VALIDSIG、或只有 TRUST_UNDEFINED 均不得判 Valid。
+        assert_eq!(
+            parse_decrypt_status("[GNUPG:] GOODSIG ABC1 Alice\n"),
+            PgpSignatureState::Unknown
+        );
+        assert_eq!(
+            parse_decrypt_status("[GNUPG:] TRUST_UNDEFINED 0 pgp\n"),
+            PgpSignatureState::None
+        );
         let bad = "[GNUPG:] BADSIG ABC1 Alice\n";
         assert_eq!(parse_decrypt_status(bad), PgpSignatureState::Invalid);
-        let missing = "[GNUPG:] NO_PUBKEY ABC1\n";
+        // 必须扫描全部行：前面 GOODSIG+VALIDSIG 后面有 BADSIG/EXPSIG/EXPKEYSIG/REVKEYSIG 仍判 Invalid。
+        for bad_kw in ["BADSIG", "EXPSIG", "EXPKEYSIG", "REVKEYSIG"] {
+            let mixed = format!(
+                "[GNUPG:] GOODSIG ABC1 Alice\n[GNUPG:] VALIDSIG ABC1 2026-01-01 1700000000\n[GNUPG:] {bad_kw} ABC2 Bob\n"
+            );
+            assert_eq!(parse_decrypt_status(&mixed), PgpSignatureState::Invalid);
+        }
+        let missing = "[GNUPG:] ERRSIG ABC1 1 8 00 1700000000 9\n[GNUPG:] NO_PUBKEY ABC1\n";
         assert_eq!(parse_decrypt_status(missing), PgpSignatureState::MissingKey);
         assert_eq!(
             parse_decrypt_status("[GNUPG:] DECRYPTION_OKAY\n"),
             PgpSignatureState::None
         );
+
+        assert!(is_decryption_successful(true, "[GNUPG:] DECRYPTION_OKAY\n"));
+        assert!(is_decryption_successful(
+            false,
+            "[GNUPG:] DECRYPTION_OKAY\n[GNUPG:] NO_PUBKEY ABC1\n"
+        ));
+        assert!(!is_decryption_successful(
+            true,
+            "[GNUPG:] DECRYPTION_OKAY\n[GNUPG:] BADMDC\n"
+        ));
+        assert!(!is_decryption_successful(
+            false,
+            "[GNUPG:] DECRYPTION_FAILED\n"
+        ));
     }
 
     fn recipients(found: &[(&str, bool)]) -> Vec<OutboundKeyStatus> {
@@ -1394,13 +1746,18 @@ mod tests {
         let raw = b"From: me@example.com\r\nContent-Type: text/plain\r\n\r\nsecret";
         let parts = split_mime_parts(raw).expect("split");
         let headers = parts.headers.as_str();
-        let body =
-            build_encrypted_body("-----BEGIN PGP MESSAGE-----\nXYZ\n-----END PGP MESSAGE-----");
+        let boundary = generate_boundary("kitemail-pgp").unwrap();
+        let boundary2 = generate_boundary("kitemail-pgp").unwrap();
+        assert_ne!(boundary, boundary2);
+        let body = build_encrypted_body(
+            "-----BEGIN PGP MESSAGE-----\nXYZ\n-----END PGP MESSAGE-----",
+            &boundary,
+        );
         assert!(body.contains("application/pgp-encrypted"));
         assert!(body.contains("Version: 1"));
         let out = reassemble_mime(
             &headers,
-            &format!("Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=\"{PGP_MIME_BOUNDARY}\""),
+            &format!("Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=\"{boundary}\""),
             &body,
         );
         let text = String::from_utf8_lossy(&out).to_string();
@@ -1422,6 +1779,7 @@ mod tests {
         let body = build_signed_body(
             b"Content-Type: text/plain\r\n\r\nhi",
             "-----BEGIN PGP SIGNATURE-----\nS\n-----END PGP SIGNATURE-----",
+            "kitemail-pgp-signed-test",
         );
         assert!(body.contains("application/pgp-signature"));
         assert!(body.contains("BEGIN PGP SIGNATURE"));
@@ -1431,5 +1789,119 @@ mod tests {
     #[test]
     fn canonicalization_uses_crlf_only() {
         assert_eq!(canonicalize_crlf(b"a\r\nb\nc"), b"a\r\nb\r\nc".to_vec());
+    }
+
+    #[test]
+    fn recipient_email_validation_blocks_flag_injection_and_garbage() {
+        assert!(is_valid_recipient_email("alice@example.com"));
+        assert!(!is_valid_recipient_email("--output=/tmp/x@a.com"));
+        assert!(!is_valid_recipient_email("-v@a.com"));
+        assert!(!is_valid_recipient_email("alice @example.com"));
+        assert!(!is_valid_recipient_email("alice@example.com\n--foo"));
+        assert!(!is_valid_recipient_email("not-an-email"));
+    }
+
+    #[test]
+    fn mime_pgp_detection_respects_structure_and_ignores_quoted_armor() {
+        let quoted_normal_mail = concat!(
+            "From: a@example.com\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+            "Please check this example:\r\n",
+            "-----BEGIN PGP MESSAGE-----\r\n",
+            "fake\r\n",
+            "-----END PGP MESSAGE-----\r\n"
+        );
+        assert!(detect_mime_pgp_payload(quoted_normal_mail.as_bytes()).is_none());
+
+        let pure_inline = concat!(
+            "From: a@example.com\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+            "-----BEGIN PGP MESSAGE-----\r\ncipher\r\n-----END PGP MESSAGE-----\r\n"
+        );
+        assert!(detect_mime_pgp_payload(pure_inline.as_bytes()).is_some());
+
+        let pgp_mime = concat!(
+            "From: a@example.com\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=\"bnd\"\r\n\r\n",
+            "--bnd\r\n",
+            "Content-Type: application/pgp-encrypted\r\n\r\n",
+            "Version: 1\r\n",
+            "--bnd\r\n",
+            "Content-Type: application/octet-stream\r\n\r\n",
+            "-----BEGIN PGP MESSAGE-----\r\ncipher\r\n-----END PGP MESSAGE-----\r\n",
+            "--bnd--\r\n"
+        );
+        let detected = detect_mime_pgp_payload(pgp_mime.as_bytes()).expect("应识别 PGP/MIME");
+        assert!(String::from_utf8_lossy(&detected).contains("cipher"));
+    }
+
+    #[test]
+    fn unusable_keys_filtered_and_signed_body_preserves_trailing_crlf() {
+        let listing = "pub:e:2048:1:1111:1600000000::::::e:\n\
+                       fpr:::::::::AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA:\n\
+                       uid:e::::::::Expired <exp@example.com>:\n\
+                       pub:r:2048:1:2222:1600000000::::::e:\n\
+                       fpr:::::::::BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB:\n\
+                       uid:r::::::::Revoked <rev@example.com>:\n\
+                       pub:u:2048:1:3333:1600000000::::::D:\n\
+                       fpr:::::::::CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC:\n\
+                       uid:u::::::::Disabled <dis@example.com>:\n\
+                       pub:u:2048:1:4444:1600000000::::::e:\n\
+                       fpr:::::::::DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD:\n\
+                       uid:u::::::::Valid <ok@example.com>:\n";
+        let keys = parse_colon_key_listing(listing);
+        assert_eq!(keys.len(), 4);
+        assert!(!keys[0].is_usable());
+        assert!(!keys[1].is_usable());
+        assert!(!keys[2].is_usable());
+        assert!(keys[3].is_usable());
+        assert_eq!(
+            resolve_recipient_fingerprint("ok@example.com", &keys).as_deref(),
+            Some("DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD")
+        );
+        assert!(resolve_recipient_fingerprint("exp@example.com", &keys).is_none());
+
+        let entity_with_crlf = b"Content-Type: text/plain\r\n\r\nhi\r\n";
+        let signed = build_signed_body(
+            entity_with_crlf,
+            "-----BEGIN PGP SIGNATURE-----\nS\n-----END PGP SIGNATURE-----",
+            "bnd123",
+        );
+        assert!(signed.contains("hi\r\n\r\n--bnd123\r\n"), "{signed}");
+    }
+
+    #[test]
+    fn temp_gpg_file_drop_overwrites_and_removes_file() {
+        let dir = gpg_temp_dir().unwrap();
+        let path = dir.join(format!("wipe-test-{}.bin", random_hex(8).unwrap()));
+        {
+            use std::io::Write;
+            let (_guard, mut f) = TempGpgFile::create_new(path.clone()).unwrap();
+            f.write_all(b"top-secret-plaintext").unwrap();
+            f.flush().unwrap();
+            assert!(path.exists());
+        }
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn plan_outbound_filters_pgp_keys_by_sender_email() {
+        let mut prefs = crate::config::AppPreferences::default();
+        prefs.openpgp_outbound_policy = "auto".into();
+        prefs.pgp_keys.push(crate::config::PgpKeyEntry {
+            id: 1,
+            name: "Other".into(),
+            email: "other@example.com".into(),
+            fingerprint: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+            has_secret: true,
+            trusted: true,
+            sign_by_default: true,
+            encrypt_by_default: true,
+            created_at: String::new(),
+        });
+        let prep = plan_outbound(&prefs, "sender@example.com", &["bob@example.com".into()])
+            .expect("不同发件人开关不应触发本账号加密/签名");
+        assert!(prep.plan.is_none());
     }
 }

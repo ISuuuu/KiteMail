@@ -151,49 +151,64 @@ pub struct ParsedRequest {
 /// 解析一行 JSON Lines 请求。解析失败返回 [`McpReject`]（id 未知时调用方以
 /// `null` 回传）。
 pub fn parse_request_line(line: &str) -> Result<ParsedRequest, McpReject> {
-    let value: Value = serde_json::from_str(line)
-        .map_err(|_| McpReject::new(McpErrorCode::BadRequest, "请求不是合法的 JSON"))?;
-    let obj = value
-        .as_object()
-        .ok_or_else(|| McpReject::new(McpErrorCode::BadRequest, "请求必须是 JSON 对象"))?;
+    parse_request_line_with_id(line).map_err(|(_, reject)| reject)
+}
+
+fn parse_request_line_with_id(line: &str) -> Result<ParsedRequest, (Value, McpReject)> {
+    let value: Value = serde_json::from_str(line).map_err(|_| {
+        (
+            Value::Null,
+            McpReject::new(McpErrorCode::BadRequest, "请求不是合法的 JSON"),
+        )
+    })?;
+    let obj = value.as_object().ok_or_else(|| {
+        (
+            Value::Null,
+            McpReject::new(McpErrorCode::BadRequest, "请求必须是 JSON 对象"),
+        )
+    })?;
     let id = obj.get("id").cloned().unwrap_or(Value::Null);
-    let method_name = obj
-        .get("method")
-        .and_then(Value::as_str)
-        .ok_or_else(|| McpReject::new(McpErrorCode::BadRequest, "缺少 method 字符串字段"))?;
+    let with_id = |reject: McpReject| (id.clone(), reject);
+
+    let method_name = obj.get("method").and_then(Value::as_str).ok_or_else(|| {
+        with_id(McpReject::new(
+            McpErrorCode::BadRequest,
+            "缺少 method 字符串字段",
+        ))
+    })?;
     let params = match obj.get("params") {
         None | Some(Value::Null) => json!({}),
         Some(v @ Value::Object(_)) => v.clone(),
         Some(_) => {
-            return Err(McpReject::new(
+            return Err(with_id(McpReject::new(
                 McpErrorCode::BadRequest,
                 "params 必须是 JSON 对象",
-            ))
+            )));
         }
     };
 
     let method = match method_name {
         "list_inbox" => McpMethod::ListInbox {
-            account_id: parse_optional_account_id(&params)?,
-            offset: parse_offset(&params)?,
-            limit: parse_limit(&params)?,
+            account_id: parse_optional_account_id(&params).map_err(&with_id)?,
+            offset: parse_offset(&params).map_err(&with_id)?,
+            limit: parse_limit(&params).map_err(&with_id)?,
         },
         "search_mail" => {
             let query = params
                 .get("query")
                 .and_then(Value::as_str)
                 .ok_or_else(|| {
-                    McpReject::new(
+                    with_id(McpReject::new(
                         McpErrorCode::BadRequest,
                         "search_mail 需要 query 字符串参数",
-                    )
+                    ))
                 })?
                 .to_string();
             McpMethod::SearchMail {
                 query,
-                account_id: parse_optional_account_id(&params)?,
-                offset: parse_offset(&params)?,
-                limit: parse_limit(&params)?,
+                account_id: parse_optional_account_id(&params).map_err(&with_id)?,
+                offset: parse_offset(&params).map_err(&with_id)?,
+                limit: parse_limit(&params).map_err(&with_id)?,
             }
         }
         "get_message" => {
@@ -201,16 +216,16 @@ pub fn parse_request_line(line: &str) -> Result<ParsedRequest, McpReject> {
                 .get("message_id")
                 .and_then(Value::as_u64)
                 .ok_or_else(|| {
-                    McpReject::new(
+                    with_id(McpReject::new(
                         McpErrorCode::BadRequest,
                         "get_message 需要 message_id 数字参数",
-                    )
+                    ))
                 })?;
             if raw == 0 || raw > u32::MAX as u64 {
-                return Err(McpReject::new(
+                return Err(with_id(McpReject::new(
                     McpErrorCode::BadRequest,
                     "message_id 超出有效范围",
-                ));
+                )));
             }
             McpMethod::GetMessage {
                 message_id: raw as u32,
@@ -219,10 +234,10 @@ pub fn parse_request_line(line: &str) -> Result<ParsedRequest, McpReject> {
         "create_draft" | "edit_draft" => McpMethod::CreateDraft,
         "set_message_flags" => McpMethod::SetMessageFlags,
         _ => {
-            return Err(McpReject::new(
+            return Err(with_id(McpReject::new(
                 McpErrorCode::UnknownMethod,
                 format!("未知方法：{method_name}"),
-            ))
+            )));
         }
     };
     Ok(ParsedRequest { id, method })
@@ -350,7 +365,18 @@ fn check_account_scope(account_id: Option<u32>, enabled: &[u32]) -> Result<(), M
 // 管道路径归一化与启动错误分类（纯函数）
 // ---------------------------------------------------------------------------
 
-/// 归一化用户输入的管道路径：空白取默认；缺 `\\.\pipe\` 前缀时自动补上。
+fn is_valid_pipe_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// 归一化用户输入的管道路径：空白或含非法字符取默认；缺 `\\.\pipe\` 前缀时自动补上。
+/// 管道名仅允许 `[A-Za-z0-9._-]`。
 pub fn normalize_pipe_path(input: &str) -> String {
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -358,13 +384,13 @@ pub fn normalize_pipe_path(input: &str) -> String {
     }
     if trimmed.to_ascii_lowercase().starts_with(r"\\.\pipe\") {
         let name = &trimmed[r"\\.\pipe\".len()..];
-        if name.trim().is_empty() {
+        if !is_valid_pipe_name(name) {
             return DEFAULT_PIPE_PATH.to_string();
         }
         return trimmed.to_string();
     }
-    let name = trimmed.trim_matches(['\\', '/']).replace('/', "\\");
-    if name.is_empty() {
+    let name = trimmed.trim_matches(['\\', '/']);
+    if !is_valid_pipe_name(name) {
         DEFAULT_PIPE_PATH.to_string()
     } else {
         format!(r"\\.\pipe\{name}")
@@ -434,7 +460,7 @@ impl McpServerHandle {
         locked: bool,
     ) -> Result<std::sync::Arc<Self>, String> {
         #[cfg(windows)]
-        let first = win_pipe::PipeInstance::create(&pipe_path)
+        let first = win_pipe::PipeInstance::create(&pipe_path, true)
             .map_err(|code| pipe_start_error_message(code, &pipe_path))?;
         #[cfg(not(windows))]
         let _ = pipe_path;
@@ -558,6 +584,15 @@ fn accept_loop(shared: SharedArc, stop: StopArc, first: win_pipe::PipeInstance) 
         if stop.load(std::sync::atomic::Ordering::SeqCst) {
             break;
         }
+        while lock_shared(&shared).active_connections >= MAX_ACTIVE_CONNECTIONS {
+            if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if stop.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
         if !recreate_next(&shared, &stop, &mut pending) {
             break;
         }
@@ -576,7 +611,7 @@ fn recreate_next(
         return false;
     }
     let path = lock_shared(shared).path.clone();
-    match win_pipe::PipeInstance::create(&path) {
+    match win_pipe::PipeInstance::create(&path, false) {
         Ok(instance) => {
             *pending = Some(instance);
             true
@@ -612,34 +647,46 @@ impl Drop for ConnGuard {
     }
 }
 
+fn oversized_line_response() -> String {
+    error_response(
+        Value::Null,
+        &McpReject::new(McpErrorCode::BadRequest, "单行请求超过最大长度限制"),
+    )
+}
+
 fn serve_connection(pipe: win_pipe::PipeInstance, shared: SharedArc) {
     let _guard = ConnGuard::new(&shared);
-    let mut reader = BufReader::new(&pipe.server);
-    loop {
-        let mut buf = Vec::new();
-        let mut taken = reader.by_ref().take(MAX_LINE_BYTES);
-        let n = match taken.read_until(b'\n', &mut buf) {
-            Ok(n) => n,
-            Err(_) => break,
-        };
-        if n == 0 {
-            break;
-        }
-        let line = String::from_utf8_lossy(&buf);
-        let line = line.trim_end_matches(['\n', '\r']);
-        if line.trim().is_empty() {
-            continue;
-        }
-        let oversized = n as u64 >= MAX_LINE_BYTES && !buf.ends_with(b"\n");
-        let response = handle_line(line, &shared);
-        if writeln_response(&pipe.server, &response).is_err() {
-            break;
-        }
-        if oversized {
-            break;
+    {
+        let mut reader = BufReader::new(&pipe.server);
+        loop {
+            let mut buf = Vec::new();
+            let mut taken = reader.by_ref().take(MAX_LINE_BYTES);
+            let n = match taken.read_until(b'\n', &mut buf) {
+                Ok(n) => n,
+                Err(_) => break,
+            };
+            if n == 0 {
+                break;
+            }
+            let oversized = n as u64 >= MAX_LINE_BYTES && !buf.ends_with(b"\n");
+            if oversized {
+                let _ = writeln_response(&pipe.server, &oversized_line_response());
+                break;
+            }
+            let line = String::from_utf8_lossy(&buf);
+            let line = line.trim_end_matches(['\n', '\r']);
+            if line.trim().is_empty() {
+                continue;
+            }
+            let response = handle_line(line, &shared);
+            if writeln_response(&pipe.server, &response).is_err() {
+                break;
+            }
         }
     }
     pipe.disconnect();
+    // 先释放内核管道句柄，再让 `_guard` 递减活跃连接数，避免 `recreate_next` 竞态撞上限。
+    drop(pipe);
 }
 
 fn writeln_response(mut file: &std::fs::File, body: &str) -> std::io::Result<()> {
@@ -649,9 +696,9 @@ fn writeln_response(mut file: &std::fs::File, body: &str) -> std::io::Result<()>
 
 /// 一行请求的完整处理：解析 → 现场授权 → 执行 → 组装响应。
 fn handle_line(line: &str, shared: &SharedArc) -> String {
-    let (id, method) = match parse_request_line(line) {
+    let (id, method) = match parse_request_line_with_id(line) {
         Ok(parsed) => (parsed.id, parsed.method),
-        Err(reject) => return error_response(Value::Null, &reject),
+        Err((id, reject)) => return error_response(id, &reject),
     };
     let (state, caps, data_dir) = {
         let inner = lock_shared(shared);
@@ -676,7 +723,7 @@ fn handle_line(line: &str, shared: &SharedArc) -> String {
     }
     match execute(&method, &data_dir, &enabled_account_ids) {
         Ok(result) => json!({"id": id, "ok": true, "result": result}).to_string(),
-        Err(message) => error_response(id, &McpReject::new(McpErrorCode::Internal, message)),
+        Err(reject) => error_response(id, &reject),
     }
 }
 
@@ -693,9 +740,9 @@ fn error_response(id: Value, reject: &McpReject) -> String {
 // 执行：复用 MailRequest 处理路径所用的同一批缓存查询
 // ---------------------------------------------------------------------------
 
-fn open_store(data_dir: &std::path::Path) -> Result<CacheStore, String> {
+fn open_store(data_dir: &std::path::Path) -> Result<CacheStore, McpReject> {
     CacheStore::open_for_data_dir_read_only(data_dir)
-        .map_err(|e| format!("打开本地邮件缓存失败：{e}"))
+        .map_err(|_| McpReject::new(McpErrorCode::Internal, "无法访问本地邮件缓存"))
 }
 
 fn page_to_json(page: MailPage) -> Value {
@@ -710,8 +757,9 @@ fn execute(
     method: &McpMethod,
     data_dir: &std::path::Path,
     enabled_account_ids: &[u32],
-) -> Result<Value, String> {
+) -> Result<Value, McpReject> {
     let store = open_store(data_dir)?;
+    let internal_err = |_| McpReject::new(McpErrorCode::Internal, "查询本地邮件缓存失败");
     match method {
         McpMethod::ListInbox {
             account_id,
@@ -728,14 +776,16 @@ fn execute(
                 Some(id) => vec![*id],
                 None => unified,
             };
-            let page = store.list_unified_inbox_for_accounts(
-                &ids,
-                "",
-                QuickFilterSet::default(),
-                MessageSort::default(),
-                *offset,
-                *limit,
-            )?;
+            let page = store
+                .list_unified_inbox_for_accounts(
+                    &ids,
+                    "",
+                    QuickFilterSet::default(),
+                    MessageSort::default(),
+                    *offset,
+                    *limit,
+                )
+                .map_err(internal_err)?;
             Ok(page_to_json(page))
         }
         McpMethod::SearchMail {
@@ -748,33 +798,41 @@ fn execute(
                 Some(id) => vec![*id],
                 None => enabled_account_ids.to_vec(),
             };
-            let page = store.search_all_folders(
-                &ids,
-                query,
-                QuickFilterSet::default(),
-                MessageSort::default(),
-                *offset,
-                *limit,
-            )?;
+            let page = store
+                .search_all_folders(
+                    &ids,
+                    query,
+                    QuickFilterSet::default(),
+                    MessageSort::default(),
+                    *offset,
+                    *limit,
+                )
+                .map_err(internal_err)?;
             Ok(page_to_json(page))
         }
         McpMethod::GetMessage { message_id } => {
             // newest_first 与阅读器默认线程排序一致。
-            match store.get_message_detail_ordered(*message_id, true)? {
+            match store
+                .get_message_detail_ordered(*message_id, true)
+                .map_err(internal_err)?
+            {
                 Some((detail, _uid, body_loaded)) => {
                     if !enabled_account_ids.contains(&detail.account_id) {
-                        return Err(format!(
-                            "邮件所属账号 {} 不在已启用账号范围内",
-                            detail.account_id
+                        return Err(McpReject::new(
+                            McpErrorCode::AccountOutOfScope,
+                            "该邮件所属账号不在已启用账号范围内",
                         ));
                     }
                     Ok(json!({"message": detail, "body_loaded": body_loaded}))
                 }
-                None => Err("未找到该邮件".to_string()),
+                None => Err(McpReject::new(McpErrorCode::BadRequest, "未找到该邮件")),
             }
         }
         // 授权阶段已拒绝，此处仅作穷尽匹配兜底。
-        McpMethod::CreateDraft | McpMethod::SetMessageFlags => Err("该能力暂未开放".to_string()),
+        McpMethod::CreateDraft | McpMethod::SetMessageFlags => Err(McpReject::new(
+            McpErrorCode::NotImplemented,
+            "该能力暂未开放",
+        )),
     }
 }
 
@@ -789,15 +847,25 @@ mod win_pipe {
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_PIPE_CONNECTED, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE,
     };
+    use windows_sys::Win32::Security::{
+        AddAccessAllowedAce, GetLengthSid, GetTokenInformation, InitializeAcl,
+        InitializeSecurityDescriptor, SetSecurityDescriptorDacl, SetSecurityDescriptorOwner,
+        TokenUser, ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, PSECURITY_DESCRIPTOR,
+        SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, TOKEN_USER,
+    };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+        CreateFileW, FILE_ALL_ACCESS, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
     };
     use windows_sys::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
-        PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
 
     const BUFFER_BYTES: u32 = 64 * 1024;
+    const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
+    /// Windows 8+ `GetCurrentProcessToken()` 伪句柄常量。
+    const CURRENT_PROCESS_TOKEN: HANDLE = (-4isize) as HANDLE;
 
     /// 一个管道服务实例（一次 accept 的服务端句柄）。
     pub(super) struct PipeInstance {
@@ -805,19 +873,89 @@ mod win_pipe {
     }
 
     impl PipeInstance {
-        /// 以当前用户令牌的默认安全描述符创建实例（仅当前用户可连接）。
-        pub(super) fn create(path: &str) -> Result<Self, u32> {
+        /// 使用显式仅限当前用户读写的 DACL 创建命名管道实例，并拒绝远程客户端连接。
+        pub(super) fn create(path: &str, first_instance: bool) -> Result<Self, u32> {
+            let Some(name) = path.strip_prefix(r"\\.\pipe\").or_else(|| {
+                path.to_ascii_lowercase()
+                    .starts_with(r"\\.\pipe\")
+                    .then(|| &path[r"\\.\pipe\".len()..])
+            }) else {
+                return Err(87);
+            };
+            if !super::is_valid_pipe_name(name) {
+                return Err(87);
+            }
+
+            let mut needed: u32 = 0;
+            unsafe {
+                GetTokenInformation(
+                    CURRENT_PROCESS_TOKEN,
+                    TokenUser,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut needed,
+                );
+            }
+            let mut token_buf = vec![0u8; (needed as usize).max(128)];
+            let ok = unsafe {
+                GetTokenInformation(
+                    CURRENT_PROCESS_TOKEN,
+                    TokenUser,
+                    token_buf.as_mut_ptr().cast(),
+                    token_buf.len() as u32,
+                    &mut needed,
+                )
+            };
+            if ok == 0 {
+                return Err(unsafe { GetLastError() });
+            }
+            let user_sid = unsafe { (*(token_buf.as_ptr() as *const TOKEN_USER)).User.Sid };
+            let sid_len = unsafe { GetLengthSid(user_sid) } as usize;
+            if sid_len == 0 {
+                return Err(unsafe { GetLastError() });
+            }
+
+            let acl_bytes = std::mem::size_of::<ACL>() + std::mem::size_of::<ACCESS_ALLOWED_ACE>()
+                - std::mem::size_of::<u32>()
+                + sid_len;
+            let mut acl_buf = vec![0u32; acl_bytes.div_ceil(4)];
+            let acl_ptr = acl_buf.as_mut_ptr() as *mut ACL;
+            let mut sd: SECURITY_DESCRIPTOR = unsafe { std::mem::zeroed() };
+            let sd_ptr: PSECURITY_DESCRIPTOR = (&mut sd as *mut SECURITY_DESCRIPTOR).cast();
+
+            let acl_ok = unsafe {
+                InitializeAcl(acl_ptr, (acl_buf.len() * 4) as u32, ACL_REVISION) != 0
+                    && AddAccessAllowedAce(acl_ptr, ACL_REVISION, FILE_ALL_ACCESS, user_sid) != 0
+                    && InitializeSecurityDescriptor(sd_ptr, SECURITY_DESCRIPTOR_REVISION) != 0
+                    && SetSecurityDescriptorOwner(sd_ptr, user_sid, 0) != 0
+                    && SetSecurityDescriptorDacl(sd_ptr, 1, acl_ptr, 0) != 0
+            };
+            if !acl_ok {
+                return Err(unsafe { GetLastError() });
+            }
+
+            let sa = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: sd_ptr,
+                bInheritHandle: 0,
+            };
+
+            let open_mode = if first_instance {
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE
+            } else {
+                PIPE_ACCESS_DUPLEX
+            };
             let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
             let handle = unsafe {
                 CreateNamedPipeW(
                     wide.as_ptr(),
-                    PIPE_ACCESS_DUPLEX,
-                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                    PIPE_UNLIMITED_INSTANCES,
+                    open_mode,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                    super::MAX_ACTIVE_CONNECTIONS,
                     BUFFER_BYTES,
                     BUFFER_BYTES,
                     0,
-                    std::ptr::null(),
+                    &sa,
                 )
             };
             if handle == INVALID_HANDLE_VALUE {
@@ -1077,6 +1215,129 @@ mod tests {
         );
         assert_eq!(normalize_pipe_path(r"\\.\pipe\"), DEFAULT_PIPE_PATH);
         assert_eq!(normalize_pipe_path(r"\\.\PIPE\custom"), r"\\.\PIPE\custom");
+        assert_eq!(normalize_pipe_path(r"..\escape"), DEFAULT_PIPE_PATH);
+        assert_eq!(normalize_pipe_path(r"\\.\pipe\bad/name"), DEFAULT_PIPE_PATH);
+        assert_eq!(normalize_pipe_path(r"\\.\pipe\bad name"), DEFAULT_PIPE_PATH);
+    }
+
+    #[test]
+    fn handle_line_preserves_request_id_on_parse_errors_and_sanitizes_internal_errors() {
+        let dir = std::env::temp_dir().join(format!("kitemail-mcp-err-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let shared = std::sync::Arc::new(Mutex::new(SharedInner {
+            enabled: true,
+            locked: false,
+            caps: caps(true, true),
+            path: DEFAULT_PIPE_PATH.to_string(),
+            data_dir: dir.clone(),
+            listening: true,
+            active_connections: 0,
+            last_error: None,
+        }));
+
+        let resp_unknown: Value = serde_json::from_str(&handle_line(
+            r#"{"id": 99, "method": "send_email"}"#,
+            &shared,
+        ))
+        .unwrap();
+        assert_eq!(resp_unknown["id"], json!(99));
+        assert_eq!(resp_unknown["error"]["code"], json!("unknown_method"));
+
+        let resp_bad_params: Value = serde_json::from_str(&handle_line(
+            r#"{"id": "req-2", "method": "list_inbox", "params": [1]}"#,
+            &shared,
+        ))
+        .unwrap();
+        assert_eq!(resp_bad_params["id"], json!("req-2"));
+        assert_eq!(resp_bad_params["error"]["code"], json!("bad_request"));
+
+        // 缓存库不存在时，internal_error 不应泄露磁盘路径或 SQLite 细节。
+        let resp_internal: Value = serde_json::from_str(&handle_line(
+            r#"{"id": 7, "method": "list_inbox"}"#,
+            &shared,
+        ))
+        .unwrap();
+        assert_eq!(resp_internal["id"], json!(7));
+        assert_eq!(resp_internal["error"]["code"], json!("internal_error"));
+        let msg = resp_internal["error"]["message"].as_str().unwrap();
+        assert!(!msg.contains(&dir.to_string_lossy().to_string()), "{msg}");
+
+        let oversized: Value = serde_json::from_str(&oversized_line_response()).unwrap();
+        assert_eq!(oversized["id"], Value::Null);
+        assert_eq!(oversized["error"]["code"], json!("bad_request"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn get_message_out_of_scope_returns_account_out_of_scope_without_leaking_id() {
+        let dir = std::env::temp_dir().join(format!("kitemail-mcp-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = crate::cache::CacheStore::open_for_data_dir(&dir).unwrap();
+        let folders = store
+            .sync_folders(
+                77,
+                &[crate::cache::RemoteFolder {
+                    name: "收件箱".into(),
+                    path: "INBOX".into(),
+                    unread_count: 1,
+                    total_count: 1,
+                }],
+            )
+            .unwrap();
+        let folder_id = folders[0].id;
+        store
+            .commit_folder_headers(
+                77,
+                folder_id,
+                1,
+                &[crate::cache::CachedHeaderInput {
+                    uid: 1,
+                    message_id: "<1@example.com>".into(),
+                    in_reply_to: String::new(),
+                    references_header: String::new(),
+                    sender: "Alice <alice@example.com>".into(),
+                    recipients: "Bob <bob@example.com>".into(),
+                    cc: String::new(),
+                    subject: "secret".into(),
+                    preview: "preview".into(),
+                    date_ts: 1700000000,
+                    date_display: "2023-11-14".into(),
+                    unread: false,
+                    flagged: false,
+                    has_attachment: false,
+                }],
+                None,
+            )
+            .unwrap();
+        let page = store.list_messages_page(folder_id, "", 0, 10).unwrap();
+        let msg_id = page.items[0].id;
+        drop(store);
+
+        let err = execute(&McpMethod::GetMessage { message_id: msg_id }, &dir, &[1])
+            .expect_err("未启用账号的邮件应拒绝");
+        assert_eq!(err.code, McpErrorCode::AccountOutOfScope);
+        assert!(
+            !err.message.contains("77"),
+            "不应泄露禁用账号 ID: {}",
+            err.message
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn first_pipe_instance_blocks_duplicate_squatting() {
+        let path = format!(r"\\.\pipe\kitemail-mcp-first-{}", std::process::id());
+        let first = win_pipe::PipeInstance::create(&path, true).expect("首个实例应成功");
+        let err = win_pipe::PipeInstance::create(&path, true)
+            .err()
+            .expect("重复创建首实例应被拒绝");
+        assert_eq!(err, 5); // ERROR_ACCESS_DENIED
+        drop(first);
     }
 
     #[test]

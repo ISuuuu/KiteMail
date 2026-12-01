@@ -144,7 +144,7 @@ pub fn decide(
         return Decision::Blocked(BlockReason::NoText);
     }
     let endpoint = normalize_endpoint(endpoint);
-    if endpoint.is_empty() {
+    if endpoint.is_empty() || !is_valid_http_endpoint(&endpoint) {
         return Decision::Blocked(BlockReason::NoEndpoint);
     }
     let _ = has_api_key;
@@ -167,6 +167,14 @@ pub fn normalize_endpoint(url: &str) -> String {
         base.truncate(base.len() - "/translate".len());
     }
     base.trim_end_matches('/').to_string()
+}
+
+/// 校验翻译服务端点是否为合法的 `http://` 或 `https://` URL。
+pub fn is_valid_http_endpoint(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url.trim()) else {
+        return false;
+    };
+    matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some()
 }
 
 /// `"system"` / 空 → 简体中文（应用界面默认语言）；其余语言代码原样交回。
@@ -310,9 +318,13 @@ impl TranslationEngine for LibreTranslateEngine {
         api_key: Option<&str>,
     ) -> Result<String, TranslateFailure> {
         let url = libretranslate_url(&plan.endpoint);
+        if !is_valid_http_endpoint(&url) {
+            return Err(TranslateFailure::BadRequest);
+        }
         let body = build_request_body(text, "auto", &plan.target, api_key);
         let agent = ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
+            .redirects(0)
             .build();
         let response = agent
             .post(&url)
@@ -578,5 +590,28 @@ mod tests {
     #[test]
     fn test_sentence_is_non_empty() {
         assert!(!TEST_SENTENCE.trim().is_empty());
+    }
+
+    #[test]
+    fn endpoint_validation_only_allows_http_and_https() {
+        assert!(is_valid_http_endpoint("http://127.0.0.1:5000"));
+        assert!(is_valid_http_endpoint("https://lt.example.com/translate"));
+        assert!(!is_valid_http_endpoint("file:///etc/passwd"));
+        assert!(!is_valid_http_endpoint("javascript:alert(1)"));
+        assert!(!is_valid_http_endpoint("ftp://example.com"));
+        assert!(!is_valid_http_endpoint("not-a-url"));
+        assert_eq!(
+            decide(
+                "libretranslate",
+                "file:///etc/passwd",
+                "zh-CN",
+                false,
+                true,
+                true,
+                Surface::Reader,
+                "hello",
+            ),
+            Decision::Blocked(BlockReason::NoEndpoint)
+        );
     }
 }

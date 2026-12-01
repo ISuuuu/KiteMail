@@ -16,7 +16,7 @@
 //! 只支持 vCard 的 FN / N / EMAIL / TEL 最小子集；quoted-printable 编码的
 //! 属性值保守跳过。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -67,6 +67,33 @@ pub struct CardDavSyncOutcome {
 /// 规范化 CardDAV 服务地址：去首尾空白与结尾斜杠（保留用户给出的完整路径）。
 pub fn normalize_server_url(url: &str) -> String {
     url.trim().trim_end_matches('/').to_string()
+}
+
+/// 校验并解析 CardDAV 服务地址：仅允许 `http://` 与 `https://` 且必须包含有效主机名。
+pub fn validate_server_url(raw: &str) -> Result<(String, url::Url), String> {
+    let base = normalize_server_url(raw);
+    if base.is_empty() {
+        return Err("请先填写有效的 CardDAV 服务器地址".to_string());
+    }
+    let parsed = url::Url::parse(&base)
+        .map_err(|_| "请先填写有效的 CardDAV 服务器地址（需为 http:// 或 https://）".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err("CardDAV 服务器地址仅支持 http:// 或 https:// 协议".to_string());
+    }
+    Ok((base, parsed))
+}
+
+/// 严格同源校验（相同 scheme + host + 有效端口），防止跨源重定向与 `https -> http` 降级泄露 Basic Auth。
+pub fn ensure_same_origin(base: &url::Url, target: &str) -> Result<String, String> {
+    let parsed =
+        url::Url::parse(target).map_err(|_| "CardDAV 返回的跳转地址格式无效".to_string())?;
+    let same = parsed.scheme().eq_ignore_ascii_case(base.scheme())
+        && parsed.host() == base.host()
+        && parsed.port_or_known_default() == base.port_or_known_default();
+    if !same {
+        return Err("已拦截跨源或协议降级的 CardDAV 目标地址".to_string());
+    }
+    Ok(target.to_string())
 }
 
 /// 用基准 URL 解析多状态应答里的相对 `href`，解析失败时回退字符串拼接。
@@ -298,6 +325,7 @@ pub fn display_name_from_n(n: &str) -> String {
 fn http_agent(timeout_secs: u64) -> ureq::Agent {
     ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(timeout_secs))
+        .redirects(0)
         .build()
 }
 
@@ -339,10 +367,7 @@ fn dav_request(
 /// 验证凭据：`PROPFIND` `Depth: 0` 请求 `current-user-principal`，
 /// 能拿到多状态应答（含 principal href）即视为鉴权通过。
 pub fn verify_credentials(server_url: &str, username: &str, password: &str) -> Result<(), String> {
-    let base = normalize_server_url(server_url);
-    if base.is_empty() || !base.starts_with("http") {
-        return Err("请先填写有效的 CardDAV 服务器地址".to_string());
-    }
+    let (base, _) = validate_server_url(server_url)?;
     let body = dav_request(
         &http_agent(PROBE_TIMEOUT_SECS),
         "PROPFIND",
@@ -360,6 +385,14 @@ pub fn verify_credentials(server_url: &str, username: &str, password: &str) -> R
     Ok(())
 }
 
+/// 从 `current-user-principal` 块内部提取 `<href>`，避免误取多状态应答顶层的 `<href>`。
+fn extract_principal_href(xml: &str) -> Option<String> {
+    let block = find_elements(xml, "current-user-principal")
+        .into_iter()
+        .next()?;
+    first_inner(&block, "href")
+}
+
 /// 发现地址簿：优先走 principal → `addressbook-home-set` → `Depth: 1` 枚举；
 /// 服务器直接给出地址簿 URL 时回退对服务地址本身做 `Depth: 1` 枚举。
 /// 返回 `(地址簿 URL, 显示名)` 列表。
@@ -368,7 +401,7 @@ pub fn discover_addressbooks(
     username: &str,
     password: &str,
 ) -> Result<Vec<(String, String)>, String> {
-    let base = normalize_server_url(server_url);
+    let (base, base_url) = validate_server_url(server_url)?;
     let authz = basic_auth_header(username, password);
     let agent = http_agent(PROBE_TIMEOUT_SECS);
 
@@ -382,24 +415,29 @@ pub fn discover_addressbooks(
         r#"<?xml version="1.0" encoding="utf-8"?>
 <d:propfind xmlns:d="DAV:"><d:prop><d:current-user-principal/></d:prop></d:propfind>"#,
     )?;
-    if let Some(principal_href) = first_inner(&principal_body, "href") {
-        let principal_url = resolve_href(&base, &principal_href);
-        if let Ok(home_body) = dav_request(
-            &agent,
-            "PROPFIND",
-            &principal_url,
-            &authz,
-            "0",
-            r#"<?xml version="1.0" encoding="utf-8"?>
+    if let Some(principal_href) = extract_principal_href(&principal_body) {
+        let resolved_principal = resolve_href(&base, &principal_href);
+        if let Ok(principal_url) = ensure_same_origin(&base_url, &resolved_principal) {
+            if let Ok(home_body) = dav_request(
+                &agent,
+                "PROPFIND",
+                &principal_url,
+                &authz,
+                "0",
+                r#"<?xml version="1.0" encoding="utf-8"?>
 <d:propfind xmlns:d="DAV:" xmlns:card="urn:ietf:params:xml:ns:carddav">
   <d:prop><card:addressbook-home-set/></d:prop>
 </d:propfind>"#,
-        ) {
-            for href in find_elements(&home_body, "addressbook-home-set")
-                .iter()
-                .filter_map(|block| first_inner(block, "href"))
-            {
-                candidates.push(resolve_href(&base, &href));
+            ) {
+                for href in find_elements(&home_body, "addressbook-home-set")
+                    .iter()
+                    .filter_map(|block| first_inner(block, "href"))
+                {
+                    let resolved_home = resolve_href(&base, &href);
+                    if let Ok(home_url) = ensure_same_origin(&base_url, &resolved_home) {
+                        candidates.push(home_url);
+                    }
+                }
             }
         }
     }
@@ -426,8 +464,12 @@ pub fn discover_addressbooks(
                 Some(href) => href,
                 None => continue,
             };
+            let resolved_book = resolve_href(candidate, &href);
+            let Ok(book_url) = ensure_same_origin(&base_url, &resolved_book) else {
+                continue;
+            };
             let name = first_inner(&block, "displayname").unwrap_or_default();
-            books.push((resolve_href(candidate, &href), name));
+            books.push((book_url, name));
         }
         if !books.is_empty() {
             return Ok(books);
@@ -436,23 +478,34 @@ pub fn discover_addressbooks(
     Ok(Vec::new())
 }
 
+const ADDRESSBOOK_QUERY_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<c:addressbook-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav">
+  <d:prop>
+    <d:getetag/>
+    <c:address-data>
+      <c:prop name="FN"/>
+      <c:prop name="N"/>
+      <c:prop name="EMAIL"/>
+      <c:prop name="TEL"/>
+    </c:address-data>
+  </d:prop>
+</c:addressbook-query>"#;
+
 /// 用 `addressbook-query` REPORT 拉取地址簿全量 vCard，返回 `(资源 UID, vCard 文本)`。
 pub fn fetch_vcards(
     addressbook_url: &str,
     username: &str,
     password: &str,
 ) -> Result<Vec<(String, String)>, String> {
+    let (validated_url, _) = validate_server_url(addressbook_url)?;
     let authz = basic_auth_header(username, password);
     let body = dav_request(
         &http_agent(FETCH_TIMEOUT_SECS),
         "REPORT",
-        addressbook_url,
+        &validated_url,
         &authz,
         "1",
-        r#"<?xml version="1.0" encoding="utf-8"?>
-<c:addressbook-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav">
-  <d:prop><d:getetag/><c:address-data/></d:prop>
-</c:addressbook-query>"#,
+        ADDRESSBOOK_QUERY_BODY,
     )?;
     let mut out = Vec::new();
     for block in find_elements(&body, "response") {
@@ -478,7 +531,9 @@ pub fn fetch_vcards(
 /// 成功返回发现的地址簿数量。
 pub fn test_connection(source: &ContactSourceEntry) -> Result<usize, String> {
     let src = CardDavSource::from_entry(source);
-    let password = crate::secrets::load_carddav_secret(src.id)?.unwrap_or_default();
+    let password =
+        crate::secrets::load_carddav_secret_bound(src.id, &src.server_url, &src.username)?
+            .unwrap_or_default();
     verify_credentials(&src.server_url, &src.username, &password)?;
     let books = discover_addressbooks(&src.server_url, &src.username, &password)?;
     Ok(books.len())
@@ -489,12 +544,14 @@ fn fetch_remote_rows(
     source: &CardDavSource,
     password: &str,
 ) -> Result<Vec<RemoteContactRow>, String> {
+    let (_, base_url) = validate_server_url(&source.server_url)?;
     verify_credentials(&source.server_url, &source.username, password)?;
     let books = discover_addressbooks(&source.server_url, &source.username, password)?;
     let Some((book_url, _)) = books.first() else {
         return Err("服务器上未发现可用的地址簿".to_string());
     };
-    let vcards = fetch_vcards(book_url, &source.username, password)?;
+    let book_url = ensure_same_origin(&base_url, book_url)?;
+    let vcards = fetch_vcards(&book_url, &source.username, password)?;
     let mut rows = Vec::new();
     for (uid, text) in vcards {
         let Some(card) = parse_vcard(&text) else {
@@ -519,7 +576,9 @@ pub fn sync_source_in_data_dir(
     data_dir: &Path,
 ) -> Result<String, String> {
     let src = CardDavSource::from_entry(source);
-    let password = crate::secrets::load_carddav_secret(src.id)?.unwrap_or_default();
+    let password =
+        crate::secrets::load_carddav_secret_bound(src.id, &src.server_url, &src.username)?
+            .unwrap_or_default();
     let mut cache = CacheStore::open_for_data_dir(data_dir)?;
     let rows = fetch_remote_rows(&src, &password)?;
     let stored = cache.replace_remote_contacts(src.id, &rows)?;
@@ -538,11 +597,47 @@ pub fn delete_source_local_cache(source_id: u32, data_dir: &Path) -> Result<(), 
     cache.delete_remote_contacts_for_source(source_id)
 }
 
-/// 自动同步冷却状态：来源 ID → 最近一次自动尝试（时间，是否成功）。
-fn auto_attempt_log() -> &'static std::sync::Mutex<HashMap<u32, (Instant, bool)>> {
-    static LOG: std::sync::OnceLock<std::sync::Mutex<HashMap<u32, (Instant, bool)>>> =
+#[derive(Default)]
+struct AutoSyncCoordinator {
+    last_attempt: HashMap<u32, (Instant, bool)>,
+    in_flight: HashSet<u32>,
+}
+
+/// 自动同步冷却与并发占位状态：来源 ID → 最近尝试 + 进行中集合。
+fn auto_coordinator() -> &'static std::sync::Mutex<AutoSyncCoordinator> {
+    static COORD: std::sync::OnceLock<std::sync::Mutex<AutoSyncCoordinator>> =
         std::sync::OnceLock::new();
-    LOG.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+    COORD.get_or_init(|| std::sync::Mutex::new(AutoSyncCoordinator::default()))
+}
+
+struct InFlightSourceGuard {
+    source_id: u32,
+}
+
+impl Drop for InFlightSourceGuard {
+    fn drop(&mut self) {
+        if let Ok(mut coord) = auto_coordinator().lock() {
+            coord.in_flight.remove(&self.source_id);
+        }
+    }
+}
+
+fn try_claim_auto_sync(source_id: u32, now: Instant) -> Option<InFlightSourceGuard> {
+    let mut coord = auto_coordinator().lock().ok()?;
+    if coord.in_flight.contains(&source_id) {
+        return None;
+    }
+    let last = coord.last_attempt.get(&source_id).copied();
+    if !auto_sync_due(
+        last,
+        now,
+        Duration::from_secs(AUTO_SUCCESS_COOLDOWN_SECS),
+        Duration::from_secs(AUTO_FAILURE_COOLDOWN_SECS),
+    ) {
+        return None;
+    }
+    coord.in_flight.insert(source_id);
+    Some(InFlightSourceGuard { source_id })
 }
 
 /// 冷却判定（纯函数，可单测）：上次成功后 30 分钟内、上次失败后 5 分钟内
@@ -567,7 +662,7 @@ pub fn auto_sync_due(
 }
 
 /// worker 侧自动同步全部启用的 CardDAV 来源：在账号同步成功后调用，
-/// 带冷却期；每个来源的结果经 `notify` 回报（中文状态行）。
+/// 带冷却期与并发占位；每个来源的结果经 `notify` 回报（中文状态行）。
 pub fn sync_enabled_sources_auto(
     sources: &[ContactSourceEntry],
     data_dir: &Path,
@@ -585,22 +680,14 @@ pub fn sync_enabled_sources_auto(
         }
     };
     for source in enabled {
-        let now = Instant::now();
-        let last = auto_attempt_log()
-            .lock()
-            .ok()
-            .and_then(|log| log.get(&source.id).copied());
-        if !auto_sync_due(
-            last,
-            now,
-            Duration::from_secs(AUTO_SUCCESS_COOLDOWN_SECS),
-            Duration::from_secs(AUTO_FAILURE_COOLDOWN_SECS),
-        ) {
+        let Some(_in_flight) = try_claim_auto_sync(source.id, Instant::now()) else {
             continue;
-        }
+        };
         let src = CardDavSource::from_entry(source);
         let result = (|| -> Result<usize, String> {
-            let password = crate::secrets::load_carddav_secret(src.id)?.unwrap_or_default();
+            let password =
+                crate::secrets::load_carddav_secret_bound(src.id, &src.server_url, &src.username)?
+                    .unwrap_or_default();
             let rows = fetch_remote_rows(&src, &password)?;
             cache.replace_remote_contacts(src.id, &rows)
         })();
@@ -621,8 +708,8 @@ pub fn sync_enabled_sources_auto(
 }
 
 fn record_auto_attempt(source_id: u32, ok: bool) {
-    if let Ok(mut log) = auto_attempt_log().lock() {
-        log.insert(source_id, (Instant::now(), ok));
+    if let Ok(mut coord) = auto_coordinator().lock() {
+        coord.last_attempt.insert(source_id, (Instant::now(), ok));
     }
 }
 
@@ -778,5 +865,42 @@ mod tests {
         assert_eq!(src.id, 3);
         assert_eq!(src.server_url, "https://dav.example.com");
         assert_eq!(src.username, "alice");
+    }
+
+    #[test]
+    fn url_validation_and_same_origin_block_cross_origin_and_downgrade() {
+        let (_, base) = validate_server_url("https://dav.example.com/remote.php/dav").unwrap();
+        assert!(validate_server_url("file:///etc/passwd").is_err());
+        assert!(validate_server_url("ftp://dav.example.com").is_err());
+        assert!(ensure_same_origin(&base, "https://dav.example.com:443/principals/u/").is_ok());
+        assert!(ensure_same_origin(&base, "http://dav.example.com/principals/u/").is_err());
+        assert!(ensure_same_origin(&base, "https://evil.example.com/principals/u/").is_err());
+        assert!(ensure_same_origin(&base, "https://dav.example.com:8443/x").is_err());
+    }
+
+    #[test]
+    fn principal_href_is_scoped_inside_current_user_principal_and_query_avoids_photo() {
+        let xml = r#"<d:multistatus><d:response>
+            <d:href>/wrong/top/href/</d:href>
+            <d:propstat><d:prop>
+                <d:current-user-principal><d:href>/principals/users/alice/</d:href></d:current-user-principal>
+            </d:prop></d:propstat>
+        </d:response></d:multistatus>"#;
+        assert_eq!(
+            extract_principal_href(xml).as_deref(),
+            Some("/principals/users/alice/")
+        );
+        assert!(ADDRESSBOOK_QUERY_BODY.contains(r#"name="FN""#));
+        assert!(ADDRESSBOOK_QUERY_BODY.contains(r#"name="EMAIL""#));
+        assert!(!ADDRESSBOOK_QUERY_BODY.contains("PHOTO"));
+    }
+
+    #[test]
+    fn in_flight_claim_blocks_concurrent_duplicate_sync_and_releases_on_drop() {
+        let now = Instant::now();
+        let guard = try_claim_auto_sync(999_001, now).expect("首次占位应成功");
+        assert!(try_claim_auto_sync(999_001, now).is_none());
+        drop(guard);
+        assert!(try_claim_auto_sync(999_001, now).is_some());
     }
 }
