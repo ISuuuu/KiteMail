@@ -88,10 +88,13 @@ fn inspect_mail_data_dir_inner(
 
     if let Ok(entries) = fs::read_dir(target_dir) {
         for entry in entries.flatten() {
+            let dir_name = entry.file_name().to_string_lossy().into_owned();
+            if dir_name.starts_with(".deleted-") || dir_name.starts_with(".kitemail-migration-") {
+                continue;
+            }
             has_any_entries = true;
             let path = entry.path();
             if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-                let dir_name = entry.file_name().to_string_lossy().into_owned();
                 if AccountDb::mail_db_path_in(&path).is_file() {
                     let stats = config::storage_stats_in(&path);
                     total_bytes = total_bytes.saturating_add(stats.total_bytes);
@@ -326,6 +329,7 @@ impl MailDirMigration {
             committed: false,
         };
         for (source, name) in &accounts {
+            checkpoint_source_account_dbs(source)?;
             let (files, bytes) =
                 copy_dir_recursive_filtered(source, &migration.staging.join(name))?;
             migration.stats.0 += files;
@@ -405,7 +409,29 @@ fn ensure_target_free(path: &Path) -> Result<(), String> {
     }
 }
 
+fn checkpoint_source_account_dbs(source: &Path) -> Result<(), String> {
+    for db_name in ["mail.db", "content.db"] {
+        let db_path = source.join(db_name);
+        let wal_path = source.join(format!("{db_name}-wal"));
+        if db_path.is_file() && wal_path.exists() {
+            let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            let conn = Connection::open_with_flags(&db_path, flags)
+                .map_err(|e| format!("迁移前打开数据库失败 ({}): {e}", db_path.display()))?;
+            conn.execute_batch("PRAGMA busy_timeout = 5000;")
+                .map_err(|e| format!("配置迁移前数据库超时失败 ({}): {e}", db_path.display()))?;
+            super::account_db::checkpoint_conn(&conn)?;
+        }
+    }
+    Ok(())
+}
+
 fn account_entry_has_mail_data(entry: &fs::DirEntry) -> Result<bool, String> {
+    let name = entry.file_name();
+    let name_str = name.to_string_lossy();
+    if name_str.starts_with(".deleted-") || name_str.starts_with(".kitemail-migration-") {
+        return Ok(false);
+    }
     let path = entry.path();
     let meta = entry
         .metadata()
@@ -1236,7 +1262,7 @@ fn migrate_one_account(
         "INSERT INTO messages_fts(messages_fts) VALUES('rebuild')",
         [],
     );
-    acc_db.checkpoint();
+    acc_db.checkpoint()?;
     Ok(())
 }
 

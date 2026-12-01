@@ -1,7 +1,37 @@
 //! Local Maildir & Mbox archive ("On This Computer") storage (#552).
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::config::is_windows_reserved_name;
+
+static DELIVER_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn sanitize_folder_segment(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return None;
+    }
+    let cleaned: String = trimmed
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            c if c.is_control() => '_',
+            other => other,
+        })
+        .collect();
+    let cleaned = cleaned.trim_matches(|c| c == '.' || c == ' ');
+    if cleaned.is_empty() {
+        return None;
+    }
+    if is_windows_reserved_name(cleaned) {
+        Some(format!("_{cleaned}"))
+    } else {
+        Some(cleaned.to_string())
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct Maildir {
@@ -30,11 +60,19 @@ impl Maildir {
     }
 
     pub fn folder_dir(&self, folder: &str) -> PathBuf {
-        let sanitized = folder.trim_matches('/').replace(['\\', ':'], "_");
-        if sanitized.eq_ignore_ascii_case("INBOX") || sanitized.is_empty() {
+        let segments: Vec<String> = folder
+            .split(['/', '\\'])
+            .filter_map(sanitize_folder_segment)
+            .collect();
+        if segments.is_empty() || (segments.len() == 1 && segments[0].eq_ignore_ascii_case("INBOX"))
+        {
             self.root.join("INBOX")
         } else {
-            self.root.join(sanitized)
+            let mut path = self.root.clone();
+            for seg in segments {
+                path.push(seg);
+            }
+            path
         }
     }
 
@@ -74,11 +112,31 @@ impl Maildir {
         } else {
             sep.to_string()
         };
-        let filename = format!("{nanos}.{pid}.kitemail{flags}");
-        let tmp = base.join("tmp").join(&filename);
+        let (filename, tmp, mut file) = loop {
+            let seq = DELIVER_SEQ.fetch_add(1, Ordering::Relaxed);
+            let filename = format!("{nanos}.{pid}_{seq}.kitemail{flags}");
+            let tmp = base.join("tmp").join(&filename);
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+            {
+                Ok(file) => break (filename, tmp, file),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        };
+        if let Err(e) = file.write_all(raw_rfc822).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        drop(file);
         let dest = base.join(if seen { "cur" } else { "new" }).join(&filename);
-        std::fs::write(&tmp, raw_rfc822)?;
-        std::fs::rename(&tmp, &dest)?;
+        if let Err(e) = std::fs::rename(&tmp, &dest) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
         Ok(dest)
     }
 
@@ -118,30 +176,28 @@ impl Maildir {
 
 /// Split an Mboxrd/Mboxo file into individual RFC 822 raw messages.
 pub fn parse_mbox(mbox_bytes: &[u8]) -> Vec<Vec<u8>> {
-    let text = String::from_utf8_lossy(mbox_bytes);
     let mut messages = Vec::new();
-    let mut current = String::new();
+    let mut current: Vec<u8> = Vec::new();
     let mut in_msg = false;
 
-    for line in text.split_inclusive('\n') {
-        if line.starts_with("From ") {
+    for line in mbox_bytes.split_inclusive(|&b| b == b'\n') {
+        if line.starts_with(b"From ") {
             if in_msg && !current.is_empty() {
-                messages.push(current.as_bytes().to_vec());
-                current.clear();
+                messages.push(std::mem::take(&mut current));
             }
             in_msg = true;
             continue;
         }
         if in_msg {
             let unescaped = line
-                .strip_prefix('>')
-                .filter(|r| r.starts_with("From "))
+                .strip_prefix(b">")
+                .filter(|r| r.starts_with(b"From "))
                 .unwrap_or(line);
-            current.push_str(unescaped);
+            current.extend_from_slice(unescaped);
         }
     }
     if in_msg && !current.is_empty() {
-        messages.push(current.into_bytes());
+        messages.push(current);
     }
     messages
 }
@@ -151,14 +207,13 @@ pub fn export_mbox(messages: &[&[u8]]) -> Vec<u8> {
     let mut out = Vec::new();
     for raw in messages {
         out.extend_from_slice(b"From MAILER-DAEMON Thu Jan  1 00:00:00 1970\n");
-        let text = String::from_utf8_lossy(raw);
-        for line in text.split_inclusive('\n') {
-            if line.starts_with("From ") {
+        for line in raw.split_inclusive(|&b| b == b'\n') {
+            if line.starts_with(b"From ") {
                 out.push(b'>');
             }
-            out.extend_from_slice(line.as_bytes());
+            out.extend_from_slice(line);
         }
-        if !text.ends_with('\n') {
+        if !raw.ends_with(b"\n") {
             out.push(b'\n');
         }
         out.push(b'\n');
@@ -190,6 +245,41 @@ mod tests {
         let parsed = parse_mbox(&mbox);
         assert_eq!(parsed.len(), 1);
         assert!(String::from_utf8_lossy(&parsed[0]).contains("Subject: Test"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folder_dir_blocks_traversal_and_sanitizes_windows_names() {
+        let root = PathBuf::from("C:\\mailroot");
+        let md = Maildir { root: root.clone() };
+        assert_eq!(md.folder_dir(".."), root.join("INBOX"));
+        assert_eq!(md.folder_dir("../escape"), root.join("escape"));
+        assert_eq!(md.folder_dir("a/../../b"), root.join("a").join("b"));
+        assert_eq!(md.folder_dir("CON"), root.join("_CON"));
+        assert_eq!(md.folder_dir("aux.txt"), root.join("_aux.txt"));
+        assert_eq!(md.folder_dir("bad<name>:?*. "), root.join("bad_name____"));
+    }
+
+    #[test]
+    fn mbox_roundtrip_preserves_non_utf8_bytes_losslessly() {
+        let raw_gbk = b"From: a@example.com\r\nSubject: =?gbk?b?test?=\r\n\r\n\xd6\xd0\xce\xc4\xff\x00\x80\nFrom escaped line\n";
+        let mbox = export_mbox(&[raw_gbk]);
+        let parsed = parse_mbox(&mbox);
+        assert_eq!(parsed.len(), 1);
+        assert!(parsed[0].starts_with(raw_gbk));
+    }
+
+    #[test]
+    fn deliver_rapid_sequence_never_collides() {
+        let dir = std::env::temp_dir().join(format!("hylki-maildir-seq-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let md = Maildir::open(&dir).unwrap();
+        for i in 0..16 {
+            md.deliver("INBOX", format!("msg {i}").as_bytes(), false)
+                .unwrap();
+        }
+        let entries = md.list_entries("INBOX").unwrap();
+        assert_eq!(entries.len(), 16);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

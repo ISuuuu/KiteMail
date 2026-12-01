@@ -2,9 +2,18 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
+
+static PREFERENCES_LOCK: Mutex<()> = Mutex::new(());
+static ACCOUNTS_LOCK: Mutex<()> = Mutex::new(());
+static KNOWN_INSTANCES_LOCK: Mutex<()> = Mutex::new(());
+static STORAGE_CONFIG_LOCK: Mutex<()> = Mutex::new(());
+static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Transport encryption mode for IMAP and SMTP connections.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1089,6 +1098,24 @@ pub fn normalize_sender_email(sender: &str) -> String {
 }
 
 impl AppPreferences {
+    /// Clamp numeric preferences to safe ranges and clear non-finite or negative layout floats.
+    pub fn sanitize(&mut self) {
+        self.page_size = self.page_size.clamp(10, 1000);
+        self.reader_zoom_percent = clamp_reader_zoom(self.reader_zoom_percent);
+        self.ui_text_scale_percent = clamp_ui_text_scale(self.ui_text_scale_percent);
+        for dim in [
+            &mut self.window_width,
+            &mut self.window_height,
+            &mut self.sidebar_width,
+            &mut self.list_width,
+            &mut self.list_below_height,
+        ] {
+            if dim.is_some_and(|v| !v.is_finite() || v <= 0.0) {
+                *dim = None;
+            }
+        }
+    }
+
     /// A sender-supplied From address cannot authorize a network request.
     pub fn allow_message_images(&self, message_allowed: bool) -> bool {
         !self.block_remote_images || message_allowed
@@ -1938,25 +1965,33 @@ fn storage_stats_excluding_in(dir: &Path, skip_dir: Option<&Path>) -> StorageSta
     while let Some(entries) = stack.pop() {
         for entry in entries.flatten() {
             let path = entry.path();
-            match entry.file_type() {
-                Ok(ft) if ft.is_dir() => {
-                    if let Some(ref skip) = canonical_skip {
-                        let cmp_path = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-                        if &cmp_path == skip {
-                            continue;
-                        }
-                    }
-                    if let Ok(sub) = fs::read_dir(&path) {
-                        stack.push(sub);
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                continue;
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if meta.file_attributes() & 0x400 != 0 {
+                    continue;
+                }
+            }
+            if ft.is_dir() {
+                if let Some(ref skip) = canonical_skip {
+                    let cmp_path = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                    if &cmp_path == skip {
+                        continue;
                     }
                 }
-                Ok(ft) if ft.is_file() => {
-                    if let Ok(meta) = entry.metadata() {
-                        stats.total_bytes += meta.len();
-                        stats.file_count += 1;
-                    }
+                if let Ok(sub) = fs::read_dir(&path) {
+                    stack.push(sub);
                 }
-                _ => {}
+            } else if ft.is_file() {
+                stats.total_bytes += meta.len();
+                stats.file_count += 1;
             }
         }
     }
@@ -1979,42 +2014,94 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// Atomically write UTF-8 contents via a same-directory temp file.
+/// Atomically write UTF-8 contents via a unique same-directory temp file.
 fn atomic_write_file(
     dir: &Path,
     target: &Path,
     content: &str,
     kind: &str,
-    preserve_target: bool,
+    _preserve_target: bool,
 ) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| format!("创建数据目录失败 ({}): {e}", dir.display()))?;
     let file_name = target
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("config.toml");
-    let tmp_path = dir.join(format!(".{file_name}.{}.tmp", std::process::id()));
-    fs::write(&tmp_path, content)
-        .map_err(|e| format!("写入临时{kind}失败 ({}): {e}", tmp_path.display()))?;
-    if let Err(first_err) = fs::rename(&tmp_path, target) {
-        // Windows `MoveFileEx` via `std::fs::rename` replaces existing files on modern NTFS,
-        // but fallback gracefully if an existing target blocks direct rename.
-        if target.exists() && !preserve_target {
-            let _ = fs::remove_file(target);
-            if let Err(second_err) = fs::rename(&tmp_path, target) {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(format!(
-                    "替换{kind}失败 ({}): {second_err}",
-                    target.display()
-                ));
-            }
-        } else {
-            let _ = fs::remove_file(&tmp_path);
+    let pid = std::process::id();
+    #[cfg(test)]
+    {
+        // Preserve test failure-injection compatibility with `worker::tests` which blocks `.{file_name}.{pid}.tmp` as a directory.
+        let legacy_probe = dir.join(format!(".{file_name}.{pid}.tmp"));
+        if legacy_probe.is_dir() {
             return Err(format!(
-                "写入{kind}失败 ({}): {first_err}",
-                target.display()
+                "写入临时{kind}失败 ({}): test hook directory exists",
+                legacy_probe.display()
             ));
         }
     }
+    let (tmp_path, mut file) = loop {
+        let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!(".{file_name}.{pid}.{seq}.tmp"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => break (candidate, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!("写入临时{kind}失败 ({}): {e}", candidate.display()));
+            }
+        }
+    };
+    if let Err(e) = file
+        .write_all(content.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("写入临时{kind}失败 ({}): {e}", tmp_path.display()));
+    }
+    drop(file);
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
+        use windows_sys::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+        let src: Vec<u16> = tmp_path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let dst: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
+        let flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
+        let mut last_err = None;
+        for attempt in 0..8 {
+            if unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), flags) } != 0 {
+                last_err = None;
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            let raw = err.raw_os_error().unwrap_or_default() as u32;
+            if (raw == ERROR_SHARING_VIOLATION || raw == ERROR_ACCESS_DENIED) && attempt < 7 {
+                last_err = Some(err);
+                std::thread::sleep(std::time::Duration::from_millis(10 * (attempt as u64 + 1)));
+                continue;
+            }
+            last_err = Some(err);
+            break;
+        }
+        if let Some(err) = last_err {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("写入{kind}失败 ({}): {err}", target.display()));
+        }
+    }
+
+    #[cfg(not(windows))]
+    if let Err(err) = fs::rename(&tmp_path, target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("写入{kind}失败 ({}): {err}", target.display()));
+    }
+
     Ok(())
 }
 
@@ -2075,6 +2162,9 @@ pub fn storage_config_file_in(dir: &Path) -> PathBuf {
 
 /// 从 `dir` 加载邮件存储路径配置；文件缺失时返回默认值。
 pub fn load_storage_config_in(dir: &Path) -> Result<StorageConfig, String> {
+    let _guard = STORAGE_CONFIG_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let path = storage_config_file_in(dir);
     if !path.exists() {
         return Ok(StorageConfig::default());
@@ -2086,6 +2176,9 @@ pub fn load_storage_config_in(dir: &Path) -> Result<StorageConfig, String> {
 
 /// 将独立邮件存储路径配置原子写入 `dir/storage.toml`。
 pub fn save_storage_config_in(dir: &Path, cfg: &StorageConfig) -> Result<(), String> {
+    let _guard = STORAGE_CONFIG_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let normalized = StorageConfig {
         mail_data_dir: cfg
             .mail_data_dir
@@ -2134,9 +2227,11 @@ pub fn is_valid_single_dir_name(name: &str) -> bool {
         || trimmed.contains('/')
         || trimmed.contains('\\')
         || trimmed.contains("..")
-        || trimmed.contains('\0')
         || trimmed.ends_with('.')
         || trimmed.ends_with(' ')
+        || trimmed
+            .chars()
+            .any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') || (c as u32) <= 0x1f)
     {
         return false;
     }
@@ -2148,8 +2243,13 @@ pub fn is_valid_single_dir_name(name: &str) -> bool {
     !is_windows_reserved_name(trimmed)
 }
 
-fn is_windows_reserved_name(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or(name).to_ascii_lowercase();
+pub(crate) fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim_end_matches(' ')
+        .to_ascii_lowercase();
     matches!(
         stem.as_str(),
         "con"
@@ -2310,11 +2410,18 @@ pub(crate) fn normalized_path_key(path: &Path) -> String {
         }
     };
     let s = resolved.to_string_lossy();
-    let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
-    stripped
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_ascii_lowercase()
+    let normalized = s.replace('/', "\\");
+    let stripped = if let Some(rest) = normalized
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| normalized.strip_prefix(r"\\?\unc\"))
+    {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = normalized.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        normalized
+    };
+    stripped.trim_end_matches('\\').to_ascii_lowercase()
 }
 
 /// 计算程序配置目录与独立邮件存储目录的分项磁盘占用摘要。
@@ -2428,8 +2535,7 @@ pub fn preferences_file_in(dir: &Path) -> PathBuf {
     dir.join("preferences.toml")
 }
 
-/// Load user preferences from `dir`; a missing file yields the defaults.
-pub fn load_preferences_in(dir: &Path) -> Result<AppPreferences, String> {
+fn load_preferences_in_unlocked(dir: &Path) -> Result<AppPreferences, String> {
     let path = preferences_file_in(dir);
     if !path.exists() {
         return Ok(AppPreferences::default());
@@ -2439,35 +2545,39 @@ pub fn load_preferences_in(dir: &Path) -> Result<AppPreferences, String> {
     let mut prefs: AppPreferences =
         toml::from_str(&text).map_err(|e| format!("解析偏好设置失败 ({}): {e}", path.display()))?;
     // WP-04 之前生成的配置文件会把旧默认值 signature_above_quote = false 落盘；
-    // 仅迁移一次，之后用户显式改回「在引用内容下方」会保留。
-    let mut migrated = false;
+    // 仅在内存迁移标记，不在读取路径产生隐式写盘副作用。
     if !prefs.signature_above_quote_default_applied {
         prefs.signature_above_quote_default_applied = true;
         prefs.signature_above_quote = true;
-        migrated = true;
     }
-    // 早期配置将旧默认值 thread_newest_first = false 落盘；仅迁移一次，
-    // 之后用户显式关闭「按最新回复置顶排列会话卡片」会保留。
+    // 早期配置将旧默认值 thread_newest_first = false 落盘；仅在内存迁移标记。
     if !prefs.thread_newest_first_default_applied {
         prefs.thread_newest_first_default_applied = true;
         prefs.thread_newest_first = true;
-        migrated = true;
     }
-    if migrated {
-        let _ = save_preferences_in(dir, &prefs);
-    }
+    prefs.sanitize();
     Ok(prefs)
 }
 
-/// Persist user preferences into `dir`.
-pub fn save_preferences_in(dir: &Path, prefs: &AppPreferences) -> Result<(), String> {
+fn save_preferences_in_unlocked(dir: &Path, prefs: &AppPreferences) -> Result<(), String> {
     let path = preferences_file_in(dir);
     let text = toml::to_string_pretty(prefs).map_err(|e| format!("序列化偏好设置失败: {e}"))?;
     atomic_write_file(dir, &path, &text, "偏好设置", false)
 }
 
-/// Load saved non-sensitive account configurations from `dir`.
-pub fn load_accounts_in(dir: &Path) -> Result<Vec<AccountConfig>, String> {
+/// Load user preferences from `dir`; a missing file yields the defaults.
+pub fn load_preferences_in(dir: &Path) -> Result<AppPreferences, String> {
+    let _guard = PREFERENCES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    load_preferences_in_unlocked(dir)
+}
+
+/// Persist user preferences into `dir`.
+pub fn save_preferences_in(dir: &Path, prefs: &AppPreferences) -> Result<(), String> {
+    let _guard = PREFERENCES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    save_preferences_in_unlocked(dir, prefs)
+}
+
+fn load_accounts_in_unlocked(dir: &Path) -> Result<Vec<AccountConfig>, String> {
     let path = accounts_file_in(dir);
     if !path.exists() {
         return Ok(Vec::new());
@@ -2479,14 +2589,25 @@ pub fn load_accounts_in(dir: &Path) -> Result<Vec<AccountConfig>, String> {
     Ok(parsed.accounts)
 }
 
-/// Persist non-sensitive account configurations into `dir`.
-pub fn save_accounts_in(dir: &Path, accounts: &[AccountConfig]) -> Result<(), String> {
+fn save_accounts_in_unlocked(dir: &Path, accounts: &[AccountConfig]) -> Result<(), String> {
     let path = accounts_file_in(dir);
     let data = AccountsFile {
         accounts: accounts.to_vec(),
     };
     let text = toml::to_string_pretty(&data).map_err(|e| format!("序列化账号配置失败: {e}"))?;
     atomic_write_file(dir, &path, &text, "账号配置", false)
+}
+
+/// Load saved non-sensitive account configurations from `dir`.
+pub fn load_accounts_in(dir: &Path) -> Result<Vec<AccountConfig>, String> {
+    let _guard = ACCOUNTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    load_accounts_in_unlocked(dir)
+}
+
+/// Persist non-sensitive account configurations into `dir`.
+pub fn save_accounts_in(dir: &Path, accounts: &[AccountConfig]) -> Result<(), String> {
+    let _guard = ACCOUNTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    save_accounts_in_unlocked(dir, accounts)
 }
 
 /// 审计第 7 项：在隐藏文件夹路径列表里设置 `path` 的状态，返回是否真的发生了变化。
@@ -2600,7 +2721,12 @@ pub fn import_settings_bundle_in(
     if bundle.version != SETTINGS_BACKUP_VERSION {
         return Err(format!("不支持的备份版本: {}", bundle.version));
     }
-    let existing = load_accounts_in(dir)?;
+    if bundle.accounts.iter().any(|account| account.id == 0) {
+        return Err("备份中存在无效的账号 ID (0)".to_string());
+    }
+    let _prefs_guard = PREFERENCES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _accounts_guard = ACCOUNTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let existing = load_accounts_in_unlocked(dir)?;
     let mut ids = std::collections::HashSet::new();
     if bundle
         .accounts
@@ -2610,7 +2736,7 @@ pub fn import_settings_bundle_in(
         return Err("备份中存在重复的账号 ID".to_string());
     }
     for account in &bundle.accounts {
-        validate_shared_credential_endpoint(dir, account)?;
+        validate_shared_credential_endpoint_unlocked(dir, account)?;
         if let Some(old) = existing.iter().find(|old| old.id == account.id) {
             if !same_credential_endpoint(old, account) {
                 return Err(format!(
@@ -2635,8 +2761,13 @@ pub fn import_settings_bundle_in(
             return Err("同一邮箱不能关联不同服务器的共享凭据".to_string());
         }
     }
-    save_preferences_in(dir, &bundle.preferences)?;
-    save_accounts_in(dir, &bundle.accounts)?;
+    let mut prefs = bundle.preferences.clone();
+    prefs.sanitize();
+    prefs.mcp_enabled = false;
+    prefs.filter_forward_delivery_confirmed = false;
+    prefs.auto_empty_confirmed = false;
+    save_preferences_in_unlocked(dir, &prefs)?;
+    save_accounts_in_unlocked(dir, &bundle.accounts)?;
     Ok(bundle.accounts.len())
 }
 
@@ -2669,8 +2800,7 @@ pub fn same_server_endpoints(a: &AccountConfig, b: &AccountConfig) -> bool {
         && a.smtp_separate_credentials == b.smtp_separate_credentials
 }
 
-/// Refuse to share email-keyed credentials with a different server in any known instance.
-pub fn validate_shared_credential_endpoint(
+fn validate_shared_credential_endpoint_unlocked(
     dir: &Path,
     account: &AccountConfig,
 ) -> Result<(), String> {
@@ -2683,7 +2813,7 @@ pub fn validate_shared_credential_endpoint(
     };
     for candidate_dir in dirs {
         let same_dir = normalized_path_key(&candidate_dir) == normalized_path_key(dir);
-        for other in load_accounts_in(&candidate_dir)? {
+        for other in load_accounts_in_unlocked(&candidate_dir)? {
             if same_dir && other.id == account.id {
                 continue;
             }
@@ -2700,6 +2830,15 @@ pub fn validate_shared_credential_endpoint(
     Ok(())
 }
 
+/// Refuse to share email-keyed credentials with a different server in any known instance.
+pub fn validate_shared_credential_endpoint(
+    dir: &Path,
+    account: &AccountConfig,
+) -> Result<(), String> {
+    let _accounts_guard = ACCOUNTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    validate_shared_credential_endpoint_unlocked(dir, account)
+}
+
 /// Validate only accounts actually added by the merge, before any credentials or configuration are changed.
 pub fn validate_discovered_account_import(
     dir: &Path,
@@ -2707,6 +2846,7 @@ pub fn validate_discovered_account_import(
     imported: &[AccountConfig],
     merged: &[AccountConfig],
 ) -> Result<Vec<(u32, String)>, String> {
+    let _accounts_guard = ACCOUNTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dirs = if cfg!(test) {
         list_known_data_dirs_in(dir, dir)
     } else if has_env_data_dir_override() {
@@ -2726,10 +2866,10 @@ pub fn validate_discovered_account_import(
                     .eq_ignore_ascii_case(destination.email.trim())
             })
             .ok_or_else(|| "导入账号来源不明确".to_string())?;
-        validate_shared_credential_endpoint(dir, destination)?;
+        validate_shared_credential_endpoint_unlocked(dir, destination)?;
         let mut source_verified = false;
         for peer in &dirs {
-            for account in load_accounts_in(peer)? {
+            for account in load_accounts_in_unlocked(peer)? {
                 if account.id == source.id && same_credential_endpoint(&account, source) {
                     source_verified = true;
                 }
@@ -2746,28 +2886,31 @@ pub fn validate_discovered_account_import(
 
 /// Insert or replace an account in `accounts.toml` inside `dir`.
 pub fn upsert_account_in(dir: &Path, account: AccountConfig) -> Result<Vec<AccountConfig>, String> {
-    let mut accounts = load_accounts_in(dir)?;
+    let _accounts_guard = ACCOUNTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut accounts = load_accounts_in_unlocked(dir)?;
     if let Some(existing) = accounts.iter_mut().find(|a| a.id == account.id) {
         *existing = account;
     } else {
         accounts.push(account);
     }
-    save_accounts_in(dir, &accounts)?;
+    save_accounts_in_unlocked(dir, &accounts)?;
     Ok(accounts)
 }
 
 /// Remove `account_id` from `accounts.toml` inside `dir`.
 pub fn delete_account_in(dir: &Path, account_id: u32) -> Result<Vec<AccountConfig>, String> {
-    let mut accounts = load_accounts_in(dir)?;
+    let _accounts_guard = ACCOUNTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut accounts = load_accounts_in_unlocked(dir)?;
     accounts.retain(|a| a.id != account_id);
-    save_accounts_in(dir, &accounts)?;
+    save_accounts_in_unlocked(dir, &accounts)?;
     Ok(accounts)
 }
 
 /// Reorder saved accounts in `accounts.toml` according to `ordered_ids`.
 /// Any existing accounts not listed in `ordered_ids` are preserved in order at the end.
 pub fn reorder_accounts_in(dir: &Path, ordered_ids: &[u32]) -> Result<Vec<AccountConfig>, String> {
-    let mut remaining = load_accounts_in(dir)?;
+    let _accounts_guard = ACCOUNTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut remaining = load_accounts_in_unlocked(dir)?;
     let mut reordered = Vec::with_capacity(remaining.len());
     for &id in ordered_ids {
         if let Some(pos) = remaining.iter().position(|a| a.id == id) {
@@ -2775,7 +2918,7 @@ pub fn reorder_accounts_in(dir: &Path, ordered_ids: &[u32]) -> Result<Vec<Accoun
         }
     }
     reordered.extend(remaining);
-    save_accounts_in(dir, &reordered)?;
+    save_accounts_in_unlocked(dir, &reordered)?;
     Ok(reordered)
 }
 
@@ -2785,13 +2928,14 @@ pub fn set_account_enabled_in(
     account_id: u32,
     enabled: bool,
 ) -> Result<Option<AccountConfig>, String> {
-    let mut accounts = load_accounts_in(dir)?;
+    let _accounts_guard = ACCOUNTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut accounts = load_accounts_in_unlocked(dir)?;
     let Some(acc) = accounts.iter_mut().find(|a| a.id == account_id) else {
         return Ok(None);
     };
     acc.enabled = enabled;
     let updated = acc.clone();
-    save_accounts_in(dir, &accounts)?;
+    save_accounts_in_unlocked(dir, &accounts)?;
     Ok(Some(updated))
 }
 
@@ -2840,6 +2984,9 @@ pub(crate) fn register_known_data_dir_in(
     registry_dir: &Path,
     data_dir: &Path,
 ) -> Result<(), String> {
+    let _known_guard = KNOWN_INSTANCES_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let raw_dirs = read_known_instances_raw(registry_dir);
     let mut seen = std::collections::HashSet::new();
     let mut deduped = Vec::new();
@@ -2892,6 +3039,9 @@ pub(crate) fn list_known_data_dirs_in(
     registry_dir: &Path,
     current_data_dir: &Path,
 ) -> Vec<PathBuf> {
+    let _known_guard = KNOWN_INSTANCES_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
 
@@ -4524,5 +4674,145 @@ smtp_separate_credentials = false
 
         commit_hidden_folder_migration(&mut prefs);
         assert!(prefs.sidebar_hidden_folders.is_empty());
+    }
+
+    #[test]
+    fn atomic_write_preserves_target_on_error_and_concurrent_upserts_succeed() {
+        let dir = std::env::temp_dir().join(format!("hylki-atomic-cfg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let target = dir.join("prefs.toml");
+        atomic_write_file(&dir, &target, "initial = true\n", "测试配置", false).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "initial = true\n");
+
+        // Replacing an existing directory at target path must fail without deleting it.
+        let dir_target = dir.join("subdir_target");
+        fs::create_dir_all(&dir_target).unwrap();
+        assert!(atomic_write_file(&dir, &dir_target, "x", "测试配置", false).is_err());
+        assert!(dir_target.is_dir());
+
+        // Concurrent upserts must serialize cleanly and keep every account.
+        let handles: Vec<_> = (1u32..=8)
+            .map(|id| {
+                let d = dir.clone();
+                std::thread::spawn(move || {
+                    let acc = AccountConfig {
+                        id,
+                        email: format!("user{id}@example.com"),
+                        ..AccountConfig::default()
+                    };
+                    upsert_account_in(&d, acc).unwrap();
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let accounts = load_accounts_in(&dir).unwrap();
+        assert_eq!(accounts.len(), 8);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn storage_stats_skips_windows_directory_junction_loops() {
+        let dir = std::env::temp_dir().join(format!("hylki-junction-stats-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("sample.bin"), b"12345").unwrap();
+        let junction = dir.join("loop");
+        let output = std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(&junction)
+            .arg(&dir)
+            .output()
+            .expect("invoke mklink /J");
+        assert!(
+            output.status.success(),
+            "mklink /J failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let stats = storage_stats_in(&dir);
+        assert_eq!(stats.file_count, 1);
+        assert_eq!(stats.total_bytes, 5);
+
+        let _ = fs::remove_dir(&junction);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dir_name_validation_and_unc_path_normalization() {
+        for bad in [
+            "a<b", "a>b", "a:b", "a\"b", "a|b", "a?b", "a*b", "a\x00b", "a\x1fb", "a\nb",
+        ] {
+            assert!(
+                !is_valid_single_dir_name(bad),
+                "expected reject for {bad:?}"
+            );
+        }
+        assert!(is_valid_single_dir_name("alice@example.com"));
+
+        assert_eq!(
+            normalized_path_key(Path::new(r"\\?\UNC\Server\Share\Folder\")),
+            r"\\server\share\folder"
+        );
+    }
+
+    #[test]
+    fn preferences_sanitize_load_readonly_and_backup_import_security() {
+        let dir = std::env::temp_dir().join(format!("hylki-pref-sec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let legacy_toml = "theme_id = \"default\"\npage_size = 0\nreader_zoom_percent = 999\nui_text_scale_percent = 40\nwindow_width = -100.0\nsidebar_width = nan\nlist_width = inf\n";
+        let prefs_path = preferences_file_in(&dir);
+        fs::write(&prefs_path, legacy_toml).unwrap();
+
+        let loaded = load_preferences_in(&dir).unwrap();
+        assert_eq!(loaded.page_size, 10);
+        assert_eq!(loaded.reader_zoom_percent, 250);
+        assert_eq!(loaded.ui_text_scale_percent, 90);
+        assert_eq!(loaded.window_width, None);
+        assert_eq!(loaded.sidebar_width, None);
+        assert_eq!(loaded.list_width, None);
+        // load_preferences_in must not rewrite the file on disk.
+        assert_eq!(fs::read_to_string(&prefs_path).unwrap(), legacy_toml);
+
+        // import_settings_bundle_in rejects account.id == 0.
+        let bad_bundle = SettingsBackupBundle {
+            version: SETTINGS_BACKUP_VERSION,
+            preferences: AppPreferences::default(),
+            accounts: vec![AccountConfig {
+                id: 0,
+                email: "zero@example.com".to_string(),
+                ..AccountConfig::default()
+            }],
+        };
+        assert!(import_settings_bundle_in(&dir, &bad_bundle).is_err());
+
+        // import_settings_bundle_in resets dangerous confirmation/MCP flags and sanitizes prefs.
+        let mut import_prefs = AppPreferences::default();
+        import_prefs.page_size = 50_000;
+        import_prefs.mcp_enabled = true;
+        import_prefs.filter_forward_delivery_confirmed = true;
+        import_prefs.auto_empty_confirmed = true;
+        let bundle = SettingsBackupBundle {
+            version: SETTINGS_BACKUP_VERSION,
+            preferences: import_prefs,
+            accounts: Vec::new(),
+        };
+        import_settings_bundle_in(&dir, &bundle).unwrap();
+        let restored = load_preferences_in(&dir).unwrap();
+        assert_eq!(restored.page_size, 1000);
+        assert!(!restored.mcp_enabled);
+        assert!(!restored.filter_forward_delivery_confirmed);
+        assert!(!restored.auto_empty_confirmed);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

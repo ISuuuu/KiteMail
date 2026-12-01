@@ -9,6 +9,40 @@ use super::id_codec::MAX_SLOT;
 use super::TagItem;
 use crate::{LocalDraft, MailTemplate, OutboxItem, OutboxStatus, UserContact};
 
+const CURRENT_GLOBAL_SCHEMA_VERSION: i32 = 1;
+
+struct ImmediateTxGuard<'a> {
+    conn: &'a Connection,
+    committed: bool,
+}
+
+impl<'a> ImmediateTxGuard<'a> {
+    fn begin(conn: &'a Connection) -> Result<Self, String> {
+        conn.execute_batch("BEGIN IMMEDIATE;")
+            .map_err(|e| format!("开启全局库立即事务失败: {e}"))?;
+        Ok(Self {
+            conn,
+            committed: false,
+        })
+    }
+
+    fn commit(mut self) -> Result<(), String> {
+        self.conn
+            .execute_batch("COMMIT;")
+            .map_err(|e| format!("提交全局库立即事务失败: {e}"))?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for ImmediateTxGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = self.conn.execute_batch("ROLLBACK;");
+        }
+    }
+}
+
 pub(crate) struct GlobalDb {
     pub(crate) conn: Connection,
     read_only: bool,
@@ -36,7 +70,7 @@ impl GlobalDb {
         let conn = Connection::open_with_flags(path, flags)
             .map_err(|e| format!("打开已有全局数据库失败 ({}): {e}", path.display()))?;
         conn.execute_batch(
-            "PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;",
+            "PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;",
         )
         .map_err(|e| format!("配置已有全局数据库失败: {e}"))?;
         let db = Self {
@@ -71,25 +105,33 @@ impl GlobalDb {
     }
 
     fn configure_and_migrate(&self, enable_wal: bool) -> Result<(), String> {
+        self.conn
+            .execute_batch(
+                "
+                PRAGMA busy_timeout = 5000;
+                PRAGMA foreign_keys = ON;
+                PRAGMA synchronous = NORMAL;
+                ",
+            )
+            .map_err(|e| format!("配置全局数据库参数失败: {e}"))?;
         if enable_wal {
             self.conn
                 .execute_batch("PRAGMA journal_mode = WAL;")
                 .map_err(|e| format!("启用全局库 WAL 模式失败: {e}"))?;
         }
-        self.conn
-            .execute_batch(
-                "
-                PRAGMA foreign_keys = ON;
-                PRAGMA synchronous = NORMAL;
-                PRAGMA busy_timeout = 5000;
-                ",
-            )
-            .map_err(|e| format!("配置全局数据库参数失败: {e}"))?;
         self.migrate_schema()
     }
 
     /// 幂等创建与升级 `global.db` 的全部表和新增列（新库建库与旧库重开共用）。
     fn migrate_schema(&self) -> Result<(), String> {
+        let schema_version: i32 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap_or(0);
+        if schema_version >= CURRENT_GLOBAL_SCHEMA_VERSION {
+            return Ok(());
+        }
+
         self.conn
             .execute_batch(
                 "
@@ -223,6 +265,28 @@ impl GlobalDb {
             ensure_column(&self.conn, table, col, def)?;
         }
 
+        self.conn
+            .execute_batch(
+                "
+                CREATE INDEX IF NOT EXISTS idx_outbox_status_send_at
+                    ON outbox(status, send_at);
+                CREATE INDEX IF NOT EXISTS idx_outbox_account_id
+                    ON outbox(account_id);
+                CREATE INDEX IF NOT EXISTS idx_drafts_account_id
+                    ON drafts(account_id);
+                CREATE INDEX IF NOT EXISTS idx_filter_forwards_account_id
+                    ON filter_forwards(account_id);
+                ",
+            )
+            .map_err(|e| format!("创建全局库索引失败: {e}"))?;
+
+        self.conn
+            .execute(
+                &format!("PRAGMA user_version = {CURRENT_GLOBAL_SCHEMA_VERSION}"),
+                [],
+            )
+            .map_err(|e| format!("更新全局库版本失败: {e}"))?;
+
         Ok(())
     }
 
@@ -280,6 +344,12 @@ impl GlobalDb {
         account_id: u32,
         preferred_dir: Option<&str>,
     ) -> Result<(u8, String), String> {
+        let _tx = if self.read_only {
+            None
+        } else {
+            Some(ImmediateTxGuard::begin(&self.conn)?)
+        };
+
         if let Some((slot, existing_dir)) = self
             .conn
             .query_row(
@@ -311,6 +381,9 @@ impl GlobalDb {
                     .map(str::to_string)
                     .unwrap_or_else(|| format!("account_{account_id}")),
             };
+            if let Some(tx) = _tx {
+                tx.commit()?;
+            }
             return Ok((slot, dir));
         }
 
@@ -345,6 +418,10 @@ impl GlobalDb {
                 params![account_id, next_slot, dir],
             )
             .map_err(|e| format!("分配账号存储槽位失败: {e}"))?;
+
+        if let Some(tx) = _tx {
+            tx.commit()?;
+        }
 
         Ok((next_slot, dir))
     }
@@ -642,18 +719,20 @@ impl GlobalDb {
             "#3584e4".to_string()
         };
         let clean_shortcut = shortcut.filter(|s| (1..=9).contains(s));
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| format!("开启更新标签事务失败: {e}"))?;
         if let Some(sc) = clean_shortcut {
-            self.conn
-                .execute(
-                    "UPDATE tags SET shortcut = NULL WHERE shortcut = ?1 AND (?2 IS NULL OR id != ?2)",
-                    params![i64::from(sc), id.map(i64::from)],
-                )
-                .map_err(|e| format!("更新标签快捷键失败: {e}"))?;
+            tx.execute(
+                "UPDATE tags SET shortcut = NULL WHERE shortcut = ?1 AND (?2 IS NULL OR id != ?2)",
+                params![i64::from(sc), id.map(i64::from)],
+            )
+            .map_err(|e| format!("更新标签快捷键失败: {e}"))?;
         }
         let tag_id = match id {
             Some(existing_id) => {
-                let affected = self
-                    .conn
+                let affected = tx
                     .execute(
                         "UPDATE tags SET name = ?1, color = ?2, shortcut = ?3 WHERE id = ?4",
                         params![
@@ -676,21 +755,22 @@ impl GlobalDb {
                 existing_id
             }
             None => {
-                self.conn
-                    .execute(
-                        "INSERT INTO tags (name, color, shortcut) VALUES (?1, ?2, ?3)",
-                        params![clean_name, clean_color, clean_shortcut.map(i64::from)],
-                    )
-                    .map_err(|e| {
-                        if format!("{e}").contains("UNIQUE") {
-                            format!("已存在名为「{clean_name}」的标签")
-                        } else {
-                            format!("创建标签失败: {e}")
-                        }
-                    })?;
-                self.conn.last_insert_rowid().max(0) as u32
+                tx.execute(
+                    "INSERT INTO tags (name, color, shortcut) VALUES (?1, ?2, ?3)",
+                    params![clean_name, clean_color, clean_shortcut.map(i64::from)],
+                )
+                .map_err(|e| {
+                    if format!("{e}").contains("UNIQUE") {
+                        format!("已存在名为「{clean_name}」的标签")
+                    } else {
+                        format!("创建标签失败: {e}")
+                    }
+                })?;
+                tx.last_insert_rowid().max(0) as u32
             }
         };
+        tx.commit()
+            .map_err(|e| format!("提交更新标签事务失败: {e}"))?;
         Ok(TagItem {
             id: tag_id,
             name: clean_name.to_string(),

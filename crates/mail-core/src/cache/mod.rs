@@ -382,12 +382,15 @@ pub fn sanitize_filename(name: &str) -> String {
         .chars()
         .map(|c| match c {
             '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => '_',
             _ => c,
         })
         .collect();
     let safe = safe.trim().trim_matches('.').trim().to_string();
-    if safe.trim_matches('.').is_empty() {
+    if safe.is_empty() {
         "attachment".to_string()
+    } else if crate::config::is_windows_reserved_name(&safe) {
+        format!("_{safe}")
     } else {
         safe
     }
@@ -456,11 +459,17 @@ pub fn unique_attachment_path(dir: &Path, filename: &str) -> PathBuf {
         .chars()
         .map(|c| match c {
             '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => '_',
             _ => c,
         })
         .collect();
-    let safe_name = if safe_name.trim_matches('.').is_empty() {
+    let safe_name = safe_name
+        .trim_matches(|c: char| c == '.' || c.is_whitespace())
+        .to_string();
+    let safe_name = if safe_name.is_empty() {
         "attachment.bin".to_string()
+    } else if crate::config::is_windows_reserved_name(&safe_name) {
+        format!("_{safe_name}")
     } else {
         safe_name
     };
@@ -527,6 +536,7 @@ impl CacheStore {
             return Self::open_for_data_dir(app_data_dir);
         }
         let mail_data_dir = config::resolve_mail_data_dir_in(app_data_dir);
+        sweep_deleted_account_dirs(&mail_data_dir);
         let global = GlobalDb::open_existing(&global_path)?;
         let mut store = Self::from_parts(
             StoreMode::Disk {
@@ -608,6 +618,7 @@ impl CacheStore {
             .map_err(|e| format!("创建数据目录失败 ({}): {e}", app_data_dir.display()))?;
         std::fs::create_dir_all(mail_data_dir)
             .map_err(|e| format!("创建邮件存储目录失败 ({}): {e}", mail_data_dir.display()))?;
+        sweep_deleted_account_dirs(mail_data_dir);
 
         let global_path = config::global_db_in(app_data_dir);
         let legacy_arg = if !global_path.exists() {
@@ -685,7 +696,7 @@ impl CacheStore {
     pub fn checkpoint_and_close_all(&mut self) {
         let drained: Vec<(u32, AccountDb)> = self.accounts.borrow_mut().drain().collect();
         for (_, db) in drained {
-            db.checkpoint();
+            let _ = db.checkpoint();
             drop(db);
         }
         self.global.checkpoint();
@@ -911,7 +922,6 @@ impl CacheStore {
         let mut out = Vec::new();
         for &acc_id in account_ids {
             if let Ok(Some(db)) = self.open_existing_account_for_read(acc_id) {
-                db.checkpoint();
                 let dir_name = self
                     .account_to_slot
                     .borrow()
@@ -2761,7 +2771,7 @@ impl CacheStore {
         let mut dir_to_remove: Option<PathBuf> = None;
         if let Some(db) = self.accounts.borrow_mut().remove(&account_id) {
             dir_to_remove = db.dir.clone();
-            db.checkpoint();
+            let _ = db.checkpoint();
             drop(db);
         }
         if let Some((slot, dir_name)) = self.account_to_slot.borrow_mut().remove(&account_id) {
@@ -2785,7 +2795,31 @@ impl CacheStore {
         }
         if let Some(dir) = dir_to_remove {
             if dir.exists() {
-                let _ = std::fs::remove_dir_all(&dir);
+                let mut removed = false;
+                for attempt in 0..4 {
+                    match std::fs::remove_dir_all(&dir) {
+                        Ok(()) => {
+                            removed = true;
+                            break;
+                        }
+                        Err(_) if attempt < 3 => {
+                            std::thread::sleep(std::time::Duration::from_millis(
+                                25 * (attempt as u64 + 1),
+                            ));
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if !removed && dir.exists() {
+                    if let Some(parent) = dir.parent() {
+                        let ts = chrono::Utc::now().timestamp_millis();
+                        let tombstone = parent.join(format!(".deleted-{account_id}-{ts}"));
+                        std::fs::rename(&dir, &tombstone).map_err(|e| {
+                            format!("无法删除或隔离账号数据目录 ({}): {e}", dir.display())
+                        })?;
+                        let _ = std::fs::remove_dir_all(&tombstone);
+                    }
+                }
             }
         }
         Ok(())
@@ -2967,9 +3001,73 @@ pub(crate) fn sanitize_attachment_filename(raw: &str) -> String {
     let cleaned = cleaned.trim_matches(|c| c == '.' || c == ' ');
     if cleaned.is_empty() {
         "attachment.bin".to_string()
+    } else if crate::config::is_windows_reserved_name(cleaned) {
+        format!("_{cleaned}")
     } else {
         cleaned.to_string()
     }
+}
+
+fn sweep_deleted_account_dirs(mail_data_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(mail_data_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with(".deleted-") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let is_reparse = {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                meta.file_type().is_symlink() || meta.file_attributes() & 0x400 != 0
+            }
+            #[cfg(not(windows))]
+            {
+                meta.file_type().is_symlink()
+            }
+        };
+        if !is_reparse && meta.is_dir() {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn volume_supports_named_streams(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
+    const FILE_NAMED_STREAMS: u32 = 0x0004_0000;
+
+    let path_w: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut vol_buf = vec![0u16; 261];
+    if unsafe { GetVolumePathNameW(path_w.as_ptr(), vol_buf.as_mut_ptr(), vol_buf.len() as u32) }
+        == 0
+    {
+        return true;
+    }
+    let mut fs_flags: u32 = 0;
+    if unsafe {
+        GetVolumeInformationW(
+            vol_buf.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut fs_flags,
+            std::ptr::null_mut(),
+            0,
+        )
+    } == 0
+    {
+        return true;
+    }
+    (fs_flags & FILE_NAMED_STREAMS) != 0
 }
 
 pub(crate) fn deduplicate_filename(filename: &str, used: &mut HashSet<String>) -> String {
@@ -3020,23 +3118,46 @@ pub(crate) fn write_exported_attachment(path: &Path, bytes: &[u8]) -> std::io::R
     };
     let result = (|| {
         file.write_all(bytes)?;
+        file.sync_all()?;
         drop(file);
         #[cfg(windows)]
         {
             use std::os::windows::ffi::OsStrExt;
-            use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING};
+            use windows_sys::Win32::Foundation::{
+                ERROR_INVALID_NAME, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
+            };
+            use windows_sys::Win32::Storage::FileSystem::{
+                MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+            };
             let mut stream = temp.as_os_str().to_os_string();
             stream.push(":Zone.Identifier");
-            std::fs::write(stream, b"[ZoneTransfer]\r\nZoneId=3\r\n").map_err(|e| {
-                std::io::Error::new(
-                    e.kind(),
-                    format!("无法设置 Windows 来源标记，原目标未更改: {e}"),
-                )
-            })?;
+            if let Err(e) = std::fs::write(&stream, b"[ZoneTransfer]\r\nZoneId=3\r\n") {
+                let raw = e.raw_os_error().map(|c| c as u32);
+                let ads_unsupported = matches!(
+                    raw,
+                    Some(c) if c == ERROR_NOT_SUPPORTED
+                        || c == ERROR_INVALID_PARAMETER
+                        || c == ERROR_INVALID_NAME
+                        || c == 120
+                        || c == 282
+                ) || e.kind() == std::io::ErrorKind::Unsupported
+                    || !volume_supports_named_streams(&temp);
+                if !ads_unsupported {
+                    return Err(std::io::Error::new(
+                        e.kind(),
+                        format!("无法设置 Windows 来源标记，原目标未更改: {e}"),
+                    ));
+                }
+            }
             let source: Vec<u16> = temp.as_os_str().encode_wide().chain(Some(0)).collect();
             let dest: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-            if unsafe { MoveFileExW(source.as_ptr(), dest.as_ptr(), MOVEFILE_REPLACE_EXISTING) }
-                == 0
+            if unsafe {
+                MoveFileExW(
+                    source.as_ptr(),
+                    dest.as_ptr(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            } == 0
             {
                 return Err(std::io::Error::last_os_error());
             }

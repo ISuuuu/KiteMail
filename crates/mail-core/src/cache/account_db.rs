@@ -8,7 +8,9 @@
 
 use std::cell::{RefCell, RefMut};
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -26,6 +28,69 @@ use crate::{
     start_of_today_ts, AttachmentMeta, FolderSummary, MailPage, MessageDetail, MessageSort,
     MessageSummary, QuickFilterSet, ThreadMessage,
 };
+
+const CURRENT_MAIL_SCHEMA_VERSION: i32 = 3;
+static ATTACHMENT_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn checkpoint_conn(conn: &Connection) -> Result<(), String> {
+    let (busy, log, checkpointed): (i64, i64, i64) = conn
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .map_err(|e| format!("执行 WAL checkpoint 失败: {e}"))?;
+    if busy != 0 || (log >= 0 && log != checkpointed) {
+        return Err(format!(
+            "WAL checkpoint 未完全落盘 (busy={busy}, log={log}, checkpointed={checkpointed})"
+        ));
+    }
+    Ok(())
+}
+
+fn escape_like(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+struct ReadTxGuard<'a> {
+    conn: &'a Connection,
+    committed: bool,
+}
+
+impl<'a> ReadTxGuard<'a> {
+    fn begin(conn: &'a Connection) -> Result<Self, String> {
+        conn.execute_batch("BEGIN;")
+            .map_err(|e| format!("开启只读快照事务失败: {e}"))?;
+        Ok(Self {
+            conn,
+            committed: false,
+        })
+    }
+
+    fn commit(mut self) -> Result<(), String> {
+        self.conn
+            .execute_batch("COMMIT;")
+            .map_err(|e| format!("提交只读快照事务失败: {e}"))?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for ReadTxGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = self.conn.execute_batch("ROLLBACK;");
+        }
+    }
+}
 
 pub(crate) struct AccountDb {
     pub(crate) account_id: u32,
@@ -285,7 +350,7 @@ impl AccountDb {
             .map_err(|e| format!("打开已有账号索引库失败 ({}): {e}", mail_path.display()))?;
         mail_conn
             .execute_batch(
-                "PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;",
+                "PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;",
             )
             .map_err(|e| format!("配置已有账号索引库失败: {e}"))?;
         Self::migrate_mail_schema(&mail_conn)?;
@@ -350,37 +415,44 @@ impl AccountDb {
         Ok(db)
     }
 
-    pub(crate) fn checkpoint(&self) {
-        if !self.read_only {
-            let _ = self
-                .mail_conn
-                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-            if let Some(ref conn) = *self.content_conn.borrow() {
-                let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-            }
+    pub(crate) fn checkpoint(&self) -> Result<(), String> {
+        if self.read_only {
+            return Ok(());
         }
+        checkpoint_conn(&self.mail_conn)?;
+        if let Some(ref conn) = *self.content_conn.borrow() {
+            checkpoint_conn(conn)?;
+        }
+        Ok(())
     }
 
     fn configure_and_migrate_mail(&self, enable_wal: bool) -> Result<(), String> {
+        self.mail_conn
+            .execute_batch(
+                "
+                PRAGMA busy_timeout = 5000;
+                PRAGMA foreign_keys = ON;
+                PRAGMA synchronous = NORMAL;
+                ",
+            )
+            .map_err(|e| format!("配置账号索引库参数失败: {e}"))?;
         if enable_wal {
             self.mail_conn
                 .execute_batch("PRAGMA journal_mode = WAL;")
                 .map_err(|e| format!("启用账号索引库 WAL 失败: {e}"))?;
         }
-        self.mail_conn
-            .execute_batch(
-                "
-                PRAGMA foreign_keys = ON;
-                PRAGMA synchronous = NORMAL;
-                PRAGMA busy_timeout = 5000;
-                ",
-            )
-            .map_err(|e| format!("配置账号索引库参数失败: {e}"))?;
         Self::migrate_mail_schema(&self.mail_conn)
     }
 
     /// 幂等创建与升级账号 `mail.db` 的表结构、新增列、索引与 FTS5 触发器。
     fn migrate_mail_schema(mail_conn: &Connection) -> Result<(), String> {
+        let schema_version: i32 = mail_conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap_or(0);
+        if schema_version >= CURRENT_MAIL_SCHEMA_VERSION {
+            return Ok(());
+        }
+
         mail_conn
             .execute_batch(
                 "
@@ -523,6 +595,16 @@ impl AccountDb {
                     ON messages(folder_id, remote_id);
                 CREATE INDEX IF NOT EXISTS idx_messages_needing_index
                     ON messages(folder_id, id) WHERE body_loaded = 0 AND index_text IS NULL;
+                CREATE INDEX IF NOT EXISTS idx_messages_snoozed
+                    ON messages(snoozed_until_ts) WHERE snoozed_until_ts > 0;
+                CREATE INDEX IF NOT EXISTS idx_messages_flagged
+                    ON messages(date_ts DESC, uid DESC) WHERE flagged = 1;
+                CREATE INDEX IF NOT EXISTS idx_messages_unread_folder
+                    ON messages(folder_id) WHERE unread = 1;
+                CREATE INDEX IF NOT EXISTS idx_messages_date_ts
+                    ON messages(date_ts);
+                CREATE INDEX IF NOT EXISTS idx_messages_auto_empty
+                    ON messages(folder_id, entered_folder_at, uid);
 
                 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
                     subject,
@@ -566,9 +648,6 @@ impl AccountDb {
             )
             .map_err(|e| format!("初始化账号 FTS5 索引失败: {e}"))?;
 
-        let schema_version: i32 = mail_conn
-            .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .unwrap_or(0);
         if schema_version < 1 {
             mail_conn
                 .execute(
@@ -592,6 +671,14 @@ impl AccountDb {
                 .map_err(|e| format!("初始化历史邮件入夹时间失败: {e}"))?;
             mail_conn
                 .execute("PRAGMA user_version = 2", [])
+                .map_err(|e| format!("更新账号索引库版本失败: {e}"))?;
+        }
+        if schema_version < CURRENT_MAIL_SCHEMA_VERSION {
+            mail_conn
+                .execute(
+                    &format!("PRAGMA user_version = {CURRENT_MAIL_SCHEMA_VERSION}"),
+                    [],
+                )
                 .map_err(|e| format!("更新账号索引库版本失败: {e}"))?;
         }
         Ok(())
@@ -685,14 +772,19 @@ impl AccountDb {
     }
 
     fn configure_content_db(conn: &Connection, enable_wal: bool) -> Result<(), String> {
+        conn.execute_batch(
+            "
+            PRAGMA busy_timeout = 5000;
+            PRAGMA synchronous = NORMAL;
+            ",
+        )
+        .map_err(|e| format!("配置正文库参数失败: {e}"))?;
         if enable_wal {
             conn.execute_batch("PRAGMA journal_mode = WAL;")
                 .map_err(|e| format!("启用正文库 WAL 失败: {e}"))?;
         }
         conn.execute_batch(
             "
-            PRAGMA synchronous = NORMAL;
-            PRAGMA busy_timeout = 5000;
             CREATE TABLE IF NOT EXISTS message_bodies (
                 message_id INTEGER PRIMARY KEY,
                 body_text TEXT NOT NULL DEFAULT '',
@@ -1454,9 +1546,11 @@ impl AccountDb {
         let Some(conn) = self.open_existing_content_conn()? else {
             return Ok(Vec::new());
         };
-        let pattern = format!("%{term_lower}%");
+        let pattern = format!("%{}%", escape_like(term_lower));
         let mut stmt = conn
-            .prepare("SELECT message_id FROM message_bodies WHERE LOWER(body_text) LIKE ?1")
+            .prepare(
+                "SELECT message_id FROM message_bodies WHERE LOWER(body_text) LIKE ?1 ESCAPE '\\'",
+            )
             .map_err(|e| format!("查询正文检索条件失败: {e}"))?;
         let rows = stmt
             .query_map(params![pattern], |row| row.get::<_, u32>(0))
@@ -1493,28 +1587,34 @@ impl AccountDb {
             if own_emails.is_empty() {
                 clauses.push("1 = 0".to_string());
             } else {
-                let parts: Vec<&str> = own_emails
+                let patterns: Vec<String> = own_emails
                     .iter()
-                    .map(|_| "LOWER(m.recipients) LIKE ?")
+                    .map(|email| format!("%{}%", escape_like(email)))
                     .collect();
-                clauses.push(format!("({})", parts.join(" OR ")));
-                for email in own_emails {
-                    args.push(format!("%{email}%").into());
-                }
+                let json = serde_json::to_string(&patterns)
+                    .map_err(|e| format!("序列化本机邮箱过滤条件失败: {e}"))?;
+                clauses.push(
+                    "EXISTS (SELECT 1 FROM json_each(?) AS e WHERE LOWER(m.recipients) LIKE e.value ESCAPE '\\')"
+                        .to_string(),
+                );
+                args.push(json.into());
             }
         }
         if quick_filters.from_contacts {
             if contact_emails_lower.is_empty() {
                 clauses.push("1 = 0".to_string());
             } else {
-                let parts: Vec<&str> = contact_emails_lower
+                let patterns: Vec<String> = contact_emails_lower
                     .iter()
-                    .map(|_| "LOWER(m.sender) LIKE ?")
+                    .map(|email| format!("%{}%", escape_like(email)))
                     .collect();
-                clauses.push(format!("({})", parts.join(" OR ")));
-                for email in contact_emails_lower {
-                    args.push(format!("%{email}%").into());
-                }
+                let json = serde_json::to_string(&patterns)
+                    .map_err(|e| format!("序列化联系人过滤条件失败: {e}"))?;
+                clauses.push(
+                    "EXISTS (SELECT 1 FROM json_each(?) AS c WHERE LOWER(m.sender) LIKE c.value ESCAPE '\\')"
+                        .to_string(),
+                );
+                args.push(json.into());
             }
         }
         if quick_filters.high_importance {
@@ -1543,29 +1643,32 @@ impl AccountDb {
             clauses.push("m.flagged = 1".to_string());
         }
         for val in &parsed.from {
-            clauses.push("LOWER(m.sender) LIKE ?".to_string());
-            args.push(format!("%{val}%").into());
+            clauses.push("LOWER(m.sender) LIKE ? ESCAPE '\\'".to_string());
+            args.push(format!("%{}%", escape_like(val)).into());
         }
         for val in &parsed.to {
-            clauses.push("LOWER(m.recipients) LIKE ?".to_string());
-            args.push(format!("%{val}%").into());
+            clauses.push("LOWER(m.recipients) LIKE ? ESCAPE '\\'".to_string());
+            args.push(format!("%{}%", escape_like(val)).into());
         }
         for val in &parsed.subject {
-            clauses.push("LOWER(m.subject) LIKE ?".to_string());
-            args.push(format!("%{val}%").into());
+            clauses.push("LOWER(m.subject) LIKE ? ESCAPE '\\'".to_string());
+            args.push(format!("%{}%", escape_like(val)).into());
         }
         for val in &parsed.folder {
-            clauses.push("(LOWER(f.name) LIKE ? OR LOWER(f.path) LIKE ?)".to_string());
-            let pat = format!("%{val}%");
+            clauses.push(
+                "(LOWER(f.name) LIKE ? ESCAPE '\\' OR LOWER(f.path) LIKE ? ESCAPE '\\')"
+                    .to_string(),
+            );
+            let pat = format!("%{}%", escape_like(val));
             args.push(pat.clone().into());
             args.push(pat.into());
         }
         for val in &parsed.tags {
             clauses.push(
-                "(',' || REPLACE(LOWER(COALESCE(m.tags, '')), ', ', ',') || ',') LIKE ?"
+                "(',' || REPLACE(LOWER(COALESCE(m.tags, '')), ', ', ',') || ',') LIKE ? ESCAPE '\\'"
                     .to_string(),
             );
-            args.push(format!("%,{val},%").into());
+            args.push(format!("%,{},%", escape_like(val)).into());
         }
         for term in &parsed.terms {
             if let Some(fts_q) = Self::fts5_term(term) {
@@ -1580,25 +1683,28 @@ impl AccountDb {
                 args.push(fts_q.clone().into());
                 args.push(fts_q.into());
             } else {
-                let body_hits = self.find_content_body_hits(&term.to_lowercase())?;
+                let term_lower = term.to_lowercase();
+                let body_hits = self.find_content_body_hits(&term_lower)?;
+                let pat = format!("%{}%", escape_like(&term_lower));
                 if body_hits.is_empty() {
                     clauses.push(
-                        "(LOWER(m.subject) LIKE ? OR LOWER(m.sender) LIKE ? OR LOWER(m.recipients) LIKE ? OR LOWER(m.preview) LIKE ? OR LOWER(COALESCE(m.index_text, '')) LIKE ?)"
+                        "(LOWER(m.subject) LIKE ? ESCAPE '\\' OR LOWER(m.sender) LIKE ? ESCAPE '\\' OR LOWER(m.recipients) LIKE ? ESCAPE '\\' OR LOWER(m.preview) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(m.index_text, '')) LIKE ? ESCAPE '\\')"
                             .to_string(),
                     );
+                    for _ in 0..5 {
+                        args.push(pat.clone().into());
+                    }
                 } else {
-                    let id_list = body_hits
-                        .into_iter()
-                        .map(|id| id.to_string())
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    clauses.push(format!(
-                        "(LOWER(m.subject) LIKE ? OR LOWER(m.sender) LIKE ? OR LOWER(m.recipients) LIKE ? OR LOWER(m.preview) LIKE ? OR LOWER(COALESCE(m.index_text, '')) LIKE ? OR m.id IN ({id_list}))"
-                    ));
-                }
-                let pat = format!("%{term}%");
-                for _ in 0..5 {
-                    args.push(pat.clone().into());
+                    let body_hits_json = serde_json::to_string(&body_hits)
+                        .map_err(|e| format!("序列化正文命中列表失败: {e}"))?;
+                    clauses.push(
+                        "(LOWER(m.subject) LIKE ? ESCAPE '\\' OR LOWER(m.sender) LIKE ? ESCAPE '\\' OR LOWER(m.recipients) LIKE ? ESCAPE '\\' OR LOWER(m.preview) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(m.index_text, '')) LIKE ? ESCAPE '\\' OR m.id IN (SELECT value FROM json_each(?)))"
+                            .to_string(),
+                    );
+                    for _ in 0..5 {
+                        args.push(pat.clone().into());
+                    }
+                    args.push(body_hits_json.into());
                 }
             }
         }
@@ -1626,6 +1732,7 @@ impl AccountDb {
         offset: usize,
         limit: usize,
     ) -> Result<(usize, Vec<MessageSummary>), String> {
+        let read_tx = ReadTxGuard::begin(&self.mail_conn)?;
         let version: i64 = self
             .mail_conn
             .query_row("PRAGMA data_version", [], |row| row.get(0))
@@ -1777,6 +1884,7 @@ impl AccountDb {
         let end = offset.saturating_add(limit).min(total);
         let page_entries = &entries[start..end];
         if page_entries.is_empty() {
+            read_tx.commit()?;
             return Ok((total, Vec::new()));
         }
 
@@ -1826,6 +1934,7 @@ impl AccountDb {
                 items.push(summary);
             }
         }
+        read_tx.commit()?;
         Ok((total, items))
     }
 
@@ -2549,30 +2658,34 @@ impl AccountDb {
         if uids.is_empty() {
             return Ok(Vec::new());
         }
-        let marks = vec!["?"; uids.len()].join(", ");
-        let mut args: Vec<rusqlite::types::Value> = vec![i64::from(local_folder_id).into()];
-        args.extend(uids.iter().map(|u| i64::from(*u).into()));
-        let mut stmt = self
-            .mail_conn
-            .prepare(&format!(
-                "
-                SELECT m.id, m.folder_id, f.path, m.uid, m.sender, m.subject,
-                       m.preview, m.date_ts, m.date_display, m.unread, m.flagged, m.has_attachment,
-                       m.recipients, m.importance, m.tags, m.answered, m.forwarded, m.snoozed_until_ts
-                FROM messages m
-                JOIN folders f ON f.id = m.folder_id
-                WHERE m.folder_id = ? AND m.uid IN ({marks})
-                ORDER BY m.date_ts DESC, m.uid DESC
-                "
-            ))
-            .map_err(|e| format!("准备按 UID 查询邮件摘要失败: {e}"))?;
-        let mut rows = stmt
-            .query_map(rusqlite::params_from_iter(args.iter()), |row| {
-                self.map_local_summary_row(row)
-            })
-            .map_err(|e| format!("执行按 UID 查询邮件摘要失败: {e}"))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| format!("解析按 UID 查询邮件摘要失败: {e}"))?;
+        let mut rows = Vec::new();
+        for chunk in uids.chunks(200) {
+            let marks = vec!["?"; chunk.len()].join(", ");
+            let mut args: Vec<rusqlite::types::Value> = vec![i64::from(local_folder_id).into()];
+            args.extend(chunk.iter().map(|u| i64::from(*u).into()));
+            let mut stmt = self
+                .mail_conn
+                .prepare(&format!(
+                    "
+                    SELECT m.id, m.folder_id, f.path, m.uid, m.sender, m.subject,
+                           m.preview, m.date_ts, m.date_display, m.unread, m.flagged, m.has_attachment,
+                           m.recipients, m.importance, m.tags, m.answered, m.forwarded, m.snoozed_until_ts
+                    FROM messages m
+                    JOIN folders f ON f.id = m.folder_id
+                    WHERE m.folder_id = ? AND m.uid IN ({marks})
+                    "
+                ))
+                .map_err(|e| format!("准备按 UID 查询邮件摘要失败: {e}"))?;
+            let chunk_rows = stmt
+                .query_map(rusqlite::params_from_iter(args.iter()), |row| {
+                    self.map_local_summary_row(row)
+                })
+                .map_err(|e| format!("执行按 UID 查询邮件摘要失败: {e}"))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("解析按 UID 查询邮件摘要失败: {e}"))?;
+            rows.extend(chunk_rows);
+        }
+        rows.sort_by(|a, b| b.date_ts.cmp(&a.date_ts).then_with(|| b.uid.cmp(&a.uid)));
         self.fill_thread_counts(&mut rows);
         Ok(rows)
     }
@@ -3124,7 +3237,13 @@ impl AccountDb {
             .map(|r| r.id)
             .collect();
         let bodies_map = self.load_content_bodies_map(&body_ids)?;
-        let receipt_answers = self.receipt_answers();
+        let msg_ids: Vec<u32> = deduped.iter().map(|r| r.id).collect();
+        let mut attachments_map = self.list_attachments_for_messages(&msg_ids)?;
+        let receipt_answers = if deduped.iter().any(|r| !r.receipt_request.trim().is_empty()) {
+            self.receipt_answers()
+        } else {
+            HashMap::new()
+        };
 
         let mut out = Vec::with_capacity(deduped.len());
         for row in deduped {
@@ -3136,7 +3255,7 @@ impl AccountDb {
             } else {
                 (row.preview, None)
             };
-            let attachments = self.list_attachments(row.id).unwrap_or_default();
+            let attachments = attachments_map.remove(&row.id).unwrap_or_default();
             let receipt = decode_receipt_request(&row.receipt_request);
             let receipt_answer = receipt.as_ref().and_then(|r| {
                 let key_mid = if r.message_id.trim().is_empty() {
@@ -3168,6 +3287,59 @@ impl AccountDb {
                 receipt,
                 receipt_answer,
             });
+        }
+        Ok(out)
+    }
+
+    fn list_attachments_for_messages(
+        &self,
+        local_msg_ids: &[u32],
+    ) -> Result<HashMap<u32, Vec<AttachmentMeta>>, String> {
+        let mut out: HashMap<u32, Vec<AttachmentMeta>> = HashMap::new();
+        if local_msg_ids.is_empty() {
+            return Ok(out);
+        }
+        for chunk in local_msg_ids.chunks(200) {
+            let marks = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "
+                SELECT message_id, id, filename, mime_type, size_bytes, downloaded
+                FROM attachments
+                WHERE message_id IN ({marks})
+                ORDER BY message_id ASC, id ASC
+                "
+            );
+            let args: Vec<rusqlite::types::Value> =
+                chunk.iter().map(|&id| i64::from(id).into()).collect();
+            let mut stmt = self
+                .mail_conn
+                .prepare(&sql)
+                .map_err(|e| format!("批量查询附件列表失败: {e}"))?;
+            let raw_rows = stmt
+                .query_map(rusqlite::params_from_iter(args.iter()), |row| {
+                    Ok((
+                        row.get::<_, u32>(0)?,
+                        row.get::<_, u32>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, i64>(4)?.max(0) as usize,
+                        row.get::<_, i32>(5)? != 0,
+                    ))
+                })
+                .map_err(|e| format!("批量读取附件记录失败: {e}"))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("批量解析附件记录失败: {e}"))?;
+            for (local_msg_id, local_att_id, filename, mime_type, size_bytes, downloaded) in
+                raw_rows
+            {
+                out.entry(local_msg_id).or_default().push(AttachmentMeta {
+                    id: self.encode(local_att_id)?,
+                    filename,
+                    mime_type,
+                    size_bytes,
+                    downloaded,
+                });
+            }
         }
         Ok(out)
     }
@@ -3323,75 +3495,74 @@ impl AccountDb {
     /// when SQLite reports FTS5 or index corruption on `mail.db`.
     fn repair_mail_index_fts(&mut self) -> Result<(), String> {
         // `messages_index_fts` uses `content=''` (contentless), so FTS5 `'rebuild'` is rejected
-        // by SQLite; drop and recreate the virtual table and its delete trigger instead.
-        self.mail_conn
-            .execute_batch(
-                "
-                DROP TRIGGER IF EXISTS messages_index_ad;
-                DROP TABLE IF EXISTS messages_index_fts;
-                CREATE VIRTUAL TABLE IF NOT EXISTS messages_index_fts USING fts5(
-                    index_text,
-                    content='',
-                    contentless_delete=1,
-                    tokenize='unicode61 remove_diacritics 2'
-                );
-                CREATE TRIGGER IF NOT EXISTS messages_index_ad AFTER DELETE ON messages BEGIN
-                    DELETE FROM messages_index_fts WHERE rowid = old.id;
-                END;
-                ",
-            )
-            .map_err(|e| format!("重建正文 FTS5 表失败: {e}"))?;
+        // by SQLite; drop and recreate the virtual table and its delete trigger inside a
+        // single transaction so a partial failure cannot leave triggers or tables missing.
+        let tx = self
+            .mail_conn
+            .transaction()
+            .map_err(|e| format!("开启重建 FTS 索引事务失败: {e}"))?;
+        tx.execute_batch(
+            "
+            DROP TRIGGER IF EXISTS messages_index_ad;
+            DROP TABLE IF EXISTS messages_index_fts;
+            CREATE VIRTUAL TABLE IF NOT EXISTS messages_index_fts USING fts5(
+                index_text,
+                content='',
+                contentless_delete=1,
+                tokenize='unicode61 remove_diacritics 2'
+            );
+            CREATE TRIGGER IF NOT EXISTS messages_index_ad AFTER DELETE ON messages BEGIN
+                DELETE FROM messages_index_fts WHERE rowid = old.id;
+            END;
+            ",
+        )
+        .map_err(|e| format!("重建正文 FTS5 表失败: {e}"))?;
 
-        if let Err(err) = self.mail_conn.execute_batch("REINDEX;") {
+        if let Err(err) = tx.execute_batch("REINDEX;") {
             if !is_sqlite_corruption_error(&err) {
                 return Err(format!("整理账号索引库失败: {err}"));
             }
             // If `messages_fts` (header FTS) was also corrupted and blocked REINDEX, drop and rebuild it too.
-            self.mail_conn
-                .execute_batch(
-                    "
-                    DROP TRIGGER IF EXISTS messages_ai;
-                    DROP TRIGGER IF EXISTS messages_ad;
-                    DROP TRIGGER IF EXISTS messages_au;
-                    DROP TABLE IF EXISTS messages_fts;
-                    CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
-                        subject,
-                        sender,
-                        recipients,
-                        preview,
-                        content='messages',
-                        content_rowid='id',
-                        tokenize='unicode61 remove_diacritics 2'
-                    );
-                    CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
-                        INSERT INTO messages_fts(rowid, subject, sender, recipients, preview)
-                        VALUES (new.id, new.subject, new.sender, new.recipients, new.preview);
-                    END;
-                    CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
-                        INSERT INTO messages_fts(messages_fts, rowid, subject, sender, recipients, preview)
-                        VALUES ('delete', old.id, old.subject, old.sender, old.recipients, old.preview);
-                    END;
-                    CREATE TRIGGER IF NOT EXISTS messages_au
-                    AFTER UPDATE OF subject, sender, recipients, preview ON messages BEGIN
-                        INSERT INTO messages_fts(messages_fts, rowid, subject, sender, recipients, preview)
-                        VALUES ('delete', old.id, old.subject, old.sender, old.recipients, old.preview);
-                        INSERT INTO messages_fts(rowid, subject, sender, recipients, preview)
-                        VALUES (new.id, new.subject, new.sender, new.recipients, new.preview);
-                    END;
-                    REINDEX;
-                    INSERT INTO messages_fts(messages_fts) VALUES('rebuild');
-                    ",
-                )
-                .map_err(|e| format!("重建邮件头 FTS5 索引失败: {e}"))?;
+            tx.execute_batch(
+                "
+                DROP TRIGGER IF EXISTS messages_ai;
+                DROP TRIGGER IF EXISTS messages_ad;
+                DROP TRIGGER IF EXISTS messages_au;
+                DROP TABLE IF EXISTS messages_fts;
+                CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+                    subject,
+                    sender,
+                    recipients,
+                    preview,
+                    content='messages',
+                    content_rowid='id',
+                    tokenize='unicode61 remove_diacritics 2'
+                );
+                CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+                    INSERT INTO messages_fts(rowid, subject, sender, recipients, preview)
+                    VALUES (new.id, new.subject, new.sender, new.recipients, new.preview);
+                END;
+                CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
+                    INSERT INTO messages_fts(messages_fts, rowid, subject, sender, recipients, preview)
+                    VALUES ('delete', old.id, old.subject, old.sender, old.recipients, old.preview);
+                END;
+                CREATE TRIGGER IF NOT EXISTS messages_au
+                AFTER UPDATE OF subject, sender, recipients, preview ON messages BEGIN
+                    INSERT INTO messages_fts(messages_fts, rowid, subject, sender, recipients, preview)
+                    VALUES ('delete', old.id, old.subject, old.sender, old.recipients, old.preview);
+                    INSERT INTO messages_fts(rowid, subject, sender, recipients, preview)
+                    VALUES (new.id, new.subject, new.sender, new.recipients, new.preview);
+                END;
+                REINDEX;
+                INSERT INTO messages_fts(messages_fts) VALUES('rebuild');
+                ",
+            )
+            .map_err(|e| format!("重建邮件头 FTS5 索引失败: {e}"))?;
         }
 
         // Repopulate `messages_index_fts` from header-indexed rows (`messages.index_text`,
         // restricted to `body_loaded = 0` so dirty rows cannot collide on `rowid`)
         // and stream cached cold bodies from `content.db` in batches by `message_id`.
-        let tx = self
-            .mail_conn
-            .transaction()
-            .map_err(|e| format!("开启重建 FTS 索引事务失败: {e}"))?;
         tx.execute(
             "INSERT INTO messages_index_fts(rowid, index_text)
              SELECT id, index_text FROM messages
@@ -3591,7 +3762,7 @@ impl AccountDb {
                 .map_err(|e| format!("解析附件总览结果失败: {e}"))?;
             rows
         } else {
-            let pattern = format!("%{trimmed}%");
+            let pattern = format!("%{}%", escape_like(trimmed));
             let mut stmt = self
                 .mail_conn
                 .prepare(
@@ -3600,7 +3771,7 @@ impl AccountDb {
                            m.sender, m.subject, m.date_display, m.date_ts, a.downloaded
                     FROM attachments a
                     JOIN messages m ON m.id = a.message_id
-                    WHERE (a.filename LIKE ?1 OR m.sender LIKE ?1 OR m.subject LIKE ?1)
+                    WHERE (a.filename LIKE ?1 ESCAPE '\\' OR m.sender LIKE ?1 ESCAPE '\\' OR m.subject LIKE ?1 ESCAPE '\\')
                     ORDER BY m.date_ts DESC, a.id ASC
                     LIMIT ?2
                     ",
@@ -4044,23 +4215,26 @@ impl AccountDb {
     }
 
     pub(crate) fn set_folder_all_seen(&mut self, local_folder_id: u32) -> Result<(), String> {
-        self.mail_conn
-            .execute(
-                "UPDATE messages SET unread = 0 WHERE folder_id = ?1",
-                params![local_folder_id],
-            )
-            .map_err(|e| format!("批量更新已读状态失败: {e}"))?;
-        self.mail_conn
-            .execute(
-                "
-                UPDATE folders
-                SET unread_count = (SELECT COUNT(*) FROM messages WHERE folder_id = ?1 AND unread = 1)
-                WHERE id = ?1
-                ",
-                params![local_folder_id],
-            )
-            .map_err(|e| format!("更新文件夹未读数失败: {e}"))?;
-        Ok(())
+        let tx = self
+            .mail_conn
+            .transaction()
+            .map_err(|e| format!("开启批量已读事务失败: {e}"))?;
+        tx.execute(
+            "UPDATE messages SET unread = 0 WHERE folder_id = ?1",
+            params![local_folder_id],
+        )
+        .map_err(|e| format!("批量更新已读状态失败: {e}"))?;
+        tx.execute(
+            "
+            UPDATE folders
+            SET unread_count = (SELECT COUNT(*) FROM messages WHERE folder_id = ?1 AND unread = 1)
+            WHERE id = ?1
+            ",
+            params![local_folder_id],
+        )
+        .map_err(|e| format!("更新文件夹未读数失败: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("提交批量已读事务失败: {e}"))
     }
 
     pub(crate) fn clear_folder(&mut self, local_folder_id: u32) -> Result<(), String> {
@@ -4234,30 +4408,56 @@ impl AccountDb {
         &mut self,
         now_ts: i64,
     ) -> Result<Vec<(u32, u32, String)>, String> {
-        let mut stmt = self
+        let tx = self
             .mail_conn
-            .prepare(
-                "SELECT id, subject FROM messages
-                 WHERE snoozed_until_ts > 0 AND snoozed_until_ts <= ?1",
-            )
-            .map_err(|e| format!("查询到期稍后提醒失败: {e}"))?;
-        let due_raw: Vec<(u32, String)> = stmt
-            .query_map(params![now_ts], |row| Ok((row.get(0)?, row.get(1)?)))
-            .map_err(|e| format!("读取到期稍后提醒失败: {e}"))?
-            .filter_map(Result::ok)
-            .collect();
-        drop(stmt);
-        if !due_raw.is_empty() {
-            self.mail_conn
-                .execute(
-                    "UPDATE messages SET snoozed_until_ts = 0, unread = 1
+            .transaction()
+            .map_err(|e| format!("开启唤醒稍后提醒事务失败: {e}"))?;
+        let due_raw: Vec<(u32, u32, String)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id, folder_id, subject FROM messages
                      WHERE snoozed_until_ts > 0 AND snoozed_until_ts <= ?1",
-                    params![now_ts],
                 )
-                .map_err(|e| format!("唤醒稍后提醒邮件失败: {e}"))?;
+                .map_err(|e| format!("查询到期稍后提醒失败: {e}"))?;
+            let rows = stmt
+                .query_map(params![now_ts], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+                .map_err(|e| format!("读取到期稍后提醒失败: {e}"))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("解析到期稍后提醒失败: {e}"))?;
+            rows
+        };
+        if !due_raw.is_empty() {
+            tx.execute(
+                "UPDATE messages SET snoozed_until_ts = 0, unread = 1
+                 WHERE snoozed_until_ts > 0 AND snoozed_until_ts <= ?1",
+                params![now_ts],
+            )
+            .map_err(|e| format!("唤醒稍后提醒邮件失败: {e}"))?;
+
+            let mut affected_folders: Vec<u32> = due_raw.iter().map(|(_, fid, _)| *fid).collect();
+            affected_folders.sort_unstable();
+            affected_folders.dedup();
+            let mut upd_folder = tx
+                .prepare(
+                    "
+                    UPDATE folders
+                    SET unread_count = (SELECT COUNT(*) FROM messages WHERE folder_id = ?1 AND unread = 1)
+                    WHERE id = ?1
+                    ",
+                )
+                .map_err(|e| format!("准备更新唤醒文件夹未读数失败: {e}"))?;
+            for folder_id in affected_folders {
+                upd_folder
+                    .execute(params![folder_id])
+                    .map_err(|e| format!("更新唤醒文件夹未读数失败: {e}"))?;
+            }
         }
+        tx.commit()
+            .map_err(|e| format!("提交唤醒稍后提醒事务失败: {e}"))?;
         let mut out = Vec::with_capacity(due_raw.len());
-        for (local_id, subject) in due_raw {
+        for (local_id, _, subject) in due_raw {
             out.push((self.encode(local_id)?, self.account_id, subject));
         }
         Ok(out)
@@ -4268,6 +4468,9 @@ impl AccountDb {
         local_msg_id: u32,
         target_folder_path: &str,
     ) -> Result<(), String> {
+        let src_body = self
+            .load_content_bodies_map(&[local_msg_id])?
+            .remove(&local_msg_id);
         let tx = self
             .mail_conn
             .transaction()
@@ -4300,7 +4503,7 @@ impl AccountDb {
                 SELECT
                     ?1, ?2, '', message_id, in_reply_to, references_header,
                     sender, recipients, cc, subject, thread_subject, preview, date_ts, date_display,
-                    unread, flagged, has_attachment, body_loaded, body_cached_at, index_text,
+                    unread, flagged, has_attachment, 0, 0, index_text,
                     list_unsubscribe, list_unsubscribe_post, auth_results,
                     importance, tags, answered, forwarded, snoozed_until_ts, ?4
                 FROM messages
@@ -4321,12 +4524,30 @@ impl AccountDb {
                 )
                 .map_err(|e| format!("读取复制邮件索引失败: {e}"))?;
             sync_message_rfc_refs(&tx, new_row_id, &msg_id, &irt, &refs)?;
-            if let Some(txt) = index_text.filter(|s| !s.is_empty()) {
-                let _ = tx.execute(
-                    "INSERT INTO messages_index_fts(rowid, index_text) VALUES (?1, ?2)",
-                    params![new_row_id, txt],
-                );
+            if src_body.is_none() {
+                if let Some(txt) = index_text.filter(|s| !s.is_empty()) {
+                    tx.execute(
+                        "DELETE FROM messages_index_fts WHERE rowid = ?1",
+                        params![new_row_id],
+                    )
+                    .map_err(|e| format!("清理复制邮件搜索索引失败: {e}"))?;
+                    tx.execute(
+                        "INSERT INTO messages_index_fts(rowid, index_text) VALUES (?1, ?2)",
+                        params![new_row_id, txt],
+                    )
+                    .map_err(|e| format!("写入复制邮件搜索索引失败: {e}"))?;
+                }
             }
+            tx.execute(
+                "
+                UPDATE folders
+                SET unread_count = (SELECT COUNT(*) FROM messages WHERE folder_id = ?1 AND unread = 1),
+                    total_count = (SELECT COUNT(*) FROM messages WHERE folder_id = ?1)
+                WHERE id = ?1
+                ",
+                params![target_folder_id],
+            )
+            .map_err(|e| format!("更新目标文件夹计数失败: {e}"))?;
             Some(new_row_id)
         } else {
             None
@@ -4334,23 +4555,47 @@ impl AccountDb {
         tx.commit()
             .map_err(|e| format!("提交复制邮件事务失败: {e}"))?;
 
-        if let Some(new_id) = new_local_id {
-            if let Ok(map) = self.load_content_bodies_map(&[local_msg_id]) {
-                if let Some((text, html)) = map.get(&local_msg_id) {
-                    if let Ok(Some(c)) = self.ensure_content_conn() {
-                        let _ = c.execute(
-                            "INSERT OR REPLACE INTO message_bodies (message_id, body_text, body_html) VALUES (?1, ?2, ?3)",
-                            params![new_id, text, html],
-                        );
-                    }
-                    if !text.is_empty() {
-                        let _ = self.mail_conn.execute(
-                            "INSERT INTO messages_index_fts(rowid, index_text) VALUES (?1, ?2)",
-                            params![new_id, text],
-                        );
-                    }
-                }
+        if let (Some(new_id), Some((text, html))) = (new_local_id, src_body) {
+            {
+                let content_conn = self
+                    .ensure_content_conn()?
+                    .ok_or_else(|| "无法以可写方式打开正文库".to_string())?;
+                content_conn
+                    .execute(
+                        "
+                        INSERT INTO message_bodies (message_id, body_text, body_html)
+                        VALUES (?1, ?2, ?3)
+                        ON CONFLICT(message_id) DO UPDATE SET
+                            body_text = excluded.body_text,
+                            body_html = excluded.body_html
+                        ",
+                        params![new_id, text, html],
+                    )
+                    .map_err(|e| format!("写入复制邮件正文库失败: {e}"))?;
             }
+            let tx2 = self
+                .mail_conn
+                .transaction()
+                .map_err(|e| format!("开启更新复制邮件正文标记事务失败: {e}"))?;
+            tx2.execute(
+                "UPDATE messages SET body_loaded = 1, body_cached_at = ?1, index_text = NULL WHERE id = ?2",
+                params![entered_at, new_id],
+            )
+            .map_err(|e| format!("更新复制邮件正文标记失败: {e}"))?;
+            tx2.execute(
+                "DELETE FROM messages_index_fts WHERE rowid = ?1",
+                params![new_id],
+            )
+            .map_err(|e| format!("清理复制邮件旧 FTS5 索引失败: {e}"))?;
+            if !text.is_empty() {
+                tx2.execute(
+                    "INSERT INTO messages_index_fts(rowid, index_text) VALUES (?1, ?2)",
+                    params![new_id, text],
+                )
+                .map_err(|e| format!("写入复制邮件正文 FTS5 索引失败: {e}"))?;
+            }
+            tx2.commit()
+                .map_err(|e| format!("提交复制邮件正文标记事务失败: {e}"))?;
         }
         Ok(())
     }
@@ -4440,6 +4685,7 @@ impl AccountDb {
             .unwrap_or(1);
 
         let entered_at = chrono::Utc::now().timestamp().max(1);
+        let has_body = payload.body.is_some();
         tx.execute(
             "
             INSERT INTO messages (
@@ -4451,7 +4697,7 @@ impl AccountDb {
             )
             VALUES (
                 ?1, ?2, '', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-                ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28
+                ?14, ?15, ?16, 0, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27
             )
             ",
             params![
@@ -4471,8 +4717,7 @@ impl AccountDb {
                 payload.unread,
                 payload.flagged,
                 payload.has_attachment,
-                payload.body_loaded,
-                payload.body_cached_at,
+                if has_body { 0 } else { payload.body_cached_at },
                 payload.index_text,
                 payload.list_unsubscribe,
                 payload.list_unsubscribe_post,
@@ -4495,28 +4740,84 @@ impl AccountDb {
             &payload.in_reply_to,
             &payload.references_header,
         )?;
-        let fts_text = payload
-            .body
-            .as_ref()
-            .map(|(t, _)| t.as_str())
-            .or(payload.index_text.as_deref())
-            .unwrap_or("");
-        if !fts_text.is_empty() {
-            let _ = tx.execute(
-                "INSERT INTO messages_index_fts(rowid, index_text) VALUES (?1, ?2)",
-                params![new_row_id, fts_text],
-            );
+        if !has_body {
+            if let Some(txt) = payload.index_text.as_deref().filter(|s| !s.is_empty()) {
+                tx.execute(
+                    "DELETE FROM messages_index_fts WHERE rowid = ?1",
+                    params![new_row_id],
+                )
+                .map_err(|e| format!("清理跨账号复制搜索索引失败: {e}"))?;
+                tx.execute(
+                    "INSERT INTO messages_index_fts(rowid, index_text) VALUES (?1, ?2)",
+                    params![new_row_id, txt],
+                )
+                .map_err(|e| format!("写入跨账号复制搜索索引失败: {e}"))?;
+            }
         }
+        tx.execute(
+            "
+            UPDATE folders
+            SET unread_count = (SELECT COUNT(*) FROM messages WHERE folder_id = ?1 AND unread = 1),
+                total_count = (SELECT COUNT(*) FROM messages WHERE folder_id = ?1)
+            WHERE id = ?1
+            ",
+            params![target_folder_id],
+        )
+        .map_err(|e| format!("更新跨账号复制目标文件夹计数失败: {e}"))?;
         tx.commit()
             .map_err(|e| format!("提交跨账号复制事务失败: {e}"))?;
 
         if let Some((ref text, ref html)) = payload.body {
-            if let Ok(Some(c)) = self.ensure_content_conn() {
-                let _ = c.execute(
-                    "INSERT OR REPLACE INTO message_bodies (message_id, body_text, body_html) VALUES (?1, ?2, ?3)",
-                    params![new_row_id, text, html],
-                );
+            {
+                let content_conn = self
+                    .ensure_content_conn()?
+                    .ok_or_else(|| "无法以可写方式打开正文库".to_string())?;
+                content_conn
+                    .execute(
+                        "
+                        INSERT INTO message_bodies (message_id, body_text, body_html)
+                        VALUES (?1, ?2, ?3)
+                        ON CONFLICT(message_id) DO UPDATE SET
+                            body_text = excluded.body_text,
+                            body_html = excluded.body_html
+                        ",
+                        params![new_row_id, text, html],
+                    )
+                    .map_err(|e| format!("写入跨账号复制正文库失败: {e}"))?;
             }
+            let tx2 = self
+                .mail_conn
+                .transaction()
+                .map_err(|e| format!("开启更新跨账号复制正文标记事务失败: {e}"))?;
+            let loaded_flag = if payload.body_loaded != 0 {
+                payload.body_loaded
+            } else {
+                1
+            };
+            tx2.execute(
+                "UPDATE messages SET body_loaded = ?1, body_cached_at = ?2, index_text = NULL WHERE id = ?3",
+                params![loaded_flag, payload.body_cached_at, new_row_id],
+            )
+            .map_err(|e| format!("更新跨账号复制正文标记失败: {e}"))?;
+            tx2.execute(
+                "DELETE FROM messages_index_fts WHERE rowid = ?1",
+                params![new_row_id],
+            )
+            .map_err(|e| format!("清理跨账号复制旧 FTS5 索引失败: {e}"))?;
+            let fts_text = if !text.is_empty() {
+                text.as_str()
+            } else {
+                payload.index_text.as_deref().unwrap_or("")
+            };
+            if !fts_text.is_empty() {
+                tx2.execute(
+                    "INSERT INTO messages_index_fts(rowid, index_text) VALUES (?1, ?2)",
+                    params![new_row_id, fts_text],
+                )
+                .map_err(|e| format!("写入跨账号复制正文 FTS5 索引失败: {e}"))?;
+            }
+            tx2.commit()
+                .map_err(|e| format!("提交跨账号复制正文标记事务失败: {e}"))?;
         }
         Ok(())
     }
@@ -4663,16 +4964,70 @@ pub(crate) fn write_attachment_file(
         .map_err(|e| format!("创建附件分桶目录失败 ({}): {e}", bucket_dir.display()))?;
     let rel = sharded_attachment_rel_path(local_att_id);
     let target = dir.join(&rel);
-    let tmp = bucket_dir.join(format!("{local_att_id}.bin.tmp"));
-    std::fs::write(&tmp, bytes)
-        .map_err(|e| format!("写入临时附件文件失败 ({}): {e}", tmp.display()))?;
-    if target.exists() {
-        let _ = std::fs::remove_file(&target);
+    let pid = std::process::id();
+    let (tmp, mut file) = loop {
+        let seq = ATTACHMENT_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = bucket_dir.join(format!(".{local_att_id}.{pid}.{seq}.bin.tmp"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => break (candidate, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "写入临时附件文件失败 ({}): {e}",
+                    candidate.display()
+                ));
+            }
+        }
+    };
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("写入临时附件文件失败 ({}): {e}", tmp.display()));
     }
+    drop(file);
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
+        use windows_sys::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+        let src: Vec<u16> = tmp.as_os_str().encode_wide().chain(Some(0)).collect();
+        let dst: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
+        let flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
+        let mut last_err = None;
+        for attempt in 0..8 {
+            if unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), flags) } != 0 {
+                last_err = None;
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            let raw = err.raw_os_error().unwrap_or_default() as u32;
+            if (raw == ERROR_SHARING_VIOLATION || raw == ERROR_ACCESS_DENIED) && attempt < 7 {
+                last_err = Some(err);
+                std::thread::sleep(std::time::Duration::from_millis(10 * (attempt as u64 + 1)));
+                continue;
+            }
+            last_err = Some(err);
+            break;
+        }
+        if let Some(err) = last_err {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("提交附件文件失败 ({}): {err}", target.display()));
+        }
+    }
+
+    #[cfg(not(windows))]
     if let Err(err) = std::fs::rename(&tmp, &target) {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("提交附件文件失败 ({}): {err}", target.display()));
     }
+
     Ok(rel)
 }
 

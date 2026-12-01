@@ -147,6 +147,7 @@ fn attachments_index_is_created_when_existing_database_reopens() {
     cache.with_account_mail_conn(1, |conn| {
         conn.execute("DROP INDEX idx_attachments_message_id", [])
             .unwrap();
+        conn.execute("PRAGMA user_version = 0", []).unwrap();
     });
     drop(cache);
     let mut cache = CacheStore::open_for_data_dir_existing(&dir).unwrap();
@@ -5931,9 +5932,246 @@ fn schema_v1_to_v2_migration_backfills_entered_folder_at() {
         let ver: i32 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 2);
+        assert_eq!(ver, 3);
     });
 
     drop(cache);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn like_escaping_prevents_wildcard_injection_across_search_paths() {
+    let mut cache = CacheStore::open_in_memory().unwrap();
+    let inbox = cache.sync_folders(1, &[folder("收件箱", "INBOX")]).unwrap()[0].id;
+    let h1 = header_with(
+        1,
+        "100%_complete\\path",
+        "wild_card@example.com",
+        "dest@example.com",
+        false,
+        true,
+        1_700_000_001,
+    );
+    let h2 = header_with(
+        2,
+        "1000 complete path",
+        "wildXcard@example.com",
+        "dest@example.com",
+        false,
+        true,
+        1_700_000_002,
+    );
+    cache
+        .commit_folder_headers(1, inbox, 1, &[h1, h2], None)
+        .unwrap();
+
+    // Literal `%` and `_` in subject: must match h1 only, not h2.
+    let page = cache
+        .list_messages_page(inbox, "subject:100%_", 0, 50)
+        .unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(page.items[0].uid, 1);
+
+    // Literal `_` in from: must match wild_card, not wildXcard.
+    let page_from = cache
+        .list_messages_page(inbox, "from:wild_card", 0, 50)
+        .unwrap();
+    assert_eq!(page_from.total, 1);
+    assert_eq!(page_from.items[0].uid, 1);
+
+    // Literal `\` in non-FTS term (punctuation forces LIKE fallback): must match h1 only.
+    let page_term = cache
+        .list_messages_page(inbox, "complete\\path", 0, 50)
+        .unwrap();
+    assert_eq!(page_term.total, 1);
+    assert_eq!(page_term.items[0].uid, 1);
+}
+
+#[test]
+fn from_contacts_handles_more_than_1000_contacts_and_large_uid_batches() {
+    let mut cache = CacheStore::open_in_memory().unwrap();
+    let inbox = cache.sync_folders(1, &[folder("收件箱", "INBOX")]).unwrap()[0].id;
+
+    let mut contacts = Vec::with_capacity(1200);
+    for i in 0..1200 {
+        contacts.push(UserContact {
+            email: format!("contact{i}@example.com"),
+            display_name: format!("Contact {i}"),
+            ..UserContact::default()
+        });
+    }
+    cache.import_user_contacts(&contacts).unwrap();
+
+    let h_match = header_with(
+        1,
+        "From contact 1150",
+        "Contact 1150 <contact1150@example.com>",
+        "me@example.com",
+        false,
+        true,
+        1_700_000_010,
+    );
+    let h_other = header_with(
+        2,
+        "From stranger",
+        "stranger@example.net",
+        "me@example.com",
+        false,
+        true,
+        1_700_000_011,
+    );
+    cache
+        .commit_folder_headers(1, inbox, 1, &[h_match, h_other], None)
+        .unwrap();
+
+    let qf = QuickFilterSet {
+        from_contacts: true,
+        ..QuickFilterSet::default()
+    };
+    let page = cache
+        .list_messages_page_with_options(inbox, "", qf, MessageSort::DateNewest, 0, 50)
+        .unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(page.items[0].uid, 1);
+
+    // Also verify list_summaries_by_uids works beyond 1000 UIDs via 200-item chunking.
+    let uids: Vec<u32> = (1..=1200).collect();
+    let summaries = cache.list_summaries_by_uids(inbox, &uids).unwrap();
+    assert_eq!(summaries.len(), 2);
+}
+
+#[test]
+fn wake_due_snoozed_updates_folder_unread_count_atomically() {
+    let mut cache = CacheStore::open_in_memory().unwrap();
+    let inbox = cache.sync_folders(1, &[folder("收件箱", "INBOX")]).unwrap()[0].id;
+    let mut h = sample_header(1, "Snoozed mail");
+    h.unread = false;
+    cache
+        .commit_folder_headers(1, inbox, 1, &[h], None)
+        .unwrap();
+
+    let before_folders = cache.list_folders(1).unwrap();
+    assert_eq!(before_folders[0].unread_count, 0);
+
+    let msg_id = cache.list_messages_page(inbox, "", 0, 10).unwrap().items[0].id;
+    cache.snooze_message(msg_id, 100).unwrap();
+    let woken = cache.wake_due_snoozed(200).unwrap();
+    assert_eq!(woken.len(), 1);
+    assert_eq!(woken[0].2, "Snoozed mail");
+
+    let after_folders = cache.list_folders(1).unwrap();
+    assert_eq!(after_folders[0].unread_count, 1);
+}
+
+#[test]
+fn copy_message_updates_target_folder_counts_and_preserves_body() {
+    let mut cache = CacheStore::open_in_memory().unwrap();
+    let folders = cache
+        .sync_folders(1, &[folder("收件箱", "INBOX"), folder("归档", "Archive")])
+        .unwrap();
+    let inbox = folders[0].id;
+    let archive = folders[1].id;
+
+    let h = sample_header(1, "Copy me");
+    cache
+        .commit_folder_headers(1, inbox, 1, &[h], None)
+        .unwrap();
+    let msg_id = cache.list_messages_page(inbox, "", 0, 10).unwrap().items[0].id;
+    cache
+        .store_message_body_with_html(
+            msg_id,
+            "unique copy body text",
+            Some("<p>unique copy body text</p>"),
+            &[],
+            None,
+            false,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+    cache.copy_message_to_folder(msg_id, 1, "Archive").unwrap();
+
+    let folders_after = cache.list_folders(1).unwrap();
+    let archive_summary = folders_after.iter().find(|f| f.id == archive).unwrap();
+    assert_eq!(archive_summary.total_count, 1);
+    assert_eq!(archive_summary.unread_count, 1);
+
+    let copied_page = cache.list_messages_page(archive, "", 0, 10).unwrap();
+    assert_eq!(copied_page.total, 1);
+    let (detail, _, _) = cache
+        .get_message_detail(copied_page.items[0].id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(detail.body_text, "unique copy body text");
+}
+
+#[test]
+fn windows_reserved_device_names_and_deleted_tombstones_are_handled_safely() {
+    let dir = temp_cache_dir("reserved-and-tombstone");
+    assert_eq!(sanitize_filename("CON"), "_CON");
+    assert_eq!(sanitize_filename("nul.txt"), "_nul.txt");
+    assert_eq!(sanitize_attachment_filename("COM1.pdf"), "_COM1.pdf");
+    assert_eq!(
+        unique_attachment_path(&dir, "LPT9.doc")
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "_LPT9.doc"
+    );
+
+    // Tombstone `.deleted-*` folders must be ignored during inspection and swept on startup.
+    let tombstone = dir.join("mail").join(".deleted-99-12345");
+    std::fs::create_dir_all(&tombstone).unwrap();
+    std::fs::write(tombstone.join("mail.db"), b"stale").unwrap();
+    assert!(!dir_has_account_mail_data(&dir.join("mail")));
+    let insp = inspect_mail_data_dir(&dir.join("mail"), &[]);
+    assert!(insp.existing_accounts.is_empty());
+
+    let cache = CacheStore::open_for_data_dir(&dir).unwrap();
+    assert!(!tombstone.exists());
+    drop(cache);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn new_account_and_global_indexes_are_created() {
+    let mut cache = CacheStore::open_in_memory().unwrap();
+    cache.sync_folders(1, &[folder("收件箱", "INBOX")]).unwrap();
+    cache.with_account_mail_conn(1, |conn| {
+        for idx in [
+            "idx_messages_snoozed",
+            "idx_messages_flagged",
+            "idx_messages_unread_folder",
+            "idx_messages_date_ts",
+            "idx_messages_auto_empty",
+        ] {
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?1",
+                    rusqlite::params![idx],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1, "missing index {idx}");
+        }
+    });
+    for idx in [
+        "idx_outbox_status_send_at",
+        "idx_outbox_account_id",
+        "idx_drafts_account_id",
+        "idx_filter_forwards_account_id",
+    ] {
+        let count: i64 = cache
+            .global_conn()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?1",
+                rusqlite::params![idx],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1, "missing global index {idx}");
+    }
 }
