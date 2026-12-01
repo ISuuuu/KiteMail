@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
-use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::resizable::{resize_handle, HandleEdge};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::text::{RangeHighlight, TextViewState};
@@ -1204,6 +1204,8 @@ pub(crate) struct HylkiApp {
     pub(crate) compose_preview_webview_key:
         Option<(String, crate::webview_host::DocumentAppearance)>,
     pub(crate) reader_popup_open: bool,
+    /// 列表行右键菜单的关闭订阅：菜单打开期间正文 WebView2 让位，关闭后恢复。
+    row_menu_sub: Option<Subscription>,
     /// 主菜单弹层（左上三横线）受控开合；动作点击后收起并撤销正文让位。
     pub(crate) main_menu_open: bool,
     /// 列表「排序与筛选」弹层受控开合（会话级，点击任一项保持打开）。
@@ -1814,6 +1816,7 @@ impl HylkiApp {
                 #[cfg(windows)]
                 reader_thread_scroll_anchor: None,
                 reader_popup_open: false,
+                row_menu_sub: None,
                 main_menu_open: false,
                 list_filter_open: false,
                 print_preview: None,
@@ -2162,6 +2165,7 @@ impl HylkiApp {
             #[cfg(windows)]
             reader_thread_scroll_anchor: None,
             reader_popup_open: false,
+            row_menu_sub: None,
             main_menu_open: false,
             list_filter_open: false,
             print_preview: None,
@@ -2355,6 +2359,27 @@ impl HylkiApp {
                 host.set_popup_open(open, restore_visible);
             }
         }
+    }
+
+    /// 列表行右键菜单打开时让正文 WebView2 让位，并在菜单关闭后恢复。
+    ///
+    /// 行菜单挂在中栏列表上，二级子菜单（移动 / 复制到文件夹、标签、稍后提醒）
+    /// 会伸进右侧正文区；正文 HTML 由 WebView2 子窗口绘制，压在窗口绘制层
+    /// 之上，浮层再高也盖不过它。这里沿用「排序与筛选」弹层同一套做法：
+    /// 打开时走 `set_reader_popup_open` 给正文拍快照顶替、藏起子窗口，菜单
+    /// 自己 dismiss（含二级子菜单关闭父菜单）后立刻放回。
+    pub(crate) fn attach_row_menu_popup(
+        &mut self,
+        menu: Entity<PopupMenu>,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_reader_popup_open(true);
+        let sub = cx.subscribe(&menu, |this, _menu, _: &gpui_kit::DismissEvent, cx| {
+            this.set_reader_popup_open(false);
+            cx.notify();
+        });
+        self.row_menu_sub = Some(sub);
+        cx.notify();
     }
 
     /// 居中确认弹窗是否占用正文（菜单类浮层另由 `set_reader_popup_open` 驱动）。

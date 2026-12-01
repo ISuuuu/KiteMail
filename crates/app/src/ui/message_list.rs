@@ -93,6 +93,11 @@ fn row_context_menu(
     let snoozed_until_ts = msg.snoozed_until_ts;
     row.context_menu(move |menu, window, cx| {
         let entity = entity.clone();
+        // 菜单的二级子菜单会伸进右侧正文区，而正文 HTML 由 WebView2 子窗口
+        // 绘制、压在窗口绘制层之上：与「排序与筛选」弹层一致，菜单打开时让
+        // 正文让位（快照顶替），关闭后由订阅恢复。
+        let menu_handle = cx.entity();
+        entity.update(cx, |app, cx| app.attach_row_menu_popup(menu_handle, cx));
         if let Some(draft) = draft.clone() {
             // 本地草稿行：打开编辑 / 删除草稿（走现有 DeleteLocalDraft）。
             let draft_id = draft.id;
