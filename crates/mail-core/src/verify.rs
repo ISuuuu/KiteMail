@@ -85,10 +85,12 @@ pub fn headers_from_message(parsed: &mail_parser::Message) -> SenderHeaders {
             None => x.address().unwrap_or_default().to_string(),
         })
         .unwrap_or_default();
+    let auth_list = crate::receipt::raw_headers(parsed, "Authentication-Results");
+    let auth_results = (!auth_list.is_empty()).then(|| auth_list.join("\n"));
     SenderHeaders {
         reply_to: crate::receipt::raw_header(parsed, "Reply-To"),
         return_path: crate::receipt::raw_header(parsed, "Return-Path"),
-        auth_results: crate::receipt::raw_header(parsed, "Authentication-Results"),
+        auth_results,
         from,
     }
 }
@@ -178,13 +180,33 @@ struct AuthResults {
     authserv: String,
     spf: Option<String>,
     dkim: Option<String>,
-    dkim_domain: Option<String>,
+    dkim_domains: Vec<String>,
     dmarc: Option<String>,
+}
+
+fn auth_result_priority(val: &str) -> u8 {
+    match val {
+        "fail" => 4,
+        "softfail" | "permerror" => 3,
+        "temperror" | "policy" | "neutral" | "none" => 2,
+        "pass" => 1,
+        _ => 0,
+    }
+}
+
+fn merge_auth_result(slot: &mut Option<String>, candidate: String) {
+    let replace = match slot.as_deref() {
+        None => true,
+        Some(existing) => auth_result_priority(&candidate) > auth_result_priority(existing),
+    };
+    if replace {
+        *slot = Some(candidate);
+    }
 }
 
 impl AuthResults {
     /// 可信来源下的最终结论：仅当 `dmarc=pass` 或对齐的 `dkim=pass` 时判 `Pass`；
-    /// `softfail` / `permerror` 绝不判 `Pass`；任何 `fail` 判 `Fail`。
+    /// `softfail` / `permerror` 绝不判 `Pass`；任何 `fail` 判 `Fail`（`fail` 优先于 `pass`）。
     fn verdict(&self, from_domain: &str) -> SenderTrust {
         let results = [
             self.spf.as_deref(),
@@ -200,12 +222,15 @@ impl AuthResults {
         if matches!(self.dkim.as_deref(), Some("pass")) {
             let dmarc_bad = matches!(self.dmarc.as_deref(), Some("softfail" | "permerror"));
             let spf_bad = matches!(self.spf.as_deref(), Some("softfail" | "permerror"));
-            if !dmarc_bad && !spf_bad {
-                if let Some(dkim_d) = self.dkim_domain.as_deref() {
-                    if !from_domain.is_empty() && same_site(dkim_d, from_domain) {
-                        return SenderTrust::Pass;
-                    }
-                }
+            if !dmarc_bad
+                && !spf_bad
+                && !from_domain.is_empty()
+                && self
+                    .dkim_domains
+                    .iter()
+                    .any(|dkim_d| same_site(dkim_d, from_domain))
+            {
+                return SenderTrust::Pass;
             }
         }
         SenderTrust::Unverified
@@ -249,8 +274,8 @@ fn is_valid_authserv_token(tok: &str) -> bool {
             .is_some_and(|tld| tld.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// 解析 `Authentication-Results` 头：先剥离 `(...)` 注释，取首段第一个合法域名作为 `authserv-id`，
-/// 其后各段解析 `method=result` 与 `dkim` 的 `header.d` / `header.i` 对齐域。
+/// 解析 `Authentication-Results` 头：先剥离 `(...)` 注释，严格要求首段第一个 token 为合法 `authserv-id`，
+/// 其后扫描全部段的 `spf=` / `dkim=` / `dmarc=`（`fail` 优先于 `pass`）与全部 `dkim=pass` 的对齐域。
 fn parse_auth_results(raw: &str) -> Option<AuthResults> {
     let cleaned = strip_auth_comments(raw);
     let mut segments = cleaned.split(';');
@@ -258,54 +283,59 @@ fn parse_auth_results(raw: &str) -> Option<AuthResults> {
     if authserv_raw.is_empty() {
         return None;
     }
-    let authserv = authserv_raw
-        .split_whitespace()
-        .find(|t| is_valid_authserv_token(t))
-        .unwrap_or_else(|| {
-            authserv_raw
-                .split_whitespace()
-                .next()
-                .unwrap_or(authserv_raw)
-        })
-        .trim_matches('.')
-        .to_ascii_lowercase();
-    let rest_segments: Vec<&str> = segments.collect();
-    let method = |name: &str| -> Option<String> {
-        rest_segments.iter().find_map(|seg| {
-            seg.split_whitespace().find_map(|token| {
-                let (key, value) = token.split_once('=')?;
-                key.eq_ignore_ascii_case(name)
-                    .then(|| value.trim().trim_matches('.').to_ascii_lowercase())
-            })
-        })
-    };
-    let dkim_domain = rest_segments.iter().find_map(|seg| {
-        let mut tokens = seg.split_whitespace();
-        let has_dkim_pass = tokens.clone().any(|tok| {
-            tok.split_once('=').is_some_and(|(k, v)| {
-                k.eq_ignore_ascii_case("dkim") && v.eq_ignore_ascii_case("pass")
-            })
-        });
-        if !has_dkim_pass {
-            return None;
-        }
-        tokens.find_map(|tok| {
-            let (k, v) = tok.split_once('=')?;
-            if k.eq_ignore_ascii_case("header.d") {
-                domain_of(&format!("x@{}", v.trim()))
-            } else if k.eq_ignore_ascii_case("header.i") {
-                domain_of(v.trim())
-            } else {
-                None
+    let first_tok = authserv_raw.split_whitespace().next()?;
+    if !is_valid_authserv_token(first_tok) {
+        return None;
+    }
+    let authserv = first_tok.trim_end_matches('.').to_ascii_lowercase();
+
+    let mut spf: Option<String> = None;
+    let mut dkim: Option<String> = None;
+    let mut dmarc: Option<String> = None;
+    let mut dkim_domains: Vec<String> = Vec::new();
+
+    for seg in segments {
+        let mut seg_dkim_pass = false;
+        let mut seg_dkim_domain: Option<String> = None;
+        for token in seg.split_whitespace() {
+            let Some((key, value)) = token.split_once('=') else {
+                continue;
+            };
+            let val_norm = value.trim().trim_matches('.').to_ascii_lowercase();
+            if key.eq_ignore_ascii_case("spf") {
+                merge_auth_result(&mut spf, val_norm);
+            } else if key.eq_ignore_ascii_case("dkim") {
+                if val_norm == "pass" {
+                    seg_dkim_pass = true;
+                }
+                merge_auth_result(&mut dkim, val_norm);
+            } else if key.eq_ignore_ascii_case("dmarc") {
+                merge_auth_result(&mut dmarc, val_norm);
+            } else if key.eq_ignore_ascii_case("header.d") {
+                if let Some(d) = domain_of(&format!("x@{}", value.trim())) {
+                    seg_dkim_domain = Some(d);
+                }
+            } else if key.eq_ignore_ascii_case("header.i") && seg_dkim_domain.is_none() {
+                if let Some(d) = domain_of(value.trim()) {
+                    seg_dkim_domain = Some(d);
+                }
             }
-        })
-    });
+        }
+        if seg_dkim_pass {
+            if let Some(d) = seg_dkim_domain {
+                if !dkim_domains.contains(&d) {
+                    dkim_domains.push(d);
+                }
+            }
+        }
+    }
+
     Some(AuthResults {
         authserv,
-        spf: method("spf"),
-        dkim: method("dkim"),
-        dkim_domain,
-        dmarc: method("dmarc"),
+        spf,
+        dkim,
+        dkim_domains,
+        dmarc,
     })
 }
 
@@ -357,8 +387,9 @@ pub fn check_headers(headers: &SenderHeaders, trusted_receivers: &[String]) -> S
 
 fn split_display_and_email(raw: &str) -> (String, String) {
     let trimmed = raw.trim();
-    if let (Some(a), Some(b)) = (trimmed.find('<'), trimmed.rfind('>')) {
-        if a < b {
+    if let Some(a) = trimmed.rfind('<') {
+        if let Some(rel_b) = trimmed[a + 1..].find('>') {
+            let b = a + 1 + rel_b;
             return (
                 trimmed[..a].trim().trim_matches('"').to_string(),
                 trimmed[a + 1..b].trim().to_ascii_lowercase(),
@@ -392,23 +423,28 @@ fn judge(ev: &Evidence, trusted_receivers: &[String]) -> SenderCheck {
 
     let mut lookalike_warning: Option<String> = None;
 
-    // 认证结论只采信可信接收服务的 authserv-id；伪造头不产生可信标记。
-    if let Some(ar) = ev.auth_results.as_deref().and_then(parse_auth_results) {
-        if is_trusted_authserv(&ar.authserv, trusted_receivers) {
-            match ar.verdict(&ev.from_domain) {
-                SenderTrust::Fail => escalate(
-                    &mut trust,
-                    &mut summary,
-                    SenderTrust::Fail,
-                    "可信邮件服务商的认证结论为失败，发件人可能被伪造。",
-                ),
-                SenderTrust::Pass => escalate(
-                    &mut trust,
-                    &mut summary,
-                    SenderTrust::Pass,
-                    "可信邮件服务商的认证结论为通过。",
-                ),
-                SenderTrust::Unverified | SenderTrust::Suspicious => {}
+    // 认证结论只采信可信接收服务的 authserv-id；扫描全部 Authentication-Results 头（fail 优先于 pass）。
+    if let Some(auth_raw) = ev.auth_results.as_deref() {
+        for line in auth_raw.lines() {
+            let Some(ar) = parse_auth_results(line) else {
+                continue;
+            };
+            if is_trusted_authserv(&ar.authserv, trusted_receivers) {
+                match ar.verdict(&ev.from_domain) {
+                    SenderTrust::Fail => escalate(
+                        &mut trust,
+                        &mut summary,
+                        SenderTrust::Fail,
+                        "可信邮件服务商的认证结论为失败，发件人可能被伪造。",
+                    ),
+                    SenderTrust::Pass => escalate(
+                        &mut trust,
+                        &mut summary,
+                        SenderTrust::Pass,
+                        "可信邮件服务商的认证结论为通过。",
+                    ),
+                    SenderTrust::Unverified | SenderTrust::Suspicious => {}
+                }
             }
         }
     }
@@ -533,12 +569,71 @@ fn same_site(a: &str, b: &str) -> bool {
 
 pub fn registrable(domain: &str) -> String {
     const TWO_PART: &[&str] = &[
-        "co", "com", "net", "org", "gov", "edu", "ac", "or", "ne", "gouv",
+        "co", "com", "net", "org", "gov", "edu", "ac", "or", "ne", "gouv", "go", "mil", "lg", "nic",
     ];
-    let labels: Vec<&str> = domain.split('.').filter(|l| !l.is_empty()).collect();
+    const MULTI_TENANT_TWO_PART: &[&str] = &[
+        "github.io",
+        "gitlab.io",
+        "bitbucket.io",
+        "sourceforge.io",
+        "readthedocs.io",
+        "pages.dev",
+        "workers.dev",
+        "r2.dev",
+        "trycloudflare.com",
+        "netlify.app",
+        "vercel.app",
+        "herokuapp.com",
+        "appspot.com",
+        "firebaseapp.com",
+        "web.app",
+        "azurewebsites.net",
+        "cloudfront.net",
+        "blogspot.com",
+        "wordpress.com",
+        "tumblr.com",
+        "wixsite.com",
+        "webflow.io",
+        "notion.site",
+        "fly.dev",
+        "onrender.com",
+        "railway.app",
+        "surge.sh",
+        "duckdns.org",
+        "ddns.net",
+        "eu.org",
+        "pythonanywhere.com",
+        "glitch.me",
+        "repl.co",
+        "ngrok.io",
+        "ngrok-free.app",
+        "myshopify.com",
+        "zendesk.com",
+        "force.com",
+        "salesforce.com",
+    ];
+    const MULTI_TENANT_THREE_PART: &[&str] = &[
+        "s3.amazonaws.com",
+        "execute-api.amazonaws.com",
+        "blob.core.windows.net",
+        "azurecontainer.io",
+    ];
+
+    let norm = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    let labels: Vec<&str> = norm.split('.').filter(|l| !l.is_empty()).collect();
     let n = labels.len();
     if n < 3 {
         return labels.join(".");
+    }
+    if n >= 4 {
+        let last3 = labels[n - 3..].join(".");
+        if MULTI_TENANT_THREE_PART.contains(&last3.as_str()) {
+            return labels[n - 4..].join(".");
+        }
+    }
+    let last2 = labels[n - 2..].join(".");
+    if MULTI_TENANT_TWO_PART.contains(&last2.as_str()) {
+        return labels[n - 3..].join(".");
     }
     let take = if labels[n - 1].len() == 2
         && labels[n - 1].chars().all(|c| c.is_ascii_alphabetic())
@@ -840,5 +935,43 @@ mod tests {
             .is_some_and(|v| v.contains("spf=pass")));
         let check = check_headers(&headers, &trusted());
         assert_eq!(check.trust, SenderTrust::Suspicious);
+    }
+
+    #[test]
+    fn spoofed_nested_angle_bracket_prefix_authserv_multi_dkim_and_multi_tenant_suffix() {
+        // 显示名内嵌 <admin@bank.com> 必须识别仿冒而非被 find('<') 误切。
+        let nested_from = "From: \"Fake <admin@bank.com>\" <phish@evil.com>\r\n\r\nhi\r\n";
+        let res = check_sender(nested_from.as_bytes(), &trusted());
+        assert_eq!(res.trust, SenderTrust::Suspicious);
+        assert_eq!(res.from_domain, "evil.com");
+        assert!(res.lookalike_warning.is_some());
+
+        // authserv-id 必须是第 0 段第一个 token，不可跳过无点号前缀。
+        assert!(parse_auth_results("evil mx.example.com; dmarc=pass").is_none());
+
+        // 同一头内 dkim=fail 优先于 dkim=pass；多条 Authentication-Results 头均参与判定。
+        let multi_dkim = concat!(
+            "Authentication-Results: mx.example.com; dkim=pass header.d=example.com; dkim=fail header.d=example.com\r\n",
+            "From: A <a@example.com>\r\n\r\nhi\r\n"
+        );
+        assert_eq!(
+            check_sender(multi_dkim.as_bytes(), &trusted()).trust,
+            SenderTrust::Fail
+        );
+
+        let multi_headers = concat!(
+            "Authentication-Results: mx1.example.com; dmarc=pass\r\n",
+            "Authentication-Results: mx2.example.com; dkim=fail header.d=example.com\r\n",
+            "From: A <a@example.com>\r\n\r\nhi\r\n"
+        );
+        assert_eq!(
+            check_sender(multi_headers.as_bytes(), &trusted()).trust,
+            SenderTrust::Fail
+        );
+
+        // 多租户公共后缀不得互认同站。
+        assert_eq!(registrable("alice.github.io"), "alice.github.io");
+        assert_eq!(registrable("sub.alice.github.io"), "alice.github.io");
+        assert!(!same_site("alice.github.io", "phish.github.io"));
     }
 }

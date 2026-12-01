@@ -26,27 +26,119 @@ pub struct InlineImage {
     pub data: Vec<u8>,
 }
 
-/// 把 HTML 里的 `data:image/…;base64,…` 换成 `cid:…`。
+/// 把 HTML 里的 `data:image/…;base64,…` 换成 `cid:…`（跳过 `<pre>` / `<code>` 与非标签文本）。
 ///
 /// 返回改写后的 HTML 和要去重发送的图片；相同字节只保留一张。非图片
-/// `data:`、解不出来的 base64、过大的图片一律保持原样。
+/// `data:`、解不出来的 base64、过大的图片与 `image/svg+xml` 一律保持原样。
 pub fn extract_data_images(html: &str) -> (String, Vec<InlineImage>) {
-    let lower = html.to_ascii_lowercase();
     let mut out = String::with_capacity(html.len());
     let mut images: Vec<InlineImage> = Vec::new();
+    let bytes = html.as_bytes();
+    let mut cursor = 0usize;
+    let mut pre_depth = 0usize;
+    let mut code_depth = 0usize;
+
+    while cursor < html.len() {
+        let Some(rel_lt) = html[cursor..].find('<') else {
+            out.push_str(&html[cursor..]);
+            break;
+        };
+        let tag_start = cursor + rel_lt;
+        out.push_str(&html[cursor..tag_start]);
+
+        if html[tag_start..].starts_with("<!--") {
+            let end = html[tag_start + 4..]
+                .find("-->")
+                .map(|r| tag_start + 4 + r + 3)
+                .unwrap_or(html.len());
+            out.push_str(&html[tag_start..end]);
+            cursor = end;
+            continue;
+        }
+
+        let mut i = tag_start + 1;
+        let mut quote: Option<u8> = None;
+        let mut tag_end = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            match quote {
+                Some(q) if b == q => quote = None,
+                Some(_) => {}
+                None if b == b'"' || b == b'\'' => quote = Some(b),
+                None if b == b'>' => {
+                    tag_end = Some(i);
+                    break;
+                }
+                None => {}
+            }
+            i += 1;
+        }
+        let Some(tag_end) = tag_end else {
+            out.push_str(&html[tag_start..]);
+            break;
+        };
+
+        let inner = &html[tag_start + 1..tag_end];
+        let trimmed = inner.trim_start();
+        let is_closing = trimmed.starts_with('/');
+        let after_slash = if is_closing {
+            trimmed[1..].trim_start()
+        } else {
+            trimmed
+        };
+        let name_end = after_slash
+            .find(|c: char| c.is_ascii_whitespace() || c == '/')
+            .unwrap_or(after_slash.len());
+        let tag_name = after_slash[..name_end].to_ascii_lowercase();
+        let self_closing = !is_closing && trimmed.trim_end().ends_with('/');
+
+        if tag_name == "pre" {
+            if is_closing {
+                pre_depth = pre_depth.saturating_sub(1);
+            } else if !self_closing {
+                pre_depth += 1;
+            }
+        } else if tag_name == "code" {
+            if is_closing {
+                code_depth = code_depth.saturating_sub(1);
+            } else if !self_closing {
+                code_depth += 1;
+            }
+        }
+
+        if is_closing
+            || pre_depth > 0
+            || code_depth > 0
+            || trimmed.starts_with('!')
+            || trimmed.starts_with('?')
+        {
+            out.push_str(&html[tag_start..=tag_end]);
+        } else {
+            out.push('<');
+            out.push_str(&rewrite_tag_attrs(inner, &mut images));
+            out.push('>');
+        }
+        cursor = tag_end + 1;
+    }
+    (out, images)
+}
+
+fn rewrite_tag_attrs(inner: &str, images: &mut Vec<InlineImage>) -> String {
+    let lower = inner.to_ascii_lowercase();
+    let mut out = String::with_capacity(inner.len());
     let mut pos = 0usize;
 
     while let Some((at, kind)) = next_attr(&lower, pos) {
-        let Some((value_start, value_end, value, quote)) = attr_value(html, at, kind.len()) else {
-            out.push_str(&html[pos..at + kind.len()]);
+        let Some((value_start, value_end, value, quote)) = attr_value(inner, at, kind.len()) else {
+            out.push_str(&inner[pos..at + kind.len()]);
             pos = at + kind.len();
             continue;
         };
-        out.push_str(&html[pos..value_start]);
+        out.push_str(&inner[pos..value_start]);
         let rewritten = match kind {
             Attr::Src => image_from_data_uri(value)
-                .map(|(mime, data)| format!("cid:{}", add_image(mime, data, &mut images))),
-            Attr::Style => rewrite_css_urls(value, &mut images),
+                .map(|(mime, data)| format!("cid:{}", add_image(mime, data, images))),
+            Attr::Style => rewrite_css_urls(value, images),
         };
         match rewritten {
             Some(value) => out.push_str(&value),
@@ -56,8 +148,8 @@ pub fn extract_data_images(html: &str) -> (String, Vec<InlineImage>) {
         out.push(quote);
         pos = value_end;
     }
-    out.push_str(&html[pos..]);
-    (out, images)
+    out.push_str(&inner[pos..]);
+    out
 }
 
 /// 会被改写的属性。
@@ -94,8 +186,11 @@ fn find_attr(lower: &str, from: usize, needle: &str) -> Option<usize> {
     let mut from = from;
     while let Some(i) = lower.get(from..)?.find(needle) {
         let at = from + i;
-        if at > 0 && lower.as_bytes()[at - 1].is_ascii_whitespace() {
-            return Some(at);
+        if at > 0 {
+            let prev = lower.as_bytes()[at - 1];
+            if prev.is_ascii_whitespace() || prev == b'/' {
+                return Some(at);
+            }
         }
         from = at + needle.len();
     }
@@ -207,12 +302,13 @@ fn image_from_data_uri(value: &str) -> Option<(String, Vec<u8>)> {
     Some((mime, data))
 }
 
-/// 只认邮件里常见的位图类型；`image/jpg` 归一成 `image/jpeg`。
+/// 只认邮件里常见的安全位图类型；`image/jpg` 归一成 `image/jpeg`，排除 `image/svg+xml`。
 fn normalized_image_mime(mime: &str) -> Option<String> {
     let mime = match mime {
         "image/jpg" => "image/jpeg",
-        "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/bmp" | "image/svg+xml"
-        | "image/avif" => mime,
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/bmp" | "image/avif" => {
+            mime
+        }
         _ => return None,
     };
     Some(mime.to_string())
@@ -235,7 +331,6 @@ fn filename_for(content_id: &str, mime: &str) -> String {
         "image/gif" => "gif",
         "image/webp" => "webp",
         "image/bmp" => "bmp",
-        "image/svg+xml" => "svg",
         _ => "avif",
     };
     let stem = content_id
@@ -310,6 +405,20 @@ mod tests {
         let html = "<img src=data:image/png;base64,AAAA><p>after</p>";
         let (out, images) = extract_data_images(html);
         assert!(images.is_empty());
+        assert_eq!(out, html);
+    }
+
+    #[test]
+    fn skips_svg_and_pre_or_code_examples() {
+        let svg_b64 = base64::engine::general_purpose::STANDARD.encode(b"<svg/>");
+        let html = format!(
+            "<img src=\"data:image/svg+xml;base64,{svg_b64}\">\
+             <pre><img src=\"data:image/png;base64,{PNG}\"></pre>\
+             <code><div style=\"background:url(data:image/png;base64,{PNG})\"></div></code>\
+             <p> src=\"data:image/png;base64,{PNG}\"</p>"
+        );
+        let (out, images) = extract_data_images(&html);
+        assert!(images.is_empty(), "{out}");
         assert_eq!(out, html);
     }
 }

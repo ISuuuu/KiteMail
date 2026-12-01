@@ -164,6 +164,19 @@ pub(crate) fn raw_header(parsed: &mail_parser::Message, name: &str) -> Option<St
         .filter(|v| !v.is_empty())
 }
 
+/// 读取一封信中全部同名原始信头（含折行展开），用于扫描多条 `Authentication-Results`。
+pub(crate) fn raw_headers(parsed: &mail_parser::Message, name: &str) -> Vec<String> {
+    let raw = parsed.raw_message();
+    parsed
+        .headers()
+        .iter()
+        .filter(|h| h.name().eq_ignore_ascii_case(name))
+        .filter_map(|h| raw.get(h.offset_start()..h.offset_end()))
+        .map(|b| unfold_header(&String::from_utf8_lossy(b)))
+        .filter(|v| !v.is_empty())
+        .collect()
+}
+
 fn addresses(value: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for item in value.split(',') {
@@ -355,9 +368,67 @@ fn report_lines(text: &str) -> Vec<String> {
     out
 }
 
+fn sanitize_header_value(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !matches!(c, '\r' | '\n') && !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn sanitize_single_addr(raw: &str) -> String {
+    sanitize_header_value(raw)
+        .chars()
+        .filter(|c| !matches!(c, '<' | '>'))
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn encode_rfc2047_subject(subject: &str) -> String {
+    if subject.is_ascii() {
+        return subject.to_string();
+    }
+    use base64::Engine as _;
+    let mut words = Vec::new();
+    let mut start = 0usize;
+    while start < subject.len() {
+        let mut end = (start + 45).min(subject.len());
+        while end > start && !subject.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == start {
+            end = subject[start..]
+                .chars()
+                .next()
+                .map(|c| start + c.len_utf8())
+                .unwrap_or(subject.len());
+        }
+        let encoded =
+            base64::engine::general_purpose::STANDARD.encode(&subject.as_bytes()[start..end]);
+        words.push(format!("=?UTF-8?B?{encoded}?="));
+        start = end;
+    }
+    words.join("\r\n ")
+}
+
+fn random_mdn_boundary() -> String {
+    static FALLBACK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let mut buf = [0u8; 16];
+    if getrandom::getrandom(&mut buf).is_ok() {
+        let hex: String = buf.iter().map(|b| format!("{b:02x}")).collect();
+        format!("----=_KiteMail_MDN_{hex}")
+    } else {
+        let seq = FALLBACK_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let pid = std::process::id();
+        format!("----=_KiteMail_MDN_{pid:08x}_{seq:016x}")
+    }
+}
+
 fn address_field(addr: &str) -> String {
-    let kind = if addr.is_ascii() { "rfc822" } else { "utf-8" };
-    format!("{kind};{addr}")
+    let clean = sanitize_single_addr(addr);
+    let kind = if clean.is_ascii() { "rfc822" } else { "utf-8" };
+    format!("{kind};{clean}")
 }
 
 pub fn report_fields(
@@ -367,20 +438,19 @@ pub fn report_fields(
     automatic: bool,
 ) -> String {
     let mut out = String::from("Reporting-UA: KiteMail\r\n");
-    if !request.original_recipient.is_empty() {
-        out.push_str(&format!(
-            "Original-Recipient: {}\r\n",
-            request.original_recipient
-        ));
+    let orig_rcpt = sanitize_header_value(&request.original_recipient);
+    if !orig_rcpt.is_empty() {
+        out.push_str(&format!("Original-Recipient: {orig_rcpt}\r\n"));
     }
     out.push_str(&format!(
         "Final-Recipient: {}\r\n",
         address_field(recipient)
     ));
-    let clean_mid = message_id
-        .trim()
+    let clean_mid = sanitize_header_value(message_id)
         .trim_start_matches('<')
-        .trim_end_matches('>');
+        .trim_end_matches('>')
+        .trim()
+        .to_string();
     if !clean_mid.is_empty() {
         out.push_str(&format!("Original-Message-ID: <{clean_mid}>\r\n"));
     }
@@ -405,15 +475,19 @@ pub fn build_mdn_raw(
     request: &ReceiptRequest,
     automatic: bool,
 ) -> String {
-    let boundary = "----=_KiteMail_MDN_Boundary_001";
-    let fields = report_fields(from_email, request, &request.message_id, automatic);
+    let clean_from = sanitize_single_addr(from_email);
+    let clean_to = sanitize_header_value(&request.to);
+    let clean_subject = sanitize_header_value(subject);
+    let encoded_subject = encode_rfc2047_subject(&format!("Read: {clean_subject}"));
+    let boundary = random_mdn_boundary();
+    let fields = report_fields(&clean_from, request, &request.message_id, automatic);
     let human = format!(
-        "This is a return receipt for the mail that you sent to {from_email}.\r\n\r\nNote: This return receipt only acknowledges that the message was displayed on the recipient's computer."
+        "This is a return receipt for the mail that you sent to {clean_from}.\r\n\r\nNote: This return receipt only acknowledges that the message was displayed on the recipient's computer."
     );
     format!(
-        "From: <{from_email}>\r\n\
-         To: {}\r\n\
-         Subject: Read: {subject}\r\n\
+        "From: <{clean_from}>\r\n\
+         To: {clean_to}\r\n\
+         Subject: {encoded_subject}\r\n\
          MIME-Version: 1.0\r\n\
          Content-Type: multipart/report; report-type=disposition-notification; boundary=\"{boundary}\"\r\n\
          \r\n\
@@ -425,8 +499,7 @@ pub fn build_mdn_raw(
          Content-Type: message/disposition-notification\r\n\
          \r\n\
          {fields}\r\n\
-         --{boundary}--\r\n",
-        request.to
+         --{boundary}--\r\n"
     )
 }
 
@@ -737,5 +810,42 @@ mod tests {
         assert_eq!(ReceiptPolicy::parse("always"), ReceiptPolicy::Always);
         assert_eq!(ReceiptPolicy::parse("Never"), ReceiptPolicy::Never);
         assert_eq!(ReceiptPolicy::parse(""), ReceiptPolicy::Ask);
+    }
+
+    #[test]
+    fn mdn_strips_header_injection_encodes_non_ascii_subject_and_randomizes_boundary() {
+        let req = ReceiptRequest {
+            to: "ann@example.org\r\nBcc: evil@attacker.com".to_string(),
+            matches_return_path: true,
+            original_recipient: "rfc822;bob@example.com\r\nX-Injected: 1".to_string(),
+            message_id: "<msg-1@example.org\r\nX-Evil: 2>".to_string(),
+        };
+        let mdn1 = build_mdn_raw(
+            "bob@example.com\r\nCc: evil@attacker.com",
+            "机密周报\r\nBcc: evil@attacker.com",
+            &req,
+            false,
+        );
+        let mdn2 = build_mdn_raw("bob@example.com", "Report", &req, false);
+        assert!(!mdn1.contains("\r\nBcc:"), "{mdn1}");
+        assert!(!mdn1.contains("\r\nCc:"), "{mdn1}");
+        assert!(!mdn1.contains("\r\nX-Injected:"), "{mdn1}");
+        assert!(!mdn1.contains("\r\nX-Evil:"), "{mdn1}");
+        assert!(mdn1.contains("Subject: =?UTF-8?B?"), "{mdn1}");
+        let b1 = mdn1
+            .split("boundary=\"")
+            .nth(1)
+            .and_then(|s| s.split('"').next())
+            .unwrap();
+        let b2 = mdn2
+            .split("boundary=\"")
+            .nth(1)
+            .and_then(|s| s.split('"').next())
+            .unwrap();
+        assert_ne!(b1, b2);
+        let parsed = MessageParser::default().parse(mdn1.as_bytes()).unwrap();
+        assert!(parsed
+            .subject()
+            .is_some_and(|s| s.contains("Read: 机密周报")));
     }
 }
