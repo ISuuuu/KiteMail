@@ -18,6 +18,9 @@
 pub(super) fn parse_css_color(token: &str, bare_hex: bool) -> Option<[f32; 4]> {
     let t = token.trim();
     let hex = |s: &str| -> Option<[f32; 4]> {
+        if !s.is_ascii() {
+            return None;
+        }
         let v = |i: usize, n: usize| {
             u8::from_str_radix(&s[i..i + n], 16).ok().map(|b| {
                 if n == 1 {
@@ -612,4 +615,26 @@ pub(crate) fn adapt_colors_for_dark(doc: &str) -> String {
         i = end;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_css_color;
+
+    #[test]
+    fn parse_css_color_rejects_non_ascii_hex_without_panicking() {
+        assert_eq!(parse_css_color("#中", false), None);
+        assert_eq!(parse_css_color("#🎉", false), None);
+        assert_eq!(parse_css_color("#中中", false), None);
+        assert_eq!(parse_css_color("中", true), None);
+    }
+
+    #[test]
+    fn parse_css_color_accepts_valid_hex() {
+        assert_eq!(parse_css_color("#fff", false), Some([1.0, 1.0, 1.0, 1.0]));
+        assert_eq!(
+            parse_css_color("#000000", false),
+            Some([0.0, 0.0, 0.0, 1.0])
+        );
+    }
 }

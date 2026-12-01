@@ -70,8 +70,8 @@ fn query_network_cost_class_windows() -> Result<NetworkCostClass, windows::core:
     use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
     use windows::Win32::Networking::NetworkListManager::{INetworkCostManager, NLM_SOCKADDR};
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
-        COINIT_DISABLE_OLE1DDE,
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_DISABLE_OLE1DDE,
+        COINIT_MULTITHREADED,
     };
     // NetworkListManager COM 类的 CLSID（DCB00C01-570F-4A9B-8D69-199FDBA5723B），
     // windows crate 未生成 CLSID 常量，这里按文档值内联。
@@ -93,7 +93,7 @@ fn query_network_cost_class_windows() -> Result<NetworkCostClass, windows::core:
     }
 
     unsafe {
-        let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let init = CoInitializeEx(None, COINIT_MULTITHREADED | COINIT_DISABLE_OLE1DDE);
         let owns_init = init.is_ok();
         if init.is_err() && init != RPC_E_CHANGED_MODE {
             return Ok(NetworkCostClass::Unknown);

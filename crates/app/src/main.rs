@@ -229,6 +229,8 @@ pub(crate) fn apply_window_icon() {
         small: Hicon,
     }
 
+    static CACHED_ICONS: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+
     extern "system" fn enum_proc(hwnd: Hwnd, lparam: isize) -> i32 {
         unsafe {
             let icons = &*(lparam as *const Icons);
@@ -243,25 +245,31 @@ pub(crate) fn apply_window_icon() {
     }
 
     unsafe {
-        let big = CreateIconFromResourceEx(
-            APP_ICON_PNG.as_ptr(),
-            APP_ICON_PNG.len() as u32,
-            1,
-            0x0003_0000,
-            64,
-            64,
-            LR_DEFAULTCOLOR,
-        );
-        let small = CreateIconFromResourceEx(
-            APP_ICON_PNG.as_ptr(),
-            APP_ICON_PNG.len() as u32,
-            1,
-            0x0003_0000,
-            32,
-            32,
-            LR_DEFAULTCOLOR,
-        );
-        let icons = Icons { big, small };
+        let &(big, small) = CACHED_ICONS.get_or_init(|| {
+            let big = CreateIconFromResourceEx(
+                APP_ICON_PNG.as_ptr(),
+                APP_ICON_PNG.len() as u32,
+                1,
+                0x0003_0000,
+                64,
+                64,
+                LR_DEFAULTCOLOR,
+            );
+            let small = CreateIconFromResourceEx(
+                APP_ICON_PNG.as_ptr(),
+                APP_ICON_PNG.len() as u32,
+                1,
+                0x0003_0000,
+                32,
+                32,
+                LR_DEFAULTCOLOR,
+            );
+            (big as usize, small as usize)
+        });
+        let icons = Icons {
+            big: big as Hicon,
+            small: small as Hicon,
+        };
         EnumThreadWindows(
             GetCurrentThreadId(),
             enum_proc,
@@ -327,6 +335,9 @@ fn main() {
     );
 
     ui::print_preview::cleanup_print_temp_files();
+
+    // 在启动 GPUI 与托盘线程前向系统注册进程 AUMID，确保后续 Toast/托盘通知归属正确。
+    sysnotify::register_aumid();
 
     let demo_mode = std::env::args().any(|arg| arg == "--demo");
 

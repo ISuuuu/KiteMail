@@ -22,9 +22,10 @@ use windows::{
     Win32::{
         Foundation::{HWND, RECT},
         Graphics::Gdi::{
-            BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC,
+            BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetDC,
             GetMonitorInfoW, MonitorFromRect, ReleaseDC, SelectObject, BITMAPINFO,
-            BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, MONITORINFO, MONITOR_DEFAULTTONULL, SRCCOPY,
+            BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, MONITORINFO,
+            MONITOR_DEFAULTTONULL, SRCCOPY,
         },
         System::Com::{IStream, STREAM_SEEK_SET},
         UI::{
@@ -32,9 +33,9 @@ use windows::{
             Shell::SHCreateMemStream,
             WindowsAndMessaging::{
                 CreateWindowExW, DestroyWindow, GetAncestor, GetForegroundWindow, GetParent,
-                GetWindowRect, IsChild, SetWindowPos, ShowWindow, GA_ROOT, SWP_NOACTIVATE,
-                SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WS_CHILD,
-                WS_CLIPCHILDREN,
+                GetWindowRect, IsChild, IsWindow, SetWindowPos, ShowWindow, GA_ROOT,
+                SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WINDOW_EX_STYLE,
+                WS_CHILD, WS_CLIPCHILDREN,
             },
         },
     },
@@ -358,18 +359,21 @@ fn bmp_from_top_down_bgra(width: i32, height: i32, bgra: &[u8]) -> Option<Vec<u8
 
 /// 读取内存流的全部字节。
 fn read_stream(stream: &IStream) -> Option<Vec<u8>> {
-    unsafe { stream.Seek(0, STREAM_SEEK_SET, None).ok()? }
+    unsafe { stream.Seek(0, STREAM_SEEK_SET, None).ok()? };
     let mut bytes = Vec::new();
     let mut buffer = [0u8; 64 * 1024];
     loop {
         let mut read = 0u32;
-        let _ = unsafe {
+        let hr = unsafe {
             stream.Read(
                 buffer.as_mut_ptr().cast(),
                 buffer.len() as u32,
                 Some(&mut read),
             )
         };
+        if hr.is_err() {
+            return None;
+        }
         if read == 0 {
             break;
         }
@@ -643,7 +647,11 @@ impl WebViewHost {
         state.allow_remote_images = false;
         state.closed = true;
         let controller = state.controller.take();
+        let clip_window = state.clip_window;
         drop(state);
+        unsafe {
+            let _ = ShowWindow(clip_window, SW_HIDE);
+        }
         if let Some(controller) = controller {
             clear_webview_cookies(&controller);
             unsafe {
@@ -1043,17 +1051,58 @@ impl WebViewHost {
             return None;
         }
 
+        let byte_len = (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)?;
+
+        struct ScreenDcGuard(HDC);
+        impl Drop for ScreenDcGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = ReleaseDC(None, self.0);
+                }
+            }
+        }
+        struct MemDcGuard(HDC);
+        impl Drop for MemDcGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = DeleteDC(self.0);
+                }
+            }
+        }
+        struct BitmapGuard(HBITMAP);
+        impl Drop for BitmapGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = DeleteObject(self.0.into());
+                }
+            }
+        }
+        struct SelectObjectGuard {
+            mem_dc: HDC,
+            old: HGDIOBJ,
+        }
+        impl Drop for SelectObjectGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = SelectObject(self.mem_dc, self.old);
+                }
+            }
+        }
+
         let screen_dc = unsafe { GetDC(None) };
         if screen_dc.is_invalid() {
             return None;
         }
-        let mem_dc = unsafe { CreateCompatibleDC(Some(screen_dc)) };
+        let screen_dc = ScreenDcGuard(screen_dc);
+
+        let mem_dc = unsafe { CreateCompatibleDC(Some(screen_dc.0)) };
         if mem_dc.is_invalid() {
-            unsafe {
-                let _ = ReleaseDC(None, screen_dc);
-            }
             return None;
         }
+        let mem_dc = MemDcGuard(mem_dc);
+
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -1067,44 +1116,47 @@ impl WebViewHost {
             ..Default::default()
         };
         let mut bits = std::ptr::null_mut();
-        let Ok(hbitmap) = (unsafe {
-            CreateDIBSection(Some(screen_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
-        }) else {
-            unsafe {
-                let _ = DeleteDC(mem_dc);
-                let _ = ReleaseDC(None, screen_dc);
-            }
+        let hbitmap = unsafe {
+            CreateDIBSection(Some(screen_dc.0), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+        }
+        .ok()?;
+        let hbitmap = BitmapGuard(hbitmap);
+
+        let old = unsafe { SelectObject(mem_dc.0, hbitmap.0.into()) };
+        if old.is_invalid() || old.0 as isize == -1 {
             return None;
+        }
+        let _select_guard = SelectObjectGuard {
+            mem_dc: mem_dc.0,
+            old,
         };
-        let old = unsafe { SelectObject(mem_dc, hbitmap.into()) };
+
         let blt_ok = unsafe {
             BitBlt(
-                mem_dc,
+                mem_dc.0,
                 0,
                 0,
                 width,
                 height,
-                Some(screen_dc),
+                Some(screen_dc.0),
                 clip_rect.left,
                 clip_rect.top,
                 SRCCOPY,
             )
         }
         .is_ok();
-        let byte_len = (width as usize)
-            .checked_mul(height as usize)?
-            .checked_mul(4)?;
         let bgra = if blt_ok && !bits.is_null() {
+            unsafe {
+                let _ = GdiFlush();
+            }
             Some(unsafe { std::slice::from_raw_parts(bits as *const u8, byte_len) }.to_vec())
         } else {
             None
         };
-        unsafe {
-            SelectObject(mem_dc, old);
-            let _ = DeleteObject(hbitmap.into());
-            let _ = DeleteDC(mem_dc);
-            let _ = ReleaseDC(None, screen_dc);
-        }
+        drop(_select_guard);
+        drop(hbitmap);
+        drop(mem_dc);
+        drop(screen_dc);
         let bmp = bmp_from_top_down_bgra(width, height, &bgra?)?;
         let image = gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Bmp, bmp)
             .to_image_data(renderer)
@@ -1392,7 +1444,9 @@ impl Drop for WebViewHost {
             }
         }
         unsafe {
-            let _ = DestroyWindow(clip_window);
+            if IsWindow(Some(clip_window)).as_bool() {
+                let _ = DestroyWindow(clip_window);
+            }
         }
     }
 }
@@ -1592,7 +1646,27 @@ unsafe fn configure(
     }));
     view.add_WebMessageReceived(&web_message, &mut token)?;
     let failure_state = state.clone();
-    let failure = ProcessFailedEventHandler::create(Box::new(move |_, _| {
+    let failure = ProcessFailedEventHandler::create(Box::new(move |_, args| {
+        if let Some(args) = args {
+            let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+            if unsafe { args.ProcessFailedKind(&mut kind) }.is_ok()
+                && kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED
+            {
+                let waiters = ENVIRONMENT.with(|shared| {
+                    let mut shared = shared.borrow_mut();
+                    shared.environment = None;
+                    shared.creating = false;
+                    std::mem::take(&mut shared.waiters)
+                });
+                for (_, weak) in waiters {
+                    if let Some(state) = weak.upgrade() {
+                        let mut inner = state.borrow_mut();
+                        inner.failed = true;
+                        inner.notify_ui();
+                    }
+                }
+            }
+        }
         if let Some(state) = failure_state.upgrade() {
             let mut state = state.borrow_mut();
             state.loaded = false;
@@ -1732,20 +1806,34 @@ unsafe fn configure(
             } else {
                 String::new()
             };
-            let state = state.borrow();
-            let current = allow_main_navigation(&url, state.version);
-            let internal = url::Url::parse(&url).ok().is_some_and(|parsed| {
-                parsed.scheme() == "https" && parsed.host_str() == Some("kitemail.invalid")
-            });
-            let allow_external = !internal
-                && allow_remote_request(
-                    &url,
-                    context,
-                    state.allow_remote_images,
-                    &referer,
-                    state.version,
-                );
-            let allow_remote_images = current && state.allow_remote_images;
+            let (current, internal, allow_external, allow_remote_images, doc_bytes) = {
+                let state = state.borrow();
+                let current = allow_main_navigation(&url, state.version);
+                let internal = url::Url::parse(&url).ok().is_some_and(|parsed| {
+                    parsed.scheme() == "https" && parsed.host_str() == Some("kitemail.invalid")
+                });
+                let allow_external = !internal
+                    && allow_remote_request(
+                        &url,
+                        context,
+                        state.allow_remote_images,
+                        &referer,
+                        state.version,
+                    );
+                let allow_remote_images = current && state.allow_remote_images;
+                let doc_bytes = if current && !allow_external {
+                    Some(state.document.clone())
+                } else {
+                    None
+                };
+                (
+                    current,
+                    internal,
+                    allow_external,
+                    allow_remote_images,
+                    doc_bytes,
+                )
+            };
             if allow_external
                 && request
                     .as_ref()
@@ -1753,9 +1841,7 @@ unsafe fn configure(
             {
                 return Ok(());
             }
-            let stream =
-                unsafe { SHCreateMemStream(Some(if current { &state.document } else { &[] })) };
-            drop(state);
+            let stream = unsafe { SHCreateMemStream(Some(doc_bytes.as_deref().unwrap_or(&[]))) };
             if let Some(stream) = stream {
                 let headers: Vec<u16> = document_headers(allow_remote_images)
                     .encode_utf16()

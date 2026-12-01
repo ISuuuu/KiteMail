@@ -29,6 +29,7 @@ use crate::theme;
 #[derive(Clone, Debug)]
 pub(crate) struct PrintPreviewState {
     pub(crate) detail: MessageDetail,
+    pub(crate) body_html: String,
     pub(crate) include_headers: bool,
     pub(crate) include_attachments: bool,
     pub(crate) wider_left_margin: bool,
@@ -40,8 +41,10 @@ pub(crate) struct PrintPreviewState {
 
 impl PrintPreviewState {
     pub(crate) fn new(detail: MessageDetail) -> Self {
+        let body_html = safe_print_body(&detail);
         Self {
             detail,
+            body_html,
             include_headers: true,
             include_attachments: true,
             wider_left_margin: false,
@@ -225,7 +228,7 @@ pub(crate) fn build_print_html(
     let page_size = if state.paper_a4 { "A4" } else { "Letter" };
     let left_mm = if state.wider_left_margin { 25 } else { 15 };
 
-    let body_fragment = safe_print_body(d);
+    let body_fragment = &state.body_html;
 
     let headers_html = if state.include_headers {
         format!(
@@ -327,6 +330,8 @@ pub(crate) fn export_print_pdf(
 
     #[cfg(windows)]
     if let (Some(edge), Ok(file_url)) = (find_msedge(), url::Url::from_file_path(&tmp_html)) {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let out_arg = format!("--print-to-pdf={}", dest_pdf.display());
         let status = Command::new(edge)
             .args([
@@ -336,6 +341,7 @@ pub(crate) fn export_print_pdf(
                 &out_arg,
                 file_url.as_str(),
             ])
+            .creation_flags(CREATE_NO_WINDOW)
             .status();
         if let Ok(s) = status {
             if s.success() && dest_pdf.exists() {
@@ -471,26 +477,44 @@ pub(crate) fn launch_system_print(
     let tmp_html = create_print_temp_file(&html)?;
     #[cfg(target_os = "windows")]
     {
-        use windows::core::{w, HSTRING};
-        use windows::Win32::System::Com::{
-            CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
-        };
-        use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWDEFAULT};
+        let path_os = tmp_html.as_os_str().to_os_string();
+        let join_res = std::thread::Builder::new()
+            .name("kitemail-system-print".to_string())
+            .spawn(move || unsafe {
+                use windows::core::{w, HSTRING};
+                use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+                use windows::Win32::System::Com::{
+                    CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+                    COINIT_DISABLE_OLE1DDE,
+                };
+                use windows::Win32::UI::{
+                    Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWDEFAULT,
+                };
 
-        let path = HSTRING::from(tmp_html.as_os_str());
-        let result = unsafe {
-            CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
-                .ok()
-                .map(|()| {
-                    let result = ShellExecuteW(None, w!("open"), &path, None, None, SW_SHOWDEFAULT);
+                let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+                let should_uninit = init == S_OK || init == S_FALSE;
+                if !should_uninit && init != RPC_E_CHANGED_MODE {
+                    return Err(windows::core::Error::from(init).to_string());
+                }
+                let path = HSTRING::from(path_os.as_os_str());
+                let result = ShellExecuteW(None, w!("open"), &path, None, None, SW_SHOWDEFAULT);
+                if should_uninit {
                     CoUninitialize();
-                    result.0 as isize
-                })
-        };
-        let error = match result {
-            Ok(code) if code > 32 => return Ok(()),
-            Ok(code) => format!("ShellExecuteW 返回 {code}"),
-            Err(error) => error.to_string(),
+                }
+                let code = result.0 as isize;
+                if code > 32 {
+                    Ok(())
+                } else {
+                    Err(format!("ShellExecuteW 返回 {code}"))
+                }
+            });
+        let error = match join_res {
+            Ok(handle) => match handle.join() {
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(err)) => err,
+                Err(_) => "系统打印线程异常退出".to_string(),
+            },
+            Err(err) => err.to_string(),
         };
         let _ = std::fs::remove_file(&tmp_html);
         return Err(format!("打开系统打印页失败: {error}"));
@@ -510,7 +534,7 @@ pub(crate) fn render_modal(
     let d = &state.detail;
     let formatted_date =
         format_message_datetime(d.date_ts, &d.date_display, date_style, clock_style);
-    let body_html = safe_print_body(d);
+    let body_html = state.body_html.clone();
 
     let app_for_link = cx.entity().downgrade();
     let paper_bg = hsla(0.0, 0.0, 1.0, 1.0);

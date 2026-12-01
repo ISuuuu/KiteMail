@@ -646,7 +646,11 @@ fn compose_editor(app: &HylkiApp, cx: &Context<HylkiApp>) -> gpui_kit::AnyElemen
                 if view_state == crate::webview_host::BodyView::Html {
                     let visible = !app.compose_confirm_discard
                         && !app.reader_popup_open
+                        && app.compose_autocomplete_field.is_none()
+                        && app.compose_attachment_reminder.is_none()
+                        && app.compose_cloud_prompt.is_none()
                         && (app.compose_detached || !app.reader_webview_yields_to_popup());
+                    let reserved_bottom = app.compose_webview_bottom_clearance_px();
                     return gpui_kit::canvas(
                         move |bounds, window, cx| {
                             let scale = window.scale_factor();
@@ -658,11 +662,27 @@ fn compose_editor(app: &HylkiApp, cx: &Context<HylkiApp>) -> gpui_kit::AnyElemen
                                 bottom: ((bounds.origin.y + bounds.size.height).as_f32() * scale)
                                     .round() as i32,
                             };
+                            let mask = window.content_mask().bounds;
+                            let mut clip = windows::Win32::Foundation::RECT {
+                                left: (mask.origin.x.as_f32() * scale).round() as i32,
+                                top: (mask.origin.y.as_f32() * scale).round() as i32,
+                                right: ((mask.origin.x + mask.size.width).as_f32() * scale).round()
+                                    as i32,
+                                bottom: ((mask.origin.y + mask.size.height).as_f32() * scale)
+                                    .round() as i32,
+                            };
+                            if reserved_bottom > 0.0 {
+                                let max_bottom =
+                                    ((window.viewport_size().height.as_f32() - reserved_bottom)
+                                        * scale)
+                                        .round() as i32;
+                                clip.bottom = clip.bottom.min(max_bottom);
+                            }
                             cx.defer(move |_| {
                                 if host.load_status()
                                     == (version, crate::webview_host::BodyView::Html)
                                 {
-                                    host.set_bounds(rect);
+                                    host.set_clipped_bounds(rect, clip);
                                     host.set_visible(visible);
                                 }
                             });
@@ -755,9 +775,8 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                 .compact()
                 .selected(active)
                 .label(acc.display_label())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.compose_account_id = acc_id;
-                    cx.notify();
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.switch_compose_account(acc_id, window, cx);
                 }))
                 .into_any_element()
         })

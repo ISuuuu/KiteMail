@@ -140,6 +140,7 @@ mod win {
     type Hbrush = *mut c_void;
     type Hcursor = *mut c_void;
 
+    const WM_NULL: u32 = 0x0000;
     const WM_DESTROY: u32 = 0x0002;
     const WM_CLOSE: u32 = 0x0010;
     const WM_COMMAND: u32 = 0x0111;
@@ -359,6 +360,7 @@ mod win {
         fn SetForegroundWindow(h_wnd: Hwnd) -> i32;
         fn ShowWindow(h_wnd: Hwnd, n_cmd_show: i32) -> i32;
         fn IsIconic(h_wnd: Hwnd) -> i32;
+        fn IsWindow(h_wnd: Hwnd) -> i32;
         fn IsWindowVisible(h_wnd: Hwnd) -> i32;
         fn EnumThreadWindows(
             dw_thread_id: u32,
@@ -382,10 +384,16 @@ mod win {
         s.encode_utf16().chain(core::iter::once(0)).collect()
     }
 
+    #[derive(Default)]
+    struct TrayWindowSlot {
+        hwnd: Option<isize>,
+        shutdown_requested: bool,
+    }
+
     /// WinRT Toast 异步发送失败时，回传托盘线程补发气泡的通道句柄。
     #[derive(Clone)]
     pub(crate) struct BalloonFallback {
-        tray_hwnd: Arc<AtomicUsize>,
+        tray_hwnd: Arc<Mutex<TrayWindowSlot>>,
         pending_balloon: Arc<Mutex<VecDeque<Notice>>>,
     }
 
@@ -399,19 +407,19 @@ mod win {
     }
 
     fn post_notice_to(
-        tray_hwnd: &AtomicUsize,
+        tray_hwnd: &Mutex<TrayWindowSlot>,
         pending_balloon: &Mutex<VecDeque<Notice>>,
         notice: Notice,
     ) {
-        let hwnd = tray_hwnd.load(Ordering::Acquire) as Hwnd;
-        if hwnd.is_null() || hwnd as usize == SHUTDOWN_REQUESTED {
+        let guard = tray_hwnd.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(hwnd) = guard.hwnd else {
             return;
-        }
-        if let Ok(mut guard) = pending_balloon.lock() {
-            push_bounded_notice(&mut guard, notice);
+        };
+        if let Ok(mut pending) = pending_balloon.lock() {
+            push_bounded_notice(&mut pending, notice);
         }
         unsafe {
-            PostMessageW(hwnd, WM_TRAY_BALLOON, 0, 0);
+            PostMessageW(hwnd as Hwnd, WM_TRAY_BALLOON, 0, 0);
         }
     }
 
@@ -419,6 +427,7 @@ mod win {
         tx: Sender<TrayCommand>,
         hicon: Hicon,
         taskbar_created_msg: u32,
+        tray_hwnd: Arc<Mutex<TrayWindowSlot>>,
         pending_balloon: Arc<Mutex<VecDeque<Notice>>>,
         pending_tooltip: Arc<Mutex<Option<String>>>,
         lock_enabled: Arc<AtomicBool>,
@@ -504,6 +513,8 @@ mod win {
             core::ptr::null(),
         ) as u32;
         DestroyMenu(hmenu);
+        // Win32 托盘弹出菜单规范要求在 TrackPopupMenuEx 后投递 WM_NULL，确保下次点击外部时菜单正常消失。
+        PostMessageW(hwnd, WM_NULL, 0, 0);
 
         match cmd {
             MENU_OPEN => {
@@ -542,6 +553,11 @@ mod win {
                 let state = Rc::from_raw(raw);
                 delete_tray_icon(hwnd);
                 if let Ok(mut guard) = state.try_borrow_mut() {
+                    if let Ok(mut slot) = guard.tray_hwnd.lock() {
+                        if slot.hwnd == Some(hwnd as isize) {
+                            slot.hwnd = None;
+                        }
+                    }
                     if !guard.hicon.is_null() {
                         DestroyIcon(guard.hicon);
                         guard.hicon = core::ptr::null_mut();
@@ -683,24 +699,25 @@ mod win {
         found
     }
 
-    // A shutdown request must survive until the window thread attempts to publish its HWND.
-    const SHUTDOWN_REQUESTED: usize = usize::MAX;
-
-    fn publish_tray_window(slot: &AtomicUsize, hwnd: usize) -> bool {
-        slot.compare_exchange(0, hwnd, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
+    fn publish_tray_window(slot: &Mutex<TrayWindowSlot>, hwnd: isize) -> bool {
+        let mut guard = slot.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.shutdown_requested || guard.hwnd.is_some() {
+            return false;
+        }
+        guard.hwnd = Some(hwnd);
+        true
     }
 
-    fn request_tray_shutdown(slot: &AtomicUsize) -> Option<usize> {
-        match slot.swap(SHUTDOWN_REQUESTED, Ordering::AcqRel) {
-            0 | SHUTDOWN_REQUESTED => None,
-            hwnd => Some(hwnd),
-        }
+    #[cfg(test)]
+    fn request_tray_shutdown(slot: &Mutex<TrayWindowSlot>) -> Option<isize> {
+        let mut guard = slot.lock().unwrap_or_else(|p| p.into_inner());
+        guard.shutdown_requested = true;
+        guard.hwnd.take()
     }
 
     pub(crate) struct TrayHandle {
         rx: Mutex<Receiver<TrayCommand>>,
-        tray_hwnd: Arc<AtomicUsize>,
+        tray_hwnd: Arc<Mutex<TrayWindowSlot>>,
         main_hwnd: AtomicUsize,
         pending_balloon: Arc<Mutex<VecDeque<Notice>>>,
         pending_tooltip: Arc<Mutex<Option<String>>>,
@@ -711,7 +728,7 @@ mod win {
     impl TrayHandle {
         pub(crate) fn start(icon_png: &'static [u8]) -> Option<Self> {
             let (tx, rx) = mpsc::channel();
-            let tray_hwnd = Arc::new(AtomicUsize::new(0));
+            let tray_hwnd = Arc::new(Mutex::new(TrayWindowSlot::default()));
             let tray_hwnd_bg = Arc::clone(&tray_hwnd);
             let pending_balloon = Arc::new(Mutex::new(VecDeque::new()));
             let pending_balloon_bg = Arc::clone(&pending_balloon);
@@ -786,6 +803,7 @@ mod win {
                         tx,
                         hicon,
                         taskbar_created_msg,
+                        tray_hwnd: Arc::clone(&tray_hwnd_bg),
                         pending_balloon: pending_balloon_bg,
                         pending_tooltip: pending_tooltip_bg,
                         lock_enabled: lock_enabled_bg,
@@ -796,18 +814,25 @@ mod win {
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
                     WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
                     add_tray_icon(hwnd, hicon, "KiteMail");
-                    if publish_tray_window(&tray_hwnd_bg, hwnd as usize) {
+                    if publish_tray_window(&tray_hwnd_bg, hwnd as isize) {
                         let mut msg = core::mem::zeroed::<Msg>();
-                        while GetMessageW(&mut msg, core::ptr::null_mut(), 0, 0) > 0 {
+                        loop {
+                            let ret = GetMessageW(&mut msg, core::ptr::null_mut(), 0, 0);
+                            if ret <= 0 {
+                                break;
+                            }
                             TranslateMessage(&msg);
                             DispatchMessageW(&msg);
                         }
-                        let _ = tray_hwnd_bg.compare_exchange(
-                            hwnd as usize,
-                            0,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        );
+                        {
+                            let mut slot = tray_hwnd_bg.lock().unwrap_or_else(|p| p.into_inner());
+                            if slot.hwnd == Some(hwnd as isize) {
+                                slot.hwnd = None;
+                            }
+                        }
+                        if IsWindow(hwnd) != 0 {
+                            DestroyWindow(hwnd);
+                        }
                     } else {
                         // Shutdown raced with initialization: destroy on the owning thread.
                         DestroyWindow(hwnd);
@@ -922,15 +947,15 @@ mod win {
 
         /// 更新托盘图标悬停提示文案。
         pub(crate) fn set_tooltip(&self, tooltip: String) {
-            let hwnd = self.tray_hwnd.load(Ordering::Acquire) as Hwnd;
-            if hwnd.is_null() || hwnd as usize == SHUTDOWN_REQUESTED {
+            let guard = self.tray_hwnd.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(hwnd) = guard.hwnd else {
                 return;
-            }
-            if let Ok(mut guard) = self.pending_tooltip.lock() {
-                *guard = Some(tooltip);
+            };
+            if let Ok(mut pending) = self.pending_tooltip.lock() {
+                *pending = Some(tooltip);
             }
             unsafe {
-                PostMessageW(hwnd, WM_TRAY_TOOLTIP, 0, 0);
+                PostMessageW(hwnd as Hwnd, WM_TRAY_TOOLTIP, 0, 0);
             }
         }
 
@@ -947,9 +972,13 @@ mod win {
 
         /// 主动销毁托盘图标并回收后台线程（退出时调用，避免残留幽灵图标）。
         pub(crate) fn shutdown(&self) {
-            if let Some(hwnd) = request_tray_shutdown(&self.tray_hwnd) {
-                unsafe {
-                    PostMessageW(hwnd as Hwnd, WM_CLOSE, 0, 0);
+            {
+                let mut guard = self.tray_hwnd.lock().unwrap_or_else(|p| p.into_inner());
+                guard.shutdown_requested = true;
+                if let Some(hwnd) = guard.hwnd.take() {
+                    unsafe {
+                        PostMessageW(hwnd as Hwnd, WM_CLOSE, 0, 0);
+                    }
                 }
             }
             if let Ok(mut guard) = self.thread.lock() {
@@ -972,7 +1001,7 @@ mod win {
 
         #[test]
         fn shutdown_during_startup_prevents_window_publication() {
-            let slot = AtomicUsize::new(0);
+            let slot = Mutex::new(TrayWindowSlot::default());
             assert_eq!(request_tray_shutdown(&slot), None);
             assert!(!publish_tray_window(&slot, 42));
             assert_eq!(request_tray_shutdown(&slot), None);
@@ -980,7 +1009,7 @@ mod win {
 
         #[test]
         fn shutdown_after_publication_returns_window_once() {
-            let slot = AtomicUsize::new(0);
+            let slot = Mutex::new(TrayWindowSlot::default());
             assert!(publish_tray_window(&slot, 42));
             assert_eq!(request_tray_shutdown(&slot), Some(42));
             assert_eq!(request_tray_shutdown(&slot), None);
