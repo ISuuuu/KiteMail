@@ -26,6 +26,7 @@ type SharedAsyncCache = Arc<std::sync::Mutex<Option<CacheStore>>>;
 #[derive(Clone, Default)]
 struct SharedTokenCache {
     cache: Arc<tokio::sync::Mutex<TokenCache>>,
+    imap_cache: Arc<tokio::sync::Mutex<TokenCache>>,
     refresh_locks: Arc<std::sync::Mutex<HashMap<u32, Arc<tokio::sync::Mutex<()>>>>>,
     data_dir: Option<PathBuf>,
 }
@@ -43,29 +44,47 @@ impl SharedTokenCache {
         guard.insert(account.id, (token, expires_at, account.clone()));
     }
 
+    async fn insert_imap(&self, account: &AccountConfig, token: String, expires_at: Instant) {
+        let mut guard = self.imap_cache.lock().await;
+        guard.insert(account.id, (token, expires_at, account.clone()));
+    }
+
+    async fn invalidate_graph_token(&self, account_id: u32) {
+        let mut guard = self.cache.lock().await;
+        guard.remove(&account_id);
+    }
+
+    async fn invalidate_imap_token(&self, account_id: u32) {
+        let mut guard = self.imap_cache.lock().await;
+        guard.remove(&account_id);
+    }
+
     async fn remove(&self, account_id: u32) {
         {
             let mut guard = self.cache.lock().await;
             guard.remove(&account_id);
         }
-        if let Ok(mut locks) = self.refresh_locks.lock() {
-            locks.remove(&account_id);
+        {
+            let mut guard = self.imap_cache.lock().await;
+            guard.remove(&account_id);
         }
+        let mut locks = self.refresh_locks.lock().unwrap_or_else(|e| e.into_inner());
+        locks.remove(&account_id);
     }
 
     fn account_refresh_lock(&self, account_id: u32) -> Arc<tokio::sync::Mutex<()>> {
-        let mut guard = self
-            .refresh_locks
-            .lock()
-            .expect("refresh lock map poisoned");
+        let mut guard = self.refresh_locks.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .entry(account_id)
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone()
     }
 
-    async fn cached_valid_token(&self, account: &AccountConfig) -> Option<String> {
-        let guard = self.cache.lock().await;
+    async fn cached_valid_token_in(
+        cache: &tokio::sync::Mutex<TokenCache>,
+        account: &AccountConfig,
+    ) -> Option<String> {
+        let guard = cache.lock().await;
         guard
             .get(&account.id)
             .filter(|(_, exp, saved)| {
@@ -76,24 +95,51 @@ impl SharedTokenCache {
             .map(|(tok, _, _)| tok.clone())
     }
 
-    async fn ensure_graph_token(&self, account: &AccountConfig) -> Result<String, String> {
-        if let Some(tok) = self.cached_valid_token(account).await {
+    #[cfg(test)]
+    async fn cached_valid_token(&self, account: &AccountConfig) -> Option<String> {
+        Self::cached_valid_token_in(&self.cache, account).await
+    }
+
+    async fn ensure_scoped_token(
+        &self,
+        account: &AccountConfig,
+        imap_scope: bool,
+    ) -> Result<String, String> {
+        let target_cache = if imap_scope {
+            &self.imap_cache
+        } else {
+            &self.cache
+        };
+        if let Some(tok) = Self::cached_valid_token_in(target_cache, account).await {
             return Ok(tok);
         }
         let refresh_lock = self.account_refresh_lock(account.id);
         let _refresh_guard = refresh_lock.lock().await;
-        if let Some(tok) = self.cached_valid_token(account).await {
+        if let Some(tok) = Self::cached_valid_token_in(target_cache, account).await {
             return Ok(tok);
         }
 
         let refreshed =
-            refresh_microsoft_oauth_token_with_sync(self.data_dir.as_deref(), account, false)
+            refresh_microsoft_oauth_token_with_sync(self.data_dir.as_deref(), account, imap_scope)
                 .await?;
         let expires_at =
             Instant::now() + Duration::from_secs(refreshed.expires_in_secs.saturating_sub(120));
-        self.insert(account, refreshed.access_token.clone(), expires_at)
-            .await;
+        if imap_scope {
+            self.insert_imap(account, refreshed.access_token.clone(), expires_at)
+                .await;
+        } else {
+            self.insert(account, refreshed.access_token.clone(), expires_at)
+                .await;
+        }
         Ok(refreshed.access_token)
+    }
+
+    async fn ensure_graph_token(&self, account: &AccountConfig) -> Result<String, String> {
+        self.ensure_scoped_token(account, false).await
+    }
+
+    async fn ensure_imap_token(&self, account: &AccountConfig) -> Result<String, String> {
+        self.ensure_scoped_token(account, true).await
     }
 }
 
@@ -239,6 +285,45 @@ fn open_existing_or_create_cache(data_dir: &Path) -> Result<CacheStore, String> 
     CacheStore::open_for_data_dir(data_dir)
 }
 
+fn cached_uid_validity_for_folder_id(cache: &CacheStore, folder_id: u32) -> Option<u32> {
+    cache
+        .folder_meta(folder_id)
+        .ok()
+        .flatten()
+        .map(|(_, validity)| validity)
+        .filter(|&v| v != 0)
+}
+
+fn cached_folder_uid_validity(
+    cache: &CacheStore,
+    account_id: u32,
+    folder_path: &str,
+) -> Option<u32> {
+    let folder_id = cache
+        .list_folders(account_id)
+        .ok()?
+        .into_iter()
+        .find(|f| f.path == folder_path)?
+        .id;
+    cached_uid_validity_for_folder_id(cache, folder_id)
+}
+
+fn is_sqlite_fatal_or_lock_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("database is locked")
+        || lower.contains("database table is locked")
+        || lower.contains("busy")
+        || lower.contains("disk i/o")
+        || lower.contains("i/o error")
+        || lower.contains("malformed")
+        || lower.contains("corrupt")
+        || lower.contains("not a database")
+        || lower.contains("unable to open database")
+        || lower.contains("readonly database")
+        || lower.contains("disk is full")
+        || lower.contains("no such table")
+}
+
 fn with_shared_cache<T>(
     shared: &SharedAsyncCache,
     data_dir: &Path,
@@ -252,8 +337,10 @@ fn with_shared_cache<T>(
         .as_mut()
         .ok_or_else(|| "异步缓存初始化失败".to_string())?;
     let res = f(cache);
-    if res.is_err() {
-        *guard = None;
+    if let Err(ref err) = res {
+        if is_sqlite_fatal_or_lock_error(err) {
+            *guard = None;
+        }
     }
     res
 }
@@ -472,7 +559,7 @@ async fn worker_loop(
             let _ = cache.sync_account_registry(&accounts);
             cache.set_own_emails(accounts.iter().map(|a| a.email.clone()).collect());
             for acc in &accounts {
-                refresh_account_watcher(&mut watchers, &data_dir, acc, &req_tx);
+                refresh_account_watcher(&mut watchers, &data_dir, &tokens, acc, &req_tx);
             }
             deliver_due_outbox(
                 &data_dir,
@@ -488,6 +575,7 @@ async fn worker_loop(
     if let Some(cache) = cache_opt.as_mut() {
         wake_due_snoozed_messages(cache, &evt_tx);
     }
+    let mut last_snooze_check = Instant::now();
 
     // 主循环不再无限阻塞等请求：按「下一条定时记录的到期时刻」限时等待（clamp 到
     // [`OUTBOX_TICK_MIN`]..[`OUTBOX_TICK_MAX`]，即最长 30s），醒来先投递已到期的
@@ -527,11 +615,15 @@ async fn worker_loop(
             deliver_due_outbox_tick(&data_dir, cache, &tokens, Some(&background), &evt_tx).await;
         }
 
-        let Some(req) = req else {
-            // 空闲唤醒才巡检稍后提醒，避免在交互请求路径上多加一次查库。
+        // 按固定时间间隔巡检稍后提醒，避免持续有请求活动时饿死唤醒检查。
+        if last_snooze_check.elapsed() >= OUTBOX_TICK_MAX {
             if let Some(cache) = cache_opt.as_mut() {
                 wake_due_snoozed_messages(cache, &evt_tx);
             }
+            last_snooze_check = Instant::now();
+        }
+
+        let Some(req) = req else {
             continue;
         };
         if matches!(req, MailRequest::PrepareQuit) {
@@ -723,7 +815,7 @@ async fn handle_change_mail_data_dir(
             }
             if let Ok(accounts) = config::load_accounts_in(data_dir) {
                 for acc in &accounts {
-                    refresh_account_watcher(watchers, data_dir, acc, req_tx);
+                    refresh_account_watcher(watchers, data_dir, tokens, acc, req_tx);
                 }
             }
             let _ = evt_tx.send(WorkerEvent::MailDataDirChanged {
@@ -805,7 +897,7 @@ async fn handle_change_mail_data_dir(
         let _ = cache.sync_account_registry(&accounts);
         cache.set_own_emails(accounts.iter().map(|a| a.email.clone()).collect());
         for acc in &accounts {
-            refresh_account_watcher(watchers, data_dir, acc, req_tx);
+            refresh_account_watcher(watchers, data_dir, tokens, acc, req_tx);
             match cache.list_folders(acc.id) {
                 Ok(folders) => {
                     if acc.enabled && !imported_ids.contains(&acc.id) && folders.is_empty() {
@@ -1504,7 +1596,7 @@ impl BackgroundTasks {
             return false;
         };
         // 审计第 8 项：计费网络省流时屏蔽后台历史索引批次（显式同步不受影响）。
-        // 被屏蔽的请求直接吞掉；恢复非计费后由前端续排新批次。
+        // 被屏蔽时回发空完成事件，避免前端 in_flight 标志永久卡住；恢复非计费后由前端续排新批次。
         if matches!(job, BackgroundJob::Backfill) {
             let allowed = self
                 .metered_state
@@ -1512,6 +1604,12 @@ impl BackgroundTasks {
                 .map(|state| state.backfill_allowed())
                 .unwrap_or(true);
             if !allowed {
+                let _ = self.evt_tx.send(WorkerEvent::BackfillHistoryBatchDone {
+                    folder_id: 0,
+                    fetched_count: 0,
+                    body_only: false,
+                    has_more_remote: false,
+                });
                 return true;
             }
         }
@@ -1579,6 +1677,7 @@ fn wake_due_snoozed_messages(cache: &mut CacheStore, evt_tx: &EventSender) {
 fn spawn_account_idle_watcher(
     watchers: &mut IdleWatchers,
     data_dir: PathBuf,
+    tokens: SharedTokenCache,
     account: AccountConfig,
     req_tx: mpsc::Sender<MailRequest>,
 ) {
@@ -1587,7 +1686,7 @@ fn spawn_account_idle_watcher(
     }
     let account_id = account.id;
     let handle = tokio::spawn(async move {
-        run_account_push_watcher(data_dir, account, req_tx).await;
+        run_account_push_watcher(data_dir, tokens, account, req_tx).await;
     });
     watchers.insert(account_id, handle);
 }
@@ -1681,6 +1780,7 @@ fn check_new_account_credential_conflict(
 fn refresh_account_watcher(
     watchers: &mut IdleWatchers,
     data_dir: &std::path::Path,
+    tokens: &SharedTokenCache,
     account: &AccountConfig,
     req_tx: &mpsc::Sender<MailRequest>,
 ) {
@@ -1691,6 +1791,7 @@ fn refresh_account_watcher(
         spawn_account_idle_watcher(
             watchers,
             data_dir.to_path_buf(),
+            tokens.clone(),
             account.clone(),
             req_tx.clone(),
         );
@@ -1699,8 +1800,21 @@ fn refresh_account_watcher(
     }
 }
 
+fn is_http_auth_error(err: &str) -> bool {
+    err.contains("HTTP 401") || err.to_ascii_lowercase().contains("unauthorized")
+}
+
+fn is_imap_auth_error(err: &str) -> bool {
+    let upper = err.to_ascii_uppercase();
+    err.contains("认证失败")
+        || upper.contains("AUTHENTICATIONFAILED")
+        || upper.contains("HTTP 401")
+        || upper.contains("INVALID CREDENTIALS")
+}
+
 async fn run_account_push_watcher(
     data_dir: PathBuf,
+    tokens: SharedTokenCache,
     account: AccountConfig,
     req_tx: mpsc::Sender<MailRequest>,
 ) {
@@ -1708,7 +1822,6 @@ async fn run_account_push_watcher(
     tokio::time::sleep(Duration::from_secs(5)).await;
 
     let mut backoff = Duration::from_secs(15);
-    let mut cached_imap_token: Option<(String, Instant)> = None;
 
     loop {
         match account.auth_backend {
@@ -1720,7 +1833,7 @@ async fn run_account_push_watcher(
                 };
                 match imap_client::connect_imap_password(&account, &sec.imap_password).await {
                     Ok(session) => {
-                        backoff = Duration::from_secs(15);
+                        let connected_at = Instant::now();
                         let tx = req_tx.clone();
                         let aid = account.id;
                         let _ = imap_client::run_idle_inbox_session(session, "INBOX", move || {
@@ -1730,6 +1843,9 @@ async fn run_account_push_watcher(
                             });
                         })
                         .await;
+                        if connected_at.elapsed() >= Duration::from_secs(60) {
+                            backoff = Duration::from_secs(15);
+                        }
                     }
                     Err(_) => {
                         tokio::time::sleep(backoff).await;
@@ -1739,41 +1855,25 @@ async fn run_account_push_watcher(
                 }
             }
             AuthBackend::MicrosoftGraphOAuth2 => {
-                // 1. Try to obtain an Exchange Online IMAP token from the saved refresh token
+                // 1. Try to obtain an Exchange Online IMAP token from the shared token cache
                 //    so we can use genuine IMAP IDLE push on outlook.office365.com:993.
-                let imap_token = match cached_imap_token.as_ref() {
-                    Some((tok, exp)) if Instant::now() < *exp => Some(tok.clone()),
-                    _ => match refresh_microsoft_oauth_token_with_sync(
-                        Some(&data_dir),
-                        &account,
-                        true,
-                    )
-                    .await
-                    {
-                        Ok(refreshed) => {
-                            let exp = Instant::now()
-                                + Duration::from_secs(
-                                    refreshed.expires_in_secs.saturating_sub(120),
-                                );
-                            cached_imap_token = Some((refreshed.access_token.clone(), exp));
-                            Some(refreshed.access_token)
+                let imap_token = match tokens.ensure_imap_token(&account).await {
+                    Ok(tok) => Some(tok),
+                    Err(_) => {
+                        let missing_rt =
+                            secrets::load_bound_oauth_token_in(&data_dir, &account).is_err();
+                        if missing_rt {
+                            tokio::time::sleep(Duration::from_secs(60)).await;
+                            continue;
                         }
-                        Err(_) => {
-                            let missing_rt =
-                                secrets::load_bound_oauth_token_in(&data_dir, &account).is_err();
-                            if missing_rt {
-                                tokio::time::sleep(Duration::from_secs(60)).await;
-                                continue;
-                            }
-                            None
-                        }
-                    },
+                        None
+                    }
                 };
 
                 if let Some(token) = imap_token {
                     match imap_client::connect_imap_xoauth2(&account, &token).await {
                         Ok(session) => {
-                            backoff = Duration::from_secs(15);
+                            let connected_at = Instant::now();
                             let tx = req_tx.clone();
                             let aid = account.id;
                             let _ =
@@ -1784,11 +1884,19 @@ async fn run_account_push_watcher(
                                     });
                                 })
                                 .await;
-                            tokio::time::sleep(Duration::from_secs(5)).await;
+                            if connected_at.elapsed() >= Duration::from_secs(60) {
+                                backoff = Duration::from_secs(15);
+                                tokio::time::sleep(Duration::from_secs(5)).await;
+                            } else {
+                                tokio::time::sleep(backoff).await;
+                                backoff = (backoff * 2).min(Duration::from_secs(300));
+                            }
                             continue;
                         }
-                        Err(_) => {
-                            cached_imap_token = None;
+                        Err(e) => {
+                            if is_imap_auth_error(&e) {
+                                tokens.invalidate_imap_token(account.id).await;
+                            }
                         }
                     }
                 }
@@ -1796,7 +1904,7 @@ async fn run_account_push_watcher(
                 // 2. Fallback when an older refresh token has not yet been re-authorized with
                 //    IMAP.AccessAsUser.All (or tenant blocks IMAP): lightweight 20-second Graph
                 //    inbox unread/total pulse check; only triggers full sync when counts change.
-                run_graph_fast_poll_fallback(&data_dir, &account, &req_tx).await;
+                run_graph_fast_poll_fallback(&tokens, &account, &req_tx).await;
             }
         }
 
@@ -1806,39 +1914,34 @@ async fn run_account_push_watcher(
 }
 
 async fn run_graph_fast_poll_fallback(
-    data_dir: &Path,
+    tokens: &SharedTokenCache,
     account: &AccountConfig,
     req_tx: &mpsc::Sender<MailRequest>,
 ) {
-    let mut cached_graph_token: Option<(String, Instant)> = None;
     let mut last_inbox_sig: Option<(u32, usize)> = None;
 
     // Run for 10 minutes before re-checking whether the user re-authorized IMAP IDLE.
     for _ in 0..30 {
         tokio::time::sleep(Duration::from_secs(20)).await;
 
-        let token = match cached_graph_token.as_ref() {
-            Some((tok, exp)) if Instant::now() < *exp => tok.clone(),
-            _ => {
-                let Ok(refreshed) =
-                    refresh_microsoft_oauth_token_with_sync(Some(data_dir), account, false).await
-                else {
-                    return;
-                };
-                let exp = Instant::now()
-                    + Duration::from_secs(refreshed.expires_in_secs.saturating_sub(120));
-                cached_graph_token = Some((refreshed.access_token.clone(), exp));
-                refreshed.access_token
-            }
+        let Ok(token) = tokens.ensure_graph_token(account).await else {
+            return;
         };
 
         let tok_for_call = token.clone();
-        let Ok(Ok(sig)) =
-            tokio::task::spawn_blocking(move || graph_client::fetch_inbox_counts(&tok_for_call))
-                .await
-        else {
-            cached_graph_token = None;
-            continue;
+        let sig = match tokio::task::spawn_blocking(move || {
+            graph_client::fetch_inbox_counts(&tok_for_call)
+        })
+        .await
+        {
+            Ok(Ok(sig)) => sig,
+            Ok(Err(e)) => {
+                if is_http_auth_error(&e) {
+                    tokens.invalidate_graph_token(account.id).await;
+                }
+                continue;
+            }
+            Err(_) => continue,
         };
 
         if let Some(prev) = last_inbox_sig {
@@ -2070,7 +2173,7 @@ async fn handle_request(
             }
             let account_id = config.id;
             let account_enabled = config.enabled;
-            refresh_account_watcher(watchers, data_dir, &config, req_tx);
+            refresh_account_watcher(watchers, data_dir, tokens, &config, req_tx);
             let _ = evt_tx.send(WorkerEvent::AccountSaved { account: config });
             if account_enabled {
                 sync_account_inner(
@@ -2322,7 +2425,7 @@ async fn handle_request(
                 message: "Outlook OAuth2 授权成功，正在同步邮件...".to_string(),
             });
             let account_enabled = account.enabled;
-            refresh_account_watcher(watchers, data_dir, &account, req_tx);
+            refresh_account_watcher(watchers, data_dir, tokens, &account, req_tx);
             let _ = evt_tx.send(WorkerEvent::AccountSaved { account });
             if account_enabled {
                 sync_account_inner(
@@ -2549,20 +2652,26 @@ async fn handle_request(
                 return;
             };
 
-            let (remote_id_opt, folder_path_opt) = match account.auth_backend {
+            let (remote_id_opt, folder_path_opt, expected_uid_validity) = match account.auth_backend
+            {
                 AuthBackend::MicrosoftGraphOAuth2 => {
                     let Some(remote_id) = cache.get_message_remote_id(message_id).ok().flatten()
                     else {
                         let _ = evt_tx.send(WorkerEvent::MessageBodyLoaded(detail));
                         return;
                     };
-                    (Some(remote_id), None)
+                    (Some(remote_id), None, None)
                 }
                 AuthBackend::Password => {
-                    let Ok(Some((folder_path, _))) = cache.folder_meta(detail.folder_id) else {
+                    let Ok(Some((folder_path, uid_validity))) = cache.folder_meta(detail.folder_id)
+                    else {
                         return;
                     };
-                    (None, Some(folder_path))
+                    (
+                        None,
+                        Some(folder_path),
+                        (uid_validity != 0).then_some(uid_validity),
+                    )
                 }
             };
 
@@ -2630,6 +2739,7 @@ async fn handle_request(
                                     &folder_path,
                                     uid,
                                     pgp_decrypt,
+                                    expected_uid_validity,
                                 )
                                 .await
                             }
@@ -2722,6 +2832,8 @@ async fn handle_request(
                     }
                 }
                 AuthBackend::Password => {
+                    let expected_uid_validity =
+                        cached_folder_uid_validity(cache, account_id, &folder_path);
                     match secrets::load_account_secrets_for_config_in(data_dir, &account) {
                         Ok(sec) => {
                             imap_client::fetch_raw_message(
@@ -2729,6 +2841,7 @@ async fn handle_request(
                                 &sec.imap_password,
                                 &folder_path,
                                 uid,
+                                expected_uid_validity,
                             )
                             .await
                         }
@@ -2777,11 +2890,15 @@ async fn handle_request(
                 });
             }
             if let Ok(account) = load_account_config(data_dir, account_id) {
-                let remote_id_opt = if account.auth_backend == AuthBackend::MicrosoftGraphOAuth2 {
-                    cache.get_message_remote_id(message_id).ok().flatten()
-                } else {
-                    None
-                };
+                let (remote_id_opt, expected_uid_validity) =
+                    if account.auth_backend == AuthBackend::MicrosoftGraphOAuth2 {
+                        (cache.get_message_remote_id(message_id).ok().flatten(), None)
+                    } else {
+                        (
+                            None,
+                            cached_folder_uid_validity(cache, account_id, &folder_path),
+                        )
+                    };
                 let data_dir_cl = data_dir.clone();
                 let tokens_cl = tokens.clone();
                 let evt_tx_cl = evt_tx.clone();
@@ -2795,6 +2912,7 @@ async fn handle_request(
                         uid,
                         MessageFlagKind::Seen,
                         seen,
+                        expected_uid_validity,
                     )
                     .await;
                     if let Err(e) = res {
@@ -2822,11 +2940,15 @@ async fn handle_request(
                 let _ = evt_tx.send(WorkerEvent::MessageBodyLoaded(updated));
             }
             if let Ok(account) = load_account_config(data_dir, account_id) {
-                let remote_id_opt = if account.auth_backend == AuthBackend::MicrosoftGraphOAuth2 {
-                    cache.get_message_remote_id(message_id).ok().flatten()
-                } else {
-                    None
-                };
+                let (remote_id_opt, expected_uid_validity) =
+                    if account.auth_backend == AuthBackend::MicrosoftGraphOAuth2 {
+                        (cache.get_message_remote_id(message_id).ok().flatten(), None)
+                    } else {
+                        (
+                            None,
+                            cached_folder_uid_validity(cache, account_id, &folder_path),
+                        )
+                    };
                 let data_dir_cl = data_dir.clone();
                 let tokens_cl = tokens.clone();
                 let evt_tx_cl = evt_tx.clone();
@@ -2840,6 +2962,7 @@ async fn handle_request(
                         uid,
                         MessageFlagKind::Flagged,
                         flagged,
+                        expected_uid_validity,
                     )
                     .await;
                     if let Err(e) = res {
@@ -2857,6 +2980,28 @@ async fn handle_request(
             folder_id,
             folder_path,
         } => {
+            let Ok(account) = load_account_config(data_dir, account_id) else {
+                let _ = evt_tx.send(WorkerEvent::Error {
+                    account_id: Some(account_id),
+                    message: format!("账号 #{account_id} 未找到配置"),
+                });
+                return;
+            };
+            let graph_unread = if account.auth_backend == AuthBackend::MicrosoftGraphOAuth2 {
+                // graph_client 无批量接口：必须在 set_folder_all_seen 清零未读前先取出远端 ID。
+                match cache.folder_unread_remote_ids(folder_id) {
+                    Ok(list) => Some(list),
+                    Err(e) => {
+                        let _ = evt_tx.send(WorkerEvent::Error {
+                            account_id: Some(account_id),
+                            message: e,
+                        });
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
             // 先落本地：未读归零并即时回发文件夹计数，再同步服务器（失败走 Error 事件）。
             let _ = cache.set_folder_all_seen(folder_id);
             if let Ok(folders) = cache.list_folders(account_id) {
@@ -2865,26 +3010,9 @@ async fn handle_request(
                     folders,
                 });
             }
-            let Ok(account) = load_account_config(data_dir, account_id) else {
-                let _ = evt_tx.send(WorkerEvent::Error {
-                    account_id: Some(account_id),
-                    message: format!("账号 #{account_id} 未找到配置"),
-                });
-                return;
-            };
             let res = match account.auth_backend {
                 AuthBackend::MicrosoftGraphOAuth2 => {
-                    // graph_client 无批量接口：对本文件夹缓存内的未读邮件逐封置已读。
-                    let unread = match cache.folder_unread_remote_ids(folder_id) {
-                        Ok(list) => list,
-                        Err(e) => {
-                            let _ = evt_tx.send(WorkerEvent::Error {
-                                account_id: Some(account_id),
-                                message: e,
-                            });
-                            return;
-                        }
-                    };
+                    let unread = graph_unread.unwrap_or_default();
                     match ensure_graph_token(tokens, &account).await {
                         Ok(token) => {
                             let mut last = Ok(());
@@ -3664,6 +3792,7 @@ async fn handle_request(
                 }
             };
             let (folder_path, uid) = loc;
+            let expected_uid_validity = cached_folder_uid_validity(cache, account_id, &folder_path);
             let res = match secrets::load_account_secrets_for_config_in(data_dir, &account) {
                 Ok(sec) => {
                     imap_client::strip_imap_attachment(
@@ -3673,6 +3802,7 @@ async fn handle_request(
                         uid,
                         &attachment_name,
                         size_bytes as u64,
+                        expected_uid_validity,
                     )
                     .await
                 }
@@ -4055,6 +4185,7 @@ async fn handle_request(
                             spawn_account_idle_watcher(
                                 watchers,
                                 data_dir.to_path_buf(),
+                                tokens.clone(),
                                 acc,
                                 req_tx.clone(),
                             );
@@ -4093,7 +4224,7 @@ async fn handle_request(
             enabled,
         } => match config::set_account_enabled_in(data_dir, account_id, enabled) {
             Ok(Some(updated)) => {
-                refresh_account_watcher(watchers, data_dir, &updated, req_tx);
+                refresh_account_watcher(watchers, data_dir, tokens, &updated, req_tx);
                 if let Ok(accounts) = config::load_accounts_in(data_dir) {
                     let _ = evt_tx.send(WorkerEvent::AccountsUpdated { accounts });
                 }
@@ -4730,6 +4861,7 @@ enum MessageFlagKind {
 ///
 /// 请求处理路径把它放进 `tokio::spawn` 后台执行；过滤规则执行则等待结果，
 /// 以便按真实结果统计成功与失败。
+#[allow(clippy::too_many_arguments)]
 async fn push_message_flag_to_server(
     data_dir: &PathBuf,
     tokens: &SharedTokenCache,
@@ -4739,6 +4871,7 @@ async fn push_message_flag_to_server(
     uid: u32,
     kind: MessageFlagKind,
     value: bool,
+    expected_uid_validity: Option<u32>,
 ) -> Result<(), String> {
     match account.auth_backend {
         AuthBackend::MicrosoftGraphOAuth2 => {
@@ -4766,6 +4899,7 @@ async fn push_message_flag_to_server(
                 uid,
                 keyword,
                 value,
+                expected_uid_validity,
             )
             .await
         }
@@ -4785,11 +4919,18 @@ async fn apply_filter_flag(
     kind: MessageFlagKind,
     value: bool,
 ) -> Result<(), String> {
-    let remote_id = if account.auth_backend == AuthBackend::MicrosoftGraphOAuth2 {
-        cache.get_message_remote_id(row.message_id).ok().flatten()
-    } else {
-        None
-    };
+    let (remote_id, expected_uid_validity) =
+        if account.auth_backend == AuthBackend::MicrosoftGraphOAuth2 {
+            (
+                cache.get_message_remote_id(row.message_id).ok().flatten(),
+                None,
+            )
+        } else {
+            (
+                None,
+                cached_folder_uid_validity(cache, account.id, &row.folder_path),
+            )
+        };
     push_message_flag_to_server(
         &data_dir.to_path_buf(),
         tokens,
@@ -4799,6 +4940,7 @@ async fn apply_filter_flag(
         row.uid,
         kind,
         value,
+        expected_uid_validity,
     )
     .await?;
     match kind {
@@ -5453,6 +5595,7 @@ async fn move_message_inner(
             }
         }
         AuthBackend::Password => {
+            let expected_uid_validity = cached_uid_validity_for_folder_id(cache, detail.folder_id);
             let dest_folder = match &target {
                 MoveTarget::Archive => match cache.find_archive_folder(account_id) {
                     Ok(Some((_, path))) => Ok(Some(path)),
@@ -5480,6 +5623,7 @@ async fn move_message_inner(
                                 &detail.folder_path,
                                 uid,
                                 &dest,
+                                expected_uid_validity,
                             )
                             .await
                         }
@@ -5493,6 +5637,7 @@ async fn move_message_inner(
                             &sec.imap_password,
                             &detail.folder_path,
                             uid,
+                            expected_uid_validity,
                         )
                         .await
                     }
@@ -5619,6 +5764,18 @@ async fn download_and_cache_pending_attachment(
             .map_err(|e| format!("下载 Graph 附件任务异常: {e}"))??
         }
         AuthBackend::Password => {
+            let data_dir_cl = data_dir.clone();
+            let async_cache_cl = Arc::clone(async_cache);
+            let folder_path_cl = folder_path.clone();
+            let expected_uid_validity = tokio::task::spawn_blocking(move || {
+                with_shared_cache(&async_cache_cl, &data_dir_cl, |c| {
+                    Ok(cached_folder_uid_validity(c, account_id, &folder_path_cl))
+                })
+            })
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .flatten();
             let sec = secrets::load_account_secrets_for_config_in(data_dir, &account)?;
             imap_client::fetch_attachment_section(
                 &account,
@@ -5628,6 +5785,7 @@ async fn download_and_cache_pending_attachment(
                 &remote_part,
                 &transfer_encoding,
                 &filename,
+                expected_uid_validity,
             )
             .await?
         }
@@ -7917,14 +8075,34 @@ async fn search_server_inner(
                 .await
                 .unwrap_or_else(|e| Err(format!("Graph 搜索任务异常: {e}")));
 
-                if let Ok(items) = res {
-                    let uids: Vec<u32> = items.iter().map(|(h, _)| h.uid).collect();
-                    let _ = cache
-                        .commit_folder_headers_with_remote(account.id, inbox_id, 1, &items, None);
-                    if let Ok(summaries) = cache.list_summaries_by_uids(inbox_id, &uids) {
-                        for item in summaries {
-                            if seen_keys.insert((item.account_id, item.uid)) {
-                                all_hits.push(item);
+                if let Ok(hits) = res {
+                    let folders = cache.list_folders(account.id).unwrap_or_default();
+                    let folder_id_by_graph_id: HashMap<&str, u32> =
+                        folders.iter().map(|f| (f.path.as_str(), f.id)).collect();
+                    let mut by_folder: HashMap<
+                        u32,
+                        Vec<(crate::cache::CachedHeaderInput, String)>,
+                    > = HashMap::new();
+                    for hit in hits {
+                        if let Some(&local_fid) =
+                            folder_id_by_graph_id.get(hit.parent_folder_id.as_str())
+                        {
+                            by_folder
+                                .entry(local_fid)
+                                .or_default()
+                                .push((hit.header, hit.remote_id));
+                        }
+                    }
+                    for (local_fid, batch) in by_folder {
+                        let uids: Vec<u32> = batch.iter().map(|(h, _)| h.uid).collect();
+                        let _ = cache.commit_folder_headers_with_remote(
+                            account.id, local_fid, 1, &batch, None,
+                        );
+                        if let Ok(summaries) = cache.list_summaries_by_uids(local_fid, &uids) {
+                            for item in summaries {
+                                if seen_keys.insert((item.account_id, item.uid)) {
+                                    all_hits.push(item);
+                                }
                             }
                         }
                     }
@@ -9965,6 +10143,101 @@ mod tests {
         .await;
         assert_eq!(report2.scanned, 1);
         assert_eq!(report2.matched, 1);
+
+        drop(cache);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn with_shared_cache_only_resets_on_sqlite_io_lock_or_corruption_errors() {
+        let root =
+            std::env::temp_dir().join(format!("kitemail-shared-cache-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let shared: SharedAsyncCache = Arc::new(std::sync::Mutex::new(Some(
+            open_existing_or_create_cache(&root).unwrap(),
+        )));
+
+        // Logical error must keep the cached connection intact.
+        let logical =
+            with_shared_cache(&shared, &root, |_| Err::<(), String>("附件状态异常".into()));
+        assert!(logical.is_err());
+        assert!(shared.lock().unwrap().is_some());
+
+        // SQLite lock/IO/corruption error must clear `*guard = None` so the next call reopens.
+        let io_err = with_shared_cache(&shared, &root, |_| {
+            Err::<(), String>("SQLite error: database is locked".into())
+        });
+        assert!(io_err.is_err());
+        assert!(shared.lock().unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn graph_mark_folder_all_read_fetches_unread_remote_ids_before_clearing_local() {
+        let root = std::env::temp_dir().join(format!(
+            "kitemail-mark-all-read-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut cache = CacheStore::open_for_data_dir(&root).unwrap();
+        let acc = AccountConfig {
+            id: 1,
+            email: "outlook@example.com".into(),
+            auth_backend: AuthBackend::MicrosoftGraphOAuth2,
+            ..Default::default()
+        };
+        cache.sync_account_registry(&[acc]).unwrap();
+        cache
+            .sync_folders(
+                1,
+                &[crate::cache::RemoteFolder {
+                    name: "收件箱".into(),
+                    path: "inbox-graph-id".into(),
+                    unread_count: 1,
+                    total_count: 1,
+                }],
+            )
+            .unwrap();
+        let fid = cache.list_folders(1).unwrap()[0].id;
+        cache
+            .commit_folder_headers_with_remote(
+                1,
+                fid,
+                1,
+                &[(
+                    crate::cache::CachedHeaderInput {
+                        uid: 101,
+                        message_id: "<m1@example.com>".into(),
+                        in_reply_to: String::new(),
+                        references_header: String::new(),
+                        sender: "a@example.com".into(),
+                        recipients: "outlook@example.com".into(),
+                        cc: String::new(),
+                        subject: "Unread".into(),
+                        preview: "hi".into(),
+                        date_ts: 100,
+                        date_display: "01-01 00:01".into(),
+                        unread: true,
+                        flagged: false,
+                        has_attachment: false,
+                    },
+                    "remote-msg-101".into(),
+                )],
+                None,
+            )
+            .unwrap();
+
+        // Query before clearing local seen state: must see remote-msg-101.
+        let unread_before = cache.folder_unread_remote_ids(fid).unwrap();
+        assert_eq!(unread_before.len(), 1);
+        assert_eq!(unread_before[0].1, "remote-msg-101");
+
+        cache.set_folder_all_seen(fid).unwrap();
+        assert!(cache.folder_unread_remote_ids(fid).unwrap().is_empty());
 
         drop(cache);
         let _ = std::fs::remove_dir_all(root);
