@@ -17,12 +17,13 @@ use gpui_kit::{
 };
 use kitemail_mail_core::config;
 
-use crate::app::{CloseOverlay, HylkiApp, SendCompose};
+use crate::app::{CloseOverlay, ComposeWindowSnapshot, HylkiApp, SendCompose};
 use crate::theme;
 
 pub(crate) struct ComposeWindow {
     app: Entity<HylkiApp>,
     last_rem_scale: u32,
+    last_app_snapshot: ComposeWindowSnapshot,
 }
 
 impl ComposeWindow {
@@ -54,7 +55,15 @@ impl ComposeWindow {
             })
         });
 
-        cx.observe(&app, |_, _, cx| cx.notify()).detach();
+        let last_app_snapshot = app.read(cx).compose_window_snapshot();
+        cx.observe(&app, |this, app, cx| {
+            let next = app.read(cx).compose_window_snapshot();
+            if next != this.last_app_snapshot {
+                this.last_app_snapshot = next;
+                cx.notify();
+            }
+        })
+        .detach();
         cx.observe_global::<theme::HylkiThemeState>(|_, cx| cx.notify())
             .detach();
 
@@ -76,6 +85,7 @@ impl ComposeWindow {
         Self {
             app,
             last_rem_scale: initial_scale,
+            last_app_snapshot,
         }
     }
 }

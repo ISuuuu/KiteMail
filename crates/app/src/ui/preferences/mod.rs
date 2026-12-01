@@ -32,6 +32,46 @@ use crate::theme::{self, HylkiPalette};
 use crate::ui::accounts::{self, AccountFormState};
 use crate::ui::preferences::search::{filter_search_items, PrefSearchItem};
 use crate::ui::preferences::widgets::{NARROW_BREAKPOINT, SEARCH_HIGHLIGHT_MS};
+use crate::ui::toast::ToastKind;
+
+#[derive(PartialEq)]
+struct SettingsAppSnapshot {
+    prefs: AppPreferences,
+    accounts: Vec<AccountConfig>,
+    demo_mode: bool,
+    focus_mode: bool,
+    app_locked: bool,
+    has_app_lock_passcode: bool,
+    mcp_status: Option<(bool, u32, Option<String>)>,
+    mcp_last_error: Option<SharedString>,
+    settings_toasts: Vec<(String, ToastKind, SharedString, Option<SharedString>)>,
+}
+
+impl SettingsAppSnapshot {
+    fn capture(app: &HylkiApp) -> Self {
+        let mcp_status = app.mcp.as_ref().map(|srv| {
+            let s = srv.status();
+            (s.listening, s.active_connections, s.last_error)
+        });
+        let settings_toasts = app
+            .settings_toasts
+            .visible()
+            .into_iter()
+            .map(|t| (t.key.clone(), t.kind, t.message.clone(), t.detail.clone()))
+            .collect();
+        Self {
+            prefs: app.prefs.clone(),
+            accounts: app.accounts.clone(),
+            demo_mode: app.demo_mode,
+            focus_mode: app.focus_mode,
+            app_locked: app.app_locked,
+            has_app_lock_passcode: app.has_app_lock_passcode(),
+            mcp_status,
+            mcp_last_error: app.mcp_last_error.clone(),
+            settings_toasts,
+        }
+    }
+}
 
 /// 账号编辑页未保存时尝试离开的目标动作。
 #[derive(Clone, Copy, Debug)]
@@ -266,6 +306,8 @@ pub(crate) struct SettingsWindow {
     pub(crate) pending_mail_dir_switch: Option<(Option<std::path::PathBuf>, MailDirInspection)>,
     /// 后台正在执行邮件存储目录切换或迁移。
     pub(crate) mail_dir_switching: bool,
+    /// 后台正在校验或扫描待切换的邮件存储目录。
+    pub(crate) mail_dir_checking: bool,
     /// 正在执行的目录切换模式与目标路径（用于在确认弹窗内平滑切为进行中态）。
     pub(crate) mail_dir_switch_active: Option<(MailDirSwitchMode, std::path::PathBuf)>,
     /// 邮件存储目录校验/切换结果提示（就地展示在「邮件存储目录」行紧下方）。
@@ -311,6 +353,9 @@ pub(crate) struct SettingsWindow {
     pub(crate) editing_tag_id: Option<u32>,
     pub(crate) cached_tags: Vec<TagItem>,
     pub(crate) tags_loaded: bool,
+    pub(crate) tags_loading: bool,
+    pub(crate) tags_saving: bool,
+    pub(crate) tags_load_error: Option<String>,
     pub(crate) tag_feedback: Option<(bool, SharedString)>,
     pub(crate) filter_name_input: Entity<InputState>,
     pub(crate) filter_value_input: Entity<InputState>,
@@ -345,6 +390,7 @@ pub(crate) struct SettingsWindow {
     pub(crate) sidebar_scroll: ScrollHandle,
     pub(crate) content_scroll: ScrollHandle,
     last_rem_scale: u32,
+    last_app_snapshot: SettingsAppSnapshot,
 }
 
 impl SettingsWindow {
@@ -387,8 +433,16 @@ impl SettingsWindow {
                 .unwrap_or(true)
         });
 
-        // 只要主应用状态更新（如同步、账号保存回执、偏好变更），自动刷新本窗口。
-        cx.observe(&app, |_, _, cx| cx.notify()).detach();
+        // 仅当设置窗口关心的应用状态实际变化时才刷新本窗口，避免主窗口 200ms 倒计时等无关状态导致重绘。
+        let last_app_snapshot = SettingsAppSnapshot::capture(app.read(cx));
+        cx.observe(&app, |this, app, cx| {
+            let next = SettingsAppSnapshot::capture(app.read(cx));
+            if next != this.last_app_snapshot {
+                this.last_app_snapshot = next;
+                cx.notify();
+            }
+        })
+        .detach();
 
         let search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("搜索设置项，如 字体 / 托盘 / 签名...")
@@ -572,6 +626,7 @@ impl SettingsWindow {
             autostart_enabled: None,
             pending_mail_dir_switch: None,
             mail_dir_switching: false,
+            mail_dir_checking: false,
             mail_dir_switch_active: None,
             mail_dir_feedback: None,
             current_mail_dir_importable: Vec::new(),
@@ -605,6 +660,9 @@ impl SettingsWindow {
             editing_tag_id: None,
             cached_tags: Vec::new(),
             tags_loaded: false,
+            tags_loading: false,
+            tags_saving: false,
+            tags_load_error: None,
             tag_feedback: None,
             filter_name_input,
             filter_value_input,
@@ -638,6 +696,7 @@ impl SettingsWindow {
             sidebar_scroll: ScrollHandle::new(),
             content_scroll: ScrollHandle::new(),
             last_rem_scale: initial_scale,
+            last_app_snapshot,
         }
     }
 
@@ -1907,38 +1966,73 @@ impl SettingsWindow {
         }
     }
 
+    pub(crate) fn ensure_tags_loaded(&mut self, cx: &mut Context<Self>) {
+        if self.tags_loaded || self.tags_loading || self.tags_load_error.is_some() {
+            return;
+        }
+        self.tags_loading = true;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let store = cache::CacheStore::open_for_data_dir(&config::data_dir())?;
+                    store.list_tags()
+                })
+                .await;
+            let _ = this.update(cx, |win, cx| {
+                win.tags_loading = false;
+                match result {
+                    Ok(tags) => {
+                        win.cached_tags = tags;
+                        win.tags_loaded = true;
+                        win.tags_load_error = None;
+                    }
+                    Err(err) => {
+                        win.tags_load_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn pick_mail_data_dir(&mut self, cx: &mut Context<Self>) {
-        if self.file_dialog_open || self.mail_dir_switching {
+        if self.file_dialog_open || self.mail_dir_switching || self.mail_dir_checking {
             return;
         }
         self.file_dialog_open = true;
+        let accounts = self.app.read(cx).accounts.clone();
         cx.spawn(async move |this, cx| {
-            let picked = cx
+            let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    rfd::FileDialog::new()
+                    let picked = rfd::FileDialog::new()
                         .set_title("选择邮件存储目录")
-                        .pick_folder()
+                        .pick_folder()?;
+                    let app_dir = config::data_dir();
+                    let current_dir = config::resolve_mail_data_dir_in(&app_dir);
+                    if let Err(err) = cache::validate_target_mail_dir(&current_dir, &picked) {
+                        return Some(Err(err));
+                    }
+                    let inspection =
+                        cache::inspect_mail_data_dir_with_app_dir(&app_dir, &picked, &accounts);
+                    Some(Ok((picked, inspection)))
                 })
                 .await;
-            let _ = this.update(cx, |this, _| this.file_dialog_open = false);
-            let Some(picked) = picked else {
-                return;
-            };
             let _ = this.update(cx, |this, cx| {
-                let app_dir = config::data_dir();
-                let current_dir = config::resolve_mail_data_dir_in(&app_dir);
-                if let Err(err) = cache::validate_target_mail_dir(&current_dir, &picked) {
-                    this.pending_mail_dir_switch = None;
-                    this.mail_dir_feedback = Some((false, SharedString::from(err)));
-                    cx.notify();
-                    return;
+                this.file_dialog_open = false;
+                match outcome {
+                    None => {}
+                    Some(Err(err)) => {
+                        this.pending_mail_dir_switch = None;
+                        this.mail_dir_feedback = Some((false, SharedString::from(err)));
+                    }
+                    Some(Ok((picked, inspection))) => {
+                        this.mail_dir_feedback = None;
+                        this.pending_mail_dir_switch = Some((Some(picked), inspection));
+                    }
                 }
-                let accounts = this.app.read(cx).accounts.clone();
-                let inspection =
-                    cache::inspect_mail_data_dir_with_app_dir(&app_dir, &picked, &accounts);
-                this.mail_dir_feedback = None;
-                this.pending_mail_dir_switch = Some((Some(picked), inspection));
                 cx.notify();
             });
         })
@@ -1946,24 +2040,44 @@ impl SettingsWindow {
     }
 
     pub(crate) fn request_reset_mail_data_dir(&mut self, cx: &mut Context<Self>) {
-        if self.mail_dir_switching {
+        if self.mail_dir_switching || self.mail_dir_checking {
             return;
         }
-        let app_dir = config::data_dir();
-        let current_dir = config::resolve_mail_data_dir_in(&app_dir);
-        let default_dir = config::default_mail_data_dir_in(&app_dir);
-        if let Err(err) = cache::validate_target_mail_dir(&current_dir, &default_dir) {
-            self.pending_mail_dir_switch = None;
-            self.mail_dir_feedback = Some((false, SharedString::from(err)));
-            cx.notify();
-            return;
-        }
+        self.mail_dir_checking = true;
         let accounts = self.app.read(cx).accounts.clone();
-        let inspection =
-            cache::inspect_mail_data_dir_with_app_dir(&app_dir, &default_dir, &accounts);
-        self.mail_dir_feedback = None;
-        self.pending_mail_dir_switch = Some((None, inspection));
-        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let app_dir = config::data_dir();
+                    let current_dir = config::resolve_mail_data_dir_in(&app_dir);
+                    let default_dir = config::default_mail_data_dir_in(&app_dir);
+                    if let Err(err) = cache::validate_target_mail_dir(&current_dir, &default_dir) {
+                        return Err(err);
+                    }
+                    Ok(cache::inspect_mail_data_dir_with_app_dir(
+                        &app_dir,
+                        &default_dir,
+                        &accounts,
+                    ))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.mail_dir_checking = false;
+                match outcome {
+                    Ok(inspection) => {
+                        this.mail_dir_feedback = None;
+                        this.pending_mail_dir_switch = Some((None, inspection));
+                    }
+                    Err(err) => {
+                        this.pending_mail_dir_switch = None;
+                        this.mail_dir_feedback = Some((false, SharedString::from(err)));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn confirm_mail_dir_switch(
@@ -3180,6 +3294,9 @@ impl Render for SettingsWindow {
                 accounts::render_list_page(self, app_entity, &p, cx)
             }
         } else {
+            if self.active_tab == PrefTab::Tags {
+                self.ensure_tags_loaded(cx);
+            }
             if self.active_tab == PrefTab::System {
                 if self.autostart_enabled.is_none() {
                     self.autostart_enabled = Some(crate::autostart::is_autostart_enabled());

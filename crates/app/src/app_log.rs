@@ -5,7 +5,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, TryLockError};
 
 use chrono::Local;
 use kitemail_mail_core::config;
@@ -30,27 +30,25 @@ fn rotate_if_needed(path: &Path, max_bytes: u64) {
         return;
     }
     let backup = path.with_extension("log.1");
-    let _ = fs::remove_file(&backup);
-    let _ = fs::rename(path, &backup);
+    // 直接 rename（Windows 下会原子覆盖目标），失败时（如 .log.1 被占用）回退为截断当前日志，
+    // 避免先删备份再重命名失败导致历史日志丢失或主日志无限膨胀。
+    if fs::rename(path, &backup).is_err() {
+        let _ = OpenOptions::new().write(true).truncate(true).open(path);
+    }
 }
 
 fn sanitize_line_part(text: &str) -> String {
     text.replace('\r', "\\r").replace('\n', "\\n")
 }
 
-fn write_record_in(data_dir: &Path, max_bytes: u64, level: &str, category: &str, message: &str) {
-    let path = log_file_path_in(data_dir);
-    let _guard = match LOG_MUTEX.lock() {
-        Ok(g) => g,
-        Err(poisoned) => poisoned.into_inner(),
-    };
+fn append_record_unlocked(path: &Path, max_bytes: u64, level: &str, category: &str, message: &str) {
     if let Some(parent) = path.parent() {
         if fs::create_dir_all(parent).is_err() {
             return;
         }
     }
-    rotate_if_needed(&path, max_bytes);
-    let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) else {
+    rotate_if_needed(path, max_bytes);
+    let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) else {
         return;
     };
     let ts = Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
@@ -59,6 +57,32 @@ fn write_record_in(data_dir: &Path, max_bytes: u64, level: &str, category: &str,
         sanitize_line_part(message)
     );
     let _ = file.write_all(line.as_bytes());
+}
+
+fn write_record_in(data_dir: &Path, max_bytes: u64, level: &str, category: &str, message: &str) {
+    let path = log_file_path_in(data_dir);
+    let _guard = match LOG_MUTEX.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    append_record_unlocked(&path, max_bytes, level, category, message);
+}
+
+fn try_write_record_in(
+    data_dir: &Path,
+    max_bytes: u64,
+    level: &str,
+    category: &str,
+    message: &str,
+) -> bool {
+    let path = log_file_path_in(data_dir);
+    let _guard = match LOG_MUTEX.try_lock() {
+        Ok(g) => g,
+        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(TryLockError::WouldBlock) => return false,
+    };
+    append_record_unlocked(&path, max_bytes, level, category, message);
+    true
 }
 
 /// 写入一条结构化运行日志。
@@ -103,11 +127,8 @@ pub(crate) fn install_panic_hook() {
         } else {
             "<non-string panic payload>".to_string()
         };
-        log(
-            "PANIC",
-            "panic",
-            &format!("thread={thread_name} location={location} payload={payload}"),
-        );
+        let msg = format!("thread={thread_name} location={location} payload={payload}");
+        let _ = try_write_record_in(&config::data_dir(), MAX_LOG_BYTES, "PANIC", "panic", &msg);
         previous(info);
     }));
 }
@@ -148,6 +169,20 @@ mod tests {
             fs::read_to_string(log_file_path_in(&dir).with_extension("log.1")).expect("backup log");
         assert!(primary.contains("[WARN] [test] after-rotate"));
         assert!(backup.contains("[INFO] [test]"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn try_write_record_skips_when_mutex_is_held() {
+        let dir = temp_dir("try-lock");
+        let _held = LOG_MUTEX.lock().unwrap_or_else(|p| p.into_inner());
+        assert!(!try_write_record_in(
+            &dir,
+            1024,
+            "PANIC",
+            "panic",
+            "should-not-deadlock"
+        ));
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -66,12 +66,28 @@ mod win {
         }
     }
 
+    fn mutex_name_for_data_dir(data_dir: Option<&std::ffi::OsStr>) -> String {
+        match data_dir {
+            Some(dir) if !dir.is_empty() => {
+                let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+                for b in dir.to_string_lossy().as_bytes() {
+                    hash ^= u64::from(*b);
+                    hash = hash.wrapping_mul(0x0100_0000_01b3);
+                }
+                format!("{MUTEX_NAME}_{hash:016x}")
+            }
+            _ => MUTEX_NAME.to_string(),
+        }
+    }
+
     /// 抢占单实例互斥量。
     ///
     /// 返回 `None` 表示已有实例在运行（此时已尝试把它的窗口还原到前台），
     /// 调用方应直接退出，不再创建第二个进程。
     pub(crate) fn acquire_or_activate() -> Option<SingleInstanceGuard> {
-        match acquire_named(MUTEX_NAME) {
+        let data_dir = std::env::var_os("KITEMAIL_DATA_DIR");
+        let mutex_name = mutex_name_for_data_dir(data_dir.as_deref());
+        match acquire_named(&mutex_name) {
             Some(guard) => Some(guard),
             None => {
                 unsafe {
@@ -168,7 +184,7 @@ mod win {
     /// 该进程的可执行文件名是否与当前进程一致。
     unsafe fn process_matches(pid: u32, self_name: &str) -> bool {
         if self_name.is_empty() {
-            return true;
+            return false;
         }
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if process.is_null() {
@@ -225,6 +241,25 @@ mod win {
             assert!(acquire_named(name).is_none(), "重复获取应判定已有实例");
             drop(first);
             assert!(acquire_named(name).is_some(), "释放守卫后应当能重新获取");
+        }
+
+        #[test]
+        fn mutex_name_isolates_custom_data_dir() {
+            use std::ffi::OsStr;
+            assert_eq!(mutex_name_for_data_dir(None), MUTEX_NAME);
+            assert_eq!(mutex_name_for_data_dir(Some(OsStr::new(""))), MUTEX_NAME);
+            let a = mutex_name_for_data_dir(Some(OsStr::new("C:\\data\\a")));
+            let b = mutex_name_for_data_dir(Some(OsStr::new("C:\\data\\b")));
+            assert_ne!(a, MUTEX_NAME);
+            assert_ne!(a, b);
+            assert!(!a.contains('\\') || a.starts_with("Local\\"));
+        }
+
+        #[test]
+        fn process_matches_rejects_empty_self_name() {
+            unsafe {
+                assert!(!process_matches(std::process::id(), ""));
+            }
         }
     }
 }

@@ -8,7 +8,7 @@
 //! --demo、多账号同步、OAuth、搜索、分页、草稿、Outbox 重试、附件保存、
 //! 标记已读 / 星标、账号增删配置全部保留。
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -825,7 +825,7 @@ pub(crate) fn split_recipient_parts(text: &str) -> Vec<String> {
 }
 
 /// 写信字段就地校验错误（对齐 `compose.rs`）。
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ComposeFieldErrors {
     pub(crate) from_addr: Option<SharedString>,
     pub(crate) to: Option<SharedString>,
@@ -989,6 +989,48 @@ enum TranslateTarget {
     Composer,
 }
 
+#[derive(PartialEq)]
+pub(crate) struct ComposeWindowSnapshot {
+    ui_text_scale_percent: u32,
+    dark_mode: bool,
+    reader_zoom_percent: u32,
+    block_remote_images: bool,
+    accounts: Vec<AccountConfig>,
+    compose_account_id: u32,
+    compose_draft_id: Option<u32>,
+    compose_show_cc_bcc: bool,
+    compose_from_addr: String,
+    compose_from_custom: bool,
+    compose_format: ComposeFormat,
+    compose_preview: bool,
+    compose_quoted_html_present: bool,
+    compose_detached: bool,
+    compose_schedule_open: bool,
+    compose_schedule_error: Option<SharedString>,
+    compose_template_save_open: bool,
+    compose_attachments: Vec<String>,
+    compose_confirm_discard: bool,
+    compose_autocomplete_field: Option<ComposeAddressField>,
+    compose_to_pills: Vec<RecipientPill>,
+    compose_cc_pills: Vec<RecipientPill>,
+    compose_bcc_pills: Vec<RecipientPill>,
+    compose_autosave_pending: bool,
+    compose_autosaved_at: Option<SharedString>,
+    known_contacts_len: usize,
+    compose_attachment_reminder: Option<String>,
+    compose_cloud_prompt: Option<Vec<String>>,
+    compose_cloud_busy: usize,
+    compose_translation: Option<crate::ui::translate::ComposeTranslationState>,
+    compose_field_errors: ComposeFieldErrors,
+    compose_template_error: Option<SharedString>,
+    templates_len: usize,
+    pending_forward_msg_id: Option<u32>,
+    compose_session_generation: u64,
+    compose_autosave_generation: u64,
+    reader_popup_open: bool,
+    compose_toasts: Vec<(String, ToastKind, SharedString, Option<SharedString>)>,
+}
+
 pub(crate) struct HylkiApp {
     pub(crate) focus_handle: FocusHandle,
     pub(crate) demo_mode: bool,
@@ -1019,7 +1061,7 @@ pub(crate) struct HylkiApp {
     /// 后台计费网络状态查询是否正在进行（避免并发重复探测）。
     metered_query_inflight: bool,
     pub(crate) current_page: MailPage,
-    pub(crate) selected_message: Option<MessageDetail>,
+    pub(crate) selected_message: Option<Arc<MessageDetail>>,
     /// 每当 `selected_message` 切换或正文/附件/线程顺序原地变更时递增，用于 WebView key O(1) 判等。
     pub(crate) selected_detail_rev: u64,
     /// `selected_message` 是否仅是 `show_message_loading` 写入的空占位详情。
@@ -1240,8 +1282,9 @@ pub(crate) struct HylkiApp {
     pub(crate) attachment_drawer_height: f32,
     pub(crate) attachment_drawer_list_view: bool,
     pub(crate) attachment_drawer_sort_desc: bool,
-    /// WP-09：附件缩略图内存缓存与已请求标记。
+    /// WP-09：附件缩略图内存缓存与已请求标记（缓存上限 128 条）。
     pub(crate) attachment_thumb_cache: HashMap<u32, Arc<Image>>,
+    attachment_thumb_order: VecDeque<u32>,
     pub(crate) attachment_thumb_requested: HashSet<u32>,
     /// WP-09：正在从服务器剥离中的附件 ID 集合及待二次确认的附件 ID。
     pub(crate) stripping_attachment_ids: HashSet<u32>,
@@ -1417,7 +1460,6 @@ impl HylkiApp {
         focus_handle.focus(window, cx);
         let demo_store = Arc::new(DemoStore::new());
         let window_handle = window.window_handle();
-        crate::sysnotify::register_aumid();
         let tray = TrayHandle::start(crate::APP_ICON_PNG).map(Arc::new);
         window.set_window_title("KiteMail");
         // 点右上角关闭按钮时先保存窗口尺寸，再按偏好隐藏到系统托盘（不直接退出），
@@ -1704,10 +1746,11 @@ impl HylkiApp {
             let mut selected_message = current_page
                 .items
                 .first()
-                .and_then(|msg| demo_store.get_message_detail(msg.id));
+                .and_then(|msg| demo_store.get_message_detail(msg.id))
+                .map(Arc::new);
             if !prefs.thread_newest_first {
                 if let Some(ref mut d) = selected_message {
-                    d.thread_messages.reverse();
+                    Arc::make_mut(d).thread_messages.reverse();
                 }
             }
             let initial_collapsed = selected_message
@@ -1873,6 +1916,7 @@ impl HylkiApp {
                 attachment_drawer_list_view: false,
                 attachment_drawer_sort_desc: false,
                 attachment_thumb_cache: HashMap::new(),
+                attachment_thumb_order: VecDeque::new(),
                 attachment_thumb_requested: HashSet::new(),
                 stripping_attachment_ids: HashSet::new(),
                 pending_strip_attachment_id: None,
@@ -2230,6 +2274,7 @@ impl HylkiApp {
             attachment_drawer_list_view: false,
             attachment_drawer_sort_desc: false,
             attachment_thumb_cache: HashMap::new(),
+            attachment_thumb_order: VecDeque::new(),
             attachment_thumb_requested: HashSet::new(),
             stripping_attachment_ids: HashSet::new(),
             pending_strip_attachment_id: None,
@@ -2487,6 +2532,16 @@ impl HylkiApp {
                     && host.load_status().1 == crate::webview_host::BodyView::Html;
                 host.set_popup_open(open, restore_visible);
             }
+            if let Some((_, host)) = self.compose_preview_webview.clone() {
+                let restore_visible = !open
+                    && self.compose_preview_webview_base_visible()
+                    && host.load_status().1 == crate::webview_host::BodyView::Html;
+                if open {
+                    host.set_visible(false);
+                } else if restore_visible {
+                    host.set_visible(true);
+                }
+            }
         }
     }
 
@@ -2551,6 +2606,101 @@ impl HylkiApp {
             && self.drawer_image_preview.is_none()
             && !self.mail_dir_switching
             && !self.app_locked
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn compose_preview_webview_base_visible(&self) -> bool {
+        self.compose_preview
+            && self.compose_format != ComposeFormat::Plain
+            && !self.compose_confirm_discard
+            && self.compose_autocomplete_field.is_none()
+            && self.compose_attachment_reminder.is_none()
+            && self.compose_cloud_prompt.is_none()
+            && !self.mail_dir_switching
+            && !self.app_locked
+            && if self.compose_detached {
+                self.compose_window.is_some_and(|w| {
+                    self.compose_preview_webview
+                        .as_ref()
+                        .is_some_and(|(hw, _)| *hw == w)
+                })
+            } else {
+                self.compose_preview_webview
+                    .as_ref()
+                    .is_some_and(|(hw, _)| *hw == self.window_handle)
+                    && self.main_view == MainContentView::Mail
+                    && self.right_mode == RightPaneMode::Compose
+                    && self.reader_position != ReaderPosition::Hidden
+                    && self.active_modal == ActiveModal::None
+                    && self.pending_empty_folder.is_none()
+                    && self.pending_remove_account.is_none()
+                    && self.print_preview.is_none()
+                    && !self.sidebar_peek_open
+                    && self.drawer_image_preview.is_none()
+            }
+    }
+
+    pub(crate) fn compose_window_snapshot(&self) -> ComposeWindowSnapshot {
+        let compose_toasts = self
+            .compose_toasts
+            .visible()
+            .into_iter()
+            .map(|t| (t.key.clone(), t.kind, t.message.clone(), t.detail.clone()))
+            .collect();
+        ComposeWindowSnapshot {
+            ui_text_scale_percent: self.prefs.ui_text_scale_percent,
+            dark_mode: self.dark_mode,
+            reader_zoom_percent: self.prefs.reader_zoom_percent,
+            block_remote_images: self.prefs.block_remote_images,
+            accounts: self.accounts.clone(),
+            compose_account_id: self.compose_account_id,
+            compose_draft_id: self.compose_draft_id,
+            compose_show_cc_bcc: self.compose_show_cc_bcc,
+            compose_from_addr: self.compose_from_addr.clone(),
+            compose_from_custom: self.compose_from_custom,
+            compose_format: self.compose_format,
+            compose_preview: self.compose_preview,
+            compose_quoted_html_present: self.compose_quoted_html.is_some(),
+            compose_detached: self.compose_detached,
+            compose_schedule_open: self.compose_schedule_open,
+            compose_schedule_error: self.compose_schedule_error.clone(),
+            compose_template_save_open: self.compose_template_save_open,
+            compose_attachments: self.compose_attachments.clone(),
+            compose_confirm_discard: self.compose_confirm_discard,
+            compose_autocomplete_field: self.compose_autocomplete_field,
+            compose_to_pills: self.compose_to_pills.clone(),
+            compose_cc_pills: self.compose_cc_pills.clone(),
+            compose_bcc_pills: self.compose_bcc_pills.clone(),
+            compose_autosave_pending: self.compose_autosave_pending,
+            compose_autosaved_at: self.compose_autosaved_at.clone(),
+            known_contacts_len: self.known_contacts.len(),
+            compose_attachment_reminder: self.compose_attachment_reminder.clone(),
+            compose_cloud_prompt: self.compose_cloud_prompt.clone(),
+            compose_cloud_busy: self.compose_cloud_busy,
+            compose_translation: self.compose_translation.clone(),
+            compose_field_errors: self.compose_field_errors.clone(),
+            compose_template_error: self.compose_template_error.clone(),
+            templates_len: self.templates.len(),
+            pending_forward_msg_id: self.pending_forward_msg_id,
+            compose_session_generation: self.compose_session_generation,
+            compose_autosave_generation: self.compose_autosave_generation,
+            reader_popup_open: self.reader_popup_open,
+            compose_toasts,
+        }
+    }
+
+    pub(crate) fn compose_webview_bottom_clearance_px(&self) -> f32 {
+        if self.compose_detached {
+            let visible = self.compose_toasts.visible();
+            let details: Vec<bool> = visible.iter().map(|t| t.detail.is_some()).collect();
+            return compute_overlay_webview_clearance(
+                self.prefs.ui_text_scale_percent,
+                false,
+                false,
+                &details,
+            );
+        }
+        self.reader_webview_bottom_clearance_px()
     }
 
     /// 浮层打开期间 WebView2 是否该让位（快照已到手，或没得拍）。
@@ -3108,8 +3258,9 @@ impl HylkiApp {
                 }
                 WorkerEvent::MessageBodyLoaded(detail) => {
                     let popped_out = self.pending_popout_message_ids.remove(&detail.id);
+                    let detail = Arc::new(detail);
                     if popped_out {
-                        self.pop_out_message_window(detail.clone(), cx);
+                        self.pop_out_message_window(Arc::clone(&detail), cx);
                     }
                     if !should_update_main_reader_on_body_loaded(
                         detail.id,
@@ -3122,7 +3273,7 @@ impl HylkiApp {
                     }
                     let pending = self.pending_row_action.take();
                     let mark_thread_seen = self.pending_mark_thread_seen.take() == Some(detail.id);
-                    self.set_selected_message(detail.clone());
+                    self.set_selected_message(Arc::clone(&detail));
                     if mark_thread_seen && self.is_collapsed_thread_head(detail.id) {
                         self.mark_thread_same_folder_unread_seen(&detail);
                     }
@@ -3153,10 +3304,11 @@ impl HylkiApp {
                     self.receipt_inflight.remove(&(account_id, message_id));
                     if let Some(state) = answer {
                         // 回执卡片按新的处理状态重绘：会话卡片与单封详情同步。
-                        if let Some(detail) = self.selected_message.as_mut().filter(|d| {
+                        if let Some(detail_arc) = self.selected_message.as_mut().filter(|d| {
                             d.id == message_id
                                 || d.thread_messages.iter().any(|m| m.id == message_id)
                         }) {
+                            let detail = Arc::make_mut(detail_arc);
                             if detail.id == message_id {
                                 detail.receipt_answer = Some(state);
                             }
@@ -4198,8 +4350,7 @@ impl HylkiApp {
                 } => {
                     if let Some(fmt) = attachment_drawer::image_format_for_mime(&mime_type) {
                         let image = Arc::new(Image::from_bytes(fmt, bytes.clone()));
-                        self.attachment_thumb_cache
-                            .insert(attachment_id, image.clone());
+                        self.cache_attachment_thumb(attachment_id, image.clone());
                         if let Some((prev_id, _, ref mut slot)) = self.drawer_image_preview {
                             if prev_id == attachment_id {
                                 *slot = Some(image);
@@ -4232,23 +4383,31 @@ impl HylkiApp {
                     self.downloading_attachment_ids.remove(&attachment_id);
                     self.attachment_item_errors.remove(&attachment_id);
                     let mut rev_dirty = false;
-                    if let Some(ref mut detail) = self.selected_message {
-                        if detail.id == message_id {
-                            for att in &mut detail.attachments {
-                                if att.id == attachment_id {
-                                    att.downloaded = true;
-                                    att.size_bytes = size_bytes;
-                                    rev_dirty = true;
-                                }
-                            }
-                        }
-                        for tm in &mut detail.thread_messages {
-                            if tm.id == message_id {
-                                for att in &mut tm.attachments {
+                    if let Some(ref mut detail_arc) = self.selected_message {
+                        let needs_mut = detail_arc.id == message_id
+                            || detail_arc
+                                .thread_messages
+                                .iter()
+                                .any(|tm| tm.id == message_id);
+                        if needs_mut {
+                            let detail = Arc::make_mut(detail_arc);
+                            if detail.id == message_id {
+                                for att in &mut detail.attachments {
                                     if att.id == attachment_id {
                                         att.downloaded = true;
                                         att.size_bytes = size_bytes;
                                         rev_dirty = true;
+                                    }
+                                }
+                            }
+                            for tm in &mut detail.thread_messages {
+                                if tm.id == message_id {
+                                    for att in &mut tm.attachments {
+                                        if att.id == attachment_id {
+                                            att.downloaded = true;
+                                            att.size_bytes = size_bytes;
+                                            rev_dirty = true;
+                                        }
                                     }
                                 }
                             }
@@ -4282,15 +4441,20 @@ impl HylkiApp {
                         self.pending_strip_attachment_id = None;
                     }
                     let mut rev_dirty = false;
-                    if let Some(ref mut sel) = self.selected_message {
-                        if sel.id == message_id {
-                            sel.attachments = attachments.clone();
-                            rev_dirty = true;
-                        }
-                        for tm in &mut sel.thread_messages {
-                            if tm.id == message_id {
-                                tm.attachments = attachments.clone();
+                    if let Some(ref mut sel_arc) = self.selected_message {
+                        let needs_mut = sel_arc.id == message_id
+                            || sel_arc.thread_messages.iter().any(|tm| tm.id == message_id);
+                        if needs_mut {
+                            let sel = Arc::make_mut(sel_arc);
+                            if sel.id == message_id {
+                                sel.attachments = attachments.clone();
                                 rev_dirty = true;
+                            }
+                            for tm in &mut sel.thread_messages {
+                                if tm.id == message_id {
+                                    tm.attachments = attachments.clone();
+                                    rev_dirty = true;
+                                }
                             }
                         }
                     }
@@ -4337,6 +4501,7 @@ impl HylkiApp {
                         self.pending_popout_message_ids.clear();
                         self.pending_row_action = None;
                         self.attachment_thumb_cache.clear();
+                        self.attachment_thumb_order.clear();
                         self.attachment_thumb_requested.clear();
                         self.expanded_threads.clear();
                         self.thread_children_cache.clear();
@@ -6240,10 +6405,13 @@ impl HylkiApp {
                 }
             }
         }
-        if let Some(sel) = self.selected_message.as_mut() {
-            for tm in &mut sel.thread_messages {
-                if tm.id == message_id {
-                    tm.unread = !seen;
+        if let Some(sel_arc) = self.selected_message.as_mut() {
+            if sel_arc.thread_messages.iter().any(|tm| tm.id == message_id) {
+                let sel = Arc::make_mut(sel_arc);
+                for tm in &mut sel.thread_messages {
+                    if tm.id == message_id {
+                        tm.unread = !seen;
+                    }
                 }
             }
         }
@@ -6262,13 +6430,18 @@ impl HylkiApp {
                 }
             }
         }
-        if let Some(sel) = self.selected_message.as_mut() {
-            if sel.id == message_id {
-                sel.flagged = flagged;
-            }
-            for tm in &mut sel.thread_messages {
-                if tm.id == message_id {
-                    tm.flagged = flagged;
+        if let Some(sel_arc) = self.selected_message.as_mut() {
+            if sel_arc.id == message_id
+                || sel_arc.thread_messages.iter().any(|tm| tm.id == message_id)
+            {
+                let sel = Arc::make_mut(sel_arc);
+                if sel.id == message_id {
+                    sel.flagged = flagged;
+                }
+                for tm in &mut sel.thread_messages {
+                    if tm.id == message_id {
+                        tm.flagged = flagged;
+                    }
                 }
             }
         }
@@ -6439,7 +6612,7 @@ impl HylkiApp {
             // 「标签」「移动到」由各自的子菜单处理。
             config::ToolbarItem::Tags | config::ToolbarItem::MoveTo => {}
             config::ToolbarItem::Find => self.toggle_reader_find(window, cx),
-            config::ToolbarItem::Print => self.open_print_preview(detail, cx),
+            config::ToolbarItem::Print => self.open_print_preview((*detail).clone(), cx),
         }
     }
 
@@ -6497,7 +6670,7 @@ impl HylkiApp {
             pgp_status: None,
         };
         self.selected_message_is_placeholder = true;
-        self.selected_message = Some(placeholder);
+        self.selected_message = Some(Arc::new(placeholder));
         self.bump_selected_detail_rev();
     }
 
@@ -6513,7 +6686,8 @@ impl HylkiApp {
     }
 
     /// 更新当前选中邮件详情并初始化会话卡片折叠态 / 原文态。
-    fn set_selected_message(&mut self, detail: MessageDetail) {
+    fn set_selected_message(&mut self, detail: impl Into<Arc<MessageDetail>>) {
+        let detail = detail.into();
         // 占位详情（空正文 / 空会话）切到真实详情时必须按新会话重新初始化折叠态；
         // 已经是同一封完整邮件（重复点击 / 缓存命中）时保留现有折叠态。
         let was_pending = self.pending_body_message_id == Some(detail.id)
@@ -7217,7 +7391,7 @@ impl HylkiApp {
             }
             if let Some(sel) = self.selected_message.as_mut() {
                 if sel.id == msg.id {
-                    sel.flagged = next_flagged;
+                    Arc::make_mut(sel).flagged = next_flagged;
                 }
             }
             if !self.demo_mode {
@@ -7345,7 +7519,10 @@ impl HylkiApp {
                 .as_ref()
                 .filter(|d| d.id == message_id && !self.selected_message_is_placeholder)
                 .cloned()
-                .or_else(|| self.try_load_cached_detail(message_id).map(|(d, _)| d));
+                .or_else(|| {
+                    self.try_load_cached_detail(message_id)
+                        .map(|(d, _)| Arc::new(d))
+                });
             if let Some(detail) = detail {
                 self.mark_thread_same_folder_unread_seen(&detail);
             }
@@ -7548,6 +7725,71 @@ impl HylkiApp {
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.compose_reply_to
             .update(cx, |s, cx| s.set_value("", window, cx));
+    }
+
+    fn compose_signature_for_account(&self, account_id: u32) -> (String, bool) {
+        let is_reply_or_forward = !self.compose_in_reply_to.is_empty()
+            || self.pending_forward_msg_id.is_some()
+            || self.compose_quoted_html.is_some();
+        if is_reply_or_forward {
+            self.account_reply_signature(account_id)
+        } else {
+            self.account_signature(account_id)
+        }
+    }
+
+    /// 切换写信发件账号：复位自定义发件人 / Reply-To，并把旧账号签名平滑替换为新账号签名。
+    pub(crate) fn switch_compose_account(
+        &mut self,
+        acc_id: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let old_acc_id = self.compose_account_id;
+        if old_acc_id == acc_id {
+            return;
+        }
+        self.compose_account_id = acc_id;
+        self.reset_compose_identity(window, cx);
+
+        let (old_sig_body, old_is_html) = self.compose_signature_for_account(old_acc_id);
+        let (new_sig_body, new_is_html) = self.compose_signature_for_account(acc_id);
+        let old_block = signature::signature_for(
+            self.compose_format,
+            &old_sig_body,
+            old_is_html,
+            self.prefs.signature_dashes,
+        );
+        let new_block = signature::signature_for(
+            self.compose_format,
+            &new_sig_body,
+            new_is_html,
+            self.prefs.signature_dashes,
+        );
+        let is_reply_or_forward = !self.compose_in_reply_to.is_empty()
+            || self.pending_forward_msg_id.is_some()
+            || self.compose_quoted_html.is_some();
+
+        let current_body = self.compose_body.read(cx).value().to_string();
+        let next_body = swap_signature_in_body(
+            &current_body,
+            &old_block,
+            &new_block,
+            is_reply_or_forward,
+            self.prefs.signature_above_quote,
+        );
+        if next_body != current_body {
+            self.compose_body
+                .update(cx, |s, cx| s.set_value(next_body, window, cx));
+        }
+        if let Some(ref mut qh) = self.compose_quoted_html {
+            qh.trailing_signature = if self.prefs.signature_above_quote || new_block.is_empty() {
+                None
+            } else {
+                Some(new_block)
+            };
+        }
+        cx.notify();
     }
 
     /// 从草稿 / 撤销缓冲恢复发件身份与 Reply-To。
@@ -8986,10 +9228,11 @@ impl HylkiApp {
 
     pub(crate) fn start_popout_compose_from_message(
         &mut self,
-        detail: MessageDetail,
+        detail: impl Into<Arc<MessageDetail>>,
         kind: PopoutReplyKind,
         cx: &mut Context<Self>,
     ) -> bool {
+        let detail = detail.into();
         if self.has_active_compose() && self.compose_has_unsaved_content(cx) {
             self.push_toast(
                 "compose-busy",
@@ -9689,6 +9932,32 @@ impl HylkiApp {
         cx.notify();
     }
 
+    fn cache_attachment_thumb(&mut self, attachment_id: u32, image: Arc<Image>) {
+        const MAX_ATTACHMENT_THUMBS: usize = 128;
+        if self.attachment_thumb_cache.contains_key(&attachment_id) {
+            if let Some(pos) = self
+                .attachment_thumb_order
+                .iter()
+                .position(|&id| id == attachment_id)
+            {
+                self.attachment_thumb_order.remove(pos);
+            }
+            self.attachment_thumb_order.push_back(attachment_id);
+            self.attachment_thumb_cache.insert(attachment_id, image);
+            return;
+        }
+        while self.attachment_thumb_cache.len() >= MAX_ATTACHMENT_THUMBS {
+            if let Some(evicted_id) = self.attachment_thumb_order.pop_front() {
+                self.attachment_thumb_cache.remove(&evicted_id);
+                self.attachment_thumb_requested.remove(&evicted_id);
+            } else {
+                break;
+            }
+        }
+        self.attachment_thumb_order.push_back(attachment_id);
+        self.attachment_thumb_cache.insert(attachment_id, image);
+    }
+
     pub(crate) fn ensure_attachment_thumbnail(
         &mut self,
         att_id: u32,
@@ -10156,7 +10425,12 @@ impl HylkiApp {
         cx.notify();
     }
 
-    pub(crate) fn pop_out_message_window(&mut self, detail: MessageDetail, cx: &mut Context<Self>) {
+    pub(crate) fn pop_out_message_window(
+        &mut self,
+        detail: impl Into<Arc<MessageDetail>>,
+        cx: &mut Context<Self>,
+    ) {
+        let detail = detail.into();
         if self.app_locked {
             return;
         }
@@ -11772,41 +12046,46 @@ impl HylkiApp {
             cx.open_url(safe_url);
             return;
         }
-        let browser = match self.prefs.link_open_mode.as_str() {
-            "edge" => (
-                "msedge.exe",
-                [
+        let mode = self.prefs.link_open_mode.as_str();
+        let mut candidates: Vec<std::path::PathBuf> = match mode {
+            "edge" => vec![
+                std::path::PathBuf::from(
                     r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-                    r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-                ],
-            ),
-            "chrome" => (
-                "chrome.exe",
-                [
-                    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-                    r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-                ],
-            ),
-            "firefox" => (
-                "firefox.exe",
-                [
-                    r"C:\Program Files\Mozilla Firefox\firefox.exe",
-                    r"C:\Program Files (x86)\Mozilla Firefox\firefox.exe",
-                ],
-            ),
+                ),
+                std::path::PathBuf::from(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
+            ],
+            "chrome" => {
+                let mut paths = vec![
+                    std::path::PathBuf::from(
+                        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                    ),
+                    std::path::PathBuf::from(
+                        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+                    ),
+                ];
+                if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+                    paths.push(
+                        std::path::PathBuf::from(local_app_data)
+                            .join(r"Google\Chrome\Application\chrome.exe"),
+                    );
+                }
+                paths
+            }
+            "firefox" => vec![
+                std::path::PathBuf::from(r"C:\Program Files\Mozilla Firefox\firefox.exe"),
+                std::path::PathBuf::from(r"C:\Program Files (x86)\Mozilla Firefox\firefox.exe"),
+            ],
             _ => {
                 cx.open_url(safe_url);
                 return;
             }
         };
-        let exe = browser
-            .1
-            .into_iter()
-            .find(|p| std::path::Path::new(p).is_file());
+        let exe = candidates.drain(..).find(|p| p.is_file());
         match exe {
             Some(path) => {
+                let url_flag = if mode == "firefox" { "-url" } else { "--" };
                 let _ = std::process::Command::new(path)
-                    .arg("--")
+                    .arg(url_flag)
                     .arg(safe_url)
                     .spawn();
             }
@@ -13064,7 +13343,7 @@ impl HylkiApp {
                     .as_mut()
                     .filter(|d| d.id == message_id)
                 {
-                    detail.receipt_answer =
+                    Arc::make_mut(detail).receipt_answer =
                         Some(kitemail_mail_core::receipt::ReceiptAnswer::Refused);
                 }
             }
@@ -13893,7 +14172,7 @@ impl HylkiApp {
             let mut rev_dirty = false;
             if let Some(ref mut detail) = self.selected_message {
                 if detail.thread_messages.len() > 1 {
-                    detail.thread_messages.reverse();
+                    Arc::make_mut(detail).thread_messages.reverse();
                     rev_dirty = true;
                 }
             }
@@ -15399,14 +15678,6 @@ impl HylkiApp {
             self.compose_preview_webview_key = None;
         }
         let allow_remote = !self.prefs.block_remote_images;
-        if self
-            .compose_preview_webview
-            .as_ref()
-            .is_some_and(|(_, host)| host.retire_for_remote_reload(allow_remote))
-        {
-            self.compose_preview_webview = None;
-            self.compose_preview_webview_key = None;
-        }
         let rendered = self.compose_body_html(cx).unwrap_or_default();
         let (background, foreground) = theme::reader_body_colors(self.dark_mode);
         let appearance = DocumentAppearance {
@@ -15420,6 +15691,14 @@ impl HylkiApp {
             && self.compose_preview_webview.is_some()
         {
             return;
+        }
+        if self
+            .compose_preview_webview
+            .as_ref()
+            .is_some_and(|(_, host)| host.retire_for_remote_reload(allow_remote))
+        {
+            self.compose_preview_webview = None;
+            self.compose_preview_webview_key = None;
         }
         self.compose_preview_webview_key = Some(next_key.clone());
         let document = build_body_document(&rendered, appearance);
@@ -15592,6 +15871,10 @@ impl Render for HylkiApp {
                 let active = self.compose_preview
                     && self.compose_format != ComposeFormat::Plain
                     && !self.compose_confirm_discard
+                    && !self.reader_popup_open
+                    && self.compose_autocomplete_field.is_none()
+                    && self.compose_attachment_reminder.is_none()
+                    && self.compose_cloud_prompt.is_none()
                     && !self.mail_dir_switching
                     && !self.app_locked
                     && if self.compose_detached {
@@ -17675,6 +17958,43 @@ fn append_signature_with_dashes(
     } else {
         format!("{}\n\n{block}", body.trim_end_matches('\n'))
     }
+}
+
+/// 切换写信账号时把正文里原有的旧签名块替换为新账号的签名块。
+fn swap_signature_in_body(
+    body: &str,
+    old_sig_block: &str,
+    new_sig_block: &str,
+    is_reply_or_forward: bool,
+    above_quote: bool,
+) -> String {
+    if !old_sig_block.is_empty() {
+        if let Some(pos) = body.rfind(old_sig_block) {
+            let before = &body[..pos];
+            let after = &body[pos + old_sig_block.len()..];
+            if new_sig_block.is_empty() {
+                let before_trimmed = before.trim_end_matches('\n');
+                let after_trimmed = after.trim_start_matches('\n');
+                return match (before_trimmed.is_empty(), after_trimmed.is_empty()) {
+                    (true, true) => String::new(),
+                    (true, false) => format!("\n\n{after_trimmed}"),
+                    (false, true) => before_trimmed.to_string(),
+                    (false, false) => format!("{before_trimmed}\n\n{after_trimmed}"),
+                };
+            }
+            return format!("{before}{new_sig_block}{after}");
+        }
+    }
+    if new_sig_block.is_empty() {
+        return body.to_string();
+    }
+    if body.trim().is_empty() {
+        return format!("\n\n{new_sig_block}");
+    }
+    if is_reply_or_forward && above_quote {
+        return format!("\n\n{new_sig_block}\n\n{}", body.trim_start_matches('\n'));
+    }
+    format!("{}\n\n{new_sig_block}", body.trim_end_matches('\n'))
 }
 
 /// 若账号配置了非空签名，则使用标准 `-- \n` 分隔符将其插入正文末尾。
@@ -20035,5 +20355,57 @@ mod tests {
         assert_eq!(clamp_calendar_month(2026, 1, -1), (2025, 12));
         assert_eq!(clamp_calendar_month(2026, 6, i32::MAX), (2100, 12));
         assert_eq!(clamp_calendar_month(2026, 6, i32::MIN), (1970, 1));
+    }
+
+    #[test]
+    fn swap_signature_in_body_handles_new_reply_and_empty_transitions() {
+        use crate::app::swap_signature_in_body;
+
+        // 新写信：旧签名替换为新签名。
+        assert_eq!(
+            swap_signature_in_body(
+                "Hello\n\n-- \nAlice",
+                "-- \nAlice",
+                "-- \nBob",
+                false,
+                false
+            ),
+            "Hello\n\n-- \nBob"
+        );
+        // 新写信：旧签名移除后保留空正文或用户正文。
+        assert_eq!(
+            swap_signature_in_body("\n\n-- \nAlice", "-- \nAlice", "", false, false),
+            ""
+        );
+        assert_eq!(
+            swap_signature_in_body("Hello\n\n-- \nAlice", "-- \nAlice", "", false, false),
+            "Hello"
+        );
+        // 回复在引用上方：精确替换引用块前的签名，不动引用正文。
+        assert_eq!(
+            swap_signature_in_body(
+                "\n\n-- \nAlice\n\nOn Mon...\n> hi",
+                "-- \nAlice",
+                "-- \nBob",
+                true,
+                true,
+            ),
+            "\n\n-- \nBob\n\nOn Mon...\n> hi"
+        );
+        assert_eq!(
+            swap_signature_in_body(
+                "\n\n-- \nAlice\n\nOn Mon...\n> hi",
+                "-- \nAlice",
+                "",
+                true,
+                true,
+            ),
+            "\n\nOn Mon...\n> hi"
+        );
+        // 旧账号无签名 -> 新账号有签名。
+        assert_eq!(
+            swap_signature_in_body("On Mon...\n> hi", "", "-- \nBob", true, true),
+            "\n\n-- \nBob\n\nOn Mon...\n> hi"
+        );
     }
 }

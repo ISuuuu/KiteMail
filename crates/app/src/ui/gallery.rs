@@ -15,7 +15,7 @@
 //! [`GalleryState::set_accounts`] 注入，交互通过 [`GalleryEvent`] 通知集成者，
 //! 组件内部同时对当前数据做客户端过滤以便即时反馈。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
@@ -174,10 +174,12 @@ impl GallerySortColumn {
     }
 }
 
-#[derive(Clone, Debug)]
+const MAX_THUMBNAILS: usize = 128;
+
+#[derive(Clone)]
 enum GalleryPreviewStatus {
     Loading,
-    Loaded(ImageFormat, Vec<u8>),
+    Loaded(Arc<gpui_kit::Image>),
     Unsupported,
     Failed(SharedString),
 }
@@ -230,8 +232,9 @@ pub struct GalleryState {
     view_grid: bool,
     /// F-6 当前打开的图片预览浮层。
     preview: Option<GalleryPreview>,
-    /// WP-10 网格图片真实缩略图缓存。
+    /// WP-10 网格图片真实缩略图缓存（有界 LRU/FIFO 淘汰，上限 `MAX_THUMBNAILS`）。
     thumbnails: HashMap<u32, Arc<gpui_kit::Image>>,
+    thumbnail_order: VecDeque<u32>,
     /// WP-10 已请求过缩略图的附件 ID（避免重复请求）。
     requested_thumbnails: HashSet<u32>,
     /// 集成者注入的账号列表 `(account_id, 显示名)`。
@@ -272,6 +275,7 @@ impl GalleryState {
             view_grid: false,
             preview: None,
             thumbnails: HashMap::new(),
+            thumbnail_order: VecDeque::new(),
             requested_thumbnails: HashSet::new(),
             accounts: Vec::new(),
             items: Vec::new(),
@@ -326,13 +330,40 @@ impl GalleryState {
         self.accounts = accounts;
     }
 
+    fn cache_thumbnail(&mut self, attachment_id: u32, image: Arc<gpui_kit::Image>) {
+        if self.thumbnails.contains_key(&attachment_id) {
+            if let Some(pos) = self
+                .thumbnail_order
+                .iter()
+                .position(|&id| id == attachment_id)
+            {
+                self.thumbnail_order.remove(pos);
+            }
+            self.thumbnail_order.push_back(attachment_id);
+            self.thumbnails.insert(attachment_id, image);
+            self.requested_thumbnails.remove(&attachment_id);
+            return;
+        }
+        while self.thumbnails.len() >= MAX_THUMBNAILS {
+            if let Some(evicted_id) = self.thumbnail_order.pop_front() {
+                self.thumbnails.remove(&evicted_id);
+                self.requested_thumbnails.remove(&evicted_id);
+            } else {
+                break;
+            }
+        }
+        self.thumbnail_order.push_back(attachment_id);
+        self.thumbnails.insert(attachment_id, image);
+        self.requested_thumbnails.remove(&attachment_id);
+    }
+
     /// WP-10 回填网格图片缩略图。
     pub fn set_thumbnail(&mut self, attachment_id: u32, mime_type: &str, bytes: Vec<u8>) {
         if bytes.is_empty() {
             return;
         }
         if let Some(format) = image_format_for_mime(mime_type) {
-            self.thumbnails.insert(
+            self.cache_thumbnail(
                 attachment_id,
                 Arc::new(gpui_kit::Image::from_bytes(format, bytes)),
             );
@@ -342,21 +373,23 @@ impl GalleryState {
     /// F-6 回填图片预览字节：MIME 非图片或字节为空时标明对应状态。
     pub fn set_preview_image(&mut self, filename: &str, mime_type: &str, bytes: Vec<u8>) {
         let format = image_format_for_mime(mime_type);
-        if let Some(preview) = self.preview.as_mut() {
+        let attachment_id = self.preview.as_ref().map(|p| p.attachment_id);
+        let next_status = match format {
+            None => Some(GalleryPreviewStatus::Unsupported),
+            Some(_) if bytes.is_empty() => Some(GalleryPreviewStatus::Failed(SharedString::from(
+                "图片数据为空",
+            ))),
+            Some(fmt) => {
+                let image = Arc::new(gpui_kit::Image::from_bytes(fmt, bytes));
+                if let Some(id) = attachment_id {
+                    self.cache_thumbnail(id, Arc::clone(&image));
+                }
+                Some(GalleryPreviewStatus::Loaded(image))
+            }
+        };
+        if let (Some(preview), Some(status)) = (self.preview.as_mut(), next_status) {
             preview.filename = filename.to_string();
-            preview.status = match format {
-                None => GalleryPreviewStatus::Unsupported,
-                Some(_) if bytes.is_empty() => {
-                    GalleryPreviewStatus::Failed(SharedString::from("图片数据为空"))
-                }
-                Some(fmt) => {
-                    self.thumbnails.insert(
-                        preview.attachment_id,
-                        Arc::new(gpui_kit::Image::from_bytes(fmt, bytes.clone())),
-                    );
-                    GalleryPreviewStatus::Loaded(fmt, bytes)
-                }
-            };
+            preview.status = status;
         }
     }
 
@@ -605,6 +638,7 @@ impl Render for GalleryState {
             .selected(self.view_grid)
             .on_click(cx.listener(|this, _, _, cx| {
                 this.view_grid = true;
+                this.request_visible_thumbnails(cx);
                 cx.notify();
             }));
         let list_btn = Button::new("gallery-view-list")
@@ -665,125 +699,129 @@ impl Render for GalleryState {
                 })
         };
 
-        let rows: Vec<Stateful<gpui_kit::Div>> = visible
-            .iter()
-            .map(|item| {
-                let icon = icon_for_mime(&item.mime_type);
-                let filename = item.filename.clone();
-                let downloaded = item.downloaded;
-                let size_text = if downloaded {
-                    format_size(item.size_bytes)
-                } else {
-                    format!("约 {} · 未下载", format_size(item.size_bytes))
-                };
-                let sender = item.sender.clone();
-                let subject = item.subject.clone();
-                let date = item.date_display.clone();
-                let attachment_id = item.id;
-                let message_id = item.message_id;
+        let rows: Vec<Stateful<gpui_kit::Div>> = if self.view_grid {
+            Vec::new()
+        } else {
+            visible
+                .iter()
+                .map(|item| {
+                    let icon = icon_for_mime(&item.mime_type);
+                    let filename = item.filename.clone();
+                    let downloaded = item.downloaded;
+                    let size_text = if downloaded {
+                        format_size(item.size_bytes)
+                    } else {
+                        format!("约 {} · 未下载", format_size(item.size_bytes))
+                    };
+                    let sender = item.sender.clone();
+                    let subject = item.subject.clone();
+                    let date = item.date_display.clone();
+                    let attachment_id = item.id;
+                    let message_id = item.message_id;
 
-                h_flex()
-                    .id(("gallery-row", attachment_id))
-                    .h(px(ROW_HEIGHT))
-                    .mx_2()
-                    .px_3()
-                    .gap_2()
-                    .items_center()
-                    .rounded(px(8.0))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(accent_soft))
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        cx.emit(GalleryEvent::LocateMessage(message_id));
-                        cx.notify();
-                    }))
-                    // 文件图标。
-                    .child(Icon::new(icon).with_size(px(18.0)).text_color(muted_fg))
-                    // 文件名（弹性列）。
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_sm()
-                            .text_color(text)
-                            .truncate()
-                            .child(SharedString::from(filename)),
-                    )
-                    // 发件人。
-                    .child(
-                        div()
-                            .w(px(COL_SENDER_W))
-                            .flex_shrink_0()
-                            .text_xs()
-                            .text_color(muted_fg)
-                            .truncate()
-                            .child(SharedString::from(sender)),
-                    )
-                    // 所属邮件主题。
-                    .child(
-                        div()
-                            .w(px(COL_SUBJECT_W))
-                            .flex_shrink_0()
-                            .text_xs()
-                            .text_color(muted_fg)
-                            .truncate()
-                            .child(SharedString::from(subject)),
-                    )
-                    // 大小。
-                    .child(
-                        div()
-                            .w(px(COL_SIZE_W))
-                            .flex_shrink_0()
-                            .text_xs()
-                            .text_color(muted_fg)
-                            .child(SharedString::from(size_text)),
-                    )
-                    // 日期。
-                    .child(
-                        div()
-                            .w(px(COL_DATE_W))
-                            .flex_shrink_0()
-                            .text_xs()
-                            .text_color(muted_fg)
-                            .truncate()
-                            .child(SharedString::from(date)),
-                    )
-                    // 操作按钮。
-                    .child(
-                        h_flex()
-                            .w(px(COL_ACTIONS_W))
-                            .flex_shrink_0()
-                            .justify_end()
-                            .gap_1()
-                            .child(
-                                Button::new(("gallery-save", attachment_id))
-                                    .ghost()
-                                    .compact()
-                                    .label("保存")
-                                    .icon(IconName::Download)
-                                    .tooltip(if downloaded {
-                                        "保存附件"
-                                    } else {
-                                        "下载并保存附件"
-                                    })
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        cx.emit(GalleryEvent::SaveAttachment(attachment_id));
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new(("gallery-locate", attachment_id))
-                                    .ghost()
-                                    .compact()
-                                    .label("定位到原邮件")
-                                    .icon(IconName::ExternalLink)
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        cx.emit(GalleryEvent::LocateMessage(message_id));
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-            })
-            .collect();
+                    h_flex()
+                        .id(("gallery-row", attachment_id))
+                        .h(px(ROW_HEIGHT))
+                        .mx_2()
+                        .px_3()
+                        .gap_2()
+                        .items_center()
+                        .rounded(px(8.0))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(accent_soft))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(GalleryEvent::LocateMessage(message_id));
+                            cx.notify();
+                        }))
+                        // 文件图标。
+                        .child(Icon::new(icon).with_size(px(18.0)).text_color(muted_fg))
+                        // 文件名（弹性列）。
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_sm()
+                                .text_color(text)
+                                .truncate()
+                                .child(SharedString::from(filename)),
+                        )
+                        // 发件人。
+                        .child(
+                            div()
+                                .w(px(COL_SENDER_W))
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(muted_fg)
+                                .truncate()
+                                .child(SharedString::from(sender)),
+                        )
+                        // 所属邮件主题。
+                        .child(
+                            div()
+                                .w(px(COL_SUBJECT_W))
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(muted_fg)
+                                .truncate()
+                                .child(SharedString::from(subject)),
+                        )
+                        // 大小。
+                        .child(
+                            div()
+                                .w(px(COL_SIZE_W))
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(muted_fg)
+                                .child(SharedString::from(size_text)),
+                        )
+                        // 日期。
+                        .child(
+                            div()
+                                .w(px(COL_DATE_W))
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(muted_fg)
+                                .truncate()
+                                .child(SharedString::from(date)),
+                        )
+                        // 操作按钮。
+                        .child(
+                            h_flex()
+                                .w(px(COL_ACTIONS_W))
+                                .flex_shrink_0()
+                                .justify_end()
+                                .gap_1()
+                                .child(
+                                    Button::new(("gallery-save", attachment_id))
+                                        .ghost()
+                                        .compact()
+                                        .label("保存")
+                                        .icon(IconName::Download)
+                                        .tooltip(if downloaded {
+                                            "保存附件"
+                                        } else {
+                                            "下载并保存附件"
+                                        })
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            cx.emit(GalleryEvent::SaveAttachment(attachment_id));
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("gallery-locate", attachment_id))
+                                        .ghost()
+                                        .compact()
+                                        .label("定位到原邮件")
+                                        .icon(IconName::ExternalLink)
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            cx.emit(GalleryEvent::LocateMessage(message_id));
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                })
+                .collect()
+        };
 
         // F-6：图片预览浮层（遮罩 + 居中卡片）。
         // 已回传图片字节时显示大图（ObjectFit::Contain 等比缩放），
@@ -851,16 +889,12 @@ impl Render for GalleryState {
                                     ),
                             )
                             .child(match status {
-                                GalleryPreviewStatus::Loaded(format, bytes) => {
-                                    let image =
-                                        std::sync::Arc::new(gpui_kit::Image::from_bytes(format, bytes));
-                                    img(image)
-                                        .object_fit(ObjectFit::Contain)
-                                        .flex_1()
-                                        .min_h_0()
-                                        .rounded(px(6.0))
-                                        .into_any_element()
-                                }
+                                GalleryPreviewStatus::Loaded(image) => img(image)
+                                    .object_fit(ObjectFit::Contain)
+                                    .flex_1()
+                                    .min_h_0()
+                                    .rounded(px(6.0))
+                                    .into_any_element(),
                                 GalleryPreviewStatus::Loading => v_flex()
                                     .items_center()
                                     .justify_center()

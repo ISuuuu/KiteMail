@@ -1276,7 +1276,7 @@ pub(crate) fn render_with_pane_top(
     let entity_for_overflow = cx.entity();
     let win_controls = window_controls::render_window_controls("reader-wc", window, cx);
 
-    let Some(detail) = app.selected_message.clone().map(std::sync::Arc::new) else {
+    let Some(detail) = app.selected_message.clone() else {
         return v_flex()
             .flex_1()
             .min_w_0()

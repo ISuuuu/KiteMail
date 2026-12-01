@@ -1496,9 +1496,14 @@ pub(crate) fn render_contacts_sources(
 // 4. 标签（SQLite `tags` 表）
 // ===========================================================================
 
-fn load_tags_from_db() -> Result<Vec<TagItem>, String> {
-    let store = CacheStore::open_for_data_dir(&config::data_dir())?;
-    store.list_tags()
+fn sync_app_tags(app_entity: &Entity<HylkiApp>, tags: Vec<TagItem>, cx: &mut gpui_kit::AsyncApp) {
+    let _ = app_entity.update(cx, |app, cx| {
+        app.available_tags = tags;
+        if let Some(ref w) = app.worker {
+            w.send(MailRequest::ListTags);
+        }
+        cx.notify();
+    });
 }
 
 pub(crate) fn render_tags(
@@ -1508,27 +1513,47 @@ pub(crate) fn render_tags(
     cx: &mut Context<SettingsWindow>,
 ) -> AnyElement {
     let demo_mode = app_entity.read(cx).demo_mode;
-    if !win.tags_loaded {
-        let win_entity = cx.entity();
-        if let Ok(tags) = load_tags_from_db() {
-            cx.defer(move |cx| {
-                let _ = win_entity.update(cx, |w, cx| {
-                    w.cached_tags = tags;
-                    w.tags_loaded = true;
-                    cx.notify();
-                });
-            });
-        }
-    }
 
     let mut rows: Vec<AnyElement> = Vec::new();
-    if win.cached_tags.is_empty() {
+    if let Some(err) = win.tags_load_error.as_ref() {
+        rows.push(
+            h_flex()
+                .w_full()
+                .px_4()
+                .py_3()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .text_xs()
+                        .text_color(p.danger)
+                        .child(SharedString::from(format!("加载标签失败：{err}"))),
+                )
+                .child(
+                    Button::new("tags-retry-load")
+                        .outline()
+                        .compact()
+                        .label("重试")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.tags_load_error = None;
+                            this.ensure_tags_loaded(cx);
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        );
+    } else if win.tags_loading && win.cached_tags.is_empty() {
+        rows.push(empty_row("正在加载自定义标签…", p));
+    } else if win.cached_tags.is_empty() {
         rows.push(empty_row("尚未创建自定义标签，可在下方添加。", p));
     } else {
         for (idx, tag) in win.cached_tags.iter().enumerate() {
             let dot_color = avatar::parse_hex_color(&tag.color).unwrap_or(p.accent);
             let tag_id = tag.id;
             let tag_clone = tag.clone();
+            let app_for_delete = app_entity.clone();
             let sc_text = tag
                 .shortcut
                 .map(|s| format!("快捷键 {s}"))
@@ -1579,7 +1604,7 @@ pub(crate) fn render_tags(
                                 Button::new(("tag-edit", idx))
                                     .ghost()
                                     .compact()
-                                    .disabled(demo_mode)
+                                    .disabled(demo_mode || win.tags_saving)
                                     .icon(IconName::Pencil)
                                     .tooltip("编辑标签")
                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -1596,29 +1621,62 @@ pub(crate) fn render_tags(
                                 Button::new(("tag-del", idx))
                                     .ghost()
                                     .compact()
-                                    .disabled(demo_mode)
+                                    .disabled(demo_mode || win.tags_saving)
                                     .icon(IconName::Trash)
                                     .tooltip("删除标签")
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        match CacheStore::open_for_data_dir(&config::data_dir())
-                                            .and_then(|mut s| {
-                                                s.delete_tag(tag_id)?;
-                                                s.list_tags()
-                                            }) {
-                                            Ok(list) => {
-                                                this.cached_tags = list;
-                                                if this.editing_tag_id == Some(tag_id) {
-                                                    this.editing_tag_id = None;
-                                                }
-                                                this.tag_feedback =
-                                                    Some((true, "已删除标签".into()));
-                                            }
-                                            Err(e) => {
-                                                this.tag_feedback =
-                                                    Some((false, SharedString::from(e)));
-                                            }
+                                        if this.tags_saving {
+                                            return;
                                         }
+                                        this.tags_saving = true;
                                         cx.notify();
+                                        let app_for_delete = app_for_delete.clone();
+                                        cx.spawn(async move |this, cx| {
+                                            let result = cx
+                                                .background_executor()
+                                                .spawn(async move {
+                                                    CacheStore::open_for_data_dir(
+                                                        &config::data_dir(),
+                                                    )
+                                                    .and_then(|mut s| {
+                                                        s.delete_tag(tag_id)?;
+                                                        s.list_tags()
+                                                    })
+                                                })
+                                                .await;
+                                            let ok_list = match result {
+                                                Ok(list) => {
+                                                    sync_app_tags(
+                                                        &app_for_delete,
+                                                        list.clone(),
+                                                        cx,
+                                                    );
+                                                    Ok(list)
+                                                }
+                                                Err(e) => Err(e),
+                                            };
+                                            let _ = this.update(cx, |this, cx| {
+                                                this.tags_saving = false;
+                                                match ok_list {
+                                                    Ok(list) => {
+                                                        this.cached_tags = list;
+                                                        this.tags_loaded = true;
+                                                        this.tags_load_error = None;
+                                                        if this.editing_tag_id == Some(tag_id) {
+                                                            this.editing_tag_id = None;
+                                                        }
+                                                        this.tag_feedback =
+                                                            Some((true, "已删除标签".into()));
+                                                    }
+                                                    Err(e) => {
+                                                        this.tag_feedback =
+                                                            Some((false, SharedString::from(e)));
+                                                    }
+                                                }
+                                                cx.notify();
+                                            });
+                                        })
+                                        .detach();
                                     })),
                             ),
                     )
@@ -1723,11 +1781,12 @@ pub(crate) fn render_tags(
                                         })),
                                 )
                             })
-                            .child(
+                            .child({
+                                let app_for_save = app_entity.clone();
                                 Button::new("tag-save-btn")
                                     .primary()
                                     .compact()
-                                    .disabled(demo_mode)
+                                    .disabled(demo_mode || win.tags_saving)
                                     .icon(if is_editing {
                                         IconName::Check
                                     } else {
@@ -1738,38 +1797,82 @@ pub(crate) fn render_tags(
                                     } else {
                                         "添加标签"
                                     })
-                                    .on_click(cx.listener(|this, _, window, cx| {
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.tags_saving {
+                                            return;
+                                        }
                                         let name =
                                             this.tag_name_input.read(cx).value().trim().to_string();
-                                        match CacheStore::open_for_data_dir(&config::data_dir())
-                                            .and_then(|mut store| {
-                                                store.upsert_tag(
-                                                    this.editing_tag_id,
-                                                    &name,
-                                                    &this.tag_color,
-                                                    this.tag_shortcut,
-                                                )?;
-                                                store.list_tags()
-                                            }) {
-                                            Ok(list) => {
-                                                this.cached_tags = list;
-                                                this.tags_loaded = true;
-                                                this.editing_tag_id = None;
-                                                this.tag_name_input.update(cx, |s, cx| {
-                                                    s.set_value("", window, cx)
-                                                });
-                                                this.tag_shortcut = None;
-                                                this.tag_feedback =
-                                                    Some((true, "已保存到 SQLite tags 表".into()));
-                                            }
-                                            Err(e) => {
-                                                this.tag_feedback =
-                                                    Some((false, SharedString::from(e)));
-                                            }
-                                        }
+                                        let editing_id = this.editing_tag_id;
+                                        let color = this.tag_color.clone();
+                                        let shortcut = this.tag_shortcut;
+                                        let app_for_save = app_for_save.clone();
+                                        this.tags_saving = true;
                                         cx.notify();
-                                    })),
-                            ),
+                                        cx.spawn(async move |this, cx| {
+                                            let result = cx
+                                                .background_executor()
+                                                .spawn(async move {
+                                                    CacheStore::open_for_data_dir(
+                                                        &config::data_dir(),
+                                                    )
+                                                    .and_then(|mut store| {
+                                                        store.upsert_tag(
+                                                            editing_id, &name, &color, shortcut,
+                                                        )?;
+                                                        store.list_tags()
+                                                    })
+                                                })
+                                                .await;
+                                            let ok_list = match result {
+                                                Ok(list) => {
+                                                    sync_app_tags(&app_for_save, list.clone(), cx);
+                                                    Ok(list)
+                                                }
+                                                Err(e) => Err(e),
+                                            };
+                                            let clear_handle = this
+                                                .update(cx, |this, cx| {
+                                                    this.tags_saving = false;
+                                                    match ok_list {
+                                                        Ok(list) => {
+                                                            this.cached_tags = list;
+                                                            this.tags_loaded = true;
+                                                            this.tags_load_error = None;
+                                                            this.editing_tag_id = None;
+                                                            this.tag_shortcut = None;
+                                                            this.tag_feedback = Some((
+                                                                true,
+                                                                "已保存到 SQLite tags 表".into(),
+                                                            ));
+                                                            let handle = this.window_handle;
+                                                            let input = this.tag_name_input.clone();
+                                                            cx.notify();
+                                                            Some((handle, input))
+                                                        }
+                                                        Err(e) => {
+                                                            this.tag_feedback = Some((
+                                                                false,
+                                                                SharedString::from(e),
+                                                            ));
+                                                            cx.notify();
+                                                            None
+                                                        }
+                                                    }
+                                                })
+                                                .ok()
+                                                .flatten();
+                                            if let Some((handle, input)) = clear_handle {
+                                                let _ = handle.update(cx, |_, window, cx| {
+                                                    input.update(cx, |s, cx| {
+                                                        s.set_value("", window, cx)
+                                                    });
+                                                });
+                                            }
+                                        })
+                                        .detach();
+                                    }))
+                            }),
                     ),
             )
             .into_any_element(),

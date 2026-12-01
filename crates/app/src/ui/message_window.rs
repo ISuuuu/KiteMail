@@ -7,6 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -36,7 +37,7 @@ use crate::webview_host::{
 use kitemail_mail_core::verify::{SenderTrust, SpoofWarning};
 
 pub(crate) struct MessageWindow {
-    detail: MessageDetail,
+    detail: Arc<MessageDetail>,
     app_entity: WeakEntity<HylkiApp>,
     prefs: AppPreferences,
     /// 当前邮件的未读状态（工具栏「已读 / 未读」按钮与标签联动）。
@@ -99,7 +100,7 @@ impl MessageWindow {
     }
 
     pub(crate) fn new(
-        detail: MessageDetail,
+        detail: Arc<MessageDetail>,
         unread: bool,
         app_entity: WeakEntity<HylkiApp>,
         prefs: AppPreferences,
@@ -215,7 +216,7 @@ impl MessageWindow {
                         .ok()
                         .flatten();
                     if let Some(answer) = answer {
-                        this.detail.receipt_answer = answer;
+                        Arc::make_mut(&mut this.detail).receipt_answer = answer;
                         let account_id = this.detail.account_id;
                         let request = this.detail.receipt.clone();
                         let folder_path = this.detail.folder_path.clone();
@@ -374,7 +375,8 @@ impl MessageWindow {
             T::ReplyAll => self.compose_from_here(PopoutReplyKind::ReplyAll, window, cx),
             T::Forward => self.compose_from_here(PopoutReplyKind::Forward, window, cx),
             T::Star => {
-                self.detail.flagged = !self.detail.flagged;
+                let flagged = !self.detail.flagged;
+                Arc::make_mut(&mut self.detail).flagged = flagged;
                 let d = self.detail.clone();
                 let _ = self
                     .app_entity
@@ -411,7 +413,7 @@ impl MessageWindow {
             T::MoveTo | T::Tags | T::Snooze => {}
             T::Find => self.toggle_find(window, cx),
             T::Print => {
-                let pp = print_preview::PrintPreviewState::new(d);
+                let pp = print_preview::PrintPreviewState::new((*d).clone());
                 let date_style = self.prefs.date_style.clone();
                 let clock_style = self.prefs.clock_style.clone();
                 cx.background_executor()
@@ -803,7 +805,7 @@ impl Render for MessageWindow {
                                     });
                                     if moved {
                                         win_for_item.update(cx, |this, cx| {
-                                            this.detail.folder_path = path;
+                                            Arc::make_mut(&mut this.detail).folder_path = path;
                                             cx.notify();
                                         });
                                     }
@@ -1290,7 +1292,7 @@ impl Render for MessageWindow {
                                                     account_id, id, true, false, cx,
                                                 );
                                             });
-                                            this.detail.receipt_answer =
+                                            Arc::make_mut(&mut this.detail).receipt_answer =
                                                 Some(kitemail_mail_core::receipt::ReceiptAnswer::Pending);
                                             this.receipt_card = ReceiptCardState::default();
                                             cx.notify();
@@ -1309,7 +1311,7 @@ impl Render for MessageWindow {
                                                     account_id, id, false, false, cx,
                                                 );
                                             });
-                                            this.detail.receipt_answer =
+                                            Arc::make_mut(&mut this.detail).receipt_answer =
                                                 Some(kitemail_mail_core::receipt::ReceiptAnswer::Refused);
                                             this.receipt_card = ReceiptCardState::default();
                                             cx.notify();
