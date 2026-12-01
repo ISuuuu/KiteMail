@@ -17,12 +17,15 @@ use std::time::{Duration, Instant};
 use crate::config::AccountConfig;
 use crate::{FolderSummary, UnifiedView};
 
-/// 同一账号同一角色两次自动清空的最小间隔。
+/// 同一账号同一角色完整执行且无错误后，两次自动清空的最小间隔（6 小时）。
 ///
-/// 与原 Linux 版一致（6 小时）：一次账号同步会带动多个文件夹的拉取，没有这道闸门
+/// 与原 Linux 版一致：一次账号同步会带动多个文件夹的拉取，没有这道闸门
 /// 时同一份「超期邮件」搜索会在一轮同步里被重复请求好几次。它同时满足
 /// 「同一账号同一角色一轮同步内只跑一次」的去重要求。
 pub const AUTO_EMPTY_MIN_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// 失败或部分失败后进入的短冷却（10 分钟），避免卡死连续重试，也不阻塞下一轮恢复。
+pub const AUTO_EMPTY_FAILURE_COOLDOWN: Duration = Duration::from_secs(10 * 60);
 
 /// 自动清空涉及的角色：只有废纸篓与垃圾邮件，其他文件夹一概不碰。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -151,7 +154,7 @@ pub fn plan_deletions(
     })
 }
 
-/// 从候选里挑出「就在 `folder_path` 里、且早于期限」的邮件（按 UID 去重）。
+/// 从候选里挑出「就在 `folder_path` 里、且邮件接收时间早于期限」的邮件（按 UID 去重）。
 pub fn select_due(
     folder_path: &str,
     cutoff_ts: i64,
@@ -198,37 +201,97 @@ pub fn removals_still_in_folder(
     confirmed_removals(&in_target, confirmed_uids)
 }
 
-/// 按「账号 + 角色」记录的最近运行时刻。
+#[derive(Clone, Copy, Debug)]
+struct ThrottleEntry {
+    at: Instant,
+    interval: Duration,
+    days: u32,
+}
+
+/// 按「账号 + 角色」记录的最近运行时刻、冷却时长与配置天数。
 #[derive(Default)]
 pub struct AutoEmptyThrottle {
-    last: HashMap<(u32, AutoEmptyRole), Instant>,
+    last: HashMap<(u32, AutoEmptyRole), ThrottleEntry>,
 }
 
 impl AutoEmptyThrottle {
-    /// 这一轮是否该跑。返回 `true` 时已记账，同账号同角色在
-    /// [`AUTO_EMPTY_MIN_INTERVAL`] 内不会再被放行。
-    pub fn begin(&mut self, account_id: u32, role: AutoEmptyRole, now: Instant) -> bool {
-        if let Some(last) = self.last.get(&(account_id, role)) {
-            let fresh = now
-                .checked_duration_since(*last)
-                .is_some_and(|elapsed| elapsed < AUTO_EMPTY_MIN_INTERVAL);
-            if fresh {
-                return false;
+    /// 这一轮是否该跑。返回 `true` 时先按 [`AUTO_EMPTY_FAILURE_COOLDOWN`] 占位，
+    /// 只有完整执行且无错误后才在 [`Self::finish`] 记入 6 小时节流。
+    /// 若账号配置天数 `days` 发生变更，原有节流立即失效。
+    pub fn begin(&mut self, account_id: u32, role: AutoEmptyRole, days: u32, now: Instant) -> bool {
+        if days == 0 {
+            self.last.remove(&(account_id, role));
+            return false;
+        }
+        if let Some(entry) = self.last.get(&(account_id, role)) {
+            if entry.days == days {
+                let fresh = now
+                    .checked_duration_since(entry.at)
+                    .is_some_and(|elapsed| elapsed < entry.interval);
+                if fresh {
+                    return false;
+                }
             }
         }
-        self.last.insert((account_id, role), now);
+        self.last.insert(
+            (account_id, role),
+            ThrottleEntry {
+                at: now,
+                interval: AUTO_EMPTY_FAILURE_COOLDOWN,
+                days,
+            },
+        );
         true
+    }
+
+    /// 执行完成后更新节流状态：完整执行且无错误时记 [`AUTO_EMPTY_MIN_INTERVAL`]（6 小时），
+    /// 失败或部分失败时进入 [`AUTO_EMPTY_FAILURE_COOLDOWN`]（10 分钟）。
+    pub fn finish(
+        &mut self,
+        account_id: u32,
+        role: AutoEmptyRole,
+        days: u32,
+        ok: bool,
+        now: Instant,
+    ) {
+        if days == 0 {
+            self.last.remove(&(account_id, role));
+            return;
+        }
+        let interval = if ok {
+            AUTO_EMPTY_MIN_INTERVAL
+        } else {
+            AUTO_EMPTY_FAILURE_COOLDOWN
+        };
+        self.last.insert(
+            (account_id, role),
+            ThrottleEntry {
+                at: now,
+                interval,
+                days,
+            },
+        );
     }
 }
 
-/// worker 进程内共享的节流器：同步任务、IDLE 推送与手动刷新可能同时触发清理。
-pub fn throttle_begin(account_id: u32, role: AutoEmptyRole) -> bool {
+fn shared_throttle() -> &'static Mutex<AutoEmptyThrottle> {
     static THROTTLE: OnceLock<Mutex<AutoEmptyThrottle>> = OnceLock::new();
-    let throttle = THROTTLE.get_or_init(|| Mutex::new(AutoEmptyThrottle::default()));
-    match throttle.lock() {
-        Ok(mut guard) => guard.begin(account_id, role, Instant::now()),
+    THROTTLE.get_or_init(|| Mutex::new(AutoEmptyThrottle::default()))
+}
+
+/// worker 进程内共享的节流器：同步任务、IDLE 推送与手动刷新可能同时触发清理。
+pub fn throttle_begin(account_id: u32, role: AutoEmptyRole, days: u32) -> bool {
+    match shared_throttle().lock() {
+        Ok(mut guard) => guard.begin(account_id, role, days, Instant::now()),
         // 锁中毒说明另一条线程 panic 了，宁可跳过这一轮也不要静默删除。
         Err(_) => false,
+    }
+}
+
+/// 通知共享节流器本轮自动清空的最终结果（完整成功记 6 小时，失败/部分失败记 10 分钟）。
+pub fn throttle_finish(account_id: u32, role: AutoEmptyRole, days: u32, ok: bool) {
+    if let Ok(mut guard) = shared_throttle().lock() {
+        guard.finish(account_id, role, days, ok, Instant::now());
     }
 }
 
@@ -361,19 +424,65 @@ mod tests {
     fn throttle_runs_once_per_round_per_role() {
         let mut throttle = AutoEmptyThrottle::default();
         let start = Instant::now();
-        assert!(throttle.begin(1, AutoEmptyRole::Trash, start));
+        assert!(throttle.begin(1, AutoEmptyRole::Trash, 7, start));
+        throttle.finish(1, AutoEmptyRole::Trash, 7, true, start);
         // 同一轮同步里重复触发（同一时刻、以及几秒后）都只跑一次。
-        assert!(!throttle.begin(1, AutoEmptyRole::Trash, start));
-        assert!(!throttle.begin(1, AutoEmptyRole::Trash, start + Duration::from_secs(30)));
+        assert!(!throttle.begin(1, AutoEmptyRole::Trash, 7, start));
+        assert!(!throttle.begin(1, AutoEmptyRole::Trash, 7, start + Duration::from_secs(30)));
         // 另一个角色、另一个账号各有一份独立的闸门。
-        assert!(throttle.begin(1, AutoEmptyRole::Junk, start));
-        assert!(throttle.begin(2, AutoEmptyRole::Trash, start));
-        // 间隔过去之后才允许再跑。
-        assert!(throttle.begin(1, AutoEmptyRole::Trash, start + AUTO_EMPTY_MIN_INTERVAL));
+        assert!(throttle.begin(1, AutoEmptyRole::Junk, 7, start));
+        assert!(throttle.begin(2, AutoEmptyRole::Trash, 7, start));
+        // 完整成功后间隔 6 小时才允许再跑。
+        assert!(throttle.begin(1, AutoEmptyRole::Trash, 7, start + AUTO_EMPTY_MIN_INTERVAL));
+        throttle.finish(
+            1,
+            AutoEmptyRole::Trash,
+            7,
+            true,
+            start + AUTO_EMPTY_MIN_INTERVAL,
+        );
         assert!(!throttle.begin(
             1,
             AutoEmptyRole::Trash,
+            7,
             start + AUTO_EMPTY_MIN_INTERVAL + Duration::from_secs(1)
+        ));
+    }
+
+    #[test]
+    fn throttle_enters_short_cooldown_on_failure_and_invalidates_on_days_change() {
+        let mut throttle = AutoEmptyThrottle::default();
+        let start = Instant::now();
+        assert!(throttle.begin(1, AutoEmptyRole::Trash, 30, start));
+        // 失败或部分失败时仅进入 10 分钟短冷却，不封锁 6 小时。
+        throttle.finish(1, AutoEmptyRole::Trash, 30, false, start);
+        assert!(!throttle.begin(1, AutoEmptyRole::Trash, 30, start + Duration::from_secs(60)));
+        assert!(throttle.begin(
+            1,
+            AutoEmptyRole::Trash,
+            30,
+            start + AUTO_EMPTY_FAILURE_COOLDOWN
+        ));
+        // 完整成功后记 6 小时节流。
+        throttle.finish(
+            1,
+            AutoEmptyRole::Trash,
+            30,
+            true,
+            start + AUTO_EMPTY_FAILURE_COOLDOWN,
+        );
+        assert!(!throttle.begin(
+            1,
+            AutoEmptyRole::Trash,
+            30,
+            start + AUTO_EMPTY_FAILURE_COOLDOWN + Duration::from_secs(300)
+        ));
+        // 账号保留天数配置变更时立即使既有节流失效。
+        assert!(throttle.begin(
+            1,
+            AutoEmptyRole::Trash,
+            7,
+            start + AUTO_EMPTY_FAILURE_COOLDOWN + Duration::from_secs(300)
         ));
     }
 

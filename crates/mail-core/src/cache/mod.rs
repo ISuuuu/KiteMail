@@ -539,6 +539,7 @@ impl CacheStore {
         if let Ok(accounts) = config::load_accounts_in(app_data_dir) {
             let _ = store.sync_account_registry(&accounts);
         }
+        store.migrate_existing_accounts();
         Ok(store)
     }
 
@@ -628,6 +629,7 @@ impl CacheStore {
         if let Ok(accounts) = config::load_accounts_in(app_data_dir) {
             let _ = store.sync_account_registry(&accounts);
         }
+        store.migrate_existing_accounts();
         Ok(store)
     }
 
@@ -687,6 +689,26 @@ impl CacheStore {
             drop(db);
         }
         self.global.checkpoint();
+    }
+
+    /// 在读写模式下打开已注册但尚未打开的账号索引库，确保立即运行幂等 schema 迁移，
+    /// 避免后续只读 UI / MCP 连接命中旧表结构。
+    fn migrate_existing_accounts(&self) {
+        if matches!(
+            self.mode,
+            StoreMode::InMemory
+                | StoreMode::Disk {
+                    read_only: true,
+                    ..
+                }
+        ) {
+            return;
+        }
+        for acc_id in self.all_known_account_ids() {
+            if let Err(err) = self.open_existing_account_for_read(acc_id) {
+                eprintln!("[cache] 迁移已有账号索引库 #{acc_id} 失败: {err}");
+            }
+        }
     }
 
     /// Update configured account email addresses used by the `To Me` quick filter.
@@ -1054,7 +1076,7 @@ impl CacheStore {
         let Some((account_id, local_msg_id)) = self.resolve_scoped_account(message_id)? else {
             return Ok(());
         };
-        let Some(db) = self.open_existing_account_for_read(account_id)? else {
+        let Some(mut db) = self.open_existing_account_for_read(account_id)? else {
             return Ok(());
         };
         db.store_index_text(local_msg_id, text)
@@ -2061,13 +2083,21 @@ impl CacheStore {
                 ..KnownContact::default()
             })
             .collect();
+        let mut index_by_email: HashMap<String, usize> = HashMap::with_capacity(contacts.len());
+        for (idx, c) in contacts.iter().enumerate() {
+            let key = c.email.trim().to_lowercase();
+            if !key.is_empty() {
+                index_by_email.entry(key).or_insert(idx);
+            }
+        }
 
         for user in self.list_user_contacts()? {
             let key = user.email.trim().to_lowercase();
             if key.is_empty() {
                 continue;
             }
-            if let Some(existing) = contacts.iter_mut().find(|c| c.email.to_lowercase() == key) {
+            if let Some(&idx) = index_by_email.get(&key) {
+                let existing = &mut contacts[idx];
                 existing.id = user.id;
                 existing.notes = user.notes;
                 existing.phone = user.phone;
@@ -2080,6 +2110,7 @@ impl CacheStore {
                     existing.name = user.display_name;
                 }
             } else {
+                let idx = contacts.len();
                 contacts.push(KnownContact {
                     name: user.display_name,
                     email: user.email,
@@ -2095,6 +2126,7 @@ impl CacheStore {
                     sent_count: 0,
                     remote_synced: false,
                 });
+                index_by_email.insert(key, idx);
             }
         }
 
@@ -2108,7 +2140,9 @@ impl CacheStore {
             if key.is_empty() {
                 continue;
             }
-            if let Some(existing) = contacts.iter_mut().find(|c| c.email.to_lowercase() == key) {
+            if let Some(&idx) = index_by_email.get(&key) {
+                let existing = &mut contacts[idx];
+                existing.remote_synced = true;
                 if existing.name.trim().is_empty() && !rc.display_name.trim().is_empty() {
                     existing.name = rc.display_name.clone();
                 }
@@ -2116,6 +2150,7 @@ impl CacheStore {
                     existing.phone = rc.phone.clone();
                 }
             } else {
+                let idx = contacts.len();
                 contacts.push(KnownContact {
                     name: rc.display_name.clone(),
                     email: rc.email.clone(),
@@ -2124,6 +2159,7 @@ impl CacheStore {
                     remote_synced: true,
                     ..KnownContact::default()
                 });
+                index_by_email.insert(key, idx);
             }
         }
 
@@ -2240,14 +2276,23 @@ impl CacheStore {
         Ok(out)
     }
 
-    /// 过滤规则在某个文件夹上的已处理水位与待重试项。
-    pub fn filter_folder_state(&self, account_id: u32, folder_id: u32) -> FilterFolderState {
+    /// 过滤规则在某个文件夹上的已处理水位与待重试项（若尚未建立基线则返回 `None`）。
+    pub fn filter_folder_state_opt(
+        &self,
+        account_id: u32,
+        folder_id: u32,
+    ) -> Option<FilterFolderState> {
         let key = format!("filter_state:{account_id}:{folder_id}");
         self.global
             .get_meta(&key)
             .ok()
             .flatten()
             .and_then(|raw| serde_json::from_str(&raw).ok())
+    }
+
+    /// 过滤规则在某个文件夹上的已处理水位与待重试项。
+    pub fn filter_folder_state(&self, account_id: u32, folder_id: u32) -> FilterFolderState {
+        self.filter_folder_state_opt(account_id, folder_id)
             .unwrap_or_default()
     }
 
@@ -2283,7 +2328,12 @@ impl CacheStore {
             .unwrap_or(now)
     }
 
-    /// 已记录的转发去重键（含仍在发件箱的），用于跳过重复投递。
+    /// 按去重键查询单条自动转发记录的 `(status, outbox_id)`。
+    pub fn filter_forward_entry(&self, key: &str) -> Option<(String, u32)> {
+        self.global.filter_forward_entry(key).ok().flatten()
+    }
+
+    /// 已记录的转发去重键（含仍在发件箱及结果待确认的），用于跳过重复投递。
     pub fn filter_forward_taken(&self) -> HashSet<String> {
         self.global
             .filter_forwards()

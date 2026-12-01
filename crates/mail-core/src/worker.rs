@@ -884,26 +884,64 @@ const SERVER_SAVES_SENT_SYNC_DELAY: Duration = Duration::from_millis(1500);
 /// 用户手动触发的同步不合并，保证「点了就同步」。
 #[derive(Default)]
 struct AccountSyncDedupe {
-    in_flight: HashSet<u32>,
+    in_flight: HashMap<u32, usize>,
 }
 
 impl AccountSyncDedupe {
     /// 占位。`auto == true` 且已有同一账号的同步时返回 false（本轮跳过）。
     fn try_begin(&mut self, account_id: u32, auto: bool) -> bool {
-        if auto && self.in_flight.contains(&account_id) {
+        let count = self.in_flight.get(&account_id).copied().unwrap_or(0);
+        if auto && count > 0 {
             return false;
         }
-        self.in_flight.insert(account_id);
+        self.in_flight.insert(account_id, count + 1);
         true
     }
 
-    /// 同步结束（成功、失败或提前返回都算）后释放占位。
+    /// 同步结束（成功、失败、提前返回或 panic）后递减占位计数，归零时移除。
     fn finish(&mut self, account_id: u32) {
-        self.in_flight.remove(&account_id);
+        if let Some(count) = self.in_flight.get_mut(&account_id) {
+            if *count <= 1 {
+                self.in_flight.remove(&account_id);
+            } else {
+                *count -= 1;
+            }
+        }
     }
 
     fn clear(&mut self) {
         self.in_flight.clear();
+    }
+}
+
+/// 保证任意早退或 panic 路径都能递减释放账号级同步占位的 RAII 守卫。
+struct AccountSyncGuard {
+    dedupe: Arc<std::sync::Mutex<AccountSyncDedupe>>,
+    account_id: u32,
+}
+
+impl AccountSyncGuard {
+    fn try_acquire(
+        dedupe: &Arc<std::sync::Mutex<AccountSyncDedupe>>,
+        account_id: u32,
+        auto: bool,
+    ) -> Option<Self> {
+        let begun = dedupe
+            .lock()
+            .map(|mut d| d.try_begin(account_id, auto))
+            .unwrap_or(false);
+        begun.then(|| Self {
+            dedupe: Arc::clone(dedupe),
+            account_id,
+        })
+    }
+}
+
+impl Drop for AccountSyncGuard {
+    fn drop(&mut self) {
+        if let Ok(mut d) = self.dedupe.lock() {
+            d.finish(self.account_id);
+        }
     }
 }
 
@@ -1477,33 +1515,31 @@ impl BackgroundTasks {
                 return true;
             }
         }
-        // 账号级防重入：自动同步（定时轮询 / 推送）在同一账号已有任务时合并掉。
-        let account_sync = match &job {
+        // 账号级防重入：自动同步（定时轮询 / 推送）在同一账号已有任务时合并掉；
+        // 使用 RAII 守卫保证即使队列关闭或任务 panic 也能正确递减计数。
+        let account_guard = match &job {
             BackgroundJob::SyncAccount {
                 account_id,
                 user_initiated,
-            } => Some((*account_id, !*user_initiated)),
+            } => match AccountSyncGuard::try_acquire(
+                &self.account_syncs,
+                *account_id,
+                !*user_initiated,
+            ) {
+                Some(guard) => Some(guard),
+                None => return true,
+            },
             _ => None,
         };
-        if let Some((account_id, auto)) = account_sync {
-            let begun = self
-                .account_syncs
-                .lock()
-                .map(|mut dedupe| dedupe.try_begin(account_id, auto))
-                .unwrap_or(true);
-            if !begun {
-                return true;
-            }
-        }
         let gate = Arc::clone(&self.gate);
         let backfill = Arc::clone(&self.backfill);
         let tokens = self.tokens.clone();
         let bg_cache = Arc::clone(&self.cache);
         let sync_coord = Arc::clone(&self.sync_coord);
-        let account_syncs = Arc::clone(&self.account_syncs);
         let data_dir = self.data_dir.clone();
         let evt_tx = self.evt_tx.clone();
         tokio::spawn(async move {
+            let _account_guard = account_guard;
             let Ok(_permit) = gate.acquire_owned().await else {
                 return;
             };
@@ -1516,11 +1552,6 @@ impl BackgroundTasks {
                 &evt_tx,
             )
             .await;
-            if let Some((account_id, _)) = account_sync {
-                if let Ok(mut dedupe) = account_syncs.lock() {
-                    dedupe.finish(account_id);
-                }
-            }
         });
         true
     }
@@ -2976,12 +3007,12 @@ async fn handle_request(
             }
         }
 
-        // F-5 用户联系人：写库后统一回发合并后的联系人列表（含聚合结果）。
+        // F-5 用户联系人：写库后统一回发合并后的联系人列表（遵循自动收集与 CardDAV 来源开关）。
         MailRequest::SaveUserContact { contact } => match cache.upsert_user_contact(&contact) {
             Ok(_) => {
-                let enabled_remote = enabled_carddav_source_ids(data_dir);
+                let (auto_collect, enabled_remote) = contact_scope_prefs(data_dir);
                 let items = cache
-                    .list_known_contacts_scoped("", 0, 500, true, &enabled_remote)
+                    .list_known_contacts_scoped("", 0, 500, auto_collect, &enabled_remote)
                     .unwrap_or_default();
                 let _ = evt_tx.send(WorkerEvent::KnownContactsLoaded { items });
                 let _ = evt_tx.send(WorkerEvent::Status {
@@ -3000,9 +3031,9 @@ async fn handle_request(
         MailRequest::DeleteUserContact { contact_id } => {
             match cache.delete_user_contact(contact_id) {
                 Ok(_) => {
-                    let enabled_remote = enabled_carddav_source_ids(data_dir);
+                    let (auto_collect, enabled_remote) = contact_scope_prefs(data_dir);
                     let items = cache
-                        .list_known_contacts_scoped("", 0, 500, true, &enabled_remote)
+                        .list_known_contacts_scoped("", 0, 500, auto_collect, &enabled_remote)
                         .unwrap_or_default();
                     let _ = evt_tx.send(WorkerEvent::KnownContactsLoaded { items });
                     let _ = evt_tx.send(WorkerEvent::Status {
@@ -3022,9 +3053,9 @@ async fn handle_request(
         MailRequest::ImportUserContacts { contacts } => {
             match cache.import_user_contacts(&contacts) {
                 Ok((added, skipped)) => {
-                    let enabled_remote = enabled_carddav_source_ids(data_dir);
+                    let (auto_collect, enabled_remote) = contact_scope_prefs(data_dir);
                     let items = cache
-                        .list_known_contacts_scoped("", 0, 500, true, &enabled_remote)
+                        .list_known_contacts_scoped("", 0, 500, auto_collect, &enabled_remote)
                         .unwrap_or_default();
                     let _ = evt_tx.send(WorkerEvent::KnownContactsLoaded { items });
                     let _ = evt_tx.send(WorkerEvent::ContactsImported { added, skipped });
@@ -4784,21 +4815,45 @@ fn split_cached_tags(raw: &str) -> Vec<String> {
         .collect()
 }
 
-/// 发起一次自动转发：写发件箱 → 投递 → 按发件箱的真实状态记入去重表。
-///
-/// 转发走独立发件箱，不阻塞收件同步的其它动作；去重键「账号 + 稳定邮件标识 +
-/// 规则 + 目标」在任何一次投递前都会查一次，重复同步不会二次投递。
-#[allow(clippy::too_many_arguments)]
-async fn start_filter_forward(
-    data_dir: &Path,
+enum FilterForwardPrep {
+    AlreadyDone,
+    ReuseExisting(u32),
+    NewEnqueued(u32),
+}
+
+fn prepare_filter_forward_outbox(
     cache: &mut CacheStore,
-    tokens: &SharedTokenCache,
-    account: &AccountConfig,
+    account_id: u32,
     m: &filter_plan::FilterCandidate,
     job: &filter_plan::ForwardJob,
     now: i64,
-    evt_tx: &EventSender,
-) -> Result<(), String> {
+) -> Result<FilterForwardPrep, String> {
+    if let Some((status, existing_outbox_id)) = cache.filter_forward_entry(&job.key) {
+        match status.as_str() {
+            "sent" | "queued" => return Ok(FilterForwardPrep::AlreadyDone),
+            "uncertain" => {
+                return Err("转发投递结果待确认，已禁止自动重试".to_string());
+            }
+            "failed" if existing_outbox_id > 0 => {
+                match cache.outbox_status(account_id, existing_outbox_id)? {
+                    Some(OutboxStatus::Uncertain) => {
+                        cache.update_filter_forward_status(&job.key, "uncertain", now);
+                        return Err("转发投递结果待确认，已禁止自动重试".to_string());
+                    }
+                    Some(OutboxStatus::Sending) => {
+                        return Err("转发正在投递中，暂不新建重复记录".to_string());
+                    }
+                    Some(OutboxStatus::Failed | OutboxStatus::Queued) => {
+                        cache.update_filter_forward_status(&job.key, "queued", now);
+                        return Ok(FilterForwardPrep::ReuseExisting(existing_outbox_id));
+                    }
+                    None => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
     let detail = cache.get_message_detail(m.message_id).ok().flatten();
     let (date_display, body_text) = match detail {
         Some((detail, _, _)) => (detail.date_display, detail.body_text),
@@ -4821,7 +4876,7 @@ async fn start_filter_forward(
     let to = job.targets.join(", ");
     let outbox_id = cache
         .enqueue_outbox(
-            account.id,
+            account_id,
             &to,
             "",
             "",
@@ -4835,7 +4890,7 @@ async fn start_filter_forward(
         .map_err(|e| format!("写入发件箱失败: {e}"))?;
     cache.record_filter_forward(
         &job.key,
-        account.id,
+        account_id,
         &filter_plan::message_ref(m),
         &job.rule_key,
         &job.targets.join(","),
@@ -4843,28 +4898,83 @@ async fn start_filter_forward(
         outbox_id,
         now,
     );
-    send_outbox_item(
-        &data_dir.to_path_buf(),
-        cache,
-        tokens,
-        account.id,
-        outbox_id,
-        None,
-        evt_tx,
-    )
-    .await;
-    // 以发件箱记录是否还在判定投递结果：服务器受理后记录被移除。
-    let still_queued = cache
-        .list_outbox(account.id)
-        .unwrap_or_default()
-        .iter()
-        .any(|item| item.id == outbox_id);
-    if still_queued {
-        cache.update_filter_forward_status(&job.key, "failed", now);
-        return Err("转发尚未被服务器受理，记录已保留以便重试".to_string());
+    Ok(FilterForwardPrep::NewEnqueued(outbox_id))
+}
+
+fn finalize_filter_forward_from_outbox(
+    cache: &mut CacheStore,
+    account_id: u32,
+    outbox_id: u32,
+    job_key: &str,
+    now: i64,
+) -> Result<(), String> {
+    match cache.outbox_status(account_id, outbox_id) {
+        Ok(None) => {
+            cache.update_filter_forward_status(job_key, "sent", now);
+            Ok(())
+        }
+        Ok(Some(OutboxStatus::Uncertain)) => {
+            cache.update_filter_forward_status(job_key, "uncertain", now);
+            Err("转发投递结果待确认，已记录并禁止自动重试".to_string())
+        }
+        Ok(Some(_)) => {
+            cache.update_filter_forward_status(job_key, "failed", now);
+            Err("转发尚未被服务器受理，记录已保留以便重试".to_string())
+        }
+        Err(e) => {
+            cache.update_filter_forward_status(job_key, "failed", now);
+            Err(e)
+        }
     }
-    cache.update_filter_forward_status(&job.key, "sent", now);
-    Ok(())
+}
+
+/// 发起一次自动转发：写发件箱 → 投递 → 按发件箱的真实状态记入去重表。
+///
+/// 转发走独立发件箱，不阻塞收件同步的其它动作；去重键「账号 + 稳定邮件标识 +
+/// 规则 + 目标」在任何一次投递前都会查一次，重复同步不会二次投递。
+/// 若上次失败且既有发件箱记录仍为 `Failed`，则直接复用原记录重试，避免无限新建重复项；
+/// 若结果落为 `Uncertain`，则记录 `"uncertain"` 并禁止自动重试。
+#[allow(clippy::too_many_arguments)]
+async fn start_filter_forward(
+    data_dir: &Path,
+    cache: &mut CacheStore,
+    tokens: &SharedTokenCache,
+    account: &AccountConfig,
+    m: &filter_plan::FilterCandidate,
+    job: &filter_plan::ForwardJob,
+    now: i64,
+    evt_tx: &EventSender,
+) -> Result<(), String> {
+    let outbox_id = match prepare_filter_forward_outbox(cache, account.id, m, job, now)? {
+        FilterForwardPrep::AlreadyDone => return Ok(()),
+        FilterForwardPrep::ReuseExisting(id) => {
+            retry_outbox_item(
+                &data_dir.to_path_buf(),
+                cache,
+                tokens,
+                account.id,
+                id,
+                None,
+                evt_tx,
+            )
+            .await;
+            id
+        }
+        FilterForwardPrep::NewEnqueued(id) => {
+            send_outbox_item(
+                &data_dir.to_path_buf(),
+                cache,
+                tokens,
+                account.id,
+                id,
+                None,
+                evt_tx,
+            )
+            .await;
+            id
+        }
+    };
+    finalize_filter_forward_from_outbox(cache, account.id, outbox_id, &job.key, now)
 }
 
 /// 过滤规则在单个文件夹上的一次执行。
@@ -4902,12 +5012,39 @@ async fn run_filter_rules_in_folder(
         })
         .collect();
     if rules.is_empty() {
+        if only_new {
+            if let Ok(candidates) = cache.folder_filter_candidates(folder_id) {
+                if cache
+                    .filter_folder_state_opt(account.id, folder_id)
+                    .is_none()
+                {
+                    let baseline = next_filter_folder_state(
+                        &candidates,
+                        &crate::cache::FilterFolderState::default(),
+                        &HashSet::new(),
+                    );
+                    cache.save_filter_folder_state(account.id, folder_id, &baseline);
+                }
+            }
+        }
         return;
     }
     let Ok(candidates) = cache.folder_filter_candidates(folder_id) else {
         return;
     };
-    if candidates.is_empty() {
+    let state_opt = cache.filter_folder_state_opt(account.id, folder_id);
+    // 尚无过滤水位基线的存量收件箱在首次自动同步（only_new = true）时，
+    // 先记录当前水位基线而不扫荡历史存量。
+    if only_new && state_opt.is_none() {
+        let baseline = next_filter_folder_state(
+            &candidates,
+            &crate::cache::FilterFolderState::default(),
+            &HashSet::new(),
+        );
+        cache.save_filter_folder_state(account.id, folder_id, &baseline);
+        return;
+    }
+    if rules.is_empty() || candidates.is_empty() {
         return;
     }
 
@@ -4925,7 +5062,7 @@ async fn run_filter_rules_in_folder(
         if targets.is_empty() {
             continue;
         }
-        let key = filter_plan::forward_rule_key(&rule.account_email, rule.id, &targets);
+        let key = filter_plan::forward_rule_key(&account.email, rule.id, &targets);
         if !forward_starts.contains_key(&key) {
             let started = cache.ensure_filter_forward_start(&key, now);
             forward_starts.insert(key, started);
@@ -4934,7 +5071,7 @@ async fn run_filter_rules_in_folder(
     let mut forward_taken: HashSet<String> = cache.filter_forward_taken();
     let own_addresses = own_addresses_for_filter(account);
 
-    let state = cache.filter_folder_state(account.id, folder_id);
+    let state = state_opt.unwrap_or_default();
     let selected: Vec<crate::cache::FilterCandidateRow> =
         select_filter_candidates(&candidates, &state, only_new)
             .into_iter()
@@ -4975,6 +5112,7 @@ async fn run_filter_rules_in_folder(
         // 规划上下文只借用只读事实，算完即释放，随后的动作可以安全地改缓存。
         let actions = {
             let cx = FilterPlanContext {
+                account_email: &account.email,
                 folder_path: &row.folder_path,
                 archive_path: archive_path.as_deref(),
                 folder_paths: &folder_paths,
@@ -5116,6 +5254,9 @@ async fn run_filter_rules_in_folder(
                         }
                         Err(e) => {
                             failed = true;
+                            if cache.filter_forward_taken().contains(&job.key) {
+                                forward_taken.insert(job.key.clone());
+                            }
                             let _ = evt_tx.send(WorkerEvent::Error {
                                 account_id: Some(account.id),
                                 message: format!("[{}] 自动转发失败: {e}", account.email),
@@ -5522,16 +5663,17 @@ const AUTO_EMPTY_GRAPH_BUDGET: Duration = Duration::from_secs(60);
 const AUTO_EMPTY_IMAP_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// 账号同步成功后的自动清空（审计第 5 项）：把账号有效角色的废纸篓 / 垃圾邮件里
-/// 超过设置天数的邮件永久删除。
+/// 超过设置天数的邮件永久删除（按邮件接收时间判定：IMAP 内部接收日期 / Graph `receivedDateTime`）。
 ///
 /// - 用户没在设置页确认过（[`AppPreferences::auto_empty_confirmed`]）就什么都不做：
 ///   历史账号配置里可能有非零天数却从未生效，不能因为一次同步就开始永久删除；
-/// - 按「账号 + 角色」节流，同一轮同步内每个角色只跑一次（见
-///   [`auto_empty::AUTO_EMPTY_MIN_INTERVAL`]），天数 `0` 直接跳过；
-/// - 删除集合由服务端按超期条件给出（IMAP 内部日期 / Graph `receivedDateTime`），
+/// - 按「账号 + 角色」节流，同一轮同步内每个角色只跑一次（仅完整执行且无错误时记
+///   [`auto_empty::AUTO_EMPTY_MIN_INTERVAL`]，失败/部分失败进入短冷却，天数变更立即失效），
+///   天数 `0` 直接跳过；
+/// - 删除集合由服务端按邮件接收时间条件给出（IMAP 内部日期 / Graph `receivedDateTime`），
 ///   本地缓存只决定「服务端确认之后能清掉哪些本地记录」。
 ///
-/// 失败只记录日志、保留本地记录，下一轮再试：这是没人等着的后台杂务，不该弹错。
+/// 失败只记录日志、保留未确认的本地记录，下一轮再试：这是没人等着的后台杂务，不该弹错。
 async fn auto_empty_after_sync(
     data_dir: &Path,
     cache: &mut CacheStore,
@@ -5551,12 +5693,12 @@ async fn auto_empty_after_sync(
     }
     let folders = cache.list_folders(account.id).unwrap_or_default();
     let now_ts = chrono::Utc::now().timestamp();
-    for (role, _days) in roles {
+    for (role, days) in roles {
         let Some((folder_id, _)) = auto_empty::target_folder(account, &folders, role) else {
             // 账号没有这个角色的文件夹（例如纯 IMAP 账号没有垃圾邮件箱）：跳过。
             continue;
         };
-        if !auto_empty::throttle_begin(account.id, role) {
+        if !auto_empty::throttle_begin(account.id, role, days) {
             continue;
         }
         let candidates: Vec<auto_empty::AutoEmptyCandidate> = cache
@@ -5572,12 +5714,13 @@ async fn auto_empty_after_sync(
             .collect();
         let Some(plan) = auto_empty::plan_deletions(account, role, &folders, &candidates, now_ts)
         else {
+            auto_empty::throttle_finish(account.id, role, days, false);
             continue;
         };
-        let confirmed = match account.auth_backend {
+        let (uids, err) = match account.auth_backend {
             AuthBackend::MicrosoftGraphOAuth2 => match ensure_graph_token(tokens, account).await {
                 Ok(token) => graph_auto_empty(&token, &plan).await,
-                Err(e) => Err(e),
+                Err(e) => (Vec::new(), Some(e)),
             },
             AuthBackend::Password => {
                 match secrets::load_account_secrets_for_config_in(data_dir, account) {
@@ -5593,58 +5736,57 @@ async fn auto_empty_after_sync(
                     .await
                     {
                         Ok(res) => res,
-                        // 超时按失败处理：本地记录保留，下一轮再试。
-                        Err(_) => Err("自动清空连接超时，已取消本轮".to_string()),
+                        // 超时按失败处理：未确认的本地记录保留，下一轮再试。
+                        Err(_) => (Vec::new(), Some("自动清空连接超时，已取消本轮".to_string())),
                     },
-                    Err(e) => Err(e),
+                    Err(e) => (Vec::new(), Some(e)),
                 }
             }
         };
-        match confirmed {
-            Ok(uids) if uids.is_empty() => {}
-            Ok(uids) => {
-                let removed = apply_auto_empty_removals(cache, &plan, &uids);
-                let _ = evt_tx.send(WorkerEvent::Status {
-                    account_id: Some(account.id),
-                    text: format!(
-                        "[{}] 已自动清空 {} 封超过 {} 天的{}邮件",
-                        account.email,
-                        uids.len(),
-                        plan.days,
-                        role.label()
-                    ),
-                });
-                if removed > 0 {
-                    if let Ok(list) = cache.list_folders(account.id) {
-                        let _ = evt_tx.send(WorkerEvent::FoldersLoaded {
-                            account_id: account.id,
-                            folders: list,
-                        });
-                    }
+        auto_empty::throttle_finish(account.id, role, days, err.is_none());
+        if !uids.is_empty() {
+            let removed = apply_auto_empty_removals(cache, &plan, &uids);
+            let _ = evt_tx.send(WorkerEvent::Status {
+                account_id: Some(account.id),
+                text: format!(
+                    "[{}] 已按邮件接收时间自动清空 {} 封超过 {} 天的{}邮件",
+                    account.email,
+                    uids.len(),
+                    plan.days,
+                    role.label()
+                ),
+            });
+            if removed > 0 {
+                if let Ok(list) = cache.list_folders(account.id) {
+                    let _ = evt_tx.send(WorkerEvent::FoldersLoaded {
+                        account_id: account.id,
+                        folders: list,
+                    });
                 }
             }
-            Err(e) => {
-                eprintln!(
-                    "[auto-empty] 账号 {} 自动清空{}失败，本地记录保留: {e}",
-                    account.email,
-                    role.label()
-                );
-            }
+        }
+        if let Some(e) = err {
+            eprintln!(
+                "[auto-empty] 账号 {} 按邮件接收时间自动清空{}失败（已确认 {} 封已清理，其余本地记录保留）: {e}",
+                account.email,
+                role.label(),
+                uids.len()
+            );
         }
     }
 }
 
 /// Graph 侧的自动清空：按 `receivedDateTime` 列出目标文件夹里的超期邮件，逐封
 /// `permanentDelete`（`Mail.ReadWrite` 授权已在 OAuth 作用域里申请），只有收到
-/// `204 No Content` 的邮件才算确认删除。返回值是对应的本地 UID。
+/// `204 No Content` 的邮件才算确认删除。返回 `(已确认本地 UID, 首个错误或预算未尽提示)`。
 async fn graph_auto_empty(
     token: &str,
     plan: &auto_empty::AutoEmptyPlan,
-) -> Result<Vec<u32>, String> {
+) -> (Vec<u32>, Option<String>) {
     let before = auto_empty::rfc3339(plan.cutoff_ts);
     let folder = plan.folder_path.clone();
     let token_for_list = token.to_string();
-    let ids = tokio::task::spawn_blocking(move || {
+    let ids = match tokio::task::spawn_blocking(move || {
         graph_client::list_messages_received_before(
             &token_for_list,
             &folder,
@@ -5653,12 +5795,20 @@ async fn graph_auto_empty(
         )
     })
     .await
-    .map_err(|e| format!("Graph 超期邮件列表任务异常: {e}"))??;
+    {
+        Ok(Ok(ids)) => ids,
+        Ok(Err(e)) => return (Vec::new(), Some(e)),
+        Err(e) => return (Vec::new(), Some(format!("Graph 超期邮件列表任务异常: {e}"))),
+    };
     let mut confirmed = Vec::new();
+    let mut first_err: Option<String> = None;
     let started = Instant::now();
     for id in ids {
         if started.elapsed() >= AUTO_EMPTY_GRAPH_BUDGET {
             eprintln!("[auto-empty] Graph 删除超时预算用完，剩余邮件下一轮再试");
+            first_err.get_or_insert_with(|| {
+                "Graph 删除超时预算用完，剩余超期邮件下一轮再试".to_string()
+            });
             break;
         }
         let token_for_delete = token.to_string();
@@ -5670,11 +5820,17 @@ async fn graph_auto_empty(
         .await;
         match res {
             Ok(Ok(())) => confirmed.push(graph_client::remote_id_uid(&id)),
-            Ok(Err(e)) => eprintln!("[auto-empty] Graph 永久删除 {id} 失败，下一轮再试: {e}"),
-            Err(e) => eprintln!("[auto-empty] Graph 永久删除任务异常: {e}"),
+            Ok(Err(e)) => {
+                eprintln!("[auto-empty] Graph 永久删除 {id} 失败，下一轮再试: {e}");
+                first_err.get_or_insert(e);
+            }
+            Err(e) => {
+                eprintln!("[auto-empty] Graph 永久删除任务异常: {e}");
+                first_err.get_or_insert_with(|| format!("Graph 永久删除任务异常: {e}"));
+            }
         }
     }
-    Ok(confirmed)
+    (confirmed, first_err)
 }
 
 /// 服务端确认之后才动本地缓存：只移除确认过、且此刻仍在目标文件夹里的邮件，
@@ -5866,36 +6022,60 @@ fn pref_page_size(data_dir: &PathBuf) -> usize {
         .unwrap_or(100)
 }
 
-/// 审计第 20 项：当前已启用的 CardDAV 通讯录来源 ID 列表
-/// （合并联系人查询用它决定哪些远端联系人参与聚合）。
-fn enabled_carddav_source_ids(data_dir: &Path) -> Vec<u32> {
+/// 审计第 20 项：读取联系人查询所需的 `(自动收集发件人开关, 已启用 CardDAV 来源 ID 列表)`。
+fn contact_scope_prefs(data_dir: &Path) -> (bool, Vec<u32>) {
     config::load_preferences_in(data_dir)
         .map(|prefs| {
-            prefs
+            let enabled_remote = prefs
                 .contact_sources
                 .iter()
                 .filter(|s| s.enabled)
                 .map(|s| s.id)
-                .collect()
+                .collect();
+            (prefs.contacts_auto_collect_senders, enabled_remote)
         })
-        .unwrap_or_default()
+        .unwrap_or((true, Vec::new()))
+}
+
+/// 审计第 20 项：当前已启用的 CardDAV 通讯录来源 ID 列表
+/// （合并联系人查询用它决定哪些远端联系人参与聚合）。
+fn enabled_carddav_source_ids(data_dir: &Path) -> Vec<u32> {
+    contact_scope_prefs(data_dir).1
 }
 
 /// 审计第 20 项：账号同步成功后触发一次启用的 CardDAV 来源自动同步。
-/// 独立线程执行（网络往返不阻塞交互队列），带成功 / 失败冷却期；
-/// 结果经 `Status` 事件回报到状态栏。
+/// 独立线程执行（网络往返不阻塞交互队列），带原子占位防重复启动线程，
+/// 以及成功 / 失败冷却期；结果经 `Status` 事件回报到状态栏。
 fn spawn_carddav_auto_sync(data_dir: &Path, evt_tx: &EventSender) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static CARDDAV_AUTO_SYNC_RUNNING: AtomicBool = AtomicBool::new(false);
+
     let sources = config::load_preferences_in(data_dir)
         .map(|prefs| prefs.contact_sources)
         .unwrap_or_default();
     if !sources.iter().any(|s| s.enabled) {
         return;
     }
+    if CARDDAV_AUTO_SYNC_RUNNING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    struct CardDavSyncGuard;
+    impl Drop for CardDavSyncGuard {
+        fn drop(&mut self) {
+            CARDDAV_AUTO_SYNC_RUNNING.store(false, Ordering::Release);
+        }
+    }
+    let guard = CardDavSyncGuard;
     let data_dir = data_dir.to_path_buf();
     let evt_tx = evt_tx.clone();
     let spawned = std::thread::Builder::new()
         .name("kitemail-carddav-sync".to_string())
         .spawn(move || {
+            let _guard = guard;
             crate::carddav::sync_enabled_sources_auto(&sources, &data_dir, &|msg| {
                 let _ = evt_tx.send(WorkerEvent::Status {
                     account_id: None,
@@ -5969,16 +6149,26 @@ async fn sync_folder_inner(
                     return Err(e);
                 }
             };
-            let prev_cached = cache
-                .folder_remote_cursor(folder_id)
-                .ok()
-                .flatten()
-                .map(|(_, _, _, _, _, cnt)| cnt)
+            let prev_cursor = cache.folder_remote_cursor(folder_id).ok().flatten();
+            let prev_cached = prev_cursor
+                .as_ref()
+                .map(|(_, _, _, _, _, cnt)| *cnt)
                 .unwrap_or(0);
+            let prev_has_more = prev_cursor
+                .as_ref()
+                .is_some_and(|(_, _, more, _, _, _)| *more);
+            let prev_next_link = prev_cursor
+                .map(|(_, _, _, link, _, _)| link)
+                .unwrap_or_default();
             let token_for_headers = token.clone();
             let fp = folder_path.to_string();
+            let graph_window_for_fetch = graph_window.clone();
             let fetched = tokio::task::spawn_blocking(move || {
-                graph_client::fetch_folder_headers(&token_for_headers, &fp, graph_window.as_deref())
+                graph_client::fetch_folder_headers(
+                    &token_for_headers,
+                    &fp,
+                    graph_window_for_fetch.as_deref(),
+                )
             })
             .await
             .unwrap_or_else(|e| Err(format!("Graph 拉取邮件头任务异常: {e}")));
@@ -5987,12 +6177,37 @@ async fn sync_folder_inner(
                     // 传入 None 避免误删用户此前已预加载到本地的更早历史邮件。
                     let commit_res = cache
                         .commit_folder_headers_with_remote(account.id, folder_id, 1, &items, None);
-                    if commit_res.is_ok() && prev_cached <= 100 {
-                        let _ = cache.set_folder_remote_cursor(
-                            folder_id,
-                            next_link.is_some(),
-                            next_link.as_deref().unwrap_or(""),
-                        );
+                    if commit_res.is_ok() {
+                        let total_count = cache
+                            .list_folders(account.id)
+                            .ok()
+                            .and_then(|list| {
+                                list.into_iter()
+                                    .find(|f| f.id == folder_id)
+                                    .map(|f| f.total_count)
+                            })
+                            .unwrap_or(0);
+                        let cached_count = cache
+                            .folder_remote_cursor(folder_id)
+                            .ok()
+                            .flatten()
+                            .map(|(_, _, _, _, _, cnt)| cnt)
+                            .unwrap_or(prev_cached);
+                        let more_outside_window = graph_window.is_some()
+                            && next_link.is_none()
+                            && total_count > cached_count;
+                        if prev_cached <= 100 {
+                            let has_more = next_link.is_some() || more_outside_window;
+                            let _ = cache.set_folder_remote_cursor(
+                                folder_id,
+                                has_more,
+                                next_link.as_deref().unwrap_or(""),
+                            );
+                        } else if more_outside_window
+                            && (!prev_has_more || prev_next_link.is_empty())
+                        {
+                            let _ = cache.set_folder_remote_cursor(folder_id, true, "");
+                        }
                     }
                     commit_res
                 }
@@ -6221,36 +6436,42 @@ async fn fetch_older_batch_for_folder(
     }
 
     let res: Result<(usize, bool), String> = match account.auth_backend {
-        AuthBackend::MicrosoftGraphOAuth2 => {
-            if next_link.is_empty() {
-                let _ = cache.set_folder_remote_cursor(fid, false, "");
-                Ok((0, false))
-            } else {
-                match ensure_graph_token(tokens, &account).await {
-                    Ok(token) => {
-                        let url = next_link.clone();
-                        let fetched = tokio::task::spawn_blocking(move || {
-                            graph_client::fetch_folder_headers_next(&token, &url)
-                        })
-                        .await
-                        .unwrap_or_else(|e| Err(format!("Graph 拉取历史邮件任务异常: {e}")));
-                        match fetched {
-                            Ok((items, new_next)) => {
-                                let count = items.len();
-                                let more = new_next.is_some();
-                                match cache.commit_folder_headers_with_remote(
-                                    account.id, fid, 1, &items, None,
-                                ) {
-                                    Ok(()) => {
-                                        let _ = cache.set_folder_remote_cursor(
-                                            fid,
-                                            more,
-                                            new_next.as_deref().unwrap_or(""),
-                                        );
-                                        Ok((count, more))
-                                    }
-                                    Err(e) => Err(e),
-                                }
+        AuthBackend::MicrosoftGraphOAuth2 => match ensure_graph_token(tokens, &account).await {
+            Ok(token) => {
+                let fetched = if !next_link.is_empty() {
+                    let url = next_link.clone();
+                    tokio::task::spawn_blocking(move || {
+                        graph_client::fetch_folder_headers_next(&token, &url)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("Graph 拉取历史邮件任务异常: {e}")))
+                } else {
+                    let fp = folder_path.clone();
+                    let oldest_ts = cache.folder_oldest_received_ts(fid).ok().flatten();
+                    tokio::task::spawn_blocking(move || match oldest_ts {
+                        Some(ts) => {
+                            let before = auto_empty::rfc3339(ts);
+                            graph_client::fetch_folder_headers_before(&token, &fp, &before, batch)
+                        }
+                        None => graph_client::fetch_folder_headers(&token, &fp, None),
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("Graph 拉取历史邮件任务异常: {e}")))
+                };
+                match fetched {
+                    Ok((items, new_next)) => {
+                        let count = items.len();
+                        let more = new_next.is_some();
+                        match cache
+                            .commit_folder_headers_with_remote(account.id, fid, 1, &items, None)
+                        {
+                            Ok(()) => {
+                                let _ = cache.set_folder_remote_cursor(
+                                    fid,
+                                    more,
+                                    new_next.as_deref().unwrap_or(""),
+                                );
+                                Ok((count, more))
                             }
                             Err(e) => Err(e),
                         }
@@ -6258,7 +6479,8 @@ async fn fetch_older_batch_for_folder(
                     Err(e) => Err(e),
                 }
             }
-        }
+            Err(e) => Err(e),
+        },
         AuthBackend::Password => match min_cached_uid {
             None => {
                 let _ = cache.set_folder_remote_cursor(fid, false, "");
@@ -7298,7 +7520,7 @@ async fn deliver_outbox_item(
             .unwrap_or_else(|| account.email.trim().to_string());
         let mut recipients: Vec<String> = Vec::new();
         for raw in [&item.to_addr, &item.cc_addr, &item.bcc_addr] {
-            for part in raw.split(',') {
+            for part in raw.split([',', ';']) {
                 if let Some(addr) = crate::pgp::extract_email_address(part) {
                     if !recipients.contains(&addr) {
                         recipients.push(addr);
@@ -7772,9 +7994,12 @@ mod tests {
         assert!(!dedupe.try_begin(7, true));
         // 其他账号互不影响。
         assert!(dedupe.try_begin(8, true));
-        // 用户手动同步即使在同一账号也不被吞掉。
+        // 用户手动同步即使在同一账号也不被吞掉（引用计数增至 2）。
         assert!(dedupe.try_begin(7, false));
-        // 同步结束释放占位后，下一次自动同步照常放行。
+        // 仅完成其中一次同步时计数降至 1，另一路仍在途，自动同步仍需合并。
+        dedupe.finish(7);
+        assert!(!dedupe.try_begin(7, true));
+        // 两次都完成后计数归零，下一次自动同步照常放行。
         dedupe.finish(7);
         dedupe.finish(8);
         assert!(dedupe.try_begin(7, true));
@@ -9447,5 +9672,220 @@ mod tests {
         assert_eq!(action, crate::receipt::ReceiptAction::Suppress);
         drop(cache);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// H-12：AccountSyncDedupe 使用引用计数 + RAII 守卫，并发自动与手动同步不会提前释放占位。
+    #[test]
+    fn account_sync_dedupe_refcounts_concurrent_manual_and_auto_sync_with_raii_guard() {
+        let dedupe = Arc::new(std::sync::Mutex::new(AccountSyncDedupe::default()));
+        let g1 = AccountSyncGuard::try_acquire(&dedupe, 7, true).expect("首次自动同步占位");
+        assert!(
+            AccountSyncGuard::try_acquire(&dedupe, 7, true).is_none(),
+            "已有进行中同步时自动同步合并"
+        );
+        let g2 = AccountSyncGuard::try_acquire(&dedupe, 7, false).expect("手动同步不被合并");
+        drop(g1);
+        assert!(
+            AccountSyncGuard::try_acquire(&dedupe, 7, true).is_none(),
+            "g2 仍未结束时计数应保持为 1，自动同步继续合并"
+        );
+        drop(g2);
+        assert!(
+            AccountSyncGuard::try_acquire(&dedupe, 7, true).is_some(),
+            "所有守卫 Drop 归零后重新放行"
+        );
+    }
+
+    /// H-6：Uncertain 发件箱状态记入 "uncertain" 并禁止自动重试；Failed 复用既有发件箱记录不重复入队。
+    #[test]
+    fn filter_forward_uncertain_blocks_retry_and_failed_reuses_outbox() {
+        let mut cache = CacheStore::open_in_memory().unwrap();
+        let candidate = filter_plan::FilterCandidate {
+            message_id: 1,
+            uid: 1,
+            sender: "Billing <billing@shop.example>".into(),
+            recipients: "me@example.com".into(),
+            subject: "Invoice".into(),
+            preview: "preview".into(),
+            rfc_message_id: "<m1@shop.example>".into(),
+            date_ts: 1_000,
+            folder_path: "INBOX".into(),
+            ..Default::default()
+        };
+
+        // 1. Failed 场景：第一次入队后失败，第二次准备时复用已有 outbox_id，不新建重复记录。
+        let job_fail = filter_plan::ForwardJob {
+            key: "a@x.org|1|dst@x.org|<m1@shop.example>|1000".into(),
+            rule_key: "a@x.org|1|dst@x.org".into(),
+            targets: vec!["dst@x.org".into()],
+            rule: "r1".into(),
+        };
+        let id1 = match prepare_filter_forward_outbox(&mut cache, 1, &candidate, &job_fail, 1_000)
+            .unwrap()
+        {
+            FilterForwardPrep::NewEnqueued(id) => id,
+            _ => panic!("首次应新建发件箱记录"),
+        };
+        cache
+            .update_outbox_status(id1, OutboxStatus::Failed, "临时故障")
+            .unwrap();
+        assert!(
+            finalize_filter_forward_from_outbox(&mut cache, 1, id1, &job_fail.key, 1_050).is_err()
+        );
+        assert_eq!(
+            cache.filter_forward_entry(&job_fail.key),
+            Some(("failed".to_string(), id1))
+        );
+        match prepare_filter_forward_outbox(&mut cache, 1, &candidate, &job_fail, 1_100).unwrap() {
+            FilterForwardPrep::ReuseExisting(id2) => assert_eq!(id2, id1),
+            _ => panic!("失败重试应复用原 outbox 记录"),
+        }
+        assert_eq!(cache.list_outbox(1).unwrap().len(), 1);
+
+        // 2. Uncertain 场景：记入 "uncertain"，计入 filter_forward_taken() 且禁止自动重发。
+        let job_uncertain = filter_plan::ForwardJob {
+            key: "a@x.org|2|dst@x.org|<m1@shop.example>|1000".into(),
+            rule_key: "a@x.org|2|dst@x.org".into(),
+            targets: vec!["dst@x.org".into()],
+            rule: "r2".into(),
+        };
+        let id_u =
+            match prepare_filter_forward_outbox(&mut cache, 1, &candidate, &job_uncertain, 1_000)
+                .unwrap()
+            {
+                FilterForwardPrep::NewEnqueued(id) => id,
+                _ => panic!("首次应新建发件箱记录"),
+            };
+        cache
+            .update_outbox_status(id_u, OutboxStatus::Uncertain, "网络中断")
+            .unwrap();
+        assert!(finalize_filter_forward_from_outbox(
+            &mut cache,
+            1,
+            id_u,
+            &job_uncertain.key,
+            1_050
+        )
+        .is_err());
+        assert_eq!(
+            cache.filter_forward_entry(&job_uncertain.key),
+            Some(("uncertain".to_string(), id_u))
+        );
+        assert!(cache.filter_forward_taken().contains(&job_uncertain.key));
+        assert!(
+            prepare_filter_forward_outbox(&mut cache, 1, &candidate, &job_uncertain, 1_100)
+                .is_err()
+        );
+        assert_eq!(cache.list_outbox(1).unwrap().len(), 2);
+    }
+
+    /// H-6：无 filter_state 的存量收件箱首次自动同步（only_new = true）先建立水位基线而不扫荡存量。
+    #[tokio::test]
+    async fn run_filter_rules_first_auto_sync_establishes_baseline_without_sweeping_backlog() {
+        let root = receipt_temp_dir("filter-baseline");
+        let mut cache = CacheStore::open_for_data_dir(&root).unwrap();
+        let acc = AccountConfig {
+            id: 1,
+            email: "alice@example.com".into(),
+            ..Default::default()
+        };
+        cache.sync_account_registry(&[acc.clone()]).unwrap();
+        let inbox = cache
+            .sync_folders(
+                1,
+                &[crate::cache::RemoteFolder {
+                    name: "收件箱".into(),
+                    path: "INBOX".into(),
+                    unread_count: 0,
+                    total_count: 0,
+                }],
+            )
+            .unwrap()[0]
+            .id;
+        let old_hdr = |uid: u32, ts: i64| crate::cache::CachedHeaderInput {
+            uid,
+            message_id: format!("<old-{uid}@shop.example>"),
+            in_reply_to: String::new(),
+            references_header: String::new(),
+            sender: "Billing <billing@shop.example>".into(),
+            recipients: "alice@example.com".into(),
+            cc: String::new(),
+            subject: "Invoice".into(),
+            preview: String::new(),
+            date_ts: ts,
+            date_display: String::new(),
+            unread: true,
+            flagged: false,
+            has_attachment: false,
+        };
+        cache
+            .commit_folder_headers(1, inbox, 1, &[old_hdr(1, 100), old_hdr(2, 200)], None)
+            .unwrap();
+        config::save_preferences_in(
+            &root,
+            &crate::config::AppPreferences {
+                filter_rules: vec![config::FilterRule {
+                    id: 1,
+                    name: "tag".into(),
+                    enabled: true,
+                    account_email: String::new(),
+                    match_all: true,
+                    field: config::FilterField::From,
+                    matcher: config::FilterMatch::Contains,
+                    value: "billing@".into(),
+                    apply_tag: "账单".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let (tx, _rx) = mpsc::channel();
+        let evt = EventSender::new(tx, None);
+        let tokens = SharedTokenCache::default();
+        let mut report1 = FilterRunReport::default();
+        run_filter_rules_in_folder(
+            &root,
+            &mut cache,
+            &tokens,
+            &acc,
+            inbox,
+            "INBOX",
+            true,
+            &mut report1,
+            &evt,
+        )
+        .await;
+        assert_eq!(report1.scanned, 0);
+        assert_eq!(report1.matched, 0);
+        let state = cache
+            .filter_folder_state_opt(1, inbox)
+            .expect("应建立水位基线");
+        assert_eq!(state.max_uid, 2);
+        assert_eq!(state.max_date_ts, 200);
+
+        // 之后新到达的邮件会被正常处理，历史存量不会重扫。
+        cache
+            .commit_folder_headers(1, inbox, 1, &[old_hdr(3, 300)], None)
+            .unwrap();
+        let mut report2 = FilterRunReport::default();
+        run_filter_rules_in_folder(
+            &root,
+            &mut cache,
+            &tokens,
+            &acc,
+            inbox,
+            "INBOX",
+            true,
+            &mut report2,
+            &evt,
+        )
+        .await;
+        assert_eq!(report2.scanned, 1);
+        assert_eq!(report2.matched, 1);
+
+        drop(cache);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

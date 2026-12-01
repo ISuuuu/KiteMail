@@ -5332,3 +5332,470 @@ fn remote_contacts_roundtrip_and_source_isolation() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn legacy_schema_upgrades_on_rw_open_so_readonly_sees_new_tables_and_columns() {
+    for use_existing_open in [false, true] {
+        let dir = temp_cache_dir(if use_existing_open {
+            "legacy-upgrade-existing"
+        } else {
+            "legacy-upgrade-open"
+        });
+        let acc = AccountConfig {
+            id: 1,
+            email: "alice@example.com".into(),
+            ..Default::default()
+        };
+        config::save_accounts_in(&dir, &[acc]).unwrap();
+        let storage_dir = config::resolve_account_storage_dir(
+            &AccountConfig {
+                id: 1,
+                email: "alice@example.com".into(),
+                ..Default::default()
+            },
+            &[AccountConfig {
+                id: 1,
+                email: "alice@example.com".into(),
+                ..Default::default()
+            }],
+        );
+
+        // 构造缺少新表/新列的旧版 global.db。
+        {
+            let global_conn = rusqlite::Connection::open(config::global_db_in(&dir)).unwrap();
+            global_conn
+                .execute_batch(
+                    "
+                    CREATE TABLE store_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                    CREATE TABLE account_slots (
+                        account_id INTEGER PRIMARY KEY,
+                        slot INTEGER NOT NULL UNIQUE CHECK(slot BETWEEN 1 AND 254),
+                        storage_dir TEXT NOT NULL DEFAULT ''
+                    );
+                    CREATE TABLE outbox (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        account_id INTEGER NOT NULL,
+                        to_addr TEXT NOT NULL,
+                        subject TEXT NOT NULL,
+                        body_text TEXT NOT NULL,
+                        in_reply_to TEXT NOT NULL DEFAULT '',
+                        attachment_paths_json TEXT NOT NULL DEFAULT '[]',
+                        status TEXT NOT NULL DEFAULT 'queued',
+                        last_error TEXT NOT NULL DEFAULT '',
+                        created_at INTEGER NOT NULL
+                    );
+                    CREATE TABLE drafts (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        account_id INTEGER NOT NULL,
+                        to_addr TEXT NOT NULL,
+                        subject TEXT NOT NULL,
+                        body_text TEXT NOT NULL,
+                        in_reply_to TEXT NOT NULL DEFAULT '',
+                        attachment_paths_json TEXT NOT NULL DEFAULT '[]',
+                        updated_at INTEGER NOT NULL
+                    );
+                    CREATE TABLE user_contacts (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        email TEXT NOT NULL UNIQUE,
+                        display_name TEXT NOT NULL DEFAULT '',
+                        notes TEXT NOT NULL DEFAULT '',
+                        created_at INTEGER NOT NULL DEFAULT 0,
+                        updated_at INTEGER NOT NULL DEFAULT 0
+                    );
+                    CREATE TABLE tags (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        name TEXT NOT NULL UNIQUE,
+                        color TEXT NOT NULL DEFAULT '#3584e4',
+                        shortcut INTEGER
+                    );
+                    CREATE TABLE templates (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        name TEXT NOT NULL,
+                        to_addr TEXT NOT NULL DEFAULT '',
+                        cc_addr TEXT NOT NULL DEFAULT '',
+                        bcc_addr TEXT NOT NULL DEFAULT '',
+                        subject TEXT NOT NULL DEFAULT '',
+                        body_text TEXT NOT NULL DEFAULT '',
+                        body_format TEXT NOT NULL DEFAULT '',
+                        attachment_paths_json TEXT NOT NULL DEFAULT '[]',
+                        created_at INTEGER NOT NULL
+                    );
+                    ",
+                )
+                .unwrap();
+            global_conn
+                .execute(
+                    "INSERT INTO account_slots (account_id, slot, storage_dir) VALUES (1, 1, ?1)",
+                    rusqlite::params![storage_dir],
+                )
+                .unwrap();
+        }
+
+        // 构造缺少 receipt_answers 与新列的旧版账号 mail.db。
+        {
+            let mail_dir =
+                config::account_mail_dir_in(&config::resolve_mail_data_dir_in(&dir), &storage_dir)
+                    .unwrap();
+            std::fs::create_dir_all(&mail_dir).unwrap();
+            let mail_conn = rusqlite::Connection::open(mail_dir.join("mail.db")).unwrap();
+            mail_conn
+                .execute_batch(
+                    "
+                    CREATE TABLE folders (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        name TEXT NOT NULL,
+                        path TEXT NOT NULL UNIQUE,
+                        uid_validity INTEGER NOT NULL DEFAULT 0,
+                        unread_count INTEGER NOT NULL DEFAULT 0,
+                        total_count INTEGER NOT NULL DEFAULT 0
+                    );
+                    CREATE TABLE messages (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        folder_id INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+                        uid INTEGER NOT NULL,
+                        message_id TEXT NOT NULL DEFAULT '',
+                        in_reply_to TEXT NOT NULL DEFAULT '',
+                        references_header TEXT NOT NULL DEFAULT '',
+                        sender TEXT NOT NULL,
+                        recipients TEXT NOT NULL DEFAULT '',
+                        subject TEXT NOT NULL,
+                        preview TEXT NOT NULL DEFAULT '',
+                        date_ts INTEGER NOT NULL DEFAULT 0,
+                        date_display TEXT NOT NULL DEFAULT '',
+                        unread INTEGER NOT NULL DEFAULT 1,
+                        flagged INTEGER NOT NULL DEFAULT 0,
+                        has_attachment INTEGER NOT NULL DEFAULT 0,
+                        UNIQUE(folder_id, uid)
+                    );
+                    CREATE TABLE attachments (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                        filename TEXT NOT NULL,
+                        mime_type TEXT NOT NULL,
+                        size_bytes INTEGER NOT NULL,
+                        content BLOB NOT NULL DEFAULT X''
+                    );
+                    CREATE TABLE message_rfc_refs (
+                        message_row_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                        token TEXT NOT NULL,
+                        PRIMARY KEY (token, message_row_id)
+                    );
+                    INSERT INTO folders (id, name, path, uid_validity, unread_count, total_count)
+                    VALUES (1, '收件箱', 'INBOX', 1, 1, 1);
+                    INSERT INTO messages (
+                        id, folder_id, uid, message_id, sender, recipients, subject, preview, date_ts
+                    )
+                    VALUES (1, 1, 10, '<old-1@example.com>', 'bob@example.com', 'alice@example.com', '旧库邮件', '摘要', 1700000000);
+                    ",
+                )
+                .unwrap();
+        }
+
+        // 先以读写模式打开（触发旧库自动升级），不执行任何账号写入操作。
+        let rw = if use_existing_open {
+            CacheStore::open_for_data_dir_existing(&dir).unwrap()
+        } else {
+            CacheStore::open_for_data_dir(&dir).unwrap()
+        };
+
+        // 随后以只读模式打开（模拟 UI / MCP 只读连接），必须能直接读到新列与新表。
+        let ro = CacheStore::open_for_data_dir_read_only(&dir).unwrap();
+        let scoped_msg_id = super::id_codec::encode_scoped_id(1, 1).unwrap();
+        let (detail, _, _) = ro.get_message_detail(scoped_msg_id).unwrap().unwrap();
+        assert_eq!(detail.subject, "旧库邮件");
+        assert_eq!(detail.receipt, None);
+        assert_eq!(detail.receipt_answer, None);
+        assert!(ro
+            .list_known_contacts_scoped("", 0, 10, true, &[1])
+            .unwrap()
+            .iter()
+            .any(|c| c.email == "bob@example.com"));
+        assert!(ro.filter_forward_taken().is_empty());
+
+        drop(ro);
+        drop(rw);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn receipt_answer_falls_back_to_message_rfc_id_when_receipt_request_id_is_empty() {
+    use crate::receipt::{ReceiptAnswer, ReceiptRequest};
+
+    let mut store = CacheStore::open_in_memory().unwrap();
+    let folders = store.sync_folders(1, &[folder("收件箱", "INBOX")]).unwrap();
+    let inbox_id = folders[0].id;
+    let mut header = sample_header(1, "空回执ID测试");
+    header.message_id = "<rfc-fallback@example.com>".to_string();
+    store
+        .commit_folder_headers(1, inbox_id, 1, &[header], None)
+        .unwrap();
+    let msg_id = store.list_messages_page(inbox_id, "", 0, 10).unwrap().items[0].id;
+
+    // 模拟早期分段抓取未拉到 Message-ID：receipt_request.message_id 为空。
+    let request = ReceiptRequest {
+        to: "alice@example.com".to_string(),
+        matches_return_path: true,
+        original_recipient: String::new(),
+        message_id: String::new(),
+    };
+    store
+        .store_message_body_with_html(
+            msg_id,
+            "正文",
+            None,
+            &[],
+            None,
+            false,
+            None,
+            Some(&request),
+            None,
+        )
+        .unwrap();
+
+    // answer_read_receipt 在 r.message_id 为空时会回退用 detail.rfc_message_id 写入。
+    store
+        .set_receipt_answer(msg_id, "rfc-fallback@example.com", ReceiptAnswer::Sent)
+        .unwrap();
+
+    let (detail, _, _) = store
+        .get_message_detail_ordered(msg_id, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(detail.receipt_answer, Some(ReceiptAnswer::Sent));
+    assert_eq!(
+        detail
+            .thread_messages
+            .iter()
+            .find(|m| m.id == msg_id)
+            .and_then(|m| m.receipt_answer),
+        Some(ReceiptAnswer::Sent),
+        "会话列表也应回退到 m.message_id 命中回执状态"
+    );
+}
+
+#[test]
+fn corruption_error_detection_uses_sqlite_error_code_not_filename_substring() {
+    let constraint_err = rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error {
+            code: rusqlite::ErrorCode::ConstraintViolation,
+            extended_code: 19,
+        },
+        Some("UNIQUE constraint failed: corrupt_malformed.pdf".to_string()),
+    );
+    assert!(!super::account_db::is_sqlite_corruption_error(
+        &constraint_err
+    ));
+
+    let corrupt_err = rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error {
+            code: rusqlite::ErrorCode::DatabaseCorrupt,
+            extended_code: 11,
+        },
+        Some("database disk image is malformed".to_string()),
+    );
+    assert!(super::account_db::is_sqlite_corruption_error(&corrupt_err));
+
+    let not_adb_err = rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error {
+            code: rusqlite::ErrorCode::NotADatabase,
+            extended_code: 26,
+        },
+        Some("file is not a database".to_string()),
+    );
+    assert!(super::account_db::is_sqlite_corruption_error(&not_adb_err));
+
+    let mut cache = CacheStore::open_in_memory().unwrap();
+    let inbox = cache.sync_folders(1, &[folder("收件箱", "INBOX")]).unwrap()[0].id;
+    cache
+        .commit_folder_headers(1, inbox, 1, &[sample_header(1, "附件名含关键字")], None)
+        .unwrap();
+    let msg_id = cache.list_messages_page(inbox, "", 0, 10).unwrap().items[0].id;
+    cache
+        .store_message_body(
+            msg_id,
+            "正文",
+            &[CachedAttachmentInput::downloaded(
+                "corrupt_malformed_not_a_database.pdf",
+                "application/pdf",
+                b"pdf".to_vec(),
+            )],
+        )
+        .unwrap();
+    let (detail, _, _) = cache.get_message_detail(msg_id).unwrap().unwrap();
+    assert_eq!(detail.attachments.len(), 1);
+}
+
+#[test]
+fn store_index_text_auto_recovers_corrupted_fts_and_backfills_bodies_in_batches() {
+    let dir = temp_cache_dir("fts-batch-backfill");
+    let mut cache = CacheStore::open_for_data_dir(&dir).unwrap();
+    let inbox = cache.sync_folders(1, &[folder("收件箱", "INBOX")]).unwrap()[0].id;
+
+    // 写入 230 封邮件（超过单批 200 条上限）以覆盖分批流式回填。
+    let headers: Vec<_> = (1..=230u32)
+        .map(|uid| sample_header(uid, &format!("批次回填主题 {uid}")))
+        .collect();
+    cache
+        .commit_folder_headers(1, inbox, 1, &headers, None)
+        .unwrap();
+    let items = cache.list_messages_page(inbox, "", 0, 250).unwrap().items;
+    let body_ids: Vec<u32> = items
+        .iter()
+        .filter(|m| m.uid <= 220)
+        .map(|m| m.id)
+        .collect();
+    let target_id = items.iter().find(|m| m.uid == 221).unwrap().id;
+    for (idx, msg_id) in body_ids.iter().enumerate() {
+        cache
+            .store_message_body(*msg_id, &format!("batchbody_{idx:03} sharedtoken"), &[])
+            .unwrap();
+    }
+    // 额外在首条已加载正文的邮件上造一条脏数据（body_loaded=1 且 index_text 非空），
+    // 验证修复时第一条 SQL 的 `AND body_loaded = 0` 能避免 rowid 冲突。
+    cache.with_account_mail_conn(1, |conn| {
+        conn.execute(
+            "UPDATE messages SET index_text = 'stale_dirty_index' WHERE uid = 1",
+            [],
+        )
+        .unwrap();
+    });
+
+    // 破坏 messages_index_fts_data 模拟 FTS5 损坏。
+    cache.with_account_mail_conn(1, |conn| {
+        conn.execute("DELETE FROM messages_index_fts_data WHERE id = 10", [])
+            .unwrap();
+    });
+
+    // 通过 store_index_text 入口触发损坏自愈与分批回填。
+    cache
+        .store_index_text(target_id, "healed_index_text_token")
+        .unwrap();
+
+    cache.with_account_mail_conn(1, |conn| {
+        let integrity: String = conn
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+
+        let hit_first: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages_index_fts WHERE messages_index_fts MATCH 'batchbody_000'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let hit_last_batch: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages_index_fts WHERE messages_index_fts MATCH 'batchbody_219'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let hit_target: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages_index_fts WHERE messages_index_fts MATCH 'healed_index_text_token'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(hit_first, 1);
+        assert_eq!(hit_last_batch, 1);
+        assert_eq!(hit_target, 1);
+    });
+
+    drop(cache);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn folder_oldest_received_ts_ignores_zero_timestamps() {
+    let mut cache = CacheStore::open_in_memory().unwrap();
+    let folders = cache
+        .sync_folders(1, &[folder("收件箱", "INBOX"), folder("空时间", "NoDate")])
+        .unwrap();
+    let inbox = folders[0].id;
+    let nodate = folders[1].id;
+
+    let mut h0 = sample_header(1, "零时间");
+    h0.date_ts = 0;
+    let mut h1 = sample_header(2, "较早");
+    h1.date_ts = 1_700_000_100;
+    let mut h2 = sample_header(3, "较晚");
+    h2.date_ts = 1_700_000_500;
+    cache
+        .commit_folder_headers(1, inbox, 1, &[h0.clone(), h1, h2], None)
+        .unwrap();
+    assert_eq!(
+        cache.folder_oldest_received_ts(inbox).unwrap(),
+        Some(1_700_000_100)
+    );
+
+    cache
+        .commit_folder_headers(1, nodate, 1, &[h0], None)
+        .unwrap();
+    assert_eq!(cache.folder_oldest_received_ts(nodate).unwrap(), None);
+}
+
+#[test]
+fn known_contacts_merge_sets_remote_synced_and_account_removal_cleans_filter_records() {
+    use crate::cache::global_db::RemoteContactRow;
+    let dir = temp_cache_dir("contacts-remote-and-remove");
+    let mut cache = CacheStore::open_for_data_dir(&dir).unwrap();
+    let inbox = cache.sync_folders(1, &[folder("收件箱", "INBOX")]).unwrap()[0].id;
+    let mut h = sample_header(1, "合并测试");
+    h.sender = "Alice <alice@example.com>".to_string();
+    cache
+        .commit_folder_headers(1, inbox, 1, &[h], None)
+        .unwrap();
+    cache
+        .replace_remote_contacts(
+            5,
+            &[RemoteContactRow {
+                remote_uid: "/dav/1.vcf".into(),
+                display_name: "Alice Remote".into(),
+                email: "alice@example.com".into(),
+                phone: "13800001111".into(),
+            }],
+        )
+        .unwrap();
+    let merged = cache
+        .list_known_contacts_scoped("alice@example.com", 0, 10, true, &[5])
+        .unwrap();
+    assert_eq!(merged.len(), 1);
+    assert!(
+        merged[0].remote_synced,
+        "合并远端联系人后应置 remote_synced = true"
+    );
+    assert_eq!(merged[0].phone, "13800001111");
+
+    // 账号移除应连带清理 filter_forwards 与 store_meta 中的 filter_state:{account_id}:%。
+    cache.record_filter_forward("k1", 1, "m1", "r1", "t@example.com", "sent", 10, 1_000);
+    cache.record_filter_forward("k2", 2, "m2", "r2", "t@example.com", "sent", 11, 1_000);
+    cache.save_filter_folder_state(
+        1,
+        100,
+        &FilterFolderState {
+            max_uid: 5,
+            max_date_ts: 1_000,
+            pending: vec![],
+        },
+    );
+    cache.save_filter_folder_state(
+        2,
+        200,
+        &FilterFolderState {
+            max_uid: 9,
+            max_date_ts: 2_000,
+            pending: vec![],
+        },
+    );
+    cache.delete_account_data(1).unwrap();
+    assert!(cache.filter_forward_entry("k1").is_none());
+    assert!(cache.filter_forward_entry("k2").is_some());
+    assert!(cache.filter_folder_state_opt(1, 100).is_none());
+    assert!(cache.filter_folder_state_opt(2, 200).is_some());
+
+    drop(cache);
+    let _ = std::fs::remove_dir_all(&dir);
+}
