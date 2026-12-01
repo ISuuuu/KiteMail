@@ -1,5 +1,5 @@
 //! 左栏（方案文档第三节 1.1）：
-//! - 顶部栏 48px：刷新按钮 + 居中 `Hylki` 粗体标题 + 菜单按钮
+//! - 顶部栏 48px：居中 `KiteMail` 粗体标题 + 菜单按钮（同步按钮在列表顶栏）
 //!   （账号管理 / 显示隐藏账号列表 / 全屏 / 切换亮暗主题 / 偏好设置 /
 //!   命令面板 Ctrl+K / 键盘快捷键 F1 / 关于，分组顺序对齐原版主菜单）。
 //! - 「写邮件」分割按钮：全宽蓝色主按钮（38px 高、圆角 8px、accent 色），
@@ -2036,7 +2036,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                 .on_drag(SidebarDrag, |_, _, _, cx| cx.new(|_| SidebarDrag)),
             )
         })
-        // 顶部栏 48px：刷新 + Hylki + 菜单。
+        // 顶部栏 48px：Hylki 标题 + 菜单（同步按钮已移入列表顶栏）。
         .child(
             h_flex()
                 .h(px(HEADER_HEIGHT))
@@ -2045,22 +2045,6 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                 .gap_1()
                 .items_center()
                 .justify_between()
-                .child(
-                    Button::new("sb-refresh")
-                        .ghost()
-                        .compact()
-                        .icon(IconName::RefreshCw)
-                        .tooltip(if demo_mode {
-                            "刷新演示数据"
-                        } else {
-                            "同步所有账号"
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            // 演示模式刷新演示数据；真实账号同步所有账号（阶段 3 起
-                            // 与命令面板 / Ctrl+R 共用 refresh_all）。
-                            this.refresh_all(cx);
-                        })),
-                )
                 .child(
                     h_flex()
                         .flex_1()
@@ -3084,7 +3068,7 @@ pub(crate) fn render_collapsed(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gp
         .bg(sidebar_bg)
         .border_r_1()
         .border_color(border)
-        // 顶部固定：主菜单 + 刷新（与宽栏 48px 顶栏同高）。
+        // 顶部固定：主菜单（与宽栏 48px 顶栏同高；同步按钮已移入列表顶栏）。
         .child(
             h_flex()
                 .h(px(HEADER_HEIGHT))
@@ -3092,21 +3076,7 @@ pub(crate) fn render_collapsed(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gp
                 .items_center()
                 .justify_center()
                 .gap_0p5()
-                .child(main_menu_button(app, cx))
-                .child(
-                    Button::new("rail-refresh")
-                        .ghost()
-                        .compact()
-                        .icon(IconName::RefreshCw)
-                        .tooltip(if demo_mode {
-                            "刷新演示数据"
-                        } else {
-                            "同步所有账号"
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.refresh_all(cx);
-                        })),
-                ),
+                .child(main_menu_button(app, cx)),
         )
         // 写邮件图标按钮（触发现有 NewCompose 写信动作）。
         .child(

@@ -1877,6 +1877,22 @@ pub(crate) fn render(
                             this.toggle_sidebar(cx);
                         })),
                 )
+                // 同步所有账号：原左栏顶栏按钮，移入列表顶栏与折叠 / 搜索同排。
+                // 不随「折叠列表头部」隐藏——同步是全局动作，不属于计数区。
+                .child(
+                    Button::new("list-refresh")
+                        .ghost()
+                        .compact()
+                        .icon(IconName::RefreshCw)
+                        .tooltip(if app.demo_mode {
+                            "刷新演示数据"
+                        } else {
+                            "同步所有账号"
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.refresh_all(cx);
+                        })),
+                )
                 // 第 9 项：专注「折叠列表头部」时搜索与计数收进 ⋯，只留侧栏
                 // 开关与排序筛选入口（后者本身即列表的 ⋯ 菜单）。
                 .when(!list_eff.header_collapsed, |el| {
