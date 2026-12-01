@@ -16,15 +16,19 @@
         while (target && target.nodeType !== 1) {
             target = target.parentNode;
         }
-        const anchor = target && typeof target.closest === "function" ? target.closest("a[href]") : null;
+        const anchor = target && typeof target.closest === "function" ? target.closest("a[href], area[href]") : null;
         if (!anchor) return;
 
         const raw = (anchor.getAttribute("href") || "").trim();
-        if (!/^(https?:|mailto:)/i.test(raw)) return;
+        if (raw.startsWith("#")) return;
 
         event.preventDefault();
         event.stopPropagation();
-        window.chrome.webview.postMessage("open-link:" + (anchor.href || raw));
+        if (!/^(https?:|mailto:)/i.test(raw)) return;
+
+        const resolved = (anchor.href || raw).trim();
+        if (!/^(https?:|mailto:)/i.test(resolved)) return;
+        window.chrome.webview.postMessage("open-link:" + resolved);
     }
 
     const EXPLICIT_QUOTE_SELECTOR = '.gmail_quote, #divRplyFwdMsg, #appendonsend, blockquote[type="cite"], .yahoo_quoted';

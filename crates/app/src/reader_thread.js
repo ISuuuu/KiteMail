@@ -48,15 +48,19 @@
         while (target && target.nodeType !== 1) {
             target = target.parentNode;
         }
-        const anchor = target && typeof target.closest === "function" ? target.closest("a[href]") : null;
+        const anchor = target && typeof target.closest === "function" ? target.closest("a[href], area[href]") : null;
         if (!anchor) return;
 
         const raw = (anchor.getAttribute("href") || "").trim();
-        if (!/^(https?:|mailto:)/i.test(raw)) return;
+        if (raw.startsWith("#")) return;
 
         event.preventDefault();
         event.stopPropagation();
-        sendAction("open-link:" + (anchor.href || raw));
+        if (!/^(https?:|mailto:)/i.test(raw)) return;
+
+        const resolved = (anchor.href || raw).trim();
+        if (!/^(https?:|mailto:)/i.test(resolved)) return;
+        sendAction("open-link:" + resolved);
     }
 
     function onFrameHover(event) {
@@ -64,7 +68,7 @@
         while (target && target.nodeType !== 1) {
             target = target.parentNode;
         }
-        const anchor = target && typeof target.closest === "function" ? target.closest("a[href]") : null;
+        const anchor = target && typeof target.closest === "function" ? target.closest("a[href], area[href]") : null;
         if (!anchor) {
             hideLinkPreview();
             return;

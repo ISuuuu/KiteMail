@@ -56,7 +56,7 @@ fn allow_frame_navigation(url: &str) -> bool {
     matches!(url, "about:srcdoc" | "about:blank")
 }
 
-fn parse_external_url(value: &str) -> Option<url::Url> {
+pub(crate) fn parse_external_url(value: &str) -> Option<url::Url> {
     let url = url::Url::parse(value).ok()?;
     let allowed = match url.scheme() {
         "http" | "https" => {
@@ -195,22 +195,6 @@ pub(crate) fn supports_document(html: &str) -> bool {
     !html.trim().is_empty()
 }
 
-pub(crate) fn find_html_tag(lower: &str, tag: &str) -> Option<usize> {
-    let mut from = 0;
-    while let Some(at) = lower[from..].find(tag).map(|i| from + i) {
-        let next = lower
-            .as_bytes()
-            .get(at + tag.len())
-            .copied()
-            .unwrap_or(b'>');
-        if next == b'>' || next == b'/' || next.is_ascii_whitespace() {
-            return Some(at);
-        }
-        from = at + tag.len();
-    }
-    None
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum DocumentMode {
     #[default]
@@ -287,11 +271,7 @@ fn make_document(
         "<style>:root{{color-scheme:{scheme};zoom:{}%}}:where(body){{background-color:{bg};color:{fg}}}</style>",
         appearance.zoom_percent.clamp(50, 250)
     );
-    let lower = html.to_ascii_lowercase();
-    let insertion = find_html_tag(&lower, "<head")
-        .or_else(|| lower.find("<!doctype"))
-        .and_then(|start| lower[start..].find('>').map(|end| start + end + 1))
-        .unwrap_or(0);
+    let insertion = crate::reader_thread_doc::top_insertion_offset(&html);
     let html = format!("{}{}{}", &html[..insertion], style, &html[insertion..]);
     let escaped = escape(&html);
     let header = header
@@ -303,7 +283,7 @@ fn make_document(
             )
         })
         .unwrap_or_default();
-    format!("<!doctype html><meta charset=utf-8><style>:root{{color-scheme:{scheme}}}html,body{{height:100%;margin:0}}body{{display:flex;flex-direction:column;font:14px system-ui;background:{bg};color:{fg}}}header{{padding:24px 24px 12px}}h1{{font-size:20px;margin:0 0 12px}}iframe{{flex:1;width:100%;border:0;min-height:0}}</style>{header}<iframe sandbox=\"allow-same-origin allow-popups\" srcdoc=\"{escaped}\"></iframe>").into_bytes()
+    format!("<!doctype html><meta charset=utf-8><style>:root{{color-scheme:{scheme}}}html,body{{height:100%;margin:0}}body{{display:flex;flex-direction:column;font:14px system-ui;background:{bg};color:{fg}}}header{{padding:24px 24px 12px}}h1{{font-size:20px;margin:0 0 12px}}iframe{{flex:1;width:100%;border:0;min-height:0}}</style>{header}<iframe sandbox=\"allow-same-origin\" srcdoc=\"{escaped}\"></iframe>").into_bytes()
 }
 
 #[derive(Clone)]
@@ -1668,29 +1648,45 @@ unsafe fn configure(
         Ok(())
     }));
     view.add_NewWindowRequested(&new_window, &mut token)?;
-    if let Ok(view18) = view.cast::<ICoreWebView2_18>() {
-        let external_state = state.clone();
-        let external = LaunchingExternalUriSchemeEventHandler::create(Box::new(move |_, args| {
-            if let Some(args) = args {
-                unsafe {
-                    args.SetCancel(true)?;
-                }
-                let mut initiated = windows::core::BOOL::default();
-                let mut uri = windows::core::PWSTR::null();
-                unsafe {
-                    args.IsUserInitiated(&mut initiated)?;
-                    args.Uri(&mut uri)?;
-                }
-                let url = webview2_com::take_pwstr(uri);
-                if initiated.as_bool() && allowed_external_url(&url) {
-                    if let Some(state) = external_state.upgrade() {
-                        record_external_link(&mut state.borrow_mut(), &url);
+    match view.cast::<ICoreWebView2_18>() {
+        Ok(view18) => {
+            let external_state = state.clone();
+            let external =
+                LaunchingExternalUriSchemeEventHandler::create(Box::new(move |_, args| {
+                    if let Some(args) = args {
+                        unsafe {
+                            args.SetCancel(true)?;
+                        }
+                        let mut initiated = windows::core::BOOL::default();
+                        let mut uri = windows::core::PWSTR::null();
+                        unsafe {
+                            args.IsUserInitiated(&mut initiated)?;
+                            args.Uri(&mut uri)?;
+                        }
+                        let url = webview2_com::take_pwstr(uri);
+                        if initiated.as_bool() && allowed_external_url(&url) {
+                            if let Some(state) = external_state.upgrade() {
+                                record_external_link(&mut state.borrow_mut(), &url);
+                            }
+                        }
                     }
-                }
+                    Ok(())
+                }));
+            if let Err(err) = view18.add_LaunchingExternalUriScheme(&external, &mut token) {
+                crate::app_log::log(
+                    "WARN",
+                    "webview",
+                    &format!("注册 LaunchingExternalUriScheme 事件失败: {err}"),
+                );
             }
-            Ok(())
-        }));
-        let _ = view18.add_LaunchingExternalUriScheme(&external, &mut token);
+        }
+        Err(err) => {
+            crate::app_log::log(
+                "WARN",
+                "webview",
+                &format!("获取 ICoreWebView2_18 接口失败，外部协议拦截未启用: {err}"),
+            );
+        }
     }
     let env = env.clone();
     let resource = WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
@@ -2385,7 +2381,7 @@ mod tests {
             light,
         ))
         .unwrap();
-        assert!(document.contains("<iframe sandbox=\"allow-same-origin allow-popups\" srcdoc=\""));
+        assert!(document.contains("<iframe sandbox=\"allow-same-origin\" srcdoc=\""));
         assert!(document.contains("&lt;style&gt;p{color:red}&lt;/style&gt;"));
         assert!(document.contains("title=&quot;x&quot;"));
         assert!(document.contains("&lt;subject&gt;"));
@@ -2415,7 +2411,8 @@ mod tests {
         )).unwrap();
         assert!(dark.contains("color-scheme:dark;zoom:150%"));
         assert!(dark.contains(":where(body){background-color:#202124;color:#e8eaed}"));
-        assert!(dark.contains("&lt;!doctype html&gt;&lt;html&gt;&lt;head&gt;&lt;style&gt;"));
+        assert!(dark.contains("&lt;!doctype html&gt;&lt;style&gt;"));
+        assert!(dark.contains("&lt;html&gt;&lt;head&gt;&lt;style&gt;p{color:"));
         let clamped = String::from_utf8(build_body_document(
             "<p>x</p>",
             DocumentAppearance {
@@ -2652,5 +2649,24 @@ mod tests {
         assert!(res.is_ok());
         assert!(rc.borrow().document.is_empty());
         assert_eq!(host.load_status(), (3, BodyView::Native));
+    }
+
+    #[test]
+    fn make_document_ignores_commented_head_and_injects_style_at_top() {
+        let (background, foreground) = crate::theme::reader_body_colors(false);
+        let light = DocumentAppearance {
+            dark: false,
+            zoom_percent: 100,
+            background,
+            foreground,
+        };
+        let doc = String::from_utf8(build_body_document(
+            "<!-- <head> --><p>Body <!-- <head> --></p>",
+            light,
+        ))
+        .unwrap();
+        let style_pos = doc.find("&lt;style&gt;:root{color-scheme:light").unwrap();
+        let body_pos = doc.find("&lt;p&gt;Body").unwrap();
+        assert!(style_pos < body_pos);
     }
 }

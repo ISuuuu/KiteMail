@@ -82,10 +82,19 @@ pub(crate) fn should_render_action_buttons(
     !actions.is_empty()
 }
 
-/// 转义 toast XML 文本节点 / 属性中的五个 XML 特殊字符。
+/// 过滤 XML 1.0 非法控制字符（保留 `\t`、`0x0A` `\n`、`0x0D` `\r` 与合法 Unicode 标量）。
+fn is_valid_xml_char(ch: char) -> bool {
+    let code = ch as u32;
+    !matches!(code, 0x00..=0x08 | 0x0B | 0x0C | 0x0E..=0x1F | 0xFFFE | 0xFFFF)
+}
+
+/// 转义 toast XML 文本节点 / 属性中的五个 XML 特殊字符，并剔除 XML 1.0 非法控制字符。
 pub(crate) fn escape_xml(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
+        if !is_valid_xml_char(ch) {
+            continue;
+        }
         match ch {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
@@ -198,12 +207,100 @@ pub(crate) fn build_toast_xml(
 #[cfg(target_os = "windows")]
 pub(crate) const AUMID: &str = "KiteMail.KiteMail";
 
+/// Toast 临时故障退避与自愈状态机（与 WinRT API 解耦，便于单测验证）。
+#[derive(Debug, Default)]
+pub(crate) struct ToastHealth {
+    consecutive_failures: u32,
+    retry_after: Option<std::time::Instant>,
+}
+
+impl ToastHealth {
+    pub(crate) fn should_attempt(&self, now: std::time::Instant) -> bool {
+        self.retry_after.is_none_or(|until| now >= until)
+    }
+
+    pub(crate) fn on_failure(&mut self, now: std::time::Instant) -> (u32, std::time::Duration) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let secs = match self.consecutive_failures {
+            1 => 30,
+            2 => 120,
+            _ => 600,
+        };
+        let cooldown = std::time::Duration::from_secs(secs);
+        self.retry_after = Some(now + cooldown);
+        (self.consecutive_failures, cooldown)
+    }
+
+    pub(crate) fn on_success(&mut self) {
+        self.consecutive_failures = 0;
+        self.retry_after = None;
+    }
+}
+
+/// 启动期向 HKCU 注册未打包 Win32 应用的 AUMID，并绑定当前进程显式 AUMID。
+#[cfg(target_os = "windows")]
+pub(crate) fn register_aumid() {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+
+    let subkey = format!(r"Software\Classes\AppUserModelId\{AUMID}");
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    match hkcu.create_subkey(&subkey) {
+        Ok((key, _)) => {
+            if let Err(err) = key.set_value("DisplayName", &"KiteMail") {
+                crate::app_log::log(
+                    "WARN",
+                    "sysnotify",
+                    &format!("写入 AUMID DisplayName 失败: {err}"),
+                );
+            }
+            if !crate::APP_ICON_PNG.is_empty() {
+                let data_dir = kitemail_mail_core::config::data_dir();
+                let icon_path = data_dir.join("toast-icon.png");
+                let needs_write = std::fs::metadata(&icon_path)
+                    .map(|m| m.len() != crate::APP_ICON_PNG.len() as u64)
+                    .unwrap_or(true);
+                if needs_write {
+                    let _ = std::fs::create_dir_all(&data_dir);
+                    let _ = std::fs::write(&icon_path, crate::APP_ICON_PNG);
+                }
+                if icon_path.is_file() {
+                    let _ = key.set_value("IconUri", &icon_path.to_string_lossy().as_ref());
+                }
+            }
+        }
+        Err(err) => {
+            crate::app_log::log(
+                "WARN",
+                "sysnotify",
+                &format!("创建 HKCU AUMID 注册表键失败: {err}"),
+            );
+        }
+    }
+
+    if let Err(err) = unsafe {
+        windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(
+            &windows::core::HSTRING::from(AUMID),
+        )
+    } {
+        crate::app_log::log(
+            "WARN",
+            "sysnotify",
+            &format!("SetCurrentProcessExplicitAppUserModelID 调用失败: {err}"),
+        );
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+#[allow(dead_code)]
+pub(crate) fn register_aumid() {}
+
 #[cfg(target_os = "windows")]
 mod win {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::Sender;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
 
     use windows::core::{IInspectable, Interface, Ref};
     use windows::Data::Xml::Dom::XmlDocument;
@@ -213,21 +310,23 @@ mod win {
         ToastNotifier,
     };
 
-    use crate::tray::TrayCommand;
+    use crate::tray::{BalloonFallback, Notice, TrayCommand};
 
     /// WinRT 系统通知管理器：持有 `ToastNotifier`，按单封邮件渲染动作按钮，
     /// 激活事件经 `TrayCommand::NotificationAction` 送回 GPUI 主循环。
-    /// 任何一步失败都返回 `false`，由调用方回退 `Shell_NotifyIconW` 气泡。
+    /// 任何一步失败都返回 `false`（或在异步 `Failed` 回调中回传托盘气泡补发）。
+    #[derive(Clone)]
     pub(crate) struct ToastManager {
         notifier: ToastNotifier,
         tx: Sender<TrayCommand>,
-        /// 系统 `Failed` 事件后置位，后续通知直接走气泡回退。
-        degraded: Arc<AtomicBool>,
+        fallback: BalloonFallback,
+        /// 临时故障退避与降级状态：连续失败后短暂冷却，冷却期满可自动恢复重试。
+        health: Arc<Mutex<ToastHealth>>,
     }
 
     impl ToastManager {
         /// 创建通知器（不注册系统级回调；`Activated` 逐条在 `show` 里先绑后发）。
-        pub(crate) fn new(tx: Sender<TrayCommand>) -> Option<Self> {
+        pub(crate) fn new(tx: Sender<TrayCommand>, fallback: BalloonFallback) -> Option<Self> {
             let notifier = ToastNotificationManager::CreateToastNotifierWithId(
                 &windows::core::HSTRING::from(AUMID),
             )
@@ -235,7 +334,8 @@ mod win {
             Some(Self {
                 notifier,
                 tx,
-                degraded: Arc::new(AtomicBool::new(false)),
+                fallback,
+                health: Arc::new(Mutex::new(ToastHealth::default())),
             })
         }
 
@@ -248,7 +348,13 @@ mod win {
             reference: &MailNotificationRef,
             silent: bool,
         ) -> bool {
-            if self.degraded.load(Ordering::Acquire) {
+            let now = Instant::now();
+            let should_try = self
+                .health
+                .lock()
+                .map(|h| h.should_attempt(now))
+                .unwrap_or(true);
+            if !should_try {
                 return false;
             }
             let xml = build_toast_xml(title, body, actions, reference, silent);
@@ -264,11 +370,14 @@ mod win {
                 Err(_) => return false,
             };
             let tx = self.tx.clone();
-            let degraded = Arc::clone(&self.degraded);
+            let health_ok = Arc::clone(&self.health);
             // 语义要求：注册（Show）之前先绑定激活事件；事件回调把动作参数
             // 解码后经现有托盘命令通道送回 GPUI 主循环。
             let activated = TypedEventHandler::<ToastNotification, IInspectable>::new(
                 move |_: Ref<'_, ToastNotification>, args: Ref<'_, IInspectable>| {
+                    if let Ok(mut h) = health_ok.lock() {
+                        h.on_success();
+                    }
                     let button_args = args
                         .ok()
                         .ok()
@@ -285,16 +394,58 @@ mod win {
             if toast.Activated(&activated).is_err() {
                 return false;
             }
+            let health_fail = Arc::clone(&self.health);
+            let fallback = self.fallback.clone();
+            let fallback_notice = Notice::plain(title, body, silent);
             let failed = TypedEventHandler::<ToastNotification, ToastFailedEventArgs>::new(
-                move |_: Ref<'_, ToastNotification>, _: Ref<'_, ToastFailedEventArgs>| {
-                    degraded.store(true, Ordering::Release);
+                move |_: Ref<'_, ToastNotification>, args: Ref<'_, ToastFailedEventArgs>| {
+                    let error_code = args
+                        .ok()
+                        .ok()
+                        .and_then(|event_args| event_args.ErrorCode().ok());
+                    let (failures, cooldown) = health_fail
+                        .lock()
+                        .map(|mut h| h.on_failure(Instant::now()))
+                        .unwrap_or((1, std::time::Duration::from_secs(30)));
+                    crate::app_log::log(
+                        "WARN",
+                        "sysnotify",
+                        &format!(
+                            "WinRT Toast 发送失败: error_code={error_code:?}, consecutive_failures={failures}, cooldown_secs={}，回退托盘气泡",
+                            cooldown.as_secs()
+                        ),
+                    );
+                    if failures >= 3 {
+                        crate::app_log::log(
+                            "WARN",
+                            "sysnotify",
+                            &format!(
+                                "WinRT Toast 连续失败 {failures} 次，已临时降级为托盘气泡通知（{} 秒后恢复探测）",
+                                cooldown.as_secs()
+                            ),
+                        );
+                    }
+                    fallback.send(fallback_notice.clone());
                     Ok(())
                 },
             );
             if toast.Failed(&failed).is_err() {
                 return false;
             }
-            self.notifier.Show(&toast).is_ok()
+            match self.notifier.Show(&toast) {
+                Ok(()) => true,
+                Err(err) => {
+                    if let Ok(mut h) = self.health.lock() {
+                        h.on_failure(Instant::now());
+                    }
+                    crate::app_log::log(
+                        "WARN",
+                        "sysnotify",
+                        &format!("ToastNotifier::Show 调用失败: {err}，回退托盘气泡"),
+                    );
+                    false
+                }
+            }
         }
     }
 }
@@ -404,5 +555,42 @@ mod tests {
         let xml = build_toast_xml("t", "b", &[], &r, false);
         assert!(!xml.contains("<actions>"));
         assert!(!xml.contains("<audio"));
+    }
+
+    #[test]
+    fn escape_xml_strips_illegal_xml10_control_chars_and_preserves_whitespace() {
+        let dirty = "Hello\x00\x08\x0B\x0C\x0E\x1F\u{FFFE}\u{FFFF}\t\n\rWorld & <tag>";
+        let clean = escape_xml(dirty);
+        assert_eq!(clean, "Hello\t\n\rWorld &amp; &lt;tag&gt;");
+    }
+
+    #[test]
+    fn toast_health_backs_off_on_failures_and_heals_after_cooldown_or_success() {
+        use std::time::{Duration, Instant};
+
+        let mut health = ToastHealth::default();
+        let t0 = Instant::now();
+        assert!(health.should_attempt(t0));
+
+        let (f1, d1) = health.on_failure(t0);
+        assert_eq!(f1, 1);
+        assert_eq!(d1, Duration::from_secs(30));
+        assert!(!health.should_attempt(t0 + Duration::from_secs(10)));
+        assert!(health.should_attempt(t0 + Duration::from_secs(30)));
+
+        let t1 = t0 + Duration::from_secs(30);
+        let (f2, d2) = health.on_failure(t1);
+        assert_eq!(f2, 2);
+        assert_eq!(d2, Duration::from_secs(120));
+
+        let t2 = t1 + Duration::from_secs(120);
+        let (f3, d3) = health.on_failure(t2);
+        assert_eq!(f3, 3);
+        assert_eq!(d3, Duration::from_secs(600));
+        assert!(!health.should_attempt(t2 + Duration::from_secs(599)));
+        assert!(health.should_attempt(t2 + Duration::from_secs(600)));
+
+        health.on_success();
+        assert!(health.should_attempt(t2));
     }
 }
