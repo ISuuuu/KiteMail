@@ -22,8 +22,6 @@ use crate::theme;
 
 pub(crate) struct ComposeWindow {
     app: Entity<HylkiApp>,
-    /// 首次渲染后把焦点交给正文，避免每帧抢占（对齐原版 `FocusInitial`）。
-    focused_once: bool,
     last_rem_scale: u32,
 }
 
@@ -77,7 +75,6 @@ impl ComposeWindow {
 
         Self {
             app,
-            focused_once: false,
             last_rem_scale: initial_scale,
         }
     }
@@ -93,14 +90,9 @@ impl Render for ComposeWindow {
         }
         let p = theme::current(cx);
         let app = self.app.clone();
-        let focus_body = !self.focused_once;
-        self.focused_once = true;
         // 直接借用主应用实体的写信状态渲染；标题栏画在本窗口里，
         // 因此窗口控制按钮由它承载（`pane_top = true`）。
         let (pane, toasts_overlay) = app.update(cx, |app, cx| {
-            if focus_body {
-                app.compose_body.focus_handle(cx).focus(window, cx);
-            }
             let pane = app.render_compose_pane(window, cx, true, true);
             let overlay = app.render_compose_window_toasts(window, cx);
             (pane, overlay)

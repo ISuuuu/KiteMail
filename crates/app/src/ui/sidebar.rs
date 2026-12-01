@@ -2010,7 +2010,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
         .collect();
 
     // 菜单按钮的弹出菜单（账号管理 / 切换亮暗主题 / 偏好设置 / 命令面板 / 退出）。
-    let menu_button = main_menu_button(app, cx);
+    let menu_button = main_menu_button(app, "sb", cx);
 
     v_flex()
         .w(px(app.sidebar_width))
@@ -2640,11 +2640,22 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
         .into_any_element()
 }
 
+fn main_menu_button_ids(id_prefix: &str) -> (String, String) {
+    (
+        format!("{id_prefix}-menu-popover"),
+        format!("{id_prefix}-menu"),
+    )
+}
+
 /// 主菜单按钮（宽栏顶栏与窄轨共用）。弹层移植 Tauri + Vue 分支的整块主菜单
 /// （docs/gpui-linux-settings-parity-audit.md 第 22 项）：紧凑圆角面板、动作与
 /// 快捷键分列，阅读布局「右侧 / 下方 / 关闭」与主题「跟随系统 / 浅色 / 深色」
 /// 三段式控件 + 双列配色色块；分区与 Tauri 版 `FolderSidebar.vue` 对齐。
-fn main_menu_button(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> impl IntoElement {
+fn main_menu_button(
+    app: &HylkiApp,
+    id_prefix: &'static str,
+    cx: &mut Context<HylkiApp>,
+) -> impl IntoElement {
     let p = theme::current(cx);
     let demo_mode = app.demo_mode;
     let show_accounts = app.show_accounts;
@@ -2656,11 +2667,12 @@ fn main_menu_button(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> impl IntoElem
     let dark = app.dark_mode;
     let entity = cx.entity();
     let entity_for_open = entity.clone();
-    Popover::new("sb-menu-popover")
+    let (popover_id, button_id) = main_menu_button_ids(id_prefix);
+    Popover::new(SharedString::from(popover_id))
         .anchor(Anchor::TopLeft)
         .open(app.main_menu_open)
         .trigger(
-            Button::new("sb-menu")
+            Button::new(SharedString::from(button_id))
                 .ghost()
                 .compact()
                 .icon(IconName::Menu),
@@ -3076,7 +3088,7 @@ pub(crate) fn render_collapsed(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gp
                 .items_center()
                 .justify_center()
                 .gap_0p5()
-                .child(main_menu_button(app, cx)),
+                .child(main_menu_button(app, "rail", cx)),
         )
         // 写邮件图标按钮（触发现有 NewCompose 写信动作）。
         .child(
@@ -3225,7 +3237,14 @@ pub(crate) fn render_collapsed(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gp
                                 } else {
                                     this.sidebar_hidden = false;
                                 }
-                                this.collapsed_accounts.remove(&acc_id);
+                                // 专注模式下仅切换本次专注的临时展开态，不改动持久 collapsed_accounts。
+                                if this.focus_mode {
+                                    if !this.focus_account_expanded(acc_id) {
+                                        this.toggle_focus_account_expanded(acc_id);
+                                    }
+                                } else {
+                                    this.collapsed_accounts.remove(&acc_id);
+                                }
                                 cx.notify();
                             }))
                             .child(avatar::account_circle_with_badge(
@@ -3580,5 +3599,17 @@ mod tests {
         let graph_spec = account_context_menu_spec(&imap_acc, &folders, &[], &[], true);
         assert!(graph_spec.is_graph);
         assert!(graph_spec.demo_mode);
+    }
+
+    #[test]
+    fn main_menu_button_ids_distinguish_sidebar_and_rail() {
+        let (sb_pop, sb_btn) = main_menu_button_ids("sb");
+        let (rail_pop, rail_btn) = main_menu_button_ids("rail");
+        assert_eq!(sb_pop, "sb-menu-popover");
+        assert_eq!(sb_btn, "sb-menu");
+        assert_eq!(rail_pop, "rail-menu-popover");
+        assert_eq!(rail_btn, "rail-menu");
+        assert_ne!(sb_pop, rail_pop);
+        assert_ne!(sb_btn, rail_btn);
     }
 }

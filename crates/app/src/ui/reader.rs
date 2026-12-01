@@ -319,7 +319,7 @@ fn build_card_more_menu(
 }
 
 #[cfg(windows)]
-fn render_webview_snapshot(
+pub(crate) fn render_webview_snapshot(
     snapshot: crate::webview_host::PopupSnapshot,
     scale_factor: f32,
     height_px: Option<f32>,
@@ -1965,10 +1965,6 @@ pub(crate) fn render_with_pane_top(
     // 同一个渲染条件。配置之外的固定工具（复制正文、新窗口）也参与折叠。
     let layout = app.prefs.reader_toolbar();
     let extra_actions = 2;
-    let folded = app.prefs.reader_toolbar_fold_right
-        || (app.focus_mode && app.prefs.focus_fold_toolbar)
-        || app.reader_pane_width(window) < reader_toolbar::fold_threshold(&layout, extra_actions);
-    let tb_plan = reader_toolbar::plan(&layout, folded);
     let move_account_id = detail.account_id;
     let move_message_id = detail.id;
     let current_folder_path = detail.folder_path.clone();
@@ -1990,6 +1986,11 @@ pub(crate) fn render_with_pane_top(
         has_tags: !app.available_tags.is_empty(),
         has_folders: !account_folders.is_empty(),
     };
+    let folded = app.prefs.reader_toolbar_fold_right
+        || (app.focus_mode && app.prefs.focus_fold_toolbar)
+        || app.reader_pane_width(window)
+            < reader_toolbar::fold_threshold(&layout, &tb_context, extra_actions);
+    let tb_plan = reader_toolbar::plan(&layout, folded);
     let tb_press: reader_toolbar::ToolbarPress = {
         let entity = cx.entity();
         Rc::new(move |item, window, cx| {
@@ -2138,6 +2139,7 @@ pub(crate) fn render_with_pane_top(
                             let fold_plan = tb_plan.clone();
                             let fold_context = tb_context;
                             let fold_press = tb_press.clone();
+                            let fold_menu = tb_menu.clone();
                             let e_copy = entity_for_overflow.clone();
                             let e_pop = entity_for_overflow.clone();
                             el.child(
@@ -2146,12 +2148,15 @@ pub(crate) fn render_with_pane_top(
                                     .compact()
                                     .icon(IconName::Ellipsis)
                                     .tooltip("更多邮件操作")
-                                    .dropdown_menu(move |menu, _, _| {
+                                    .dropdown_menu(move |menu, window, cx| {
                                         let menu = reader_toolbar::append_overflow(
                                             menu,
                                             &fold_plan,
                                             &fold_context,
                                             &fold_press,
+                                            Some(&fold_menu),
+                                            window,
+                                            cx,
                                         );
                                         let e_copy = e_copy.clone();
                                         let e_pop = e_pop.clone();

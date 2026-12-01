@@ -79,7 +79,7 @@ pub(crate) fn annotation(app: &HylkiApp) -> String {
 pub(crate) fn render_reader_section(
     app: &mut HylkiApp,
     msg_id: u32,
-    body_text: &str,
+    _body_text: &str,
     p: &HylkiPalette,
     cx: &mut Context<HylkiApp>,
 ) -> Option<AnyElement> {
@@ -91,91 +91,83 @@ pub(crate) fn render_reader_section(
         return Some(entry_row(msg_id, p, cx));
     };
     let label = annotation(app);
-    let original = translate_main_body(body_text);
-    let card =
-        match &state.run {
-            TranslateRunState::Loading => banner_row(
-                &label,
-                "正在翻译整段正文（不含历史引用）…",
-                p,
-                Some(dismiss_button(msg_id, cx)),
-            ),
-            TranslateRunState::Failed(err) => banner_row(
-                &label,
-                &format!("翻译失败：{err}"),
-                p,
-                Some(
-                    h_flex()
-                        .gap_1p5()
-                        .child(
-                            Button::new(("reader-translate-retry", msg_id))
-                                .outline()
-                                .compact()
-                                .label("重试")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let body = this
-                                        .selected_message
-                                        .as_ref()
-                                        .map(|m| m.body_text.clone())
-                                        .unwrap_or_default();
-                                    this.request_reader_translation(msg_id, &body, cx);
-                                })),
-                        )
-                        .child(dismiss_button(msg_id, cx)),
-                )
-                .map(IntoElement::into_any_element),
-            ),
-            TranslateRunState::Done(text) => v_flex()
-                .w_full()
-                .gap_2()
-                .child(
-                    h_flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.accent)
-                                .child(SharedString::from(format!(
-                                    "译文（{label}，已翻译整段正文，不含历史引用）"
-                                ))),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_1p5()
-                                .child(
-                                    Button::new(("reader-translate-toggle", msg_id))
-                                        .outline()
-                                        .compact()
-                                        .label(if state.show_translation {
-                                            "显示原文"
-                                        } else {
-                                            "显示译文"
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.toggle_reader_translation_visibility(cx);
-                                        })),
-                                )
-                                .child(dismiss_button(msg_id, cx)),
-                        ),
-                )
-                .when(state.show_translation, |el| {
-                    el.child(div().text_size(px(14.0)).child(TextView::html(
-                        SharedString::from(format!("reader-translation-{msg_id}")),
-                        kitemail_mail_core::imap_client::plain_text_to_html(text),
-                    )))
-                })
-                .when(!state.show_translation, |el| {
-                    el.child(div().text_size(px(14.0)).text_color(p.text_muted).child(
-                        TextView::html(
-                            SharedString::from(format!("reader-original-{msg_id}")),
-                            kitemail_mail_core::imap_client::plain_text_to_html(&original),
-                        ),
-                    ))
-                }),
-        };
+    let card = match &state.run {
+        TranslateRunState::Loading => banner_row(
+            &label,
+            "正在翻译整段正文（不含历史引用）…",
+            p,
+            Some(dismiss_button(msg_id, cx)),
+        ),
+        TranslateRunState::Failed(err) => banner_row(
+            &label,
+            &format!("翻译失败：{err}"),
+            p,
+            Some(
+                h_flex()
+                    .gap_1p5()
+                    .child(
+                        Button::new(("reader-translate-retry", msg_id))
+                            .outline()
+                            .compact()
+                            .label("重试")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let body = this
+                                    .selected_message
+                                    .as_ref()
+                                    .map(|d| body_text_for_message(d, msg_id))
+                                    .unwrap_or_default();
+                                this.request_reader_translation(msg_id, &body, cx);
+                            })),
+                    )
+                    .child(dismiss_button(msg_id, cx)),
+            )
+            .map(IntoElement::into_any_element),
+        ),
+        TranslateRunState::Done(text) => v_flex()
+            .w_full()
+            .gap_2()
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.accent)
+                            .child(SharedString::from(if state.show_translation {
+                                format!("译文（{label}，已翻译整段正文，不含历史引用）")
+                            } else {
+                                format!("译文已折叠（{label}，当前显示卡片原文）")
+                            })),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .child(
+                                Button::new(("reader-translate-toggle", msg_id))
+                                    .outline()
+                                    .compact()
+                                    .label(if state.show_translation {
+                                        "显示原文"
+                                    } else {
+                                        "显示译文"
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_reader_translation_visibility(cx);
+                                    })),
+                            )
+                            .child(dismiss_button(msg_id, cx)),
+                    ),
+            )
+            .when(state.show_translation, |el| {
+                el.child(div().text_size(px(14.0)).child(TextView::html(
+                    SharedString::from(format!("reader-translation-{msg_id}")),
+                    kitemail_mail_core::imap_client::plain_text_to_html(text),
+                )))
+            }),
+    };
     Some(
         v_flex()
             .w_full()
@@ -205,12 +197,27 @@ fn entry_row(msg_id: u32, _p: &HylkiPalette, cx: &mut Context<HylkiApp>) -> AnyE
                     let body = this
                         .selected_message
                         .as_ref()
-                        .map(|m| m.body_text.clone())
+                        .map(|d| body_text_for_message(d, msg_id))
                         .unwrap_or_default();
                     this.request_reader_translation(msg_id, &body, cx);
                 })),
         )
         .into_any_element()
+}
+
+/// 按卡片 `msg_id` 从当前选中的会话（`thread_messages` 或顶层 `detail`）提取对应正文，
+/// 避免多封会话卡片翻译时误用锚点邮件正文。
+pub(crate) fn body_text_for_message(
+    detail: &kitemail_mail_core::MessageDetail,
+    msg_id: u32,
+) -> String {
+    if let Some(tm) = detail.thread_messages.iter().find(|m| m.id == msg_id) {
+        return tm.body_text.clone();
+    }
+    if detail.id == msg_id {
+        return detail.body_text.clone();
+    }
+    String::new()
 }
 
 /// 简单状态行（加载中 / 失败）：标注 + 文本 + 可选动作。
@@ -247,4 +254,70 @@ fn dismiss_button(msg_id: u32, cx: &mut Context<HylkiApp>) -> AnyElement {
 /// 的内容；原生卡片暂无选中提取能力，退化为正文全文并注明）。
 pub(crate) fn translate_main_body(body_text: &str) -> String {
     kitemail_mail_core::mime::split_quoted_plain(body_text).main
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kitemail_mail_core::{MessageDetail, ThreadMessage};
+
+    fn dummy_thread_msg(id: u32, body: &str) -> ThreadMessage {
+        ThreadMessage {
+            id,
+            rfc_message_id: String::new(),
+            subject: String::new(),
+            sender: "a@b.com".into(),
+            recipients: String::new(),
+            cc: String::new(),
+            date_ts: 0,
+            date_display: String::new(),
+            body_text: body.into(),
+            body_html: None,
+            body_loaded: true,
+            unread: false,
+            flagged: false,
+            attachments: Vec::new(),
+            uid: id,
+            folder_path: "INBOX".into(),
+            receipt: None,
+            receipt_answer: None,
+        }
+    }
+
+    #[test]
+    fn body_text_for_message_selects_matching_thread_card() {
+        let detail = MessageDetail {
+            id: 10,
+            account_id: 1,
+            folder_id: 1,
+            folder_path: "INBOX".into(),
+            uid: 10,
+            rfc_message_id: String::new(),
+            sender: "a@b.com".into(),
+            recipients: String::new(),
+            cc: String::new(),
+            subject: "Subj".into(),
+            date_ts: 0,
+            date_display: String::new(),
+            body_text: "anchor body".into(),
+            body_html: None,
+            flagged: false,
+            attachments: Vec::new(),
+            thread_messages: vec![
+                dummy_thread_msg(10, "anchor body"),
+                dummy_thread_msg(20, "reply body"),
+            ],
+            unsubscribe_url: None,
+            unsubscribe_one_click: false,
+            auth_results: None,
+            receipt: None,
+            receipt_answer: None,
+            sender_check: None,
+            pgp_status: None,
+        };
+
+        assert_eq!(body_text_for_message(&detail, 20), "reply body");
+        assert_eq!(body_text_for_message(&detail, 10), "anchor body");
+        assert_eq!(body_text_for_message(&detail, 999), "");
+    }
 }

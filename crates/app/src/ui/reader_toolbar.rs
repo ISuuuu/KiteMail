@@ -9,7 +9,7 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenu};
 use gpui_kit::component::{Disableable, Selectable};
 use gpui_kit::prelude::FluentBuilder;
-use gpui_kit::{AnyElement, App, Context, IntoElement, SharedString, Window};
+use gpui_kit::{AnyElement, App, Context, IntoElement, SharedString, Styled, Window};
 use kitemail_mail_core::config::{ReaderToolbarLayout, ToolbarItem};
 
 /// 单个紧凑图标按钮（含间距）在顶栏里占的宽度估算。
@@ -49,9 +49,20 @@ pub(crate) fn plan(layout: &ReaderToolbarLayout, folded: bool) -> ReaderToolbarP
 }
 
 /// 平铺当前布局所需的阅读器窗格最小宽度。`extra` 是配置之外的固定工具按钮
-/// （复制正文、新窗口等）数量。
-pub(crate) fn fold_threshold(layout: &ReaderToolbarLayout, extra: usize) -> f32 {
-    let count = (layout.left.len() + layout.right.len() + extra) as f32;
+/// （复制正文、新窗口等）数量；跳过当前上下文下实际不渲染的项（如 `Snooze`、
+/// 缺标签时的 `Tags`、无文件夹或演示模式下的 `MoveTo`）。
+pub(crate) fn fold_threshold(
+    layout: &ReaderToolbarLayout,
+    context: &ToolbarContext,
+    extra: usize,
+) -> f32 {
+    let rendered = layout
+        .left
+        .iter()
+        .chain(layout.right.iter())
+        .filter(|item| item_spec(**item, context).is_some())
+        .count();
+    let count = (rendered + extra) as f32;
     BAR_CHROME + count * ITEM_PITCH
 }
 
@@ -236,7 +247,10 @@ pub(crate) fn render_items(items: &[ToolbarItem], r: &ToolbarRender) -> Vec<AnyE
             .icon(spec.icon)
             .tooltip(spec.label)
             .disabled(!spec.enabled)
-            .when(spec.selected, |b| b.selected(true));
+            .when(spec.selected, |b| b.selected(true))
+            .when(*item == ToolbarItem::Star && spec.selected, |b| {
+                b.text_color(crate::theme::star_gold())
+            });
         let element: AnyElement = match (spec.menu, r.menu.as_ref()) {
             (true, Some(builder)) => {
                 let builder = builder.clone();
@@ -264,23 +278,68 @@ pub(crate) fn render_items(items: &[ToolbarItem], r: &ToolbarRender) -> Vec<AnyE
     out
 }
 
+/// 溢出菜单单条目构建方式（供渲染与单测共用）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OverflowEntryKind {
+    Action,
+    Submenu,
+    Disabled,
+}
+
+/// 决定溢出菜单条目的分支：禁用态走置灰条目，启用的子菜单项且宿主提供构建器时走二级子菜单。
+pub(crate) fn overflow_entry_kind(
+    spec: &ToolbarItemSpec,
+    has_menu_builder: bool,
+) -> OverflowEntryKind {
+    if !spec.enabled {
+        OverflowEntryKind::Disabled
+    } else if spec.menu && has_menu_builder {
+        OverflowEntryKind::Submenu
+    } else {
+        OverflowEntryKind::Action
+    }
+}
+
 /// 把折叠后的右组按配置顺序追加到 ⋯ 菜单；隐藏项与不支持的项同样不出现。
+/// `Tags` / `MoveTo` 等 `spec.menu == true` 的项构建二级子菜单。
 pub(crate) fn append_overflow(
     menu: PopupMenu,
     plan: &ReaderToolbarPlan,
     context: &ToolbarContext,
     press: &ToolbarPress,
+    menu_builder: Option<&ToolbarMenuBuilder>,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
     let mut menu = menu;
     for item in &plan.overflow {
         let Some(spec) = item_spec(*item, context) else {
             continue;
         };
+        if overflow_entry_kind(&spec, menu_builder.is_some()) == OverflowEntryKind::Submenu {
+            if let Some(builder) = menu_builder {
+                let builder = builder.clone();
+                let it = *item;
+                menu = menu.submenu_with_icon(
+                    Some(gpui_kit::component::Icon::new(spec.icon)),
+                    spec.label,
+                    window,
+                    cx,
+                    move |sub, window, cx| builder(it, sub, window, cx),
+                );
+                continue;
+            }
+        }
         let press = press.clone();
         let it = *item;
+        let icon = if *item == ToolbarItem::Star && spec.selected {
+            gpui_kit::component::Icon::new(spec.icon).text_color(crate::theme::star_gold())
+        } else {
+            gpui_kit::component::Icon::new(spec.icon)
+        };
         menu = menu.item(
             gpui_kit::component::menu::PopupMenuItem::new(spec.label)
-                .icon(gpui_kit::component::Icon::new(spec.icon))
+                .icon(icon)
                 .disabled(!spec.enabled)
                 .on_click(move |_, window, cx| press(it, window, cx)),
         );
@@ -380,7 +439,13 @@ mod tests {
     #[test]
     fn fold_by_pane_width_keeps_group_order() {
         let layout = default_layout();
-        let needed = fold_threshold(&layout, 2);
+        let ctx = ToolbarContext {
+            has_message: true,
+            has_tags: true,
+            has_folders: true,
+            ..ToolbarContext::default()
+        };
+        let needed = fold_threshold(&layout, &ctx, 2);
         let wide = pane_width(1400.0, 240.0, 360.0, false);
         let narrow = pane_width(900.0, 240.0, 360.0, false);
         assert!(wide >= needed);
@@ -388,6 +453,84 @@ mod tests {
         assert_eq!(plan(&layout, narrow < needed).overflow, layout.right);
         // 阅读器在下方时列表与阅读器等宽，宽度只减左栏。
         assert_eq!(pane_width(900.0, 240.0, 360.0, true), 660.0);
+    }
+
+    /// 折叠阈值跳过实际不渲染的项（如 Snooze、无标签时的 Tags、演示模式下的 MoveTo）。
+    #[test]
+    fn fold_threshold_skips_unrendered_items() {
+        let layout = default_layout();
+        let full_ctx = ToolbarContext {
+            has_message: true,
+            has_tags: true,
+            has_folders: true,
+            demo_mode: false,
+            ..ToolbarContext::default()
+        };
+        let sparse_ctx = ToolbarContext {
+            has_message: true,
+            has_tags: false,
+            has_folders: false,
+            demo_mode: true,
+            ..ToolbarContext::default()
+        };
+        // 默认布局里含 Snooze，不渲染时也不应计入阈值宽度。
+        let full_rendered = layout
+            .left
+            .iter()
+            .chain(layout.right.iter())
+            .filter(|i| item_spec(**i, &full_ctx).is_some())
+            .count();
+        assert_eq!(
+            fold_threshold(&layout, &full_ctx, 2),
+            BAR_CHROME + (full_rendered + 2) as f32 * ITEM_PITCH
+        );
+        assert!(fold_threshold(&layout, &sparse_ctx, 2) < fold_threshold(&layout, &full_ctx, 2));
+    }
+
+    /// 溢出菜单对 `Tags` / `MoveTo`（`spec.menu == true`）走二级子菜单分支，其余走普通动作分支。
+    #[test]
+    fn overflow_entry_kind_routes_tags_and_move_to_submenu() {
+        let ctx = ToolbarContext {
+            has_message: true,
+            has_tags: true,
+            has_folders: true,
+            flagged: true,
+            ..ToolbarContext::default()
+        };
+        let tags_spec = item_spec(ToolbarItem::Tags, &ctx).unwrap();
+        let move_spec = item_spec(ToolbarItem::MoveTo, &ctx).unwrap();
+        let star_spec = item_spec(ToolbarItem::Star, &ctx).unwrap();
+        assert!(tags_spec.menu);
+        assert!(move_spec.menu);
+        assert!(star_spec.selected);
+        assert_eq!(
+            overflow_entry_kind(&tags_spec, true),
+            OverflowEntryKind::Submenu
+        );
+        assert_eq!(
+            overflow_entry_kind(&move_spec, true),
+            OverflowEntryKind::Submenu
+        );
+        assert_eq!(
+            overflow_entry_kind(&tags_spec, false),
+            OverflowEntryKind::Action
+        );
+        assert_eq!(
+            overflow_entry_kind(&star_spec, true),
+            OverflowEntryKind::Action
+        );
+
+        let idle_ctx = ToolbarContext {
+            has_message: false,
+            has_tags: true,
+            has_folders: true,
+            ..ToolbarContext::default()
+        };
+        let idle_tags = item_spec(ToolbarItem::Tags, &idle_ctx).unwrap();
+        assert_eq!(
+            overflow_entry_kind(&idle_tags, true),
+            OverflowEntryKind::Disabled
+        );
     }
 
     /// 不支持的项（Snooze）解析为空，宿主也不会为它生成按钮。

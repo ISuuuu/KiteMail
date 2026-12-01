@@ -12,7 +12,7 @@ use gpui_kit::component::input::{Input, InputState, Textarea};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::text::TextView;
-use gpui_kit::component::{h_flex, v_flex, Icon, Selectable, Sizable};
+use gpui_kit::component::{h_flex, v_flex, Disableable, Icon, Selectable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, px, Anchor, Context, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton,
@@ -218,6 +218,31 @@ fn cached_attachment_size_label(path: &str) -> String {
     label
 }
 
+fn cloud_prompt_size_cache() -> &'static std::sync::Mutex<Option<(Vec<String>, u64)>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(Vec<String>, u64)>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// 仅在待上传路径列表变更时计算一次总字节数，避免每帧 `render()` 同步调用 `std::fs::metadata`。
+fn cached_cloud_prompt_total_bytes(paths: &[String]) -> u64 {
+    if let Ok(guard) = cloud_prompt_size_cache().lock() {
+        if let Some((cached_paths, total)) = guard.as_ref() {
+            if cached_paths.as_slice() == paths {
+                return *total;
+            }
+        }
+    }
+    let total: u64 = paths
+        .iter()
+        .map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+        .sum();
+    if let Ok(mut guard) = cloud_prompt_size_cache().lock() {
+        *guard = Some((paths.to_vec(), total));
+    }
+    total
+}
+
 /// 附件芯片（圆角胶囊：📎 文件名 (大小) ×，点击移除）。
 fn attachment_chip(idx: usize, path: &str, cx: &mut Context<HylkiApp>) -> Button {
     let name = std::path::Path::new(path)
@@ -380,6 +405,7 @@ fn compose_from_control(
     let current_from = app.compose_from_addr.clone();
     let accent = p.accent;
     let ent_menu = entity.clone();
+    let ent_popup = entity;
     Button::new("compose-from-identity")
         .ghost()
         .compact()
@@ -417,6 +443,12 @@ fn compose_from_control(
                             .update(cx, |this, cx| this.begin_custom_compose_from(window, cx));
                     }),
             )
+        })
+        .on_open_change(move |open, _, cx| {
+            ent_popup.update(cx, |app, cx| {
+                app.set_reader_popup_open(*open);
+                cx.notify();
+            });
         })
         .into_any_element()
 }
@@ -457,6 +489,7 @@ fn compose_format_bar(
     let format_label = format!("正文格式：{}", current.label());
 
     let ent_menu = cx.entity();
+    let ent_fmt_popup = ent_menu.clone();
     let menu_button = Button::new("compose-format-menu")
         .ghost()
         .compact()
@@ -479,6 +512,12 @@ fn compose_format_bar(
                 );
             }
             menu
+        })
+        .on_open_change(move |open, _, cx| {
+            ent_fmt_popup.update(cx, |app, cx| {
+                app.set_reader_popup_open(*open);
+                cx.notify();
+            });
         });
 
     let toolbar: Vec<gpui_kit::AnyElement> = if current.has_format_toolbar() && !app.compose_preview
@@ -556,17 +595,20 @@ fn compose_format_bar(
                 // 审计第 19 项：写信端一键翻译（偏好开关打开且引擎接入时出现；
                 // 应用译文后此按钮变为「还原原文」用于撤销）。
                 .when(crate::ui::translate::composer_entry_enabled(app), |el| {
+                    let is_loading = app.compose_translation.as_ref().is_some_and(|t| {
+                        matches!(t.run, crate::ui::translate::TranslateRunState::Loading)
+                    });
+                    let is_applied = app.compose_translation.as_ref().is_some_and(|t| t.applied);
                     el.child(
                         Button::new("compose-translate-toggle")
                             .ghost()
                             .compact()
-                            .label(
-                                if app.compose_translation.as_ref().is_some_and(|t| t.applied) {
-                                    "还原原文"
-                                } else {
-                                    "翻译正文"
-                                },
-                            )
+                            .disabled(is_loading)
+                            .label(if is_applied {
+                                "还原原文"
+                            } else {
+                                "翻译正文"
+                            })
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if this.compose_translation.as_ref().is_some_and(|t| t.applied) {
                                     this.undo_compose_translation(window, cx);
@@ -603,6 +645,7 @@ fn compose_editor(app: &HylkiApp, cx: &Context<HylkiApp>) -> gpui_kit::AnyElemen
                 let (version, view_state) = host.load_status();
                 if view_state == crate::webview_host::BodyView::Html {
                     let visible = !app.compose_confirm_discard
+                        && !app.reader_popup_open
                         && (app.compose_detached || !app.reader_webview_yields_to_popup());
                     return gpui_kit::canvas(
                         move |bounds, window, cx| {
@@ -891,10 +934,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                 .map(|a| a.name.clone())
                 .unwrap_or_else(|| "云盘".to_string());
             let count = paths.len();
-            let total: u64 = paths
-                .iter()
-                .map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
-                .sum();
+            let total = cached_cloud_prompt_total_bytes(paths);
             let size_text = kitemail_mail_core::cloud_nextcloud::human_size(total);
             el.child(
                 h_flex()

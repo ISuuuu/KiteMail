@@ -281,6 +281,8 @@ pub(crate) struct SettingsWindow {
     pub(crate) pgp_feedback: Option<(bool, SharedString)>,
     /// OpenPGP 引擎探测结果（`Some((ok, 描述))`；点击「检测本机引擎」后更新）。
     pub(crate) pgp_engine_status: Option<(bool, SharedString)>,
+    /// OpenPGP 正在后台检测引擎或核对密钥环（防止重复触发）。
+    pub(crate) pgp_busy: bool,
     pub(crate) cloud_provider: String,
     pub(crate) cloud_name_input: Entity<InputState>,
     pub(crate) cloud_url_input: Entity<InputState>,
@@ -580,6 +582,7 @@ impl SettingsWindow {
             pgp_fp_input,
             pgp_feedback: None,
             pgp_engine_status: None,
+            pgp_busy: false,
             cloud_provider: "Nextcloud".to_string(),
             cloud_name_input,
             cloud_url_input,
@@ -703,15 +706,53 @@ impl SettingsWindow {
         .detach();
     }
 
+    /// 新建云账号时先把密码写入系统凭据管理器（与并发测试锁解耦，绝不丢弃密码），
+    /// 写入成功后再触发连接测试。
+    pub(crate) fn save_cloud_account_secret_and_test(
+        &mut self,
+        account: config::CloudStorageAccount,
+        password: String,
+        cx: &mut Context<Self>,
+    ) {
+        if account.provider != "Nextcloud" {
+            return;
+        }
+        let account_id = account.id;
+        let account_name = account.name.clone();
+        self.cloud_status.insert(
+            account_id,
+            (true, SharedString::from("正在保存凭据并测试连接…")),
+        );
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let save_res = cx
+                .background_executor()
+                .spawn(async move { secrets::save_cloud_secret(account_id, &password) })
+                .await;
+            let _ = this.update(cx, |this, cx| match save_res {
+                Ok(()) => {
+                    this.run_cloud_connection_test(account, cx);
+                }
+                Err(err) => {
+                    this.cloud_status
+                        .insert(account_id, (false, SharedString::from(err.clone())));
+                    this.cloud_feedback = Some((
+                        false,
+                        SharedString::from(format!("云盘「{account_name}」保存凭据失败：{err}")),
+                    ));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     /// 异步测试云账号连接：探测 Nextcloud OCS `cloud/user` 端点并回显中文结果。
     ///
-    /// `password` 为 `Some` 时先写入系统凭据管理器再测试（添加/补填场景）；
-    /// 为 `None` 时读取已保存的密码（列表重测场景）。失败时在页内与对应
-    /// 条目上回显失败原因，不动配置。
+    /// 从系统凭据管理器读取已保存密码；失败时在页内与对应条目上回显失败原因，不动配置。
     pub(crate) fn run_cloud_connection_test(
         &mut self,
         account: config::CloudStorageAccount,
-        password: Option<String>,
         cx: &mut Context<Self>,
     ) {
         if self.cloud_testing || account.provider != "Nextcloud" {
@@ -726,11 +767,8 @@ impl SettingsWindow {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let secret = match password {
-                        Some(pwd) => secrets::save_cloud_secret(account.id, &pwd).map(|_| pwd),
-                        None => secrets::load_cloud_secret(account.id)?
-                            .ok_or_else(|| "该云账号尚未配置密码（应用密码）".to_string()),
-                    }?;
+                    let secret = secrets::load_cloud_secret(account.id)?
+                        .ok_or_else(|| "该云账号尚未配置密码（应用密码）".to_string())?;
                     kitemail_mail_core::cloud_nextcloud::verify_nextcloud(
                         &account.server_url,
                         &account.username,
@@ -859,6 +897,7 @@ impl SettingsWindow {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.cs_busy = false;
+                let ok = result.is_ok();
                 this.cs_feedback = Some(match result {
                     Ok(msg) => (
                         true,
@@ -869,6 +908,18 @@ impl SettingsWindow {
                         SharedString::from(format!("通讯录「{source_name}」同步失败：{err}")),
                     ),
                 });
+                if ok {
+                    let _ = this.app.update(cx, |app, _| {
+                        if let Some(ref w) = app.worker {
+                            w.send(MailRequest::ListKnownContacts {
+                                query: String::new(),
+                                offset: 0,
+                                limit: 500,
+                                auto_collect: app.prefs.contacts_auto_collect_senders,
+                            });
+                        }
+                    });
+                }
                 cx.notify();
             });
         })
@@ -877,9 +928,9 @@ impl SettingsWindow {
 
     /// 审计第 19 项：保存翻译服务配置。
     ///
-    /// 服务地址写入 `preferences.toml`；API Key 按「引擎 + 服务端点」写入
-    /// Windows 凭据管理器（空输入视为清除），不落配置文件、不随备份导出。
-    /// 两项都真实成功才显示成功反馈。
+    /// 先校验服务端点 URL 合法性（`http`/`https`）；通过 `app.mutate_preferences`
+    /// 落盘并通知主应用；仅在密钥输入非空时写入 Windows 凭据管理器并清空输入框，
+    /// 留空不删除已有 API Key（显式清除请调用 `clear_translation_api_key`）。
     pub(crate) fn save_translation_config(&mut self, cx: &mut Context<Self>) {
         if self.trans_testing {
             return;
@@ -894,18 +945,33 @@ impl SettingsWindow {
             cx.notify();
             return;
         }
-        let url = self.trans_url_input.read(cx).value().trim().to_string();
+        let raw_url = self.trans_url_input.read(cx).value().trim().to_string();
+        let normalized_url = match validate_translation_endpoint_url(&raw_url) {
+            Ok(u) => u,
+            Err(err) => {
+                self.trans_feedback = Some((false, SharedString::from(err)));
+                cx.notify();
+                return;
+            }
+        };
         let key = self.trans_key_input.read(cx).value().trim().to_string();
-        // 服务地址与偏好一起落盘（与页内其他保存路径一致的同步写法）。
+        // 服务地址通过主应用统一入口落盘并通知主应用。
         let app = self.app.clone();
-        let url_saved = app.update(cx, |app, _| {
-            app.prefs.translation_api_url = url.clone();
-            kitemail_mail_core::config::save_preferences_in(
-                &kitemail_mail_core::config::data_dir(),
-                &app.prefs,
-            )
-            .map_err(|e| e.to_string())
+        let next_url = normalized_url.clone();
+        app.update(cx, |app, cx| {
+            app.mutate_preferences(cx, move |prefs| {
+                prefs.translation_api_url = next_url;
+            });
+            cx.notify();
         });
+        if key.is_empty() {
+            self.trans_feedback = Some((
+                true,
+                SharedString::from("已保存翻译服务地址（原有 API Key 保持不变）"),
+            ));
+            cx.notify();
+            return;
+        }
         self.trans_testing = true;
         self.trans_feedback = None;
         cx.notify();
@@ -913,15 +979,90 @@ impl SettingsWindow {
             let key_result = cx
                 .background_executor()
                 .spawn(async move {
-                    kitemail_mail_core::secrets::save_translation_api_key(&engine, &url, &key)
+                    kitemail_mail_core::secrets::save_translation_api_key(
+                        &engine,
+                        &normalized_url,
+                        &key,
+                    )
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.trans_testing = false;
-                this.trans_feedback = Some(match (url_saved, key_result) {
-                    (Ok(()), Ok(())) => (true, SharedString::from("已保存翻译服务地址与 API Key")),
-                    (Err(err), _) => (false, SharedString::from(format!("保存失败：{err}"))),
-                    (_, Err(err)) => (false, SharedString::from(format!("保存失败：{err}"))),
+                match key_result {
+                    Ok(()) => {
+                        let handle = this.window_handle;
+                        let key_input = this.trans_key_input.clone();
+                        let _ = handle.update(cx, |_, window, cx| {
+                            key_input.update(cx, |s, cx| s.set_value("", window, cx));
+                        });
+                        this.trans_feedback =
+                            Some((true, SharedString::from("已保存翻译服务地址与 API Key")));
+                    }
+                    Err(err) => {
+                        this.trans_feedback =
+                            Some((false, SharedString::from(format!("保存失败：{err}"))));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 显式清除当前服务地址在系统凭据管理器中保存的翻译 API Key。
+    pub(crate) fn clear_translation_api_key(&mut self, cx: &mut Context<Self>) {
+        if self.trans_testing {
+            return;
+        }
+        let (engine, saved_url) = {
+            let app = self.app.read(cx);
+            (
+                app.prefs.translation_engine.clone(),
+                app.prefs.translation_api_url.clone(),
+            )
+        };
+        if kitemail_mail_core::translate::EngineKind::from_config(&engine).is_none() {
+            self.trans_feedback = Some((
+                false,
+                SharedString::from("请先选择已接入的翻译引擎（LibreTranslate）"),
+            ));
+            cx.notify();
+            return;
+        }
+        let input_url = self.trans_url_input.read(cx).value().trim().to_string();
+        let candidate_url = if input_url.is_empty() {
+            saved_url
+        } else {
+            input_url
+        };
+        let endpoint = match validate_translation_endpoint_url(&candidate_url) {
+            Ok(u) => u,
+            Err(err) => {
+                self.trans_feedback = Some((false, SharedString::from(err)));
+                cx.notify();
+                return;
+            }
+        };
+        self.trans_testing = true;
+        self.trans_feedback = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    kitemail_mail_core::secrets::save_translation_api_key(&engine, &endpoint, "")
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.trans_testing = false;
+                let handle = this.window_handle;
+                let key_input = this.trans_key_input.clone();
+                let _ = handle.update(cx, |_, window, cx| {
+                    key_input.update(cx, |s, cx| s.set_value("", window, cx));
+                });
+                this.trans_feedback = Some(match res {
+                    Ok(()) => (true, SharedString::from("已清除当前服务地址对应的 API Key")),
+                    Err(err) => (false, SharedString::from(format!("清除失败：{err}"))),
                 });
                 cx.notify();
             });
@@ -3137,6 +3278,39 @@ impl Render for SettingsWindow {
     }
 }
 
+/// 校验并规范化翻译服务端点 URL（仅允许合法的 `http://` 或 `https://` 地址）。
+pub(crate) fn validate_translation_endpoint_url(raw: &str) -> Result<String, String> {
+    let normalized = kitemail_mail_core::translate::normalize_endpoint(raw);
+    if normalized.is_empty() {
+        return Err("请先填写翻译服务地址（如 http://127.0.0.1:5000）".to_string());
+    }
+    let lower = normalized.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+        .ok_or_else(|| "翻译服务地址必须以 http:// 或 https:// 开头".to_string())?;
+    if rest.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("翻译服务地址不能包含空白或控制字符".to_string());
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err("翻译服务地址格式无效，请检查主机名".to_string());
+    }
+    let host = if authority.starts_with('[') {
+        authority
+            .split(']')
+            .next()
+            .map(|s| s.trim_start_matches('['))
+            .unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() {
+        return Err("翻译服务地址缺少主机名".to_string());
+    }
+    Ok(normalized)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3161,5 +3335,22 @@ mod tests {
         assert_eq!(compute_sidebar_width(500.0), 180.0);
         assert!((compute_sidebar_width(920.0) - 248.4).abs() < 0.01);
         assert_eq!(compute_sidebar_width(1200.0), 250.0);
+    }
+
+    #[test]
+    fn validate_translation_endpoint_url_accepts_http_https_and_rejects_invalid() {
+        assert_eq!(
+            validate_translation_endpoint_url(" http://127.0.0.1:5000/translate/ ").unwrap(),
+            "http://127.0.0.1:5000"
+        );
+        assert_eq!(
+            validate_translation_endpoint_url("https://lt.example.com/").unwrap(),
+            "https://lt.example.com"
+        );
+        assert!(validate_translation_endpoint_url("").is_err());
+        assert!(validate_translation_endpoint_url("ftp://example.com").is_err());
+        assert!(validate_translation_endpoint_url("https://").is_err());
+        assert!(validate_translation_endpoint_url("http://user@example.com").is_err());
+        assert!(validate_translation_endpoint_url("http://bad host.com").is_err());
     }
 }
