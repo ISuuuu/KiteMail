@@ -93,54 +93,66 @@ pub fn headers_from_message(parsed: &mail_parser::Message) -> SenderHeaders {
     }
 }
 
-/// 可信接收服务的接收域：应用自身 / 已知收件服务商域名与账号收件域合并去重。
-///
-/// 只有 authserv-id 落在这些域内的 `Authentication-Results` 才参与
-/// `Pass` / `Fail` 判定；任意伪造的认证头不产生可信标记。
-pub fn trusted_receiver_domains(account_domains: &[String]) -> Vec<String> {
-    const KNOWN_RECEIVING_DOMAINS: &[&str] = &[
-        "gmail.com",
-        "googlemail.com",
-        "google.com",
+const PROVIDER_GROUPS: &[&[&str]] = &[
+    &["gmail.com", "googlemail.com", "google.com"],
+    &[
         "outlook.com",
         "hotmail.com",
         "live.com",
         "office365.com",
         "microsoft.com",
-        "qq.com",
-        "foxmail.com",
-        "163.com",
-        "126.com",
-        "sina.com",
-        "aliyun.com",
-        "icloud.com",
-        "me.com",
-        "apple.com",
-        "yahoo.com",
-        "proton.me",
-        "protonmail.com",
-        "fastmail.com",
-        "zoho.com",
-        "yandex.com",
-    ];
-    let mut out: Vec<String> = Vec::new();
-    for domain in account_domains
-        .iter()
-        .map(|d| d.trim().trim_end_matches('.').to_ascii_lowercase())
-        .chain(
-            KNOWN_RECEIVING_DOMAINS
-                .iter()
-                .map(|d| (*d).to_ascii_lowercase()),
-        )
-    {
-        if !domain.is_empty() && !out.iter().any(|o| *o == domain) {
-            out.push(domain);
+    ],
+    &["qq.com", "foxmail.com"],
+    &["163.com", "126.com"],
+    &["icloud.com", "me.com", "apple.com"],
+    &["proton.me", "protonmail.com"],
+    &["sina.com"],
+    &["aliyun.com"],
+    &["yahoo.com"],
+    &["fastmail.com"],
+    &["zoho.com"],
+    &["yandex.com"],
+];
+
+fn expand_provider_group(domain: &str, out: &mut Vec<String>) {
+    let norm = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    if norm.is_empty() {
+        return;
+    }
+    if !out.iter().any(|o| *o == norm) {
+        out.push(norm.clone());
+    }
+    for group in PROVIDER_GROUPS {
+        if group.iter().any(|p| norm == *p || same_site(&norm, p)) {
+            for &member in *group {
+                let m = member.to_ascii_lowercase();
+                if !out.iter().any(|o| *o == m) {
+                    out.push(m);
+                }
+            }
         }
+    }
+}
+
+/// 可信接收服务的接收域：仅围绕当前账号自己的收件域（及其所属已知服务商的收件域）去重展开，
+/// 不再无条件注入无关外部公共服务商。
+///
+/// 只有 authserv-id 落在这些域内的 `Authentication-Results` 才参与
+/// `Pass` / `Fail` 判定；任意伪造的认证头不产生可信标记。
+pub fn trusted_receiver_domains(account_domains: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in account_domains {
+        let domain = if raw.contains('@') {
+            domain_of(raw).unwrap_or_default()
+        } else {
+            raw.trim().trim_end_matches('.').to_ascii_lowercase()
+        };
+        expand_provider_group(&domain, &mut out);
     }
     out
 }
 
-/// 账号的全部收件服务域（主地址与别名的域名部分）。
+/// 账号的全部收件服务域（主地址、别名与 `imap_host` 域名；若属于已知服务商则附带该服务商自身收件域）。
 pub fn account_receiver_domains(account: &AccountConfig) -> Vec<String> {
     let mut out = Vec::new();
     for addr in std::iter::once(account.email.trim())
@@ -148,9 +160,13 @@ pub fn account_receiver_domains(account: &AccountConfig) -> Vec<String> {
         .filter(|a| !a.is_empty())
     {
         if let Some(domain) = domain_of(addr) {
-            if !out.iter().any(|o| *o == domain) {
-                out.push(domain);
-            }
+            expand_provider_group(&domain, &mut out);
+        }
+    }
+    let imap_host = account.imap_host.trim().trim_end_matches('.');
+    if !imap_host.is_empty() && imap_host.parse::<std::net::IpAddr>().is_err() {
+        if let Some(domain) = domain_of(&format!("x@{imap_host}")) {
+            expand_provider_group(&domain, &mut out);
         }
     }
     out
@@ -162,60 +178,133 @@ struct AuthResults {
     authserv: String,
     spf: Option<String>,
     dkim: Option<String>,
+    dkim_domain: Option<String>,
     dmarc: Option<String>,
 }
 
 impl AuthResults {
-    /// 可信来源下的最终结论。
-    fn verdict(&self) -> SenderTrust {
+    /// 可信来源下的最终结论：仅当 `dmarc=pass` 或对齐的 `dkim=pass` 时判 `Pass`；
+    /// `softfail` / `permerror` 绝不判 `Pass`；任何 `fail` 判 `Fail`。
+    fn verdict(&self, from_domain: &str) -> SenderTrust {
         let results = [
             self.spf.as_deref(),
             self.dkim.as_deref(),
             self.dmarc.as_deref(),
         ];
-        let failed = results.iter().any(|v| matches!(v, Some("fail")));
-        if failed {
+        if results.iter().any(|v| matches!(v, Some("fail"))) {
             return SenderTrust::Fail;
         }
-        let passed = results.iter().any(|v| matches!(v, Some("pass")));
-        if passed {
-            SenderTrust::Pass
-        } else {
-            SenderTrust::Unverified
+        if matches!(self.dmarc.as_deref(), Some("pass")) {
+            return SenderTrust::Pass;
         }
+        if matches!(self.dkim.as_deref(), Some("pass")) {
+            let dmarc_bad = matches!(self.dmarc.as_deref(), Some("softfail" | "permerror"));
+            let spf_bad = matches!(self.spf.as_deref(), Some("softfail" | "permerror"));
+            if !dmarc_bad && !spf_bad {
+                if let Some(dkim_d) = self.dkim_domain.as_deref() {
+                    if !from_domain.is_empty() && same_site(dkim_d, from_domain) {
+                        return SenderTrust::Pass;
+                    }
+                }
+            }
+        }
+        SenderTrust::Unverified
     }
 }
 
-/// 解析 `Authentication-Results` 头：首段为 authserv-id（可能带版本号），
-/// 其后各段为 `method=result` 序列。
+/// 剥离 RFC 8601 `Authentication-Results` 中的 `(...)` 注释（支持嵌套括号）。
+fn strip_auth_comments(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut depth = 0usize;
+    for ch in raw.chars() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                if depth > 0 {
+                    depth -= 1;
+                    out.push(' ');
+                }
+            }
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn is_valid_authserv_token(tok: &str) -> bool {
+    let t = tok.trim().trim_end_matches('.');
+    !t.is_empty()
+        && t.contains('.')
+        && t.is_ascii()
+        && t.split('.').all(|l| {
+            !l.is_empty()
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        && !t
+            .rsplit('.')
+            .next()
+            .is_some_and(|tld| tld.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// 解析 `Authentication-Results` 头：先剥离 `(...)` 注释，取首段第一个合法域名作为 `authserv-id`，
+/// 其后各段解析 `method=result` 与 `dkim` 的 `header.d` / `header.i` 对齐域。
 fn parse_auth_results(raw: &str) -> Option<AuthResults> {
-    let mut segments = raw.split(';');
+    let cleaned = strip_auth_comments(raw);
+    let mut segments = cleaned.split(';');
     let authserv_raw = segments.next()?.trim();
     if authserv_raw.is_empty() {
         return None;
     }
-    // authserv-id 可能带版本号（如 "example.com 1"）：取其中含点的段落作为域。
     let authserv = authserv_raw
         .split_whitespace()
-        .filter(|t| t.contains('.'))
-        .last()
-        .unwrap_or(authserv_raw)
+        .find(|t| is_valid_authserv_token(t))
+        .unwrap_or_else(|| {
+            authserv_raw
+                .split_whitespace()
+                .next()
+                .unwrap_or(authserv_raw)
+        })
         .trim_matches('.')
         .to_ascii_lowercase();
+    let rest_segments: Vec<&str> = segments.collect();
     let method = |name: &str| -> Option<String> {
-        segments.clone().find_map(|seg| {
+        rest_segments.iter().find_map(|seg| {
             seg.split_whitespace().find_map(|token| {
-                let token = token.split('(').next().unwrap_or(token);
                 let (key, value) = token.split_once('=')?;
                 key.eq_ignore_ascii_case(name)
                     .then(|| value.trim().trim_matches('.').to_ascii_lowercase())
             })
         })
     };
+    let dkim_domain = rest_segments.iter().find_map(|seg| {
+        let mut tokens = seg.split_whitespace();
+        let has_dkim_pass = tokens.clone().any(|tok| {
+            tok.split_once('=').is_some_and(|(k, v)| {
+                k.eq_ignore_ascii_case("dkim") && v.eq_ignore_ascii_case("pass")
+            })
+        });
+        if !has_dkim_pass {
+            return None;
+        }
+        tokens.find_map(|tok| {
+            let (k, v) = tok.split_once('=')?;
+            if k.eq_ignore_ascii_case("header.d") {
+                domain_of(&format!("x@{}", v.trim()))
+            } else if k.eq_ignore_ascii_case("header.i") {
+                domain_of(v.trim())
+            } else {
+                None
+            }
+        })
+    });
     Some(AuthResults {
         authserv,
         spf: method("spf"),
         dkim: method("dkim"),
+        dkim_domain,
         dmarc: method("dmarc"),
     })
 }
@@ -306,7 +395,7 @@ fn judge(ev: &Evidence, trusted_receivers: &[String]) -> SenderCheck {
     // 认证结论只采信可信接收服务的 authserv-id；伪造头不产生可信标记。
     if let Some(ar) = ev.auth_results.as_deref().and_then(parse_auth_results) {
         if is_trusted_authserv(&ar.authserv, trusted_receivers) {
-            match ar.verdict() {
+            match ar.verdict(&ev.from_domain) {
                 SenderTrust::Fail => escalate(
                     &mut trust,
                     &mut summary,
@@ -324,14 +413,20 @@ fn judge(ev: &Evidence, trusted_receivers: &[String]) -> SenderCheck {
         }
     }
 
-    if let Some(claimed) = domain_in_display_name(&ev.from_name) {
+    for claimed in domains_in_display_name(&ev.from_name) {
         if !ev.from_domain.is_empty() && !same_site(&claimed, &ev.from_domain) {
             let msg =
                 format!("仿冒风险：发件人显示名称声称来自 \"{claimed}\"，但实际发件域名为 {from}");
             findings.push(msg.clone());
-            lookalike_warning = Some(msg.clone());
+            lookalike_warning.get_or_insert_with(|| msg.clone());
             escalate(&mut trust, &mut summary, SenderTrust::Suspicious, &msg);
         }
+    }
+    if display_name_has_confusable_domain(&ev.from_name) {
+        let msg = format!("仿冒风险：发件人显示名称包含易混淆域名字符，实际发件域名为 {from}");
+        findings.push(msg.clone());
+        lookalike_warning.get_or_insert_with(|| msg.clone());
+        escalate(&mut trust, &mut summary, SenderTrust::Suspicious, &msg);
     }
 
     if ev.from_domain.contains("xn--") || is_homograph_suspect(&ev.from_domain) {
@@ -445,7 +540,10 @@ pub fn registrable(domain: &str) -> String {
     if n < 3 {
         return labels.join(".");
     }
-    let take = if labels[n - 1].len() <= 3 && TWO_PART.contains(&labels[n - 2]) {
+    let take = if labels[n - 1].len() == 2
+        && labels[n - 1].chars().all(|c| c.is_ascii_alphabetic())
+        && TWO_PART.contains(&labels[n - 2])
+    {
         3
     } else {
         2
@@ -453,32 +551,67 @@ pub fn registrable(domain: &str) -> String {
     labels[n - take..].join(".")
 }
 
-fn domain_in_display_name(name: &str) -> Option<String> {
-    let lower = name.to_ascii_lowercase();
-    if let Some(at) = lower.find('@') {
+fn normalize_confusable_punctuation(name: &str) -> String {
+    name.chars()
+        .map(|c| match c {
+            '\u{FF20}' => '@',
+            '\u{FF0E}' | '\u{3002}' => '.',
+            _ => c,
+        })
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+fn domains_in_display_name(name: &str) -> Vec<String> {
+    let lower = normalize_confusable_punctuation(name);
+    let mut out = Vec::new();
+    for (at, _) in lower.match_indices('@') {
         let rest = &lower[at + 1..];
         let end = rest
             .find(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '-'))
             .unwrap_or(rest.len());
         let domain = rest[..end].trim_end_matches('.');
-        if domain.contains('.') {
-            return Some(domain.to_string());
+        if domain.contains('.') && !out.iter().any(|d| d == domain) {
+            out.push(domain.to_string());
         }
     }
-    lower
-        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '-'))
-        .find(|word| {
-            let word = word.trim_end_matches('.');
-            match word.rsplit_once('.') {
-                Some((host, tld)) => {
-                    !host.is_empty()
-                        && (2..=24).contains(&tld.len())
-                        && tld.chars().all(|c| c.is_ascii_alphabetic())
-                }
-                None => false,
+    for word in lower.split(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '-')) {
+        let word = word.trim_end_matches('.');
+        if let Some((host, tld)) = word.rsplit_once('.') {
+            if !host.is_empty()
+                && (2..=24).contains(&tld.len())
+                && tld.chars().all(|c| c.is_ascii_alphabetic())
+                && !out.iter().any(|d| d == word)
+            {
+                out.push(word.to_string());
             }
-        })
-        .map(|w| w.trim_end_matches('.').to_string())
+        }
+    }
+    out
+}
+
+fn display_name_has_confusable_domain(name: &str) -> bool {
+    for raw_tok in name.split_whitespace() {
+        let tok =
+            raw_tok.trim_matches(|c: char| matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | ','));
+        if tok.is_ascii() {
+            continue;
+        }
+        // 包含非 ASCII 字符同时形似邮箱或域名（含 `@` / `＠` 或 `.` 后跟纯 ASCII TLD）。
+        let norm = normalize_confusable_punctuation(tok);
+        if norm.contains('@') {
+            return true;
+        }
+        if let Some((left, tld)) = norm.rsplit_once('.') {
+            if !left.is_empty()
+                && (2..=24).contains(&tld.len())
+                && tld.chars().all(|c| c.is_ascii_alphabetic())
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -617,8 +750,71 @@ mod tests {
     fn trusted_receiver_domains_merge_account_and_known_providers() {
         let merged = trusted_receiver_domains(&["Bob@Gmail.com".to_string()]);
         assert!(merged.iter().any(|d| d == "gmail.com"));
-        assert!(merged.iter().any(|d| d == "outlook.com"));
+        assert!(merged.iter().any(|d| d == "googlemail.com"));
+        assert!(!merged.iter().any(|d| d == "outlook.com"));
+        assert!(!merged.iter().any(|d| d == "qq.com"));
         assert_eq!(merged.iter().filter(|d| *d == "gmail.com").count(), 1);
+
+        let custom = trusted_receiver_domains(&["acme.corp".to_string()]);
+        assert_eq!(custom, vec!["acme.corp".to_string()]);
+    }
+
+    #[test]
+    fn account_receiver_domains_include_imap_host_and_only_matching_provider() {
+        let mut acc = AccountConfig::default();
+        acc.email = "alice@custom.example".into();
+        acc.imap_host = "imap.custom.example".into();
+        let domains = account_receiver_domains(&acc);
+        assert!(domains.contains(&"custom.example".to_string()));
+        assert!(domains.contains(&"imap.custom.example".to_string()));
+        assert!(!domains.contains(&"gmail.com".to_string()));
+        assert!(!domains.contains(&"outlook.com".to_string()));
+    }
+
+    #[test]
+    fn auth_results_strips_comments_picks_first_domain_and_checks_verdict() {
+        let forged_comment = concat!(
+            "Authentication-Results: evil.example (mx.example.com); dkim=pass header.d=other.example\r\n",
+            "From: Victim <v@example.com>\r\n\r\nhi\r\n"
+        );
+        let res = check_sender(forged_comment.as_bytes(), &trusted());
+        assert_eq!(res.trust, SenderTrust::Unverified);
+
+        // 仅 spf=pass 或 softfail/permerror 或无对齐第三方 dkim=pass 均不判 Pass。
+        for header in [
+            "Authentication-Results: mx.example.com; spf=pass\r\nFrom: A <a@example.com>\r\n\r\nhi\r\n",
+            "Authentication-Results: mx.example.com; spf=softfail\r\nFrom: A <a@example.com>\r\n\r\nhi\r\n",
+            "Authentication-Results: mx.example.com; dmarc=permerror\r\nFrom: A <a@example.com>\r\n\r\nhi\r\n",
+            "Authentication-Results: mx.example.com; dkim=pass header.d=thirdparty.example\r\nFrom: A <a@example.com>\r\n\r\nhi\r\n",
+        ] {
+            let check = check_sender(header.as_bytes(), &trusted());
+            assert_ne!(check.trust, SenderTrust::Pass, "不应判 Pass: {header}");
+        }
+
+        // 对齐的 dkim=pass 应判 Pass。
+        let aligned = "Authentication-Results: mx.example.com; dkim=pass header.d=example.com\r\nFrom: A <a@example.com>\r\n\r\nhi\r\n";
+        assert_eq!(
+            check_sender(aligned.as_bytes(), &trusted()).trust,
+            SenderTrust::Pass
+        );
+    }
+
+    #[test]
+    fn registrable_handles_three_letter_gtlds_and_display_name_multi_at_non_ascii() {
+        assert_eq!(registrable("mail.co.com"), "co.com");
+        assert_eq!(registrable("news.bbc.co.uk"), "bbc.co.uk");
+
+        let multi_at = "From: \"me@evil.com support@apple.com\" <phish@evil.com>\r\n\r\nhi\r\n";
+        assert_eq!(
+            check_sender(multi_at.as_bytes(), &[]).trust,
+            SenderTrust::Suspicious
+        );
+
+        let homograph_display = "From: \"p\u{0430}ypal.com\" <phish@evil.com>\r\n\r\nhi\r\n";
+        assert_eq!(
+            check_sender(homograph_display.as_bytes(), &[]).trust,
+            SenderTrust::Suspicious
+        );
     }
 
     #[test]

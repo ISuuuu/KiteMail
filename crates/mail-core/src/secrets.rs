@@ -133,9 +133,12 @@ fn write_entry(
         .map_err(|e| format!("{write_err_prefix}: {e}"))
 }
 
-fn delete_entry(service_name: &str, key: &str) {
-    if let Ok(entry) = keyring::Entry::new(service_name, key) {
-        let _ = entry.delete_credential();
+fn delete_entry(service_name: &str, key: &str) -> Result<(), String> {
+    let entry =
+        keyring::Entry::new(service_name, key).map_err(|e| format!("初始化凭据项失败: {e}"))?;
+    match entry.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(e) => Err(format!("删除凭据失败: {e}")),
     }
 }
 
@@ -173,7 +176,7 @@ pub fn save_account_secrets_for(
                     "保存 SMTP 授权码失败",
                 )?;
             }
-            _ => delete_entry(&service_name, &smtp_key),
+            _ => delete_entry(&service_name, &smtp_key)?,
         }
         Ok(())
     })
@@ -541,7 +544,7 @@ pub fn delete_account_secrets_selective(
     let service_name = current_service_name();
     run_on_keyring_thread(move || {
         for key in &keys {
-            delete_entry(&service_name, key);
+            delete_entry(&service_name, key)?;
         }
         Ok(())
     })
@@ -687,6 +690,80 @@ fn cloud_entry_name(cloud_account_id: u32) -> String {
     format!("cloud-{cloud_account_id}-password")
 }
 
+fn cloud_bound_entry_name(cloud_account_id: u32) -> String {
+    format!("cloud-{cloud_account_id}-bound-v1")
+}
+
+fn normalize_service_url_for_binding(server_url: &str) -> String {
+    let trimmed = server_url.trim().trim_end_matches('/');
+    if let Ok(parsed) = url::Url::parse(trimmed) {
+        let scheme = parsed.scheme().to_ascii_lowercase();
+        let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+        let port = parsed
+            .port_or_known_default()
+            .map(|p| format!(":{p}"))
+            .unwrap_or_default();
+        let path = parsed.path().trim_end_matches('/');
+        return format!("{scheme}://{host}{port}{path}");
+    }
+    trimmed.to_ascii_lowercase()
+}
+
+fn integration_endpoint_fingerprint(server_url: &str, username: &str) -> Result<String, String> {
+    let fields = (
+        normalize_service_url_for_binding(server_url),
+        username.trim(),
+    );
+    let encoded = serde_json::to_vec(&fields).map_err(|e| format!("生成凭据绑定失败: {e}"))?;
+    Ok(format!("{:x}", Sha256::digest(encoded)))
+}
+
+fn write_service_bound(
+    service_name: &str,
+    bound_key: &str,
+    legacy_key: &str,
+    server_url: &str,
+    username: &str,
+    secret: &str,
+    kind: &str,
+    err_prefix: &str,
+) -> Result<(), String> {
+    if secret.is_empty() {
+        delete_entry(service_name, bound_key)?;
+        delete_entry(service_name, legacy_key)?;
+        return Ok(());
+    }
+    let payload = serde_json::to_string(&BoundCredential {
+        endpoint: integration_endpoint_fingerprint(server_url, username)?,
+        secret: secret.to_string(),
+    })
+    .map_err(|e| format!("生成{kind}绑定凭据失败: {e}"))?;
+    write_entry(service_name, bound_key, &payload, kind, err_prefix)
+}
+
+fn read_service_bound(
+    service_name: &str,
+    bound_key: &str,
+    legacy_key: &str,
+    server_url: &str,
+    username: &str,
+    kind: &str,
+    err_prefix: &str,
+) -> Result<Option<String>, String> {
+    if let Some(raw) = read_entry_optional(service_name, bound_key, kind, err_prefix)? {
+        let bound: BoundCredential<String> = serde_json::from_str(&raw)
+            .map_err(|_| format!("{kind}绑定凭据已损坏，请重新输入密码"))?;
+        let expected = integration_endpoint_fingerprint(server_url, username)?;
+        if bound.endpoint != expected {
+            return Err(format!(
+                "{kind}凭据与当前服务器地址或用户名不匹配，请重新输入密码"
+            ));
+        }
+        return Ok(Some(bound.secret));
+    }
+    read_entry_optional(service_name, legacy_key, kind, err_prefix)
+}
+
 /// 保存云存储账号密码/应用密码到 Windows 凭据管理器（空密码视为清除）。
 pub fn save_cloud_secret(cloud_account_id: u32, secret: &str) -> Result<(), String> {
     let service_name = current_service_name();
@@ -694,11 +771,37 @@ pub fn save_cloud_secret(cloud_account_id: u32, secret: &str) -> Result<(), Stri
     let secret = secret.to_string();
     run_on_keyring_thread(move || {
         if secret.is_empty() {
-            delete_entry(&service_name, &key);
-            Ok(())
+            delete_entry(&service_name, &key)
         } else {
             write_entry(&service_name, &key, &secret, "云盘", "保存云盘账号密码失败")
         }
+    })
+}
+
+/// 绑定 `(server_url, username)` 保存云存储账号密码/应用密码（空密码视为清除）。
+pub fn save_cloud_secret_bound(
+    cloud_account_id: u32,
+    server_url: &str,
+    username: &str,
+    secret: &str,
+) -> Result<(), String> {
+    let service_name = current_service_name();
+    let bound_key = cloud_bound_entry_name(cloud_account_id);
+    let legacy_key = cloud_entry_name(cloud_account_id);
+    let server_url = server_url.to_string();
+    let username = username.to_string();
+    let secret = secret.to_string();
+    run_on_keyring_thread(move || {
+        write_service_bound(
+            &service_name,
+            &bound_key,
+            &legacy_key,
+            &server_url,
+            &username,
+            &secret,
+            "云盘",
+            "保存云盘账号密码失败",
+        )
     })
 }
 
@@ -711,13 +814,38 @@ pub fn load_cloud_secret(cloud_account_id: u32) -> Result<Option<String>, String
     })
 }
 
+/// 按 `(server_url, username)` 校验绑定指纹读取云盘密码；不存在绑定条目时兼容回退旧版条目。
+pub fn load_cloud_secret_bound(
+    cloud_account_id: u32,
+    server_url: &str,
+    username: &str,
+) -> Result<Option<String>, String> {
+    let service_name = current_service_name();
+    let bound_key = cloud_bound_entry_name(cloud_account_id);
+    let legacy_key = cloud_entry_name(cloud_account_id);
+    let server_url = server_url.to_string();
+    let username = username.to_string();
+    run_on_keyring_thread(move || {
+        read_service_bound(
+            &service_name,
+            &bound_key,
+            &legacy_key,
+            &server_url,
+            &username,
+            "云盘",
+            "读取云盘账号密码失败",
+        )
+    })
+}
+
 /// 删除云存储账号密码/应用密码（不存在时幂等返回 `Ok(())`）。
 pub fn delete_cloud_secret(cloud_account_id: u32) -> Result<(), String> {
     let service_name = current_service_name();
     let key = cloud_entry_name(cloud_account_id);
+    let bound_key = cloud_bound_entry_name(cloud_account_id);
     run_on_keyring_thread(move || {
-        delete_entry(&service_name, &key);
-        Ok(())
+        delete_entry(&service_name, &bound_key)?;
+        delete_entry(&service_name, &key)
     })
 }
 
@@ -727,6 +855,10 @@ fn carddav_entry_name(source_id: u32) -> String {
     format!("carddav-{source_id}-password")
 }
 
+fn carddav_bound_entry_name(source_id: u32) -> String {
+    format!("carddav-{source_id}-bound-v1")
+}
+
 /// 保存 CardDAV 来源密码/应用密码到 Windows 凭据管理器（空密码视为清除）。
 pub fn save_carddav_secret(source_id: u32, secret: &str) -> Result<(), String> {
     let service_name = current_service_name();
@@ -734,8 +866,7 @@ pub fn save_carddav_secret(source_id: u32, secret: &str) -> Result<(), String> {
     let secret = secret.to_string();
     run_on_keyring_thread(move || {
         if secret.is_empty() {
-            delete_entry(&service_name, &key);
-            Ok(())
+            delete_entry(&service_name, &key)
         } else {
             write_entry(
                 &service_name,
@@ -748,6 +879,33 @@ pub fn save_carddav_secret(source_id: u32, secret: &str) -> Result<(), String> {
     })
 }
 
+/// 绑定 `(server_url, username)` 保存 CardDAV 来源密码/应用密码（空密码视为清除）。
+pub fn save_carddav_secret_bound(
+    source_id: u32,
+    server_url: &str,
+    username: &str,
+    secret: &str,
+) -> Result<(), String> {
+    let service_name = current_service_name();
+    let bound_key = carddav_bound_entry_name(source_id);
+    let legacy_key = carddav_entry_name(source_id);
+    let server_url = server_url.to_string();
+    let username = username.to_string();
+    let secret = secret.to_string();
+    run_on_keyring_thread(move || {
+        write_service_bound(
+            &service_name,
+            &bound_key,
+            &legacy_key,
+            &server_url,
+            &username,
+            &secret,
+            "CardDAV",
+            "保存 CardDAV 密码失败",
+        )
+    })
+}
+
 /// 读取 CardDAV 来源密码/应用密码；未配置时返回 `Ok(None)`。
 pub fn load_carddav_secret(source_id: u32) -> Result<Option<String>, String> {
     let service_name = current_service_name();
@@ -757,13 +915,38 @@ pub fn load_carddav_secret(source_id: u32) -> Result<Option<String>, String> {
     })
 }
 
+/// 按 `(server_url, username)` 校验绑定指纹读取 CardDAV 密码；不存在绑定条目时兼容回退旧版条目。
+pub fn load_carddav_secret_bound(
+    source_id: u32,
+    server_url: &str,
+    username: &str,
+) -> Result<Option<String>, String> {
+    let service_name = current_service_name();
+    let bound_key = carddav_bound_entry_name(source_id);
+    let legacy_key = carddav_entry_name(source_id);
+    let server_url = server_url.to_string();
+    let username = username.to_string();
+    run_on_keyring_thread(move || {
+        read_service_bound(
+            &service_name,
+            &bound_key,
+            &legacy_key,
+            &server_url,
+            &username,
+            "CardDAV",
+            "读取 CardDAV 密码失败",
+        )
+    })
+}
+
 /// 删除 CardDAV 来源密码/应用密码（不存在时幂等返回 `Ok(())`）。
 pub fn delete_carddav_secret(source_id: u32) -> Result<(), String> {
     let service_name = current_service_name();
     let key = carddav_entry_name(source_id);
+    let bound_key = carddav_bound_entry_name(source_id);
     run_on_keyring_thread(move || {
-        delete_entry(&service_name, &key);
-        Ok(())
+        delete_entry(&service_name, &bound_key)?;
+        delete_entry(&service_name, &key)
     })
 }
 
@@ -778,7 +961,7 @@ fn translation_entry_name(engine: &str, endpoint: &str) -> String {
         .take(24)
         .collect::<String>()
         .to_ascii_lowercase();
-    let endpoint_norm = endpoint.trim().trim_end_matches('/').to_ascii_lowercase();
+    let endpoint_norm = crate::translate::normalize_endpoint(endpoint).to_ascii_lowercase();
     let digest = Sha256::digest(endpoint_norm.as_bytes());
     let hex12: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
     format!("translate-{engine_key}-{hex12}-apikey")
@@ -791,8 +974,7 @@ pub fn save_translation_api_key(engine: &str, endpoint: &str, key: &str) -> Resu
     let trimmed = key.trim().to_string();
     run_on_keyring_thread(move || {
         if trimmed.is_empty() {
-            delete_entry(&service_name, &entry);
-            Ok(())
+            delete_entry(&service_name, &entry)
         } else {
             write_entry(
                 &service_name,
@@ -879,7 +1061,7 @@ mod tests {
         impl Drop for Cleanup {
             fn drop(&mut self) {
                 for key in &self.keys {
-                    delete_entry(&self.service, key);
+                    let _ = delete_entry(&self.service, key);
                 }
             }
         }
@@ -977,7 +1159,7 @@ mod tests {
         assert!(has_conflicting_bound_in(&service, &account.email, &accepted).unwrap());
 
         // 兼容 3f27df0e 旧版 v1 绑定指纹（默认微软客户端为空字符串、字段首尾带空格）且保持旧条目不变。
-        delete_entry(&service, &bound_key(&account.email, "password"));
+        let _ = delete_entry(&service, &bound_key(&account.email, "password"));
         let mut legacy_oauth = account.clone();
         legacy_oauth.auth_backend = crate::config::AuthBackend::MicrosoftGraphOAuth2;
         legacy_oauth.oauth_client_id.clear();
@@ -1063,7 +1245,7 @@ mod tests {
             .unwrap(),
             rotated_raw
         );
-        delete_entry(&service, &bound_key(&account.email, "oauth"));
+        let _ = delete_entry(&service, &bound_key(&account.email, "oauth"));
         assert!(rotate_bound_oauth_in(&service, &legacy_oauth, "rotated-rt", "missing").is_err());
         let mut padded_pwd = crate::config::AccountConfig::default();
         padded_pwd.id = account.id;
@@ -1208,10 +1390,14 @@ mod tests {
         let a = translation_entry_name("libretranslate", "http://127.0.0.1:5000");
         assert!(a.starts_with("translate-libretranslate-"));
         assert!(a.ends_with("-apikey"));
-        // 同端点不同写法 → 同一键。
+        // 同端点不同写法 → 同一键（包括末尾 `/translate` 裁回站点根）。
         assert_eq!(
             a,
             translation_entry_name("libretranslate", " HTTP://127.0.0.1:5000/ ")
+        );
+        assert_eq!(
+            translation_entry_name("libretranslate", "http://lt.example.com/translate"),
+            translation_entry_name("libretranslate", "http://lt.example.com/")
         );
         // 换端点 / 换引擎 → 不同键。
         assert_ne!(
@@ -1272,5 +1458,106 @@ mod tests {
 
         delete_app_lock_hash().expect("delete hash");
         assert_eq!(load_app_lock_hash().expect("load after delete"), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bound_cloud_and_carddav_secrets_enforce_endpoint_and_fallback_to_legacy() {
+        let mut random = [0u8; 8];
+        getrandom::getrandom(&mut random).unwrap();
+        let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
+        let service = format!("KiteMail.Test.Bound.{suffix}");
+        let cloud_b = cloud_bound_entry_name(991);
+        let cloud_l = cloud_entry_name(991);
+        let dav_b = carddav_bound_entry_name(992);
+        let dav_l = carddav_entry_name(992);
+
+        struct Cleanup {
+            service: String,
+            keys: Vec<String>,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                for key in &self.keys {
+                    let _ = delete_entry(&self.service, key);
+                }
+            }
+        }
+        let _cleanup = Cleanup {
+            service: service.clone(),
+            keys: vec![
+                cloud_b.clone(),
+                cloud_l.clone(),
+                dav_b.clone(),
+                dav_l.clone(),
+            ],
+        };
+
+        // 旧版无绑定条目兼容回退读取。
+        write_entry(&service, &cloud_l, "legacy-cloud", "云盘", "test").unwrap();
+        assert_eq!(
+            read_service_bound(
+                &service,
+                &cloud_b,
+                &cloud_l,
+                "https://cloud.example.com",
+                "alice",
+                "云盘",
+                "test"
+            )
+            .unwrap()
+            .as_deref(),
+            Some("legacy-cloud")
+        );
+
+        // 写入绑定条目后，仅匹配 (server_url, username) 可读，改端点或改用户名均拒绝。
+        write_service_bound(
+            &service,
+            &dav_b,
+            &dav_l,
+            "https://dav.example.com/",
+            "alice",
+            "dav-secret",
+            "CardDAV",
+            "test",
+        )
+        .unwrap();
+        assert_eq!(
+            read_service_bound(
+                &service,
+                &dav_b,
+                &dav_l,
+                "https://DAV.EXAMPLE.COM:443",
+                "alice",
+                "CardDAV",
+                "test"
+            )
+            .unwrap()
+            .as_deref(),
+            Some("dav-secret")
+        );
+        assert!(read_service_bound(
+            &service,
+            &dav_b,
+            &dav_l,
+            "https://evil.example.com",
+            "alice",
+            "CardDAV",
+            "test"
+        )
+        .is_err());
+        assert!(read_service_bound(
+            &service,
+            &dav_b,
+            &dav_l,
+            "https://dav.example.com",
+            "bob",
+            "CardDAV",
+            "test"
+        )
+        .is_err());
+
+        // delete_entry 对不存在条目忽略 NoEntry。
+        assert!(delete_entry(&service, "nonexistent-key-xyz").is_ok());
     }
 }

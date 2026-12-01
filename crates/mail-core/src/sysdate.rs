@@ -39,23 +39,48 @@ fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn system_time(dt: &DateTime<Local>) -> SYSTEMTIME {
-    SYSTEMTIME {
-        wYear: dt.year() as u16,
-        wMonth: dt.month() as u16,
-        wDayOfWeek: dt.weekday().num_days_from_sunday() as u16,
-        wDay: dt.day() as u16,
-        wHour: dt.hour() as u16,
-        wMinute: dt.minute() as u16,
-        wSecond: dt.second() as u16,
+fn system_time_from_parts(
+    year: i32,
+    month: u32,
+    weekday_sun0: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+) -> Option<SYSTEMTIME> {
+    let year = u16::try_from(year)
+        .ok()
+        .filter(|&y| (1601..=30827).contains(&y))?;
+    Some(SYSTEMTIME {
+        wYear: year,
+        wMonth: month as u16,
+        wDayOfWeek: weekday_sun0 as u16,
+        wDay: day as u16,
+        wHour: hour as u16,
+        wMinute: minute as u16,
+        wSecond: second as u16,
         wMilliseconds: 0,
-    }
+    })
+}
+
+fn system_time(dt: &DateTime<Local>) -> Option<SYSTEMTIME> {
+    system_time_from_parts(
+        dt.year(),
+        dt.month(),
+        dt.weekday().num_days_from_sunday(),
+        dt.day(),
+        dt.hour(),
+        dt.minute(),
+        dt.second(),
+    )
 }
 
 /// 把 API 写进缓冲区的 UTF-16 取出来：返回值是含结尾 0 的码元数，0 表示失败。
 /// 顺带压掉多余空白——有些区域会给月份补空格（日语「 8月」）。
 fn take(buf: &[u16], written: i32) -> Option<String> {
-    let len = usize::try_from(written - 1).ok()?;
+    let len = written
+        .checked_sub(1)
+        .and_then(|n| usize::try_from(n).ok())?;
     if len == 0 || len > buf.len() {
         return None;
     }
@@ -81,16 +106,27 @@ fn date(st: &SYSTEMTIME, pattern: Option<&str>, flags: ENUM_DATE_FORMATS_FLAGS) 
     take(&buf, written)
 }
 
+fn detect_style_from_probe(probe: &str) -> Option<SystemDateStyle> {
+    let normalized;
+    let for_order = if probe.contains("2026") {
+        probe
+    } else {
+        normalized = probe.replacen("26", "2026", 1);
+        normalized.as_str()
+    };
+    let order = date_order_from_probe(for_order)?;
+    Some(SystemDateStyle {
+        order,
+        day_dot: probe.contains("25."),
+    })
+}
+
 /// 本机短日期的排列顺序，以及日与月之间是否带点分隔（德语 `25.12.2026`）。
 pub(crate) fn style() -> Option<SystemDateStyle> {
     static STYLE: OnceLock<Option<SystemDateStyle>> = OnceLock::new();
     *STYLE.get_or_init(|| {
         let probe = date(&PROBE_DAY, None, 0)?;
-        let order = date_order_from_probe(&probe)?;
-        Some(SystemDateStyle {
-            order,
-            day_dot: probe.contains("25."),
-        })
+        detect_style_from_probe(&probe)
     })
 }
 
@@ -110,7 +146,7 @@ fn month_abbr_system(month: u32) -> Option<String> {
 
 /// 系统时钟写法：跟着桌面的 12／24 小时制与 AM/PM 写法，去掉秒。
 pub(crate) fn clock(dt: &DateTime<Local>) -> Option<String> {
-    let st = system_time(dt);
+    let st = system_time(dt)?;
     let mut buf = [0u16; 128];
     let written = unsafe {
         GetTimeFormatEx(
@@ -123,4 +159,45 @@ pub(crate) fn clock(dt: &DateTime<Local>) -> Option<String> {
         )
     };
     take(&buf, written)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::DateOrder;
+
+    #[test]
+    fn system_time_rejects_negative_and_out_of_range_years() {
+        assert!(system_time_from_parts(-5, 6, 0, 15, 12, 0, 0).is_none());
+        assert!(system_time_from_parts(1599, 12, 0, 31, 12, 0, 0).is_none());
+        assert!(system_time_from_parts(40000, 1, 0, 1, 0, 0, 0).is_none());
+        assert_eq!(
+            system_time_from_parts(2026, 12, 5, 25, 12, 0, 0)
+                .unwrap()
+                .wYear,
+            2026
+        );
+    }
+
+    #[test]
+    fn take_handles_zero_and_i32_min_without_overflow() {
+        let buf = [b'a' as u16, 0];
+        assert_eq!(take(&buf, 0), None);
+        assert_eq!(take(&buf, i32::MIN), None);
+        assert_eq!(take(&buf, 2).as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn detect_style_supports_two_digit_year_short_dates() {
+        let ymd = detect_style_from_probe("26/12/25").unwrap();
+        assert!(matches!(ymd.order, DateOrder::YearFirst));
+        assert!(!ymd.day_dot);
+
+        let dmy_dot = detect_style_from_probe("25.12.26").unwrap();
+        assert!(matches!(dmy_dot.order, DateOrder::DayFirst));
+        assert!(dmy_dot.day_dot);
+
+        let mdy = detect_style_from_probe("12/25/26").unwrap();
+        assert!(matches!(mdy.order, DateOrder::MonthFirst));
+    }
 }

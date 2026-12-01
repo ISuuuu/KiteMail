@@ -372,10 +372,20 @@ fn inline(text: &str) -> String {
 
     // 图片 ![alt](src) 先于链接处理。
     out = replace_pairs(&out, "![", "](", ")", |alt, src| {
-        format!("<img src=\"{}\" alt=\"{}\">", src.trim(), alt.trim())
+        let trimmed = src.trim();
+        if is_safe_markdown_image_url(trimmed) {
+            format!("<img src=\"{}\" alt=\"{}\">", trimmed, alt.trim())
+        } else {
+            alt.trim().to_string()
+        }
     });
     out = replace_pairs(&out, "[", "](", ")", |label, href| {
-        format!("<a href=\"{}\">{}</a>", href.trim(), label.trim())
+        let trimmed = href.trim();
+        if is_safe_markdown_link_url(trimmed) {
+            format!("<a href=\"{}\">{}</a>", trimmed, label.trim())
+        } else {
+            label.trim().to_string()
+        }
     });
     out = replace_wrapped(&out, "**", "<strong>", "</strong>");
     out = replace_wrapped(&out, "__", "<strong>", "</strong>");
@@ -1062,6 +1072,286 @@ fn escape_html(text: &str) -> String {
     out
 }
 
+fn normalized_uri_for_scheme_check(raw: &str) -> String {
+    let decoded = decode_entities(raw);
+    decoded
+        .chars()
+        .filter(|c| !c.is_ascii_control() && !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+fn is_safe_markdown_link_url(raw: &str) -> bool {
+    let norm = normalized_uri_for_scheme_check(raw);
+    norm.starts_with("http://") || norm.starts_with("https://") || norm.starts_with("mailto:")
+}
+
+fn is_safe_markdown_image_url(raw: &str) -> bool {
+    let norm = normalized_uri_for_scheme_check(raw);
+    norm.starts_with("http://")
+        || norm.starts_with("https://")
+        || (norm.starts_with("data:image/") && !norm.starts_with("data:image/svg"))
+}
+
+fn is_safe_embed_attr_uri(attr_name: &str, raw: &str) -> bool {
+    let norm = normalized_uri_for_scheme_check(raw);
+    if norm.is_empty() {
+        return true;
+    }
+    if attr_name == "href" || attr_name == "xlink:href" {
+        norm.starts_with("http://")
+            || norm.starts_with("https://")
+            || norm.starts_with("mailto:")
+            || norm.starts_with('#')
+    } else {
+        norm.starts_with("http://")
+            || norm.starts_with("https://")
+            || norm.starts_with("cid:")
+            || (norm.starts_with("data:image/") && !norm.starts_with("data:image/svg"))
+    }
+}
+
+/// 净化内嵌 HTML 片段：移除 `<script>` / `<iframe>` / `<form>` / `<base>` / `<meta>`，
+/// 剥离 `on*` 事件属性与危险 URI（`javascript:` / `vbscript:` / 非图片 `data:` 等）。
+pub fn sanitize_embeddable_html(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut cursor = 0usize;
+    let bytes = html.as_bytes();
+
+    while cursor < html.len() {
+        if bytes[cursor] != b'<' {
+            let next = html[cursor..]
+                .find('<')
+                .map(|rel| cursor + rel)
+                .unwrap_or(html.len());
+            out.push_str(&html[cursor..next]);
+            cursor = next;
+            continue;
+        }
+
+        // 跳过注释边界检查：原样保留或忽略，避免截断。
+        if html[cursor..].starts_with("<!--") {
+            let end = html[cursor + 4..]
+                .find("-->")
+                .map(|rel| cursor + 4 + rel + 3)
+                .unwrap_or(html.len());
+            out.push_str(&html[cursor..end]);
+            cursor = end;
+            continue;
+        }
+
+        // 查找标签结束 `>`，忽略引号内部的 `>`。
+        let Some(tag_end) = find_tag_close_gt(html, cursor + 1) else {
+            out.push_str(&html[cursor..]);
+            break;
+        };
+        let raw_inside = &html[cursor + 1..tag_end];
+        let trimmed = raw_inside.trim();
+        let closing = trimmed.starts_with('/');
+        let after_slash = if closing {
+            trimmed[1..].trim_start()
+        } else {
+            trimmed
+        };
+        let name_end = after_slash
+            .find(|c: char| c.is_whitespace() || c == '/')
+            .unwrap_or(after_slash.len());
+        let tag_lower = after_slash[..name_end].to_ascii_lowercase();
+        let self_closing = !closing && trimmed.ends_with('/');
+
+        if matches!(
+            tag_lower.as_str(),
+            "script" | "iframe" | "form" | "object" | "embed"
+        ) {
+            cursor = tag_end + 1;
+            if !closing && !self_closing {
+                let close_pat = format!("</{tag_lower}");
+                let lower_rest = html[cursor..].to_ascii_lowercase();
+                if let Some(rel_close) = find_closing_tag_end(&lower_rest, &close_pat) {
+                    cursor += rel_close;
+                } else {
+                    // 未闭合的高危标签：直接丢弃后续内容，避免残留可执行载荷。
+                    break;
+                }
+            }
+            continue;
+        }
+
+        if matches!(tag_lower.as_str(), "base" | "meta") {
+            cursor = tag_end + 1;
+            continue;
+        }
+
+        if tag_lower == "style" && !closing && !self_closing {
+            let attrs_raw = &after_slash[name_end..].trim_end_matches('/');
+            let sanitized_attrs = sanitize_tag_attributes(attrs_raw);
+            out.push_str("<style");
+            out.push_str(&sanitized_attrs);
+            out.push('>');
+            cursor = tag_end + 1;
+            let lower_rest = html[cursor..].to_ascii_lowercase();
+            if let Some(rel_end) = lower_rest.find("</style>") {
+                let css_end = cursor + rel_end;
+                out.push_str(&html[cursor..css_end]);
+                out.push_str("</style>");
+                cursor = css_end + "</style>".len();
+            }
+            continue;
+        }
+
+        if closing
+            || tag_lower.is_empty()
+            || tag_lower.starts_with('!')
+            || tag_lower.starts_with('?')
+        {
+            out.push_str(&html[cursor..=tag_end]);
+            cursor = tag_end + 1;
+            continue;
+        }
+
+        let attrs_slice = if self_closing {
+            after_slash[name_end..].trim_end().trim_end_matches('/')
+        } else {
+            &after_slash[name_end..]
+        };
+        let sanitized_attrs = sanitize_tag_attributes(attrs_slice);
+        out.push('<');
+        out.push_str(&after_slash[..name_end]);
+        out.push_str(&sanitized_attrs);
+        if self_closing {
+            out.push_str(" /");
+        }
+        out.push('>');
+        cursor = tag_end + 1;
+    }
+
+    out
+}
+
+fn find_tag_close_gt(html: &str, start: usize) -> Option<usize> {
+    let bytes = html.as_bytes();
+    let mut i = start;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(i),
+            None => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_closing_tag_end(lower_rest: &str, close_pat: &str) -> Option<usize> {
+    let mut from = 0usize;
+    while let Some(rel) = lower_rest[from..].find(close_pat) {
+        let pos = from + rel;
+        let after = pos + close_pat.len();
+        let valid = lower_rest[after..]
+            .chars()
+            .next()
+            .is_some_and(|c| c == '>' || c.is_ascii_whitespace());
+        if valid {
+            if let Some(gt_rel) = lower_rest[after..].find('>') {
+                return Some(after + gt_rel + 1);
+            }
+            return Some(lower_rest.len());
+        }
+        from = after;
+    }
+    None
+}
+
+fn sanitize_tag_attributes(attrs: &str) -> String {
+    let mut out = String::new();
+    let bytes = attrs.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
+            i += 1;
+        }
+        let name = &attrs[name_start..i];
+        let name_lower = name.to_ascii_lowercase();
+
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let (has_val, raw_val_token, unquoted_val) = if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let q = bytes[i];
+                let tok_start = i;
+                i += 1;
+                let val_start = i;
+                while i < bytes.len() && bytes[i] != q {
+                    i += 1;
+                }
+                let val_end = i;
+                if i < bytes.len() {
+                    i += 1;
+                }
+                (true, &attrs[tok_start..i], &attrs[val_start..val_end])
+            } else {
+                let val_start = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                (true, &attrs[val_start..i], &attrs[val_start..i])
+            }
+        } else {
+            (false, "", "")
+        };
+
+        let is_event = name_lower.starts_with("on")
+            && name_lower
+                .as_bytes()
+                .get(2)
+                .is_some_and(u8::is_ascii_alphabetic);
+        if is_event || name_lower == "srcdoc" {
+            continue;
+        }
+        if matches!(
+            name_lower.as_str(),
+            "href" | "src" | "action" | "formaction" | "poster" | "background" | "xlink:href"
+        ) && has_val
+            && !is_safe_embed_attr_uri(&name_lower, unquoted_val)
+        {
+            continue;
+        }
+        if name_lower == "style" && has_val {
+            let norm_style = normalized_uri_for_scheme_check(unquoted_val);
+            if norm_style.contains("javascript:")
+                || norm_style.contains("vbscript:")
+                || norm_style.contains("expression(")
+            {
+                continue;
+            }
+        }
+
+        out.push(' ');
+        out.push_str(name);
+        if has_val {
+            out.push('=');
+            out.push_str(raw_val_token);
+        }
+    }
+    out
+}
+
 /// 从完整邮件 HTML 中提取可安全嵌入到另一封邮件正文中的片段：
 /// 保留 `<style>...</style>`（常见于 `<head>` 内），并提取 `<body>...</body>`
 /// 内容（保留 `<body>` 上的内联 `style` 属性），避免出现嵌套 `<html>/<body>`。
@@ -1119,7 +1409,7 @@ pub fn extract_embeddable_html(raw_html: &str) -> String {
         strip_document_shell(trimmed, &lower)
     };
 
-    if styles.is_empty() {
+    let combined = if styles.is_empty() {
         body_fragment
     } else if body_fragment.contains("<style") {
         // <body> 内部已经自带的 <style> 无需重复前置，仅保留 <head> 中的 <style>。
@@ -1131,7 +1421,8 @@ pub fn extract_embeddable_html(raw_html: &str) -> String {
         }
     } else {
         format!("{styles}{body_fragment}")
-    }
+    };
+    sanitize_embeddable_html(&combined)
 }
 
 fn find_tag_start(lower: &str, prefix: &str) -> Option<usize> {
@@ -1587,5 +1878,43 @@ mod tests {
         assert!(out.contains("<p>原HTML</p>"), "{out}");
         assert!(out.contains("kitemail-signature"), "{out}");
         assert!(out.contains("Alice"), "{out}");
+    }
+
+    #[test]
+    fn extract_embeddable_html_sanitizes_active_tags_events_and_uris() {
+        let malicious = r#"<!DOCTYPE html><html><head><base href="https://evil.com/"><meta http-equiv="refresh" content="0;url=https://evil.com"><style>.ok{color:red;}</style></head><body onload="alert(1)"><p onclick="evil()">Hi</p><script>alert(1)</script><iframe src="https://evil.com"></iframe><form action="https://evil.com"><input></form><a href="javascript:alert(1)">bad</a><a href="https://safe.example">ok</a><img src="data:text/html,<script>1</script>" onerror="alert(1)"><img src="data:image/png;base64,AAAA"></body></html>"#;
+        let out = extract_embeddable_html(malicious);
+        assert!(out.contains("<style>.ok{color:red;}</style>"), "{out}");
+        assert!(out.contains("https://safe.example"), "{out}");
+        assert!(out.contains("data:image/png;base64,AAAA"), "{out}");
+        assert!(!out.contains("<script"), "{out}");
+        assert!(!out.contains("<iframe"), "{out}");
+        assert!(!out.contains("<form"), "{out}");
+        assert!(!out.contains("<base"), "{out}");
+        assert!(!out.contains("<meta"), "{out}");
+        assert!(!out.contains("onclick"), "{out}");
+        assert!(!out.contains("onload"), "{out}");
+        assert!(!out.contains("onerror"), "{out}");
+        assert!(!out.contains("javascript:"), "{out}");
+        assert!(!out.contains("data:text/html"), "{out}");
+    }
+
+    #[test]
+    fn markdown_links_and_images_restrict_schemes() {
+        let md = "[ok](https://a.com) [mail](mailto:a@b.com) [xss](javascript:alert(1)) [obf](&#106;avascript:alert(1)) ![ok](data:image/png;base64,AA) ![bad](javascript:alert(1)) ![svg](data:image/svg+xml,<svg/>)";
+        let html = markdown_to_html(md);
+        assert!(html.contains("<a href=\"https://a.com\">ok</a>"), "{html}");
+        assert!(
+            html.contains("<a href=\"mailto:a@b.com\">mail</a>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<img src=\"data:image/png;base64,AA\" alt=\"ok\">"),
+            "{html}"
+        );
+        assert!(!html.contains("javascript:"), "{html}");
+        assert!(!html.contains("data:image/svg"), "{html}");
+        assert!(html.contains("xss"), "{html}");
+        assert!(html.contains("bad"), "{html}");
     }
 }

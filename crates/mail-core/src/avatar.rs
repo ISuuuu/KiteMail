@@ -154,14 +154,31 @@ pub fn is_mailbox_domain(domain: &str) -> bool {
     MAILBOX_DOMAINS.iter().any(|&m| m == d)
 }
 
+fn is_valid_dns_label(label: &str) -> bool {
+    (1..=63).contains(&label.len())
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
 pub fn domain_of(email: &str) -> Option<String> {
-    let host = email.rsplit('@').next()?.trim().trim_end_matches('.');
-    let host = host.to_ascii_lowercase();
-    if host.is_empty() || !host.contains('.') || host.parse::<std::net::IpAddr>().is_ok() {
+    let (_, raw_host) = email.trim().rsplit_once('@')?;
+    let host = raw_host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty()
+        || host.len() > 253
+        || !host.contains('.')
+        || host.parse::<std::net::IpAddr>().is_ok()
+    {
         return None;
     }
-    let labels: Vec<&str> = host.split('.').filter(|l| !l.is_empty()).collect();
-    if labels.len() < 2 {
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 2 || !labels.iter().all(|l| is_valid_dns_label(l)) {
+        return None;
+    }
+    let tld = labels[labels.len() - 1];
+    if tld.len() < 2 || tld.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let tail = &labels[labels.len().saturating_sub(2)..];
@@ -576,5 +593,25 @@ mod tests {
         assert!(gravatar_path.starts_with(&avatar_dir));
         assert_ne!(logo_path, gravatar_path);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn domain_of_validates_dns_labels_and_rejects_traversal() {
+        assert_eq!(
+            domain_of("user@mail.github.com").as_deref(),
+            Some("github.com")
+        );
+        assert_eq!(
+            domain_of("user@news.bbc.co.uk").as_deref(),
+            Some("bbc.co.uk")
+        );
+        assert_eq!(domain_of("github.com"), None);
+        assert_eq!(domain_of("user@evil.com/../../etc"), None);
+        assert_eq!(domain_of("user@evil.com\\..\\x"), None);
+        assert_eq!(domain_of("user@a..b.com"), None);
+        assert_eq!(domain_of("user@-bad.com"), None);
+        assert_eq!(domain_of("user@bad-.com"), None);
+        assert_eq!(domain_of("user@127.0.0.1"), None);
+        assert_eq!(domain_of("user@host name.com"), None);
     }
 }
