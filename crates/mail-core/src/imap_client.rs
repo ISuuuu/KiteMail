@@ -51,6 +51,67 @@ impl async_imap::Authenticator for XOAuth2 {
     }
 }
 
+async fn imap_timeout_with<F, T, E>(duration: Duration, op_name: &str, fut: F) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, E>>,
+    E: std::fmt::Display,
+{
+    tokio::time::timeout(duration, fut)
+        .await
+        .map_err(|_| format!("{op_name}超时"))?
+        .map_err(|e| format!("{op_name}失败: {e}"))
+}
+
+async fn imap_timeout<F, T, E>(op_name: &str, fut: F) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, E>>,
+    E: std::fmt::Display,
+{
+    imap_timeout_with(IO_TIMEOUT, op_name, fut).await
+}
+
+fn verify_uid_validity(
+    mailbox: &async_imap::types::Mailbox,
+    expected_uid_validity: Option<u32>,
+) -> Result<(), String> {
+    if let Some(expected) = expected_uid_validity.filter(|&v| v != 0) {
+        let remote = mailbox.uid_validity.unwrap_or(1);
+        if remote != expected {
+            return Err("UIDVALIDITY_CHANGED".to_string());
+        }
+    }
+    Ok(())
+}
+
+async fn read_imap_greeting<T>(client: &mut async_imap::Client<T>) -> Result<(), String>
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + std::fmt::Debug + Send,
+{
+    let resp = tokio::time::timeout(IO_TIMEOUT, client.read_response())
+        .await
+        .map_err(|_| "读取 IMAP 欢迎响应超时".to_string())?
+        .ok_or_else(|| "IMAP 服务器在发送欢迎响应前关闭连接".to_string())?
+        .map_err(|e| format!("读取 IMAP 欢迎响应失败: {e}"))?;
+    match resp.parsed() {
+        async_imap::imap_proto::Response::Data {
+            status,
+            information,
+            ..
+        } => match status {
+            async_imap::imap_proto::Status::Ok | async_imap::imap_proto::Status::PreAuth => Ok(()),
+            async_imap::imap_proto::Status::Bye => {
+                let info = information.as_deref().unwrap_or("服务器拒绝连接");
+                Err(format!("IMAP 服务器拒绝连接 (BYE): {info}"))
+            }
+            other => {
+                let info = information.as_deref().unwrap_or("");
+                Err(format!("IMAP 服务器返回异常欢迎状态 ({other:?}): {info}"))
+            }
+        },
+        other => Err(format!("IMAP 服务器返回无效欢迎响应: {other:?}")),
+    }
+}
+
 async fn connect_imap_client(
     account: &AccountConfig,
 ) -> Result<async_imap::Client<TlsStream>, String> {
@@ -72,7 +133,7 @@ async fn connect_imap_client(
     let client = match account.imap_security {
         SecurityMode::StartTls => {
             let mut plain = async_imap::Client::new(tcp);
-            let _ = tokio::time::timeout(IO_TIMEOUT, plain.read_response()).await;
+            read_imap_greeting(&mut plain).await?;
             tokio::time::timeout(IO_TIMEOUT, plain.run_command_and_check_ok("STARTTLS", None))
                 .await
                 .map_err(|_| "IMAP STARTTLS 握手超时".to_string())?
@@ -93,7 +154,7 @@ async fn connect_imap_client(
                     .map_err(|_| "IMAP TLS 握手超时".to_string())?
                     .map_err(|e| format!("IMAP TLS 证书校验或握手失败: {e}"))?;
             let mut c = async_imap::Client::new(stream);
-            let _ = tokio::time::timeout(IO_TIMEOUT, c.read_response()).await;
+            read_imap_greeting(&mut c).await?;
             c
         }
     };
@@ -268,7 +329,7 @@ pub async fn connect_imap_password(
 /// Verify IMAP connectivity and login credentials.
 pub async fn verify_login(account: &AccountConfig, password: &str) -> Result<(), String> {
     let mut session = connect_imap(account, password).await?;
-    let _ = session.logout().await;
+    let _ = imap_timeout("IMAP 登出", session.logout()).await;
     Ok(())
 }
 
@@ -278,25 +339,27 @@ pub async fn fetch_folders(
     password: &str,
 ) -> Result<Vec<RemoteFolder>, String> {
     let mut session = connect_imap(account, password).await?;
-    let mut stream = session
-        .list(None, Some("*"))
-        .await
-        .map_err(|e| format!("拉取文件夹列表失败: {e}"))?;
-
-    let mut raw_entries = Vec::new();
-    while let Some(item) = stream.next().await {
-        if let Ok(name) = item {
-            let (no_select, special_role) = classify_imap_attributes(name.attributes());
-            raw_entries.push(RawImapFolderEntry {
-                path: name.name().to_string(),
-                delimiter: name.delimiter().map(str::to_string),
-                no_select,
-                special_role,
-            });
+    let raw_entries = imap_timeout("拉取文件夹列表", async {
+        let mut stream = session
+            .list(None, Some("*"))
+            .await
+            .map_err(|e| format!("{e}"))?;
+        let mut raw_entries = Vec::new();
+        while let Some(item) = stream.next().await {
+            if let Ok(name) = item {
+                let (no_select, special_role) = classify_imap_attributes(name.attributes());
+                raw_entries.push(RawImapFolderEntry {
+                    path: name.name().to_string(),
+                    delimiter: name.delimiter().map(str::to_string),
+                    no_select,
+                    special_role,
+                });
+            }
         }
-    }
-    drop(stream);
-    let _ = session.logout().await;
+        Ok::<Vec<RawImapFolderEntry>, String>(raw_entries)
+    })
+    .await?;
+    let _ = imap_timeout("IMAP 登出", session.logout()).await;
 
     let mut folders = resolve_imap_folders(&raw_entries);
     if folders.is_empty() {
@@ -323,47 +386,50 @@ async fn fetch_headers_for_uids(
         .collect::<Vec<_>>()
         .join(",");
 
-    // 完整头部用于解析字段；单独保留有限全文前缀以生成预览。
-    // PEEK 不改变服务器端的已读标记。
-    let mut fetches = session
-        .uid_fetch(
-            &uid_list,
-            "(UID FLAGS BODY.PEEK[HEADER] BODY.PEEK[]<0.4096>)",
-        )
-        .await
-        .map_err(|e| format!("拉取邮件头失败: {e}"))?;
+    let headers = imap_timeout("拉取邮件头", async {
+        // 完整头部用于解析字段；单独保留有限全文前缀以生成预览。
+        // PEEK 不改变服务器端的已读标记。
+        let mut fetches = session
+            .uid_fetch(
+                &uid_list,
+                "(UID FLAGS BODY.PEEK[HEADER] BODY.PEEK[]<0.4096>)",
+            )
+            .await
+            .map_err(|e| format!("拉取邮件头失败: {e}"))?;
 
-    let parser = MessageParser::default();
-    let mut headers = Vec::with_capacity(target_uids.len());
+        let parser = MessageParser::default();
+        let mut headers = Vec::with_capacity(target_uids.len());
 
-    while let Some(fetch_res) = fetches.next().await {
-        let fetch = fetch_res.map_err(|e| format!("读取邮件头失败: {e}"))?;
-        if fetch.header().is_none() && fetch.body().is_none() {
-            continue;
-        }
-        let Some(uid) = fetch.uid else {
-            return Err("服务器返回的邮件头缺少 UID".to_string());
-        };
-        let mut unread = true;
-        let mut flagged = false;
-        for flag in fetch.flags() {
-            match flag {
-                async_imap::types::Flag::Seen => unread = false,
-                async_imap::types::Flag::Flagged => flagged = true,
-                _ => {}
+        while let Some(fetch_res) = fetches.next().await {
+            let fetch = fetch_res.map_err(|e| format!("读取邮件头失败: {e}"))?;
+            if fetch.header().is_none() && fetch.body().is_none() {
+                continue;
             }
+            let Some(uid) = fetch.uid else {
+                return Err("服务器返回的邮件头缺少 UID".to_string());
+            };
+            let mut unread = true;
+            let mut flagged = false;
+            for flag in fetch.flags() {
+                match flag {
+                    async_imap::types::Flag::Seen => unread = false,
+                    async_imap::types::Flag::Flagged => flagged = true,
+                    _ => {}
+                }
+            }
+            let raw = fetch
+                .header()
+                .ok_or_else(|| format!("服务器返回的邮件 {uid} 缺少头部"))?;
+            let mut header = parse_header_bytes(&parser, uid, unread, flagged, raw);
+            let prefix = fetch
+                .body()
+                .ok_or_else(|| format!("服务器返回的邮件 {uid} 缺少正文前缀"))?;
+            header.preview = parse_header_bytes(&parser, uid, unread, flagged, prefix).preview;
+            headers.push(header);
         }
-        let raw = fetch
-            .header()
-            .ok_or_else(|| format!("服务器返回的邮件 {uid} 缺少头部"))?;
-        let mut header = parse_header_bytes(&parser, uid, unread, flagged, raw);
-        let prefix = fetch
-            .body()
-            .ok_or_else(|| format!("服务器返回的邮件 {uid} 缺少正文前缀"))?;
-        header.preview = parse_header_bytes(&parser, uid, unread, flagged, prefix).preview;
-        headers.push(header);
-    }
-    drop(fetches);
+        Ok::<Vec<CachedHeaderInput>, String>(headers)
+    })
+    .await?;
     validate_fetched_uids(target_uids, headers.iter().map(|h| h.uid))?;
     Ok(headers)
 }
@@ -372,13 +438,12 @@ fn validate_fetched_uids(
     target: &[u32],
     received: impl Iterator<Item = u32>,
 ) -> Result<(), String> {
-    let received: Vec<u32> = received.collect();
-    let unique: HashSet<u32> = received.iter().copied().collect();
-    if received.len() != target.len()
-        || unique.len() != target.len()
-        || target.iter().any(|uid| !unique.contains(uid))
-    {
-        return Err("邮件 UID 已变化，稍后重新读取".to_string());
+    let target_set: HashSet<u32> = target.iter().copied().collect();
+    let mut seen: HashSet<u32> = HashSet::new();
+    for uid in received {
+        if !target_set.contains(&uid) || !seen.insert(uid) {
+            return Err("邮件 UID 已变化，稍后重新读取".to_string());
+        }
     }
     Ok(())
 }
@@ -445,22 +510,20 @@ pub(crate) async fn fetch_folder_headers_incremental(
     String,
 > {
     let mut session = connect_imap(account, password).await?;
-    let mailbox = session
-        .select(folder_path)
-        .await
-        .map_err(|e| format!("打开文件夹 {folder_path} 失败: {e}"))?;
+    let mailbox = imap_timeout(
+        &format!("打开文件夹 {folder_path}"),
+        session.select(folder_path),
+    )
+    .await?;
 
     let uid_validity = mailbox.uid_validity.unwrap_or(1);
-    let uids_set = session
-        .uid_search("ALL")
-        .await
-        .map_err(|e| format!("搜索邮件 UID 失败: {e}"))?;
+    let uids_set = imap_timeout("搜索邮件 UID", session.uid_search("ALL")).await?;
 
     let mut live_uids: Vec<u32> = uids_set.into_iter().collect();
     live_uids.sort_unstable();
 
     if live_uids.is_empty() {
-        let _ = session.logout().await;
+        let _ = imap_timeout("IMAP 登出", session.logout()).await;
         return Ok((
             uid_validity,
             Vec::new(),
@@ -500,7 +563,7 @@ pub(crate) async fn fetch_folder_headers_incremental(
         target_uids.retain(|uid| window.contains(uid));
     }
     let headers = fetch_headers_for_uids(&mut session, &target_uids).await?;
-    let _ = session.logout().await;
+    let _ = imap_timeout("IMAP 登出", session.logout()).await;
 
     Ok((uid_validity, headers, live_uids, flag_snapshot))
 }
@@ -872,10 +935,17 @@ fn decode_rfc2231_param(params: &BodyParams<'_>, base_key: &str) -> Option<Strin
     let mut segments: Vec<(usize, bool, &str)> = Vec::new();
     for (k, v) in list {
         let raw_k = k.as_ref();
-        if raw_k.len() <= prefix.len() || !raw_k[..prefix.len()].eq_ignore_ascii_case(&prefix) {
+        if raw_k.len() <= prefix.len()
+            || !raw_k
+                .as_bytes()
+                .get(..prefix.len())
+                .is_some_and(|b| b.eq_ignore_ascii_case(prefix.as_bytes()))
+        {
             continue;
         }
-        let suffix = &raw_k[prefix.len()..];
+        let Some(suffix) = raw_k.get(prefix.len()..) else {
+            continue;
+        };
         let (digits, encoded) = match suffix.strip_suffix('*') {
             Some(d) => (d, true),
             None => (suffix, false),
@@ -1287,14 +1357,18 @@ pub async fn fetch_message_body(
     folder_path: &str,
     uid: u32,
     pgp_decrypt: bool,
+    expected_uid_validity: Option<u32>,
 ) -> Result<FetchedMessageBody, String> {
     let trusted_receivers =
         crate::verify::trusted_receiver_domains(&crate::verify::account_receiver_domains(account));
     let mut session = connect_imap(account, password).await?;
-    tokio::time::timeout(BODY_FETCH_TIMEOUT, session.select(folder_path))
-        .await
-        .map_err(|_| format!("打开文件夹 {folder_path} 超时"))?
-        .map_err(|e| format!("打开文件夹 {folder_path} 失败: {e}"))?;
+    let mailbox = imap_timeout_with(
+        BODY_FETCH_TIMEOUT,
+        &format!("打开文件夹 {folder_path}"),
+        session.select(folder_path),
+    )
+    .await?;
+    verify_uid_validity(&mailbox, expected_uid_validity)?;
 
     // 先查 RFC822.SIZE + BODYSTRUCTURE：<= 2 MB 时整封拉取更省往返；
     // > 2 MB 时仅拉正文、内联图与 <= 2 MB 小附件，大附件只存元数据，点击时再按需下载。
@@ -1535,12 +1609,15 @@ pub async fn fetch_attachment_section(
     section: &str,
     transfer_encoding: &str,
     fallback_filename: &str,
+    expected_uid_validity: Option<u32>,
 ) -> Result<Vec<u8>, String> {
     let mut session = connect_imap(account, password).await?;
-    tokio::time::timeout(IO_TIMEOUT, session.select(folder_path))
-        .await
-        .map_err(|_| format!("打开文件夹 {folder_path} 超时"))?
-        .map_err(|e| format!("打开文件夹 {folder_path} 失败: {e}"))?;
+    let mailbox = imap_timeout(
+        &format!("打开文件夹 {folder_path}"),
+        session.select(folder_path),
+    )
+    .await?;
+    verify_uid_validity(&mailbox, expected_uid_validity)?;
 
     if !section.trim().is_empty() {
         if let Some(target_path) = section_path_for(section) {
@@ -1671,29 +1748,39 @@ pub async fn fetch_raw_message(
     password: &str,
     folder_path: &str,
     uid: u32,
+    expected_uid_validity: Option<u32>,
 ) -> Result<Vec<u8>, String> {
     let mut session = connect_imap(account, password).await?;
-    session
-        .select(folder_path)
-        .await
-        .map_err(|e| format!("打开文件夹 {folder_path} 失败: {e}"))?;
+    let mailbox = imap_timeout(
+        &format!("打开文件夹 {folder_path}"),
+        session.select(folder_path),
+    )
+    .await?;
+    verify_uid_validity(&mailbox, expected_uid_validity)?;
 
-    let mut fetches = session
-        .uid_fetch(uid.to_string(), "(BODY.PEEK[])")
-        .await
-        .map_err(|e| format!("拉取邮件原文失败 (UID {uid}): {e}"))?;
+    let raw_body = imap_timeout_with(
+        BODY_FETCH_TIMEOUT,
+        &format!("拉取邮件原文 (UID {uid})"),
+        async {
+            let mut fetches = session
+                .uid_fetch(uid.to_string(), "(BODY.PEEK[])")
+                .await
+                .map_err(|e| format!("{e}"))?;
 
-    let mut raw_body: Option<Vec<u8>> = None;
-    while let Some(fetch_res) = fetches.next().await {
-        if let Ok(fetch) = fetch_res {
-            if let Some(body) = fetch.body() {
-                raw_body = Some(body.to_vec());
-                break;
+            let mut raw_body: Option<Vec<u8>> = None;
+            while let Some(fetch_res) = fetches.next().await {
+                if let Ok(fetch) = fetch_res {
+                    if let Some(body) = fetch.body() {
+                        raw_body = Some(body.to_vec());
+                        break;
+                    }
+                }
             }
-        }
-    }
-    drop(fetches);
-    let _ = session.logout().await;
+            Ok::<Option<Vec<u8>>, String>(raw_body)
+        },
+    )
+    .await?;
+    let _ = imap_timeout("IMAP 登出", session.logout()).await;
 
     raw_body.ok_or_else(|| format!("服务器未返回 UID {uid} 的原始邮件内容"))
 }
@@ -1706,12 +1793,15 @@ pub async fn set_flag(
     uid: u32,
     flag: &str,
     add: bool,
+    expected_uid_validity: Option<u32>,
 ) -> Result<(), String> {
     let mut session = connect_imap(account, password).await?;
-    session
-        .select(folder_path)
-        .await
-        .map_err(|e| format!("打开文件夹 {folder_path} 失败: {e}"))?;
+    let mailbox = imap_timeout(
+        &format!("打开文件夹 {folder_path}"),
+        session.select(folder_path),
+    )
+    .await?;
+    verify_uid_validity(&mailbox, expected_uid_validity)?;
 
     let op = if add {
         "+FLAGS.SILENT"
@@ -1719,13 +1809,16 @@ pub async fn set_flag(
         "-FLAGS.SILENT"
     };
     let query = format!("{op} ({flag})");
-    let mut stream = session
-        .uid_store(uid.to_string(), query)
-        .await
-        .map_err(|e| format!("同步邮件标记 {flag} 失败: {e}"))?;
-    while stream.next().await.is_some() {}
-    drop(stream);
-    let _ = session.logout().await;
+    imap_timeout(&format!("同步邮件标记 {flag}"), async {
+        let mut stream = session
+            .uid_store(uid.to_string(), query)
+            .await
+            .map_err(|e| format!("{e}"))?;
+        while stream.next().await.is_some() {}
+        Ok::<(), String>(())
+    })
+    .await?;
+    let _ = imap_timeout("IMAP 登出", session.logout()).await;
     Ok(())
 }
 
@@ -1738,14 +1831,12 @@ pub async fn mark_folder_all_read(
     folder_path: &str,
 ) -> Result<(), String> {
     let mut session = connect_imap(account, password).await?;
-    session
-        .select(folder_path)
-        .await
-        .map_err(|e| format!("打开文件夹 {folder_path} 失败: {e}"))?;
-    let uids_set = session
-        .uid_search("ALL")
-        .await
-        .map_err(|e| format!("搜索邮件 UID 失败: {e}"))?;
+    imap_timeout(
+        &format!("打开文件夹 {folder_path}"),
+        session.select(folder_path),
+    )
+    .await?;
+    let uids_set = imap_timeout("搜索邮件 UID", session.uid_search("ALL")).await?;
     let mut uids: Vec<u32> = uids_set.into_iter().collect();
     uids.sort_unstable();
     for chunk in uids.chunks(500) {
@@ -1754,13 +1845,17 @@ pub async fn mark_folder_all_read(
             .map(|u| u.to_string())
             .collect::<Vec<_>>()
             .join(",");
-        let mut stores = session
-            .uid_store(&set, "+FLAGS.SILENT (\\Seen)")
-            .await
-            .map_err(|e| format!("批量标记已读失败: {e}"))?;
-        while stores.next().await.is_some() {}
+        imap_timeout("批量标记已读", async {
+            let mut stores = session
+                .uid_store(&set, "+FLAGS.SILENT (\\Seen)")
+                .await
+                .map_err(|e| format!("{e}"))?;
+            while stores.next().await.is_some() {}
+            Ok::<(), String>(())
+        })
+        .await?;
     }
-    let _ = session.logout().await;
+    let _ = imap_timeout("IMAP 登出", session.logout()).await;
     Ok(())
 }
 
@@ -1772,14 +1867,12 @@ pub async fn empty_folder(
     folder_path: &str,
 ) -> Result<(), String> {
     let mut session = connect_imap(account, password).await?;
-    session
-        .select(folder_path)
-        .await
-        .map_err(|e| format!("打开文件夹 {folder_path} 失败: {e}"))?;
-    let uids_set = session
-        .uid_search("ALL")
-        .await
-        .map_err(|e| format!("搜索邮件 UID 失败: {e}"))?;
+    imap_timeout(
+        &format!("打开文件夹 {folder_path}"),
+        session.select(folder_path),
+    )
+    .await?;
+    let uids_set = imap_timeout("搜索邮件 UID", session.uid_search("ALL")).await?;
     let mut uids: Vec<u32> = uids_set.into_iter().collect();
     uids.sort_unstable();
     for chunk in uids.chunks(500) {
@@ -1788,22 +1881,26 @@ pub async fn empty_folder(
             .map(|u| u.to_string())
             .collect::<Vec<_>>()
             .join(",");
-        let mut stores = session
-            .uid_store(&set, "+FLAGS.SILENT (\\Deleted)")
-            .await
-            .map_err(|e| format!("批量标记删除失败: {e}"))?;
-        while stores.next().await.is_some() {}
+        imap_timeout("批量标记删除", async {
+            let mut stores = session
+                .uid_store(&set, "+FLAGS.SILENT (\\Deleted)")
+                .await
+                .map_err(|e| format!("{e}"))?;
+            while stores.next().await.is_some() {}
+            Ok::<(), String>(())
+        })
+        .await?;
     }
     if !uids.is_empty() {
-        {
-            let mut expunged = std::pin::pin!(session
-                .expunge()
-                .await
-                .map_err(|e| format!("执行 EXPUNGE 失败: {e}"))?);
+        imap_timeout("执行 EXPUNGE", async {
+            let mut expunged =
+                std::pin::pin!(session.expunge().await.map_err(|e| format!("{e}"))?);
             while expunged.as_mut().next().await.is_some() {}
-        }
+            Ok::<(), String>(())
+        })
+        .await?;
     }
-    let _ = session.logout().await;
+    let _ = imap_timeout("IMAP 登出", session.logout()).await;
     Ok(())
 }
 
@@ -1814,11 +1911,12 @@ pub async fn create_folder(
     folder_path: &str,
 ) -> Result<(), String> {
     let mut session = connect_imap(account, password).await?;
-    session
-        .create(folder_path)
-        .await
-        .map_err(|e| format!("创建文件夹 {folder_path} 失败: {e}"))?;
-    let _ = session.logout().await;
+    imap_timeout(
+        &format!("创建文件夹 {folder_path}"),
+        session.create(folder_path),
+    )
+    .await?;
+    let _ = imap_timeout("IMAP 登出", session.logout()).await;
     Ok(())
 }
 
@@ -1830,33 +1928,37 @@ pub async fn rename_folder(
     new_name: &str,
 ) -> Result<Option<(String, Option<String>)>, String> {
     let mut session = connect_imap(account, password).await?;
-    let mut stream = session
-        .list(None, Some("*"))
-        .await
-        .map_err(|e| format!("拉取文件夹列表失败: {e}"))?;
-    let mut delimiter = None;
-    let mut found = false;
-    while let Some(item) = stream.next().await {
-        let entry = item.map_err(|e| format!("读取文件夹列表失败: {e}"))?;
-        if entry.name() == old_path {
-            delimiter = entry.delimiter().map(str::to_owned);
-            found = true;
+    let (found, delimiter) = imap_timeout("拉取文件夹列表", async {
+        let mut stream = session
+            .list(None, Some("*"))
+            .await
+            .map_err(|e| format!("{e}"))?;
+        let mut delimiter = None;
+        let mut found = false;
+        while let Some(item) = stream.next().await {
+            let entry = item.map_err(|e| format!("读取文件夹列表失败: {e}"))?;
+            if entry.name() == old_path {
+                delimiter = entry.delimiter().map(str::to_owned);
+                found = true;
+            }
         }
-    }
-    drop(stream);
+        Ok::<(bool, Option<String>), String>((found, delimiter))
+    })
+    .await?;
     if !found {
         return Err(format!("文件夹不存在: {old_path}"));
     }
     let new_path = renamed_folder_path(old_path, new_name, delimiter.as_deref());
     if new_path == old_path {
-        let _ = session.logout().await;
+        let _ = imap_timeout("IMAP 登出", session.logout()).await;
         return Ok(None);
     }
-    session
-        .rename(old_path, &new_path)
-        .await
-        .map_err(|e| format!("重命名文件夹 {old_path} -> {new_path} 失败: {e}"))?;
-    let _ = session.logout().await;
+    imap_timeout(
+        &format!("重命名文件夹 {old_path} -> {new_path}"),
+        session.rename(old_path, &new_path),
+    )
+    .await?;
+    let _ = imap_timeout("IMAP 登出", session.logout()).await;
     Ok(Some((new_path, delimiter)))
 }
 
@@ -1877,40 +1979,96 @@ pub async fn delete_folder(
     folder_path: &str,
 ) -> Result<(), String> {
     let mut session = connect_imap(account, password).await?;
-    session
-        .delete(folder_path)
-        .await
-        .map_err(|e| format!("删除文件夹 {folder_path} 失败: {e}"))?;
-    let _ = session.logout().await;
+    imap_timeout(
+        &format!("删除文件夹 {folder_path}"),
+        session.delete(folder_path),
+    )
+    .await?;
+    let _ = imap_timeout("IMAP 登出", session.logout()).await;
     Ok(())
 }
 
-/// Move a message to another mailbox via `UID MOVE` (RFC 6851).
+fn supports_imap_move<'a>(atoms: impl Iterator<Item = &'a str>) -> bool {
+    atoms
+        .into_iter()
+        .any(|s| s.eq_ignore_ascii_case("MOVE") || s.eq_ignore_ascii_case("IMAP4rev2"))
+}
+
+fn quote_imap_mailbox(name: &str) -> Result<String, String> {
+    if name.contains(['\r', '\n']) {
+        return Err("目标文件夹路径包含非法换行符".to_string());
+    }
+    Ok(format!(
+        "\"{}\"",
+        name.replace('\\', "\\\\").replace('"', "\\\"")
+    ))
+}
+
+async fn move_selected_uid<T>(
+    session: &mut async_imap::Session<T>,
+    uid: u32,
+    dest_folder: &str,
+) -> Result<(), String>
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + std::fmt::Debug + Send,
+{
+    let caps = imap_timeout("读取 IMAP 能力", session.capabilities()).await?;
+    let has_move = supports_imap_move(caps.iter().filter_map(|cap| match cap {
+        async_imap::types::Capability::Atom(atom) => Some(atom.as_str()),
+        _ => None,
+    }));
+    if has_move {
+        imap_timeout(
+            &format!("移动邮件到 {dest_folder}"),
+            session.uid_mv(uid.to_string(), dest_folder),
+        )
+        .await
+    } else {
+        let has_targeted_expunge =
+            supports_targeted_expunge(caps.iter().filter_map(|cap| match cap {
+                async_imap::types::Capability::Atom(atom) => Some(atom.as_str()),
+                _ => None,
+            }));
+        if !has_targeted_expunge {
+            return Err("服务器不支持 MOVE 或 UIDPLUS，无法安全移动邮件".to_string());
+        }
+        let quoted_dest = quote_imap_mailbox(dest_folder)?;
+        imap_timeout(
+            &format!("复制邮件到 {dest_folder}"),
+            session.uid_copy(uid.to_string(), &quoted_dest),
+        )
+        .await?;
+        expunge_selected_uid(session, uid).await
+    }
+}
+
+/// Move a message to another mailbox via `UID MOVE` (RFC 6851), falling back to
+/// `UID COPY` + `UID STORE +FLAGS (\Deleted)` + `UID EXPUNGE` when `MOVE` is absent.
 pub async fn move_message(
     account: &AccountConfig,
     password: &str,
     src_folder: &str,
     uid: u32,
     dest_folder: &str,
+    expected_uid_validity: Option<u32>,
 ) -> Result<(), String> {
     if dest_folder.trim().is_empty() {
         return Err("目标文件夹路径不能为空".to_string());
     }
     let mut session = connect_imap(account, password).await?;
-    session
-        .select(src_folder)
-        .await
-        .map_err(|e| format!("打开文件夹 {src_folder} 失败: {e}"))?;
-    session
-        .uid_mv(uid.to_string(), dest_folder)
-        .await
-        .map_err(|e| format!("移动邮件到 {dest_folder} 失败: {e}"))?;
-    let _ = session.logout().await;
+    let mailbox = imap_timeout(
+        &format!("打开文件夹 {src_folder}"),
+        session.select(src_folder),
+    )
+    .await?;
+    verify_uid_validity(&mailbox, expected_uid_validity)?;
+    move_selected_uid(&mut session, uid, dest_folder).await?;
+    let _ = imap_timeout("IMAP 登出", session.logout()).await;
     Ok(())
 }
 
-/// F-3 撤销：在 `current_folder` 中按 RFC Message-ID 头检索邮件并 `UID MOVE`
-/// 移回 `original_folder`（移动 / 删除后的邮件已不在本地缓存，需服务端检索定位）。
+/// F-3 撤销：在 `current_folder` 中按 RFC Message-ID 头检索邮件并移回
+/// `original_folder`（移动 / 删除后的邮件已不在本地缓存，需服务端检索定位）。
 pub async fn undo_move_by_message_id(
     account: &AccountConfig,
     password: &str,
@@ -1923,25 +2081,20 @@ pub async fn undo_move_by_message_id(
         return Err("缺少 Message-ID，无法撤销移动".to_string());
     }
     let mut session = connect_imap(account, password).await?;
-    session
-        .select(current_folder)
-        .await
-        .map_err(|e| format!("打开文件夹 {current_folder} 失败: {e}"))?;
+    imap_timeout(
+        &format!("打开文件夹 {current_folder}"),
+        session.select(current_folder),
+    )
+    .await?;
     let query = format!("HEADER Message-ID \"{}\"", escape_imap_search_arg(id));
-    let uids = session
-        .uid_search(&query)
-        .await
-        .map_err(|e| format!("检索邮件 Message-ID 失败: {e}"))?;
+    let uids = imap_timeout("检索邮件 Message-ID", session.uid_search(&query)).await?;
     // 多个命中时取最新（最大 UID），避免旧副本干扰。
     let uid = uids
         .into_iter()
         .max()
         .ok_or_else(|| "在当前文件夹中未找到该邮件，无法撤销移动".to_string())?;
-    session
-        .uid_mv(uid.to_string(), original_folder)
-        .await
-        .map_err(|e| format!("移动邮件回 {original_folder} 失败: {e}"))?;
-    let _ = session.logout().await;
+    move_selected_uid(&mut session, uid, original_folder).await?;
+    let _ = imap_timeout("IMAP 登出", session.logout()).await;
     Ok(())
 }
 
@@ -1955,10 +2108,7 @@ async fn require_targeted_expunge<T>(session: &mut async_imap::Session<T>) -> Re
 where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + std::fmt::Debug + Send,
 {
-    let caps = tokio::time::timeout(IO_TIMEOUT, session.capabilities())
-        .await
-        .map_err(|_| "读取 IMAP 能力超时".to_string())?
-        .map_err(|e| format!("读取 IMAP 能力失败: {e}"))?;
+    let caps = imap_timeout("读取 IMAP 能力", session.capabilities()).await?;
     let atoms = caps.iter().filter_map(|cap| match cap {
         async_imap::types::Capability::Atom(atom) => Some(atom.as_str()),
         _ => None,
@@ -1977,14 +2127,16 @@ async fn expunge_selected_uid<T>(
 where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + std::fmt::Debug + Send,
 {
-    session
-        .run_command_and_check_ok(format!("UID STORE {uid} +FLAGS.SILENT (\\Deleted)"))
-        .await
-        .map_err(|e| format!("标记邮件删除失败: {e}"))?;
-    session
-        .run_command_and_check_ok(format!("UID EXPUNGE {uid}"))
-        .await
-        .map_err(|e| format!("清除指定邮件失败: {e}"))
+    imap_timeout(
+        "标记邮件删除",
+        session.run_command_and_check_ok(format!("UID STORE {uid} +FLAGS.SILENT (\\Deleted)")),
+    )
+    .await?;
+    imap_timeout(
+        "清除指定邮件",
+        session.run_command_and_check_ok(format!("UID EXPUNGE {uid}")),
+    )
+    .await
 }
 
 /// Permanently delete one message when the server has no dedicated trash folder.
@@ -1993,15 +2145,18 @@ pub async fn delete_message(
     password: &str,
     folder_path: &str,
     uid: u32,
+    expected_uid_validity: Option<u32>,
 ) -> Result<(), String> {
     let mut session = connect_imap(account, password).await?;
-    session
-        .select(folder_path)
-        .await
-        .map_err(|e| format!("打开文件夹 {folder_path} 失败: {e}"))?;
+    let mailbox = imap_timeout(
+        &format!("打开文件夹 {folder_path}"),
+        session.select(folder_path),
+    )
+    .await?;
+    verify_uid_validity(&mailbox, expected_uid_validity)?;
     require_targeted_expunge(&mut session).await?;
     expunge_selected_uid(&mut session, uid).await?;
-    let _ = session.logout().await;
+    let _ = imap_timeout("IMAP 登出", session.logout()).await;
     Ok(())
 }
 
@@ -2163,53 +2318,65 @@ pub async fn strip_imap_attachment(
     uid: u32,
     name: &str,
     size: u64,
+    expected_uid_validity: Option<u32>,
 ) -> Result<(Option<u32>, Vec<u8>), String> {
     let mut session = connect_imap(account, password).await?;
-    let mailbox = session
-        .select(folder_path)
-        .await
-        .map_err(|e| format!("打开文件夹 {folder_path} 失败: {e}"))?;
+    let mailbox = imap_timeout(
+        &format!("打开文件夹 {folder_path}"),
+        session.select(folder_path),
+    )
+    .await?;
+    verify_uid_validity(&mailbox, expected_uid_validity)?;
     let uid_next = mailbox
         .uid_next
         .ok_or_else(|| "服务器未提供 UIDNEXT，已取消剥离附件".to_string())?;
     require_targeted_expunge(&mut session).await?;
 
-    let mut fetches = session
-        .uid_fetch(uid.to_string(), "(UID FLAGS INTERNALDATE BODY.PEEK[])")
-        .await
-        .map_err(|e| format!("拉取原邮件失败 (UID {uid}): {e}"))?;
+    let (raw_body, flags_str, date_str) = imap_timeout_with(
+        BODY_FETCH_TIMEOUT,
+        &format!("拉取原邮件 (UID {uid})"),
+        async {
+            let mut fetches = session
+                .uid_fetch(uid.to_string(), "(UID FLAGS INTERNALDATE BODY.PEEK[])")
+                .await
+                .map_err(|e| format!("{e}"))?;
 
-    let mut raw_body: Option<Vec<u8>> = None;
-    let mut flags_str: Option<String> = None;
-    let mut date_str: Option<String> = None;
+            let mut raw_body: Option<Vec<u8>> = None;
+            let mut flags_str: Option<String> = None;
+            let mut date_str: Option<String> = None;
 
-    while let Some(fetch_res) = fetches.next().await {
-        if let Ok(fetch) = fetch_res {
-            if fetch.uid == Some(uid) {
-                if let Some(body) = fetch.body() {
-                    raw_body = Some(body.to_vec());
+            while let Some(fetch_res) = fetches.next().await {
+                if let Ok(fetch) = fetch_res {
+                    if fetch.uid == Some(uid) {
+                        if let Some(body) = fetch.body() {
+                            raw_body = Some(body.to_vec());
+                        }
+                        let kept: Vec<String> = fetch
+                            .flags()
+                            .filter_map(|f| match f {
+                                async_imap::types::Flag::Seen => Some("\\Seen".to_string()),
+                                async_imap::types::Flag::Answered => Some("\\Answered".to_string()),
+                                async_imap::types::Flag::Flagged => Some("\\Flagged".to_string()),
+                                async_imap::types::Flag::Draft => Some("\\Draft".to_string()),
+                                async_imap::types::Flag::Custom(c) => Some(c.to_string()),
+                                _ => None,
+                            })
+                            .collect();
+                        if !kept.is_empty() {
+                            flags_str = Some(format!("({})", kept.join(" ")));
+                        }
+                        date_str = fetch
+                            .internal_date()
+                            .map(|d| format!("\"{}\"", d.format("%d-%b-%Y %H:%M:%S %z")));
+                    }
                 }
-                let kept: Vec<String> = fetch
-                    .flags()
-                    .filter_map(|f| match f {
-                        async_imap::types::Flag::Seen => Some("\\Seen".to_string()),
-                        async_imap::types::Flag::Answered => Some("\\Answered".to_string()),
-                        async_imap::types::Flag::Flagged => Some("\\Flagged".to_string()),
-                        async_imap::types::Flag::Draft => Some("\\Draft".to_string()),
-                        async_imap::types::Flag::Custom(c) => Some(c.to_string()),
-                        _ => None,
-                    })
-                    .collect();
-                if !kept.is_empty() {
-                    flags_str = Some(format!("({})", kept.join(" ")));
-                }
-                date_str = fetch
-                    .internal_date()
-                    .map(|d| format!("\"{}\"", d.format("%d-%b-%Y %H:%M:%S %z")));
             }
-        }
-    }
-    drop(fetches);
+            Ok::<(Option<Vec<u8>>, Option<String>, Option<String>), String>((
+                raw_body, flags_str, date_str,
+            ))
+        },
+    )
+    .await?;
 
     let raw = raw_body.ok_or_else(|| format!("服务器未返回 UID {uid} 的邮件内容"))?;
     let stripped = crate::strip::without_attachment(&raw, name, size, &crate::strip::note_date())
@@ -2231,41 +2398,55 @@ pub async fn strip_imap_attachment(
     // APPEND succeeded. Only replace the local UID after identifying the exact
     // rewritten bytes among messages created since SELECT.
     let uncertain = "服务器已接收新副本，但无法确认其 UID。已保留原邮件，请刷新后检查副本。";
-    let mut sizes = session
-        .uid_fetch(format!("{uid_next}:*"), "(UID RFC822.SIZE)")
-        .await
-        .map_err(|_| uncertain.to_string())?;
-    let mut candidates = Vec::new();
-    while let Some(item) = sizes.next().await {
-        let fetch = item.map_err(|_| uncertain.to_string())?;
-        if let Some(candidate) = fetch.uid.filter(|&u| u >= uid_next && u != uid) {
-            if fetch.size.map(u64::from) == Some(stripped.len() as u64) {
-                candidates.push(candidate);
+    let candidates = imap_timeout("查询新副本 UID", async {
+        let mut sizes = session
+            .uid_fetch(format!("{uid_next}:*"), "(UID RFC822.SIZE)")
+            .await
+            .map_err(|e| format!("{e}"))?;
+        let mut candidates = Vec::new();
+        while let Some(item) = sizes.next().await {
+            let fetch = item.map_err(|e| format!("{e}"))?;
+            if let Some(candidate) = fetch.uid.filter(|&u| u >= uid_next && u != uid) {
+                if fetch.size.map(u64::from) == Some(stripped.len() as u64) {
+                    candidates.push(candidate);
+                }
             }
         }
-    }
-    drop(sizes);
+        Ok::<Vec<u32>, String>(candidates)
+    })
+    .await
+    .map_err(|_| uncertain.to_string())?;
 
     let mut new_uid = None;
     for candidate in candidates {
-        let mut bodies = session
-            .uid_fetch(candidate.to_string(), "(UID BODY.PEEK[])")
-            .await
-            .map_err(|_| uncertain.to_string())?;
-        while let Some(item) = bodies.next().await {
-            let fetch = item.map_err(|_| uncertain.to_string())?;
-            if fetch.uid == Some(candidate) && fetch.body() == Some(stripped.as_slice()) {
-                if new_uid.replace(candidate).is_some() {
-                    return Err(uncertain.to_string());
+        let matched = imap_timeout_with(BODY_FETCH_TIMEOUT, "校验新副本内容", async {
+            let mut bodies = session
+                .uid_fetch(candidate.to_string(), "(UID BODY.PEEK[])")
+                .await
+                .map_err(|e| format!("{e}"))?;
+            let mut found = false;
+            while let Some(item) = bodies.next().await {
+                let fetch = item.map_err(|e| format!("{e}"))?;
+                if fetch.uid == Some(candidate) && fetch.body() == Some(stripped.as_slice()) {
+                    if found {
+                        return Err("duplicate".to_string());
+                    }
+                    found = true;
                 }
             }
+            Ok::<bool, String>(found)
+        })
+        .await
+        .map_err(|_| uncertain.to_string())?;
+        if matched && new_uid.replace(candidate).is_some() {
+            return Err(uncertain.to_string());
         }
     }
     if new_uid.is_none() {
         return Err(uncertain.to_string());
     }
     expunge_selected_uid(&mut session, uid).await?;
-    let _ = session.logout().await;
+    let _ = imap_timeout("IMAP 登出", session.logout()).await;
     Ok((new_uid, stripped))
 }
 
@@ -4284,10 +4465,11 @@ mod tests {
     }
 
     #[test]
-    fn fetched_uid_validation_rejects_partial_duplicate_and_wrong_results() {
+    fn fetched_uid_validation_allows_concurrent_expunges_and_rejects_duplicates_or_unexpected() {
         use super::validate_fetched_uids;
         assert!(validate_fetched_uids(&[1, 2], [2, 1].into_iter()).is_ok());
-        assert!(validate_fetched_uids(&[1, 2], [1].into_iter()).is_err());
+        assert!(validate_fetched_uids(&[1, 2], [1].into_iter()).is_ok());
+        assert!(validate_fetched_uids(&[1, 2], std::iter::empty()).is_ok());
         assert!(validate_fetched_uids(&[1, 2], [1, 1].into_iter()).is_err());
         assert!(validate_fetched_uids(&[1, 2], [1, 3].into_iter()).is_err());
     }
@@ -5209,5 +5391,164 @@ mod tests {
         assert!(stripped.contains("src=\"cid:logo@example.com\""));
         assert!(stripped.contains("xlink:href=\"data:image/png;base64,BBB\""));
         assert!(stripped.contains("<td>ok</td>"));
+    }
+
+    #[test]
+    fn decode_rfc2231_param_handles_non_ascii_param_keys_without_panic() {
+        use std::borrow::Cow;
+        let params = Some(vec![
+            (Cow::Borrowed("附件名称*0"), Cow::Borrowed("abc")),
+            (
+                Cow::Borrowed("filename*0*"),
+                Cow::Borrowed("utf-8''%E4%B8%AD%E6%96%87"),
+            ),
+            (Cow::Borrowed("filename*1*"), Cow::Borrowed(".txt")),
+        ]);
+        assert_eq!(
+            super::decode_rfc2231_param(&params, "filename").as_deref(),
+            Some("中文.txt")
+        );
+
+        let non_ascii_only = Some(vec![(
+            Cow::Borrowed("文件名*0"),
+            Cow::Borrowed("report.pdf"),
+        )]);
+        assert_eq!(
+            super::decode_rfc2231_param(&non_ascii_only, "filename"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn read_imap_greeting_accepts_ok_and_rejects_bye_or_eof() {
+        use tokio::io::AsyncWriteExt;
+
+        let (client_ok, mut server_ok) = tokio::io::duplex(256);
+        server_ok
+            .write_all(b"* OK IMAP4rev1 ready\r\n")
+            .await
+            .unwrap();
+        let mut c_ok = async_imap::Client::new(client_ok);
+        assert!(super::read_imap_greeting(&mut c_ok).await.is_ok());
+
+        let (client_bye, mut server_bye) = tokio::io::duplex(256);
+        server_bye
+            .write_all(b"* BYE server maintenance\r\n")
+            .await
+            .unwrap();
+        let mut c_bye = async_imap::Client::new(client_bye);
+        let err = super::read_imap_greeting(&mut c_bye).await.unwrap_err();
+        assert!(err.contains("BYE"), "{err}");
+
+        let (client_eof, server_eof) = tokio::io::duplex(256);
+        drop(server_eof);
+        let mut c_eof = async_imap::Client::new(client_eof);
+        assert!(super::read_imap_greeting(&mut c_eof).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn move_selected_uid_falls_back_to_copy_store_expunge_when_move_absent() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (client, server) = tokio::io::duplex(4096);
+        let server_task = tokio::spawn(async move {
+            let mut io = BufReader::new(server);
+            let mut seen_cmds = Vec::new();
+            loop {
+                let mut line = String::new();
+                if io.read_line(&mut line).await.unwrap() == 0 {
+                    break;
+                }
+                let trimmed = line.trim_end();
+                let (tag, cmd) = trimmed.split_once(' ').unwrap();
+                seen_cmds.push(cmd.to_string());
+                let upper = cmd.to_ascii_uppercase();
+                if upper.starts_with("LOGIN ") {
+                    io.get_mut()
+                        .write_all(format!("{tag} OK logged in\r\n").as_bytes())
+                        .await
+                        .unwrap();
+                } else if upper == "CAPABILITY" {
+                    io.get_mut()
+                        .write_all(
+                            format!("* CAPABILITY IMAP4rev1 UIDPLUS\r\n{tag} OK cap\r\n")
+                                .as_bytes(),
+                        )
+                        .await
+                        .unwrap();
+                } else if upper.starts_with("UID COPY 42 \"ARCHIVE BOX\"")
+                    || upper.starts_with("UID STORE 42 +FLAGS.SILENT (\\DELETED)")
+                    || upper.starts_with("UID EXPUNGE 42")
+                {
+                    io.get_mut()
+                        .write_all(format!("{tag} OK done\r\n").as_bytes())
+                        .await
+                        .unwrap();
+                } else {
+                    panic!("unexpected command: {trimmed}");
+                }
+            }
+            seen_cmds
+        });
+
+        let mut session = async_imap::Client::new(client)
+            .login("test", "test")
+            .await
+            .unwrap();
+        super::move_selected_uid(&mut session, 42, "Archive Box")
+            .await
+            .unwrap();
+        drop(session);
+        let cmds = server_task.await.unwrap();
+        assert!(cmds.iter().any(|c| c == "UID COPY 42 \"Archive Box\""));
+        assert!(cmds
+            .iter()
+            .any(|c| c == "UID STORE 42 +FLAGS.SILENT (\\Deleted)"));
+        assert!(cmds.iter().any(|c| c == "UID EXPUNGE 42"));
+    }
+
+    #[tokio::test]
+    async fn verify_uid_validity_rejects_mismatch_on_select() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (client, server) = tokio::io::duplex(4096);
+        let server_task = tokio::spawn(async move {
+            let mut io = BufReader::new(server);
+            for _ in 0..2 {
+                let mut line = String::new();
+                if io.read_line(&mut line).await.unwrap() == 0 {
+                    break;
+                }
+                let (tag, cmd) = line.trim_end().split_once(' ').unwrap();
+                if cmd.to_ascii_uppercase().starts_with("LOGIN ") {
+                    io.get_mut()
+                        .write_all(format!("{tag} OK logged in\r\n").as_bytes())
+                        .await
+                        .unwrap();
+                } else if cmd.to_ascii_uppercase().starts_with("SELECT ") {
+                    io.get_mut()
+                        .write_all(
+                            format!(
+                                "* 1 EXISTS\r\n* OK [UIDVALIDITY 88] ok\r\n{tag} OK selected\r\n"
+                            )
+                            .as_bytes(),
+                        )
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+        let mut session = async_imap::Client::new(client)
+            .login("test", "test")
+            .await
+            .unwrap();
+        let mb = session.select("INBOX").await.unwrap();
+        assert_eq!(
+            super::verify_uid_validity(&mb, Some(77)).unwrap_err(),
+            "UIDVALIDITY_CHANGED"
+        );
+        assert!(super::verify_uid_validity(&mb, Some(88)).is_ok());
+        assert!(super::verify_uid_validity(&mb, None).is_ok());
+        assert!(super::verify_uid_validity(&mb, Some(0)).is_ok());
+        drop(session);
+        server_task.await.unwrap();
     }
 }

@@ -4,8 +4,12 @@ use std::path::Path;
 use std::time::Duration;
 
 use lettre::message::{Attachment, Mailbox, MultiPart, SinglePart};
-use lettre::transport::smtp::authentication::Credentials;
-use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
+use lettre::transport::smtp::authentication::{Credentials, DEFAULT_MECHANISMS};
+use lettre::transport::smtp::client::{AsyncSmtpConnection, TlsParameters};
+use lettre::transport::smtp::commands::{Data, Mail, Rcpt};
+use lettre::transport::smtp::extension::{ClientId, Extension, MailBodyParameter, MailParameter};
+use lettre::transport::smtp::response::Severity;
+use lettre::{AsyncSmtpTransport, Message, Tokio1Executor};
 
 use crate::config::{AccountConfig, SecurityMode};
 
@@ -21,10 +25,10 @@ pub enum SendOutcome {
     Uncertain(String),
 }
 
-fn build_transport(
+fn resolve_smtp_credentials(
     account: &AccountConfig,
     password: &str,
-) -> Result<AsyncSmtpTransport<Tokio1Executor>, String> {
+) -> Result<(String, Credentials), String> {
     if account.smtp_host.trim().is_empty() {
         return Err("SMTP 主机地址不能为空".to_string());
     }
@@ -41,7 +45,15 @@ fn build_transport(
         account.email.clone()
     };
 
-    let creds = Credentials::new(username, password.to_string());
+    let creds = Credentials::new(username.clone(), password.to_string());
+    Ok((username, creds))
+}
+
+fn build_transport(
+    account: &AccountConfig,
+    password: &str,
+) -> Result<AsyncSmtpTransport<Tokio1Executor>, String> {
+    let (_, creds) = resolve_smtp_credentials(account, password)?;
     let builder = match account.smtp_security {
         SecurityMode::Tls => AsyncSmtpTransport::<Tokio1Executor>::relay(&account.smtp_host)
             .map_err(|e| format!("初始化 SMTP TLS 传输失败: {e}"))?
@@ -72,10 +84,35 @@ pub async fn verify_login(account: &AccountConfig, password: &str) -> Result<(),
     Ok(())
 }
 
+/// Split a comma-separated address list while preserving commas inside `"..."` quotes.
+pub(crate) fn split_address_list(raw: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in raw.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            ',' if !in_quotes => {
+                parts.push(&raw[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&raw[start..]);
+    parts
+}
+
 /// Parse a comma-separated address list into mailboxes; empty parts are skipped.
 fn parse_mailbox_list(raw: &str, label: &str) -> Result<Vec<Mailbox>, String> {
     let mut mailboxes = Vec::new();
-    for part in raw.split(',') {
+    for part in split_address_list(raw) {
         let part = part.trim();
         if part.is_empty() {
             continue;
@@ -90,16 +127,22 @@ fn parse_mailbox_list(raw: &str, label: &str) -> Result<Vec<Mailbox>, String> {
 
 /// 解析发件身份：`from_addr` 非空时覆盖账号默认身份。
 fn resolve_from_mailbox(account: &AccountConfig, from_addr: &str) -> Result<Mailbox, String> {
-    let from_str = if from_addr.trim().is_empty() {
-        if account.display_name.trim().is_empty() {
-            account.email.clone()
+    if from_addr.trim().is_empty() {
+        let addr: lettre::Address = account
+            .email
+            .trim()
+            .parse()
+            .map_err(|e| format!("发件人地址格式无效: {e}"))?;
+        let name = account.display_name.trim();
+        let name_opt = if name.is_empty() {
+            None
         } else {
-            format!("{} <{}>", account.display_name.trim(), account.email.trim())
-        }
-    } else {
-        from_addr.trim().to_string()
-    };
-    from_str
+            Some(name.to_string())
+        };
+        return Ok(Mailbox::new(name_opt, addr));
+    }
+    from_addr
+        .trim()
         .parse()
         .map_err(|e| format!("发件人地址格式无效: {e}"))
 }
@@ -185,7 +228,7 @@ fn assemble_body(
     let built = if attachment_paths.is_empty() {
         match alternative {
             Some(alt) => builder.multipart(alt),
-            None => builder.body(body_text.to_string()),
+            None => builder.singlepart(SinglePart::plain(body_text.to_string())),
         }
     } else {
         let mut multipart = match alternative {
@@ -281,6 +324,150 @@ fn build_smtp_envelope(
         .map_err(|e| format!("OpenPGP 发信信封无效: {e}"))
 }
 
+async fn send_envelope_on_connection(
+    conn: &mut AsyncSmtpConnection,
+    envelope: &lettre::address::Envelope,
+    raw_bytes: &[u8],
+    action_label: &str,
+) -> SendOutcome {
+    let mut mail_options = Vec::new();
+    let has_non_ascii_addresses = envelope
+        .from()
+        .is_some_and(|a| !AsRef::<str>::as_ref(a).is_ascii())
+        || envelope
+            .to()
+            .iter()
+            .any(|a| !AsRef::<str>::as_ref(a).is_ascii());
+    if has_non_ascii_addresses {
+        if !conn.server_info().supports_feature(Extension::SmtpUtfEight) {
+            conn.abort().await;
+            return SendOutcome::Failed(
+                "SMTP 服务器不支持 SMTPUTF8，无法发送非 ASCII 邮箱地址".to_string(),
+            );
+        }
+        mail_options.push(MailParameter::SmtpUtfEight);
+    }
+    if !raw_bytes.is_ascii() {
+        if !conn.server_info().supports_feature(Extension::EightBitMime) {
+            conn.abort().await;
+            return SendOutcome::Failed(
+                "SMTP 服务器不支持 8BITMIME，无法发送非 ASCII 邮件内容".to_string(),
+            );
+        }
+        mail_options.push(MailParameter::Body(MailBodyParameter::EightBitMime));
+    }
+
+    if let Err(e) = conn
+        .command(Mail::new(envelope.from().cloned(), mail_options))
+        .await
+    {
+        conn.abort().await;
+        return SendOutcome::Failed(format!("SMTP {action_label}被拒绝: {e}"));
+    }
+    for to_address in envelope.to() {
+        if let Err(e) = conn.command(Rcpt::new(to_address.clone(), vec![])).await {
+            conn.abort().await;
+            return SendOutcome::Failed(format!("SMTP {action_label}被拒绝: {e}"));
+        }
+    }
+    match conn.command(Data).await {
+        Ok(resp) if resp.code().severity == Severity::PositiveIntermediate => {}
+        Ok(resp) => {
+            conn.abort().await;
+            let msg = resp.message().collect::<Vec<_>>().join(" ");
+            return SendOutcome::Failed(format!(
+                "SMTP {action_label}被拒绝 (DATA 状态 {}): {msg}",
+                resp.code(),
+            ));
+        }
+        Err(e) => {
+            conn.abort().await;
+            return SendOutcome::Failed(format!("SMTP {action_label}被拒绝: {e}"));
+        }
+    }
+
+    match conn.message(raw_bytes).await {
+        Ok(resp) if resp.code().severity == Severity::PositiveCompletion => {
+            let _ = conn.quit().await;
+            SendOutcome::Accepted
+        }
+        Ok(resp) => {
+            conn.abort().await;
+            let msg = resp.message().collect::<Vec<_>>().join(" ");
+            SendOutcome::Failed(format!(
+                "SMTP {action_label}被拒绝 ({}): {msg}",
+                resp.code(),
+            ))
+        }
+        Err(e) => {
+            conn.abort().await;
+            if e.is_permanent() || e.is_transient() || e.is_client() {
+                SendOutcome::Failed(format!("SMTP {action_label}被拒绝: {e}"))
+            } else {
+                SendOutcome::Uncertain(format!(
+                    "{action_label}结果待确认（传输未收到最终回执）: {e}"
+                ))
+            }
+        }
+    }
+}
+
+async fn connect_and_send_via_smtp(
+    account: &AccountConfig,
+    password: &str,
+    envelope: &lettre::address::Envelope,
+    raw_bytes: &[u8],
+    action_label: &str,
+) -> SendOutcome {
+    let (_, creds) = match resolve_smtp_credentials(account, password) {
+        Ok(v) => v,
+        Err(e) => return SendOutcome::Failed(e),
+    };
+    let tls_params = match TlsParameters::new(account.smtp_host.clone()) {
+        Ok(p) => p,
+        Err(e) => return SendOutcome::Failed(format!("初始化 SMTP TLS 参数失败: {e}")),
+    };
+    let hello = ClientId::default();
+    let mut conn = match account.smtp_security {
+        SecurityMode::Tls => match AsyncSmtpConnection::connect_tokio1(
+            (account.smtp_host.as_str(), account.smtp_port),
+            Some(SMTP_TIMEOUT),
+            &hello,
+            Some(tls_params),
+            None,
+        )
+        .await
+        {
+            Ok(c) => c,
+            Err(e) => return SendOutcome::Failed(format!("SMTP 连接失败: {e}")),
+        },
+        SecurityMode::StartTls => {
+            let mut c = match AsyncSmtpConnection::connect_tokio1(
+                (account.smtp_host.as_str(), account.smtp_port),
+                Some(SMTP_TIMEOUT),
+                &hello,
+                None,
+                None,
+            )
+            .await
+            {
+                Ok(c) => c,
+                Err(e) => return SendOutcome::Failed(format!("SMTP 连接失败: {e}")),
+            };
+            if let Err(e) = c.starttls(tls_params, &hello).await {
+                c.abort().await;
+                return SendOutcome::Failed(format!("SMTP STARTTLS 失败: {e}"));
+            }
+            c
+        }
+    };
+    if let Err(e) = conn.auth(DEFAULT_MECHANISMS, &creds).await {
+        conn.abort().await;
+        return SendOutcome::Failed(format!("SMTP 认证失败: {e}"));
+    }
+    send_envelope_on_connection(&mut conn, envelope, raw_bytes, action_label).await
+}
+
 /// Build and send an email, also returning the serialized RFC 822 bytes when accepted
 /// so the caller can independently append a Sent copy via IMAP.
 ///
@@ -324,10 +511,6 @@ pub async fn send_message_with_raw(
         Ok(m) => m,
         Err(e) => return (SendOutcome::Failed(e), None),
     };
-    let transport = match build_transport(account, password) {
-        Ok(t) => t,
-        Err(e) => return (SendOutcome::Failed(e), None),
-    };
 
     if let Some(plan) = pgp_plan {
         let raw_rfc822 = email.formatted();
@@ -343,37 +526,16 @@ pub async fn send_message_with_raw(
             Ok(envelope) => envelope,
             Err(e) => return (SendOutcome::Failed(e), None),
         };
-        match transport.send_raw(&envelope, &sealed).await {
-            Ok(_) => (SendOutcome::Accepted, Some(sealed)),
-            Err(e) => {
-                if e.is_transient() || e.is_timeout() || e.is_client() {
-                    (
-                        SendOutcome::Uncertain(format!(
-                            "发送结果待确认（传输未收到最终回执）: {e}"
-                        )),
-                        None,
-                    )
-                } else {
-                    (SendOutcome::Failed(format!("SMTP 发送被拒绝: {e}")), None)
-                }
-            }
+        match connect_and_send_via_smtp(account, password, &envelope, &sealed, "发送").await {
+            SendOutcome::Accepted => (SendOutcome::Accepted, Some(sealed)),
+            other => (other, None),
         }
     } else {
+        let envelope = email.envelope().clone();
         let raw_rfc822 = email.formatted();
-        match transport.send(email).await {
-            Ok(_) => (SendOutcome::Accepted, Some(raw_rfc822)),
-            Err(e) => {
-                if e.is_transient() || e.is_timeout() || e.is_client() {
-                    (
-                        SendOutcome::Uncertain(format!(
-                            "发送结果待确认（传输未收到最终回执）: {e}"
-                        )),
-                        None,
-                    )
-                } else {
-                    (SendOutcome::Failed(format!("SMTP 发送被拒绝: {e}")), None)
-                }
-            }
+        match connect_and_send_via_smtp(account, password, &envelope, &raw_rfc822, "发送").await {
+            SendOutcome::Accepted => (SendOutcome::Accepted, Some(raw_rfc822)),
+            other => (other, None),
         }
     }
 }
@@ -394,7 +556,7 @@ pub async fn send_raw_message(
         Err(e) => return SendOutcome::Failed(format!("回执发件人地址无效: {e}")),
     };
     let mut rcpts: Vec<lettre::Address> = Vec::new();
-    for part in to_addr.split(',') {
+    for part in split_address_list(to_addr) {
         let part = part.trim();
         if part.is_empty() {
             continue;
@@ -409,20 +571,7 @@ pub async fn send_raw_message(
         Ok(envelope) => envelope,
         Err(e) => return SendOutcome::Failed(format!("回执信封无效: {e}")),
     };
-    let transport = match build_transport(account, password) {
-        Ok(t) => t,
-        Err(e) => return SendOutcome::Failed(e),
-    };
-    match transport.send_raw(&envelope, raw).await {
-        Ok(_) => SendOutcome::Accepted,
-        Err(e) => {
-            if e.is_transient() || e.is_timeout() || e.is_client() {
-                SendOutcome::Uncertain(format!("回执发送结果待确认（传输未收到最终回执）: {e}"))
-            } else {
-                SendOutcome::Failed(format!("SMTP 拒绝回执: {e}"))
-            }
-        }
-    }
+    connect_and_send_via_smtp(account, password, &envelope, raw, "回执发送").await
 }
 
 #[cfg(test)]
@@ -540,7 +689,7 @@ mod tests {
         assert!(raw.contains("image/png"), "缺图片类型: {raw}");
     }
 
-    /// 纯文本模式仍发单段 text/plain（不引入 multipart 开销）。
+    /// 纯文本模式仍发单段 text/plain（带 UTF-8 Content-Type，不引入 multipart 开销）。
     #[test]
     fn plain_body_keeps_single_part() {
         let account = AccountConfig {
@@ -552,13 +701,150 @@ mod tests {
             .expect("envelope builds");
         let message = assemble_body(builder, "只有纯文本", None, &[]).expect("body assembles");
         let raw = String::from_utf8(message.formatted()).expect("utf8 message");
-        // 单段纯文本不写 Content-Type（RFC 默认即 text/plain）。
         assert!(
             !raw.contains("multipart/alternative"),
             "不该有多段正文: {raw}"
         );
         assert!(!raw.contains("text/html"), "不该有 HTML 段: {raw}");
-        assert!(!raw.contains("Content-Type:"), "不该写 Content-Type: {raw}");
+        assert!(
+            raw.contains("Content-Type: text/plain"),
+            "应包含 text/plain Content-Type: {raw}"
+        );
+        assert!(
+            raw.to_ascii_lowercase().contains("utf-8"),
+            "应包含 utf-8 charset: {raw}"
+        );
+    }
+
+    #[test]
+    fn parse_mailbox_list_preserves_quoted_commas_and_display_name() {
+        let list = parse_mailbox_list(
+            "\"Doe, John\" <john@example.com>, Alice <alice@example.com>",
+            "收件人",
+        )
+        .expect("quoted comma should not split mailbox");
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].name.as_deref(), Some("Doe, John"));
+        assert_eq!(list[0].email.to_string(), "john@example.com");
+
+        let account = AccountConfig {
+            email: "me@example.com".to_string(),
+            display_name: "Doe, John".to_string(),
+            ..Default::default()
+        };
+        let from_mb = resolve_from_mailbox(&account, "").expect("display name with comma works");
+        assert_eq!(from_mb.name.as_deref(), Some("Doe, John"));
+    }
+
+    #[tokio::test]
+    async fn smtp_pre_data_failures_return_failed_and_post_data_drop_returns_uncertain() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        // 1. Pre-DATA connect failure (unreachable closed port) -> Failed, never Uncertain.
+        let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+        let account = AccountConfig {
+            email: "me@example.com".to_string(),
+            smtp_host: "127.0.0.1".to_string(),
+            smtp_port: closed_port,
+            smtp_security: SecurityMode::StartTls,
+            ..Default::default()
+        };
+        let envelope = lettre::address::Envelope::new(
+            Some("me@example.com".parse().unwrap()),
+            vec!["to@example.com".parse().unwrap()],
+        )
+        .unwrap();
+        let outcome =
+            connect_and_send_via_smtp(&account, "pw", &envelope, b"Subject: x\r\n\r\nhi", "发送")
+                .await;
+        assert!(
+            matches!(outcome, SendOutcome::Failed(_)),
+            "expected Failed on connect error, got {outcome:?}"
+        );
+
+        // 2. Pre-DATA transient/4xx rejection at MAIL FROM -> Failed.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (r, mut w) = stream.into_split();
+            let mut reader = BufReader::new(r);
+            w.write_all(b"220 localhost ESMTP\r\n").await.unwrap();
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line).await;
+            w.write_all(b"250-localhost\r\n250 8BITMIME\r\n")
+                .await
+                .unwrap();
+            line.clear();
+            let _ = reader.read_line(&mut line).await;
+            w.write_all(b"451 4.7.0 Temporary local error\r\n")
+                .await
+                .unwrap();
+        });
+        let mut conn = AsyncSmtpConnection::connect_tokio1(
+            ("127.0.0.1", port),
+            Some(Duration::from_secs(5)),
+            &ClientId::default(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let pre_data_outcome =
+            send_envelope_on_connection(&mut conn, &envelope, b"Subject: x\r\n\r\nhi", "发送")
+                .await;
+        srv.await.unwrap();
+        assert!(
+            matches!(pre_data_outcome, SendOutcome::Failed(_)),
+            "expected Failed on pre-DATA 451, got {pre_data_outcome:?}"
+        );
+
+        // 3. Drop connection AFTER DATA 354 -> Uncertain.
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        let srv2 = tokio::spawn(async move {
+            let (stream, _) = listener2.accept().await.unwrap();
+            let (r, mut w) = stream.into_split();
+            let mut reader = BufReader::new(r);
+            w.write_all(b"220 localhost ESMTP\r\n").await.unwrap();
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            w.write_all(b"250-localhost\r\n250 8BITMIME\r\n")
+                .await
+                .unwrap();
+            line.clear();
+            reader.read_line(&mut line).await.unwrap(); // MAIL FROM
+            w.write_all(b"250 OK\r\n").await.unwrap();
+            line.clear();
+            reader.read_line(&mut line).await.unwrap(); // RCPT TO
+            w.write_all(b"250 OK\r\n").await.unwrap();
+            line.clear();
+            reader.read_line(&mut line).await.unwrap(); // DATA
+            w.write_all(b"354 End data with <CR><LF>.<CR><LF>\r\n")
+                .await
+                .unwrap();
+            drop(w);
+            drop(reader);
+        });
+        let mut conn2 = AsyncSmtpConnection::connect_tokio1(
+            ("127.0.0.1", port2),
+            Some(Duration::from_secs(5)),
+            &ClientId::default(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let post_data_outcome =
+            send_envelope_on_connection(&mut conn2, &envelope, b"Subject: x\r\n\r\nhi", "发送")
+                .await;
+        srv2.await.unwrap();
+        assert!(
+            matches!(post_data_outcome, SendOutcome::Uncertain(_)),
+            "expected Uncertain on post-DATA drop, got {post_data_outcome:?}"
+        );
     }
 
     /// 未指定自定义 From / Reply-To 时沿用账号身份，且不产生 Reply-To 头。

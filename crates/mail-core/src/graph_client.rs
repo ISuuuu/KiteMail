@@ -360,24 +360,37 @@ pub fn fetch_folder_headers_before(
     fetch_headers_from_url(access_token, &url)
 }
 
-/// Search messages across the mailbox using Microsoft Graph `$search` with timeout protection.
-pub fn search_messages(
-    access_token: &str,
-    query: &str,
-    limit: usize,
-) -> Result<Vec<(CachedHeaderInput, String)>, String> {
+#[derive(Clone, Debug)]
+pub struct GraphSearchHit {
+    pub header: CachedHeaderInput,
+    pub remote_id: String,
+    pub parent_folder_id: String,
+}
+
+fn search_messages_url(query: &str, limit: usize) -> Option<String> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
-        return Ok(Vec::new());
+        return None;
     }
     let sanitized = trimmed.replace('"', " ");
     let quoted = format!("\"{sanitized}\"");
     let encoded_search = urlencoding_segment(&quoted);
     let top = limit.clamp(1, 100);
-    let url = format!(
+    Some(format!(
         "{GRAPH_BASE}/messages?$search={encoded_search}&$top={top}&\
-         $select=id,subject,from,toRecipients,ccRecipients,receivedDateTime,isRead,flag,hasAttachments,bodyPreview,internetMessageId"
-    );
+         $select=id,parentFolderId,subject,from,toRecipients,ccRecipients,receivedDateTime,isRead,flag,hasAttachments,bodyPreview,internetMessageId"
+    ))
+}
+
+/// Search messages across the mailbox using Microsoft Graph `$search` with timeout protection.
+pub fn search_messages(
+    access_token: &str,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<GraphSearchHit>, String> {
+    let Some(url) = search_messages_url(query, limit) else {
+        return Ok(Vec::new());
+    };
     let resp = graph_agent()
         .get(&url)
         .timeout(std::time::Duration::from_secs(15))
@@ -391,8 +404,7 @@ pub fn search_messages(
         .into_json()
         .map_err(|e| format!("解析 Graph 搜索结果失败: {e}"))?;
 
-    let (items, _) = parse_graph_messages_json(&json);
-    Ok(items)
+    Ok(parse_graph_search_json(&json))
 }
 
 fn fetch_headers_from_url(
@@ -417,6 +429,100 @@ fn fetch_headers_from_url(
     Ok(parse_graph_messages_json(&json))
 }
 
+fn parse_graph_message_item(msg: &serde_json::Value) -> Option<GraphSearchHit> {
+    let remote_id = msg["id"].as_str()?;
+    let parent_folder_id = msg["parentFolderId"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let uid = remote_id_uid(remote_id);
+    let message_id = msg["internetMessageId"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let conversation_id = msg["conversationId"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let sender = format_graph_address(&msg["from"]["emailAddress"]);
+    let recipients = msg["toRecipients"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .map(|r| format_graph_address(&r["emailAddress"]))
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+    let cc = msg["ccRecipients"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .map(|r| format_graph_address(&r["emailAddress"]))
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+    let subject = msg["subject"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("(无主题)")
+        .to_string();
+    let preview = msg["bodyPreview"]
+        .as_str()
+        .unwrap_or_default()
+        .replace('\r', " ")
+        .replace('\n', " ");
+
+    let received = msg["receivedDateTime"].as_str().unwrap_or_default();
+    let (date_ts, date_display) = chrono::DateTime::parse_from_rfc3339(received)
+        .map(|dt| {
+            let ts = dt.timestamp();
+            let disp = dt
+                .with_timezone(&chrono::Local)
+                .format("%m-%d %H:%M")
+                .to_string();
+            (ts, disp)
+        })
+        .unwrap_or((uid as i64, String::new()));
+
+    let unread = !msg["isRead"].as_bool().unwrap_or(false);
+    let flagged = msg["flag"]["flagStatus"].as_str() == Some("flagged");
+    let has_attachment = msg["hasAttachments"].as_bool().unwrap_or(false);
+
+    Some(GraphSearchHit {
+        header: CachedHeaderInput {
+            uid,
+            message_id,
+            in_reply_to: String::new(),
+            references_header: conversation_id,
+            sender,
+            recipients,
+            cc,
+            subject,
+            preview,
+            date_ts,
+            date_display,
+            unread,
+            flagged,
+            has_attachment,
+        },
+        remote_id: remote_id.to_string(),
+        parent_folder_id,
+    })
+}
+
+fn parse_graph_search_json(json: &serde_json::Value) -> Vec<GraphSearchHit> {
+    json["value"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(parse_graph_message_item).collect())
+        .unwrap_or_default()
+}
+
 fn parse_graph_messages_json(
     json: &serde_json::Value,
 ) -> (Vec<(CachedHeaderInput, String)>, Option<String>) {
@@ -426,91 +532,10 @@ fn parse_graph_messages_json(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
 
-    let mut items = Vec::new();
-    if let Some(arr) = json["value"].as_array() {
-        for msg in arr {
-            let Some(remote_id) = msg["id"].as_str() else {
-                continue;
-            };
-            let uid = remote_id_uid(remote_id);
-            let message_id = msg["internetMessageId"]
-                .as_str()
-                .unwrap_or_default()
-                .to_string();
-            let conversation_id = msg["conversationId"]
-                .as_str()
-                .unwrap_or_default()
-                .trim()
-                .to_string();
-            let sender = format_graph_address(&msg["from"]["emailAddress"]);
-            let recipients = msg["toRecipients"]
-                .as_array()
-                .map(|list| {
-                    list.iter()
-                        .map(|r| format_graph_address(&r["emailAddress"]))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                })
-                .unwrap_or_default();
-            let cc = msg["ccRecipients"]
-                .as_array()
-                .map(|list| {
-                    list.iter()
-                        .map(|r| format_graph_address(&r["emailAddress"]))
-                        .filter(|s| !s.is_empty())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                })
-                .unwrap_or_default();
-            let subject = msg["subject"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("(无主题)")
-                .to_string();
-            let preview = msg["bodyPreview"]
-                .as_str()
-                .unwrap_or_default()
-                .replace('\r', " ")
-                .replace('\n', " ");
-
-            let received = msg["receivedDateTime"].as_str().unwrap_or_default();
-            let (date_ts, date_display) = chrono::DateTime::parse_from_rfc3339(received)
-                .map(|dt| {
-                    let ts = dt.timestamp();
-                    let disp = dt
-                        .with_timezone(&chrono::Local)
-                        .format("%m-%d %H:%M")
-                        .to_string();
-                    (ts, disp)
-                })
-                .unwrap_or((uid as i64, String::new()));
-
-            let unread = !msg["isRead"].as_bool().unwrap_or(false);
-            let flagged = msg["flag"]["flagStatus"].as_str() == Some("flagged");
-            let has_attachment = msg["hasAttachments"].as_bool().unwrap_or(false);
-
-            items.push((
-                CachedHeaderInput {
-                    uid,
-                    message_id,
-                    in_reply_to: String::new(),
-                    references_header: conversation_id,
-                    sender,
-                    recipients,
-                    cc,
-                    subject,
-                    preview,
-                    date_ts,
-                    date_display,
-                    unread,
-                    flagged,
-                    has_attachment,
-                },
-                remote_id.to_string(),
-            ));
-        }
-    }
+    let items = parse_graph_search_json(json)
+        .into_iter()
+        .map(|hit| (hit.header, hit.remote_id))
+        .collect();
 
     (items, next_link)
 }
@@ -866,6 +891,11 @@ pub(crate) fn permanent_delete_outcome(status: u16) -> Result<(), String> {
     }
 }
 
+fn build_undo_move_filter(rfc_message_id: &str) -> String {
+    let escaped = rfc_message_id.replace('\'', "''");
+    format!("internetMessageId eq '{escaped}'")
+}
+
 /// F-3 撤销：按 `internetMessageId` 在 `current_folder_id` 中检索邮件并移回
 /// `original_folder_id`（移动 / 删除后的邮件已不在本地缓存，需服务端检索定位）。
 pub fn undo_move_by_message_id(
@@ -879,7 +909,7 @@ pub fn undo_move_by_message_id(
         return Err("缺少 Message-ID，无法撤销移动".to_string());
     }
     let encoded_folder = urlencoding_segment(current_folder_id);
-    let filter = format!("internetMessageId eq '{id}'");
+    let filter = build_undo_move_filter(id);
     let encoded_filter = urlencoding_segment(&filter);
     let url = format!(
         "{GRAPH_BASE}/mailFolders/{encoded_folder}/messages?$filter={encoded_filter}&$select=id&$top=1"
@@ -966,7 +996,10 @@ pub fn send_message(
     body_html: Option<&str>,
     attachment_paths: &[String],
 ) -> SendOutcome {
-    let to_list = graph_recipient_array(to_addr);
+    let to_list = match graph_recipient_array(to_addr, "收件人") {
+        Ok(list) => list,
+        Err(e) => return SendOutcome::Failed(e),
+    };
     if to_list.is_empty() {
         return SendOutcome::Failed("Recipient address is empty".to_string());
     }
@@ -1030,16 +1063,25 @@ pub fn send_message(
         message_obj["attachments"] = serde_json::Value::Array(graph_attachments);
     }
 
-    let cc_recipients = graph_recipient_array(cc_addrs);
+    let cc_recipients = match graph_recipient_array(cc_addrs, "抄送") {
+        Ok(list) => list,
+        Err(e) => return SendOutcome::Failed(e),
+    };
     if !cc_recipients.is_empty() {
         message_obj["ccRecipients"] = serde_json::Value::Array(cc_recipients);
     }
-    let bcc_recipients = graph_recipient_array(bcc_addrs);
+    let bcc_recipients = match graph_recipient_array(bcc_addrs, "密送") {
+        Ok(list) => list,
+        Err(e) => return SendOutcome::Failed(e),
+    };
     if !bcc_recipients.is_empty() {
         message_obj["bccRecipients"] = serde_json::Value::Array(bcc_recipients);
     }
     if let Some(rt) = reply_to {
-        let reply_to_recipients = graph_recipient_array(rt);
+        let reply_to_recipients = match graph_recipient_array(rt, "Reply-To") {
+            Ok(list) => list,
+            Err(e) => return SendOutcome::Failed(e),
+        };
         if !reply_to_recipients.is_empty() {
             message_obj["replyTo"] = serde_json::Value::Array(reply_to_recipients);
         }
@@ -1111,31 +1153,37 @@ fn format_graph_address(addr: &serde_json::Value) -> String {
     }
 }
 
-fn extract_email_address(input: &str) -> String {
+fn extract_email_address(input: &str) -> Option<String> {
     let trimmed = input.trim();
     if let (Some(start), Some(end)) = (trimmed.rfind('<'), trimmed.rfind('>')) {
-        if start < end {
-            return trimmed[start + 1..end].trim().to_string();
+        if start < end && trimmed[end + 1..].trim().is_empty() {
+            return Some(trimmed[start + 1..end].trim().to_string());
         }
+        return None;
     }
-    trimmed.to_string()
+    if trimmed.contains('<') || trimmed.contains('>') {
+        return None;
+    }
+    Some(trimmed.to_string())
 }
 
-/// Build a Graph `ccRecipients` / `bccRecipients` array from a
-/// comma-separated address list, skipping parts without a usable address.
-fn graph_recipient_array(raw: &str) -> Vec<serde_json::Value> {
-    raw.split(',')
-        .filter_map(|part| {
-            let address = extract_email_address(part);
-            if address.is_empty() || !address.contains('@') {
-                None
-            } else {
-                Some(serde_json::json!({
-                    "emailAddress": { "address": address }
-                }))
-            }
-        })
-        .collect()
+/// Build a Graph `toRecipients` / `ccRecipients` / `bccRecipients` array from a
+/// quote-aware comma-separated address list, returning `Err` on invalid addresses.
+fn graph_recipient_array(raw: &str, label: &str) -> Result<Vec<serde_json::Value>, String> {
+    let mut recipients = Vec::new();
+    for part in crate::smtp_client::split_address_list(raw) {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let address = extract_email_address(trimmed)
+            .filter(|addr| addr.parse::<lettre::Address>().is_ok())
+            .ok_or_else(|| format!("{label}地址格式无效 ({trimmed})"))?;
+        recipients.push(serde_json::json!({
+            "emailAddress": { "address": address }
+        }));
+    }
+    Ok(recipients)
 }
 
 fn urlencoding_segment(input: &str) -> String {
@@ -1152,17 +1200,50 @@ mod tests {
 
     #[test]
     fn graph_recipient_array_keeps_every_address_in_comma_list() {
-        // To 栏逗号分隔的多个收件人必须全部保留（修复多收件人漏发）。
-        let addrs = graph_recipient_array("Alice <alice@example.com>, bob@example.com ,  ");
+        // To 栏逗号分隔的多个收件人必须全部保留（修复多收件人漏发），且保留引号内逗号。
+        let addrs = graph_recipient_array(
+            "\"Doe, John\" <john@example.com>, Alice <alice@example.com>, bob@example.com ,  ",
+            "收件人",
+        )
+        .unwrap();
         let emails: Vec<&str> = addrs
             .iter()
             .map(|v| v["emailAddress"]["address"].as_str().unwrap())
             .collect();
-        assert_eq!(emails, vec!["alice@example.com", "bob@example.com"]);
+        assert_eq!(
+            emails,
+            vec!["john@example.com", "alice@example.com", "bob@example.com"]
+        );
 
-        // 无 @ 的片段跳过；全无效时为空（send_message 据此报收件人为空）。
-        assert!(graph_recipient_array("notaaddress").is_empty());
-        assert!(graph_recipient_array("   ").is_empty());
+        // 纯空白返回空集合；非法地址显式报错而不是静默丢弃。
+        assert!(graph_recipient_array("   ", "收件人").unwrap().is_empty());
+        assert!(graph_recipient_array("notaaddress", "收件人").is_err());
+        assert!(graph_recipient_array("Alice <alice@example.com>, bad@", "收件人").is_err());
+    }
+
+    #[test]
+    fn undo_move_filter_escapes_single_quotes_and_search_selects_parent_folder() {
+        assert_eq!(
+            build_undo_move_filter("<a'b@example.com>"),
+            "internetMessageId eq '<a''b@example.com>'"
+        );
+        let url = search_messages_url("hello", 25).unwrap();
+        assert!(url.contains("parentFolderId"), "{url}");
+
+        let json = serde_json::json!({
+            "value": [
+                {
+                    "id": "msg-1",
+                    "parentFolderId": "sent-folder-id",
+                    "subject": "Hi",
+                    "from": { "emailAddress": { "name": "Alice", "address": "alice@example.com" } }
+                }
+            ]
+        });
+        let hits = parse_graph_search_json(&json);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].remote_id, "msg-1");
+        assert_eq!(hits[0].parent_folder_id, "sent-folder-id");
     }
 
     #[test]

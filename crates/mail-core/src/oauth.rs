@@ -1,7 +1,7 @@
 //! Microsoft OAuth2 (PKCE) sign-in via system browser + local loopback listener.
 
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{Shutdown, TcpListener};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -108,6 +108,126 @@ fn open_system_browser(url: &str) -> Result<(), String> {
     }
 }
 
+fn write_http_response_and_close(stream: &mut std::net::TcpStream, response: &[u8]) {
+    let _ = stream.write_all(response);
+    let _ = stream.flush();
+    let _ = stream.shutdown(Shutdown::Write);
+}
+
+fn wait_for_oauth_callback(
+    listener: &TcpListener,
+    expected_state: &str,
+    timeout: Duration,
+) -> Result<String, String> {
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("设置回调监听器失败: {e}"))?;
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        if Instant::now() > deadline {
+            return Err("等待浏览器 OAuth2 授权超时（180 秒），请重试".to_string());
+        }
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let Some(target) = first_line.split_whitespace().nth(1) else {
+                    continue;
+                };
+                if !target.starts_with('/') {
+                    write_http_response_and_close(
+                        &mut stream,
+                        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    continue;
+                }
+                if target.starts_with("/favicon.ico") {
+                    write_http_response_and_close(
+                        &mut stream,
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    continue;
+                }
+
+                let full_url = format!("http://127.0.0.1{target}");
+                let Ok(parsed) = url::Url::parse(&full_url) else {
+                    write_http_response_and_close(
+                        &mut stream,
+                        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    continue;
+                };
+
+                let mut got_code = None;
+                let mut got_state = None;
+                let mut got_err = None;
+                let mut got_err_desc = None;
+                for (k, v) in parsed.query_pairs() {
+                    match k.as_ref() {
+                        "code" => got_code = Some(v.into_owned()),
+                        "state" => got_state = Some(v.into_owned()),
+                        "error" => got_err = Some(v.into_owned()),
+                        "error_description" => got_err_desc = Some(v.into_owned()),
+                        _ => {}
+                    }
+                }
+
+                if got_code.is_none() && got_err.is_none() && got_state.is_none() {
+                    write_http_response_and_close(
+                        &mut stream,
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    continue;
+                }
+
+                if let Some(err) = got_err {
+                    let body = format!("授权失败: {err}");
+                    let resp = format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    write_http_response_and_close(&mut stream, resp.as_bytes());
+                    return Err(format!(
+                        "Outlook 授权被拒绝或失败: {}",
+                        got_err_desc.unwrap_or(err)
+                    ));
+                }
+
+                if got_state.as_deref() != Some(expected_state) {
+                    write_http_response_and_close(
+                        &mut stream,
+                        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    return Err("OAuth2 state 校验失败，请重试".to_string());
+                }
+
+                if let Some(c) = got_code {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        SUCCESS_HTML.len(),
+                        SUCCESS_HTML
+                    );
+                    write_http_response_and_close(&mut stream, resp.as_bytes());
+                    return Ok(c);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(120));
+            }
+            Err(e) => return Err(format!("接收 OAuth 回调失败: {e}")),
+        }
+    }
+}
+
 /// Run interactive Microsoft OAuth2 PKCE login in the user's system browser.
 /// `login_hint`（可选）为表单中已填写的邮箱，非空时预填微软登录页的账号框。
 pub fn run_microsoft_oauth_login(
@@ -130,7 +250,7 @@ pub fn run_microsoft_oauth_login(
         .local_addr()
         .map_err(|e| format!("读取回调端口失败: {e}"))?
         .port();
-    let redirect_uri = format!("http://localhost:{port}/");
+    let redirect_uri = format!("http://127.0.0.1:{port}/");
 
     let mut auth_url =
         url::Url::parse(MICROSOFT_AUTH_URL).map_err(|e| format!("构造授权地址失败: {e}"))?;
@@ -153,88 +273,7 @@ pub fn run_microsoft_oauth_login(
 
     open_system_browser(auth_url.as_str())?;
 
-    listener
-        .set_nonblocking(true)
-        .map_err(|e| format!("设置回调监听器失败: {e}"))?;
-
-    let deadline = Instant::now() + Duration::from_secs(180);
-    let code = loop {
-        if Instant::now() > deadline {
-            return Err("等待浏览器 OAuth2 授权超时（180 秒），请重试".to_string());
-        }
-        match listener.accept() {
-            Ok((mut stream, _)) => {
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                let mut buf = [0u8; 8192];
-                let n = stream.read(&mut buf).unwrap_or(0);
-                let req_str = String::from_utf8_lossy(&buf[..n]);
-                let first_line = req_str.lines().next().unwrap_or("");
-                let target = first_line.split_whitespace().nth(1).unwrap_or("/");
-                if !target.starts_with('/') {
-                    let _ =
-                        stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
-                    return Err("无效的 OAuth 回调请求路径".to_string());
-                }
-                if target.starts_with("/favicon.ico") {
-                    let _ =
-                        stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
-                    continue;
-                }
-
-                let full_url = format!("http://localhost{target}");
-                let parsed =
-                    url::Url::parse(&full_url).map_err(|e| format!("解析回调参数失败: {e}"))?;
-
-                let mut got_code = None;
-                let mut got_state = None;
-                let mut got_err = None;
-                let mut got_err_desc = None;
-                for (k, v) in parsed.query_pairs() {
-                    match k.as_ref() {
-                        "code" => got_code = Some(v.into_owned()),
-                        "state" => got_state = Some(v.into_owned()),
-                        "error" => got_err = Some(v.into_owned()),
-                        "error_description" => got_err_desc = Some(v.into_owned()),
-                        _ => {}
-                    }
-                }
-
-                if let Some(err) = got_err {
-                    let body = format!("授权失败: {err}");
-                    let resp = format!(
-                        "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
-                    let _ = stream.write_all(resp.as_bytes());
-                    return Err(format!(
-                        "Outlook 授权被拒绝或失败: {}",
-                        got_err_desc.unwrap_or(err)
-                    ));
-                }
-
-                if got_state.as_deref() != Some(state.as_str()) {
-                    let _ =
-                        stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
-                    return Err("OAuth2 state 校验失败，请重试".to_string());
-                }
-
-                if let Some(c) = got_code {
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        SUCCESS_HTML.len(),
-                        SUCCESS_HTML
-                    );
-                    let _ = stream.write_all(resp.as_bytes());
-                    break c;
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(120));
-            }
-            Err(e) => return Err(format!("接收 OAuth 回调失败: {e}")),
-        }
-    };
+    let code = wait_for_oauth_callback(&listener, &state, Duration::from_secs(180))?;
 
     let token_resp = oauth_agent()
         .post(MICROSOFT_TOKEN_URL)
@@ -499,5 +538,39 @@ mod tests {
 
         assert!(require_oauth_success(ureq::Response::new(302, "Found", "").unwrap()).is_err());
         assert!(require_oauth_success(ureq::Response::new(200, "OK", "").unwrap()).is_ok());
+    }
+
+    #[test]
+    fn oauth_callback_skips_empty_preconnect_and_non_callback_sockets() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            // 1. Empty preconnect socket that closes immediately.
+            let preconnect = std::net::TcpStream::connect(addr).unwrap();
+            drop(preconnect);
+
+            // 2. Non-callback probe request (no code/error/state).
+            let mut probe = std::net::TcpStream::connect(addr).unwrap();
+            probe
+                .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                .unwrap();
+            let mut probe_resp = String::new();
+            let _ = probe.read_to_string(&mut probe_resp);
+            assert!(probe_resp.starts_with("HTTP/1.1 404"), "{probe_resp}");
+
+            // 3. Valid OAuth callback.
+            let mut cb = std::net::TcpStream::connect(addr).unwrap();
+            cb.write_all(b"GET /?code=auth-code-123&state=expected-state HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                .unwrap();
+            let mut cb_resp = String::new();
+            cb.read_to_string(&mut cb_resp).unwrap();
+            assert!(cb_resp.starts_with("HTTP/1.1 200 OK"), "{cb_resp}");
+            assert!(cb_resp.contains("Outlook 授权成功"));
+        });
+
+        let code =
+            wait_for_oauth_callback(&listener, "expected-state", Duration::from_secs(5)).unwrap();
+        handle.join().unwrap();
+        assert_eq!(code, "auth-code-123");
     }
 }
