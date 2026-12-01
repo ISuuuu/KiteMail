@@ -4,6 +4,7 @@
 //! GPUI 主窗口的 `WndProc`；所有托盘交互事件通过 `mpsc` 通道发回主线程由
 //! `HylkiApp` 轮询消费。
 
+use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
@@ -113,10 +114,22 @@ pub(crate) fn write_wide_truncated<const N: usize>(buf: &mut [u16; N], text: &st
     buf[i] = 0;
 }
 
+pub(crate) const MAX_PENDING_NOTICES: usize = 32;
+
+/// 向有界队列追加一条待发送通知，超出上限时淘汰最旧的一条防止内存无界增长。
+pub(crate) fn push_bounded_notice(queue: &mut VecDeque<Notice>, notice: Notice) {
+    while queue.len() >= MAX_PENDING_NOTICES {
+        queue.pop_front();
+    }
+    queue.push_back(notice);
+}
+
 #[cfg(target_os = "windows")]
 mod win {
     use super::*;
     use core::ffi::c_void;
+    use std::cell::RefCell;
+    use std::rc::Rc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::thread::JoinHandle;
 
@@ -369,11 +382,44 @@ mod win {
         s.encode_utf16().chain(core::iter::once(0)).collect()
     }
 
+    /// WinRT Toast 异步发送失败时，回传托盘线程补发气泡的通道句柄。
+    #[derive(Clone)]
+    pub(crate) struct BalloonFallback {
+        tray_hwnd: Arc<AtomicUsize>,
+        pending_balloon: Arc<Mutex<VecDeque<Notice>>>,
+    }
+
+    impl BalloonFallback {
+        pub(crate) fn send(&self, mut notice: Notice) {
+            // 清除动作与引用，保证补发路径直达托盘气泡，不再次进入 WinRT Toast。
+            notice.actions.clear();
+            notice.reference = None;
+            post_notice_to(&self.tray_hwnd, &self.pending_balloon, notice);
+        }
+    }
+
+    fn post_notice_to(
+        tray_hwnd: &AtomicUsize,
+        pending_balloon: &Mutex<VecDeque<Notice>>,
+        notice: Notice,
+    ) {
+        let hwnd = tray_hwnd.load(Ordering::Acquire) as Hwnd;
+        if hwnd.is_null() || hwnd as usize == SHUTDOWN_REQUESTED {
+            return;
+        }
+        if let Ok(mut guard) = pending_balloon.lock() {
+            push_bounded_notice(&mut guard, notice);
+        }
+        unsafe {
+            PostMessageW(hwnd, WM_TRAY_BALLOON, 0, 0);
+        }
+    }
+
     struct TrayWindowState {
         tx: Sender<TrayCommand>,
         hicon: Hicon,
         taskbar_created_msg: u32,
-        pending_balloon: Arc<Mutex<Option<Notice>>>,
+        pending_balloon: Arc<Mutex<VecDeque<Notice>>>,
         pending_tooltip: Arc<Mutex<Option<String>>>,
         lock_enabled: Arc<AtomicBool>,
         tooltip: String,
@@ -381,98 +427,101 @@ mod win {
         toast: Option<crate::sysnotify::ToastManager>,
     }
 
-    impl TrayWindowState {
-        unsafe fn add_tray_icon(&self, hwnd: Hwnd) {
-            let mut nid = NotifyIconDataW::zeroed(hwnd);
-            nid.u_flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-            nid.u_callback_message = WM_TRAYICON;
-            nid.h_icon = self.hicon;
-            write_wide_truncated(&mut nid.sz_tip, &self.tooltip);
-            Shell_NotifyIconW(NIM_ADD, &nid);
-        }
+    unsafe fn add_tray_icon(hwnd: Hwnd, hicon: Hicon, tooltip: &str) {
+        let mut nid = NotifyIconDataW::zeroed(hwnd);
+        nid.u_flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        nid.u_callback_message = WM_TRAYICON;
+        nid.h_icon = hicon;
+        write_wide_truncated(&mut nid.sz_tip, tooltip);
+        Shell_NotifyIconW(NIM_ADD, &nid);
+    }
 
-        unsafe fn delete_tray_icon(&self, hwnd: Hwnd) {
-            let nid = NotifyIconDataW::zeroed(hwnd);
-            Shell_NotifyIconW(NIM_DELETE, &nid);
-        }
+    unsafe fn delete_tray_icon(hwnd: Hwnd) {
+        let nid = NotifyIconDataW::zeroed(hwnd);
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
 
-        unsafe fn update_tooltip(&mut self, hwnd: Hwnd, tip: String) {
-            self.tooltip = tip;
-            let mut nid = NotifyIconDataW::zeroed(hwnd);
-            nid.u_flags = NIF_TIP;
-            write_wide_truncated(&mut nid.sz_tip, &self.tooltip);
-            Shell_NotifyIconW(NIM_MODIFY, &nid);
-        }
+    unsafe fn update_tooltip(hwnd: Hwnd, tip: &str) {
+        let mut nid = NotifyIconDataW::zeroed(hwnd);
+        nid.u_flags = NIF_TIP;
+        write_wide_truncated(&mut nid.sz_tip, tip);
+        Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
 
-        unsafe fn show_balloon(&self, hwnd: Hwnd, title: &str, body: &str, silent: bool) {
-            let mut nid = NotifyIconDataW::zeroed(hwnd);
-            nid.u_flags = NIF_INFO;
-            nid.dw_info_flags = if silent {
-                NIIF_INFO | NIIF_NOSOUND
-            } else {
-                NIIF_INFO
-            };
-            write_wide_truncated(&mut nid.sz_info_title, title);
-            write_wide_truncated(&mut nid.sz_info, body);
-            Shell_NotifyIconW(NIM_MODIFY, &nid);
-        }
+    unsafe fn show_balloon(hwnd: Hwnd, title: &str, body: &str, silent: bool) {
+        let mut nid = NotifyIconDataW::zeroed(hwnd);
+        nid.u_flags = NIF_INFO;
+        nid.dw_info_flags = if silent {
+            NIIF_INFO | NIIF_NOSOUND
+        } else {
+            NIIF_INFO
+        };
+        write_wide_truncated(&mut nid.sz_info_title, title);
+        write_wide_truncated(&mut nid.sz_info, body);
+        Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
 
-        unsafe fn show_context_menu(&self, hwnd: Hwnd) {
-            let hmenu = CreatePopupMenu();
-            if hmenu.is_null() {
-                return;
+    unsafe fn show_context_menu(hwnd: Hwnd, state: &Rc<RefCell<TrayWindowState>>) {
+        // 先读取所需状态并释放 RefCell 借用，再进入可能重入 WndProc 的 TrackPopupMenuEx。
+        let (lock_enabled, tx) = {
+            let s = state.borrow();
+            (s.lock_enabled.load(Ordering::Acquire), s.tx.clone())
+        };
+
+        let hmenu = CreatePopupMenu();
+        if hmenu.is_null() {
+            return;
+        }
+        let open_label = to_wide_null("打开 KiteMail");
+        let compose_label = to_wide_null("写新邮件");
+        let sync_label = to_wide_null("同步所有账号");
+        let lock_label = to_wide_null("立即锁定");
+        let quit_label = to_wide_null("退出 KiteMail");
+
+        AppendMenuW(hmenu, MF_STRING, MENU_OPEN as usize, open_label.as_ptr());
+        AppendMenuW(
+            hmenu,
+            MF_STRING,
+            MENU_COMPOSE as usize,
+            compose_label.as_ptr(),
+        );
+        AppendMenuW(hmenu, MF_STRING, MENU_SYNC as usize, sync_label.as_ptr());
+        if lock_enabled {
+            AppendMenuW(hmenu, MF_STRING, MENU_LOCK as usize, lock_label.as_ptr());
+        }
+        AppendMenuW(hmenu, MF_SEPARATOR, 0, core::ptr::null());
+        AppendMenuW(hmenu, MF_STRING, MENU_QUIT as usize, quit_label.as_ptr());
+
+        let mut pt = Point { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenuEx(
+            hmenu,
+            TPM_RIGHTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
+            pt.x,
+            pt.y,
+            hwnd,
+            core::ptr::null(),
+        ) as u32;
+        DestroyMenu(hmenu);
+
+        match cmd {
+            MENU_OPEN => {
+                let _ = tx.send(TrayCommand::ShowWindow);
             }
-            let open_label = to_wide_null("打开 KiteMail");
-            let compose_label = to_wide_null("写新邮件");
-            let sync_label = to_wide_null("同步所有账号");
-            let lock_label = to_wide_null("立即锁定");
-            let quit_label = to_wide_null("退出 KiteMail");
-
-            AppendMenuW(hmenu, MF_STRING, MENU_OPEN as usize, open_label.as_ptr());
-            AppendMenuW(
-                hmenu,
-                MF_STRING,
-                MENU_COMPOSE as usize,
-                compose_label.as_ptr(),
-            );
-            AppendMenuW(hmenu, MF_STRING, MENU_SYNC as usize, sync_label.as_ptr());
-            if self.lock_enabled.load(Ordering::Acquire) {
-                AppendMenuW(hmenu, MF_STRING, MENU_LOCK as usize, lock_label.as_ptr());
+            MENU_COMPOSE => {
+                let _ = tx.send(TrayCommand::NewCompose);
             }
-            AppendMenuW(hmenu, MF_SEPARATOR, 0, core::ptr::null());
-            AppendMenuW(hmenu, MF_STRING, MENU_QUIT as usize, quit_label.as_ptr());
-
-            let mut pt = Point { x: 0, y: 0 };
-            GetCursorPos(&mut pt);
-            SetForegroundWindow(hwnd);
-            let cmd = TrackPopupMenuEx(
-                hmenu,
-                TPM_RIGHTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
-                pt.x,
-                pt.y,
-                hwnd,
-                core::ptr::null(),
-            ) as u32;
-            DestroyMenu(hmenu);
-
-            match cmd {
-                MENU_OPEN => {
-                    let _ = self.tx.send(TrayCommand::ShowWindow);
-                }
-                MENU_COMPOSE => {
-                    let _ = self.tx.send(TrayCommand::NewCompose);
-                }
-                MENU_SYNC => {
-                    let _ = self.tx.send(TrayCommand::SyncAll);
-                }
-                MENU_LOCK => {
-                    let _ = self.tx.send(TrayCommand::LockNow);
-                }
-                MENU_QUIT => {
-                    let _ = self.tx.send(TrayCommand::Quit);
-                }
-                _ => {}
+            MENU_SYNC => {
+                let _ = tx.send(TrayCommand::SyncAll);
             }
+            MENU_LOCK => {
+                let _ = tx.send(TrayCommand::LockNow);
+            }
+            MENU_QUIT => {
+                let _ = tx.send(TrayCommand::Quit);
+            }
+            _ => {}
         }
     }
 
@@ -482,11 +531,38 @@ mod win {
         wparam: usize,
         lparam: isize,
     ) -> isize {
-        let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayWindowState;
-        if !state_ptr.is_null() {
-            let state = &mut *state_ptr;
-            if msg == state.taskbar_created_msg && state.taskbar_created_msg != 0 {
-                state.add_tray_icon(hwnd);
+        if msg == WM_CLOSE {
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        if msg == WM_DESTROY {
+            WTSUnRegisterSessionNotification(hwnd);
+            let raw = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *const RefCell<TrayWindowState>;
+            if !raw.is_null() {
+                let state = Rc::from_raw(raw);
+                delete_tray_icon(hwnd);
+                if let Ok(mut guard) = state.try_borrow_mut() {
+                    if !guard.hicon.is_null() {
+                        DestroyIcon(guard.hicon);
+                        guard.hicon = core::ptr::null_mut();
+                    }
+                };
+            }
+            PostQuitMessage(0);
+            return 0;
+        }
+
+        let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<TrayWindowState>;
+        if !raw.is_null() {
+            Rc::increment_strong_count(raw);
+            let state = Rc::from_raw(raw);
+            let taskbar_info = {
+                let s = state.borrow();
+                (s.taskbar_created_msg != 0 && msg == s.taskbar_created_msg)
+                    .then(|| (s.hicon, s.tooltip.clone()))
+            };
+            if let Some((hicon, tooltip)) = taskbar_info {
+                add_tray_icon(hwnd, hicon, &tooltip);
                 return 0;
             }
             match msg {
@@ -494,26 +570,33 @@ mod win {
                     let event = (lparam as u32) & 0xFFFF;
                     match event {
                         WM_LBUTTONUP | WM_LBUTTONDBLCLK | NIN_BALLOONUSERCLICK => {
-                            let _ = state.tx.send(TrayCommand::ShowWindow);
+                            let tx = state.borrow().tx.clone();
+                            let _ = tx.send(TrayCommand::ShowWindow);
                         }
                         WM_RBUTTONUP | WM_CONTEXTMENU => {
-                            state.show_context_menu(hwnd);
+                            show_context_menu(hwnd, &state);
                         }
                         _ => {}
                     }
                     return 0;
                 }
                 WM_TRAY_BALLOON => {
-                    let next = state
-                        .pending_balloon
-                        .lock()
-                        .ok()
-                        .and_then(|mut guard| guard.take());
-                    if let Some(notice) = next {
+                    let (pending_balloon, toast) = {
+                        let s = state.borrow();
+                        (Arc::clone(&s.pending_balloon), s.toast.clone())
+                    };
+                    loop {
+                        let next = pending_balloon
+                            .lock()
+                            .ok()
+                            .and_then(|mut guard| guard.pop_front());
+                        let Some(notice) = next else {
+                            break;
+                        };
                         // 单封邮件 + 偏好动作按钮时优先走系统 toast（可点击动作，
                         // 激活事件经 TrayCommand::NotificationAction 回主循环）；
                         // toast 不可用或失败则回退现有气泡。
-                        let via_toast = match (&state.toast, notice.reference.as_ref()) {
+                        let via_toast = match (&toast, notice.reference.as_ref()) {
                             (Some(toast), Some(reference)) if !notice.actions.is_empty() => toast
                                 .show(
                                     &notice.title,
@@ -525,19 +608,20 @@ mod win {
                             _ => false,
                         };
                         if !via_toast {
-                            state.show_balloon(hwnd, &notice.title, &notice.body, notice.silent);
+                            show_balloon(hwnd, &notice.title, &notice.body, notice.silent);
                         }
                     }
                     return 0;
                 }
                 WM_TRAY_TOOLTIP => {
-                    let next = state
-                        .pending_tooltip
+                    let pending_tooltip = Arc::clone(&state.borrow().pending_tooltip);
+                    let next = pending_tooltip
                         .lock()
                         .ok()
                         .and_then(|mut guard| guard.take());
                     if let Some(tip) = next {
-                        state.update_tooltip(hwnd, tip);
+                        state.borrow_mut().tooltip = tip.clone();
+                        update_tooltip(hwnd, &tip);
                     }
                     return 0;
                 }
@@ -546,32 +630,18 @@ mod win {
                         wparam,
                         WTS_SESSION_LOCK | WTS_CONSOLE_DISCONNECT | WTS_REMOTE_DISCONNECT
                     ) {
-                        let _ = state.tx.send(TrayCommand::SystemLockOrSuspend);
+                        let tx = state.borrow().tx.clone();
+                        let _ = tx.send(TrayCommand::SystemLockOrSuspend);
                     }
                     return 0;
                 }
                 WM_POWERBROADCAST => {
                     if wparam == PBT_APMSUSPEND {
-                        let _ = state.tx.send(TrayCommand::SystemLockOrSuspend);
+                        let tx = state.borrow().tx.clone();
+                        let _ = tx.send(TrayCommand::SystemLockOrSuspend);
                     }
                 }
                 WM_COMMAND => {
-                    return 0;
-                }
-                WM_CLOSE => {
-                    DestroyWindow(hwnd);
-                    return 0;
-                }
-                WM_DESTROY => {
-                    WTSUnRegisterSessionNotification(hwnd);
-                    state.delete_tray_icon(hwnd);
-                    if !state.hicon.is_null() {
-                        DestroyIcon(state.hicon);
-                        state.hicon = core::ptr::null_mut();
-                    }
-                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                    drop(Box::from_raw(state_ptr));
-                    PostQuitMessage(0);
                     return 0;
                 }
                 _ => {}
@@ -632,7 +702,7 @@ mod win {
         rx: Mutex<Receiver<TrayCommand>>,
         tray_hwnd: Arc<AtomicUsize>,
         main_hwnd: AtomicUsize,
-        pending_balloon: Arc<Mutex<Option<Notice>>>,
+        pending_balloon: Arc<Mutex<VecDeque<Notice>>>,
         pending_tooltip: Arc<Mutex<Option<String>>>,
         lock_enabled: Arc<AtomicBool>,
         thread: Mutex<Option<JoinHandle<()>>>,
@@ -643,7 +713,7 @@ mod win {
             let (tx, rx) = mpsc::channel();
             let tray_hwnd = Arc::new(AtomicUsize::new(0));
             let tray_hwnd_bg = Arc::clone(&tray_hwnd);
-            let pending_balloon = Arc::new(Mutex::new(None::<Notice>));
+            let pending_balloon = Arc::new(Mutex::new(VecDeque::new()));
             let pending_balloon_bg = Arc::clone(&pending_balloon);
             let pending_tooltip = Arc::new(Mutex::new(None));
             let pending_tooltip_bg = Arc::clone(&pending_tooltip);
@@ -668,7 +738,7 @@ mod win {
                         lpsz_class_name: class_name.as_ptr(),
                         h_icon_sm: core::ptr::null_mut(),
                     };
-                    RegisterClassExW(&wc);
+                    let class_registered = RegisterClassExW(&wc) != 0;
 
                     let window_title = to_wide_null("KiteMail Tray");
                     let hwnd = CreateWindowExW(
@@ -686,7 +756,9 @@ mod win {
                         core::ptr::null_mut(),
                     );
                     if hwnd.is_null() {
-                        UnregisterClassW(class_name.as_ptr(), hinstance);
+                        if class_registered {
+                            UnregisterClassW(class_name.as_ptr(), hinstance);
+                        }
                         return;
                     }
 
@@ -704,9 +776,13 @@ mod win {
 
                     // WinRT 系统通知管理器在托盘线程创建（windows-core 会自动
                     // 完成 MTA 初始化）；失败时为 None，通知全部走气泡回退。
-                    let toast = crate::sysnotify::ToastManager::new(tx.clone());
+                    let fallback = BalloonFallback {
+                        tray_hwnd: Arc::clone(&tray_hwnd_bg),
+                        pending_balloon: Arc::clone(&pending_balloon_bg),
+                    };
+                    let toast = crate::sysnotify::ToastManager::new(tx.clone(), fallback);
 
-                    let state = Box::new(TrayWindowState {
+                    let state = Rc::new(RefCell::new(TrayWindowState {
                         tx,
                         hicon,
                         taskbar_created_msg,
@@ -715,11 +791,11 @@ mod win {
                         lock_enabled: lock_enabled_bg,
                         tooltip: "KiteMail".to_string(),
                         toast,
-                    });
-                    let state_ptr = Box::into_raw(state);
+                    }));
+                    let state_ptr = Rc::into_raw(state);
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
                     WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
-                    (*state_ptr).add_tray_icon(hwnd);
+                    add_tray_icon(hwnd, hicon, "KiteMail");
                     if publish_tray_window(&tray_hwnd_bg, hwnd as usize) {
                         let mut msg = core::mem::zeroed::<Msg>();
                         while GetMessageW(&mut msg, core::ptr::null_mut(), 0, 0) > 0 {
@@ -736,7 +812,9 @@ mod win {
                         // Shutdown raced with initialization: destroy on the owning thread.
                         DestroyWindow(hwnd);
                     }
-                    UnregisterClassW(class_name.as_ptr(), hinstance);
+                    if class_registered {
+                        UnregisterClassW(class_name.as_ptr(), hinstance);
+                    }
                 })
                 .ok()?;
 
@@ -839,16 +917,7 @@ mod win {
         }
 
         fn post_notice(&self, notice: Notice) {
-            let hwnd = self.tray_hwnd.load(Ordering::Acquire) as Hwnd;
-            if hwnd.is_null() || hwnd as usize == SHUTDOWN_REQUESTED {
-                return;
-            }
-            if let Ok(mut guard) = self.pending_balloon.lock() {
-                *guard = Some(notice);
-            }
-            unsafe {
-                PostMessageW(hwnd, WM_TRAY_BALLOON, 0, 0);
-            }
+            post_notice_to(&self.tray_hwnd, &self.pending_balloon, notice);
         }
 
         /// 更新托盘图标悬停提示文案。
@@ -969,7 +1038,7 @@ mod stub {
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) use win::{find_current_thread_main_hwnd, TrayHandle};
+pub(crate) use win::{find_current_thread_main_hwnd, BalloonFallback, TrayHandle};
 
 #[cfg(not(target_os = "windows"))]
 pub(crate) use stub::{find_current_thread_main_hwnd, TrayHandle};
@@ -1050,5 +1119,16 @@ mod tests {
     fn notify_icon_data_w_matches_win64_abi_size() {
         // Vista+ NOTIFYICONDATAW 在 64 位 Windows 下的标准结构大小为 976 字节。
         assert_eq!(win::notify_icon_data_size(), 976);
+    }
+
+    #[test]
+    fn bounded_notice_queue_preserves_latest_32_notices() {
+        let mut queue = VecDeque::new();
+        for i in 0..40 {
+            push_bounded_notice(&mut queue, Notice::plain(&format!("t{i}"), "body", true));
+        }
+        assert_eq!(queue.len(), MAX_PENDING_NOTICES);
+        assert_eq!(queue.front().unwrap().title, "t8");
+        assert_eq!(queue.back().unwrap().title, "t39");
     }
 }

@@ -78,26 +78,34 @@ fn query_network_cost_class_windows() -> Result<NetworkCostClass, windows::core:
     const CLSID_NETWORK_LIST_MANAGER: windows::core::GUID =
         windows::core::GUID::from_u128(0xdcb00c01_570f_4a9b_8d69_199fdba5723b);
 
+    struct ComInitGuard {
+        owns_init: bool,
+    }
+
+    impl Drop for ComInitGuard {
+        fn drop(&mut self) {
+            if self.owns_init {
+                unsafe {
+                    CoUninitialize();
+                }
+            }
+        }
+    }
+
     unsafe {
         let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         let owns_init = init.is_ok();
         if init.is_err() && init != RPC_E_CHANGED_MODE {
             return Ok(NetworkCostClass::Unknown);
         }
+        let _com_guard = ComInitGuard { owns_init };
 
-        let result = (|| {
-            let manager: INetworkCostManager =
-                CoCreateInstance(&CLSID_NETWORK_LIST_MANAGER, None, CLSCTX_ALL)?;
-            // pdestipaddr 传 NULL：查询整机当前连接的成本（而非某个目标地址）。
-            let mut cost = 0u32;
-            manager.GetCost(&mut cost, std::ptr::null::<NLM_SOCKADDR>())?;
-            Ok(classify_cost(cost))
-        })();
-
-        if owns_init {
-            CoUninitialize();
-        }
-        result
+        let manager: INetworkCostManager =
+            CoCreateInstance(&CLSID_NETWORK_LIST_MANAGER, None, CLSCTX_ALL)?;
+        // pdestipaddr 传 NULL：查询整机当前连接的成本（而非某个目标地址）。
+        let mut cost = 0u32;
+        manager.GetCost(&mut cost, std::ptr::null::<NLM_SOCKADDR>())?;
+        Ok(classify_cost(cost))
     }
 }
 

@@ -404,6 +404,77 @@ fn receipt_card_state(
     }
 }
 
+/// 多来源 WebView2 让位判定纯函数：任一浮层来源处于开启状态即需让位。
+pub(crate) fn compute_reader_popup_occluded(
+    main_menu_open: bool,
+    list_filter_open: bool,
+    row_menu_open: bool,
+    reader_dropdown_open: usize,
+    modal_occludes: bool,
+) -> bool {
+    main_menu_open
+        || list_filter_open
+        || row_menu_open
+        || reader_dropdown_open > 0
+        || modal_occludes
+}
+
+/// 回执卡片状态与自动发信防重入纯函数：
+/// 同一 `(account_id, message_id)` 在本会话已自动尝试过时，阻断渲染期再次自动派发。
+fn resolve_receipt_card(
+    inflight: bool,
+    auto_attempted: bool,
+    request: Option<&kitemail_mail_core::receipt::ReceiptRequest>,
+    answer: Option<kitemail_mail_core::receipt::ReceiptAnswer>,
+    facts: kitemail_mail_core::receipt::ReceiptFacts,
+) -> (ReceiptCardState, bool) {
+    use kitemail_mail_core::receipt::{self, ReceiptAction};
+    let Some(request) = request else {
+        return (ReceiptCardState::default(), false);
+    };
+    if inflight {
+        return (ReceiptCardState::default(), false);
+    }
+    let action = receipt::decide(Some(request), facts);
+    if action == ReceiptAction::AutoSend {
+        if !auto_attempted {
+            return (ReceiptCardState::default(), true);
+        }
+        return (
+            receipt_card_state(ReceiptAction::Ask, answer, facts, facts.card_visible),
+            false,
+        );
+    }
+    (
+        receipt_card_state(action, answer, facts, facts.card_visible),
+        false,
+    )
+}
+
+/// 系统通知激活校验纯函数：账号存在、文件夹存在且缓存详情存在并匹配账号与文件夹。
+fn notification_reference_valid(
+    reference: &MailNotificationRef,
+    accounts: &[AccountConfig],
+    folder_exists: bool,
+    cached_detail: Option<&MessageDetail>,
+) -> bool {
+    folder_exists
+        && accounts.iter().any(|a| a.id == reference.account_id)
+        && cached_detail.is_some_and(|detail| {
+            detail.account_id == reference.account_id && detail.folder_id == reference.folder_id
+        })
+}
+
+/// 日历月份翻页纯函数：将年份钳制在 `1970..=2100`。
+fn clamp_calendar_month(year: i32, month: u8, delta: i32) -> (i32, u8) {
+    let total = i64::from(year) * 12 + i64::from(month) - 1 + i64::from(delta);
+    let clamped = total.clamp(1970 * 12, 2100 * 12 + 11);
+    (
+        clamped.div_euclid(12) as i32,
+        (clamped.rem_euclid(12) + 1) as u8,
+    )
+}
+
 /// 缓存已清洗/拆分后的阅读器正文，避免拖拽/重绘时每帧重复跑 html5ever 解析。
 #[derive(Clone)]
 pub(crate) struct CachedReaderBody {
@@ -925,6 +996,8 @@ pub(crate) struct HylkiApp {
     pub(crate) worker: Option<Arc<MailWorkerHandle>>,
     /// 审计第 21 项：MCP 本地命名管道服务句柄（启用设置时启动，禁用 / 退出时关闭）。
     pub(crate) mcp: Option<Arc<kitemail_mail_core::mcp::McpServerHandle>>,
+    /// 最近一次 MCP 服务启动失败原因（禁用或启动成功时清零）。
+    pub(crate) mcp_last_error: Option<SharedString>,
     pub(crate) accounts: Vec<AccountConfig>,
     pub(crate) folders_by_account: BTreeMap<u32, Vec<FolderSummary>>,
     /// `0` means Unified Inbox across all accounts.
@@ -943,6 +1016,8 @@ pub(crate) struct HylkiApp {
     pub(crate) backfill: BackfillDriveState,
     /// 审计第 8 项：系统网络计费状态（未知状态按非计费处理，走当前正常策略）。
     pub(crate) network_cost: network_cost::NetworkCostClass,
+    /// 后台计费网络状态查询是否正在进行（避免并发重复探测）。
+    metered_query_inflight: bool,
     pub(crate) current_page: MailPage,
     pub(crate) selected_message: Option<MessageDetail>,
     /// 每当 `selected_message` 切换或正文/附件/线程顺序原地变更时递增，用于 WebView key O(1) 判等。
@@ -1202,10 +1277,16 @@ pub(crate) struct HylkiApp {
     )>,
     #[cfg(windows)]
     pub(crate) compose_preview_webview_key:
-        Option<(String, crate::webview_host::DocumentAppearance)>,
+        Option<(String, crate::webview_host::DocumentAppearance, bool)>,
     pub(crate) reader_popup_open: bool,
-    /// 列表行右键菜单的关闭订阅：菜单打开期间正文 WebView2 让位，关闭后恢复。
-    row_menu_sub: Option<Subscription>,
+    /// 列表行右键菜单的关闭与释放订阅：菜单打开期间正文 WebView2 让位，关闭或释放后恢复。
+    row_menu_sub: Option<(Subscription, Subscription)>,
+    row_menu_entity_id: Option<gpui_kit::EntityId>,
+    row_menu_open: bool,
+    reader_dropdown_open: usize,
+    synced_main_menu_open: bool,
+    synced_list_filter_open: bool,
+    synced_modal_occludes: bool,
     /// 主菜单弹层（左上三横线）受控开合；动作点击后收起并撤销正文让位。
     pub(crate) main_menu_open: bool,
     /// 列表「排序与筛选」弹层受控开合（会话级，点击任一项保持打开）。
@@ -1270,6 +1351,9 @@ pub(crate) struct HylkiApp {
     /// 已读回执正在投递的邮件（账号 + 消息 ID）：
     /// 界面重复渲染时不再重复派发，直到 worker 回执到达。
     pub(crate) receipt_inflight: HashSet<(u32, u32)>,
+    /// 本会话已自动尝试投递过回执的邮件（账号 + 消息 ID）：
+    /// 阻断 worker 返回 `answer: None` 时渲染期无限自动重发死循环。
+    pub(crate) receipt_auto_attempted: HashSet<(u32, u32)>,
     /// 各账号上一轮同步完成时刻，供按账号轮询周期判定到期（审计第 6 项；
     /// demo 模式不轮询）。停用 / 删除的账号不保留。
     poll_last_sync: HashMap<u32, Instant>,
@@ -1333,6 +1417,7 @@ impl HylkiApp {
         focus_handle.focus(window, cx);
         let demo_store = Arc::new(DemoStore::new());
         let window_handle = window.window_handle();
+        crate::sysnotify::register_aumid();
         let tray = TrayHandle::start(crate::APP_ICON_PNG).map(Arc::new);
         window.set_window_title("KiteMail");
         // 点右上角关闭按钮时先保存窗口尺寸，再按偏好隐藏到系统托盘（不直接退出），
@@ -1649,6 +1734,7 @@ impl HylkiApp {
                 demo_store,
                 worker: None,
                 mcp: None,
+                mcp_last_error: None,
                 accounts: vec![demo_acc],
                 folders_by_account,
                 selected_folder_id: DEMO_INBOX_ID,
@@ -1659,6 +1745,7 @@ impl HylkiApp {
                 loading_more_remote: false,
                 backfill: BackfillDriveState::default(),
                 network_cost: network_cost::NetworkCostClass::Unknown,
+                metered_query_inflight: false,
                 current_page,
                 selected_message,
                 selected_detail_rev: 0,
@@ -1817,6 +1904,12 @@ impl HylkiApp {
                 reader_thread_scroll_anchor: None,
                 reader_popup_open: false,
                 row_menu_sub: None,
+                row_menu_entity_id: None,
+                row_menu_open: false,
+                reader_dropdown_open: 0,
+                synced_main_menu_open: false,
+                synced_list_filter_open: false,
+                synced_modal_occludes: false,
                 main_menu_open: false,
                 list_filter_open: false,
                 print_preview: None,
@@ -1849,6 +1942,7 @@ impl HylkiApp {
                 gallery_preview_pending: None,
                 pending_unsubscribe: None,
                 receipt_inflight: HashSet::new(),
+                receipt_auto_attempted: HashSet::new(),
                 // 审计第 6 项：启动已发过一轮全账号同步，这里按同一时刻起算，
                 // 免得自动轮询在启动 30 秒后又来一次。
                 poll_last_sync: existing_accounts
@@ -1972,13 +2066,12 @@ impl HylkiApp {
             SharedString::default()
         };
 
-        // 审计第 8 项：启动时识别系统网络计费状态并同步给 worker（后台索引在
-        // 计费网络下由 worker 侧兜底屏蔽；状态未知按非计费处理，保持原行为）。
-        let network_cost = network_cost::query_network_cost_class();
+        // 审计第 8 项：启动时异步识别系统网络计费状态并同步给 worker（避免阻塞 UI 线程 COM 调用）。
+        let network_cost = network_cost::NetworkCostClass::Unknown;
         if let Some(ref w) = worker {
             w.send(MailRequest::SetMeteredNetwork {
                 pref_enabled: prefs.metered_save_data,
-                metered: network_cost.is_metered(),
+                metered: false,
             });
         }
 
@@ -1989,6 +2082,7 @@ impl HylkiApp {
             demo_store,
             worker,
             mcp: None,
+            mcp_last_error: None,
             accounts: existing_accounts,
             folders_by_account: BTreeMap::new(),
             selected_folder_id: start_folder_id,
@@ -1999,6 +2093,7 @@ impl HylkiApp {
             loading_more_remote: false,
             backfill: BackfillDriveState::default(),
             network_cost,
+            metered_query_inflight: false,
             current_page: MailPage {
                 folder_id: UNIFIED_INBOX_FOLDER_ID,
                 offset: 0,
@@ -2166,6 +2261,12 @@ impl HylkiApp {
             reader_thread_scroll_anchor: None,
             reader_popup_open: false,
             row_menu_sub: None,
+            row_menu_entity_id: None,
+            row_menu_open: false,
+            reader_dropdown_open: 0,
+            synced_main_menu_open: false,
+            synced_list_filter_open: false,
+            synced_modal_occludes: false,
             main_menu_open: false,
             list_filter_open: false,
             print_preview: None,
@@ -2198,6 +2299,7 @@ impl HylkiApp {
             gallery_preview_pending: None,
             pending_unsubscribe: None,
             receipt_inflight: HashSet::new(),
+            receipt_auto_attempted: HashSet::new(),
             poll_last_sync: HashMap::new(),
             tray,
             window_handle,
@@ -2248,6 +2350,9 @@ impl HylkiApp {
         if app.prefs.mcp_enabled && !app.demo_mode {
             app.sync_mcp_server(cx);
         }
+
+        // 审计第 8 项：后台探测当前系统网络计费状态。
+        app.refresh_metered_state(cx);
 
         // 启动视图非统一收件箱时立即请求对应列表（LoadAllCached 只覆盖收件箱）。
         if app.current_view != CurrentView::UnifiedInbox {
@@ -2342,10 +2447,34 @@ impl HylkiApp {
     /// webview 放回来——主窗口在设置等另一个窗口激活期间不一定继续出帧，只靠
     /// 下一个绘制帧恢复会让正文空白一段时间。
     pub(crate) fn set_reader_popup_open(&mut self, open: bool) {
-        // 已经让位时不再重拍：此刻屏幕上还盖着菜单 / 弹窗，重拍会把它们一起
-        // 拍进正文快照。模态弹窗仍占用正文时也不撤销让位——右键菜单关闭紧跟
-        // 在弹窗打开之后，别让那次回调提前把快照丢掉。
-        if open == self.reader_popup_open || (!open && self.reader_modal_occludes()) {
+        let modal_occludes = self.reader_modal_occludes();
+        if self.main_menu_open != self.synced_main_menu_open {
+            self.synced_main_menu_open = self.main_menu_open;
+        } else if self.list_filter_open != self.synced_list_filter_open {
+            self.synced_list_filter_open = self.list_filter_open;
+        } else if modal_occludes != self.synced_modal_occludes {
+            self.synced_modal_occludes = modal_occludes;
+        } else if open {
+            self.reader_dropdown_open = self.reader_dropdown_open.saturating_add(1);
+        } else {
+            self.reader_dropdown_open = self.reader_dropdown_open.saturating_sub(1);
+        }
+        self.sync_reader_popup_occlusion();
+    }
+
+    /// 综合主菜单、筛选弹层、行右键菜单、阅读器下拉引用计数与居中确认弹窗，重算 WebView2 让位态。
+    pub(crate) fn sync_reader_popup_occlusion(&mut self) {
+        self.synced_main_menu_open = self.main_menu_open;
+        self.synced_list_filter_open = self.list_filter_open;
+        self.synced_modal_occludes = self.reader_modal_occludes();
+        let open = compute_reader_popup_occluded(
+            self.main_menu_open,
+            self.list_filter_open,
+            self.row_menu_open,
+            self.reader_dropdown_open,
+            self.synced_modal_occludes,
+        );
+        if open == self.reader_popup_open {
             return;
         }
         self.reader_popup_open = open;
@@ -2361,24 +2490,40 @@ impl HylkiApp {
         }
     }
 
-    /// 列表行右键菜单打开时让正文 WebView2 让位，并在菜单关闭后恢复。
+    /// 列表行右键菜单打开时让正文 WebView2 让位，并在菜单关闭或释放后恢复。
     ///
     /// 行菜单挂在中栏列表上，二级子菜单（移动 / 复制到文件夹、标签、稍后提醒）
     /// 会伸进右侧正文区；正文 HTML 由 WebView2 子窗口绘制，压在窗口绘制层
     /// 之上，浮层再高也盖不过它。这里沿用「排序与筛选」弹层同一套做法：
-    /// 打开时走 `set_reader_popup_open` 给正文拍快照顶替、藏起子窗口，菜单
-    /// 自己 dismiss（含二级子菜单关闭父菜单）后立刻放回。
+    /// 打开时走 `sync_reader_popup_occlusion` 给正文拍快照顶替、藏起子窗口，菜单
+    /// 自己 dismiss 或释放后立刻放回。
     pub(crate) fn attach_row_menu_popup(
         &mut self,
         menu: Entity<PopupMenu>,
         cx: &mut Context<Self>,
     ) {
-        self.set_reader_popup_open(true);
-        let sub = cx.subscribe(&menu, |this, _menu, _: &gpui_kit::DismissEvent, cx| {
-            this.set_reader_popup_open(false);
-            cx.notify();
+        let menu_id = menu.entity_id();
+        self.row_menu_entity_id = Some(menu_id);
+        self.row_menu_open = true;
+        self.sync_reader_popup_occlusion();
+        let dismiss_sub =
+            cx.subscribe(&menu, move |this, _menu, _: &gpui_kit::DismissEvent, cx| {
+                if this.row_menu_entity_id == Some(menu_id) {
+                    this.row_menu_entity_id = None;
+                    this.row_menu_open = false;
+                    this.sync_reader_popup_occlusion();
+                    cx.notify();
+                }
+            });
+        let release_sub = cx.observe_release(&menu, move |this, _menu, cx| {
+            if this.row_menu_entity_id == Some(menu_id) {
+                this.row_menu_entity_id = None;
+                this.row_menu_open = false;
+                this.sync_reader_popup_occlusion();
+                cx.notify();
+            }
         });
-        self.row_menu_sub = Some(sub);
+        self.row_menu_sub = Some((dismiss_sub, release_sub));
         cx.notify();
     }
 
@@ -2713,6 +2858,9 @@ impl HylkiApp {
                     self.syncing_accounts.remove(&account_id);
                     self.account_sync_errors.remove(&account_id);
                     self.expanded_account_errors.remove(&account_id);
+                    self.receipt_inflight.retain(|&(aid, _)| aid != account_id);
+                    self.receipt_auto_attempted
+                        .retain(|&(aid, _)| aid != account_id);
                     if self
                         .pending_remove_account
                         .as_ref()
@@ -4194,6 +4342,8 @@ impl HylkiApp {
                         self.thread_children_cache.clear();
                         self.collapsed_day_groups.clear();
                         self.gallery_items.clear();
+                        self.receipt_inflight.clear();
+                        self.receipt_auto_attempted.clear();
                         self.backfill.on_scope_refresh();
                         #[cfg(windows)]
                         {
@@ -4710,21 +4860,20 @@ impl HylkiApp {
             return;
         }
         let reference = &activation.reference;
-        // 引用有效性：账号仍存在、引用的文件夹仍在；缓存正文可核对时再核对账号。
+        // 引用有效性：账号仍存在、引用的文件夹仍在，且缓存详情存在并同时匹配 account_id 与 folder_id。
         let folder_path = self
             .folders_by_account
             .get(&reference.account_id)
             .and_then(|folders| folders.iter().find(|f| f.id == reference.folder_id))
             .map(|f| f.path.clone());
-        let account_still_matches = self
+        let cached_detail = self
             .try_load_cached_detail(reference.message_id)
-            .map(|(detail, _)| detail.account_id == reference.account_id)
-            .unwrap_or(true);
+            .map(|(detail, _)| detail);
         let Some(folder_path) = folder_path else {
             self.push_notification_action_stale_toast(cx);
             return;
         };
-        if !account_still_matches || !self.accounts.iter().any(|a| a.id == reference.account_id) {
+        if !notification_reference_valid(reference, &self.accounts, true, cached_detail.as_ref()) {
             self.push_notification_action_stale_toast(cx);
             return;
         }
@@ -4772,6 +4921,9 @@ impl HylkiApp {
         if let Some(ref tray) = self.tray {
             tray.show_main_window();
         }
+        self.close_modal(cx);
+        self.main_view = MainContentView::Mail;
+        self.right_mode = RightPaneMode::Reader;
         // 新信通知对应的邮件在发布时仍未读；即使期间已被读过，
         // 传 unread=true 最多再发一次 SetSeen(true)，无副作用。
         self.select_message(
@@ -4825,6 +4977,8 @@ impl HylkiApp {
         if let Some(ref tray) = self.tray {
             tray.show_main_window();
         }
+        self.close_modal(cx);
+        self.main_view = MainContentView::Mail;
         let folder_path = self
             .folders_by_account
             .get(&reference.account_id)
@@ -4851,6 +5005,8 @@ impl HylkiApp {
                     if this.app_locked {
                         return;
                     }
+                    this.close_modal(cx);
+                    this.main_view = MainContentView::Mail;
                     if let Some((detail, _)) = this.try_load_cached_detail(message_id) {
                         if forward {
                             this.start_forward(&detail, window, cx);
@@ -5023,13 +5179,32 @@ impl HylkiApp {
         self.palette = None;
         self.palette_sub = None;
         self.sidebar_peek_open = false;
+        self.main_menu_open = false;
+        self.list_filter_open = false;
+        self.synced_main_menu_open = false;
+        self.synced_list_filter_open = false;
+        self.synced_modal_occludes = false;
+        self.row_menu_open = false;
+        self.row_menu_entity_id = None;
+        self.row_menu_sub = None;
+        self.reader_dropdown_open = 0;
         self.reader_popup_open = false;
+        self.reader_translation = None;
+        self.reader_translation_generation = self.reader_translation_generation.wrapping_add(1);
         self.lock_tracker.reset_after_unlock(Instant::now());
 
         #[cfg(windows)]
-        if let Some(ref host) = self.reader_webview {
-            host.set_visible(false);
-            host.try_suspend();
+        {
+            if let Some(ref host) = self.reader_webview {
+                host.set_popup_open(false, false);
+                host.set_visible(false);
+                host.try_suspend();
+            }
+            if let Some((_, ref host)) = self.compose_preview_webview {
+                host.set_popup_open(false, false);
+                host.set_visible(false);
+                host.try_suspend();
+            }
         }
 
         let handle = self.window_handle;
@@ -5213,9 +5388,11 @@ impl HylkiApp {
                 return;
             }
         }
-        // 审计第 21 项：退出时立即关闭 MCP 命名管道监听并清理连接。
-        if let Some(ref srv) = self.mcp {
-            srv.shutdown();
+        // 审计第 21 项：退出时在后台线程关闭 MCP 命名管道监听并清理连接，避免阻塞 UI。
+        if let Some(srv) = self.mcp.take() {
+            std::thread::spawn(move || {
+                srv.shutdown();
+            });
         }
         self.shutdown_tray();
         cx.quit();
@@ -5225,9 +5402,10 @@ impl HylkiApp {
     pub(crate) fn select_unified_view(&mut self, view: CurrentView, cx: &mut Context<Self>) {
         // P3：浮层侧栏里点选统一视图即导航完成，收起浮层。
         self.close_sidebar_peek();
-        // 路由切换时收起主菜单与排序筛选弹层，并清除智能文件夹激活状态。
+        // 路由切换时收起主菜单与排序筛选弹层并重算让位态，同时清除智能文件夹激活状态。
         self.main_menu_open = false;
         self.list_filter_open = false;
+        self.sync_reader_popup_occlusion();
         self.active_smart_folder_id = None;
         self.search_account_id = None;
         self.current_view = view;
@@ -5550,9 +5728,10 @@ impl HylkiApp {
     ) {
         // P3：浮层侧栏里点选文件夹即导航完成，收起浮层。
         self.close_sidebar_peek();
-        // 路由切换时收起主菜单与排序筛选弹层，并清除智能文件夹激活状态。
+        // 路由切换时收起主菜单与排序筛选弹层并重算让位态，同时清除智能文件夹激活状态。
         self.main_menu_open = false;
         self.list_filter_open = false;
+        self.sync_reader_popup_occlusion();
         self.active_smart_folder_id = None;
         self.search_account_id = None;
         self.selected_folder_id = folder_id;
@@ -7930,7 +8109,6 @@ impl HylkiApp {
         if added_paths.is_empty() {
             return;
         }
-        self.compose_cloud_prompt = None;
         let has_ready_account = self.ready_cloud_account().is_some();
         let total_bytes: u64 = added_paths
             .iter()
@@ -7942,7 +8120,12 @@ impl HylkiApp {
             total_bytes,
         ) == CloudPromptDecision::Prompt
         {
-            self.compose_cloud_prompt = Some(added_paths.to_vec());
+            let prompt = self.compose_cloud_prompt.get_or_insert_with(Vec::new);
+            for path in added_paths {
+                if !prompt.iter().any(|existing| existing == path) {
+                    prompt.push(path.clone());
+                }
+            }
             cx.notify();
         }
     }
@@ -8003,8 +8186,14 @@ impl HylkiApp {
                     (path, uploaded)
                 })
                 .await;
-            let Ok(handle) = this.update(cx, |app, _| {
-                app.compose_cloud_busy = app.compose_cloud_busy.saturating_sub(1);
+            let Ok(handle) = this.update(cx, |app, cx| {
+                if !cloud_nextcloud::upload_result_is_stale(
+                    generation,
+                    app.compose_session_generation,
+                ) {
+                    app.compose_cloud_busy = app.compose_cloud_busy.saturating_sub(1);
+                    cx.notify();
+                }
                 app.compose_window.unwrap_or(app.window_handle)
             }) else {
                 return;
@@ -8021,30 +8210,33 @@ impl HylkiApp {
                     }
                     match result {
                         Ok(share) => {
+                            let before_len = app.compose_attachments.len();
                             app.compose_attachments.retain(|p| *p != path);
-                            let line = cloud_nextcloud::compose_link_line(
-                                &share.file_name,
-                                &share.url,
-                                share.size_bytes,
-                            );
-                            let current = app.compose_body.read(cx).value().to_string();
-                            let mut updated = current.trim_end().to_string();
-                            if updated.is_empty() {
-                                updated = line;
-                            } else {
-                                updated.push_str("\n\n");
-                                updated.push_str(&line);
+                            if app.compose_attachments.len() < before_len {
+                                let line = cloud_nextcloud::compose_link_line(
+                                    &share.file_name,
+                                    &share.url,
+                                    share.size_bytes,
+                                );
+                                let current = app.compose_body.read(cx).value().to_string();
+                                let mut updated = current.trim_end().to_string();
+                                if updated.is_empty() {
+                                    updated = line;
+                                } else {
+                                    updated.push_str("\n\n");
+                                    updated.push_str(&line);
+                                }
+                                app.compose_body
+                                    .update(cx, |s, cx| s.set_value(updated, window, cx));
+                                app.schedule_draft_autosave(cx);
+                                app.push_compose_or_main_toast(
+                                    "cloud-upload-done",
+                                    ToastKind::Success,
+                                    format!("已上传 {} 并插入分享链接", share.file_name),
+                                    None,
+                                    cx,
+                                );
                             }
-                            app.compose_body
-                                .update(cx, |s, cx| s.set_value(updated, window, cx));
-                            app.schedule_draft_autosave(cx);
-                            app.push_compose_or_main_toast(
-                                "cloud-upload-done",
-                                ToastKind::Success,
-                                format!("已上传 {} 并插入分享链接", share.file_name),
-                                None,
-                                cx,
-                            );
                         }
                         Err(err) => {
                             // 上传失败：保留原附件，仅给出明确提示。
@@ -8490,6 +8682,7 @@ impl HylkiApp {
     /// 若此时写信正弹在独立窗口里，先把窗口收回，避免同一份表单在两处渲染。
     fn begin_compose_session(&mut self, split: bool, cx: &mut Context<Self>) {
         self.compose_session_generation += 1;
+        self.compose_cloud_busy = 0;
         self.compose_preview = false;
         if self.compose_detached {
             self.close_compose_window(cx);
@@ -8624,6 +8817,7 @@ impl HylkiApp {
     /// 发送成功、放弃、保存草稿退出三条路径共用。
     fn finish_compose_session(&mut self, cx: &mut Context<Self>) {
         self.compose_session_generation += 1;
+        self.compose_cloud_busy = 0;
         self.compose_split = false;
         self.compose_preview = false;
         // 离开写信会话：撤下超阈值云盘上传提示；仍在后台上传的结果因代际号
@@ -10983,25 +11177,35 @@ impl HylkiApp {
     /// 省流开关变更时调用）。状态变化时同步 worker 内存标志；从计费恢复为
     /// 非计费时复用现有后台调度唤醒，续排被暂停的历史索引批次。
     fn refresh_metered_state(&mut self, cx: &mut Context<Self>) {
-        if self.demo_mode {
+        if self.demo_mode || self.metered_query_inflight {
             return;
         }
-        let next = network_cost::query_network_cost_class();
-        if next == self.network_cost {
-            return;
-        }
-        let was_metered = self.network_cost.is_metered();
-        self.network_cost = next;
-        if let Some(ref w) = self.worker {
-            w.send(MailRequest::SetMeteredNetwork {
-                pref_enabled: self.prefs.metered_save_data,
-                metered: next.is_metered(),
+        self.metered_query_inflight = true;
+        cx.spawn(async move |this, cx| {
+            let next = cx
+                .background_executor()
+                .spawn(async move { network_cost::query_network_cost_class() })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.metered_query_inflight = false;
+                if app.demo_mode || next == app.network_cost {
+                    return;
+                }
+                let was_metered = app.network_cost.is_metered();
+                app.network_cost = next;
+                if let Some(ref w) = app.worker {
+                    w.send(MailRequest::SetMeteredNetwork {
+                        pref_enabled: app.prefs.metered_save_data,
+                        metered: next.is_metered(),
+                    });
+                }
+                if was_metered {
+                    app.maybe_drive_backfill(cx);
+                }
+                cx.notify();
             });
-        }
-        if was_metered {
-            self.maybe_drive_backfill(cx);
-            cx.notify();
-        }
+        })
+        .detach();
     }
 
     /// 任务四：后台历史索引驱动。仅在无在途批次且本轮未结束时向单队列排下一个
@@ -11555,6 +11759,14 @@ impl HylkiApp {
     /// gpui 的系统 shell；指定浏览器时优先探测其安装路径并用其打开，
     /// 未安装时回退系统默认。
     pub(crate) fn open_link(&mut self, url: &str, cx: &mut Context<Self>) {
+        let Some(parsed) = crate::webview_host::parse_external_url(url.trim()) else {
+            return;
+        };
+        let safe_url = parsed.as_str();
+        if parsed.scheme() == "mailto" {
+            cx.open_url(safe_url);
+            return;
+        }
         let browser = match self.prefs.link_open_mode.as_str() {
             "edge" => (
                 "msedge.exe",
@@ -11578,7 +11790,7 @@ impl HylkiApp {
                 ],
             ),
             _ => {
-                cx.open_url(url);
+                cx.open_url(safe_url);
                 return;
             }
         };
@@ -11588,11 +11800,14 @@ impl HylkiApp {
             .find(|p| std::path::Path::new(p).is_file());
         match exe {
             Some(path) => {
-                let _ = std::process::Command::new(path).arg(url).spawn();
+                let _ = std::process::Command::new(path)
+                    .arg("--")
+                    .arg(safe_url)
+                    .spawn();
             }
             None => {
                 // 指定浏览器未找到：回退系统默认。
-                cx.open_url(url);
+                cx.open_url(safe_url);
             }
         }
     }
@@ -11756,11 +11971,12 @@ impl HylkiApp {
         self.set_quick_filter_date_range(None, None, cx);
     }
 
-    /// 弹层日历「上一月 / 下一月」导航。
+    /// 弹层日历「上一月 / 下一月」导航（年份钳制在 1970..=2100）。
     pub(crate) fn shift_filter_calendar_month(&mut self, delta: i32) {
-        let total = self.filter_cal_year * 12 + i32::from(self.filter_cal_month) - 1 + delta;
-        self.filter_cal_year = total.div_euclid(12);
-        self.filter_cal_month = (total.rem_euclid(12) + 1) as u8;
+        let (year, month) =
+            clamp_calendar_month(self.filter_cal_year, self.filter_cal_month, delta);
+        self.filter_cal_year = year;
+        self.filter_cal_month = month;
     }
 
     /// 弹层把日历跳到今天所在月（点选未设置的一端时给一个就近起点）。
@@ -12768,18 +12984,14 @@ impl HylkiApp {
         cc: &str,
         card_visible: bool,
     ) -> ReceiptCardState {
-        use kitemail_mail_core::receipt::{self, ReceiptAction};
-        let Some(request) = request else {
-            return ReceiptCardState::default();
-        };
-        // 正在投递时先不画卡片，等 worker 回执到达后按新的处理状态重绘。
-        if self.receipt_inflight.contains(&(account_id, message_id)) {
-            return ReceiptCardState::default();
-        }
+        use kitemail_mail_core::receipt;
         let policy = receipt::ReceiptPolicy::parse(&self.prefs.read_receipt_policy);
         let identities = self.account_identities(account_id);
         let (outgoing, junk) = receipt::folder_flags(folder_path);
         let (sender_addr, _) = split_sender(sender);
+        let key_pair = (account_id, message_id);
+        let inflight = self.receipt_inflight.contains(&key_pair);
+        let auto_attempted = self.receipt_auto_attempted.contains(&key_pair);
         let facts = receipt::ReceiptFacts {
             policy,
             answered: answer.is_some(),
@@ -12790,14 +13002,15 @@ impl HylkiApp {
                 .any(|own| own.eq_ignore_ascii_case(sender_addr.trim())),
             card_visible,
             self_addressed: receipt::contains_identity(&format!("{to}, {cc}"), &identities),
-            keyless: request.message_id.trim().is_empty(),
+            keyless: request.is_some_and(|r| r.message_id.trim().is_empty()),
         };
-        let action = receipt::decide(Some(request), facts);
-        if action == ReceiptAction::AutoSend {
+        let (state, should_auto) =
+            resolve_receipt_card(inflight, auto_attempted, request, answer, facts);
+        if should_auto {
+            self.receipt_auto_attempted.insert(key_pair);
             self.dispatch_read_receipt(account_id, message_id);
-            return ReceiptCardState::default();
         }
-        receipt_card_state(action, answer, facts, card_visible)
+        state
     }
 
     /// 派发一次自动回执投递（策略 `always` 且四个前提齐备时），并记为在途。
@@ -12877,8 +13090,19 @@ impl HylkiApp {
         cx: &mut Context<Self>,
     ) {
         self.pending_unsubscribe = None;
-        let lower = url.to_ascii_lowercase();
-        if one_click && lower.starts_with("https://") {
+        let Some(parsed) = crate::webview_host::parse_external_url(url.trim()) else {
+            self.push_toast(
+                "unsubscribe",
+                ToastKind::Error,
+                "该退订地址不受支持（仅支持有效的 http/https/mailto）",
+                None,
+                cx,
+            );
+            cx.notify();
+            return;
+        };
+        let clean_url = parsed.as_str();
+        if one_click && parsed.scheme() == "https" {
             if self.demo_mode {
                 self.push_toast(
                     "unsubscribe",
@@ -12900,11 +13124,11 @@ impl HylkiApp {
                 );
                 if let Some(ref w) = self.worker {
                     w.send(MailRequest::UnsubscribeOneClick {
-                        url: url.to_string(),
+                        url: clean_url.to_string(),
                     });
                 }
             }
-        } else if lower.starts_with("http://") || lower.starts_with("https://") {
+        } else if matches!(parsed.scheme(), "http" | "https") {
             self.push_toast(
                 "unsubscribe",
                 ToastKind::Info,
@@ -12912,8 +13136,8 @@ impl HylkiApp {
                 None,
                 cx,
             );
-            self.open_link(url, cx);
-        } else if lower.starts_with("mailto:") {
+            self.open_link(clean_url, cx);
+        } else if parsed.scheme() == "mailto" {
             // gpui open_url 经系统 shell 打开，mailto 唤起默认邮件客户端。
             self.push_toast(
                 "unsubscribe",
@@ -12922,15 +13146,7 @@ impl HylkiApp {
                 None,
                 cx,
             );
-            cx.open_url(url);
-        } else {
-            self.push_toast(
-                "unsubscribe",
-                ToastKind::Error,
-                "该退订地址不受支持（仅支持 http/https/mailto）",
-                None,
-                cx,
-            );
+            cx.open_url(clean_url);
         }
         cx.notify();
     }
@@ -13713,22 +13929,35 @@ impl HylkiApp {
         let caps = kitemail_mail_core::mcp::McpCaps::from_prefs(&self.prefs);
         let path = kitemail_mail_core::mcp::normalize_pipe_path(&self.prefs.mcp_socket_path);
         let enabled = self.prefs.mcp_enabled && !self.demo_mode;
-        if let Some(ref srv) = self.mcp {
+        if let Some(srv) = self.mcp.as_ref() {
             srv.set_caps(caps);
             if !enabled || srv.status().path != path {
-                srv.shutdown();
-                self.mcp = None;
+                if let Some(old_srv) = self.mcp.take() {
+                    cx.background_executor()
+                        .spawn(async move {
+                            old_srv.shutdown();
+                        })
+                        .detach();
+                }
             }
         }
-        if enabled && self.mcp.is_none() {
+        if !enabled {
+            self.mcp_last_error = None;
+            return;
+        }
+        if self.mcp.is_none() {
             match kitemail_mail_core::mcp::McpServerHandle::start(
                 config::data_dir(),
                 path,
                 caps,
                 self.app_locked,
             ) {
-                Ok(srv) => self.mcp = Some(srv),
+                Ok(srv) => {
+                    self.mcp = Some(srv);
+                    self.mcp_last_error = None;
+                }
                 Err(message) => {
+                    self.mcp_last_error = Some(SharedString::from(message.clone()));
                     self.push_settings_or_main_toast(
                         "mcp-start-failed",
                         ToastKind::Error,
@@ -14657,51 +14886,78 @@ impl HylkiApp {
         cx: &mut Context<Self>,
         sidebar_el: Option<gpui_kit::AnyElement>,
     ) -> gpui_kit::AnyElement {
-        let list_el = message_list::render(self, window, cx);
-
         // 审计第 9 项：专注模式的两处整栏隐藏与其余细项都读同一份有效状态。
         let eff = self.effective_state();
         if eff.sidebar.focused {
             let show_list = eff.list.visible;
-            // 整栏与整个列表都隐藏时，侧栏主菜单一并消失：在阅读器上浮一个
-            // 「退出专注」入口，保证快捷键之外的菜单路径也能退出专注。
+            let list_el = show_list.then(|| message_list::render(self, window, cx));
+            // 整栏与整个列表都隐藏时，侧栏主菜单一并消失：在非正文顶栏提供
+            // 「退出专注」入口，避免放在正文区被 WebView2 子窗口遮挡。
             let both_hidden = !eff.sidebar.visible && !show_list;
+            if both_hidden {
+                let p = theme::current(cx);
+                return h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(
+                                h_flex()
+                                    .h(px(32.0))
+                                    .flex_shrink_0()
+                                    .px_3()
+                                    .gap_2()
+                                    .items_center()
+                                    .bg(p.sidebar)
+                                    .border_b_1()
+                                    .border_color(p.border)
+                                    .child(
+                                        div().text_xs().text_color(p.text_muted).child("专注模式"),
+                                    )
+                                    .child(window_controls::drag_spacer())
+                                    .child(
+                                        Button::new("focus-exit-floating")
+                                            .outline()
+                                            .compact()
+                                            .icon(IconName::X)
+                                            .label("退出专注")
+                                            .tooltip("退出专注模式（Ctrl+Shift+F）")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toggle_focus_mode(cx);
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .child(self.render_right_pane(window, cx)),
+                            ),
+                    )
+                    .into_any_element();
+            }
             return h_flex()
                 .flex_1()
                 .min_h_0()
                 .relative()
                 .children(sidebar_el)
-                .when(show_list, |el| {
+                .when_some(list_el, |el, list| {
                     el.child(
                         div()
                             .w(px(self.list_width))
                             .h_full()
                             .flex_shrink_0()
-                            .child(list_el),
+                            .child(list),
                     )
                 })
                 .child(self.render_right_pane(window, cx))
-                .when(both_hidden, |el| {
-                    el.child(
-                        div()
-                            .absolute()
-                            .top(px(window_controls::HEADER_HEIGHT + 8.0))
-                            .right(px(12.0))
-                            .child(
-                                Button::new("focus-exit-floating")
-                                    .outline()
-                                    .compact()
-                                    .icon(IconName::X)
-                                    .label("退出专注")
-                                    .tooltip("退出专注模式（Ctrl+Shift+F）")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_focus_mode(cx);
-                                    })),
-                            ),
-                    )
-                })
                 .into_any_element();
         }
+
+        let list_el = message_list::render(self, window, cx);
 
         match self.right_mode {
             RightPaneMode::Welcome => h_flex()
@@ -15103,6 +15359,15 @@ impl HylkiApp {
             }
             self.compose_preview_webview_key = None;
         }
+        let allow_remote = !self.prefs.block_remote_images;
+        if self
+            .compose_preview_webview
+            .as_ref()
+            .is_some_and(|(_, host)| host.retire_for_remote_reload(allow_remote))
+        {
+            self.compose_preview_webview = None;
+            self.compose_preview_webview_key = None;
+        }
         let rendered = self.compose_body_html(cx).unwrap_or_default();
         let (background, foreground) = theme::reader_body_colors(self.dark_mode);
         let appearance = DocumentAppearance {
@@ -15111,7 +15376,7 @@ impl HylkiApp {
             background,
             foreground,
         };
-        let next_key = (rendered.clone(), appearance);
+        let next_key = (rendered.clone(), appearance, allow_remote);
         if self.compose_preview_webview_key.as_ref() == Some(&next_key)
             && self.compose_preview_webview.is_some()
         {
@@ -15120,7 +15385,7 @@ impl HylkiApp {
         self.compose_preview_webview_key = Some(next_key.clone());
         let document = build_body_document(&rendered, appearance);
         if let Some((_, ref host)) = self.compose_preview_webview {
-            let _ = host.load_with_remote(document, true);
+            let _ = host.load_with_remote(document, allow_remote);
         } else {
             cx.defer_in(window, move |this, window, cx| {
                 if !this.compose_preview
@@ -15130,10 +15395,16 @@ impl HylkiApp {
                 {
                     return;
                 }
+                if let Some((existing_handle, ref existing_host)) = this.compose_preview_webview {
+                    if existing_handle == target_handle {
+                        let _ = existing_host.load_with_remote(document, allow_remote);
+                        return;
+                    }
+                }
                 if let Some(host) = WebViewHost::for_window(window, None) {
                     let (tx, mut rx) = futures::channel::mpsc::channel::<()>(16);
                     host.set_notifier(tx);
-                    let _ = host.load_with_remote(document, true);
+                    let _ = host.load_with_remote(document, allow_remote);
                     let host = std::rc::Rc::new(host);
                     this.compose_preview_webview = Some((target_handle, host));
                     cx.spawn(async move |weak_app, cx| {
@@ -15200,11 +15471,24 @@ impl Render for HylkiApp {
         }
         if self.app_locked {
             #[cfg(windows)]
-            if let Some(host) = self.reader_webview.clone() {
-                cx.defer_in(window, move |_, _, _| {
-                    host.set_visible(false);
-                    host.try_suspend();
-                });
+            {
+                let reader_host = self.reader_webview.clone();
+                let compose_host = self
+                    .compose_preview_webview
+                    .as_ref()
+                    .map(|(_, host)| host.clone());
+                if reader_host.is_some() || compose_host.is_some() {
+                    cx.defer_in(window, move |_, _, _| {
+                        if let Some(host) = reader_host {
+                            host.set_visible(false);
+                            host.try_suspend();
+                        }
+                        if let Some(host) = compose_host {
+                            host.set_visible(false);
+                            host.try_suspend();
+                        }
+                    });
+                }
             }
             return lock_screen::render(self, window, cx);
         }
@@ -15259,6 +15543,41 @@ impl Render for HylkiApp {
                     cx.defer_in(window, move |_, _, _| {
                         host.set_visible(false);
                         if should_suspend {
+                            host.try_suspend();
+                        }
+                    });
+                }
+            }
+            if let Some((host_window, host)) = self.compose_preview_webview.clone() {
+                let in_main_window = host_window == self.window_handle;
+                let active = self.compose_preview
+                    && self.compose_format != ComposeFormat::Plain
+                    && !self.compose_confirm_discard
+                    && !self.mail_dir_switching
+                    && !self.app_locked
+                    && if self.compose_detached {
+                        self.compose_window == Some(host_window)
+                    } else {
+                        in_main_window
+                            && self.main_view == MainContentView::Mail
+                            && self.right_mode == RightPaneMode::Compose
+                            && self.reader_position != ReaderPosition::Hidden
+                            && self.active_modal == ActiveModal::None
+                            && self.pending_empty_folder.is_none()
+                            && self.pending_remove_account.is_none()
+                            && self.print_preview.is_none()
+                            && !self.sidebar_peek_open
+                            && self.drawer_image_preview.is_none()
+                            && !self.reader_webview_yields_to_popup()
+                    };
+                if !active {
+                    let should_suspend_compose = !self.reader_popup_open
+                        && (self.main_view != MainContentView::Mail
+                            || self.right_mode != RightPaneMode::Compose
+                            || self.reader_position == ReaderPosition::Hidden);
+                    cx.defer_in(window, move |_, _, _| {
+                        host.set_visible(false);
+                        if should_suspend_compose {
                             host.try_suspend();
                         }
                     });
@@ -16060,8 +16379,11 @@ impl Render for HylkiApp {
                 // Esc 优先级：收起抽屉侧栏 > 关闭浮层 > 清空文件夹确认 > 写信退出确认
                 // > 撤销发送 > 取消多选。WP-01：半屏抽屉对齐 Linux OverlaySplitView，
                 // Esc 先收起抽屉。
-                if this.sidebar_peek_open {
+                if this.sidebar_peek_open || this.main_menu_open || this.list_filter_open {
                     this.sidebar_peek_open = false;
+                    this.main_menu_open = false;
+                    this.list_filter_open = false;
+                    this.sync_reader_popup_occlusion();
                     cx.notify();
                     return;
                 }
@@ -16159,13 +16481,12 @@ impl Render for HylkiApp {
                 );
             }
             ActiveModal::About => {
-                let about_has_notes = self
+                let about_notes = self
                     .update
                     .info
                     .as_ref()
-                    .and_then(|info| parse_update_notes(&info.notes))
-                    .is_some();
-                let about_height = if about_has_notes {
+                    .and_then(|info| parse_update_notes(&info.notes));
+                let about_height = if about_notes.is_some() {
                     px(640.0)
                 } else {
                     px(540.0)
@@ -16195,7 +16516,9 @@ impl Render for HylkiApp {
                                 .child(
                                     v_flex()
                                         .w(px(500.0))
+                                        .max_w_full()
                                         .h(about_height)
+                                        .max_h_full()
                                         .bg(p.surface_raised)
                                         .rounded(px(14.0))
                                         .border_1()
@@ -16208,7 +16531,7 @@ impl Render for HylkiApp {
                                                 cx.stop_propagation();
                                             }),
                                         )
-                                        .child(about_modal(self, &p, border, cx)),
+                                        .child(about_modal(self, &p, border, about_notes, cx)),
                                 ),
                         ),
                 );
@@ -16616,6 +16939,7 @@ fn about_modal(
     app: &HylkiApp,
     p: &theme::HylkiPalette,
     border: gpui_kit::Hsla,
+    notes: Option<Vec<UpdateNoteBlock>>,
     cx: &mut Context<HylkiApp>,
 ) -> gpui_kit::AnyElement {
     let (text, muted_fg, accent, accent_soft) = (p.text, p.text_muted, p.accent, p.accent_soft());
@@ -16647,7 +16971,12 @@ fn about_modal(
         )
     } else if let Some(error) = &app.update.error {
         (
-            "更新检查失败".into(),
+            if has_update {
+                "更新下载失败"
+            } else {
+                "更新检查失败"
+            }
+            .into(),
             p.danger,
             error.clone(),
             p.danger.opacity(0.85),
@@ -16683,11 +17012,6 @@ fn about_modal(
         .info
         .as_ref()
         .map(|info| format!("v{}", info.version).into());
-    let notes = app
-        .update
-        .info
-        .as_ref()
-        .and_then(|info| parse_update_notes(&info.notes));
     let repo = "https://github.com/ISuuuu/KiteMail";
     let issues = "https://github.com/ISuuuu/KiteMail/issues";
     let link_row = |cx: &mut Context<HylkiApp>,
@@ -19549,5 +19873,128 @@ mod tests {
         assert_eq!(smart_folder_icon(""), IconName::FolderSearch);
         assert_eq!(smart_folder_icon("no-such-key"), IconName::FolderSearch);
         assert_eq!(smart_folder_icon("  star  "), IconName::Star);
+    }
+
+    #[test]
+    fn popup_occlusion_tracks_multiple_sources_independently() {
+        use crate::app::compute_reader_popup_occluded;
+        assert!(!compute_reader_popup_occluded(
+            false, false, false, 0, false
+        ));
+        assert!(compute_reader_popup_occluded(true, false, false, 0, false));
+        assert!(compute_reader_popup_occluded(false, true, false, 0, false));
+        assert!(compute_reader_popup_occluded(false, false, true, 0, false));
+        assert!(compute_reader_popup_occluded(false, false, false, 1, false));
+        assert!(compute_reader_popup_occluded(false, false, false, 0, true));
+        // 某一个来源关闭时，只要还有其他来源打开就必须继续让位。
+        assert!(compute_reader_popup_occluded(true, false, true, 0, false));
+        assert!(compute_reader_popup_occluded(false, false, false, 1, true));
+    }
+
+    #[test]
+    fn resolve_receipt_card_blocks_infinite_auto_resend_when_worker_returns_none() {
+        use crate::app::resolve_receipt_card;
+        use kitemail_mail_core::receipt::ReceiptRequest;
+
+        let req = ReceiptRequest {
+            to: "alice@example.com".to_string(),
+            matches_return_path: true,
+            original_recipient: String::new(),
+            message_id: "<msg-1@example.com>".to_string(),
+        };
+        let facts = mdn_facts();
+
+        // 首次遇到 AutoSend：派发一次自动回执，且本次不画卡片。
+        let (card, should_auto) = resolve_receipt_card(false, false, Some(&req), None, facts);
+        assert!(should_auto);
+        assert!(!card.visible());
+
+        // 在途期间不画也不再派发。
+        let (card, should_auto) = resolve_receipt_card(true, true, Some(&req), None, facts);
+        assert!(!should_auto);
+        assert!(!card.visible());
+
+        // 若 worker 失败回传 answer=None：因 auto_attempted=true，不再自动重发，降级手动卡片。
+        let (card, should_auto) = resolve_receipt_card(false, true, Some(&req), None, facts);
+        assert!(!should_auto);
+        assert!(card.ask && !card.retry && card.visible());
+    }
+
+    #[test]
+    fn notification_reference_validation_requires_cached_detail_and_matching_folder() {
+        use crate::app::notification_reference_valid;
+        use crate::sysnotify::MailNotificationRef;
+        use kitemail_mail_core::MessageDetail;
+
+        let accounts = [test_account(1, "a@x.com", true)];
+        let r = MailNotificationRef::new(1, 10, 42, 100);
+        let detail = MessageDetail {
+            id: 42,
+            account_id: 1,
+            folder_id: 10,
+            folder_path: "INBOX".to_string(),
+            uid: 100,
+            rfc_message_id: String::new(),
+            sender: String::new(),
+            recipients: String::new(),
+            cc: String::new(),
+            subject: String::new(),
+            date_ts: 0,
+            date_display: String::new(),
+            body_text: String::new(),
+            body_html: None,
+            flagged: false,
+            attachments: Vec::new(),
+            thread_messages: Vec::new(),
+            unsubscribe_url: None,
+            unsubscribe_one_click: false,
+            auth_results: None,
+            sender_check: None,
+            pgp_status: None,
+            receipt: None,
+            receipt_answer: None,
+        };
+
+        assert!(notification_reference_valid(
+            &r,
+            &accounts,
+            true,
+            Some(&detail)
+        ));
+        // 缓存缺失（邮件已被删除/失效）绝不放行。
+        assert!(!notification_reference_valid(&r, &accounts, true, None));
+        // 文件夹被移动后 folder_id 不匹配，拒绝。
+        let mut moved = detail.clone();
+        moved.folder_id = 99;
+        assert!(!notification_reference_valid(
+            &r,
+            &accounts,
+            true,
+            Some(&moved)
+        ));
+        // 账号不匹配，拒绝。
+        let mut other_acc = detail;
+        other_acc.account_id = 2;
+        assert!(!notification_reference_valid(
+            &r,
+            &accounts,
+            true,
+            Some(&other_acc)
+        ));
+        // 文件夹不存在，拒绝。
+        assert!(!notification_reference_valid(&r, &accounts, false, None));
+    }
+
+    #[test]
+    fn clamp_calendar_month_bounds_years_to_1970_through_2100() {
+        use crate::app::clamp_calendar_month;
+        assert_eq!(clamp_calendar_month(1970, 1, -1), (1970, 1));
+        assert_eq!(clamp_calendar_month(1970, 1, -1000), (1970, 1));
+        assert_eq!(clamp_calendar_month(2100, 12, 1), (2100, 12));
+        assert_eq!(clamp_calendar_month(2100, 12, 1000), (2100, 12));
+        assert_eq!(clamp_calendar_month(2026, 12, 1), (2027, 1));
+        assert_eq!(clamp_calendar_month(2026, 1, -1), (2025, 12));
+        assert_eq!(clamp_calendar_month(2026, 6, i32::MAX), (2100, 12));
+        assert_eq!(clamp_calendar_month(2026, 6, i32::MIN), (1970, 1));
     }
 }

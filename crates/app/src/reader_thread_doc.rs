@@ -1,7 +1,7 @@
 //! 单 WebView2 会话线程容器文档构建器（对齐 Linux 版 `src/ui/message_view/document.rs`）：
 //!
 //! 将多封聚合会话的全部卡片（头、徽章、横幅、正文、附件芯片）拼装成同一份 HTML 文档，
-//! 每封邮件正文放进独立的 `<iframe sandbox="allow-same-origin allow-popups">` 内：
+//! 每封邮件正文放进独立的 `<iframe sandbox="allow-same-origin">` 内：
 //! - **零脚本邮件隔离**：外层与子 iframe 均禁用邮件内 JS；外层仅在加载完成后由宿主
 //!   `ExecuteScript` 注入受信桥接脚本 `reader_thread.js`。
 //! - **逐卡远程图双层防线**：整份文档仅在存在至少一张允许远程图的卡片时才在 HTTP CSP
@@ -79,20 +79,42 @@ fn hsla_rgba_css(color: gpui_kit::Hsla, alpha_override: Option<f32>) -> String {
     format!("rgba({r},{g},{b},{a:.2})")
 }
 
-fn find_html_tag(lower: &str, tag: &str) -> Option<usize> {
-    let mut from = 0;
-    while let Some(at) = lower[from..].find(tag).map(|i| from + i) {
-        let next = lower
-            .as_bytes()
-            .get(at + tag.len())
-            .copied()
-            .unwrap_or(b'>');
-        if next == b'>' || next == b'/' || next.is_ascii_whitespace() {
-            return Some(at);
+/// 仅在文档最顶部寻找安全的 `<meta>` / `<style>` 注入偏移：
+/// 只跳过可选 UTF-8 BOM、前导空白、已闭合的 `<!-- ... -->` 注释以及最多一个真实的 `<!doctype ...>`，
+/// 绝不向后搜索不可信正文内部的 `<!-- <head> -->` 或 `<head>`。
+pub(crate) fn top_insertion_offset(html: &str) -> usize {
+    let bytes = html.as_bytes();
+    let mut pos = if html.starts_with('\u{FEFF}') { 3 } else { 0 };
+    let mut seen_doctype = false;
+    loop {
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
         }
-        from = at + tag.len();
+        if bytes[pos..].starts_with(b"<!--") {
+            if let Some(end) = html[pos + 4..].find("-->") {
+                pos += 4 + end + 3;
+                continue;
+            }
+            break;
+        }
+        if !seen_doctype
+            && html[pos..]
+                .get(..9)
+                .is_some_and(|s| s.eq_ignore_ascii_case("<!doctype"))
+        {
+            if let Some(end) = html[pos + 9..].find('>') {
+                let inner = &html[pos + 9..pos + 9 + end];
+                if end <= 256 && !inner.contains('<') {
+                    pos += 9 + end + 1;
+                    seen_doctype = true;
+                    continue;
+                }
+            }
+            break;
+        }
+        break;
     }
-    None
+    pos
 }
 
 fn build_card_frame_html(
@@ -135,11 +157,7 @@ fn build_card_frame_html(
         "<style>:root{{color-scheme:{scheme};zoom:{}%}}html{{display:flow-root!important;height:auto!important;min-height:0!important;overflow-y:hidden!important}}body{{height:auto!important;min-height:0!important}}:where(body){{margin:0;background-color:{bg};color:{fg};font:14px/1.6 system-ui,\"Segoe UI\",sans-serif}}img{{max-width:100%;height:auto}}</style>",
         zoom_percent.clamp(50, 250)
     );
-    let lower = html.to_ascii_lowercase();
-    let insertion = find_html_tag(&lower, "<head")
-        .or_else(|| lower.find("<!doctype"))
-        .and_then(|start| lower[start..].find('>').map(|end| start + end + 1))
-        .unwrap_or(0);
+    let insertion = top_insertion_offset(&html);
     let doc = format!(
         "{}{}{}{}",
         &html[..insertion],
@@ -385,7 +403,7 @@ pub(crate) fn build_thread_document(ctx: &ThreadDocContext<'_>) -> (Vec<u8>, boo
             };
             (
                 format!(
-                    "<div class=\"km-pan{picked_class}\"{pan_style}>{template_start}<iframe class=\"km-frame\" data-msg-id=\"{}\" sandbox=\"allow-same-origin allow-popups\" style=\"height:160px\" {src_attr}=\"{}\"></iframe>{template_end}</div>",
+                    "<div class=\"km-pan{picked_class}\"{pan_style}>{template_start}<iframe class=\"km-frame\" data-msg-id=\"{}\" sandbox=\"allow-same-origin\" style=\"height:160px\" {src_attr}=\"{}\"></iframe>{template_end}</div>",
                     tm.id,
                     escape_html(&frame_doc)
                 ),
@@ -740,8 +758,10 @@ mod tests {
         assert!(!html.contains(
             "<template class=\"km-frame-template\"><iframe class=\"km-frame\" data-msg-id=\"2\""
         ));
-        assert!(html.contains("data-msg-id=\"1\" sandbox=\"allow-same-origin allow-popups\" style=\"height:160px\" data-km-srcdoc=\""));
-        assert!(html.contains("data-msg-id=\"2\" sandbox=\"allow-same-origin allow-popups\" style=\"height:160px\" srcdoc=\""));
+        assert!(html.contains("data-msg-id=\"1\" sandbox=\"allow-same-origin\" style=\"height:160px\" data-km-srcdoc=\""));
+        assert!(html.contains(
+            "data-msg-id=\"2\" sandbox=\"allow-same-origin\" style=\"height:160px\" srcdoc=\""
+        ));
     }
 
     #[test]
@@ -1088,5 +1108,37 @@ mod tests {
         };
         let (bytes, _) = build_thread_document(&ctx);
         String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn csp_meta_and_style_always_inject_at_top_and_ignore_fake_head_in_body() {
+        let malicious =
+            "<!-- <head> --><p>Hello <!-- <head> --></p><img src=\"https://evil.example/x.png\">";
+        let (doc, blocked) = build_card_frame_html("Hello", Some(malicious), true, false, 100);
+        assert_eq!(blocked, 1);
+        let csp_pos = doc
+            .find("<meta http-equiv=\"Content-Security-Policy\"")
+            .expect("csp meta present");
+        let body_pos = doc.find("<p>Hello").expect("body present");
+        assert!(csp_pos < body_pos, "CSP must appear before body content");
+
+        // 未闭合注释不能吞掉 CSP。
+        let unclosed = "<!--<head><p>hi</p>";
+        let (doc_unclosed, _) = build_card_frame_html("hi", Some(unclosed), true, false, 100);
+        let csp_pos = doc_unclosed
+            .find("<meta http-equiv=\"Content-Security-Policy\"")
+            .unwrap();
+        let comment_pos = doc_unclosed.find("<!--<head>").unwrap();
+        assert!(csp_pos < comment_pos);
+
+        // 开头合法 <!doctype html> 保留在 CSP 之前，内部假 <head> 被忽略。
+        let with_doctype = "<!doctype html>\n<!-- top comment -->\n<p><!-- <head> -->Body</p>";
+        let (doc_dt, _) = build_card_frame_html("Body", Some(with_doctype), true, false, 100);
+        let dt_pos = doc_dt.find("<!doctype html>").unwrap();
+        let csp_pos = doc_dt
+            .find("<meta http-equiv=\"Content-Security-Policy\"")
+            .unwrap();
+        let p_pos = doc_dt.find("<p><!-- <head> -->").unwrap();
+        assert!(dt_pos < csp_pos && csp_pos < p_pos);
     }
 }
