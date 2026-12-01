@@ -661,6 +661,27 @@ pub(crate) const SEARCH_ITEMS: &[PrefSearchItem] = &[
     // ---- WP-06 新增 8 个一级分类 ----
     PrefSearchItem {
         tab: PrefTab::OpenPgp,
+        row_id: "pref-openpgp-engine",
+        title: "本机 GnuPG 引擎",
+        subtitle: "检测 gpg.exe（PATH 与常见安装路径），读取版本与真实密钥环",
+        keywords: "openpgp pgp gpg engine detect keyring 引擎 检测 密钥环",
+    },
+    PrefSearchItem {
+        tab: PrefTab::OpenPgp,
+        row_id: "pref-openpgp-policy",
+        title: "OpenPGP 发件加密策略",
+        subtitle: "配置从不 / 自动 / 必须加密策略（Graph 账号暂不支持 OpenPGP 封装）",
+        keywords: "openpgp pgp gpg outbound encrypt policy never auto require 发件 加密 策略",
+    },
+    PrefSearchItem {
+        tab: PrefTab::OpenPgp,
+        row_id: "pref-openpgp-inbound",
+        title: "收到加密邮件时自动解密 / 验签",
+        subtitle: "命中 PGP/MIME 或内联 PGP 且本机引擎可用时调用 gpg 处理并在阅读器顶部提示",
+        keywords: "openpgp pgp gpg inbound decrypt verify 自动 解密 验签",
+    },
+    PrefSearchItem {
+        tab: PrefTab::OpenPgp,
         row_id: "pref-openpgp-wkd",
         title: "OpenPGP 密钥与加密策略",
         subtitle: "WKD / 密钥服务器查询、本地 PGP 密钥管理与签名加密绑定",
@@ -670,7 +691,7 @@ pub(crate) const SEARCH_ITEMS: &[PrefSearchItem] = &[
         tab: PrefTab::CloudStorage,
         row_id: "pref-cloud-threshold",
         title: "云存储与超大附件自动上传",
-        subtitle: "配置 Nextcloud / WebDAV / S3 / Dropbox 云盘账号及自动上传阈值",
+        subtitle: "配置 Nextcloud 云盘账号及自动上传阈值（WebDAV / S3 / Dropbox 暂未开放）",
         keywords: "cloud storage nextcloud webdav s3 dropbox attachment 云存储 云盘 超大附件",
     },
     PrefSearchItem {
@@ -695,6 +716,13 @@ pub(crate) const SEARCH_ITEMS: &[PrefSearchItem] = &[
         keywords: "filters rules automation archive star move 过滤器 规则 自动",
     },
     PrefSearchItem {
+        tab: PrefTab::Filters,
+        row_id: "pref-filters-forward-confirm",
+        title: "允许按规则自动转发",
+        subtitle: "确认后新到达的匹配邮件会通过发件箱投递到转发目标；同一封邮件同一目标只转发一次",
+        keywords: "filters forward auto delivery confirm 过滤器 自动转发 确认",
+    },
+    PrefSearchItem {
         tab: PrefTab::SmartFolders,
         row_id: "pref-smart-folders",
         title: "智能文件夹",
@@ -705,7 +733,7 @@ pub(crate) const SEARCH_ITEMS: &[PrefSearchItem] = &[
         tab: PrefTab::Translation,
         row_id: "pref-translation-engine",
         title: "邮件翻译引擎与目标语言",
-        subtitle: "配置 LibreTranslate / DeepL / Google / 本地 LLM 翻译引擎及阅读器/写信器开关",
+        subtitle: "配置 LibreTranslate 翻译引擎及阅读器/写信器开关（DeepL / Google / 本地 LLM 暂未开放）",
         keywords: "translation translate deepl libretranslate google llm language 翻译 语言",
     },
     PrefSearchItem {
@@ -802,5 +830,30 @@ mod tests {
                 tab
             );
         }
+    }
+
+    #[test]
+    fn search_items_include_openpgp_forward_confirm_and_unavailable_boundaries() {
+        for expected_id in [
+            "pref-openpgp-engine",
+            "pref-openpgp-policy",
+            "pref-openpgp-inbound",
+            "pref-filters-forward-confirm",
+        ] {
+            assert!(
+                SEARCH_ITEMS.iter().any(|item| item.row_id == expected_id),
+                "missing search entry {expected_id}"
+            );
+        }
+        let cloud = SEARCH_ITEMS
+            .iter()
+            .find(|item| item.row_id == "pref-cloud-threshold")
+            .unwrap();
+        assert!(cloud.subtitle.contains("暂未开放"));
+        let trans = SEARCH_ITEMS
+            .iter()
+            .find(|item| item.row_id == "pref-translation-engine")
+            .unwrap();
+        assert!(trans.subtitle.contains("暂未开放"));
     }
 }

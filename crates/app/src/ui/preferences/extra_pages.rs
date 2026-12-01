@@ -212,30 +212,59 @@ pub(crate) fn render_openpgp(
                 Button::new("pgp-detect-btn")
                     .outline()
                     .compact()
-                    .disabled(demo_mode)
-                    .label("检测本机引擎")
+                    .disabled(demo_mode || win.pgp_busy)
+                    .label(if win.pgp_busy {
+                        "检测中…"
+                    } else {
+                        "检测本机引擎"
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.pgp_engine_status =
-                            match kitemail_mail_core::pgp::detect_engine() {
-                                Ok(engine) => {
-                                    let text = match kitemail_mail_core::pgp::list_keys(&engine) {
-                                        Ok(keys) => {
-                                            let secret_count =
-                                                keys.iter().filter(|k| k.has_secret).count();
-                                            format!(
-                                                "{} · 密钥 {} 把（含私钥 {} 把）",
-                                                engine.describe(),
-                                                keys.len(),
-                                                secret_count
-                                            )
-                                        }
-                                        Err(e) => format!("{}（密钥环读取失败：{e}）", engine.describe()),
-                                    };
-                                    Some((true, SharedString::from(text)))
-                                }
-                                Err(e) => Some((false, SharedString::from(e))),
-                            };
+                        if this.pgp_busy {
+                            return;
+                        }
+                        this.pgp_busy = true;
+                        this.pgp_feedback = None;
                         cx.notify();
+                        cx.spawn(async move |this, cx| {
+                            let status = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    match kitemail_mail_core::pgp::detect_engine() {
+                                        Ok(engine) => {
+                                            let text = match kitemail_mail_core::pgp::list_keys(
+                                                &engine,
+                                            ) {
+                                                Ok(keys) => {
+                                                    let secret_count = keys
+                                                        .iter()
+                                                        .filter(|k| k.has_secret)
+                                                        .count();
+                                                    format!(
+                                                        "{} · 密钥 {} 把（含私钥 {} 把）",
+                                                        engine.describe(),
+                                                        keys.len(),
+                                                        secret_count
+                                                    )
+                                                }
+                                                Err(e) => format!(
+                                                    "{}（密钥环读取失败：{e}）",
+                                                    engine.describe()
+                                                ),
+                                            };
+                                            (true, text)
+                                        }
+                                        Err(e) => (false, e),
+                                    }
+                                })
+                                .await;
+                            let _ = this.update(cx, |this, cx| {
+                                this.pgp_busy = false;
+                                this.pgp_engine_status =
+                                    Some((status.0, SharedString::from(status.1)));
+                                cx.notify();
+                            });
+                        })
+                        .detach();
                     }))
                     .into_any_element(),
                 demo_mode,
@@ -496,10 +525,17 @@ pub(crate) fn render_openpgp(
                         Button::new("pgp-add-btn")
                             .primary()
                             .compact()
-                            .disabled(demo_mode)
+                            .disabled(demo_mode || win.pgp_busy)
                             .icon(IconName::Plus)
-                            .label("登记密钥")
+                            .label(if win.pgp_busy {
+                                "核对中…"
+                            } else {
+                                "登记密钥"
+                            })
                             .on_click(cx.listener(move |this, _, window, cx| {
+                                if this.pgp_busy {
+                                    return;
+                                }
                                 let email =
                                     this.pgp_email_input.read(cx).value().trim().to_string();
                                 if email.is_empty() || !email.contains('@') {
@@ -509,74 +545,163 @@ pub(crate) fn render_openpgp(
                                     return;
                                 }
                                 let name = this.pgp_name_input.read(cx).value().trim().to_string();
-                                let mut fp = this.pgp_fp_input.read(cx).value().trim().to_string();
-                                // 本地登记标识（用户未填指纹）走老路径；填了指纹则先
-                                // 与真实密钥环核对，核对通过才标记「已绑定/含私钥」。
-                                let mut has_secret = true;
-                                let bound_note;
+                                let fp = this.pgp_fp_input.read(cx).value().trim().to_string();
+                                // 本地登记标识（用户未填指纹）直接生成；填了指纹则先在后台
+                                // 与真实密钥环核对，核对通过才标记「含私钥」。
                                 if fp.is_empty() {
-                                    fp = format!(
+                                    let local_fp = format!(
                                         "LOCAL-{:08X}",
                                         chrono::Utc::now().timestamp() as u32
                                     );
-                                    bound_note =
-                                        "本地登记标识（未填写指纹，未与密钥环绑定）".to_string();
-                                } else {
-                                    match kitemail_mail_core::pgp::detect_engine() {
-                                        Ok(engine) => {
-                                            let binding = kitemail_mail_core::pgp::check_binding(
-                                                &engine, &fp, &email,
-                                            );
-                                            if binding.matched {
-                                                has_secret = binding.has_secret;
-                                                bound_note = binding.message;
-                                            } else {
-                                                bound_note = format!(
-                                                    "{}（已保存登记，未绑定真实密钥）",
-                                                    binding.message
-                                                );
-                                            }
-                                        }
-                                        Err(e) => {
-                                            bound_note =
-                                                format!("未找到 GnuPG 引擎，无法核对指纹：{e}");
-                                        }
-                                    }
-                                }
-                                app_add.update(cx, |app, cx| {
-                                    let next_id =
-                                        app.prefs.pgp_keys.iter().map(|k| k.id).max().unwrap_or(0)
+                                    let save_err = app_add.update(cx, |app, cx| {
+                                        let next_id = app
+                                            .prefs
+                                            .pgp_keys
+                                            .iter()
+                                            .map(|k| k.id)
+                                            .max()
+                                            .unwrap_or(0)
                                             + 1;
-                                    app.prefs.pgp_keys.push(PgpKeyEntry {
-                                        id: next_id,
-                                        name,
-                                        email,
-                                        fingerprint: fp,
-                                        has_secret,
-                                        trusted: true,
-                                        sign_by_default: false,
-                                        encrypt_by_default: false,
-                                        created_at: chrono::Utc::now()
-                                            .format("%Y-%m-%d")
-                                            .to_string(),
+                                        app.prefs.pgp_keys.push(PgpKeyEntry {
+                                            id: next_id,
+                                            name,
+                                            email,
+                                            fingerprint: local_fp,
+                                            has_secret: false,
+                                            trusted: true,
+                                            sign_by_default: false,
+                                            encrypt_by_default: false,
+                                            created_at: chrono::Utc::now()
+                                                .format("%Y-%m-%d")
+                                                .to_string(),
+                                        });
+                                        let res = config::save_preferences_in(
+                                            &config::data_dir(),
+                                            &app.prefs,
+                                        );
+                                        cx.notify();
+                                        res.err()
                                     });
-                                    let _ = config::save_preferences_in(
-                                        &config::data_dir(),
-                                        &app.prefs,
-                                    );
+                                    if let Some(err) = save_err {
+                                        this.pgp_feedback = Some((
+                                            false,
+                                            SharedString::from(format!("保存密钥登记失败：{err}")),
+                                        ));
+                                        cx.notify();
+                                        return;
+                                    }
+                                    this.pgp_name_input
+                                        .update(cx, |s, cx| s.set_value("", window, cx));
+                                    this.pgp_email_input
+                                        .update(cx, |s, cx| s.set_value("", window, cx));
+                                    this.pgp_fp_input
+                                        .update(cx, |s, cx| s.set_value("", window, cx));
+                                    this.pgp_feedback = Some((
+                                        true,
+                                        SharedString::from(
+                                            "已保存密钥登记。本地登记标识（未填写指纹，未与密钥环绑定）",
+                                        ),
+                                    ));
                                     cx.notify();
-                                });
-                                this.pgp_name_input
-                                    .update(cx, |s, cx| s.set_value("", window, cx));
-                                this.pgp_email_input
-                                    .update(cx, |s, cx| s.set_value("", window, cx));
-                                this.pgp_fp_input
-                                    .update(cx, |s, cx| s.set_value("", window, cx));
-                                this.pgp_feedback = Some((
-                                    true,
-                                    SharedString::from(format!("已保存密钥登记。{bound_note}")),
-                                ));
+                                    return;
+                                }
+
+                                this.pgp_busy = true;
+                                this.pgp_feedback = None;
                                 cx.notify();
+                                let app_for_save = app_add.clone();
+                                cx.spawn(async move |this, cx| {
+                                    let email_bg = email.clone();
+                                    let fp_bg = fp.clone();
+                                    let (has_secret, bound_note) = cx
+                                        .background_executor()
+                                        .spawn(async move {
+                                            let mut has_secret = false;
+                                            let bound_note =
+                                                match kitemail_mail_core::pgp::detect_engine() {
+                                                    Ok(engine) => {
+                                                        let binding =
+                                                            kitemail_mail_core::pgp::check_binding(
+                                                                &engine, &fp_bg, &email_bg,
+                                                            );
+                                                        if binding.matched {
+                                                            has_secret = binding.has_secret;
+                                                            binding.message
+                                                        } else {
+                                                            format!(
+                                                                "{}（已保存登记，未绑定真实密钥）",
+                                                                binding.message
+                                                            )
+                                                        }
+                                                    }
+                                                    Err(e) => format!(
+                                                        "未找到 GnuPG 引擎，无法核对指纹：{e}"
+                                                    ),
+                                                };
+                                            (has_secret, bound_note)
+                                        })
+                                        .await;
+                                    let _ = this.update(cx, |this, cx| {
+                                        this.pgp_busy = false;
+                                        let save_err = app_for_save.update(cx, |app, cx| {
+                                            let next_id = app
+                                                .prefs
+                                                .pgp_keys
+                                                .iter()
+                                                .map(|k| k.id)
+                                                .max()
+                                                .unwrap_or(0)
+                                                + 1;
+                                            app.prefs.pgp_keys.push(PgpKeyEntry {
+                                                id: next_id,
+                                                name,
+                                                email,
+                                                fingerprint: fp,
+                                                has_secret,
+                                                trusted: true,
+                                                sign_by_default: false,
+                                                encrypt_by_default: false,
+                                                created_at: chrono::Utc::now()
+                                                    .format("%Y-%m-%d")
+                                                    .to_string(),
+                                            });
+                                            let res = config::save_preferences_in(
+                                                &config::data_dir(),
+                                                &app.prefs,
+                                            );
+                                            cx.notify();
+                                            res.err()
+                                        });
+                                        if let Some(err) = save_err {
+                                            this.pgp_feedback = Some((
+                                                false,
+                                                SharedString::from(format!(
+                                                    "保存密钥登记失败：{err}"
+                                                )),
+                                            ));
+                                            cx.notify();
+                                            return;
+                                        }
+                                        let handle = this.window_handle;
+                                        let name_in = this.pgp_name_input.clone();
+                                        let email_in = this.pgp_email_input.clone();
+                                        let fp_in = this.pgp_fp_input.clone();
+                                        let _ = handle.update(cx, |_, window, cx| {
+                                            name_in.update(cx, |s, cx| s.set_value("", window, cx));
+                                            email_in
+                                                .update(cx, |s, cx| s.set_value("", window, cx));
+                                            fp_in.update(cx, |s, cx| s.set_value("", window, cx));
+                                        });
+                                        this.pgp_feedback = Some((
+                                            true,
+                                            SharedString::from(format!(
+                                                "已保存密钥登记。{bound_note}"
+                                            )),
+                                        ));
+                                        cx.notify();
+                                    });
+                                })
+                                .detach();
                             })),
                     ),
             )
@@ -726,7 +851,6 @@ pub(crate) fn render_cloud_storage(
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.run_cloud_connection_test(
                                                 acc_for_test.clone(),
-                                                None,
                                                 cx,
                                             );
                                         })),
@@ -901,10 +1025,13 @@ pub(crate) fn render_cloud_storage(
                         Button::new("cloud-add-btn")
                             .primary()
                             .compact()
-                            .disabled(demo_mode || !provider_is_nextcloud)
+                            .disabled(demo_mode || !provider_is_nextcloud || win.cloud_testing)
                             .icon(IconName::Plus)
                             .label("添加云盘")
                             .on_click(cx.listener(move |this, _, window, cx| {
+                                if this.cloud_testing {
+                                    return;
+                                }
                                 if this.cloud_provider != "Nextcloud" {
                                     this.cloud_feedback = Some((
                                         false,
@@ -934,6 +1061,7 @@ pub(crate) fn render_cloud_storage(
                                     .to_string();
                                 let provider = this.cloud_provider.clone();
                                 let mut new_account = None;
+                                let mut save_err = None;
                                 app_add.update(cx, |app, cx| {
                                     let next_id = app
                                         .prefs
@@ -952,20 +1080,36 @@ pub(crate) fn render_cloud_storage(
                                         bucket_or_path: bucket,
                                         enabled: true,
                                     };
-                                    new_account = Some(account.clone());
-                                    app.prefs.cloud_accounts.push(account);
-                                    let _ = config::save_preferences_in(
-                                        &config::data_dir(),
-                                        &app.prefs,
-                                    );
+                                    app.prefs.cloud_accounts.push(account.clone());
+                                    if let Err(err) =
+                                        config::save_preferences_in(&config::data_dir(), &app.prefs)
+                                    {
+                                        app.prefs.cloud_accounts.retain(|a| a.id != next_id);
+                                        save_err = Some(err);
+                                    } else {
+                                        new_account = Some(account);
+                                    }
                                     cx.notify();
                                 });
+                                if let Some(err) = save_err {
+                                    this.cloud_feedback = Some((
+                                        false,
+                                        SharedString::from(format!("添加云存储账号失败：{err}")),
+                                    ));
+                                    cx.notify();
+                                    return;
+                                }
                                 this.clear_cloud_form(window, cx);
                                 this.cloud_feedback = Some((true, "已添加云存储账号配置".into()));
-                                // 添加后立即异步测试连接，结果回显到条目状态与页内反馈。
+                                // 凭据写入与连接测试解耦：先确保密码写入凭据管理器，再触发测试。
                                 if let Some(account) = new_account {
-                                    let secret = (!password.is_empty()).then_some(password);
-                                    this.run_cloud_connection_test(account, secret, cx);
+                                    if !password.is_empty() {
+                                        this.save_cloud_account_secret_and_test(
+                                            account, password, cx,
+                                        );
+                                    } else {
+                                        this.run_cloud_connection_test(account, cx);
+                                    }
                                 }
                                 cx.notify();
                             })),
@@ -1143,22 +1287,93 @@ pub(crate) fn render_contacts_sources(
                                 Button::new(("cs-del", idx))
                                     .ghost()
                                     .compact()
-                                    .disabled(demo_mode)
+                                    .disabled(demo_mode || win.cs_busy)
                                     .icon(IconName::Trash)
-                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.cs_busy {
+                                            return;
+                                        }
+                                        let mut save_err = None;
                                         app_del.update(cx, |app, cx| {
+                                            let backup = app.prefs.contact_sources.clone();
                                             app.prefs.contact_sources.retain(|x| x.id != id);
-                                            let _ = config::save_preferences_in(
+                                            if let Err(err) = config::save_preferences_in(
                                                 &config::data_dir(),
                                                 &app.prefs,
-                                            );
-                                            // 密码只存系统凭据管理器，删除来源时同步清除；
-                                            // 该来源的远端联系人缓存一并移除（其他来源与
-                                            // 手工 / 导入联系人都保留）。
-                                            let _ = secrets::delete_carddav_secret(id);
-                                            let _ = kitemail_mail_core::carddav::delete_source_local_cache(id, &config::data_dir());
+                                            ) {
+                                                app.prefs.contact_sources = backup;
+                                                save_err = Some(err);
+                                            }
                                             cx.notify();
                                         });
+                                        if let Some(err) = save_err {
+                                            this.cs_feedback = Some((
+                                                false,
+                                                SharedString::from(format!(
+                                                    "删除通讯录源失败：{err}"
+                                                )),
+                                            ));
+                                            cx.notify();
+                                            return;
+                                        }
+                                        this.cs_busy = true;
+                                        this.cs_feedback = Some((
+                                            true,
+                                            SharedString::from("正在删除通讯录源与本地缓存…"),
+                                        ));
+                                        cx.notify();
+                                        let app_after = app_del.clone();
+                                        cx.spawn(async move |this, cx| {
+                                            let cleanup = cx
+                                                .background_executor()
+                                                .spawn(async move {
+                                                    let secret_res =
+                                                        secrets::delete_carddav_secret(id);
+                                                    let cache_res = kitemail_mail_core::carddav::delete_source_local_cache(
+                                                        id,
+                                                        &config::data_dir(),
+                                                    );
+                                                    (secret_res, cache_res)
+                                                })
+                                                .await;
+                                            let _ = this.update(cx, |this, cx| {
+                                                this.cs_busy = false;
+                                                this.cs_feedback = Some(match cleanup {
+                                                    (Ok(()), Ok(_)) => (
+                                                        true,
+                                                        SharedString::from(
+                                                            "已删除 CardDAV 通讯录源及本地缓存",
+                                                        ),
+                                                    ),
+                                                    (Err(e), _) => (
+                                                        false,
+                                                        SharedString::from(format!(
+                                                            "已移除配置，但清理凭据失败：{e}"
+                                                        )),
+                                                    ),
+                                                    (_, Err(e)) => (
+                                                        false,
+                                                        SharedString::from(format!(
+                                                            "已移除配置，但清理本地缓存失败：{e}"
+                                                        )),
+                                                    ),
+                                                });
+                                                let _ = app_after.update(cx, |app, _| {
+                                                    if let Some(ref w) = app.worker {
+                                                        w.send(MailRequest::ListKnownContacts {
+                                                            query: String::new(),
+                                                            offset: 0,
+                                                            limit: 500,
+                                                            auto_collect: app
+                                                                .prefs
+                                                                .contacts_auto_collect_senders,
+                                                        });
+                                                    }
+                                                });
+                                                cx.notify();
+                                            });
+                                        })
+                                        .detach();
                                     })),
                             ),
                     )
@@ -2399,6 +2614,16 @@ pub(crate) fn render_translation(
                         .justify_end()
                         .gap_1p5()
                         .child(
+                            Button::new("trans-clear-key-btn")
+                                .ghost()
+                                .compact()
+                                .disabled(demo_mode || !engine_wired || win.trans_testing)
+                                .label("清除密钥")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.clear_translation_api_key(cx);
+                                })),
+                        )
+                        .child(
                             Button::new("trans-test-btn")
                                 .outline()
                                 .compact()
@@ -2430,7 +2655,7 @@ pub(crate) fn render_translation(
                         .child(if engine_wired {
                             SharedString::from(
                                 "LibreTranslate：服务地址如 http://127.0.0.1:5000；\
-                                 自建无鉴权部署可不填 API Key。保存后即可在阅读器与写信器使用翻译。",
+                                 API Key 留空将保留已保存密钥，如需移除请点「清除密钥」。",
                             )
                         } else {
                             SharedString::from(

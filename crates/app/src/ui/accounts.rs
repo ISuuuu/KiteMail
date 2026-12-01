@@ -3585,10 +3585,10 @@ pub(crate) fn render_editor_page(
                                 .text_sm()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(if confirmed { text } else { danger })
-                                .child("自动清空的范围与后果"),
+                                .child("全局自动清空确认（立即生效）"),
                         )
                         .child(div().text_xs().text_color(muted_fg).child(
-                            "同步后会永久删除本账号「废纸篓」「垃圾邮件」中超过所选天数的邮件，其他文件夹一概不动；服务端删除后无法恢复。确认前不会执行。",
+                            "此开关为全局偏好（切换后立即落盘，取消账号编辑不会撤回）：开启后，所有已设置自动清空天数的账号在同步时都会永久删除「废纸篓」「垃圾邮件」中超期邮件，其他文件夹一概不动；服务端删除后无法恢复，确认前不会执行。",
                         )),
                 )
                 .child(

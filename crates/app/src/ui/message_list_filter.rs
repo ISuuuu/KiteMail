@@ -233,18 +233,17 @@ fn block_sort(s: &PanelState, entity: &Entity<HylkiApp>) -> Div {
             .rounded(px(5.0))
             .text_xs()
             .text_color(text_color)
-            .cursor_pointer()
-            .hover(move |style| style.bg(p.accent_soft()))
-            .child("应用于所有文件夹")
-            .on_click(move |_, _, cx| {
-                if !sorts_active {
-                    return;
-                }
-                entity_apply.update(cx, |app, cx| {
-                    app.apply_list_sort_to_all_folders(cx);
-                    cx.notify();
-                });
-            }),
+            .when(sorts_active, |el| {
+                el.cursor_pointer()
+                    .hover(move |style| style.bg(p.accent_soft()))
+                    .on_click(move |_, _, cx| {
+                        entity_apply.update(cx, |app, cx| {
+                            app.apply_list_sort_to_all_folders(cx);
+                            cx.notify();
+                        });
+                    })
+            })
+            .child("应用于所有文件夹"),
     )
 }
 
@@ -300,18 +299,17 @@ fn block_filters(s: &PanelState, entity: &Entity<HylkiApp>) -> Div {
             .rounded(px(5.0))
             .text_xs()
             .text_color(text_color)
-            .cursor_pointer()
-            .hover(move |style| style.bg(p.accent_soft()))
-            .child("清除筛选")
-            .on_click(move |_, _, cx| {
-                if !can_clear {
-                    return;
-                }
-                entity_clear.update(cx, |app, cx| {
-                    app.clear_quick_filters(cx);
-                    cx.notify();
-                });
-            }),
+            .when(can_clear, |el| {
+                el.cursor_pointer()
+                    .hover(move |style| style.bg(p.accent_soft()))
+                    .on_click(move |_, _, cx| {
+                        entity_clear.update(cx, |app, cx| {
+                            app.clear_quick_filters(cx);
+                            cx.notify();
+                        });
+                    })
+            })
+            .child("清除筛选"),
     )
 }
 
@@ -379,18 +377,17 @@ fn block_dates(s: &PanelState, entity: &Entity<HylkiApp>) -> Div {
             .rounded(px(5.0))
             .text_xs()
             .text_color(text_color)
-            .cursor_pointer()
-            .hover(move |style| style.bg(p.accent_soft()))
-            .child("清除日期")
-            .on_click(move |_, _, cx| {
-                if !has_dates {
-                    return;
-                }
-                entity_clear.update(cx, |app, cx| {
-                    app.clear_filter_dates(cx);
-                    cx.notify();
-                });
-            }),
+            .when(has_dates, |el| {
+                el.cursor_pointer()
+                    .hover(move |style| style.bg(p.accent_soft()))
+                    .on_click(move |_, _, cx| {
+                        entity_clear.update(cx, |app, cx| {
+                            app.clear_filter_dates(cx);
+                            cx.notify();
+                        });
+                    })
+            })
+            .child("清除日期"),
     )
 }
 
@@ -459,10 +456,7 @@ fn calendar(s: &PanelState, entity: &Entity<HylkiApp>) -> Div {
             let entity_day = entity.clone();
             grid = grid.child(
                 div()
-                    .id((
-                        "cal-day",
-                        (year as usize) * 10_000 + month as usize * 100 + d as usize,
-                    ))
+                    .id(cal_day_element_id(d))
                     .h(px(CAL_CELL))
                     .flex()
                     .items_center()
@@ -524,6 +518,11 @@ fn nav_button(
         })
 }
 
+/// 日历格元素 ID：仅使用非负日号索引，避免负年份下乘法溢出。
+fn cal_day_element_id(day: u32) -> (&'static str, usize) {
+    ("cal-day", day as usize)
+}
+
 /// 当月天数（下月一日回退一天，避免手写闰年判断）。
 fn days_in_month(year: i32, month: u32) -> u32 {
     let (ny, nm) = if month == 12 {
@@ -537,5 +536,21 @@ fn days_in_month(year: i32, month: u32) -> u32 {
     ) {
         (Some(next), Some(cur)) => (next - cur).num_days() as u32,
         _ => 30,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn calendar_day_element_id_uses_safe_non_negative_index() {
+        for d in 1..=31 {
+            assert_eq!(cal_day_element_id(d), ("cal-day", d as usize));
+        }
+        // 即使日历翻到负年份也不应发生整数溢出。
+        let neg_year = -5_i32;
+        assert_eq!(days_in_month(neg_year, 1), 31);
+        assert_eq!(cal_day_element_id(15), ("cal-day", 15));
     }
 }

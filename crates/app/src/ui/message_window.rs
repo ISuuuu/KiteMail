@@ -53,6 +53,7 @@ pub(crate) struct MessageWindow {
     print_preview: Option<print_preview::PrintPreviewState>,
     webview: Option<Rc<WebViewHost>>,
     webview_appearance: Option<(DocumentAppearance, bool)>,
+    popup_open: bool,
     /// 已读回执卡片状态（与主阅读器共用 `HylkiApp::receipt_card` 判定）。
     receipt_card: ReceiptCardState,
     /// 发件人仿冒警告显示模型（与主阅读器共用 `HylkiApp::spoof_warning` 判定）。
@@ -279,10 +280,27 @@ impl MessageWindow {
             print_preview: None,
             webview: None,
             webview_appearance: None,
+            popup_open: false,
             receipt_card,
             spoof,
             toasts: WindowToastQueue::default(),
             last_rem_scale: initial_scale,
+        }
+    }
+
+    fn set_popup_open(&mut self, open: bool) {
+        if open == self.popup_open {
+            return;
+        }
+        self.popup_open = open;
+        #[cfg(windows)]
+        {
+            let base_visible =
+                !open && !self.prefer_plain && !self.find_open && self.print_preview.is_none();
+            if let Some(host) = self.webview.clone() {
+                let restore_visible = base_visible && host.load_status().1 == BodyView::Html;
+                host.set_popup_open(open, restore_visible);
+            }
         }
     }
 
@@ -613,7 +631,11 @@ impl Render for MessageWindow {
             load_scheduled,
             self.webview.as_deref(),
         );
-        if let Some(host) = self.webview.clone().filter(|_| body_view != BodyView::Html) {
+        if let Some(host) = self
+            .webview
+            .clone()
+            .filter(|_| body_view != BodyView::Html || self.popup_open)
+        {
             cx.defer_in(window, move |_, _, _| host.set_visible(false));
         }
 
@@ -701,10 +723,6 @@ impl Render for MessageWindow {
         // 本窗宽度判定，右组折叠后按原顺序进入「⋯」。
         let layout = self.prefs.reader_toolbar();
         let extra_actions = 1;
-        let folded = self.prefs.reader_toolbar_fold_right
-            || window.viewport_size().width.as_f32()
-                < reader_toolbar::fold_threshold(&layout, extra_actions);
-        let tb_plan = reader_toolbar::plan(&layout, folded);
         let (has_tags, tags, move_folders, demo_mode) = match self.app_entity.upgrade() {
             Some(app) => {
                 let a = app.read(cx);
@@ -736,6 +754,10 @@ impl Render for MessageWindow {
             has_tags,
             has_folders: !move_folders.is_empty(),
         };
+        let folded = self.prefs.reader_toolbar_fold_right
+            || window.viewport_size().width.as_f32()
+                < reader_toolbar::fold_threshold(&layout, &tb_context, extra_actions);
+        let tb_plan = reader_toolbar::plan(&layout, folded);
         let tb_press: reader_toolbar::ToolbarPress = {
             let entity = cx.entity();
             Rc::new(move |item, window, cx| {
@@ -745,6 +767,7 @@ impl Render for MessageWindow {
         let tb_menu: reader_toolbar::ToolbarMenuBuilder = {
             // 子菜单动作落回主窗实体（移动 / 打标签都走主窗已有请求）。
             let entity = self.app_entity.clone();
+            let win_entity = cx.entity();
             let folders = move_folders.clone();
             let current_folder = d.folder_path.clone();
             let account_id = d.account_id;
@@ -759,15 +782,31 @@ impl Render for MessageWindow {
                         let is_current = *folder_path == current_folder;
                         let target_path = folder_path.clone();
                         let entity_for_item = entity.clone();
+                        let win_for_item = win_entity.clone();
                         menu = menu.item(
                             PopupMenuItem::new(folder_name.clone())
                                 .disabled(is_current)
                                 .when(is_current, |item| item.icon(Icon::new(IconName::Check)))
                                 .on_click(move |_, _, cx| {
                                     let path = target_path.clone();
+                                    let mut moved = false;
                                     let _ = entity_for_item.update(cx, |app, cx| {
-                                        app.move_message(account_id, message_id, path, cx);
+                                        if !app.demo_mode && app.worker.is_some() {
+                                            app.move_message(
+                                                account_id,
+                                                message_id,
+                                                path.clone(),
+                                                cx,
+                                            );
+                                            moved = true;
+                                        }
                                     });
+                                    if moved {
+                                        win_for_item.update(cx, |this, cx| {
+                                            this.detail.folder_path = path;
+                                            cx.notify();
+                                        });
+                                    }
                                 }),
                         );
                     }
@@ -792,6 +831,15 @@ impl Render for MessageWindow {
                     menu
                 }
                 _ => menu,
+            })
+        };
+        let tb_menu_open: Rc<dyn Fn(bool, &mut Window, &mut gpui_kit::App)> = {
+            let entity = cx.entity();
+            Rc::new(move |open, _, cx| {
+                entity.update(cx, |this, cx| {
+                    this.set_popup_open(open);
+                    cx.notify();
+                });
             })
         };
 
@@ -831,7 +879,7 @@ impl Render for MessageWindow {
                             id_prefix: "popout",
                             press: tb_press.clone(),
                             menu: Some(tb_menu.clone()),
-                            on_menu_open: None,
+                            on_menu_open: Some(tb_menu_open.clone()),
                         };
                         h_flex()
                             .gap_1()
@@ -847,7 +895,7 @@ impl Render for MessageWindow {
                             id_prefix: "popout",
                             press: tb_press.clone(),
                             menu: Some(tb_menu.clone()),
-                            on_menu_open: None,
+                            on_menu_open: Some(tb_menu_open.clone()),
                         };
                         reader_toolbar::render_items(&tb_plan.right, &render)
                     })
@@ -870,19 +918,24 @@ impl Render for MessageWindow {
                         let fold_plan = tb_plan.clone();
                         let fold_context = tb_context;
                         let fold_press = tb_press.clone();
+                        let fold_menu = tb_menu.clone();
                         let plain_entity = cx.entity();
+                        let popup_entity = cx.entity();
                         el.child(
                             Button::new("popout-overflow")
                                 .ghost()
                                 .compact()
                                 .icon(IconName::Ellipsis)
                                 .tooltip("更多邮件操作")
-                                .dropdown_menu(move |menu, _, _| {
+                                .dropdown_menu(move |menu, window, cx| {
                                     let menu = reader_toolbar::append_overflow(
                                         menu,
                                         &fold_plan,
                                         &fold_context,
                                         &fold_press,
+                                        Some(&fold_menu),
+                                        window,
+                                        cx,
                                     );
                                     let plain_entity = plain_entity.clone();
                                     menu.separator().item(
@@ -895,6 +948,12 @@ impl Render for MessageWindow {
                                                 });
                                             }),
                                     )
+                                })
+                                .on_open_change(move |open, _, cx| {
+                                    popup_entity.update(cx, |this, cx| {
+                                        this.set_popup_open(*open);
+                                        cx.notify();
+                                    });
                                 }),
                         )
                     })
@@ -1265,6 +1324,14 @@ impl Render for MessageWindow {
             })
             .when(body_view == BodyView::Html, |root| {
                 let host = self.webview.as_ref().unwrap().clone();
+                let visible = !self.popup_open;
+                if let Some(snapshot) = self.popup_open.then(|| host.popup_snapshot()).flatten() {
+                    return root.child(reader::render_webview_snapshot(
+                        snapshot,
+                        window.scale_factor(),
+                        None,
+                    ));
+                }
                 let (version, _) = host.load_status();
                 root.child(
                     gpui_kit::canvas(
@@ -1281,7 +1348,7 @@ impl Render for MessageWindow {
                             cx.defer(move |_| {
                                 if host.load_status() == (version, BodyView::Html) {
                                     host.set_bounds(rect);
-                                    host.set_visible(true);
+                                    host.set_visible(visible);
                                 }
                             });
                         },

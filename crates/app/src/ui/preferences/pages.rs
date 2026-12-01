@@ -231,12 +231,20 @@ fn app_icon_preview_graphic(p: &HylkiPalette) -> AnyElement {
             )
             .into_any_element()
     } else {
-        img(gpui_kit::ImageSource::Image(std::sync::Arc::new(
-            gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, crate::APP_ICON_PNG.to_vec()),
-        )))
-        .size(px(44.0))
-        .rounded(px(6.0))
-        .into_any_element()
+        static APP_ICON_IMAGE: std::sync::OnceLock<std::sync::Arc<gpui_kit::Image>> =
+            std::sync::OnceLock::new();
+        let image = APP_ICON_IMAGE
+            .get_or_init(|| {
+                std::sync::Arc::new(gpui_kit::Image::from_bytes(
+                    gpui_kit::ImageFormat::Png,
+                    crate::APP_ICON_PNG.to_vec(),
+                ))
+            })
+            .clone();
+        img(gpui_kit::ImageSource::Image(image))
+            .size(px(44.0))
+            .rounded(px(6.0))
+            .into_any_element()
     }
 }
 
