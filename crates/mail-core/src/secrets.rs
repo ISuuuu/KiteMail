@@ -3,13 +3,89 @@
 //! All keyring operations run serially on a dedicated background thread so a
 //! save followed immediately by a read or delete is never reordered.
 
-use std::path::Path;
+use std::path::{Component, Path, Prefix};
 use std::sync::mpsc;
 use std::sync::OnceLock;
 
 use sha2::{Digest, Sha256};
 
 const DEFAULT_SERVICE_NAME: &str = "KiteMail.Windows";
+const MAX_CREDENTIAL_BLOB_BYTES: usize = 2560;
+const CHUNK_SIZE_BYTES: usize = 2400;
+const CHUNK_MANIFEST_PREFIX: &str = "__kitemail_chunks_v1__:";
+const MAX_CREDENTIAL_CHUNKS: usize = 32;
+
+pub(crate) fn zeroize_bytes(bytes: &mut [u8]) {
+    for b in bytes.iter_mut() {
+        // SAFETY: `b` points to a valid mutable byte in the slice; volatile write
+        // prevents the compiler from eliminating secret wiping as a dead store.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+pub(crate) fn zeroize_string(s: &mut String) {
+    // SAFETY: writing `0u8` (valid UTF-8 NUL) over the buffer preserves UTF-8 validity
+    // before `clear()` resets length to 0.
+    unsafe { zeroize_bytes(s.as_bytes_mut()) };
+    s.clear();
+}
+
+/// 词法规范化路径（解析相对路径、折叠 `.`/`..`、剥离 `\\?\` 前缀并统一小写），
+/// 确保目录创建前后对同一路径计算出的指纹完全一致。
+pub(crate) fn normalize_path_lexically(path: &Path) -> String {
+    let abs = if path.is_relative() {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+
+    let mut prefix_part = String::new();
+    let mut has_root = false;
+    let mut segments: Vec<String> = Vec::new();
+
+    for comp in abs.components() {
+        match comp {
+            Component::Prefix(p) => {
+                prefix_part = match p.kind() {
+                    Prefix::VerbatimDisk(d) | Prefix::Disk(d) => {
+                        format!("{}:", (d as char).to_ascii_lowercase())
+                    }
+                    Prefix::VerbatimUNC(server, share) | Prefix::UNC(server, share) => {
+                        format!(
+                            "\\\\{}\\{}",
+                            server.to_string_lossy().to_ascii_lowercase(),
+                            share.to_string_lossy().to_ascii_lowercase()
+                        )
+                    }
+                    Prefix::Verbatim(s) | Prefix::DeviceNS(s) => {
+                        let raw = s.to_string_lossy().to_ascii_lowercase();
+                        raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string()
+                    }
+                };
+            }
+            Component::RootDir => {
+                has_root = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                segments.pop();
+            }
+            Component::Normal(seg) => {
+                segments.push(seg.to_string_lossy().to_ascii_lowercase());
+            }
+        }
+    }
+
+    let mut out = prefix_part;
+    if has_root {
+        out.push('\\');
+    }
+    out.push_str(&segments.join("\\"));
+    out
+}
 
 /// 根据配置目录和自定义隔离标志推导 Windows 凭据管理器命名空间。
 /// 安装版与便携版在同一台电脑上共享 `KiteMail.Windows` 命名空间，仅在显式指定自定义 `KITEMAIL_DATA_DIR` 时附加目录指纹隔离。
@@ -17,18 +93,13 @@ pub fn resolve_service_name_for(data_dir: &Path, isolated: bool) -> String {
     if !isolated {
         return DEFAULT_SERVICE_NAME.to_string();
     }
-    let resolved = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
-    let raw = resolved.to_string_lossy();
-    let trimmed = raw
-        .strip_prefix(r"\\?\")
-        .unwrap_or(&raw)
-        .to_ascii_lowercase();
-    let digest = Sha256::digest(trimmed.as_bytes());
+    let normalized = normalize_path_lexically(data_dir);
+    let digest = Sha256::digest(normalized.as_bytes());
     let hex12: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
     format!("{DEFAULT_SERVICE_NAME}.Portable.{hex12}")
 }
 
-fn current_service_name() -> String {
+pub(crate) fn current_service_name() -> String {
     if cfg!(test) {
         return format!("{DEFAULT_SERVICE_NAME}.Test.{}", std::process::id());
     }
@@ -104,7 +175,34 @@ fn email_oauth_refresh_entry_name(email: &str) -> Option<String> {
     (!norm.is_empty()).then(|| format!("email-{norm}-oauth-refresh"))
 }
 
-fn read_entry_optional(
+fn chunk_entry_key(key: &str, index: usize) -> String {
+    format!("{key}#chunk-{index}")
+}
+
+fn decode_credential_bytes(
+    entry: &keyring::Entry,
+    mut bytes: Vec<u8>,
+    read_err_prefix: &str,
+) -> Result<String, String> {
+    // 旧版 `set_password` 写入 UTF-16LE 字节流（ASCII 含 0x00），先识别回退。
+    let looks_utf16le = bytes.contains(&0) && bytes.len() % 2 == 0;
+    if !looks_utf16le {
+        match String::from_utf8(bytes) {
+            Ok(val) => return Ok(val),
+            Err(err) => {
+                let mut raw = err.into_bytes();
+                zeroize_bytes(&mut raw);
+            }
+        }
+    } else {
+        zeroize_bytes(&mut bytes);
+    }
+    entry
+        .get_password()
+        .map_err(|e| format!("{read_err_prefix}: {e}"))
+}
+
+fn read_single_entry_optional(
     service_name: &str,
     key: &str,
     kind: &str,
@@ -112,41 +210,175 @@ fn read_entry_optional(
 ) -> Result<Option<String>, String> {
     let entry = keyring::Entry::new(service_name, key)
         .map_err(|e| format!("初始化 {kind} 凭据项失败: {e}"))?;
-    match entry.get_password() {
-        Ok(val) => Ok(Some(val)),
+    match entry.get_secret() {
+        Ok(bytes) => decode_credential_bytes(&entry, bytes, read_err_prefix).map(Some),
         Err(keyring::Error::NoEntry) => Ok(None),
         Err(e) => Err(format!("{read_err_prefix}: {e}")),
     }
 }
 
-fn write_entry(
+fn parse_chunk_manifest(raw: &str) -> Option<(usize, &str)> {
+    let rest = raw.strip_prefix(CHUNK_MANIFEST_PREFIX)?;
+    let (count_str, expected_hex) = rest.split_once(':')?;
+    let count: usize = count_str.parse().ok()?;
+    if count == 0 || count > MAX_CREDENTIAL_CHUNKS || expected_hex.len() != 64 {
+        return None;
+    }
+    Some((count, expected_hex))
+}
+
+fn assemble_chunks<F>(count: usize, expected_hex: &str, mut read_chunk: F) -> Result<String, String>
+where
+    F: FnMut(usize) -> Result<Vec<u8>, String>,
+{
+    let mut assembled = Vec::new();
+    for idx in 0..count {
+        let mut chunk = read_chunk(idx)?;
+        assembled.extend_from_slice(&chunk);
+        zeroize_bytes(&mut chunk);
+    }
+    let actual_hex: String = Sha256::digest(&assembled)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if actual_hex != expected_hex {
+        zeroize_bytes(&mut assembled);
+        return Err("分片凭据完整性校验失败".to_string());
+    }
+    match String::from_utf8(assembled) {
+        Ok(val) => Ok(val),
+        Err(err) => {
+            let mut raw = err.into_bytes();
+            zeroize_bytes(&mut raw);
+            Err("分片凭据编码无效".to_string())
+        }
+    }
+}
+
+pub(crate) fn read_entry_optional(
+    service_name: &str,
+    key: &str,
+    kind: &str,
+    read_err_prefix: &str,
+) -> Result<Option<String>, String> {
+    let Some(raw) = read_single_entry_optional(service_name, key, kind, read_err_prefix)? else {
+        return Ok(None);
+    };
+    if let Some((count, expected_hex)) = parse_chunk_manifest(&raw) {
+        let assembled = assemble_chunks(count, expected_hex, |idx| {
+            let ckey = chunk_entry_key(key, idx);
+            let centry = keyring::Entry::new(service_name, &ckey)
+                .map_err(|e| format!("初始化 {kind} 分片凭据项失败: {e}"))?;
+            centry
+                .get_secret()
+                .map_err(|e| format!("{read_err_prefix}: {e}"))
+        })?;
+        return Ok(Some(assembled));
+    }
+    Ok(Some(raw))
+}
+
+fn delete_chunk_entries_from(service_name: &str, key: &str, start: usize) -> Result<(), String> {
+    for idx in start..MAX_CREDENTIAL_CHUNKS {
+        let ckey = chunk_entry_key(key, idx);
+        let entry = keyring::Entry::new(service_name, &ckey)
+            .map_err(|e| format!("初始化分片凭据项失败: {e}"))?;
+        match entry.delete_credential() {
+            Ok(()) => continue,
+            Err(keyring::Error::NoEntry) => break,
+            Err(e) => return Err(format!("删除分片凭据失败: {e}")),
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn write_entry(
     service_name: &str,
     key: &str,
     secret: &str,
     kind: &str,
     write_err_prefix: &str,
 ) -> Result<(), String> {
+    let bytes = secret.as_bytes();
     let entry = keyring::Entry::new(service_name, key)
         .map_err(|e| format!("初始化 {kind} 凭据项失败: {e}"))?;
+    if bytes.len() <= MAX_CREDENTIAL_BLOB_BYTES && !secret.starts_with(CHUNK_MANIFEST_PREFIX) {
+        entry
+            .set_secret(bytes)
+            .map_err(|e| format!("{write_err_prefix}: {e}"))?;
+        delete_chunk_entries_from(service_name, key, 0)?;
+        return Ok(());
+    }
+
+    let chunks: Vec<&[u8]> = bytes.chunks(CHUNK_SIZE_BYTES).collect();
+    if chunks.len() > MAX_CREDENTIAL_CHUNKS {
+        return Err(format!("{write_err_prefix}: 凭据长度超出最大分片限制"));
+    }
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let ckey = chunk_entry_key(key, idx);
+        let centry = keyring::Entry::new(service_name, &ckey)
+            .map_err(|e| format!("初始化 {kind} 分片凭据项失败: {e}"))?;
+        if let Err(e) = centry.set_secret(chunk) {
+            for rollback in 0..idx {
+                if let Ok(re) = keyring::Entry::new(service_name, &chunk_entry_key(key, rollback)) {
+                    let _ = re.delete_credential();
+                }
+            }
+            return Err(format!("{write_err_prefix}: {e}"));
+        }
+    }
+    let sha256_hex: String = Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let manifest = format!("{CHUNK_MANIFEST_PREFIX}{}:{sha256_hex}", chunks.len());
     entry
-        .set_password(secret)
-        .map_err(|e| format!("{write_err_prefix}: {e}"))
+        .set_secret(manifest.as_bytes())
+        .map_err(|e| format!("{write_err_prefix}: {e}"))?;
+    delete_chunk_entries_from(service_name, key, chunks.len())?;
+    Ok(())
 }
 
 fn delete_entry(service_name: &str, key: &str) -> Result<(), String> {
     let entry =
         keyring::Entry::new(service_name, key).map_err(|e| format!("初始化凭据项失败: {e}"))?;
     match entry.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(e) => Err(format!("删除凭据失败: {e}")),
+        Ok(()) | Err(keyring::Error::NoEntry) => {}
+        Err(e) => return Err(format!("删除凭据失败: {e}")),
     }
+    delete_chunk_entries_from(service_name, key, 0)
 }
 
 /// Secrets associated with one mail account.
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+// 注意：`crates/mail-core/src/worker.rs:7842` 目前直接按值移动 `secrets.imap_password`，
+// 在 `worker.rs` 改为 `.clone()`/`mem::take` 前无法直接实现 `Drop`（触发 E0509）；
+// 请在 B-1 调整 `worker.rs` 后启用 `Drop` 调用 `zeroize()`。
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct AccountSecrets {
     pub imap_password: String,
     pub smtp_password: Option<String>,
+}
+
+impl std::fmt::Debug for AccountSecrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccountSecrets")
+            .field("imap_password", &"[REDACTED]")
+            .field(
+                "smtp_password",
+                &self.smtp_password.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+impl AccountSecrets {
+    /// 显式使用易失性写零擦除内存中的密码缓冲。
+    pub fn zeroize(&mut self) {
+        zeroize_string(&mut self.imap_password);
+        if let Some(ref mut smtp) = self.smtp_password {
+            zeroize_string(smtp);
+        }
+    }
 }
 
 /// 按邮箱地址优先（为空时回退账号 ID）保存 IMAP（及可选独立 SMTP）凭据到 Windows 凭据管理器。
@@ -367,18 +599,20 @@ fn write_bound<T: serde::Serialize>(
     if normalize_credential_email(&account.email).is_empty() {
         return Err("邮箱地址为空，无法绑定凭据".into());
     }
-    let value = serde_json::to_string(&BoundCredential {
+    let mut value = serde_json::to_string(&BoundCredential {
         endpoint: endpoint_fingerprint(account)?,
         secret,
     })
     .map_err(|e| format!("生成绑定凭据失败: {e}"))?;
-    write_entry(
+    let res = write_entry(
         service,
         &bound_key(&account.email, kind),
         &value,
         "绑定凭据",
         "保存绑定凭据失败",
-    )
+    );
+    zeroize_string(&mut value);
+    res
 }
 
 fn read_bound<T: serde::de::DeserializeOwned>(
@@ -386,15 +620,16 @@ fn read_bound<T: serde::de::DeserializeOwned>(
     account: &crate::config::AccountConfig,
     kind: &str,
 ) -> Result<T, String> {
-    let value = read_entry_optional(
+    let mut value = read_entry_optional(
         service,
         &bound_key(&account.email, kind),
         "绑定凭据",
         "读取绑定凭据失败",
     )?
     .ok_or_else(|| "凭据未绑定当前服务器，请重新输入凭据或重新授权".to_string())?;
-    let bound: BoundCredential<T> = serde_json::from_str(&value)
-        .map_err(|_| "绑定凭据损坏，请重新输入凭据或重新授权".to_string())?;
+    let parsed: Result<BoundCredential<T>, _> = serde_json::from_str(&value);
+    zeroize_string(&mut value);
+    let bound = parsed.map_err(|_| "绑定凭据损坏，请重新输入凭据或重新授权".to_string())?;
     let accepted = accepted_endpoint_fingerprints(account)?;
     if !accepted.contains(&bound.endpoint) {
         return Err("凭据与当前连接端点不匹配，请重新输入凭据或重新授权".into());
@@ -733,12 +968,15 @@ fn write_service_bound(
         delete_entry(service_name, legacy_key)?;
         return Ok(());
     }
-    let payload = serde_json::to_string(&BoundCredential {
+    let mut payload = serde_json::to_string(&BoundCredential {
         endpoint: integration_endpoint_fingerprint(server_url, username)?,
         secret: secret.to_string(),
     })
     .map_err(|e| format!("生成{kind}绑定凭据失败: {e}"))?;
-    write_entry(service_name, bound_key, &payload, kind, err_prefix)
+    let res = write_entry(service_name, bound_key, &payload, kind, err_prefix);
+    zeroize_string(&mut payload);
+    res?;
+    delete_entry(service_name, legacy_key)
 }
 
 fn read_service_bound(
@@ -750,9 +988,10 @@ fn read_service_bound(
     kind: &str,
     err_prefix: &str,
 ) -> Result<Option<String>, String> {
-    if let Some(raw) = read_entry_optional(service_name, bound_key, kind, err_prefix)? {
-        let bound: BoundCredential<String> = serde_json::from_str(&raw)
-            .map_err(|_| format!("{kind}绑定凭据已损坏，请重新输入密码"))?;
+    if let Some(mut raw) = read_entry_optional(service_name, bound_key, kind, err_prefix)? {
+        let parsed: Result<BoundCredential<String>, _> = serde_json::from_str(&raw);
+        zeroize_string(&mut raw);
+        let bound = parsed.map_err(|_| format!("{kind}绑定凭据已损坏，请重新输入密码"))?;
         let expected = integration_endpoint_fingerprint(server_url, username)?;
         if bound.endpoint != expected {
             return Err(format!(
@@ -761,7 +1000,13 @@ fn read_service_bound(
         }
         return Ok(Some(bound.secret));
     }
-    read_entry_optional(service_name, legacy_key, kind, err_prefix)
+    if let Some(mut legacy) = read_entry_optional(service_name, legacy_key, kind, err_prefix)? {
+        zeroize_string(&mut legacy);
+        return Err(format!(
+            "{kind}旧版凭据未绑定当前服务器地址或用户名，请重新输入密码"
+        ));
+    }
+    Ok(None)
 }
 
 /// 保存云存储账号密码/应用密码到 Windows 凭据管理器（空密码视为清除）。
@@ -1027,14 +1272,45 @@ pub fn load_app_lock_hash() -> Result<Option<String>, String> {
 /// 从 Windows 凭据管理器删除应用锁屏密码哈希（不存在时幂等返回 `Ok(())`）。
 pub fn delete_app_lock_hash() -> Result<(), String> {
     let service_name = current_service_name();
+    run_on_keyring_thread(move || delete_entry(&service_name, APP_LOCK_PASSCODE_KEY))
+}
+
+fn app_lock_state_key(data_dir: &Path) -> String {
+    let normalized = normalize_path_lexically(data_dir);
+    let digest = Sha256::digest(normalized.as_bytes());
+    let hex12: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
+    format!("app-lock-state-{hex12}")
+}
+
+/// 将锁屏状态同步写入/清除 Windows 凭据管理器，防止删掉本地 `app_lock.state` 绕过重启锁屏。
+pub(crate) fn save_app_lock_state_in(data_dir: &Path, locked: bool) -> Result<(), String> {
+    let service_name = current_service_name();
+    let key = app_lock_state_key(data_dir);
     run_on_keyring_thread(move || {
-        let entry = keyring::Entry::new(&service_name, APP_LOCK_PASSCODE_KEY)
-            .map_err(|e| format!("初始化 锁屏密码 凭据项失败: {e}"))?;
-        match entry.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(e) => Err(format!("删除锁屏密码失败: {e}")),
+        if locked {
+            write_entry(
+                &service_name,
+                &key,
+                "locked",
+                "锁屏状态",
+                "保存锁屏状态失败",
+            )
+        } else {
+            delete_entry(&service_name, &key)
         }
     })
+}
+
+/// 查询 Windows 凭据管理器中是否记录了「处于锁定状态」。
+pub(crate) fn is_app_lock_state_persisted_in(data_dir: &Path) -> bool {
+    let service_name = current_service_name();
+    let key = app_lock_state_key(data_dir);
+    run_on_keyring_thread(move || {
+        read_entry_optional(&service_name, &key, "锁屏状态", "读取锁屏状态失败")
+    })
+    .ok()
+    .flatten()
+    .is_some_and(|v| v == "locked")
 }
 
 #[cfg(test)]
@@ -1493,24 +1769,21 @@ mod tests {
             ],
         };
 
-        // 旧版无绑定条目兼容回退读取。
+        // 旧版无绑定条目回退读取应失败关闭，强制重新输入绑定凭据。
         write_entry(&service, &cloud_l, "legacy-cloud", "云盘", "test").unwrap();
-        assert_eq!(
-            read_service_bound(
-                &service,
-                &cloud_b,
-                &cloud_l,
-                "https://cloud.example.com",
-                "alice",
-                "云盘",
-                "test"
-            )
-            .unwrap()
-            .as_deref(),
-            Some("legacy-cloud")
-        );
+        assert!(read_service_bound(
+            &service,
+            &cloud_b,
+            &cloud_l,
+            "https://cloud.example.com",
+            "alice",
+            "云盘",
+            "test"
+        )
+        .is_err());
 
-        // 写入绑定条目后，仅匹配 (server_url, username) 可读，改端点或改用户名均拒绝。
+        // 写入绑定条目后，应立即删除旧 legacy_key；仅匹配 (server_url, username) 可读，改端点或改用户名均拒绝。
+        write_entry(&service, &dav_l, "old-dav-secret", "CardDAV", "test").unwrap();
         write_service_bound(
             &service,
             &dav_b,
@@ -1522,6 +1795,10 @@ mod tests {
             "test",
         )
         .unwrap();
+        assert_eq!(
+            read_entry_optional(&service, &dav_l, "CardDAV", "test").unwrap(),
+            None
+        );
         assert_eq!(
             read_service_bound(
                 &service,
@@ -1559,5 +1836,90 @@ mod tests {
 
         // delete_entry 对不存在条目忽略 NoEntry。
         assert!(delete_entry(&service, "nonexistent-key-xyz").is_ok());
+    }
+
+    #[test]
+    fn account_secrets_debug_redacts_passwords_and_zeroize_wipes() {
+        let mut sec = AccountSecrets {
+            imap_password: "super-secret-imap".to_string(),
+            smtp_password: Some("super-secret-smtp".to_string()),
+        };
+        let dbg = format!("{sec:?}");
+        assert!(!dbg.contains("super-secret"));
+        assert!(dbg.contains("[REDACTED]"));
+        sec.zeroize();
+        assert!(sec.imap_password.is_empty());
+        assert_eq!(sec.smtp_password.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn resolve_service_name_is_invariant_before_and_after_dir_creation() {
+        let base = std::env::temp_dir().join(format!("kitemail-svc-norm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let unnormalized = base.join(".").join("sub").join("..").join("profile");
+        let before = resolve_service_name_for(&unnormalized, true);
+        std::fs::create_dir_all(&unnormalized).unwrap();
+        let after = resolve_service_name_for(&base.join("profile"), true);
+        assert_eq!(before, after);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_credential_manager_handles_oversized_utf8_tokens_and_legacy_passwords() {
+        let mut random = [0u8; 8];
+        getrandom::getrandom(&mut random).unwrap();
+        let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
+        let service = format!("KiteMail.Test.Chunk.{suffix}");
+        let long_key = "entra-long-rt";
+        let legacy_key = "legacy-utf16-pwd";
+
+        struct Cleanup(String, Vec<String>);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                for k in &self.1 {
+                    let _ = delete_entry(&self.0, k);
+                }
+            }
+        }
+        let _cleanup = Cleanup(
+            service.clone(),
+            vec![long_key.to_string(), legacy_key.to_string()],
+        );
+
+        // 1. 超出 2560 字节的长令牌（如企业版 Entra ID Refresh Token）分片写入并完整读回。
+        let long_secret = format!("rt-{}-中文后缀", "x".repeat(4200));
+        write_entry(&service, long_key, &long_secret, "OAuth", "保存失败").unwrap();
+        assert_eq!(
+            read_entry_optional(&service, long_key, "OAuth", "读取失败")
+                .unwrap()
+                .as_deref(),
+            Some(long_secret.as_str())
+        );
+
+        // 2. 覆盖写入短值时自动清理旧分片。
+        write_entry(&service, long_key, "short-rt", "OAuth", "保存失败").unwrap();
+        assert_eq!(
+            read_entry_optional(&service, long_key, "OAuth", "读取失败")
+                .unwrap()
+                .as_deref(),
+            Some("short-rt")
+        );
+        assert!(keyring::Entry::new(&service, &chunk_entry_key(long_key, 0))
+            .unwrap()
+            .get_secret()
+            .is_err());
+
+        // 3. 兼容旧版 set_password 写入的 UTF-16LE 条目（包含 ASCII 与 Unicode）。
+        keyring::Entry::new(&service, legacy_key)
+            .unwrap()
+            .set_password("old-密码-123")
+            .unwrap();
+        assert_eq!(
+            read_entry_optional(&service, legacy_key, "密码", "读取失败")
+                .unwrap()
+                .as_deref(),
+            Some("old-密码-123")
+        );
     }
 }

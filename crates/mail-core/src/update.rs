@@ -5,10 +5,9 @@
 //! 在发布标签时生成，挂在最新 GitHub Release 上。
 
 use std::collections::BTreeMap;
-use std::io::Read;
-#[cfg(windows)]
-use std::path::Path;
-use std::time::Duration;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -27,7 +26,20 @@ const MAX_PACKAGE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_RETRIES_WITHOUT_PROGRESS: u32 = 4;
 const MAX_TOTAL_DOWNLOAD_ATTEMPTS: u32 = 12;
 const DOWNLOAD_CHUNK_BYTES: usize = 64 * 1024;
+const STALE_UPDATE_DIR_MAX_AGE: Duration = Duration::from_secs(3600);
 const USER_AGENT: &str = concat!("KiteMail/", env!("CARGO_PKG_VERSION"));
+const EXPECTED_RELEASE_PATH_PREFIX: &str = "/isuuuu/kitemail/releases/";
+const ALLOWED_RELEASE_HOSTS: &[&str] = &[
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "github-releases.githubusercontent.com",
+];
+
+/// 离线 Ed25519 清单验签接口预留（供后续注入发布公钥验签）。
+pub trait ManifestVerifier {
+    fn verify_manifest(&self, raw_payload: &[u8], signature_b64: &str) -> Result<(), String>;
+}
 
 /// 清单里比当前版本更新的一次发布。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +67,9 @@ struct Manifest {
     notes: String,
     #[serde(default)]
     pub_date: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    signature: Option<String>,
     #[serde(default)]
     platforms: BTreeMap<String, Artifact>,
 }
@@ -116,6 +131,33 @@ pub fn check_manifest(
     select_update(manifest, current_version, target)
 }
 
+/// 校验更新包下载地址必须为预期的 GitHub Release 托管源（HTTPS、无内嵌凭据、白名单主机）。
+pub fn validate_release_artifact_url(raw_url: &str) -> Result<(), String> {
+    let parsed = url::Url::parse(raw_url.trim()).map_err(|_| "更新包地址格式无效".to_string())?;
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some_and(|p| p != 443)
+    {
+        return Err("更新包地址必须使用标准 HTTPS 且不得包含内嵌凭据".into());
+    }
+    let Some(host) = parsed.host_str().map(str::to_ascii_lowercase) else {
+        return Err("更新包地址缺少主机名".into());
+    };
+    if !ALLOWED_RELEASE_HOSTS.contains(&host.as_str()) {
+        return Err("更新包地址不在受信任的 GitHub Release 托管域名白名单内".into());
+    }
+    if host == "github.com"
+        && !parsed
+            .path()
+            .to_ascii_lowercase()
+            .starts_with(EXPECTED_RELEASE_PATH_PREFIX)
+    {
+        return Err("更新包地址路径不属于受信任的 KiteMail Release 仓库".into());
+    }
+    Ok(())
+}
+
 fn select_update(
     manifest: Manifest,
     current_version: &str,
@@ -128,9 +170,10 @@ fn select_update(
         .platforms
         .get(target)
         .ok_or_else(|| format!("更新清单没有 {target} 的构建"))?;
-    if !artifact.url.starts_with("https://") || artifact.sha256.trim().is_empty() {
+    if artifact.sha256.trim().is_empty() {
         return Err("更新包地址或校验值无效".into());
     }
+    validate_release_artifact_url(&artifact.url)?;
     Ok(Some(UpdateInfo {
         version: manifest.version,
         current_version: current_version.to_string(),
@@ -153,19 +196,36 @@ fn is_newer(remote: &str, current: &str) -> Result<bool, String> {
     Ok((!current.pre.is_empty() || remote.pre.is_empty()) && remote > current)
 }
 
-/// 下载更新包并在返回前校验 SHA-256；传输中断或遇临时网络错误时自动使用 HTTP Range 续传。
-pub fn download(info: &UpdateInfo) -> Result<Vec<u8>, String> {
-    if !info.url.starts_with("https://") {
-        return Err("更新包地址必须使用 HTTPS".into());
-    }
-    download_with(
+/// 流式下载更新包到临时文件并增量校验 SHA-256（避免 512 MB 整包内存缓冲）；
+/// 传输中断或遇临时网络错误时自动使用 HTTP Range 续传。
+pub fn download_package(info: &UpdateInfo) -> Result<PathBuf, String> {
+    validate_release_artifact_url(&info.url)?;
+    cleanup_stale_update_dirs();
+    let dir = unique_update_dir()?;
+    let dest = dir.join("package.bin");
+    if let Err(err) = download_package_to_file_with(
         &info.url,
         &info.sha256,
         true,
         MAX_PACKAGE_BYTES,
+        &dest,
         proxy::agent_builder,
         std::thread::sleep,
-    )
+    ) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(err);
+    }
+    Ok(dest)
+}
+
+/// 下载更新包并在返回前校验 SHA-256；内部经流式临时文件与增量 SHA-256 实现。
+pub fn download(info: &UpdateInfo) -> Result<Vec<u8>, String> {
+    let path = download_package(info)?;
+    let result = std::fs::read(&path).map_err(|e| format!("读取已下载更新包失败: {e}"));
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::remove_dir_all(parent);
+    }
+    result
 }
 
 enum BodyReadError {
@@ -173,22 +233,86 @@ enum BodyReadError {
     Io(std::io::Error),
 }
 
+#[cfg(test)]
 fn download_with<F, S>(
     url: &str,
     expected_sha256: &str,
     https_only: bool,
     max_bytes: u64,
-    mut make_agent: F,
-    mut sleep: S,
+    make_agent: F,
+    sleep: S,
 ) -> Result<Vec<u8>, String>
 where
     F: FnMut(&str) -> (ureq::AgentBuilder, Option<String>),
     S: FnMut(Duration),
 {
-    let mut bytes = Vec::new();
+    let dir = unique_update_dir()?;
+    let dest = dir.join("package.bin");
+    let res = download_package_to_file_with(
+        url,
+        expected_sha256,
+        https_only,
+        max_bytes,
+        &dest,
+        make_agent,
+        sleep,
+    );
+    let out = match res {
+        Ok(()) => std::fs::read(&dest).map_err(|e| format!("读取更新包失败: {e}")),
+        Err(e) => Err(e),
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    out
+}
+
+fn sha256_hex_from_hasher(hasher: &Sha256) -> String {
+    let digest = hasher.clone().finalize();
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn download_package_to_file_with<F, S>(
+    url: &str,
+    expected_sha256: &str,
+    https_only: bool,
+    max_bytes: u64,
+    dest_path: &Path,
+    mut make_agent: F,
+    mut sleep: S,
+) -> Result<(), String>
+where
+    F: FnMut(&str) -> (ureq::AgentBuilder, Option<String>),
+    S: FnMut(Duration),
+{
+    let expected_lower = expected_sha256.trim().to_ascii_lowercase();
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .read(true)
+        .truncate(true)
+        .open(dest_path)
+        .map_err(|e| format!("创建临时更新包文件失败: {e}"))?;
+    let mut downloaded: u64 = 0;
+    let mut hasher = Sha256::new();
     let mut expected_total: Option<u64> = None;
     let mut consecutive_failures: u32 = 0;
     let mut attempts: u32 = 0;
+
+    let reset_download = |file: &mut std::fs::File,
+                          downloaded: &mut u64,
+                          hasher: &mut Sha256,
+                          expected_total: &mut Option<u64>,
+                          clear_total: bool|
+     -> Result<(), String> {
+        file.set_len(0)
+            .and_then(|_| file.seek(SeekFrom::Start(0)))
+            .map_err(|e| format!("重置临时更新文件失败: {e}"))?;
+        *downloaded = 0;
+        *hasher = Sha256::new();
+        if clear_total {
+            *expected_total = None;
+        }
+        Ok(())
+    };
 
     loop {
         attempts += 1;
@@ -208,8 +332,8 @@ where
             .set("User-Agent", USER_AGENT)
             // 显式要求未压缩原始字节，保证首轮下载与后续 Range 续传偏移一致。
             .set("Accept-Encoding", "identity");
-        if !bytes.is_empty() {
-            request = request.set("Range", &format!("bytes={}-", bytes.len()));
+        if downloaded > 0 {
+            request = request.set("Range", &format!("bytes={downloaded}-"));
         }
 
         let can_retry = |failures: u32| {
@@ -218,14 +342,21 @@ where
 
         let response = match request.call() {
             Ok(resp) => resp,
-            Err(ureq::Error::Status(416, _)) if !bytes.is_empty() => {
-                if expected_total == Some(bytes.len() as u64)
-                    && verify_sha256(expected_sha256, &bytes).is_ok()
+            Err(ureq::Error::Status(416, _)) if downloaded > 0 => {
+                if expected_total == Some(downloaded)
+                    && sha256_hex_from_hasher(&hasher) == expected_lower
                 {
-                    return Ok(bytes);
+                    file.flush()
+                        .map_err(|e| format!("刷新临时更新文件失败: {e}"))?;
+                    return Ok(());
                 }
-                bytes.clear();
-                expected_total = None;
+                reset_download(
+                    &mut file,
+                    &mut downloaded,
+                    &mut hasher,
+                    &mut expected_total,
+                    true,
+                )?;
                 consecutive_failures += 1;
                 if can_retry(consecutive_failures) {
                     sleep(retry_backoff(consecutive_failures));
@@ -252,14 +383,19 @@ where
         };
 
         match response.status() {
-            206 if !bytes.is_empty() => {
+            206 if downloaded > 0 => {
                 let valid_range = response
                     .header("Content-Range")
                     .and_then(parse_content_range)
-                    .filter(|(start, _, _)| *start == bytes.len() as u64);
+                    .filter(|(start, _, _)| *start == downloaded);
                 let Some((_, end, total)) = valid_range else {
-                    bytes.clear();
-                    expected_total = None;
+                    reset_download(
+                        &mut file,
+                        &mut downloaded,
+                        &mut hasher,
+                        &mut expected_total,
+                        true,
+                    )?;
                     consecutive_failures += 1;
                     if can_retry(consecutive_failures) {
                         sleep(retry_backoff(consecutive_failures));
@@ -277,8 +413,13 @@ where
                     }
                     if let Some(prev_total) = expected_total {
                         if prev_total != total {
-                            bytes.clear();
-                            expected_total = None;
+                            reset_download(
+                                &mut file,
+                                &mut downloaded,
+                                &mut hasher,
+                                &mut expected_total,
+                                true,
+                            )?;
                             consecutive_failures += 1;
                             if can_retry(consecutive_failures) {
                                 sleep(retry_backoff(consecutive_failures));
@@ -298,7 +439,13 @@ where
                 }
             }
             200 => {
-                bytes.clear();
+                reset_download(
+                    &mut file,
+                    &mut downloaded,
+                    &mut hasher,
+                    &mut expected_total,
+                    false,
+                )?;
                 let content_length = response
                     .header("Content-Length")
                     .and_then(|value| value.trim().parse::<u64>().ok());
@@ -318,11 +465,17 @@ where
             }
         }
 
-        let before = bytes.len();
-        match read_body_bounded(&mut response.into_reader(), &mut bytes, max_bytes) {
+        let before = downloaded;
+        match read_body_to_file_bounded(
+            &mut response.into_reader(),
+            &mut file,
+            &mut hasher,
+            &mut downloaded,
+            max_bytes,
+        ) {
             Err(BodyReadError::TooLarge) => return Err("更新包超出大小限制".into()),
             Err(BodyReadError::Io(io_err)) => {
-                if bytes.len() > before {
+                if downloaded > before {
                     consecutive_failures = 0;
                 } else {
                     consecutive_failures += 1;
@@ -338,9 +491,9 @@ where
                 ));
             }
             Ok(()) => match expected_total {
-                Some(total) if bytes.len() as u64 == total => break,
-                Some(total) if (bytes.len() as u64) < total => {
-                    if bytes.len() > before {
+                Some(total) if downloaded == total => break,
+                Some(total) if downloaded < total => {
+                    if downloaded > before {
                         consecutive_failures = 0;
                     } else {
                         consecutive_failures += 1;
@@ -352,12 +505,17 @@ where
                     return Err(format_proxy_error(
                         "读取更新包失败",
                         proxy_label.as_deref(),
-                        format!("响应在 {}/{total} 字节处提前结束", bytes.len()),
+                        format!("响应在 {downloaded}/{total} 字节处提前结束"),
                     ));
                 }
                 Some(_) => {
-                    bytes.clear();
-                    expected_total = None;
+                    reset_download(
+                        &mut file,
+                        &mut downloaded,
+                        &mut hasher,
+                        &mut expected_total,
+                        true,
+                    )?;
                     consecutive_failures += 1;
                     if can_retry(consecutive_failures) {
                         sleep(retry_backoff(consecutive_failures));
@@ -374,13 +532,19 @@ where
         }
     }
 
-    verify_sha256(expected_sha256, &bytes)?;
-    Ok(bytes)
+    file.flush()
+        .map_err(|e| format!("刷新临时更新文件失败: {e}"))?;
+    if sha256_hex_from_hasher(&hasher) != expected_lower {
+        return Err("更新包校验失败（SHA-256 不匹配）".into());
+    }
+    Ok(())
 }
 
-fn read_body_bounded(
+fn read_body_to_file_bounded(
     reader: &mut dyn Read,
-    bytes: &mut Vec<u8>,
+    file: &mut std::fs::File,
+    hasher: &mut Sha256,
+    downloaded: &mut u64,
     max_bytes: u64,
 ) -> Result<(), BodyReadError> {
     let mut buf = [0u8; DOWNLOAD_CHUNK_BYTES];
@@ -388,10 +552,12 @@ fn read_body_bounded(
         match reader.read(&mut buf) {
             Ok(0) => return Ok(()),
             Ok(n) => {
-                if (bytes.len() as u64).saturating_add(n as u64) > max_bytes {
+                if downloaded.saturating_add(n as u64) > max_bytes {
                     return Err(BodyReadError::TooLarge);
                 }
-                bytes.extend_from_slice(&buf[..n]);
+                file.write_all(&buf[..n]).map_err(BodyReadError::Io)?;
+                hasher.update(&buf[..n]);
+                *downloaded = downloaded.saturating_add(n as u64);
             }
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(BodyReadError::Io(err)),
@@ -456,6 +622,7 @@ fn format_proxy_error(
     }
 }
 
+#[cfg(test)]
 fn verify_sha256(expected: &str, bytes: &[u8]) -> Result<(), String> {
     let digest = Sha256::digest(bytes);
     let actual: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -463,6 +630,57 @@ fn verify_sha256(expected: &str, bytes: &[u8]) -> Result<(), String> {
         return Err("更新包校验失败（SHA-256 不匹配）".into());
     }
     Ok(())
+}
+
+/// 清理超过宽限期的残留 `%TEMP%\kitemail-update-*` 目录，避免重复更新堆积临时安装包。
+fn cleanup_stale_update_dirs() {
+    cleanup_stale_update_dirs_in(
+        &std::env::temp_dir(),
+        STALE_UPDATE_DIR_MAX_AGE,
+        SystemTime::now(),
+    );
+}
+
+fn cleanup_stale_update_dirs_in(temp_dir: &Path, max_age: Duration, now: SystemTime) {
+    let Ok(entries) = std::fs::read_dir(temp_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("kitemail-update-") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        let is_stale = meta
+            .modified()
+            .ok()
+            .and_then(|mtime| now.duration_since(mtime).ok())
+            .is_some_and(|age| age >= max_age);
+        if is_stale {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
+/// 剥离 Windows 扩展长度前缀（`\\?\` / `\\?\UNC\`），避免 NSIS `/D=` 参数解析失败。
+#[cfg(any(windows, test))]
+fn strip_verbatim_prefix(path: &Path) -> std::ffi::OsString {
+    let raw = path.to_string_lossy();
+    if let Some(unc_rest) = raw.strip_prefix(r"\\?\UNC\") {
+        std::ffi::OsString::from(format!(r"\\{unc_rest}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        std::ffi::OsString::from(rest)
+    } else {
+        path.as_os_str().to_os_string()
+    }
 }
 
 /// 安装已下载的更新包：安装版静默运行安装程序，便携版由后台脚本替换 exe。
@@ -475,7 +693,15 @@ pub fn install(info: &UpdateInfo, bytes: &[u8]) -> Result<(), String> {
     }
 }
 
-#[cfg(windows)]
+/// 从已流式下载并校验通过的本地临时包路径安装更新（避免把大安装包读回内存）。
+pub fn install_package(info: &UpdateInfo, package_path: &Path) -> Result<(), String> {
+    if info.target.ends_with("-portable") {
+        install_portable_from_file(package_path)
+    } else {
+        install_installer_from_file(package_path)
+    }
+}
+
 fn unique_update_dir() -> Result<std::path::PathBuf, String> {
     for attempt in 0..100 {
         let path = std::env::temp_dir().join(format!(
@@ -496,20 +722,57 @@ fn unique_update_dir() -> Result<std::path::PathBuf, String> {
 }
 
 #[cfg(windows)]
-fn install_installer(bytes: &[u8]) -> Result<(), String> {
-    use std::ffi::OsString;
-    use std::os::windows::process::CommandExt;
+fn read_magic_prefix(path: &Path) -> Result<[u8; 4], String> {
+    let mut file = std::fs::File::open(path).map_err(|e| format!("打开更新包失败: {e}"))?;
+    let mut head = [0u8; 4];
+    let n = file
+        .read(&mut head)
+        .map_err(|e| format!("读取更新包文件头失败: {e}"))?;
+    if n < 4 {
+        return Err("更新包文件损坏或过短".into());
+    }
+    Ok(head)
+}
 
+#[cfg(windows)]
+fn install_installer(bytes: &[u8]) -> Result<(), String> {
+    cleanup_stale_update_dirs();
     if !bytes.starts_with(b"MZ") {
         return Err("更新包不是有效的安装程序".into());
     }
+    let path = unique_update_dir()?.join("setup.exe");
+    std::fs::write(&path, bytes).map_err(|e| format!("写入安装程序失败: {e}"))?;
+    launch_installer(&path)
+}
+
+#[cfg(windows)]
+fn install_installer_from_file(package_path: &Path) -> Result<(), String> {
+    cleanup_stale_update_dirs();
+    let magic = read_magic_prefix(package_path)?;
+    if !magic.starts_with(b"MZ") {
+        return Err("更新包不是有效的安装程序".into());
+    }
+    let setup_path = package_path
+        .parent()
+        .map(|p| p.join("setup.exe"))
+        .ok_or("无法定位临时更新目录")?;
+    if setup_path != package_path {
+        std::fs::rename(package_path, &setup_path)
+            .map_err(|e| format!("准备安装程序文件失败: {e}"))?;
+    }
+    launch_installer(&setup_path)
+}
+
+#[cfg(windows)]
+fn launch_installer(setup_path: &Path) -> Result<(), String> {
+    use std::ffi::OsString;
+    use std::os::windows::process::CommandExt;
+
     let exe = std::env::current_exe().map_err(|e| format!("无法定位当前程序: {e}"))?;
     let install_dir = exe.parent().ok_or("无法定位安装目录")?;
     let mut directory_arg = OsString::from("/D=");
-    directory_arg.push(install_dir);
-    let path = unique_update_dir()?.join("setup.exe");
-    std::fs::write(&path, bytes).map_err(|e| format!("写入安装程序失败: {e}"))?;
-    std::process::Command::new(&path)
+    directory_arg.push(strip_verbatim_prefix(install_dir));
+    std::process::Command::new(setup_path)
         .args(["/S", "/R", &format!("/PID={}", std::process::id())])
         // NSIS 要求 /D 参数位于末尾，带空格的路径也不加引号。
         .raw_arg(directory_arg)
@@ -519,14 +782,49 @@ fn install_installer(bytes: &[u8]) -> Result<(), String> {
 }
 
 #[cfg(windows)]
+fn powershell_exe_path() -> PathBuf {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    PathBuf::from(root)
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe")
+}
+
+#[cfg(windows)]
 fn install_portable(bytes: &[u8]) -> Result<(), String> {
+    cleanup_stale_update_dirs();
+    if !bytes.starts_with(b"PK\x03\x04") {
+        return Err("更新包不是有效的便携 zip".into());
+    }
+    let zip = unique_update_dir()?.join("portable.zip");
+    std::fs::write(&zip, bytes).map_err(|e| format!("写入便携更新包失败: {e}"))?;
+    launch_portable_updater(&zip)
+}
+
+#[cfg(windows)]
+fn install_portable_from_file(package_path: &Path) -> Result<(), String> {
+    cleanup_stale_update_dirs();
+    let magic = read_magic_prefix(package_path)?;
+    if &magic != b"PK\x03\x04" {
+        return Err("更新包不是有效的便携 zip".into());
+    }
+    let zip = package_path
+        .parent()
+        .map(|p| p.join("portable.zip"))
+        .ok_or("无法定位临时更新目录")?;
+    if zip != package_path {
+        std::fs::rename(package_path, &zip).map_err(|e| format!("准备便携更新包失败: {e}"))?;
+    }
+    launch_portable_updater(&zip)
+}
+
+#[cfg(windows)]
+fn launch_portable_updater(zip: &Path) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    if !bytes.starts_with(b"PK\x03\x04") {
-        return Err("更新包不是有效的便携 zip".into());
-    }
     let exe = std::env::current_exe().map_err(|e| format!("无法定位当前程序: {e}"))?;
     if !exe
         .parent()
@@ -534,12 +832,14 @@ fn install_portable(bytes: &[u8]) -> Result<(), String> {
     {
         return Err("当前不是便携版运行环境".into());
     }
-    let zip = unique_update_dir()?.join("portable.zip");
-    std::fs::write(&zip, bytes).map_err(|e| format!("写入便携更新包失败: {e}"))?;
-    let script = portable_script(std::process::id(), &zip, &exe);
+    let pid = std::process::id();
+    let script = portable_script();
     let encoded = utf16le_base64(&script);
-    std::process::Command::new("powershell")
+    std::process::Command::new(powershell_exe_path())
         .creation_flags(CREATE_NO_WINDOW)
+        .env("KITEMAIL_UPDATE_PID", pid.to_string())
+        .env("KITEMAIL_UPDATE_ZIP", zip)
+        .env("KITEMAIL_UPDATE_EXE", &exe)
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -559,43 +859,51 @@ fn install_installer(_bytes: &[u8]) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
+fn install_installer_from_file(_package_path: &Path) -> Result<(), String> {
+    Err("更新安装仅支持 Windows".into())
+}
+
+#[cfg(not(windows))]
 fn install_portable(_bytes: &[u8]) -> Result<(), String> {
     Err("更新安装仅支持 Windows".into())
 }
 
+#[cfg(not(windows))]
+fn install_portable_from_file(_package_path: &Path) -> Result<(), String> {
+    Err("更新安装仅支持 Windows".into())
+}
+
 /// 等待当前进程退出后解压覆盖 exe 并重新启动；失败时把原程序拉起来。
+/// 路径与 PID 全部通过 `$env:...` 传入，不在脚本源码中插值任何路径，防止单引号/Unicode 引号逃逸。
 #[cfg(windows)]
-fn portable_script(pid: u32, zip: &Path, exe: &Path) -> String {
-    let quote = |path: &Path| path.display().to_string().replace('\'', "\'\'");
-    format!(
-        "$ErrorActionPreference = 'Stop'\n\
-         $zip = '{zip}'; $exe = '{exe}'\n\
-         $stage = Join-Path (Split-Path -LiteralPath $zip) 'extract'\n\
-         $new = $exe + '.new-' + {pid}; $backup = $exe + '.old-' + {pid}; $exited = $false\n\
-         try {{\n\
-           $process = Get-Process -Id {pid} -ErrorAction SilentlyContinue\n\
-           if ($process -and -not $process.WaitForExit(60000)) {{ exit 1 }}\n\
-           $exited = $true\n\
-           Expand-Archive -LiteralPath $zip -DestinationPath $stage\n\
-           $src = Join-Path $stage 'kitemail.exe'\n\
-           Copy-Item -LiteralPath $src -Destination $new\n\
-           [System.IO.File]::Replace($new, $exe, $backup)\n\
-           Start-Process -FilePath $exe\n\
-           Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue\n\
-         }} catch {{\n\
-           if (Test-Path -LiteralPath $backup) {{\n\
-             if (Test-Path -LiteralPath $exe) {{ [System.IO.File]::Replace($backup, $exe, $new) }}\n\
-             else {{ [System.IO.File]::Move($backup, $exe) }}\n\
-           }}\n\
-           if ($exited -and (Test-Path -LiteralPath $exe)) {{ Start-Process -FilePath $exe -ErrorAction SilentlyContinue }}\n\
-           exit 1\n\
-         }} finally {{\n\
-           Remove-Item -LiteralPath $new -Force -ErrorAction SilentlyContinue\n\
-           Remove-Item -LiteralPath (Split-Path -LiteralPath $zip) -Recurse -Force -ErrorAction SilentlyContinue\n\
-         }}\n",
-        zip = quote(zip),
-        exe = quote(exe),
-    )
+fn portable_script() -> &'static str {
+    "$ErrorActionPreference = 'Stop'\n\
+     $pidVal = [int]$env:KITEMAIL_UPDATE_PID\n\
+     $zip = $env:KITEMAIL_UPDATE_ZIP\n\
+     $exe = $env:KITEMAIL_UPDATE_EXE\n\
+     $stage = Join-Path (Split-Path -LiteralPath $zip) 'extract'\n\
+     $new = $exe + '.new-' + $pidVal; $backup = $exe + '.old-' + $pidVal; $exited = $false\n\
+     try {\n\
+       $process = Get-Process -Id $pidVal -ErrorAction SilentlyContinue\n\
+       if ($process -and -not $process.WaitForExit(60000)) { exit 1 }\n\
+       $exited = $true\n\
+       Expand-Archive -LiteralPath $zip -DestinationPath $stage\n\
+       $src = Join-Path $stage 'kitemail.exe'\n\
+       Copy-Item -LiteralPath $src -Destination $new\n\
+       [System.IO.File]::Replace($new, $exe, $backup)\n\
+       Start-Process -FilePath $exe\n\
+       Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue\n\
+     } catch {\n\
+       if (Test-Path -LiteralPath $backup) {\n\
+         if (Test-Path -LiteralPath $exe) { [System.IO.File]::Replace($backup, $exe, $new) }\n\
+         else { [System.IO.File]::Move($backup, $exe) }\n\
+       }\n\
+       if ($exited -and (Test-Path -LiteralPath $exe)) { Start-Process -FilePath $exe -ErrorAction SilentlyContinue }\n\
+       exit 1\n\
+     } finally {\n\
+       Remove-Item -LiteralPath $new -Force -ErrorAction SilentlyContinue\n\
+       Remove-Item -LiteralPath (Split-Path -LiteralPath $zip) -Recurse -Force -ErrorAction SilentlyContinue\n\
+     }\n"
 }
 
 /// PowerShell 的 `-EncodedCommand` 需要 UTF-16LE + Base64，避开命令行引号问题。
@@ -620,8 +928,8 @@ mod tests {
                 "notes": "修复若干问题",
                 "pub_date": "2026-11-23T00:00:00Z",
                 "platforms": {{
-                    "windows-x86_64": {{ "url": "https://example.com/setup.exe", "sha256": "AA" }},
-                    "windows-x86_64-portable": {{ "url": "https://example.com/portable.zip", "sha256": "bb" }}
+                    "windows-x86_64": {{ "url": "https://github.com/ISuuuu/KiteMail/releases/download/v1.50.0/setup.exe", "sha256": "AA" }},
+                    "windows-x86_64-portable": {{ "url": "https://github.com/ISuuuu/KiteMail/releases/download/v1.50.0/portable.zip", "sha256": "bb" }}
                 }}
             }}"#
         ))
@@ -634,7 +942,10 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(update.version, "1.50.0");
-        assert_eq!(update.url, "https://example.com/setup.exe");
+        assert_eq!(
+            update.url,
+            "https://github.com/ISuuuu/KiteMail/releases/download/v1.50.0/setup.exe"
+        );
         assert_eq!(update.sha256, "aa");
 
         let portable = select_update(manifest("1.50.0"), "1.49.0", TARGET_PORTABLE)
@@ -684,17 +995,70 @@ mod tests {
 
     #[test]
     #[cfg(windows)]
-    fn portable_script_restarts_the_app_and_quotes_paths() {
-        let script = portable_script(
-            42,
-            Path::new(r"C:\temp\it's.zip"),
-            Path::new(r"C:\KiteMail\kitemail.exe"),
-        );
+    fn portable_script_uses_env_vars_without_path_interpolation() {
+        let script = portable_script();
+        assert!(script.contains("$env:KITEMAIL_UPDATE_PID"));
+        assert!(script.contains("$env:KITEMAIL_UPDATE_ZIP"));
+        assert!(script.contains("$env:KITEMAIL_UPDATE_EXE"));
         assert!(script.contains("$process.WaitForExit(60000)"));
-        assert!(script.contains("it''s.zip"));
         assert!(script.contains("[System.IO.File]::Replace($new, $exe, $backup)"));
-        assert!(script.contains("if ($process -and -not $process.WaitForExit(60000)) { exit 1 }"));
         assert!(script.contains("[System.IO.File]::Replace($backup, $exe, $new)"));
+        let ps = powershell_exe_path();
+        assert!(ps.is_absolute());
+        assert!(ps
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .ends_with(r"\system32\windowspowershell\v1.0\powershell.exe"));
+    }
+
+    #[test]
+    fn rejects_untrusted_release_artifact_urls() {
+        assert!(validate_release_artifact_url(
+            "https://github.com/ISuuuu/KiteMail/releases/download/v1.50.0/KiteMail_1.50.0_x64-setup.exe"
+        )
+        .is_ok());
+        assert!(validate_release_artifact_url(
+            "https://objects.githubusercontent.com/github-production-release-asset/123"
+        )
+        .is_ok());
+        for bad in [
+            "http://github.com/ISuuuu/KiteMail/releases/download/v1.50.0/setup.exe",
+            "https://evil.example.com/setup.exe",
+            "https://github.com.evil.example/ISuuuu/KiteMail/releases/download/v1/setup.exe",
+            "https://github.com/other/repo/releases/download/v1/setup.exe",
+            "https://user@github.com/ISuuuu/KiteMail/releases/download/v1/setup.exe",
+        ] {
+            assert!(validate_release_artifact_url(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn strips_verbatim_prefix_and_cleans_stale_update_dirs() {
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\C:\Program Files\KiteMail")),
+            std::ffi::OsStr::new(r"C:\Program Files\KiteMail")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\UNC\server\share\KiteMail")),
+            std::ffi::OsStr::new(r"\\server\share\KiteMail")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"C:\KiteMail")),
+            std::ffi::OsStr::new(r"C:\KiteMail")
+        );
+
+        let root =
+            std::env::temp_dir().join(format!("kitemail-cleanup-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let stale = root.join("kitemail-update-old-1");
+        let unrelated = root.join("other-dir");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::create_dir_all(&unrelated).unwrap();
+        let future_now = SystemTime::now() + Duration::from_secs(7200);
+        cleanup_stale_update_dirs_in(&root, Duration::from_secs(3600), future_now);
+        assert!(!stale.exists(), "过期更新目录应被清理");
+        assert!(unrelated.exists(), "非更新目录不得误删");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

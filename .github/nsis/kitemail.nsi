@@ -67,7 +67,8 @@ Var CallerPid
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
-!define MUI_FINISHPAGE_RUN "$INSTDIR\${APP_EXE}"
+!define MUI_FINISHPAGE_RUN
+!define MUI_FINISHPAGE_RUN_FUNCTION LaunchAppUnelevated
 !define MUI_FINISHPAGE_RUN_TEXT "运行 ${PRODUCT_NAME}"
 !insertmacro MUI_PAGE_FINISH
 
@@ -105,6 +106,13 @@ Function .onInit
 
   ${GetOptions} $R0 "/ELEVATED" $R1
   ${IfNot} ${Errors}
+    StrCpy $Elevated 1
+  ${EndIf}
+
+  ; 即使用户右键「以管理员身份运行」安装包，也标记为提权模式，避免写错 HKCU 或以高权限拉起客户端。
+  UserInfo::GetAccountType
+  Pop $R2
+  ${If} $R2 == "Admin"
     StrCpy $Elevated 1
   ${EndIf}
 
@@ -203,27 +211,49 @@ Section "MainSection" SecMain
 
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
-  WriteRegStr HKCU "${REG_KEY}" "" "$INSTDIR"
-  WriteRegStr HKCU "${UNINST_KEY}" "DisplayName" "${PRODUCT_NAME}"
-  WriteRegStr HKCU "${UNINST_KEY}" "DisplayVersion" "${VERSION}"
-  WriteRegStr HKCU "${UNINST_KEY}" "Publisher" "${PUBLISHER}"
-  WriteRegStr HKCU "${UNINST_KEY}" "InstallLocation" "$INSTDIR"
-  WriteRegStr HKCU "${UNINST_KEY}" "UninstallString" '"$INSTDIR\uninstall.exe"'
-  WriteRegStr HKCU "${UNINST_KEY}" "DisplayIcon" '"$INSTDIR\${APP_EXE}",0'
-  WriteRegDWORD HKCU "${UNINST_KEY}" "NoModify" 1
-  WriteRegDWORD HKCU "${UNINST_KEY}" "NoRepair" 1
+  ${If} $Elevated == 1
+    SetShellVarContext all
+    WriteRegStr HKLM "${REG_KEY}" "" "$INSTDIR"
+    WriteRegStr HKLM "${UNINST_KEY}" "DisplayName" "${PRODUCT_NAME}"
+    WriteRegStr HKLM "${UNINST_KEY}" "DisplayVersion" "${VERSION}"
+    WriteRegStr HKLM "${UNINST_KEY}" "Publisher" "${PUBLISHER}"
+    WriteRegStr HKLM "${UNINST_KEY}" "InstallLocation" "$INSTDIR"
+    WriteRegStr HKLM "${UNINST_KEY}" "UninstallString" '"$INSTDIR\uninstall.exe"'
+    WriteRegStr HKLM "${UNINST_KEY}" "DisplayIcon" '"$INSTDIR\${APP_EXE}",0'
+    WriteRegDWORD HKLM "${UNINST_KEY}" "NoModify" 1
+    WriteRegDWORD HKLM "${UNINST_KEY}" "NoRepair" 1
+  ${Else}
+    SetShellVarContext current
+    WriteRegStr HKCU "${REG_KEY}" "" "$INSTDIR"
+    WriteRegStr HKCU "${UNINST_KEY}" "DisplayName" "${PRODUCT_NAME}"
+    WriteRegStr HKCU "${UNINST_KEY}" "DisplayVersion" "${VERSION}"
+    WriteRegStr HKCU "${UNINST_KEY}" "Publisher" "${PUBLISHER}"
+    WriteRegStr HKCU "${UNINST_KEY}" "InstallLocation" "$INSTDIR"
+    WriteRegStr HKCU "${UNINST_KEY}" "UninstallString" '"$INSTDIR\uninstall.exe"'
+    WriteRegStr HKCU "${UNINST_KEY}" "DisplayIcon" '"$INSTDIR\${APP_EXE}",0'
+    WriteRegDWORD HKCU "${UNINST_KEY}" "NoModify" 1
+    WriteRegDWORD HKCU "${UNINST_KEY}" "NoRepair" 1
+  ${EndIf}
 
   CreateShortCut "$SMPROGRAMS\${PRODUCT_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
   CreateShortCut "$DESKTOP\${PRODUCT_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
 SectionEnd
 
+Function LaunchAppUnelevated
+  ${If} $Elevated == 1
+    ; 提权模式下绝不以管理员令牌直接启动客户端/WebView2，经 explorer.exe 非提权桌面 Shell 启动。
+    Exec '"$WINDIR\explorer.exe" "$INSTDIR\${APP_EXE}"'
+  ${Else}
+    Exec '"$INSTDIR\${APP_EXE}"'
+  ${EndIf}
+FunctionEnd
+
 Function .onInstSuccess
   ; 静默 / 被动更新（/S、/P、/UPDATE）由安装包自己拉起程序：
   ; 调用方进程此时已被结束，不拉起用户就会以为程序没装好。
   ${If} $PassiveMode == 1
-    Exec '"$INSTDIR\${APP_EXE}"'
-  ${ElseIf} $Relaunch == 1
-    Exec '"$INSTDIR\${APP_EXE}"'
+  ${OrIf} $Relaunch == 1
+    Call LaunchAppUnelevated
   ${EndIf}
 FunctionEnd
 
@@ -260,6 +290,16 @@ Section "Uninstall"
 
   DeleteRegKey HKCU "${UNINST_KEY}"
   DeleteRegKey HKCU "${REG_KEY}"
+
+  UserInfo::GetAccountType
+  Pop $R2
+  ${If} $R2 == "Admin"
+    SetShellVarContext all
+    Delete "$SMPROGRAMS\${PRODUCT_NAME}.lnk"
+    Delete "$DESKTOP\${PRODUCT_NAME}.lnk"
+    DeleteRegKey HKLM "${UNINST_KEY}"
+    DeleteRegKey HKLM "${REG_KEY}"
+  ${EndIf}
 
   RMDir "$INSTDIR"
 SectionEnd

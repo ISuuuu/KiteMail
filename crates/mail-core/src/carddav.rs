@@ -69,18 +69,38 @@ pub fn normalize_server_url(url: &str) -> String {
     url.trim().trim_end_matches('/').to_string()
 }
 
-/// 校验并解析 CardDAV 服务地址：仅允许 `http://` 与 `https://` 且必须包含有效主机名。
-pub fn validate_server_url(raw: &str) -> Result<(String, url::Url), String> {
+/// 校验并解析 CardDAV 服务地址：仅允许 `http://` 与 `https://` 且必须包含有效主机名；
+/// 非本地回环主机默认拒绝明文 `http://` 传输凭据，除非显式允许。
+pub fn validate_server_url_with_options(
+    raw: &str,
+    allow_insecure_http: bool,
+) -> Result<(String, url::Url), String> {
     let base = normalize_server_url(raw);
     if base.is_empty() {
         return Err("请先填写有效的 CardDAV 服务器地址".to_string());
     }
     let parsed = url::Url::parse(&base)
         .map_err(|_| "请先填写有效的 CardDAV 服务器地址（需为 http:// 或 https://）".to_string())?;
-    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+    let Some(host) = parsed.host_str() else {
+        return Err("CardDAV 服务器地址仅支持 http:// 或 https:// 协议".to_string());
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
         return Err("CardDAV 服务器地址仅支持 http:// 或 https:// 协议".to_string());
     }
+    if parsed.scheme().eq_ignore_ascii_case("http")
+        && !allow_insecure_http
+        && !crate::proxy::is_loopback_host(host)
+    {
+        return Err(
+            "非本地回环主机禁止通过明文 http:// 传输 CardDAV 凭据，请改用 https://".to_string(),
+        );
+    }
     Ok((base, parsed))
+}
+
+/// 校验并解析 CardDAV 服务地址：非回环主机要求 `https://`。
+pub fn validate_server_url(raw: &str) -> Result<(String, url::Url), String> {
+    validate_server_url_with_options(raw, false)
 }
 
 /// 严格同源校验（相同 scheme + host + 有效端口），防止跨源重定向与 `https -> http` 降级泄露 Basic Auth。
@@ -124,21 +144,63 @@ fn local_tag_name(tag: &str) -> &str {
     name.rsplit(':').next().unwrap_or(name)
 }
 
-/// 在 `xml` 中查找下一个开标签（跳过闭合 / 注释 / 处理指令），
-/// 返回 `(起始偏移, 标签 `>` 后偏移, 是否自闭合)`。
+/// 跳过 XML 注释、CDATA、处理指令或 DOCTYPE，返回非普通标签块之后的索引。
+fn skip_xml_non_element(xml: &str, start: usize) -> Option<usize> {
+    let rest = &xml[start..];
+    if rest.starts_with("<!--") {
+        let end = rest[4..].find("-->")?;
+        return Some(start + 4 + end + 3);
+    }
+    if rest.starts_with("<![CDATA[") {
+        let end = rest[9..].find("]]>")?;
+        return Some(start + 9 + end + 3);
+    }
+    if rest.starts_with("<?") {
+        let end = rest[2..].find("?>")?;
+        return Some(start + 2 + end + 2);
+    }
+    if rest.starts_with("<!") {
+        let end = rest[2..].find('>')?;
+        return Some(start + 2 + end + 1);
+    }
+    None
+}
+
+fn find_tag_gt(xml: &str, from: usize) -> Option<usize> {
+    let bytes = xml.as_bytes();
+    let mut i = from;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(i),
+            None => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// 在 `xml` 中查找下一个开标签（正确跳过闭合标签 / 注释 / CDATA / 处理指令），
+/// 返回 `(起始偏移, 标签 `>` 偏移, 是否自闭合)`。
 fn find_open_tag(xml: &str, local: &str) -> Option<(usize, usize, bool)> {
     let mut search_from = 0;
     while let Some(rel) = xml[search_from..].find('<') {
         let start = search_from + rel;
         let after = &xml[start + 1..];
-        if after.starts_with('/') || after.starts_with('!') || after.starts_with('?') {
-            search_from = start + 1;
+        if after.starts_with('!') || after.starts_with('?') {
+            search_from = skip_xml_non_element(xml, start)?;
             continue;
         }
-        let Some(gt_rel) = after.find('>') else {
-            return None;
-        };
-        let gt = start + 1 + gt_rel;
+        if after.starts_with('/') {
+            let gt = find_tag_gt(xml, start + 2)?;
+            search_from = gt + 1;
+            continue;
+        }
+        let gt = find_tag_gt(xml, start + 1)?;
         let raw_tag = &xml[start + 1..gt];
         let self_closing = raw_tag.ends_with('/');
         let raw_tag = raw_tag.trim_end_matches('/');
@@ -150,19 +212,26 @@ fn find_open_tag(xml: &str, local: &str) -> Option<(usize, usize, bool)> {
     None
 }
 
-/// 在 `xml` 中查找匹配本地名的闭合标签起始偏移（下一个 `</`）。
+/// 在 `xml` 中查找匹配本地名的闭合标签起始偏移（跳过注释与 CDATA）。
 fn find_close_tag(xml: &str, local: &str) -> Option<usize> {
     let mut from = 0;
-    while let Some(rel) = xml[from..].find("</") {
+    while let Some(rel) = xml[from..].find('<') {
         let at = from + rel;
-        let Some(gt_rel) = xml[at..].find('>') else {
-            return None;
-        };
-        let gt = at + gt_rel;
-        let raw = xml[at + 2..gt].trim();
-        if local_tag_name(raw).eq_ignore_ascii_case(local) {
-            return Some(at);
+        let after = &xml[at + 1..];
+        if after.starts_with('!') || after.starts_with('?') {
+            from = skip_xml_non_element(xml, at)?;
+            continue;
         }
+        if after.starts_with('/') {
+            let gt = find_tag_gt(xml, at + 2)?;
+            let raw = xml[at + 2..gt].trim();
+            if local_tag_name(raw).eq_ignore_ascii_case(local) {
+                return Some(at);
+            }
+            from = gt + 1;
+            continue;
+        }
+        let gt = find_tag_gt(xml, at + 1)?;
         from = gt + 1;
     }
     None
@@ -322,8 +391,9 @@ pub fn display_name_from_n(n: &str) -> String {
 // HTTP（PROPFIND / REPORT）
 // ---------------------------------------------------------------------------
 
-fn http_agent(timeout_secs: u64) -> ureq::Agent {
-    ureq::AgentBuilder::new()
+fn http_agent(target_url: &str, timeout_secs: u64) -> ureq::Agent {
+    let (builder, _) = crate::proxy::agent_builder(target_url);
+    builder
         .timeout(Duration::from_secs(timeout_secs))
         .redirects(0)
         .build()
@@ -369,7 +439,7 @@ fn dav_request(
 pub fn verify_credentials(server_url: &str, username: &str, password: &str) -> Result<(), String> {
     let (base, _) = validate_server_url(server_url)?;
     let body = dav_request(
-        &http_agent(PROBE_TIMEOUT_SECS),
+        &http_agent(&base, PROBE_TIMEOUT_SECS),
         "PROPFIND",
         &base,
         &basic_auth_header(username, password),
@@ -403,9 +473,9 @@ pub fn discover_addressbooks(
 ) -> Result<Vec<(String, String)>, String> {
     let (base, base_url) = validate_server_url(server_url)?;
     let authz = basic_auth_header(username, password);
-    let agent = http_agent(PROBE_TIMEOUT_SECS);
+    let agent = http_agent(&base, PROBE_TIMEOUT_SECS);
 
-    let mut candidates: Vec<String> = Vec::new();
+    let mut home_candidates: Vec<String> = Vec::new();
     let principal_body = dav_request(
         &agent,
         "PROPFIND",
@@ -433,49 +503,59 @@ pub fn discover_addressbooks(
                     .iter()
                     .filter_map(|block| first_inner(block, "href"))
                 {
-                    let resolved_home = resolve_href(&base, &href);
+                    let resolved_home = resolve_href(&principal_url, &href);
                     if let Ok(home_url) = ensure_same_origin(&base_url, &resolved_home) {
-                        candidates.push(home_url);
+                        if !home_candidates.contains(&home_url) {
+                            home_candidates.push(home_url);
+                        }
                     }
                 }
             }
         }
     }
-    candidates.push(base.clone());
 
-    for candidate in &candidates {
-        let Ok(listing) = dav_request(
-            &agent,
-            "PROPFIND",
-            candidate,
-            &authz,
-            "1",
-            r#"<?xml version="1.0" encoding="utf-8"?>
+    let mut books = Vec::new();
+    let mut seen_books = HashSet::new();
+    let collect_from_candidate =
+        |candidate: &str, books: &mut Vec<(String, String)>, seen_books: &mut HashSet<String>| {
+            let Ok(listing) = dav_request(
+                &agent,
+                "PROPFIND",
+                candidate,
+                &authz,
+                "1",
+                r#"<?xml version="1.0" encoding="utf-8"?>
 <d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:displayname/></d:prop></d:propfind>"#,
-        ) else {
-            continue;
-        };
-        let mut books = Vec::new();
-        for block in find_elements(&listing, "response") {
-            if find_open_tag(&block, "addressbook").is_none() {
-                continue;
+            ) else {
+                return;
+            };
+            for block in find_elements(&listing, "response") {
+                if find_open_tag(&block, "addressbook").is_none() {
+                    continue;
+                }
+                let href = match first_inner(&block, "href") {
+                    Some(href) => href,
+                    None => continue,
+                };
+                let resolved_book = resolve_href(candidate, &href);
+                let Ok(book_url) = ensure_same_origin(&base_url, &resolved_book) else {
+                    continue;
+                };
+                if !seen_books.insert(book_url.clone()) {
+                    continue;
+                }
+                let name = first_inner(&block, "displayname").unwrap_or_default();
+                books.push((book_url, name));
             }
-            let href = match first_inner(&block, "href") {
-                Some(href) => href,
-                None => continue,
-            };
-            let resolved_book = resolve_href(candidate, &href);
-            let Ok(book_url) = ensure_same_origin(&base_url, &resolved_book) else {
-                continue;
-            };
-            let name = first_inner(&block, "displayname").unwrap_or_default();
-            books.push((book_url, name));
-        }
-        if !books.is_empty() {
-            return Ok(books);
-        }
+        };
+
+    for candidate in &home_candidates {
+        collect_from_candidate(candidate, &mut books, &mut seen_books);
     }
-    Ok(Vec::new())
+    if books.is_empty() {
+        collect_from_candidate(&base, &mut books, &mut seen_books);
+    }
+    Ok(books)
 }
 
 const ADDRESSBOOK_QUERY_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
@@ -500,7 +580,7 @@ pub fn fetch_vcards(
     let (validated_url, _) = validate_server_url(addressbook_url)?;
     let authz = basic_auth_header(username, password);
     let body = dav_request(
-        &http_agent(FETCH_TIMEOUT_SECS),
+        &http_agent(&validated_url, FETCH_TIMEOUT_SECS),
         "REPORT",
         &validated_url,
         &authz,
@@ -539,7 +619,7 @@ pub fn test_connection(source: &ContactSourceEntry) -> Result<usize, String> {
     Ok(books.len())
 }
 
-/// 拉取并解析远端 vCard（不落库），返回待写入的远端联系人行。
+/// 拉取并解析远端 vCard（不落库），返回待写入的远端联系人行（遍历全部已发现的地址簿）。
 fn fetch_remote_rows(
     source: &CardDavSource,
     password: &str,
@@ -547,24 +627,38 @@ fn fetch_remote_rows(
     let (_, base_url) = validate_server_url(&source.server_url)?;
     verify_credentials(&source.server_url, &source.username, password)?;
     let books = discover_addressbooks(&source.server_url, &source.username, password)?;
-    let Some((book_url, _)) = books.first() else {
+    if books.is_empty() {
         return Err("服务器上未发现可用的地址簿".to_string());
-    };
-    let book_url = ensure_same_origin(&base_url, book_url)?;
-    let vcards = fetch_vcards(&book_url, &source.username, password)?;
+    }
     let mut rows = Vec::new();
-    for (uid, text) in vcards {
-        let Some(card) = parse_vcard(&text) else {
-            continue;
-        };
-        for email in card.emails {
-            rows.push(RemoteContactRow {
-                remote_uid: uid.clone(),
-                display_name: card.display_name.clone(),
-                email,
-                phone: card.phone.clone(),
-            });
+    let mut any_ok = false;
+    let mut last_err = None;
+    for (book_url, _) in &books {
+        let book_url = ensure_same_origin(&base_url, book_url)?;
+        match fetch_vcards(&book_url, &source.username, password) {
+            Ok(vcards) => {
+                any_ok = true;
+                for (uid, text) in vcards {
+                    let Some(card) = parse_vcard(&text) else {
+                        continue;
+                    };
+                    for email in card.emails {
+                        rows.push(RemoteContactRow {
+                            remote_uid: uid.clone(),
+                            display_name: card.display_name.clone(),
+                            email,
+                            phone: card.phone.clone(),
+                        });
+                    }
+                }
+            }
+            Err(err) => {
+                last_err = Some(err);
+            }
         }
+    }
+    if !any_ok {
+        return Err(last_err.unwrap_or_else(|| "无法拉取任何地址簿联系人".to_string()));
     }
     Ok(rows)
 }
@@ -902,5 +996,38 @@ mod tests {
         assert!(try_claim_auto_sync(999_001, now).is_none());
         drop(guard);
         assert!(try_claim_auto_sync(999_001, now).is_some());
+    }
+
+    #[test]
+    fn xml_tag_search_ignores_comments_cdata_and_quoted_gt() {
+        let xml = r#"<d:multistatus>
+            <!-- <d:addressbook/> <d:response><d:href>/commented</d:href></d:response> -->
+            <d:note><![CDATA[<d:addressbook/>]]></d:note>
+            <d:response data-expr="a>b">
+                <d:href>/real-book/</d:href>
+                <d:resourcetype><d:collection/><card:addressbook/></d:resourcetype>
+            </d:response>
+        </d:multistatus>"#;
+        let responses = find_elements(xml, "response");
+        assert_eq!(responses.len(), 1);
+        assert_eq!(
+            first_inner(&responses[0], "href").as_deref(),
+            Some("/real-book/")
+        );
+        assert!(find_open_tag(&responses[0], "addressbook").is_some());
+
+        let only_comment =
+            r#"<!-- <card:addressbook/> --><note><![CDATA[<card:addressbook/>]]></note>"#;
+        assert!(find_open_tag(only_comment, "addressbook").is_none());
+    }
+
+    #[test]
+    fn rejects_plaintext_http_for_non_loopback_unless_explicitly_allowed() {
+        assert!(validate_server_url("https://dav.example.com/dav").is_ok());
+        assert!(validate_server_url("http://127.0.0.1:5232/alice").is_ok());
+        assert!(validate_server_url("http://localhost:5232/alice").is_ok());
+        assert!(validate_server_url("http://[::1]:5232/alice").is_ok());
+        assert!(validate_server_url("http://dav.example.com/dav").is_err());
+        assert!(validate_server_url_with_options("http://dav.example.com/dav", true).is_ok());
     }
 }
