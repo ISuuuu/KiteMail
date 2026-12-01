@@ -434,8 +434,8 @@ impl State {
 
 fn open_link_message(message: &str) -> Option<&str> {
     let url = message.strip_prefix("open-link:")?;
-    let parsed = parse_external_url(url)?;
-    (parsed.scheme() == "mailto").then_some(url)
+    parse_external_url(url)?;
+    Some(url)
 }
 
 fn record_external_link(state: &mut State, url: &str) -> bool {
@@ -459,8 +459,7 @@ fn record_script_link(state: &Rc<RefCell<State>>, source: &str, url: &str) -> bo
     if !allow_main_navigation(source, inner.version) {
         return false;
     }
-    let is_mailto = parse_external_url(url).is_some_and(|parsed| parsed.scheme() == "mailto");
-    is_mailto && record_external_link(&mut inner, url)
+    record_external_link(&mut inner, url)
 }
 
 fn apply_dom_content_loaded(state: &mut State, navigation_id: u64) -> bool {
@@ -2448,7 +2447,7 @@ mod tests {
     }
 
     #[test]
-    fn script_mailto_links_validate_source_state_scheme_and_dedup() {
+    fn script_links_validate_source_state_scheme_and_dedup() {
         assert_eq!(
             open_link_message("open-link:mailto:team@makenotion.com"),
             Some("mailto:team@makenotion.com")
@@ -2457,12 +2456,17 @@ mod tests {
             open_link_message("open-link:MAILTO:user@example.com?subject=hi"),
             Some("MAILTO:user@example.com?subject=hi")
         );
+        assert_eq!(
+            open_link_message("open-link:https://example.com/a?b=1"),
+            Some("https://example.com/a?b=1")
+        );
         for invalid in [
             "thread-wheel:10",
             "open-link:",
             "open-link:mailto:",
             "open-link:mailto:?subject=only",
-            "open-link:https://example.com",
+            "open-link:https://",
+            "open-link:https://user:pw@example.com/",
             "open-link:file:///C:/test",
             "open-link:javascript:alert(1)",
         ] {
@@ -2502,7 +2506,15 @@ mod tests {
         ));
         assert_eq!(rx.try_recv().ok(), Some(()));
 
-        // Stale/wrong source, non-mailto schemes, unloaded or closed states are rejected.
+        // Web links take the same script path so the mail frame never navigates itself.
+        assert!(record_script_link(
+            &state,
+            &document_url(5),
+            "https://example.com/"
+        ));
+        assert_eq!(rx.try_recv().ok(), Some(()));
+
+        // Stale/wrong source, unsupported schemes, unloaded or closed states are rejected.
         assert!(!record_script_link(
             &state,
             &document_url(4),
@@ -2512,11 +2524,6 @@ mod tests {
             &state,
             "https://example.com/",
             "mailto:x@example.com"
-        ));
-        assert!(!record_script_link(
-            &state,
-            &document_url(5),
-            "https://example.com/"
         ));
         assert!(!record_script_link(
             &state,
@@ -2549,7 +2556,8 @@ mod tests {
             links,
             vec![
                 "mailto:team@makenotion.com".to_string(),
-                "MAILTO:other@example.com".to_string()
+                "MAILTO:other@example.com".to_string(),
+                "https://example.com/".to_string()
             ]
         );
     }

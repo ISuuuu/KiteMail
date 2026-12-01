@@ -37,7 +37,9 @@
         }
     }
 
-    function onMailtoClick(event) {
+    // 卡片 iframe 内的链接一律拦下来交给宿主打开：否则点击会让 iframe 自己导航，
+    // 被外层 CSP 的 frame-src 'self' 拦成「已阻止此内容」的空白页。
+    function onLinkClick(event) {
         if (!event.isTrusted || event.defaultPrevented) return;
         if (event.type === "click" && event.button !== 0) return;
         if (event.type === "auxclick" && event.button !== 1) return;
@@ -50,7 +52,7 @@
         if (!anchor) return;
 
         const raw = (anchor.getAttribute("href") || "").trim();
-        if (!/^mailto:/i.test(raw)) return;
+        if (!/^(https?:|mailto:)/i.test(raw)) return;
 
         event.preventDefault();
         event.stopPropagation();
@@ -266,9 +268,9 @@
             doc.addEventListener("load", () => sizeFrame(frame, doc), true);
             doc.addEventListener("click", (event) => {
                 closeMenu();
-                onMailtoClick(event);
+                onLinkClick(event);
             }, true);
-            doc.addEventListener("auxclick", onMailtoClick, true);
+            doc.addEventListener("auxclick", onLinkClick, true);
             doc.addEventListener("mousemove", onFrameHover, { passive: true });
             doc.addEventListener("mouseleave", hideLinkPreview, { passive: true });
         }
