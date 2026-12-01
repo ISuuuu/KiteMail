@@ -12,6 +12,10 @@ use crate::MessageSummary;
 /// Maximum number of bare terms kept in a single parsed query.
 pub const MAX_TERMS: usize = 63;
 
+/// Maximum total number of field operator values (`from:`, `to:`, `subject:`, `in:`, `tag:`)
+/// kept in a single parsed query to prevent SQLite expression-depth exhaustion.
+pub const MAX_FIELD_OPERATORS: usize = 32;
+
 /// Parsed search query with all values normalized to lowercase.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SearchQuery {
@@ -70,18 +74,25 @@ impl SearchQuery {
     /// Parse a user-entered search string into a structured [`SearchQuery`].
     pub fn parse(text: &str) -> Self {
         let mut q = Self::default();
+        let mut field_ops = 0usize;
+        let mut push_field = |vec: &mut Vec<String>, v: &str| {
+            let val = v.trim();
+            if !val.is_empty() && field_ops < MAX_FIELD_OPERATORS && !vec.iter().any(|x| x == val) {
+                vec.push(val.to_string());
+                field_ops += 1;
+            }
+        };
         for (piece, quoted) in split_pieces(&text.to_lowercase()) {
             let operator = piece
                 .split_once(':')
                 .filter(|(_, value)| !value.is_empty() || quoted);
-            let clean = |v: &str| v.trim().to_string();
 
             match operator {
-                Some(("from", v)) => q.from.push(clean(v)),
-                Some(("to" | "cc" | "bcc", v)) => q.to.push(clean(v)),
-                Some(("subject", v)) => q.subject.push(clean(v)),
-                Some(("in" | "folder", v)) => q.folder.push(clean(v)),
-                Some(("tag", v)) => q.tags.push(clean(v)),
+                Some(("from", v)) => push_field(&mut q.from, v),
+                Some(("to" | "cc" | "bcc", v)) => push_field(&mut q.to, v),
+                Some(("subject", v)) => push_field(&mut q.subject, v),
+                Some(("in" | "folder", v)) => push_field(&mut q.folder, v),
+                Some(("tag", v)) => push_field(&mut q.tags, v),
                 Some(("has", "attachment" | "attachments")) => q.attachment = true,
                 Some(("is", "unread")) => q.unread = Some(true),
                 Some(("is", "read")) => q.unread = Some(false),
@@ -94,11 +105,6 @@ impl SearchQuery {
                 }
             }
         }
-        q.from.retain(|v| !v.is_empty());
-        q.to.retain(|v| !v.is_empty());
-        q.subject.retain(|v| !v.is_empty());
-        q.folder.retain(|v| !v.is_empty());
-        q.tags.retain(|v| !v.is_empty());
         q
     }
 
@@ -266,5 +272,16 @@ mod tests {
 
         let q4 = SearchQuery::parse("增值税 发票");
         assert!(q4.matches_summary(&msg, "归档", rcpt, Some(body)));
+    }
+
+    #[test]
+    fn field_operators_are_deduplicated_and_capped() {
+        let many = (0..100)
+            .map(|i| format!("from:user{i}@example.com"))
+            .chain(std::iter::once("from:user0@example.com".to_string()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let parsed = SearchQuery::parse(&many);
+        assert_eq!(parsed.from.len(), MAX_FIELD_OPERATORS);
     }
 }
