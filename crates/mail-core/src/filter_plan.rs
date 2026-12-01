@@ -168,6 +168,8 @@ pub enum FilterOutcome {
 ///
 /// 全部是只读数据而不是回调，既能单测，也能安全地跨 `await` 传递。
 pub struct FilterPlanContext<'a> {
+    /// 当前执行规则的账号邮箱（用于隔离全局规则的转发去重与起算水位）。
+    pub account_email: &'a str,
     /// 邮件当前所在文件夹路径。
     pub folder_path: &'a str,
     /// 账号有效归档文件夹路径（`archive` 动作按角色解析的结果）。
@@ -383,7 +385,12 @@ pub fn plan_filter_actions(
         if m.date_ts <= 0 || m.date_ts < cx.now - FORWARD_WINDOW_SECS {
             continue;
         }
-        let rule_key = forward_rule_key(&rule.account_email, rule.id, &targets);
+        let rule_scope_email = if cx.account_email.trim().is_empty() {
+            rule.account_email.as_str()
+        } else {
+            cx.account_email
+        };
+        let rule_key = forward_rule_key(rule_scope_email, rule.id, &targets);
         if let Some(started) = cx.forward_start(&rule_key) {
             if m.date_ts < started {
                 continue;
@@ -507,6 +514,7 @@ mod tests {
         forward_enabled: bool,
     ) -> FilterPlanContext<'a> {
         FilterPlanContext {
+            account_email: own.first().map(String::as_str).unwrap_or(""),
             folder_path: "INBOX",
             archive_path: archive,
             folder_paths: folders,
@@ -868,5 +876,32 @@ mod tests {
         let a = actions(&[r], &m);
         assert!(a.is_empty());
         assert!(action_steps(&a).is_empty());
+    }
+
+    #[test]
+    fn global_rule_forward_key_is_isolated_by_executing_account() {
+        let mut r = rule(1, FilterField::From, FilterMatch::Contains, "billing@");
+        r.account_email = String::new();
+        r.forward_to = "admin@corp.example".into();
+        let m = candidate();
+        let folders = vec!["INBOX".to_string()];
+        let starts = HashMap::new();
+        let taken = HashSet::new();
+        let own_a = vec!["alice@example.com".to_string()];
+        let own_b = vec!["bob@example.com".to_string()];
+        let cx_a = ctx(&folders, &starts, &taken, &own_a, None, 2_000, true);
+        let cx_b = ctx(&folders, &starts, &taken, &own_b, None, 2_000, true);
+        let FilterOutcome::Matched(a_act) = plan_with(&[r.clone()], &m, &cx_a) else {
+            panic!("应命中");
+        };
+        let FilterOutcome::Matched(b_act) = plan_with(&[r], &m, &cx_b) else {
+            panic!("应命中");
+        };
+        let job_a = a_act.forward.unwrap();
+        let job_b = b_act.forward.unwrap();
+        assert_ne!(job_a.rule_key, job_b.rule_key);
+        assert_ne!(job_a.key, job_b.key);
+        assert!(job_a.rule_key.starts_with("alice@example.com|"));
+        assert!(job_b.rule_key.starts_with("bob@example.com|"));
     }
 }

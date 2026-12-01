@@ -39,10 +39,12 @@ impl GlobalDb {
             "PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;",
         )
         .map_err(|e| format!("配置已有全局数据库失败: {e}"))?;
-        Ok(Self {
+        let db = Self {
             conn,
             read_only: false,
-        })
+        };
+        db.migrate_schema()?;
+        Ok(db)
     }
 
     pub(crate) fn open_read_only(path: &Path) -> Result<Self, String> {
@@ -80,6 +82,17 @@ impl GlobalDb {
                 PRAGMA foreign_keys = ON;
                 PRAGMA synchronous = NORMAL;
                 PRAGMA busy_timeout = 5000;
+                ",
+            )
+            .map_err(|e| format!("配置全局数据库参数失败: {e}"))?;
+        self.migrate_schema()
+    }
+
+    /// 幂等创建与升级 `global.db` 的全部表和新增列（新库建库与旧库重开共用）。
+    fn migrate_schema(&self) -> Result<(), String> {
+        self.conn
+            .execute_batch(
+                "
 
                 CREATE TABLE IF NOT EXISTS store_meta (
                     key TEXT PRIMARY KEY,
@@ -376,6 +389,16 @@ impl GlobalDb {
             params![account_id],
         )
         .map_err(|e| format!("清理账号草稿失败: {e}"))?;
+        tx.execute(
+            "DELETE FROM filter_forwards WHERE account_id = ?1",
+            params![account_id],
+        )
+        .map_err(|e| format!("清理账号自动转发记录失败: {e}"))?;
+        tx.execute(
+            "DELETE FROM store_meta WHERE key LIKE ?1",
+            params![format!("filter_state:{account_id}:%")],
+        )
+        .map_err(|e| format!("清理账号过滤水位失败: {e}"))?;
         tx.execute(
             "DELETE FROM account_slots WHERE account_id = ?1",
             params![account_id],
@@ -780,7 +803,7 @@ impl GlobalDb {
         Ok(())
     }
 
-    /// 已记录的自动转发（去重键 → 状态）。`status` 取 `queued` / `sent` / `failed`。
+    /// 已记录的自动转发（去重键 → 状态）。`status` 取 `queued` / `sent` / `failed` / `uncertain`。
     pub(crate) fn filter_forwards(&self) -> Result<Vec<(String, String)>, String> {
         let mut stmt = self
             .conn
@@ -794,6 +817,18 @@ impl GlobalDb {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("解析转发去重记录失败: {e}"))?;
         Ok(rows)
+    }
+
+    /// 按去重键查询单条转发记录的 `(status, outbox_id)`。
+    pub(crate) fn filter_forward_entry(&self, key: &str) -> Result<Option<(String, u32)>, String> {
+        self.conn
+            .query_row(
+                "SELECT status, outbox_id FROM filter_forwards WHERE key = ?1",
+                params![key],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?)),
+            )
+            .optional()
+            .map_err(|e| format!("查询转发去重状态失败: {e}"))
     }
 
     /// 记下一条自动转发（同一去重键只保留一条，状态更新为最新）。
@@ -1453,40 +1488,40 @@ impl GlobalDb {
         if enabled_source_ids.is_empty() {
             return Ok(Vec::new());
         }
+        let mut unique_ids: Vec<u32> = enabled_source_ids.to_vec();
+        unique_ids.sort_unstable();
+        unique_ids.dedup();
+        let placeholders = vec!["?"; unique_ids.len()].join(", ");
+        let sql = format!(
+            "
+            SELECT display_name, email, phone
+            FROM remote_contacts
+            WHERE source_id IN ({placeholders})
+            ORDER BY source_id ASC, remote_uid ASC, email ASC
+            "
+        );
+        let args: Vec<rusqlite::types::Value> = unique_ids
+            .into_iter()
+            .map(|id| i64::from(id).into())
+            .collect();
         let mut stmt = self
             .conn
-            .prepare(
-                "
-                SELECT source_id, remote_uid, display_name, email, phone
-                FROM remote_contacts
-                ORDER BY source_id ASC, remote_uid ASC, email ASC
-                ",
-            )
+            .prepare(&sql)
             .map_err(|e| format!("查询远端联系人失败: {e}"))?;
         let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, u32>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                ))
+            .query_map(rusqlite::params_from_iter(args.iter()), |row| {
+                Ok(UserContact {
+                    id: 0,
+                    display_name: row.get::<_, String>(0)?,
+                    email: row.get::<_, String>(1)?,
+                    phone: row.get::<_, String>(2)?,
+                    ..UserContact::default()
+                })
             })
             .map_err(|e| format!("读取远端联系人失败: {e}"))?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("解析远端联系人失败: {e}"))?;
-        Ok(rows
-            .into_iter()
-            .filter(|(source_id, _, _, _, _)| enabled_source_ids.contains(source_id))
-            .map(|(_, _uid, display_name, email, phone)| UserContact {
-                id: 0,
-                email,
-                display_name,
-                phone,
-                ..UserContact::default()
-            })
-            .collect())
+        Ok(rows)
     }
 
     /// 删除某个来源的全部远端联系人缓存（删除来源时调用）。
@@ -1501,21 +1536,6 @@ impl GlobalDb {
             )
             .map_err(|e| format!("删除远端联系人缓存失败: {e}"))?;
         Ok(())
-    }
-
-    /// 远端联系人缓存中已存在的来源 ID 列表（供诊断与测试）。
-    #[cfg(test)]
-    pub(crate) fn list_remote_contact_source_ids(&self) -> Result<Vec<u32>, String> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT DISTINCT source_id FROM remote_contacts ORDER BY source_id ASC")
-            .map_err(|e| format!("查询远端联系人来源失败: {e}"))?;
-        let rows = stmt
-            .query_map([], |row| row.get::<_, u32>(0))
-            .map_err(|e| format!("读取远端联系人来源失败: {e}"))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| format!("解析远端联系人来源失败: {e}"))?;
-        Ok(rows)
     }
 }
 

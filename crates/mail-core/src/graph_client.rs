@@ -30,7 +30,12 @@ fn validate_graph_url(value: &str) -> Result<(), String> {
 }
 
 fn graph_agent() -> ureq::Agent {
-    ureq::AgentBuilder::new().redirects(0).build()
+    ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout_connect(std::time::Duration::from_secs(10))
+        .timeout_read(std::time::Duration::from_secs(30))
+        .timeout_write(std::time::Duration::from_secs(30))
+        .build()
 }
 
 fn require_graph_success(response: ureq::Response) -> Result<ureq::Response, String> {
@@ -330,6 +335,29 @@ pub fn fetch_folder_headers_next(
     next_link_url: &str,
 ) -> Result<(Vec<(CachedHeaderInput, String)>, Option<String>), String> {
     fetch_headers_from_url(access_token, next_link_url)
+}
+
+fn headers_before_url(folder_graph_id: &str, before: &str, limit: usize) -> String {
+    let encoded_folder = urlencoding_segment(folder_graph_id);
+    let top = limit.clamp(1, 100);
+    let filter = urlencoding_segment(&format!("receivedDateTime lt {before}"));
+    format!(
+        "{GRAPH_BASE}/mailFolders/{encoded_folder}/messages?\
+         $top={top}&$orderby=receivedDateTime%20desc&$filter={filter}&\
+         $select=id,subject,from,toRecipients,ccRecipients,receivedDateTime,isRead,flag,hasAttachments,bodyPreview,internetMessageId,conversationId"
+    )
+}
+
+/// 无窗口拉取早于 `before`（RFC 3339）的历史邮件头（审计 H-7：用于带窗口首次同步
+/// 返回 `next_link = None` 后扩大窗口或手动加载更早历史时继续分页）。
+pub fn fetch_folder_headers_before(
+    access_token: &str,
+    folder_graph_id: &str,
+    before: &str,
+    limit: usize,
+) -> Result<(Vec<(CachedHeaderInput, String)>, Option<String>), String> {
+    let url = headers_before_url(folder_graph_id, before, limit);
+    fetch_headers_from_url(access_token, &url)
 }
 
 /// Search messages across the mailbox using Microsoft Graph `$search` with timeout protection.
@@ -803,7 +831,7 @@ pub fn fetch_raw_message(access_token: &str, remote_id: &str) -> Result<Vec<u8>,
     Ok(bytes)
 }
 
-/// 自动清空（审计第 5 项）用：列出 `folder` 中 `receivedDateTime` 不晚于
+/// 自动清空（审计第 5 项）用：列出 `folder` 中 `receivedDateTime` 严格早于
 /// `before`（RFC 3339）的邮件 ID，最多 `limit` 封，其余留给下一轮。
 /// 服务端接收时间是 Graph 的权威日期，不依赖本地缓存的排序。
 pub fn list_messages_received_before(
@@ -832,7 +860,7 @@ fn expired_list_url(folder_id: &str, before: &str, limit: usize) -> String {
     let top = limit.clamp(1, 250);
     format!(
         "{GRAPH_BASE}/mailFolders/{encoded_folder}/messages?\
-         $filter=receivedDateTime%20le%20{before}&$select=id&$top={top}"
+         $filter=receivedDateTime%20lt%20{before}&$select=id&$top={top}"
     )
 }
 
@@ -1098,6 +1126,7 @@ pub fn send_raw_mime(access_token: &str, mime: &[u8]) -> SendOutcome {
     let url = format!("{GRAPH_BASE}/sendMail");
     match graph_agent()
         .post(&url)
+        .timeout(std::time::Duration::from_secs(30))
         .set("Authorization", &format!("Bearer {access_token}"))
         .set("Content-Type", "text/plain")
         .send_string(&body)
@@ -1365,7 +1394,7 @@ mod graph_url_security_tests {
         );
         assert!(url.starts_with(expected_prefix), "{url}");
         assert!(
-            url.contains("$filter=receivedDateTime%20le%202026-08-01T00:00:00Z"),
+            url.contains("$filter=receivedDateTime%20lt%202026-08-01T00:00:00Z"),
             "{url}"
         );
         // 单页上限被夹到 Graph 允许的 1..=250。
@@ -1377,5 +1406,16 @@ mod graph_url_security_tests {
         });
         assert_eq!(message_ids_from_json(&json), vec!["a", "c"]);
         assert!(message_ids_from_json(&serde_json::json!({})).is_empty());
+    }
+
+    #[test]
+    fn headers_before_url_queries_strictly_older_without_floor() {
+        let url = headers_before_url("inbox", "2026-08-01T00:00:00Z", 200);
+        assert!(url.contains("$top=100"), "{url}");
+        assert!(
+            url.contains("$filter=receivedDateTime+lt+2026-08-01T00%3A00%3A00Z"),
+            "{url}"
+        );
+        assert!(!url.contains("+ge+"), "{url}");
     }
 }

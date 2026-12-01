@@ -1143,8 +1143,8 @@ fn decode_binary_section(raw: &[u8], mime_type: &str, transfer_encoding: &str) -
 }
 
 /// 只拉分段正文时额外请求的信头字段：一键退订、发件人校验结论、已读回执请求
-/// 与仿冒判定所需的 From / Reply-To。
-const PARTIAL_FETCH_HEADER_FIELDS: &str = "BODY.PEEK[HEADER.FIELDS (FROM LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST AUTHENTICATION-RESULTS DISPOSITION-NOTIFICATION-TO RETURN-PATH ORIGINAL-RECIPIENT REPLY-TO)]";
+/// （含 Message-ID）与仿冒判定所需的 From / Reply-To。
+const PARTIAL_FETCH_HEADER_FIELDS: &str = "BODY.PEEK[HEADER.FIELDS (FROM MESSAGE-ID LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST AUTHENTICATION-RESULTS DISPOSITION-NOTIFICATION-TO RETURN-PATH ORIGINAL-RECIPIENT REPLY-TO)]";
 
 fn parse_header_metadata(
     header_bytes: &[u8],
@@ -1951,10 +1951,13 @@ fn supports_targeted_expunge<'a>(atoms: impl Iterator<Item = &'a str>) -> bool {
         .any(|s| s.eq_ignore_ascii_case("UIDPLUS") || s.eq_ignore_ascii_case("IMAP4rev2"))
 }
 
-async fn require_targeted_expunge(session: &mut ImapSession) -> Result<(), String> {
-    let caps = session
-        .capabilities()
+async fn require_targeted_expunge<T>(session: &mut async_imap::Session<T>) -> Result<(), String>
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + std::fmt::Debug + Send,
+{
+    let caps = tokio::time::timeout(IO_TIMEOUT, session.capabilities())
         .await
+        .map_err(|_| "读取 IMAP 能力超时".to_string())?
         .map_err(|e| format!("读取 IMAP 能力失败: {e}"))?;
     let atoms = caps.iter().filter_map(|cap| match cap {
         async_imap::types::Capability::Atom(atom) => Some(atom.as_str()),
@@ -2005,45 +2008,78 @@ pub async fn delete_message(
 /// 自动清空（审计第 5 项）用的整箱精确删除。
 ///
 /// 只在 `folder_path` 里按 UID 动手：
-/// 1. `UID SEARCH BEFORE <日期>` 由服务端按内部日期（邮件到达服务器那天）挑出超期邮件，
+/// 1. `UID SEARCH BEFORE <日期>` 由服务端按内部接收日期（邮件到达服务器那天）挑出超期邮件，
 ///    因此完全不用本地缓存下判断，也不会误删刚移进废纸篓的新邮件；
 /// 2. 对命中的 UID 分批打 `\Deleted`，再用 `UID EXPUNGE <集合>` 只清除这一批。
 ///
 /// 因此本文件夹里早已带 `\Deleted` 的无关邮件、以及别的文件夹里的邮件都不会被顺带
 /// 清掉；服务器不支持 UIDPLUS / IMAP4rev2 时直接返回错误（调用方保留本地记录），
-/// 绝不退化成整箱 `EXPUNGE`。返回值是服务端确认清除的 UID。
+/// 绝不退化成整箱 `EXPUNGE`。返回值是 `(服务端确认清除的 UID, 中途或前置步骤失败信息)`，
+/// 即使后续批次失败，前面已确认清除的 UID 仍会返回给调用方清理本地缓存。
 pub async fn delete_expired_in_folder(
     account: &AccountConfig,
     password: &str,
     folder_path: &str,
     days: u32,
-) -> Result<Vec<u32>, String> {
+) -> (Vec<u32>, Option<String>) {
     if days == 0 {
-        return Ok(Vec::new());
+        return (Vec::new(), None);
     }
-    let mut session = connect_imap(account, password).await?;
-    session
-        .select(folder_path)
+    let mut session = match connect_imap(account, password).await {
+        Ok(s) => s,
+        Err(e) => return (Vec::new(), Some(e)),
+    };
+    let res =
+        delete_expired_in_session(&mut session, folder_path, days, AUTO_EMPTY_UID_BATCH).await;
+    let _ = tokio::time::timeout(IO_TIMEOUT, session.logout()).await;
+    res
+}
+
+async fn delete_expired_in_session<T>(
+    session: &mut async_imap::Session<T>,
+    folder_path: &str,
+    days: u32,
+    batch_size: usize,
+) -> (Vec<u32>, Option<String>)
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + std::fmt::Debug + Send,
+{
+    if days == 0 {
+        return (Vec::new(), None);
+    }
+    let select_res = tokio::time::timeout(IO_TIMEOUT, session.select(folder_path))
         .await
-        .map_err(|e| format!("打开文件夹 {folder_path} 失败: {e}"))?;
-    require_targeted_expunge(&mut session).await?;
+        .map_err(|_| format!("打开文件夹 {folder_path} 超时"))
+        .and_then(|r| r.map_err(|e| format!("打开文件夹 {folder_path} 失败: {e}")));
+    if let Err(e) = select_res {
+        return (Vec::new(), Some(e));
+    }
+    if let Err(e) = require_targeted_expunge(session).await {
+        return (Vec::new(), Some(e));
+    }
     let before = imap_before_date(days);
-    let found = session
-        .uid_search(format!("BEFORE {before}"))
-        .await
-        .map_err(|e| format!("搜索 {folder_path} 中的超期邮件失败: {e}"))?;
+    let found =
+        match tokio::time::timeout(IO_TIMEOUT, session.uid_search(format!("BEFORE {before}")))
+            .await
+            .map_err(|_| format!("搜索 {folder_path} 中的超期邮件超时"))
+            .and_then(|r| r.map_err(|e| format!("搜索 {folder_path} 中的超期邮件失败: {e}")))
+        {
+            Ok(f) => f,
+            Err(e) => return (Vec::new(), Some(e)),
+        };
     let mut uids: Vec<u32> = found.into_iter().collect();
     uids.sort_unstable();
     // 一轮最多清 AUTO_EMPTY_IMAP_LIMIT 封，剩下的留给下一轮：一次账号同步不该因为它
     // 在后台占用连接太久（UID EXPUNGE 会重排整个邮箱的序号）。
     uids.truncate(AUTO_EMPTY_IMAP_LIMIT);
     let mut confirmed: Vec<u32> = Vec::new();
-    for chunk in uids.chunks(AUTO_EMPTY_UID_BATCH) {
-        auto_empty_expunge_uids(&mut session, chunk).await?;
+    for chunk in uids.chunks(batch_size.max(1)) {
+        if let Err(e) = auto_empty_expunge_uids(session, chunk).await {
+            return (confirmed, Some(e));
+        }
         confirmed.extend_from_slice(chunk);
     }
-    let _ = session.logout().await;
-    Ok(confirmed)
+    (confirmed, None)
 }
 
 /// [`delete_expired_in_folder`] 的单批实现：只对 `uids` 里这些 UID 打删除标志并
@@ -2059,14 +2095,20 @@ where
         return Ok(());
     }
     let set = uid_set(uids);
-    session
-        .run_command_and_check_ok(format!("UID STORE {set} +FLAGS.SILENT (\\Deleted)"))
-        .await
-        .map_err(|e| format!("标记超期邮件删除失败: {e}"))?;
-    session
-        .run_command_and_check_ok(format!("UID EXPUNGE {set}"))
-        .await
-        .map_err(|e| format!("清除超期邮件失败: {e}"))
+    tokio::time::timeout(
+        IO_TIMEOUT,
+        session.run_command_and_check_ok(format!("UID STORE {set} +FLAGS.SILENT (\\Deleted)")),
+    )
+    .await
+    .map_err(|_| "标记超期邮件删除超时".to_string())?
+    .map_err(|e| format!("标记超期邮件删除失败: {e}"))?;
+    tokio::time::timeout(
+        IO_TIMEOUT,
+        session.run_command_and_check_ok(format!("UID EXPUNGE {set}")),
+    )
+    .await
+    .map_err(|_| "清除超期邮件超时".to_string())?
+    .map_err(|e| format!("清除超期邮件失败: {e}"))
 }
 
 /// 自动清空单批 UID 的条数上限：一条 `UID STORE` / `UID EXPUNGE` 命令行不会过长。
@@ -3461,24 +3503,350 @@ fn find_closing_raw_tag_end(html: &str, from: usize, close_prefix: &[u8]) -> Opt
     None
 }
 
-fn bytes_contain_http_url(bytes: &[u8]) -> bool {
-    bytes.windows(7).any(|w| w.eq_ignore_ascii_case(b"http://"))
-        || bytes
-            .windows(8)
-            .any(|w| w.eq_ignore_ascii_case(b"https://"))
+fn decode_html_entities_for_attr(raw: &str) -> String {
+    if !raw.contains('&') {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i] == b'&' {
+            if let Some(ch_and_end) = try_decode_html_entity(raw, i) {
+                out.push(ch_and_end.0);
+                i = ch_and_end.1;
+                continue;
+            }
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn try_decode_html_entity(raw: &str, amp_pos: usize) -> Option<(char, usize)> {
+    let rest = &raw[amp_pos + 1..];
+    if let Some(hex_or_dec) = rest.strip_prefix('#') {
+        let (is_hex, digits_str) = if let Some(h) = hex_or_dec
+            .strip_prefix('x')
+            .or_else(|| hex_or_dec.strip_prefix('X'))
+        {
+            (true, h)
+        } else {
+            (false, hex_or_dec)
+        };
+        let mut digit_end = 0usize;
+        for b in digits_str.bytes() {
+            let valid = if is_hex {
+                b.is_ascii_hexdigit()
+            } else {
+                b.is_ascii_digit()
+            };
+            if valid && digit_end < 8 {
+                digit_end += 1;
+            } else {
+                break;
+            }
+        }
+        if digit_end == 0 {
+            return None;
+        }
+        let radix = if is_hex { 16 } else { 10 };
+        let code = u32::from_str_radix(&digits_str[..digit_end], radix).ok()?;
+        let ch = char::from_u32(code).filter(|c| *c != '\0')?;
+        let after_digits = digits_str.as_bytes().get(digit_end).copied() == Some(b';');
+        let consumed = amp_pos + 2 + usize::from(is_hex) + digit_end + usize::from(after_digits);
+        return Some((ch, consumed));
+    }
+    let semi = rest.find(';')?;
+    if semi == 0 || semi > 16 {
+        return None;
+    }
+    let name = &rest[..semi];
+    let ch = match name {
+        "amp" | "AMP" => '&',
+        "lt" | "LT" => '<',
+        "gt" | "GT" => '>',
+        "quot" | "QUOT" => '"',
+        "apos" => '\'',
+        "nbsp" => ' ',
+        "colon" => ':',
+        "sol" => '/',
+        "Tab" => '\t',
+        "NewLine" => '\n',
+        _ => return None,
+    };
+    Some((ch, amp_pos + 1 + semi + 1))
 }
 
 fn is_remote_url_token(url: &str) -> bool {
-    let b = url.trim_start().as_bytes();
+    let cleaned: String = url
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r' | '\x00'..='\x1f' | '\x7f'))
+        .collect();
+    let b = cleaned.trim_start().as_bytes();
     (b.len() >= 7 && b[..7].eq_ignore_ascii_case(b"http://"))
         || (b.len() >= 8 && b[..8].eq_ignore_ascii_case(b"https://"))
         || b.starts_with(b"//")
 }
 
-fn img_attrs_have_remote_url(attrs: &str) -> bool {
+fn srcset_has_remote_url(val: &str) -> bool {
+    val.split(',').any(|part| {
+        part.split_whitespace()
+            .next()
+            .is_some_and(is_remote_url_token)
+    })
+}
+
+fn decode_css_escapes(raw: &str) -> String {
+    if !raw.contains('\\') {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        let rest = &raw[idx + 1..];
+        if rest.is_empty() {
+            break;
+        }
+        let mut hex_len = 0usize;
+        for b in rest.bytes().take(6) {
+            if b.is_ascii_hexdigit() {
+                hex_len += 1;
+            } else {
+                break;
+            }
+        }
+        if hex_len > 0 {
+            if let Ok(code) = u32::from_str_radix(&rest[..hex_len], 16) {
+                if let Some(decoded) = char::from_u32(code).filter(|c| *c != '\0') {
+                    out.push(decoded);
+                    for _ in 0..hex_len {
+                        chars.next();
+                    }
+                    if chars
+                        .peek()
+                        .is_some_and(|(_, next_ch)| next_ch.is_ascii_whitespace())
+                    {
+                        chars.next();
+                    }
+                    continue;
+                }
+            }
+        }
+        if let Some((_, escaped)) = chars.next() {
+            out.push(escaped);
+        }
+    }
+    out
+}
+
+/// 扫描 CSS（`<style>` 内容或 `style` 属性值），跳过 `/* ... */` 注释，
+/// 将引用远程 `http(s)://` / `//` 的 `url(...)` 替换为 `none`，并拦截远程 `@import`。
+fn sanitize_css_remote_urls(css: &str) -> (String, usize) {
+    let mut out = String::with_capacity(css.len());
+    let mut blocked = 0usize;
+    let bytes = css.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    while i < len {
+        // 保留 CSS 注释原文，避免注释内的示例触发误报。
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            let end = css[i + 2..]
+                .find("*/")
+                .map(|rel| i + 2 + rel + 2)
+                .unwrap_or(len);
+            out.push_str(&css[i..end]);
+            i = end;
+            continue;
+        }
+
+        // 拦截 @import url(...) 或 @import "..." 指向远程资源的样式导入。
+        if bytes[i] == b'@'
+            && css[i + 1..].len() >= 6
+            && css[i + 1..i + 7].eq_ignore_ascii_case("import")
+            && bytes
+                .get(i + 7)
+                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'"' || *b == b'\'')
+        {
+            let rule_end = find_css_statement_end(css, i + 7).unwrap_or(len);
+            let stmt_body = &css[i + 7..rule_end];
+            if css_import_has_remote_url(stmt_body) {
+                blocked += 1;
+                i = rule_end;
+                continue;
+            }
+        }
+
+        // 检测 `url(...)`（包含 `u\72 l(...)` 等 CSS 转义形式）。
+        if let Some((fn_end, inner_start, inner_end, call_end)) = match_css_url_call(css, i) {
+            let _ = fn_end;
+            let raw_arg = css[inner_start..inner_end].trim();
+            let unquoted = strip_matching_css_quotes(raw_arg);
+            let decoded_arg = decode_css_escapes(unquoted);
+            if is_remote_url_token(&decoded_arg) {
+                out.push_str("none");
+                blocked += 1;
+            } else {
+                out.push_str(&css[i..call_end]);
+            }
+            i = call_end;
+            continue;
+        }
+
+        let ch = css[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    (out, blocked)
+}
+
+fn find_css_statement_end(css: &str, start: usize) -> Option<usize> {
+    let bytes = css.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = start;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(_) if b == b'\\' && i + 1 < bytes.len() => i += 2,
+            Some(q) if b == q => {
+                quote = None;
+                i += 1;
+            }
+            Some(_) => i += 1,
+            None if b == b'"' || b == b'\'' => {
+                quote = Some(b);
+                i += 1;
+            }
+            None if b == b';' => return Some(i + 1),
+            None if b == b'\n' => return Some(i),
+            None => i += 1,
+        }
+    }
+    None
+}
+
+fn css_import_has_remote_url(body: &str) -> bool {
+    let trimmed = body.trim();
+    if let Some((_, inner_start, inner_end, _)) = match_css_url_call(trimmed, 0) {
+        let arg = strip_matching_css_quotes(trimmed[inner_start..inner_end].trim());
+        return is_remote_url_token(&decode_css_escapes(arg));
+    }
+    if trimmed.starts_with('"') || trimmed.starts_with('\'') {
+        let q = trimmed.as_bytes()[0];
+        if let Some(end) = trimmed[1..].find(q as char) {
+            return is_remote_url_token(&decode_css_escapes(&trimmed[1..1 + end]));
+        }
+    }
+    false
+}
+
+fn strip_matching_css_quotes(s: &str) -> &str {
+    let b = s.as_bytes();
+    if b.len() >= 2
+        && ((b[0] == b'"' && b[b.len() - 1] == b'"') || (b[0] == b'\'' && b[b.len() - 1] == b'\''))
+    {
+        &s[1..s.len() - 1]
+    } else {
+        s
+    }
+}
+
+fn match_css_url_call(css: &str, start: usize) -> Option<(usize, usize, usize, usize)> {
+    let bytes = css.as_bytes();
+    if start > 0
+        && (bytes[start - 1].is_ascii_alphanumeric()
+            || bytes[start - 1] == b'-'
+            || bytes[start - 1] == b'_')
+    {
+        return None;
+    }
+    // 识别 `url`（含 CSS 转义如 `u\72 l`）后接可选空白与 `(`。
+    let mut i = start;
+    let mut ident = String::new();
+    while i < bytes.len() && ident.len() < 8 {
+        let b = bytes[i];
+        if b.is_ascii_alphabetic() {
+            ident.push(b.to_ascii_lowercase() as char);
+            i += 1;
+        } else if b == b'\\' {
+            let mut hex_len = 0usize;
+            for hb in bytes[i + 1..].iter().take(6) {
+                if hb.is_ascii_hexdigit() {
+                    hex_len += 1;
+                } else {
+                    break;
+                }
+            }
+            if hex_len == 0 {
+                return None;
+            }
+            let hex_str = std::str::from_utf8(&bytes[i + 1..i + 1 + hex_len]).ok()?;
+            let code = u32::from_str_radix(hex_str, 16).ok()?;
+            let ch = char::from_u32(code)?;
+            ident.push(ch.to_ascii_lowercase());
+            i += 1 + hex_len;
+            if i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    if ident != "url" {
+        return None;
+    }
+    let fn_end = i;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if bytes.get(i).copied() != Some(b'(') {
+        return None;
+    }
+    let inner_start = i + 1;
+    let mut j = inner_start;
+    let mut quote: Option<u8> = None;
+    while j < bytes.len() {
+        let b = bytes[j];
+        match quote {
+            Some(_) if b == b'\\' && j + 1 < bytes.len() => j += 2,
+            Some(q) if b == q => {
+                quote = None;
+                j += 1;
+            }
+            Some(_) => j += 1,
+            None if b == b'"' || b == b'\'' => {
+                quote = Some(b);
+                j += 1;
+            }
+            None if b == b')' => {
+                return Some((fn_end, inner_start, j, j + 1));
+            }
+            None => j += 1,
+        }
+    }
+    None
+}
+
+struct ParsedAttr<'a> {
+    raw_span: &'a str,
+    name_lower: String,
+    decoded_val: String,
+}
+
+fn parse_tag_attrs(attrs: &str) -> Vec<ParsedAttr<'_>> {
     let bytes = attrs.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
+    let mut out = Vec::new();
 
     while i < len {
         while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
@@ -3487,15 +3855,16 @@ fn img_attrs_have_remote_url(attrs: &str) -> bool {
         if i >= len {
             break;
         }
+        let attr_start = i;
         let name_start = i;
         while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' && bytes[i] != b'/' {
             i += 1;
         }
-        let name = attrs[name_start..i].to_ascii_lowercase();
+        let name_lower = attrs[name_start..i].to_ascii_lowercase();
         while i < len && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
-        let val = if i < len && bytes[i] == b'=' {
+        let raw_val = if i < len && bytes[i] == b'=' {
             i += 1;
             while i < len && bytes[i].is_ascii_whitespace() {
                 i += 1;
@@ -3522,40 +3891,155 @@ fn img_attrs_have_remote_url(attrs: &str) -> bool {
         } else {
             ""
         };
+        out.push(ParsedAttr {
+            raw_span: &attrs[attr_start..i],
+            name_lower,
+            decoded_val: decode_html_entities_for_attr(raw_val),
+        });
+    }
+    out
+}
 
-        match name.as_str() {
-            "src" | "data-src" | "data-original" | "lowsrc" | "dynsrc" => {
-                if is_remote_url_token(val) {
+fn escape_html_attr_double_quoted(val: &str) -> String {
+    let mut out = String::with_capacity(val.len());
+    for ch in val.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn img_attrs_have_remote_url(attrs: &str) -> bool {
+    for attr in parse_tag_attrs(attrs) {
+        match attr.name_lower.as_str() {
+            "src" | "data-src" | "data-original" | "lowsrc" | "dynsrc" | "background" => {
+                if is_remote_url_token(&attr.decoded_val) {
                     return true;
                 }
             }
             "srcset" => {
-                if val.split(',').any(|part| {
-                    part.split_whitespace()
-                        .next()
-                        .is_some_and(is_remote_url_token)
-                }) {
+                if srcset_has_remote_url(&attr.decoded_val) {
                     return true;
                 }
             }
             "style" => {
-                if bytes_contain_http_url(val.as_bytes()) {
+                if sanitize_css_remote_urls(&attr.decoded_val).1 > 0 {
                     return true;
                 }
             }
             _ => {}
         }
     }
-
     false
 }
 
-/// Strip remote `<img>` tags and `<script>` blocks from HTML while preserving
-/// `<head>`, `<style>`, `<table>`, inline styles, and `data:`/`cid:` images
-/// for sandboxed WebView2 thread rendering.
+fn source_attrs_have_remote_url(attrs: &str) -> bool {
+    for attr in parse_tag_attrs(attrs) {
+        match attr.name_lower.as_str() {
+            "src" | "data-src" => {
+                if is_remote_url_token(&attr.decoded_val) {
+                    return true;
+                }
+            }
+            "srcset" => {
+                if srcset_has_remote_url(&attr.decoded_val) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn svg_image_attrs_have_remote_url(attrs: &str) -> bool {
+    for attr in parse_tag_attrs(attrs) {
+        match attr.name_lower.as_str() {
+            "href" | "xlink:href" | "src" | "data-src" => {
+                if is_remote_url_token(&attr.decoded_val) {
+                    return true;
+                }
+            }
+            "style" => {
+                if sanitize_css_remote_urls(&attr.decoded_val).1 > 0 {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn rewrite_tag_remote_css_and_background(
+    raw_tag: &str,
+    trimmed_inner: &str,
+    name_end: usize,
+) -> (String, usize) {
+    let tag_head = &trimmed_inner[..name_end];
+    let attrs_raw = &trimmed_inner[name_end..];
+    let self_closing = attrs_raw.trim_end().ends_with('/');
+    let attrs_slice = if self_closing {
+        attrs_raw.trim_end().strip_suffix('/').unwrap_or(attrs_raw)
+    } else {
+        attrs_raw
+    };
+    let parsed = parse_tag_attrs(attrs_slice);
+    let mut changed = false;
+    let mut blocked = 0usize;
+    let mut kept_attrs: Vec<String> = Vec::with_capacity(parsed.len());
+
+    for attr in parsed {
+        if attr.name_lower == "background" && is_remote_url_token(&attr.decoded_val) {
+            changed = true;
+            blocked += 1;
+            continue;
+        }
+        if attr.name_lower == "style" {
+            let (clean_css, n) = sanitize_css_remote_urls(&attr.decoded_val);
+            if n > 0 {
+                changed = true;
+                blocked += n;
+                kept_attrs.push(format!(
+                    "style=\"{}\"",
+                    escape_html_attr_double_quoted(&clean_css)
+                ));
+                continue;
+            }
+        }
+        kept_attrs.push(attr.raw_span.to_string());
+    }
+
+    if !changed {
+        return (raw_tag.to_string(), 0);
+    }
+    let mut rebuilt = String::with_capacity(raw_tag.len());
+    rebuilt.push('<');
+    rebuilt.push_str(tag_head);
+    for attr in kept_attrs {
+        rebuilt.push(' ');
+        rebuilt.push_str(&attr);
+    }
+    if self_closing {
+        rebuilt.push_str(" /");
+    }
+    rebuilt.push('>');
+    (rebuilt, blocked)
+}
+
+/// Strip remote `<img>`, `<source srcset>`, `<svg><image>`, remote `background` attributes,
+/// remote CSS `url(...)` / `@import` inside `style`/`<style>`, and `<script>` blocks from HTML
+/// while preserving `<head>`, safe `<style>`, `<table>`, safe inline styles, and `data:`/`cid:`
+/// images for sandboxed WebView2 thread rendering.
 pub fn strip_remote_images_for_webview(html: &str) -> (String, usize) {
     let mut out = String::with_capacity(html.len());
     let mut blocked_count = 0usize;
+    let mut dropped_svg_image_depth = 0usize;
     let bytes = html.as_bytes();
     let len = bytes.len();
     let mut pos = 0usize;
@@ -3602,6 +4086,17 @@ pub fn strip_remote_images_for_webview(html: &str) -> (String, usize) {
         let inner = &html[tag_start + 1..tag_end - 1];
         let trimmed = inner.trim_start();
         if trimmed.starts_with('/') {
+            let close_name = trimmed[1..]
+                .trim_start()
+                .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if close_name == "image" && dropped_svg_image_depth > 0 {
+                dropped_svg_image_depth -= 1;
+                pos = tag_end;
+                continue;
+            }
             out.push_str(&html[tag_start..tag_end]);
             pos = tag_end;
             continue;
@@ -3612,6 +4107,7 @@ pub fn strip_remote_images_for_webview(html: &str) -> (String, usize) {
             .unwrap_or(trimmed.len());
         let tag_name = trimmed[..name_end].to_ascii_lowercase();
         let attrs = &trimmed[name_end..];
+        let self_closing = trimmed.trim_end().ends_with('/');
 
         if tag_name == "script" {
             pos = find_closing_raw_tag_end(html, tag_end, b"</script").unwrap_or(len);
@@ -3619,9 +4115,25 @@ pub fn strip_remote_images_for_webview(html: &str) -> (String, usize) {
         }
 
         if tag_name == "style" {
-            let end = find_closing_raw_tag_end(html, tag_end, b"</style").unwrap_or(len);
-            out.push_str(&html[tag_start..end]);
-            pos = end;
+            if let Some(close_end) = find_closing_raw_tag_end(html, tag_end, b"</style") {
+                let close_start = html[tag_end..close_end]
+                    .rfind('<')
+                    .map(|r| tag_end + r)
+                    .unwrap_or(close_end);
+                let css_body = &html[tag_end..close_start];
+                let (clean_css, css_blocked) = sanitize_css_remote_urls(css_body);
+                blocked_count += css_blocked;
+                out.push_str(&html[tag_start..tag_end]);
+                out.push_str(&clean_css);
+                out.push_str(&html[close_start..close_end]);
+                pos = close_end;
+            } else {
+                let (clean_css, css_blocked) = sanitize_css_remote_urls(&html[tag_end..]);
+                blocked_count += css_blocked;
+                out.push_str(&html[tag_start..tag_end]);
+                out.push_str(&clean_css);
+                break;
+            }
             continue;
         }
 
@@ -3631,7 +4143,25 @@ pub fn strip_remote_images_for_webview(html: &str) -> (String, usize) {
             continue;
         }
 
-        out.push_str(&html[tag_start..tag_end]);
+        if tag_name == "source" && source_attrs_have_remote_url(attrs) {
+            blocked_count += 1;
+            pos = tag_end;
+            continue;
+        }
+
+        if tag_name == "image" && svg_image_attrs_have_remote_url(attrs) {
+            blocked_count += 1;
+            if !self_closing {
+                dropped_svg_image_depth += 1;
+            }
+            pos = tag_end;
+            continue;
+        }
+
+        let (rewritten_tag, tag_blocked) =
+            rewrite_tag_remote_css_and_background(&html[tag_start..tag_end], trimmed, name_end);
+        blocked_count += tag_blocked;
+        out.push_str(&rewritten_tag);
         pos = tag_end;
     }
 
@@ -4536,5 +5066,117 @@ mod tests {
         assert_eq!(parts[1].len(), 3, "{date}");
         assert!(!date.starts_with('0'), "{date}");
         assert_eq!(super::uid_set(&[3, 1, 2]), "3,1,2");
+    }
+
+    #[test]
+    fn partial_fetch_header_fields_includes_message_id() {
+        assert!(
+            super::PARTIAL_FETCH_HEADER_FIELDS.contains("MESSAGE-ID"),
+            "{}",
+            super::PARTIAL_FETCH_HEADER_FIELDS
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_expired_in_session_returns_confirmed_uids_on_midway_failure() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (client, server) = tokio::io::duplex(4096);
+        let server_task = tokio::spawn(async move {
+            let mut io = BufReader::new(server);
+            let mut read_cmd = || {
+                // placeholder replaced below
+            };
+            let _ = &mut read_cmd;
+            for step in 0..8 {
+                let mut line = String::new();
+                if io.read_line(&mut line).await.unwrap() == 0 {
+                    break;
+                }
+                let trimmed = line.trim_end();
+                let (tag, cmd) = trimmed.split_once(' ').unwrap();
+                let upper = cmd.to_ascii_uppercase();
+                if upper.starts_with("LOGIN ") {
+                    io.get_mut()
+                        .write_all(format!("{tag} OK logged in\r\n").as_bytes())
+                        .await
+                        .unwrap();
+                } else if upper.starts_with("SELECT ") {
+                    io.get_mut()
+                        .write_all(
+                            format!("* 3 EXISTS\r\n{tag} OK [READ-WRITE] selected\r\n").as_bytes(),
+                        )
+                        .await
+                        .unwrap();
+                } else if upper == "CAPABILITY" {
+                    io.get_mut()
+                        .write_all(
+                            format!("* CAPABILITY IMAP4rev1 UIDPLUS\r\n{tag} OK cap\r\n")
+                                .as_bytes(),
+                        )
+                        .await
+                        .unwrap();
+                } else if upper.starts_with("UID SEARCH ") {
+                    io.get_mut()
+                        .write_all(format!("* SEARCH 11 12 13\r\n{tag} OK search\r\n").as_bytes())
+                        .await
+                        .unwrap();
+                } else if upper.starts_with("UID STORE 11,12")
+                    || upper.starts_with("UID EXPUNGE 11,12")
+                {
+                    io.get_mut()
+                        .write_all(format!("{tag} OK batch1\r\n").as_bytes())
+                        .await
+                        .unwrap();
+                } else if upper.starts_with("UID STORE 13") {
+                    io.get_mut()
+                        .write_all(format!("{tag} NO temporary failure\r\n").as_bytes())
+                        .await
+                        .unwrap();
+                    break;
+                } else {
+                    panic!("unexpected step {step}: {trimmed}");
+                }
+            }
+        });
+
+        let mut session = async_imap::Client::new(client)
+            .login("test", "test")
+            .await
+            .unwrap();
+        let (confirmed, err) = super::delete_expired_in_session(&mut session, "Trash", 7, 2).await;
+        assert_eq!(confirmed, vec![11, 12]);
+        assert!(err.is_some(), "中途失败应同时返回错误信息");
+        drop(session);
+        server_task.await.unwrap();
+    }
+
+    #[test]
+    fn strip_remote_images_blocks_entities_css_background_source_and_svg_image() {
+        let raw = concat!(
+            "<html><head><style>",
+            ".bg { background-image: url(\"https://tracker.example/style.png\"); }",
+            "/* url(https://comment.example/ignored.png) */",
+            ".safe { background-image: url(data:image/png;base64,AAA); }",
+            "</style></head><body>",
+            "<img src=\"&#104;&#116;&#116;&#112;&#115;&#58;//tracker.example/ent.png\">",
+            "<img src=\"ht&#9;tp://tracker.example/tab.png\">",
+            "<div style=\"background-image: url(&#x68;ttps://tracker.example/inline.png); color: red\">hi</div>",
+            "<table background=\"https://tracker.example/tbl.png\"><tr><td background=\"//tracker.example/td.png\">ok</td></tr></table>",
+            "<picture><source srcset=\"https://tracker.example/hi.webp 2x\"><img src=\"cid:logo@example.com\"></picture>",
+            "<svg><image href=\"https://tracker.example/svg.png\" /><image xlink:href=\"data:image/png;base64,BBB\" /></svg>",
+            "</body></html>"
+        );
+        let (stripped, blocked) = super::strip_remote_images_for_webview(raw);
+        assert_eq!(blocked, 8, "stripped: {stripped}");
+        assert!(
+            !stripped.contains("tracker.example"),
+            "stripped: {stripped}"
+        );
+        assert!(stripped.contains("url(data:image/png;base64,AAA)"));
+        assert!(stripped.contains("/* url(https://comment.example/ignored.png) */"));
+        assert!(stripped.contains("color: red"));
+        assert!(stripped.contains("src=\"cid:logo@example.com\""));
+        assert!(stripped.contains("xlink:href=\"data:image/png;base64,BBB\""));
+        assert!(stripped.contains("<td>ok</td>"));
     }
 }
