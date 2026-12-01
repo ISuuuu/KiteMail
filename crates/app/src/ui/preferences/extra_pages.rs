@@ -2759,6 +2759,7 @@ pub(crate) fn render_mcp(
 
     // 审计第 21 项：运行状态回显（监听中 / 已停止 + 活动连接数 + 启动错误）。
     let mcp_status = app_entity.read(cx).mcp.as_ref().map(|srv| srv.status());
+    let mcp_start_error = app_entity.read(cx).mcp_last_error.clone();
     let (status_text, status_ok) = match &mcp_status {
         Some(s) if s.listening => (
             format!("监听中 · 活动连接 {} · {}", s.active_connections, s.path),
@@ -2768,10 +2769,13 @@ pub(crate) fn render_mcp(
             Some(err) => (format!("已停止 · {err}"), false),
             None => ("已停止".to_string(), false),
         },
-        None if prefs.mcp_enabled && !demo_mode => (
-            "已停止 · 启动失败，请更换 MCP 管道路径后重试".to_string(),
-            false,
-        ),
+        None if prefs.mcp_enabled && !demo_mode => match &mcp_start_error {
+            Some(err) => (format!("已停止 · 启动失败：{err}"), false),
+            None => (
+                "已停止 · 启动失败，请更换 MCP 管道路径后重试".to_string(),
+                false,
+            ),
+        },
         None => ("未启用".to_string(), false),
     };
     let mut status_line_text =

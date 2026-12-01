@@ -719,6 +719,8 @@ impl SettingsWindow {
         }
         let account_id = account.id;
         let account_name = account.name.clone();
+        let save_url = account.server_url.clone();
+        let save_user = account.username.clone();
         self.cloud_status.insert(
             account_id,
             (true, SharedString::from("正在保存凭据并测试连接…")),
@@ -727,7 +729,9 @@ impl SettingsWindow {
         cx.spawn(async move |this, cx| {
             let save_res = cx
                 .background_executor()
-                .spawn(async move { secrets::save_cloud_secret(account_id, &password) })
+                .spawn(async move {
+                    secrets::save_cloud_secret_bound(account_id, &save_url, &save_user, &password)
+                })
                 .await;
             let _ = this.update(cx, |this, cx| match save_res {
                 Ok(()) => {
@@ -767,8 +771,12 @@ impl SettingsWindow {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let secret = secrets::load_cloud_secret(account.id)?
-                        .ok_or_else(|| "该云账号尚未配置密码（应用密码）".to_string())?;
+                    let secret = secrets::load_cloud_secret_bound(
+                        account.id,
+                        &account.server_url,
+                        &account.username,
+                    )?
+                    .ok_or_else(|| "该云账号尚未配置密码（应用密码）".to_string())?;
                     kitemail_mail_core::cloud_nextcloud::verify_nextcloud(
                         &account.server_url,
                         &account.username,
@@ -833,9 +841,20 @@ impl SettingsWindow {
                 .background_executor()
                 .spawn(async move {
                     match password {
-                        Some(pwd) => secrets::save_carddav_secret(source.id, &pwd)?,
+                        Some(pwd) => secrets::save_carddav_secret_bound(
+                            source.id,
+                            &source.server_url,
+                            &source.username,
+                            &pwd,
+                        )?,
                         None => {
-                            if secrets::load_carddav_secret(source.id)?.is_none() {
+                            if secrets::load_carddav_secret_bound(
+                                source.id,
+                                &source.server_url,
+                                &source.username,
+                            )?
+                            .is_none()
+                            {
                                 return Err("该通讯录源尚未配置密码（应用密码）".to_string());
                             }
                         }
@@ -889,7 +908,12 @@ impl SettingsWindow {
                 .background_executor()
                 .spawn(async move {
                     if let Some(pwd) = fill_password {
-                        secrets::save_carddav_secret(source.id, &pwd)?;
+                        secrets::save_carddav_secret_bound(
+                            source.id,
+                            &source.server_url,
+                            &source.username,
+                            &pwd,
+                        )?;
                     }
                     let data_dir = config::data_dir();
                     kitemail_mail_core::carddav::sync_source_in_data_dir(&source, &data_dir)

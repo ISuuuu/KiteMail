@@ -8136,6 +8136,7 @@ impl HylkiApp {
             return;
         };
         let Some(account) = self.ready_cloud_account() else {
+            cx.notify();
             return;
         };
         let generation = self.compose_session_generation;
@@ -8168,21 +8169,25 @@ impl HylkiApp {
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    let uploaded = secrets::load_cloud_secret(account.id)
-                        .and_then(|secret| {
-                            secret.ok_or_else(|| {
-                                "云账号尚未配置密码（应用密码），请到设置中补填".to_string()
-                            })
+                    let uploaded = secrets::load_cloud_secret_bound(
+                        account.id,
+                        &account.server_url,
+                        &account.username,
+                    )
+                    .and_then(|secret| {
+                        secret.ok_or_else(|| {
+                            "云账号尚未配置密码（应用密码），请到设置中补填".to_string()
                         })
-                        .and_then(|secret| {
-                            cloud_nextcloud::upload_and_share(
-                                &account.server_url,
-                                &account.username,
-                                &account.bucket_or_path,
-                                &secret,
-                                std::path::Path::new(&path),
-                            )
-                        });
+                    })
+                    .and_then(|secret| {
+                        cloud_nextcloud::upload_and_share(
+                            &account.server_url,
+                            &account.username,
+                            &account.bucket_or_path,
+                            &secret,
+                            std::path::Path::new(&path),
+                        )
+                    });
                     (path, uploaded)
                 })
                 .await;
