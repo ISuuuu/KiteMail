@@ -98,6 +98,9 @@ pub fn detect(parsed: &mail_parser::Message) -> Option<Invite> {
 
 /// Parse an iCalendar document into an [`Invite`].
 pub fn parse(ics: &str) -> Option<Invite> {
+    if ics.len() > MAX_ICS {
+        return None;
+    }
     let lines = unfold(ics);
     let mut method = String::new();
     let mut zones: Vec<TimeZoneSpec> = Vec::new();
@@ -176,7 +179,7 @@ pub fn parse(ics: &str) -> Option<Invite> {
         .end
         .as_ref()
         .and_then(|e| e.resolve(&zones))
-        .or_else(|| Some(start? + props.duration?))
+        .or_else(|| start?.checked_add(props.duration?))
         .or(start);
 
     Some(Invite {
@@ -197,11 +200,17 @@ pub fn parse(ics: &str) -> Option<Invite> {
     })
 }
 
+fn strip_ics_controls(text: &str) -> String {
+    text.chars()
+        .filter(|c| !matches!(c, '\r' | '\n') && !c.is_control())
+        .collect()
+}
+
 /// Build an RFC 5546 `METHOD:REPLY` iCalendar payload for the user's answer.
 pub fn reply_ics(invite: &Invite, name: &str, email: &str, status: &str) -> String {
     let mut out = String::new();
     let mut line = |text: String| {
-        out.push_str(&fold(&text));
+        out.push_str(&fold(&strip_ics_controls(&text)));
         out.push_str("\r\n");
     };
     line("BEGIN:VCALENDAR".into());
@@ -213,16 +222,28 @@ pub fn reply_ics(invite: &Invite, name: &str, email: &str, status: &str) -> Stri
     line(format!("SEQUENCE:{}", invite.sequence));
     line(format!("DTSTAMP:{}", Utc::now().format("%Y%m%dT%H%M%SZ")));
     if !invite.recurrence_id.is_empty() {
-        line(format!("RECURRENCE-ID:{}", invite.recurrence_id));
+        line(format!(
+            "RECURRENCE-ID:{}",
+            strip_ics_controls(&invite.recurrence_id)
+        ));
     }
     if !invite.summary.is_empty() {
         line(format!("SUMMARY:{}", escape_ics(&invite.summary)));
     }
     if let Some(o) = &invite.organizer {
-        line(format!("ORGANIZER{}:mailto:{}", cn(&o.name), o.email));
+        line(format!(
+            "ORGANIZER{}:mailto:{}",
+            cn(&o.name),
+            strip_ics_controls(&o.email)
+        ));
     }
+    let clean_status: String = strip_ics_controls(status)
+        .chars()
+        .filter(|c| !matches!(c, ':' | ';'))
+        .collect();
+    let clean_email = strip_ics_controls(email);
     line(format!(
-        "ATTENDEE{}PARTSTAT={status}:mailto:{email}",
+        "ATTENDEE{}PARTSTAT={clean_status}:mailto:{clean_email}",
         match cn(name).as_str() {
             "" => ";".to_string(),
             c => format!("{c};"),
@@ -234,7 +255,8 @@ pub fn reply_ics(invite: &Invite, name: &str, email: &str, status: &str) -> Stri
 }
 
 fn cn(name: &str) -> String {
-    let name = name.trim();
+    let clean = strip_ics_controls(name);
+    let name = clean.trim();
     if name.is_empty() {
         return String::new();
     }
@@ -560,9 +582,10 @@ fn duration_seconds(text: &str) -> Option<i64> {
             ('S', true) => 1,
             _ => return None,
         };
-        total += n * unit;
+        let delta = n.checked_mul(unit)?;
+        total = total.checked_add(delta)?;
     }
-    Some(sign * total)
+    sign.checked_mul(total)
 }
 
 #[derive(Debug, Default)]
@@ -602,19 +625,21 @@ impl Observance {
                         "BYMONTHDAY" => self.day = v.trim().parse().unwrap_or(self.day),
                         "BYDAY" => {
                             let v = v.trim().to_ascii_uppercase();
-                            let (num, day) = v.split_at(v.len().saturating_sub(2));
-                            self.ordinal = num.parse().unwrap_or(1);
-                            self.weekday = match day {
-                                "SU" => 7,
-                                "MO" => 1,
-                                "TU" => 2,
-                                "WE" => 3,
-                                "TH" => 4,
-                                "FR" => 5,
-                                "SA" => 6,
-                                _ => 0,
-                            };
-                            self.day = 0;
+                            if v.is_ascii() && v.len() >= 2 {
+                                let (num, day) = v.split_at(v.len() - 2);
+                                self.ordinal = num.parse().unwrap_or(1);
+                                self.weekday = match day {
+                                    "SU" => 7,
+                                    "MO" => 1,
+                                    "TU" => 2,
+                                    "WE" => 3,
+                                    "TH" => 4,
+                                    "FR" => 5,
+                                    "SA" => 6,
+                                    _ => 0,
+                                };
+                                self.day = 0;
+                            }
                         }
                         _ => {}
                     }
@@ -742,5 +767,34 @@ mod tests {
         assert!(reply.contains("METHOD:REPLY"));
         assert!(reply.contains("PARTSTAT=ACCEPTED:mailto:bob@example.com"));
         assert!(reply.contains("SEQUENCE:2"));
+    }
+
+    #[test]
+    fn guards_against_non_ascii_byday_overflow_crlf_and_oversized_ics() {
+        // 非 ASCII VTIMEZONE RRULE:BYDAY 不应 Panic。
+        let non_ascii_tz = "BEGIN:VCALENDAR\r\nBEGIN:VTIMEZONE\r\nTZID:Custom\r\nBEGIN:STANDARD\r\nRRULE:BYDAY=1周\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID:1\r\nDTSTART:20261102T080000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        assert!(parse(non_ascii_tz).is_some());
+
+        // DURATION 溢出返回 None 而非 Panic。
+        assert_eq!(duration_seconds("P999999999999999999W"), None);
+
+        // 超出 MAX_ICS 直接拒绝。
+        let huge = format!(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:{}\r\nEND:VEVENT\r\nEND:VCALENDAR",
+            "A".repeat(MAX_ICS + 64)
+        );
+        assert!(parse(&huge).is_none());
+
+        // reply_ics 过滤 CR/LF 防注入。
+        let inv = parse("BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u1\r\nRECURRENCE-ID:20261102\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n").unwrap();
+        let reply = reply_ics(
+            &inv,
+            "Bob\r\nATTENDEE:evil",
+            "bob@example.com\r\nX-Inject: 1",
+            "ACCEPTED\r\nMETHOD:CANCEL",
+        );
+        assert!(!reply.contains("\nATTENDEE:evil"), "{reply}");
+        assert!(!reply.contains("\nX-Inject:"), "{reply}");
+        assert!(!reply.contains("METHOD:CANCEL"), "{reply}");
     }
 }

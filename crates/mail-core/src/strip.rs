@@ -58,13 +58,21 @@ fn base64_lines(bytes: &[u8], eol: &str) -> String {
     out
 }
 
+fn strip_header_controls(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| !matches!(c, '\r' | '\n') && !c.is_control())
+        .collect()
+}
+
 /// A quoted header parameter, or RFC 2047 encoded-word when non-ASCII.
 fn header_param(value: &str) -> String {
-    if value.is_ascii() {
-        let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+    let clean = strip_header_controls(value);
+    if clean.is_ascii() {
+        let escaped = clean.replace('\\', "\\\\").replace('"', "\\\"");
         format!("\"{escaped}\"")
     } else {
-        let b64 = base64::engine::general_purpose::STANDARD.encode(value.as_bytes());
+        let b64 = base64::engine::general_purpose::STANDARD.encode(clean.as_bytes());
         format!("\"=?UTF-8?B?{b64}?=\"")
     }
 }
@@ -72,6 +80,7 @@ fn header_param(value: &str) -> String {
 /// Build the `text/x-moz-deleted` placeholder MIME part.
 fn placeholder(name: &str, original_headers: &[u8], date: &str, eol: &str) -> Vec<u8> {
     let label = header_param(&format!("Deleted: {name}"));
+    let safe_date = strip_header_controls(date).replace('"', "");
     let note =
         "You deleted an attachment from this message. The original MIME headers for the attachment were:";
     let mut body = note.as_bytes().to_vec();
@@ -99,7 +108,7 @@ fn placeholder(name: &str, original_headers: &[u8], date: &str, eol: &str) -> Ve
     });
     push_line(&format!("Content-Disposition: inline; filename={label}"));
     push_line(&format!(
-        "X-Mozilla-Altered: AttachmentDeleted; date=\"{date}\""
+        "X-Mozilla-Altered: AttachmentDeleted; date=\"{safe_date}\""
     ));
     push_line("");
     if ascii {
@@ -174,10 +183,13 @@ pub fn without_attachment(
         "\n"
     };
 
-    let mut out = Vec::with_capacity(raw.len().saturating_sub(end - start) + 512);
-    out.extend_from_slice(&raw[..start]);
+    let before = raw.get(..start).ok_or(StripError::NotFound)?;
+    let after = raw.get(end..).ok_or(StripError::NotFound)?;
+    let removed_len = end.saturating_sub(start);
+    let mut out = Vec::with_capacity(raw.len().saturating_sub(removed_len) + 512);
+    out.extend_from_slice(before);
     out.extend_from_slice(&placeholder(name, headers, date, eol));
-    out.extend_from_slice(&raw[end..]);
+    out.extend_from_slice(after);
     Ok(out)
 }
 
@@ -228,5 +240,14 @@ mod tests {
         let err =
             without_attachment(raw.as_bytes(), "doc.pdf", 4, "2026-11-22T00:00:00Z").unwrap_err();
         assert_eq!(err, StripError::Protected);
+    }
+
+    #[test]
+    fn header_param_strips_crlf_and_control_chars() {
+        let p = header_param("evil.pdf\"\r\nBcc: attacker@evil.com");
+        assert!(!p.contains('\r') && !p.contains('\n'), "{p}");
+        let p_utf8 = header_param("附件\r\nX-Injected: 1.pdf");
+        assert!(!p_utf8.contains('\r') && !p_utf8.contains('\n'), "{p_utf8}");
+        assert!(p_utf8.starts_with("\"=?UTF-8?B?"), "{p_utf8}");
     }
 }

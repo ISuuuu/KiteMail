@@ -3205,16 +3205,25 @@ pub fn sanitize_html_for_display_with_options(
         if ch == '>' && in_tag {
             in_tag = false;
             let trimmed = tag_buf.trim();
-            let lower = trimmed.to_ascii_lowercase();
-            let tag_name = lower
-                .trim_start_matches('/')
-                .split(|c: char| c.is_whitespace() || c == '/')
-                .next()
-                .unwrap_or("");
-            let is_closing = lower.starts_with('/');
+            let is_closing = trimmed.starts_with('/');
+            let after_slash = if is_closing {
+                trimmed[1..].trim_start()
+            } else {
+                trimmed
+            };
+            let name_end = after_slash
+                .find(|c: char| c.is_ascii_whitespace() || c == '/')
+                .unwrap_or(after_slash.len());
+            let tag_name_owned = after_slash[..name_end].to_ascii_lowercase();
+            let tag_name = tag_name_owned.as_str();
+            let attrs = if is_closing {
+                ""
+            } else {
+                &after_slash[name_end..]
+            };
             let self_closing = trimmed.ends_with('/') || is_void_html_tag(tag_name);
 
-            if lower.starts_with("!--") {
+            if trimmed.starts_with("!--") {
                 continue;
             }
             if let Some(active) = skip_block {
@@ -3306,13 +3315,30 @@ pub fn sanitize_html_for_display_with_options(
                 }
                 continue;
             }
-            if !is_closing
-                && tag_name == "img"
-                && block_remote_images
-                && (lower.contains("http://") || lower.contains("https://"))
-            {
-                blocked_images += 1;
+            if tag_name == "link" {
+                if !is_closing && block_remote_images && link_attrs_have_remote_url(attrs) {
+                    blocked_images += 1;
+                }
                 continue;
+            }
+            if !is_closing && block_remote_images {
+                if tag_name == "img" && img_attrs_have_remote_url(attrs) {
+                    blocked_images += 1;
+                    continue;
+                }
+                if tag_name == "source" && source_attrs_have_remote_url(attrs) {
+                    blocked_images += 1;
+                    continue;
+                }
+                if tag_name == "input" && input_image_attrs_have_remote_url(attrs) {
+                    blocked_images += 1;
+                    continue;
+                }
+                if matches!(tag_name, "image" | "feimage") && svg_image_attrs_have_remote_url(attrs)
+                {
+                    blocked_images += 1;
+                    continue;
+                }
             }
             out.push('<');
             if clean_links && !is_closing && tag_name == "a" {
@@ -3727,7 +3753,7 @@ fn try_decode_html_entity(raw: &str, amp_pos: usize) -> Option<(char, usize)> {
             } else {
                 b.is_ascii_digit()
             };
-            if valid && digit_end < 8 {
+            if valid {
                 digit_end += 1;
             } else {
                 break;
@@ -3736,8 +3762,13 @@ fn try_decode_html_entity(raw: &str, amp_pos: usize) -> Option<(char, usize)> {
         if digit_end == 0 {
             return None;
         }
+        let trimmed_digits = digits_str[..digit_end].trim_start_matches('0');
         let radix = if is_hex { 16 } else { 10 };
-        let code = u32::from_str_radix(&digits_str[..digit_end], radix).ok()?;
+        let code = if trimmed_digits.is_empty() || trimmed_digits.len() > 8 {
+            return None;
+        } else {
+            u32::from_str_radix(trimmed_digits, radix).ok()?
+        };
         let ch = char::from_u32(code).filter(|c| *c != '\0')?;
         let after_digits = digits_str.as_bytes().get(digit_end).copied() == Some(b';');
         let consumed = amp_pos + 2 + usize::from(is_hex) + digit_end + usize::from(after_digits);
@@ -3748,17 +3779,17 @@ fn try_decode_html_entity(raw: &str, amp_pos: usize) -> Option<(char, usize)> {
         return None;
     }
     let name = &rest[..semi];
-    let ch = match name {
-        "amp" | "AMP" => '&',
-        "lt" | "LT" => '<',
-        "gt" | "GT" => '>',
-        "quot" | "QUOT" => '"',
+    let ch = match name.to_ascii_lowercase().as_str() {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
         "apos" => '\'',
         "nbsp" => ' ',
         "colon" => ':',
         "sol" => '/',
-        "Tab" => '\t',
-        "NewLine" => '\n',
+        "tab" => '\t',
+        "newline" => '\n',
         _ => return None,
     };
     Some((ch, amp_pos + 1 + semi + 1))
@@ -3851,37 +3882,53 @@ fn sanitize_css_remote_urls(css: &str) -> (String, usize) {
             continue;
         }
 
-        // 拦截 @import url(...) 或 @import "..." 指向远程资源的样式导入。
-        if bytes[i] == b'@'
-            && css[i + 1..].len() >= 6
-            && css[i + 1..i + 7].eq_ignore_ascii_case("import")
-            && bytes
-                .get(i + 7)
-                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'"' || *b == b'\'')
-        {
-            let rule_end = find_css_statement_end(css, i + 7).unwrap_or(len);
-            let stmt_body = &css[i + 7..rule_end];
-            if css_import_has_remote_url(stmt_body) {
-                blocked += 1;
-                i = rule_end;
-                continue;
+        // 拦截 @import url(...) 或 @import "..."（含 @\import / @\69mport 等 CSS 转义形式）。
+        if bytes[i] == b'@' {
+            if let Some((kw, after_kw)) = read_css_ident(css, i + 1) {
+                if kw == "import"
+                    && bytes.get(after_kw).is_some_and(|b| {
+                        b.is_ascii_whitespace() || *b == b'"' || *b == b'\'' || *b == b'/'
+                    })
+                {
+                    let rule_end = find_css_statement_end(css, after_kw).unwrap_or(len);
+                    let stmt_body = &css[after_kw..rule_end];
+                    if css_import_has_remote_url(stmt_body) {
+                        blocked += 1;
+                        i = rule_end;
+                        continue;
+                    }
+                }
             }
         }
 
-        // 检测 `url(...)`（包含 `u\72 l(...)` 等 CSS 转义形式）。
-        if let Some((fn_end, inner_start, inner_end, call_end)) = match_css_url_call(css, i) {
-            let _ = fn_end;
-            let raw_arg = css[inner_start..inner_end].trim();
-            let unquoted = strip_matching_css_quotes(raw_arg);
-            let decoded_arg = decode_css_escapes(unquoted);
-            if is_remote_url_token(&decoded_arg) {
-                out.push_str("none");
-                blocked += 1;
-            } else {
-                out.push_str(&css[i..call_end]);
+        // 检测 `image-set(...)` / `-webkit-image-set(...)`（含裸字符串与 CSS 转义形式）。
+        if let Some((fn_name, inner_start, inner_end, call_end)) = match_css_func_call(css, i) {
+            if fn_name == "url" {
+                let raw_arg = css[inner_start..inner_end].trim();
+                let unquoted = strip_matching_css_quotes(raw_arg);
+                let decoded_arg = decode_css_escapes(unquoted);
+                if is_remote_url_token(&decoded_arg) {
+                    out.push_str("none");
+                    blocked += 1;
+                } else {
+                    out.push_str(&css[i..call_end]);
+                }
+                i = call_end;
+                continue;
             }
-            i = call_end;
-            continue;
+            if fn_name == "image-set" || fn_name == "-webkit-image-set" {
+                let inner = &css[inner_start..inner_end];
+                let (clean_inner, inner_blocked) = sanitize_css_remote_urls(inner);
+                let has_remote_str = image_set_has_remote_string(&clean_inner);
+                if inner_blocked > 0 || has_remote_str {
+                    out.push_str("none");
+                    blocked += if inner_blocked > 0 { inner_blocked } else { 1 };
+                } else {
+                    out.push_str(&css[i..call_end]);
+                }
+                i = call_end;
+                continue;
+            }
         }
 
         let ch = css[i..].chars().next().unwrap();
@@ -3905,6 +3952,12 @@ fn find_css_statement_end(css: &str, start: usize) -> Option<usize> {
                 i += 1;
             }
             Some(_) => i += 1,
+            None if i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'*' => {
+                i = css[i + 2..]
+                    .find("*/")
+                    .map(|rel| i + 2 + rel + 2)
+                    .unwrap_or(bytes.len());
+            }
             None if b == b'"' || b == b'\'' => {
                 quote = Some(b);
                 i += 1;
@@ -3917,17 +3970,71 @@ fn find_css_statement_end(css: &str, start: usize) -> Option<usize> {
     None
 }
 
+fn skip_leading_css_ws_and_comments(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if let Some(after) = s.strip_prefix("/*") {
+            if let Some(end) = after.find("*/") {
+                s = &after[end + 2..];
+                continue;
+            }
+            return "";
+        }
+        return s;
+    }
+}
+
 fn css_import_has_remote_url(body: &str) -> bool {
-    let trimmed = body.trim();
+    let trimmed = skip_leading_css_ws_and_comments(body);
     if let Some((_, inner_start, inner_end, _)) = match_css_url_call(trimmed, 0) {
         let arg = strip_matching_css_quotes(trimmed[inner_start..inner_end].trim());
         return is_remote_url_token(&decode_css_escapes(arg));
     }
     if trimmed.starts_with('"') || trimmed.starts_with('\'') {
         let q = trimmed.as_bytes()[0];
-        if let Some(end) = trimmed[1..].find(q as char) {
-            return is_remote_url_token(&decode_css_escapes(&trimmed[1..1 + end]));
+        let mut i = 1usize;
+        let bytes = trimmed.as_bytes();
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == q {
+                return is_remote_url_token(&decode_css_escapes(&trimmed[1..i]));
+            }
+            i += 1;
         }
+    }
+    false
+}
+
+fn image_set_has_remote_string(inner: &str) -> bool {
+    let bytes = inner.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' || b == b'\'' {
+            let before = inner[..i].trim_end();
+            let in_type = before.to_ascii_lowercase().ends_with("type(");
+            let mut j = i + 1;
+            while j < bytes.len() {
+                if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                    j += 2;
+                    continue;
+                }
+                if bytes[j] == b {
+                    break;
+                }
+                j += 1;
+            }
+            let lit = &inner[i + 1..j.min(bytes.len())];
+            if !in_type && is_remote_url_token(&decode_css_escapes(lit)) {
+                return true;
+            }
+            i = (j + 1).min(bytes.len());
+            continue;
+        }
+        i += 1;
     }
     false
 }
@@ -3943,7 +4050,54 @@ fn strip_matching_css_quotes(s: &str) -> &str {
     }
 }
 
-fn match_css_url_call(css: &str, start: usize) -> Option<(usize, usize, usize, usize)> {
+fn read_css_ident(css: &str, start: usize) -> Option<(String, usize)> {
+    let bytes = css.as_bytes();
+    let mut i = start;
+    let mut ident = String::new();
+    while i < bytes.len() && ident.len() < 24 {
+        let b = bytes[i];
+        if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
+            ident.push(b.to_ascii_lowercase() as char);
+            i += 1;
+        } else if b == b'\\' {
+            let rest = &css[i + 1..];
+            if rest.is_empty() || rest.starts_with('\n') || rest.starts_with('\r') {
+                return None;
+            }
+            let mut hex_len = 0usize;
+            for hb in rest.bytes().take(6) {
+                if hb.is_ascii_hexdigit() {
+                    hex_len += 1;
+                } else {
+                    break;
+                }
+            }
+            if hex_len > 0 {
+                let hex_str = &rest[..hex_len];
+                let code = u32::from_str_radix(hex_str, 16).ok()?;
+                let ch = char::from_u32(code).filter(|c| *c != '\0')?;
+                ident.push(ch.to_ascii_lowercase());
+                i += 1 + hex_len;
+                if i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+            } else {
+                let ch = rest.chars().next()?;
+                ident.push(ch.to_ascii_lowercase());
+                i += 1 + ch.len_utf8();
+            }
+        } else {
+            break;
+        }
+    }
+    if ident.is_empty() {
+        None
+    } else {
+        Some((ident, i))
+    }
+}
+
+fn match_css_func_call(css: &str, start: usize) -> Option<(String, usize, usize, usize)> {
     let bytes = css.as_bytes();
     if start > 0
         && (bytes[start - 1].is_ascii_alphanumeric()
@@ -3952,42 +4106,10 @@ fn match_css_url_call(css: &str, start: usize) -> Option<(usize, usize, usize, u
     {
         return None;
     }
-    // 识别 `url`（含 CSS 转义如 `u\72 l`）后接可选空白与 `(`。
-    let mut i = start;
-    let mut ident = String::new();
-    while i < bytes.len() && ident.len() < 8 {
-        let b = bytes[i];
-        if b.is_ascii_alphabetic() {
-            ident.push(b.to_ascii_lowercase() as char);
-            i += 1;
-        } else if b == b'\\' {
-            let mut hex_len = 0usize;
-            for hb in bytes[i + 1..].iter().take(6) {
-                if hb.is_ascii_hexdigit() {
-                    hex_len += 1;
-                } else {
-                    break;
-                }
-            }
-            if hex_len == 0 {
-                return None;
-            }
-            let hex_str = std::str::from_utf8(&bytes[i + 1..i + 1 + hex_len]).ok()?;
-            let code = u32::from_str_radix(hex_str, 16).ok()?;
-            let ch = char::from_u32(code)?;
-            ident.push(ch.to_ascii_lowercase());
-            i += 1 + hex_len;
-            if i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-        } else {
-            break;
-        }
-    }
-    if ident != "url" {
+    let (ident, mut i) = read_css_ident(css, start)?;
+    if !matches!(ident.as_str(), "url" | "image-set" | "-webkit-image-set") {
         return None;
     }
-    let fn_end = i;
     while i < bytes.len() && bytes[i].is_ascii_whitespace() {
         i += 1;
     }
@@ -3997,6 +4119,7 @@ fn match_css_url_call(css: &str, start: usize) -> Option<(usize, usize, usize, u
     let inner_start = i + 1;
     let mut j = inner_start;
     let mut quote: Option<u8> = None;
+    let mut depth = 1usize;
     while j < bytes.len() {
         let b = bytes[j];
         match quote {
@@ -4010,13 +4133,35 @@ fn match_css_url_call(css: &str, start: usize) -> Option<(usize, usize, usize, u
                 quote = Some(b);
                 j += 1;
             }
+            None if b == b'(' => {
+                depth += 1;
+                j += 1;
+            }
             None if b == b')' => {
-                return Some((fn_end, inner_start, j, j + 1));
+                depth -= 1;
+                if depth == 0 {
+                    return Some((ident, inner_start, j, j + 1));
+                }
+                j += 1;
             }
             None => j += 1,
         }
     }
     None
+}
+
+fn match_css_url_call(css: &str, start: usize) -> Option<(usize, usize, usize, usize)> {
+    let (ident, inner_start, inner_end, call_end) = match_css_func_call(css, start)?;
+    if ident == "url" {
+        Some((
+            inner_start.saturating_sub(1),
+            inner_start,
+            inner_end,
+            call_end,
+        ))
+    } else {
+        None
+    }
 }
 
 struct ParsedAttr<'a> {
@@ -4140,6 +4285,41 @@ fn source_attrs_have_remote_url(attrs: &str) -> bool {
     false
 }
 
+fn link_attrs_have_remote_url(attrs: &str) -> bool {
+    for attr in parse_tag_attrs(attrs) {
+        match attr.name_lower.as_str() {
+            "href" => {
+                if is_remote_url_token(&attr.decoded_val) {
+                    return true;
+                }
+            }
+            "imagesrcset" => {
+                if srcset_has_remote_url(&attr.decoded_val) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn input_image_attrs_have_remote_url(attrs: &str) -> bool {
+    let parsed = parse_tag_attrs(attrs);
+    let is_image_type = parsed.iter().any(|attr| {
+        attr.name_lower == "type" && attr.decoded_val.trim().eq_ignore_ascii_case("image")
+    });
+    if !is_image_type {
+        return false;
+    }
+    parsed.iter().any(|attr| {
+        matches!(
+            attr.name_lower.as_str(),
+            "src" | "data-src" | "data-original" | "lowsrc"
+        ) && is_remote_url_token(&attr.decoded_val)
+    })
+}
+
 fn svg_image_attrs_have_remote_url(attrs: &str) -> bool {
     for attr in parse_tag_attrs(attrs) {
         match attr.name_lower.as_str() {
@@ -4177,8 +4357,17 @@ fn rewrite_tag_remote_css_and_background(
     let mut blocked = 0usize;
     let mut kept_attrs: Vec<String> = Vec::with_capacity(parsed.len());
 
+    let is_video = tag_head.eq_ignore_ascii_case("video");
     for attr in parsed {
         if attr.name_lower == "background" && is_remote_url_token(&attr.decoded_val) {
+            changed = true;
+            blocked += 1;
+            continue;
+        }
+        if is_video
+            && matches!(attr.name_lower.as_str(), "poster" | "src" | "data-src")
+            && is_remote_url_token(&attr.decoded_val)
+        {
             changed = true;
             blocked += 1;
             continue;
@@ -4275,8 +4464,12 @@ pub fn strip_remote_images_for_webview(html: &str) -> (String, usize) {
                 .next()
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            if close_name == "image" && dropped_svg_image_depth > 0 {
+            if matches!(close_name.as_str(), "image" | "feimage") && dropped_svg_image_depth > 0 {
                 dropped_svg_image_depth -= 1;
+                pos = tag_end;
+                continue;
+            }
+            if close_name == "link" {
                 pos = tag_end;
                 continue;
             }
@@ -4320,7 +4513,21 @@ pub fn strip_remote_images_for_webview(html: &str) -> (String, usize) {
             continue;
         }
 
+        if tag_name == "link" {
+            if link_attrs_have_remote_url(attrs) {
+                blocked_count += 1;
+            }
+            pos = tag_end;
+            continue;
+        }
+
         if tag_name == "img" && img_attrs_have_remote_url(attrs) {
+            blocked_count += 1;
+            pos = tag_end;
+            continue;
+        }
+
+        if tag_name == "input" && input_image_attrs_have_remote_url(attrs) {
             blocked_count += 1;
             pos = tag_end;
             continue;
@@ -4332,7 +4539,9 @@ pub fn strip_remote_images_for_webview(html: &str) -> (String, usize) {
             continue;
         }
 
-        if tag_name == "image" && svg_image_attrs_have_remote_url(attrs) {
+        if matches!(tag_name.as_str(), "image" | "feimage")
+            && svg_image_attrs_have_remote_url(attrs)
+        {
             blocked_count += 1;
             if !self_closing {
                 dropped_svg_image_depth += 1;
@@ -5391,6 +5600,51 @@ mod tests {
         assert!(stripped.contains("src=\"cid:logo@example.com\""));
         assert!(stripped.contains("xlink:href=\"data:image/png;base64,BBB\""));
         assert!(stripped.contains("<td>ok</td>"));
+    }
+
+    #[test]
+    fn strip_remote_images_and_display_sanitizer_block_css_escapes_links_inputs_video_feimage_and_entities(
+    ) {
+        let raw = concat!(
+            "<html><head>",
+            "<link rel=\"dns-prefetch\" href=\"//dns.tracker.example\">",
+            "<style>",
+            "@\\import \"https://css.tracker.example/a.css\";",
+            ".a { background: u\\rl(https://css.tracker.example/b.png); }",
+            ".b { background-image: image-set(\"https://css.tracker.example/c.png\" 1x); }",
+            ".c { background-image: image-set(\"data:image/png;base64,AAA\" 1x); }",
+            "</style></head><body>",
+            "<input type=\"image\" src=\"https://form.tracker.example/btn.png\">",
+            "<video poster=\"https://vid.tracker.example/p.jpg\"><source src=\"https://vid.tracker.example/v.mp4\">Video</video>",
+            "<svg><feImage href=\"https://svg.tracker.example/f.png\" /></svg>",
+            "</body></html>"
+        );
+        let (stripped, blocked) = super::strip_remote_images_for_webview(raw);
+        assert_eq!(blocked, 8, "stripped: {stripped}");
+        assert!(!stripped.contains("tracker.example"), "{stripped}");
+        assert!(!stripped.contains("<link"), "{stripped}");
+        assert!(!stripped.contains("poster="), "{stripped}");
+        assert!(!stripped.contains("feImage"), "{stripped}");
+        assert!(
+            stripped.contains("image-set(\"data:image/png;base64,AAA\" 1x)"),
+            "{stripped}"
+        );
+        assert!(stripped.contains("Video</video>"), "{stripped}");
+
+        let display_raw = concat!(
+            "<link rel=\"dns-prefetch\" href=\"//dns.tracker.example\">",
+            "<img src=\"//proto.tracker.example/p.png\">",
+            "<img src=\"&#0000000000104;ttps://ent.tracker.example/e.png\">",
+            "<img src=\"data:image/png;base64,BBB\">",
+            "<p>Body</p>"
+        );
+        let (clean, disp_blocked) =
+            super::sanitize_html_for_display_with_options(display_raw, true, false);
+        assert_eq!(disp_blocked, 3, "clean: {clean}");
+        assert!(!clean.contains("tracker.example"), "{clean}");
+        assert!(!clean.contains("<link"), "{clean}");
+        assert!(clean.contains("data:image/png;base64,BBB"), "{clean}");
+        assert!(clean.contains("<p>Body</p>"), "{clean}");
     }
 
     #[test]

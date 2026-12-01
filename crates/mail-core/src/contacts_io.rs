@@ -81,50 +81,59 @@ pub fn parse_vcards(text: &str) -> Vec<UserContact> {
             value.to_string()
         };
         match base_prop.as_str() {
-            "FN" => display_name = value.trim().to_string(),
+            "FN" => display_name = unescape_vcard_value(&value).trim().to_string(),
             "N" => {
                 // N:姓;名;中间名;前缀;后缀 —— 常用姓 + 名拼接。
-                let parts: Vec<String> = value
-                    .split(';')
+                let parts: Vec<String> = split_unescaped_vcard(&value, ';')
+                    .into_iter()
                     .map(|p| p.trim().to_string())
                     .filter(|p| !p.is_empty())
                     .collect();
                 names = parts;
             }
             "EMAIL" => {
-                let email = value.trim().to_string();
+                let email = unescape_vcard_value(&value).trim().to_string();
                 if !email.is_empty() {
                     emails.push(email);
                 }
             }
             "NOTE" => {
-                if !value.trim().is_empty() {
-                    notes.push(value.trim().to_string());
+                let note = unescape_vcard_value(&value);
+                if !note.trim().is_empty() {
+                    notes.push(note.trim().to_string());
                 }
             }
             "TEL" => {
-                if phone.is_empty() && !value.trim().is_empty() {
-                    phone = value.trim().to_string();
+                let tel = unescape_vcard_value(&value);
+                if phone.is_empty() && !tel.trim().is_empty() {
+                    phone = tel.trim().to_string();
                 }
             }
             "ORG" => {
-                let org = value.trim().trim_end_matches(';').replace(';', " / ");
+                let org = split_unescaped_vcard(&value, ';')
+                    .into_iter()
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" / ");
                 if !org.trim().is_empty() {
                     organization = org.trim().to_string();
                 }
             }
             "TITLE" => {
-                if !value.trim().is_empty() {
-                    job_title = value.trim().to_string();
+                let t = unescape_vcard_value(&value);
+                if !t.trim().is_empty() {
+                    job_title = t.trim().to_string();
                 }
             }
             "BDAY" => {
-                if !value.trim().is_empty() {
-                    birthday = value.trim().to_string();
+                let b = unescape_vcard_value(&value);
+                if !b.trim().is_empty() {
+                    birthday = b.trim().to_string();
                 }
             }
             "CATEGORIES" => {
-                for g in value.split(',') {
+                for g in split_unescaped_vcard(&value, ',') {
                     let g = g.trim();
                     if !g.is_empty() && !groups.iter().any(|existing| existing == g) {
                         groups.push(g.to_string());
@@ -321,15 +330,19 @@ pub fn looks_like_vcard(path: &std::path::Path, text: &str) -> bool {
 }
 
 /// RFC 6350 / 2426 折行展开：以空格或 Tab 开头的续行拼回上一行。
-/// QUOTED-PRINTABLE 软换行的行尾 `=` 在拼接时丢弃（常见编码器把 QP 软换行
-/// 与 vCard 折行混写为 `=\r\n␠`，展开后残留的 `=` 并非转义）。
+/// 仅当当前属性为 `QUOTED-PRINTABLE` 时才移除折行末尾的 QP 软换行 `=`，
+/// 普通文本行末尾的 `=` 原样保留。
 fn unfold_vcard_lines(text: &str) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     for raw in text.split('\n') {
         let raw = raw.trim_end_matches('\r');
         if (raw.starts_with(' ') || raw.starts_with('\t')) && !lines.is_empty() {
             let last = lines.last_mut().unwrap();
-            if last.ends_with('=') {
+            let is_qp = last
+                .split(':')
+                .next()
+                .is_some_and(|prop| prop.to_ascii_uppercase().contains("QUOTED-PRINTABLE"));
+            if is_qp && last.ends_with('=') {
                 last.pop();
             }
             let cont: String = raw[1..].trim_end().to_string();
@@ -467,13 +480,76 @@ fn parse_csv_rows(text: &str) -> Vec<Vec<String>> {
     rows
 }
 
-/// CSV 字段转义：含分隔符 / 引号 / 换行时加引号并把 `"` 翻倍。
+/// CSV 字段转义：防 Excel 公式注入（`=`/`+`/`-`/`@`/`\t`/`\r` 开头加前导 `'`），
+/// 含分隔符 / 引号 / 换行时加引号并把 `"` 翻倍。
 fn csv_field(value: &str) -> String {
-    if value.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", value.replace('"', "\"\""))
+    let trimmed_ws = value.trim_start_matches(' ');
+    let safe_val = if value.starts_with(['=', '+', '-', '@', '\t', '\r'])
+        || trimmed_ws.starts_with(['=', '+', '-', '@', '\t', '\r'])
+    {
+        format!("'{value}")
     } else {
         value.to_string()
+    };
+    if safe_val.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", safe_val.replace('"', "\"\""))
+    } else {
+        safe_val
     }
+}
+
+/// vCard 值反转义（`\,` / `\;` / `\n` / `\N` / `\\` / `\:`）。
+fn unescape_vcard_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n' | 'N') => out.push('\n'),
+                Some('\\') => out.push('\\'),
+                Some(',') => out.push(','),
+                Some(';') => out.push(';'),
+                Some(':') => out.push(':'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn split_unescaped_vcard(value: &str, sep: char) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut escaped = false;
+    for c in value.chars() {
+        if escaped {
+            cur.push('\\');
+            cur.push(c);
+            escaped = false;
+            continue;
+        }
+        if c == '\\' {
+            escaped = true;
+            continue;
+        }
+        if c == sep {
+            parts.push(unescape_vcard_value(&cur));
+            cur.clear();
+        } else {
+            cur.push(c);
+        }
+    }
+    if escaped {
+        cur.push('\\');
+    }
+    parts.push(unescape_vcard_value(&cur));
+    parts
 }
 
 /// vCard 值转义（RFC 6350 5.8.1）：反斜杠、换行、逗号、分号、冒号。
@@ -599,5 +675,34 @@ mod tests {
         let path = std::path::Path::new("contacts.txt");
         assert!(looks_like_vcard(path, "BEGIN:VCARD\nFN:x\nEND:VCARD"));
         assert!(!looks_like_vcard(path, "Name,Email\nx,y"));
+    }
+
+    #[test]
+    fn export_csv_neutralizes_formula_injection_and_vcards_unescape_and_keep_eq() {
+        let csv = export_csv(&[UserContact {
+            id: 1,
+            email: "@evil.com".to_string(),
+            display_name: "=cmd|'/C calc'!A0".to_string(),
+            notes: "+1-2,\t@x".to_string(),
+            ..UserContact::default()
+        }]);
+        assert!(csv.contains("'=cmd|'/C calc'!A0"), "{csv}");
+        assert!(csv.contains("'@evil.com"), "{csv}");
+        assert!(csv.contains("\"'+1-2,\t@x\""), "{csv}");
+
+        let vcf = concat!(
+            "BEGIN:VCARD\r\n",
+            "FN:Doe\\, John\\; Sr\\:\r\n",
+            "N:Doe\\, Jr.;John;;;\r\n",
+            "EMAIL:a@b.example\r\n",
+            "NOTE:a=1\r\n b\\nline2\\\\end\r\n",
+            "CATEGORIES:a\\,b,c\r\n",
+            "END:VCARD\r\n"
+        );
+        let parsed = parse_vcards(vcf);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].display_name, "Doe, John; Sr:");
+        assert_eq!(parsed[0].notes, "a=1b\nline2\\end");
+        assert_eq!(parsed[0].groups, vec!["a,b", "c"]);
     }
 }

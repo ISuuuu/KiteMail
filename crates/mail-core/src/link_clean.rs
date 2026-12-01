@@ -58,6 +58,7 @@ pub fn clean_link(uri: &str) -> String {
 
 struct Parts<'a> {
     host: String,
+    has_userinfo: bool,
     path: &'a str,
     head: &'a str,
     query: Option<&'a str>,
@@ -86,6 +87,7 @@ fn parts(uri: &str) -> Option<Parts<'_>> {
         Some(i) => after_scheme.split_at(i),
         None => (after_scheme, ""),
     };
+    let has_userinfo = authority.contains('@');
     let host = authority.rsplit('@').next().unwrap_or("");
     let host = if host.starts_with('[') {
         host.split(']')
@@ -97,6 +99,7 @@ fn parts(uri: &str) -> Option<Parts<'_>> {
     };
     Some(Parts {
         host: host.trim_end_matches('.').to_ascii_lowercase(),
+        has_userinfo,
         path,
         head,
         query,
@@ -118,10 +121,6 @@ fn percent_decode(input: &str) -> String {
                 i += 3;
                 continue;
             }
-        } else if bytes[i] == b'+' {
-            out.push(b' ');
-            i += 1;
-            continue;
         }
         out.push(bytes[i]);
         i += 1;
@@ -146,7 +145,10 @@ fn validate_web_target(raw: &str) -> Option<String> {
     if !is_web || target.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return None;
     }
-    parts(target)?;
+    let parsed = parts(target)?;
+    if parsed.host.is_empty() || parsed.has_userinfo {
+        return None;
+    }
     Some(target.to_string())
 }
 
@@ -159,7 +161,11 @@ pub fn unwrap_redirect(uri: &str) -> Option<String> {
     {
         if let Some(idx) = uri.find("/v3/__") {
             let after = &uri[idx + 6..];
-            if let Some(end) = after.find("__") {
+            let end = after
+                .find("__;!")
+                .or_else(|| after.rfind("__;"))
+                .or_else(|| after.strip_suffix("__").map(|s| s.len()));
+            if let Some(end) = end {
                 let candidate = &after[..end];
                 if let Some(valid) = validate_web_target(candidate) {
                     return Some(valid);
@@ -235,7 +241,7 @@ fn is_google(host: &str) -> bool {
 }
 
 fn is_tracking(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
+    let name = percent_decode(name).to_ascii_lowercase();
     TRACKING.iter().any(|t| match t.strip_suffix('*') {
         Some(prefix) => name.starts_with(prefix),
         None => name == *t,
@@ -323,6 +329,30 @@ mod tests {
         assert_eq!(
             clean_link("https://example.org/?utmost=1&gclidx=2#sec"),
             "https://example.org/?utmost=1&gclidx=2#sec"
+        );
+    }
+
+    #[test]
+    fn hardens_target_validation_plus_in_path_proofpoint_dunder_and_encoded_trackers() {
+        // 拒绝空 Host 与 userinfo。
+        assert_eq!(validate_web_target("https:///evil"), None);
+        assert_eq!(validate_web_target("https://trusted.com@evil.com/x"), None);
+        assert_eq!(
+            unwrap_redirect("https://www.google.com/url?q=https://trusted.com@evil.com/x"),
+            None
+        );
+
+        // 路径中 `+` 不转为空格，Proofpoint v3 不被路径中 `__` 截断。
+        let ppv3 = "https://urldefense.com/v3/__https://example.org/docs/__init__.py+v1?%75tm_source=mail&id=7__;!!AbCd!";
+        assert_eq!(
+            clean_link(ppv3),
+            "https://example.org/docs/__init__.py+v1?id=7"
+        );
+
+        // 百分号编码追踪参数名仍被脱敏。
+        assert_eq!(
+            clean_link("https://example.org/item?%75tm_source=nl&%66bclid=9&page=2"),
+            "https://example.org/item?page=2"
         );
     }
 }

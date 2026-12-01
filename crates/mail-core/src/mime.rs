@@ -23,6 +23,11 @@ pub struct QuoteSplit {
     pub quoted: Option<(String, usize)>,
 }
 
+/// 单张内联图原始字节上限（8 MiB）。
+const MAX_CID_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+/// 单封邮件提取或展开 `data:` URI 的总字节上限（32 MiB），防止重复 `cid:` 引用放大 OOM。
+const MAX_CID_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+
 /// Normalize a `Content-ID` header value or `cid:` target by trimming
 /// whitespace and surrounding `<...>` angle brackets, lowercasing for lookup.
 fn normalize_cid(raw: &str) -> String {
@@ -34,15 +39,31 @@ fn normalize_cid(raw: &str) -> String {
     stripped.trim().to_ascii_lowercase()
 }
 
+fn normalized_safe_bitmap_mime(subtype: Option<&str>) -> Option<String> {
+    let sub = subtype?.trim().to_ascii_lowercase();
+    match sub.as_str() {
+        "png" => Some("image/png".to_string()),
+        "jpeg" | "jpg" => Some("image/jpeg".to_string()),
+        "gif" => Some("image/gif".to_string()),
+        "webp" => Some("image/webp".to_string()),
+        "bmp" => Some("image/bmp".to_string()),
+        "avif" => Some("image/avif".to_string()),
+        _ => None,
+    }
+}
+
 /// Infer an `image/...` MIME type for an inline part when the declared type is
-/// missing or generic `application/octet-stream`.
+/// missing or generic `application/octet-stream` (excludes `image/svg+xml`).
 fn detect_image_mime(part_mime: Option<(&str, Option<&str>)>, bytes: &[u8]) -> Option<String> {
     if let Some((ctype, subtype)) = part_mime {
         if ctype.eq_ignore_ascii_case("image") {
-            let sub = subtype.unwrap_or("png").to_ascii_lowercase();
-            return Some(format!("image/{sub}"));
-        }
-        if !ctype.eq_ignore_ascii_case("application") {
+            if let Some(mime) = normalized_safe_bitmap_mime(subtype) {
+                return Some(mime);
+            }
+            if subtype.is_some_and(|s| s.eq_ignore_ascii_case("svg+xml")) {
+                return None;
+            }
+        } else if !ctype.eq_ignore_ascii_case("application") {
             return None;
         }
     }
@@ -65,6 +86,7 @@ fn detect_image_mime(part_mime: Option<(&str, Option<&str>)>, bytes: &[u8]) -> O
 /// from all inline image parts in `parsed`.
 pub fn extract_cid_data_uris(parsed: &Message<'_>) -> HashMap<String, String> {
     let mut map = HashMap::new();
+    let mut total_bytes = 0usize;
     for part in &parsed.parts {
         let Some(cid) = part.content_id() else {
             continue;
@@ -74,7 +96,7 @@ pub fn extract_cid_data_uris(parsed: &Message<'_>) -> HashMap<String, String> {
             continue;
         }
         let bytes = part.contents();
-        if bytes.is_empty() {
+        if bytes.is_empty() || bytes.len() > MAX_CID_IMAGE_BYTES {
             continue;
         }
         let ct = part.content_type().map(|c| (c.ctype(), c.subtype()));
@@ -82,13 +104,193 @@ pub fn extract_cid_data_uris(parsed: &Message<'_>) -> HashMap<String, String> {
             continue;
         };
         let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-        map.insert(key, format!("data:{mime};base64,{b64}"));
+        let data_uri = format!("data:{mime};base64,{b64}");
+        if total_bytes.saturating_add(data_uri.len()) > MAX_CID_TOTAL_BYTES {
+            break;
+        }
+        total_bytes += data_uri.len();
+        map.insert(key, data_uri);
     }
     map
 }
 
-/// Replace all `cid:<id>` references in `html` using `cid_map` (keys must be
-/// normalized via lowercase without angle brackets).
+fn lookup_cid<'a>(raw_cid_uri: &str, cid_map: &'a HashMap<String, String>) -> Option<&'a str> {
+    let rest = raw_cid_uri.trim();
+    if rest.len() < 4 || !rest[..4].eq_ignore_ascii_case("cid:") {
+        return None;
+    }
+    let norm = normalize_cid(&rest[4..]);
+    let decoded_norm = percent_decode_cid(&norm);
+    cid_map
+        .get(&norm)
+        .or_else(|| cid_map.get(&decoded_norm))
+        .map(String::as_str)
+}
+
+fn replace_cid_in_css_urls(
+    css: &str,
+    cid_map: &HashMap<String, String>,
+    expanded_bytes: &mut usize,
+) -> String {
+    let lower = css.to_ascii_lowercase();
+    if !lower.contains("cid:") || !lower.contains("url(") {
+        return css.to_string();
+    }
+    let mut out = String::with_capacity(css.len());
+    let mut pos = 0usize;
+    let bytes = css.as_bytes();
+    while let Some(rel) = lower[pos..].find("url(") {
+        let call_start = pos + rel;
+        let boundary_ok = call_start == 0
+            || !(bytes[call_start - 1].is_ascii_alphanumeric()
+                || bytes[call_start - 1] == b'-'
+                || bytes[call_start - 1] == b'_');
+        if !boundary_ok {
+            out.push_str(&css[pos..call_start + 4]);
+            pos = call_start + 4;
+            continue;
+        }
+        let open = call_start + 4;
+        let after = &css[open..];
+        let trimmed = after.trim_start();
+        let ws = after.len() - trimmed.len();
+        let (quote, body_start) = match trimmed.as_bytes().first().copied() {
+            Some(q @ (b'"' | b'\'')) => (Some(q), open + ws + 1),
+            _ => (None, open + ws),
+        };
+        let rest = &css[body_start..];
+        let end_rel = match quote {
+            Some(q) => rest.find(q as char),
+            None => rest.find(')'),
+        };
+        let Some(end_rel) = end_rel else {
+            out.push_str(&css[pos..]);
+            return out;
+        };
+        let raw_val = &rest[..end_rel];
+        if let Some(data_uri) = lookup_cid(raw_val, cid_map) {
+            if expanded_bytes.saturating_add(data_uri.len()) <= MAX_CID_TOTAL_BYTES {
+                *expanded_bytes += data_uri.len();
+                out.push_str(&css[pos..body_start]);
+                out.push_str(data_uri);
+                pos = body_start + end_rel;
+                continue;
+            }
+        }
+        out.push_str(&css[pos..body_start + end_rel]);
+        pos = body_start + end_rel;
+    }
+    out.push_str(&css[pos..]);
+    out
+}
+
+fn replace_cid_in_tag_attrs(
+    tag_inner: &str,
+    cid_map: &HashMap<String, String>,
+    expanded_bytes: &mut usize,
+) -> String {
+    let bytes = tag_inner.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(tag_inner.len());
+    let mut i = 0usize;
+
+    // 保留标签名及前缀。
+    while i < len && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'/' {
+        i += 1;
+    }
+    out.push_str(&tag_inner[..i]);
+
+    while i < len {
+        let sep_start = i;
+        while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        out.push_str(&tag_inner[sep_start..i]);
+        if i >= len {
+            break;
+        }
+        let name_start = i;
+        while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' && bytes[i] != b'/' {
+            i += 1;
+        }
+        let name = &tag_inner[name_start..i];
+        out.push_str(name);
+
+        let ws_start = i;
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        out.push_str(&tag_inner[ws_start..i]);
+
+        if i < len && bytes[i] == b'=' {
+            out.push('=');
+            i += 1;
+            let val_ws_start = i;
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            out.push_str(&tag_inner[val_ws_start..i]);
+            if i < len && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let q = bytes[i];
+                out.push(q as char);
+                i += 1;
+                let v_start = i;
+                while i < len && bytes[i] != q {
+                    i += 1;
+                }
+                let raw_val = &tag_inner[v_start..i];
+                if name.eq_ignore_ascii_case("src") {
+                    if let Some(data_uri) = lookup_cid(raw_val, cid_map) {
+                        if expanded_bytes.saturating_add(data_uri.len()) <= MAX_CID_TOTAL_BYTES {
+                            *expanded_bytes += data_uri.len();
+                            out.push_str(data_uri);
+                        } else {
+                            out.push_str(raw_val);
+                        }
+                    } else {
+                        out.push_str(raw_val);
+                    }
+                } else if name.eq_ignore_ascii_case("style") {
+                    out.push_str(&replace_cid_in_css_urls(raw_val, cid_map, expanded_bytes));
+                } else {
+                    out.push_str(raw_val);
+                }
+                if i < len {
+                    out.push(q as char);
+                    i += 1;
+                }
+            } else {
+                let v_start = i;
+                while i < len && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                let raw_val = &tag_inner[v_start..i];
+                if name.eq_ignore_ascii_case("src") {
+                    if let Some(data_uri) = lookup_cid(raw_val, cid_map) {
+                        if expanded_bytes.saturating_add(data_uri.len()) <= MAX_CID_TOTAL_BYTES {
+                            *expanded_bytes += data_uri.len();
+                            out.push_str(data_uri);
+                        } else {
+                            out.push_str(raw_val);
+                        }
+                    } else {
+                        out.push_str(raw_val);
+                    }
+                } else {
+                    out.push_str(raw_val);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Replace `cid:<id>` references in `html` using `cid_map` (keys must be
+/// normalized via lowercase without angle brackets), restricted to `src`
+/// attribute and CSS `url(...)` contexts within a total expansion byte budget.
 pub fn replace_cid_urls(html: String, cid_map: &HashMap<String, String>) -> String {
     if cid_map.is_empty() || html.is_empty() {
         return html;
@@ -100,38 +302,94 @@ pub fn replace_cid_urls(html: String, cid_map: &HashMap<String, String>) -> Stri
 
     let mut out = String::with_capacity(html.len());
     let mut cursor = 0usize;
+    let mut expanded_bytes = 0usize;
     let bytes = html.as_bytes();
 
-    while let Some(rel) = lower[cursor..].find("cid:") {
-        let cid_start = cursor + rel;
-        let id_start = cid_start + 4;
-        // Stop at quote, whitespace, closing paren, angle bracket, or &quot;.
-        let mut id_end = id_start;
-        while id_end < bytes.len() {
-            let b = bytes[id_end];
-            if matches!(
-                b,
-                b'"' | b'\'' | b')' | b'>' | b'<' | b' ' | b'\t' | b'\r' | b'\n'
-            ) {
-                break;
-            }
-            id_end += 1;
-        }
-        let raw_id = &html[id_start..id_end];
-        let norm = normalize_cid(raw_id);
-        let decoded_norm = percent_decode_cid(&norm);
-        let replacement = cid_map.get(&norm).or_else(|| cid_map.get(&decoded_norm));
+    while cursor < html.len() {
+        let Some(rel_lt) = html[cursor..].find('<') else {
+            out.push_str(&html[cursor..]);
+            break;
+        };
+        let tag_start = cursor + rel_lt;
+        out.push_str(&html[cursor..tag_start]);
 
-        if let Some(data_uri) = replacement {
-            out.push_str(&html[cursor..cid_start]);
-            out.push_str(data_uri);
-            cursor = id_end;
-        } else {
-            out.push_str(&html[cursor..id_end]);
-            cursor = id_end;
+        if html[tag_start..].starts_with("<!--") {
+            let end = html[tag_start + 4..]
+                .find("-->")
+                .map(|r| tag_start + 4 + r + 3)
+                .unwrap_or(html.len());
+            out.push_str(&html[tag_start..end]);
+            cursor = end;
+            continue;
         }
+
+        // 查找引号感知的 `>`。
+        let mut i = tag_start + 1;
+        let mut quote: Option<u8> = None;
+        let mut tag_end = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            match quote {
+                Some(q) if b == q => quote = None,
+                Some(_) => {}
+                None if b == b'"' || b == b'\'' => quote = Some(b),
+                None if b == b'>' => {
+                    tag_end = Some(i);
+                    break;
+                }
+                None => {}
+            }
+            i += 1;
+        }
+        let Some(tag_end) = tag_end else {
+            out.push_str(&html[tag_start..]);
+            break;
+        };
+
+        let inner = &html[tag_start + 1..tag_end];
+        let trimmed = inner.trim_start();
+        let is_closing = trimmed.starts_with('/');
+        let is_special = trimmed.starts_with('!') || trimmed.starts_with('?');
+        let name_end = trimmed
+            .find(|c: char| c.is_ascii_whitespace() || c == '/')
+            .unwrap_or(trimmed.len());
+        let tag_name = &trimmed[..name_end];
+
+        if !is_closing && !is_special && tag_name.eq_ignore_ascii_case("style") {
+            out.push('<');
+            out.push_str(&replace_cid_in_tag_attrs(
+                inner,
+                cid_map,
+                &mut expanded_bytes,
+            ));
+            out.push('>');
+            cursor = tag_end + 1;
+            if let Some(rel_close) = lower[cursor..].find("</style") {
+                let css_end = cursor + rel_close;
+                out.push_str(&replace_cid_in_css_urls(
+                    &html[cursor..css_end],
+                    cid_map,
+                    &mut expanded_bytes,
+                ));
+                cursor = css_end;
+            }
+            continue;
+        }
+
+        if is_closing || is_special || !inner.to_ascii_lowercase().contains("cid:") {
+            out.push_str(&html[tag_start..=tag_end]);
+        } else {
+            out.push('<');
+            out.push_str(&replace_cid_in_tag_attrs(
+                inner,
+                cid_map,
+                &mut expanded_bytes,
+            ));
+            out.push('>');
+        }
+        cursor = tag_end + 1;
     }
-    out.push_str(&html[cursor..]);
+
     out
 }
 
@@ -392,5 +650,60 @@ mod tests {
         let (q, lines) = split.quoted.expect("should split plain quote");
         assert!(q.starts_with("On Mon, Jan 1, Alice wrote:"));
         assert_eq!(lines, 3);
+    }
+
+    #[test]
+    fn cid_resolution_excludes_svg_restricts_context_and_caps_expansion() {
+        let raw = concat!(
+            "From: a@example.com\r\n",
+            "To: b@example.com\r\n",
+            "Subject: SVG CID test\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/related; boundary=\"rel2\"\r\n\r\n",
+            "--rel2\r\n",
+            "Content-Type: text/html; charset=utf-8\r\n\r\n",
+            "<p>Hi</p>\r\n",
+            "--rel2\r\n",
+            "Content-Type: image/svg+xml\r\n",
+            "Content-ID: <svg1@test>\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n",
+            "PHN2Zy8+\r\n",
+            "--rel2--\r\n",
+        );
+        let parsed = mail_parser::MessageParser::default()
+            .parse(raw.as_bytes())
+            .unwrap();
+        assert!(extract_cid_data_uris(&parsed).is_empty());
+
+        let mut map = HashMap::new();
+        map.insert("a@x".to_string(), "data:image/png;base64,AA==".to_string());
+        let html = concat!(
+            "<p>text cid:a@x url(cid:a@x)</p>",
+            "<a href=\"cid:a@x\">link</a>",
+            "<img src=\"cid:a@x\">",
+            "<div style=\"background:url('cid:a@x')\">bg</div>",
+            "<style>.x{background:url(cid:a@x)}</style>",
+        )
+        .to_string();
+        let out = replace_cid_urls(html, &map);
+        assert!(out.contains("<p>text cid:a@x url(cid:a@x)</p>"), "{out}");
+        assert!(out.contains("<a href=\"cid:a@x\">"), "{out}");
+        assert!(
+            out.contains("<img src=\"data:image/png;base64,AA==\">"),
+            "{out}"
+        );
+        assert!(out.contains("url('data:image/png;base64,AA==')"), "{out}");
+        assert!(
+            out.contains("<style>.x{background:url(data:image/png;base64,AA==)}</style>"),
+            "{out}"
+        );
+
+        let mut big_map = HashMap::new();
+        let big_uri = format!("data:image/png;base64,{}", "A".repeat(4 * 1024 * 1024));
+        big_map.insert("big@x".to_string(), big_uri);
+        let repeated = "<img src=\"cid:big@x\">".repeat(12);
+        let capped = replace_cid_urls(repeated, &big_map);
+        assert!(capped.len() < 40 * 1024 * 1024);
+        assert!(capped.contains("cid:big@x"));
     }
 }

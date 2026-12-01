@@ -174,29 +174,60 @@ fn escape_text(text: &str) -> String {
     out
 }
 
+fn find_tag_close_gt(html: &str, start: usize) -> Option<usize> {
+    let bytes = html.as_bytes();
+    let mut i = start;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(i),
+            None => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 /// 清洗 HTML；`base` 用来解析相对路径的本地图片。
 fn sanitize_with_base(html: &str, base: Option<&Path>) -> String {
     let mut out = String::with_capacity(html.len());
-    let mut tag = String::new();
-    let mut in_tag = false;
-    let mut skip: Option<String> = None;
+    let bytes = html.as_bytes();
+    let mut cursor = 0usize;
+    let mut skip: Option<(String, usize)> = None;
 
-    for ch in html.chars() {
-        if !in_tag {
-            if ch == '<' {
-                in_tag = true;
-                tag.clear();
-            } else if skip.is_none() {
-                out.push(ch);
+    while cursor < html.len() {
+        if bytes[cursor] != b'<' {
+            let next = html[cursor..]
+                .find('<')
+                .map(|rel| cursor + rel)
+                .unwrap_or(html.len());
+            if skip.is_none() {
+                out.push_str(&html[cursor..next]);
             }
+            cursor = next;
             continue;
         }
-        if ch != '>' {
-            tag.push(ch);
+
+        if html[cursor..].starts_with("<!--") {
+            let end = html[cursor + 4..]
+                .find("-->")
+                .map(|rel| cursor + 4 + rel + 3)
+                .unwrap_or(html.len());
+            cursor = end;
             continue;
         }
-        in_tag = false;
-        let raw = tag.trim();
+
+        let Some(tag_end) = find_tag_close_gt(html, cursor + 1) else {
+            // 未闭合的 `<` 标签直接丢弃，避免截断或泄露属性载荷。
+            break;
+        };
+        let raw = html[cursor + 1..tag_end].trim();
+        cursor = tag_end + 1;
+
         if raw.is_empty() || raw.starts_with('!') || raw.starts_with('?') {
             // 注释、DOCTYPE、处理指令：丢掉。
             continue;
@@ -204,14 +235,28 @@ fn sanitize_with_base(html: &str, base: Option<&Path>) -> String {
         let parsed = parse_tag(raw);
         let name = parsed.name.as_str();
 
-        if let Some(block) = skip.as_deref() {
-            if parsed.closing && name == block {
-                skip = None;
+        if let Some((block, depth)) = skip.as_mut() {
+            let is_raw_text = matches!(block.as_str(), "script" | "style");
+            if parsed.closing && name == block.as_str() {
+                if is_raw_text || *depth <= 1 {
+                    skip = None;
+                } else {
+                    *depth -= 1;
+                }
+            } else if !is_raw_text
+                && !parsed.closing
+                && name == block.as_str()
+                && !parsed.self_closing
+            {
+                *depth += 1;
             }
             continue;
         }
         if !parsed.closing && DROP_WITH_CONTENT.contains(&name) {
-            skip = Some(name.to_string());
+            if name == "embed" || (matches!(name, "svg" | "math") && parsed.self_closing) {
+                continue;
+            }
+            skip = Some((name.to_string(), 1));
             continue;
         }
         if !ALLOWED_TAGS.contains(&name) {
@@ -329,7 +374,8 @@ fn decode_html_entities(value: &str) -> String {
     out
 }
 
-/// 只放行原版允许的协议；相对地址（没有协议）照常放行。
+/// 仅允许显式安全协议（`http:`/`https:`/`mailto:`/`tel:`/`cid:`）与安全位图 `data:` URI；
+/// 拒绝协议相对 `//evil.com` 与无协议相对路径。
 fn url_is_safe(value: &str) -> bool {
     let decoded = decode_html_entities(value);
     let compact: String = decoded
@@ -337,23 +383,27 @@ fn url_is_safe(value: &str) -> bool {
         .filter(|c| !c.is_whitespace() && !c.is_control())
         .collect();
     let lower = compact.to_ascii_lowercase();
+    if lower.is_empty() || lower.starts_with("//") || lower.starts_with("\\\\") {
+        return false;
+    }
     let Some(colon) = lower.find(':') else {
-        return true;
+        return false;
     };
     let scheme = &lower[..colon];
-    if scheme.contains('/') || scheme.contains('?') || scheme.contains('#') {
-        return true;
+    if scheme.is_empty() || scheme.contains('/') || scheme.contains('?') || scheme.contains('#') {
+        return false;
     }
     match scheme {
         "http" | "https" | "mailto" | "tel" | "cid" => true,
         "data" => {
             let rest = &lower[colon + 1..];
-            rest.starts_with("image/png")
-                || rest.starts_with("image/jpeg")
-                || rest.starts_with("image/gif")
-                || rest.starts_with("image/webp")
-                || rest.starts_with("image/bmp")
-                || rest.starts_with("image/avif")
+            ["png", "jpeg", "jpg", "gif", "webp", "bmp", "avif"]
+                .iter()
+                .any(|ext| {
+                    rest.strip_prefix("image/")
+                        .and_then(|after| after.strip_prefix(ext))
+                        .is_some_and(|after| after.starts_with(';') || after.starts_with(','))
+                })
         }
         _ => false,
     }
@@ -466,6 +516,7 @@ fn push_attr_value(out: &mut String, value: &str) {
 
 struct ParsedTag {
     closing: bool,
+    self_closing: bool,
     name: String,
     attrs: Vec<(String, String)>,
 }
@@ -474,6 +525,7 @@ struct ParsedTag {
 fn parse_tag(raw: &str) -> ParsedTag {
     let mut rest = raw.trim();
     let closing = rest.starts_with('/');
+    let self_closing = !closing && rest.ends_with('/');
     if closing {
         rest = rest[1..].trim_start();
     }
@@ -528,6 +580,7 @@ fn parse_tag(raw: &str) -> ParsedTag {
     }
     ParsedTag {
         closing,
+        self_closing,
         name: name.to_ascii_lowercase(),
         attrs,
     }
@@ -661,5 +714,25 @@ mod tests {
         // 纯文本签名保持原样，不会因为换行被当成 HTML。
         let text = signature_for(ComposeFormat::Plain, "张三\n研发部", false, true);
         assert_eq!(text, "-- \n张三\n研发部");
+    }
+
+    #[test]
+    fn sanitizer_handles_gt_in_quotes_self_closing_svg_and_protocol_relative_urls() {
+        let html = concat!(
+            "<a title=\"1 > 0\" onclick=\"alert(1)\" href=\"https://safe.example\">ok</a>",
+            "<a href=\"//evil.com/phish\">rel</a>",
+            "<a href=\"relative/path\">rel2</a>",
+            "<svg/><p>after svg</p>",
+            "<svg><g><rect/></g><script>alert(1)</script></svg><p>after block</p>"
+        );
+        let out = sanitize_signature_html(html);
+        assert!(out.contains("title=\"1 &gt; 0\""), "{out}");
+        assert!(!out.contains("onclick"), "{out}");
+        assert!(!out.contains("//evil.com"), "{out}");
+        assert!(!out.contains("relative/path"), "{out}");
+        assert!(out.contains("href=\"https://safe.example\""), "{out}");
+        assert!(out.contains("<p>after svg</p>"), "{out}");
+        assert!(out.contains("<p>after block</p>"), "{out}");
+        assert!(!out.contains("alert(1)"), "{out}");
     }
 }
