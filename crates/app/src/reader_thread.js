@@ -1,4 +1,6 @@
 (() => {
+    const MAX_FRAME_HEIGHT = 65536;
+
     const boundDocs = new WeakSet();
     const foldedDocs = new WeakSet();
     const observedDocs = new WeakSet();
@@ -15,6 +17,107 @@
         try {
             window.chrome.webview.postMessage(msg);
         } catch (_) {}
+    }
+
+    // ── 公共桥接辅助（与 thread_scroll.js 保持同步，防御不可信 iframe 内的 DOM Clobbering）──
+    function getGetter(proto, prop) {
+        const d = proto ? Object.getOwnPropertyDescriptor(proto, prop) : null;
+        return d && typeof d.get === "function" ? d.get : null;
+    }
+
+    function getSetter(proto, prop) {
+        const d = proto ? Object.getOwnPropertyDescriptor(proto, prop) : null;
+        return d && typeof d.set === "function" ? d.set : null;
+    }
+
+    const docProto = Document.prototype;
+    const nodeProto = Node.prototype;
+    const elProto = Element.prototype;
+    const htmlElProto = HTMLElement.prototype;
+    const cssDeclProto = CSSStyleDeclaration.prototype;
+
+    const docQuerySelector = docProto.querySelector;
+    const docCreateElement = docProto.createElement;
+    const docCreateTextNode = docProto.createTextNode;
+    const docGetSelection = docProto.getSelection;
+    const docExecCommand = docProto.execCommand;
+    const docGetBody = getGetter(docProto, "body");
+    const docGetElement = getGetter(docProto, "documentElement");
+    const docGetDefaultView = getGetter(docProto, "defaultView");
+    const docGetUrl = getGetter(docProto, "URL");
+    const docGetReadyState = getGetter(docProto, "readyState");
+
+    const nodeGetType = getGetter(nodeProto, "nodeType");
+    const nodeGetName = getGetter(nodeProto, "nodeName");
+    const nodeGetParent = getGetter(nodeProto, "parentNode");
+    const nodeGetFirstChild = getGetter(nodeProto, "firstChild");
+    const nodeGetNextSibling = getGetter(nodeProto, "nextSibling");
+    const nodeGetPrevSibling = getGetter(nodeProto, "previousSibling");
+    const nodeGetText = getGetter(nodeProto, "textContent");
+    const nodeSetText = getSetter(nodeProto, "textContent");
+    const nodeInsertBefore = nodeProto.insertBefore;
+    const nodeAppendChild = nodeProto.appendChild;
+    const nodeRemoveChild = nodeProto.removeChild;
+    const nodeReplaceChild = nodeProto.replaceChild;
+    const nodeCloneNode = nodeProto.cloneNode;
+    const nodeContains = nodeProto.contains;
+
+    const elGetTagName = getGetter(elProto, "tagName");
+    const elClosest = elProto.closest;
+    const elMatches = elProto.matches;
+    const elQuerySelector = elProto.querySelector;
+    const elQuerySelectorAll = elProto.querySelectorAll;
+    const elGetAttr = elProto.getAttribute;
+    const elSetAttr = elProto.setAttribute;
+    const elGetRect = elProto.getBoundingClientRect;
+    const elGetScrollHeight = getGetter(elProto, "scrollHeight");
+
+    const htmlElGetStyle = getGetter(htmlElProto, "style");
+    const btnSetType = getSetter(HTMLButtonElement.prototype, "type");
+    const cssGetPropertyValue = cssDeclProto.getPropertyValue;
+    const cssSetProperty = cssDeclProto.setProperty;
+    const cssSetCssText = getSetter(cssDeclProto, "cssText");
+    const anchorGetHref = getGetter(HTMLAnchorElement.prototype, "href");
+    const areaGetHref = getGetter(HTMLAreaElement.prototype, "href");
+    const addListener = EventTarget.prototype.addEventListener;
+    const frameGetDoc = getGetter(HTMLIFrameElement.prototype, "contentDocument");
+    const winGetComputedStyle = window.getComputedStyle;
+    const winFocus = Window.prototype.focus;
+
+    function getElStyle(el) {
+        if (!el || !htmlElGetStyle) return null;
+        try {
+            return htmlElGetStyle.call(el);
+        } catch (_) {
+            return null;
+        }
+    }
+
+    function findLinkAnchor(event) {
+        let target = event.target;
+        while (target && nodeGetType.call(target) !== 1) {
+            target = nodeGetParent.call(target);
+        }
+        if (!target) return null;
+        try {
+            return elClosest.call(target, "a[href], area[href]");
+        } catch (_) {
+            return null;
+        }
+    }
+
+    function readAnchorHref(anchor) {
+        const raw = (elGetAttr.call(anchor, "href") || "").trim();
+        let resolved = raw;
+        try {
+            const tag = elGetTagName.call(anchor);
+            if (tag === "A" && anchorGetHref) {
+                resolved = (anchorGetHref.call(anchor) || raw).trim();
+            } else if (tag === "AREA" && areaGetHref) {
+                resolved = (areaGetHref.call(anchor) || raw).trim();
+            }
+        } catch (_) {}
+        return { raw, resolved };
     }
 
     function showLinkPreview(href) {
@@ -44,37 +147,27 @@
         if (event.type === "click" && event.button !== 0) return;
         if (event.type === "auxclick" && event.button !== 1) return;
 
-        let target = event.target;
-        while (target && target.nodeType !== 1) {
-            target = target.parentNode;
-        }
-        const anchor = target && typeof target.closest === "function" ? target.closest("a[href], area[href]") : null;
+        const anchor = findLinkAnchor(event);
         if (!anchor) return;
 
-        const raw = (anchor.getAttribute("href") || "").trim();
+        const { raw, resolved } = readAnchorHref(anchor);
         if (raw.startsWith("#")) return;
 
         event.preventDefault();
         event.stopPropagation();
         if (!/^(https?:|mailto:)/i.test(raw)) return;
-
-        const resolved = (anchor.href || raw).trim();
         if (!/^(https?:|mailto:)/i.test(resolved)) return;
         sendAction("open-link:" + resolved);
     }
 
     function onFrameHover(event) {
-        let target = event.target;
-        while (target && target.nodeType !== 1) {
-            target = target.parentNode;
-        }
-        const anchor = target && typeof target.closest === "function" ? target.closest("a[href], area[href]") : null;
+        const anchor = findLinkAnchor(event);
         if (!anchor) {
             hideLinkPreview();
             return;
         }
-        const raw = (anchor.getAttribute("href") || "").trim();
-        showLinkPreview(anchor.href || raw);
+        const { raw, resolved } = readAnchorHref(anchor);
+        showLinkPreview(resolved || raw);
     }
 
     const EXPLICIT_QUOTE_SELECTOR = '.gmail_quote, #divRplyFwdMsg, #appendonsend, blockquote[type="cite"], .yahoo_quoted';
@@ -85,49 +178,54 @@
 
     function isBlankNode(node) {
         if (!node) return true;
-        if (node.nodeType === 3) return !node.textContent.trim();
-        if (node.nodeType !== 1) return true;
-        if (/^(STYLE|SCRIPT|META|LINK|TITLE)$/.test(node.tagName)) return true;
-        if (node.tagName === "IMG" || node.querySelector("img")) return false;
-        return !node.textContent.trim();
+        const type = nodeGetType.call(node);
+        if (type === 3) return !(nodeGetText.call(node) || "").trim();
+        if (type !== 1) return true;
+        const tag = elGetTagName.call(node);
+        if (/^(STYLE|SCRIPT|META|LINK|TITLE)$/.test(tag)) return true;
+        if (tag === "IMG" || elQuerySelector.call(node, "img")) return false;
+        return !(nodeGetText.call(node) || "").trim();
     }
 
     function nonBlankKids(el) {
         const out = [];
-        for (let n = el.firstChild; n; n = n.nextSibling) {
+        for (let n = nodeGetFirstChild.call(el); n; n = nodeGetNextSibling.call(n)) {
             if (!isBlankNode(n)) out.push(n);
         }
         return out;
     }
 
     function isQuoteLike(node) {
-        if (!node || node.nodeType !== 1) return false;
-        return node.matches(EXPLICIT_QUOTE_SELECTOR)
-            || node.matches(GENERIC_BLOCKQUOTE_SELECTOR)
-            || Boolean(node.querySelector(EXPLICIT_QUOTE_SELECTOR))
-            || Boolean(node.querySelector(GENERIC_BLOCKQUOTE_SELECTOR));
+        if (!node || nodeGetType.call(node) !== 1) return false;
+        return elMatches.call(node, EXPLICIT_QUOTE_SELECTOR)
+            || elMatches.call(node, GENERIC_BLOCKQUOTE_SELECTOR)
+            || Boolean(elQuerySelector.call(node, EXPLICIT_QUOTE_SELECTOR))
+            || Boolean(elQuerySelector.call(node, GENERIC_BLOCKQUOTE_SELECTOR));
     }
 
-    function hasTrailingBody(top) {
-        let n = top.nextSibling;
+    function hasTrailingBody(doc, top) {
+        let n = nodeGetNextSibling.call(top);
         while (n && (isQuoteLike(n) || isBlankNode(n))) {
-            n = n.nextSibling;
+            n = nodeGetNextSibling.call(n);
         }
         let text = "";
-        for (; n; n = n.nextSibling) {
-            if (n.nodeType === 3) {
-                text += n.textContent;
-            } else if (n.nodeType === 1 && !n.matches(SIG_SELECTOR)) {
-                const clone = n.cloneNode(true);
-                const sigs = clone.querySelectorAll(SIG_SELECTOR);
+        for (; n; n = nodeGetNextSibling.call(n)) {
+            const type = nodeGetType.call(n);
+            if (type === 3) {
+                text += nodeGetText.call(n) || "";
+            } else if (type === 1 && !elMatches.call(n, SIG_SELECTOR)) {
+                const clone = nodeCloneNode.call(n, true);
+                const sigs = elQuerySelectorAll.call(clone, SIG_SELECTOR);
                 for (const sig of sigs) {
-                    sig.parentNode.removeChild(sig);
+                    const p = nodeGetParent.call(sig);
+                    if (p) nodeRemoveChild.call(p, sig);
                 }
-                const brs = clone.querySelectorAll("br");
+                const brs = elQuerySelectorAll.call(clone, "br");
                 for (const br of brs) {
-                    br.parentNode.replaceChild(clone.ownerDocument.createTextNode("\n"), br);
+                    const p = nodeGetParent.call(br);
+                    if (p) nodeReplaceChild.call(p, docCreateTextNode.call(doc, "\n"), br);
                 }
-                text += "\n" + clone.textContent;
+                text += "\n" + (nodeGetText.call(clone) || "");
             }
         }
         text = text.replace(/\u00a0/g, " ").trim();
@@ -135,47 +233,48 @@
     }
 
     function foldReplyQuote(doc, onToggle) {
-        if (!doc.body || doc.querySelector("[data-kitemail-quote]")) return;
+        const body = docGetBody.call(doc);
+        if (!body || docQuerySelector.call(doc, "[data-kitemail-quote]")) return;
 
         let isExplicit = true;
-        let quoteNode = doc.querySelector(EXPLICIT_QUOTE_SELECTOR);
+        let quoteNode = docQuerySelector.call(doc, EXPLICIT_QUOTE_SELECTOR);
         if (!quoteNode) {
             isExplicit = false;
-            quoteNode = doc.querySelector(GENERIC_BLOCKQUOTE_SELECTOR);
+            quoteNode = docQuerySelector.call(doc, GENERIC_BLOCKQUOTE_SELECTOR);
         }
         if (!quoteNode) return;
 
-        let root = doc.body;
+        let root = body;
         for (;;) {
             const kids = nonBlankKids(root);
-            if (kids.length === 1 && kids[0].nodeType === 1 && kids[0] !== quoteNode && kids[0].contains(quoteNode)) {
+            if (kids.length === 1 && nodeGetType.call(kids[0]) === 1 && kids[0] !== quoteNode && nodeContains.call(kids[0], quoteNode)) {
                 root = kids[0];
             } else {
                 break;
             }
         }
-        if (/^(TABLE|TBODY|THEAD|TFOOT|TR)$/.test(root.tagName)) return;
+        if (/^(TABLE|TBODY|THEAD|TFOOT|TR)$/.test(elGetTagName.call(root))) return;
 
         let top = quoteNode;
-        while (top.parentNode && top.parentNode !== root) {
-            top = top.parentNode;
+        while (nodeGetParent.call(top) && nodeGetParent.call(top) !== root) {
+            top = nodeGetParent.call(top);
         }
-        if (!top.parentNode) return;
+        if (!nodeGetParent.call(top)) return;
 
         let start = top;
-        let prev = top.previousSibling;
-        while (prev && (isBlankNode(prev) || prev.nodeName === "BR")) {
-            prev = prev.previousSibling;
+        let prev = nodeGetPrevSibling.call(top);
+        while (prev && (isBlankNode(prev) || nodeGetName.call(prev) === "BR")) {
+            prev = nodeGetPrevSibling.call(prev);
         }
         if (prev) {
-            const prevText = (prev.textContent || "").trim();
+            const prevText = (nodeGetText.call(prev) || "").trim();
             if (prevText && prevText.length < 400 && (ATTR_RE.test(prevText) || ORIG_MSG_RE.test(prevText))) {
                 start = prev;
             }
         }
 
         let hasBefore = false;
-        for (let n = root.firstChild; n && n !== start; n = n.nextSibling) {
+        for (let n = nodeGetFirstChild.call(root); n && n !== start; n = nodeGetNextSibling.call(n)) {
             if (!isBlankNode(n)) {
                 hasBefore = true;
                 break;
@@ -184,7 +283,7 @@
         if (!hasBefore) return;
 
         let hasQuoteContent = false;
-        for (let n = start; n; n = n.nextSibling) {
+        for (let n = start; n; n = nodeGetNextSibling.call(n)) {
             if (!isBlankNode(n)) {
                 hasQuoteContent = true;
                 break;
@@ -192,43 +291,63 @@
         }
         if (!hasQuoteContent) return;
 
-        if (!isExplicit && hasTrailingBody(top)) return;
+        if (!isExplicit && hasTrailingBody(doc, top)) return;
 
-        const box = doc.createElement("div");
-        box.setAttribute("data-kitemail-quote", "1");
-        box.style.display = "none";
-        root.insertBefore(box, start);
-        while (box.nextSibling) {
-            box.appendChild(box.nextSibling);
+        const box = docCreateElement.call(doc, "div");
+        elSetAttr.call(box, "data-kitemail-quote", "1");
+        const boxStyle = getElStyle(box);
+        if (boxStyle) cssSetProperty.call(boxStyle, "display", "none");
+        nodeInsertBefore.call(root, box, start);
+        while (nodeGetNextSibling.call(box)) {
+            nodeAppendChild.call(box, nodeGetNextSibling.call(box));
         }
 
-        const btn = doc.createElement("button");
-        btn.type = "button";
-        btn.setAttribute("data-kitemail-quote-toggle", "1");
-        btn.textContent = "⋯ 显示引用内容";
-        btn.style.cssText = "display:inline-flex;align-items:center;margin:10px 0 6px;padding:3px 10px;border-radius:999px;border:1px solid rgba(128,128,128,0.35);background:rgba(128,128,128,0.12);color:inherit;font:12px/1.4 system-ui,sans-serif;cursor:pointer;";
-        root.insertBefore(btn, box);
+        const btn = docCreateElement.call(doc, "button");
+        if (btnSetType) btnSetType.call(btn, "button");
+        elSetAttr.call(btn, "data-kitemail-quote-toggle", "1");
+        nodeSetText.call(btn, "⋯ 显示引用内容");
+        const btnStyle = getElStyle(btn);
+        if (btnStyle) {
+            cssSetCssText.call(
+                btnStyle,
+                "display:inline-flex;align-items:center;margin:10px 0 6px;padding:3px 10px;border-radius:999px;border:1px solid rgba(128,128,128,0.35);background:rgba(128,128,128,0.12);color:inherit;font:12px/1.4 system-ui,sans-serif;cursor:pointer;"
+            );
+        }
+        nodeInsertBefore.call(root, btn, box);
 
-        btn.addEventListener("click", (event) => {
+        addListener.call(btn, "click", (event) => {
             if (!event.isTrusted) return;
             event.preventDefault();
             event.stopPropagation();
-            const expanded = box.style.display !== "none";
-            box.style.display = expanded ? "none" : "";
-            btn.textContent = expanded ? "⋯ 显示引用内容" : "▾ 隐藏引用内容";
+            const expanded = boxStyle ? cssGetPropertyValue.call(boxStyle, "display") !== "none" : false;
+            if (boxStyle) cssSetProperty.call(boxStyle, "display", expanded ? "none" : "");
+            nodeSetText.call(btn, expanded ? "⋯ 显示引用内容" : "▾ 隐藏引用内容");
             if (onToggle) onToggle();
         });
     }
 
     function sizeFrame(frame, doc) {
-        if (!doc || !doc.documentElement || doc.URL === "about:blank") return;
+        const docEl = doc ? docGetElement.call(doc) : null;
+        if (!doc || !docEl || docGetUrl.call(doc) === "about:blank") return;
         const card = frame.closest(".km-card");
         if (card && card.classList.contains("km-folded")) return;
-        const rectH = doc.documentElement.getBoundingClientRect().height || 0;
-        const bodyRectH = doc.body ? doc.body.getBoundingClientRect().height || 0 : 0;
-        const zoom = parseFloat(doc.defaultView.getComputedStyle(doc.documentElement).zoom) || 1;
-        const scrollH = doc.body ? doc.body.scrollHeight * zoom : 0;
-        const nextH = Math.max(24, Math.ceil(Math.max(rectH, bodyRectH, scrollH)));
+        const body = docGetBody.call(doc);
+        const rectH = elGetRect.call(docEl).height || 0;
+        const bodyRectH = body ? (elGetRect.call(body).height || 0) : 0;
+        let zoom = 1;
+        try {
+            const cs = winGetComputedStyle.call(window, docEl);
+            zoom = parseFloat(cssGetPropertyValue.call(cs, "zoom")) || 1;
+        } catch (_) {}
+        const docScrollH = elGetScrollHeight ? (elGetScrollHeight.call(docEl) * zoom) : 0;
+        const bodyScrollH = (body && elGetScrollHeight) ? (elGetScrollHeight.call(body) * zoom) : 0;
+        const rawH = Math.max(24, Math.ceil(Math.max(rectH, bodyRectH, docScrollH, bodyScrollH)));
+        const clamped = rawH > MAX_FRAME_HEIGHT;
+        const nextH = clamped ? MAX_FRAME_HEIGHT : rawH;
+        const docElStyle = getElStyle(docEl);
+        if (docElStyle) {
+            cssSetProperty.call(docElStyle, "overflow-y", clamped ? "auto" : "hidden", "important");
+        }
         const prevH = lastHeights.get(frame) || 0;
         if (Math.abs(nextH - prevH) >= 2) {
             lastHeights.set(frame, nextH);
@@ -261,41 +380,44 @@
         if (!frame.hasAttribute("srcdoc")) return false;
         let doc;
         try {
-            doc = frame.contentDocument;
+            doc = frameGetDoc ? frameGetDoc.call(frame) : frame.contentDocument;
         } catch (_) {
             return false;
         }
-        if (!doc || doc.URL === "about:blank") return false;
+        if (!doc || docGetUrl.call(doc) === "about:blank") return false;
 
         if (!boundDocs.has(doc)) {
             boundDocs.add(doc);
-            doc.addEventListener("load", () => sizeFrame(frame, doc), true);
-            doc.addEventListener("click", (event) => {
+            addListener.call(doc, "load", () => sizeFrame(frame, doc), true);
+            addListener.call(doc, "click", (event) => {
                 closeMenu();
                 onLinkClick(event);
             }, true);
-            doc.addEventListener("auxclick", onLinkClick, true);
-            doc.addEventListener("mousemove", onFrameHover, { passive: true });
-            doc.addEventListener("mouseleave", hideLinkPreview, { passive: true });
+            addListener.call(doc, "auxclick", onLinkClick, true);
+            addListener.call(doc, "mousemove", onFrameHover, { passive: true });
+            addListener.call(doc, "mouseleave", hideLinkPreview, { passive: true });
         }
 
-        if (doc.readyState !== "loading" && doc.body && !foldedDocs.has(doc)) {
+        const readyState = docGetReadyState.call(doc);
+        const body = docGetBody.call(doc);
+        if (readyState !== "loading" && body && !foldedDocs.has(doc)) {
             foldedDocs.add(doc);
             try {
                 foldReplyQuote(doc, () => sizeFrame(frame, doc));
             } catch (_) {}
         }
 
-        if (doc.body && !observedDocs.has(doc)) {
+        const docEl = docGetElement.call(doc);
+        if (body && !observedDocs.has(doc)) {
             observedDocs.add(doc);
             sizeFrame(frame, doc);
             if (typeof ResizeObserver === "function") {
                 const observer = new ResizeObserver(() => sizeFrame(frame, doc));
-                observer.observe(doc.documentElement);
-                observer.observe(doc.body);
+                if (docEl) observer.observe(docEl);
+                observer.observe(body);
             }
             requestAnimationFrame(() => sizeFrame(frame, doc));
-        } else if (doc.body) {
+        } else if (body) {
             sizeFrame(frame, doc);
         }
 
@@ -502,16 +624,17 @@
             for (const frame of document.querySelectorAll("iframe.km-frame")) {
                 let doc;
                 try {
-                    doc = frame.contentDocument;
+                    doc = frameGetDoc ? frameGetDoc.call(frame) : frame.contentDocument;
                 } catch (_) {
                     continue;
                 }
                 if (!doc) continue;
-                const sel = doc.getSelection();
+                const sel = docGetSelection.call(doc);
                 if (sel && !sel.isCollapsed && String(sel).length > 0) {
                     try {
-                        doc.defaultView.focus();
-                        if (doc.execCommand("copy")) {
+                        const docView = docGetDefaultView ? docGetDefaultView.call(doc) : null;
+                        if (docView && winFocus) winFocus.call(docView);
+                        if (docExecCommand.call(doc, "copy")) {
                             event.preventDefault();
                             event.stopPropagation();
                         }

@@ -10,6 +10,8 @@
 //! 自包含组件：数据由集成者通过 [`ContactsState::set_contacts`] 注入，
 //! 组件内部按搜索词做客户端过滤以便即时反馈。
 
+use std::collections::BTreeSet;
+
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -102,6 +104,10 @@ pub struct ContactsState {
     selected_group: Option<String>,
     /// 集成者注入的联系人（set_contacts 时按自定义优先 + 邮件数降序排列）。
     contacts: Vec<KnownContact>,
+    /// 缓存排序去重后的分组列表（仅在 set_contacts 时重算）。
+    cached_groups: Vec<String>,
+    /// 缓存当前搜索/分组过滤后的联系人下标列表（指向 `contacts`）。
+    cached_visible: Vec<usize>,
     /// 当前选中的联系人下标（指向过滤后的列表）。
     selected: usize,
     /// F-5 演示模式（CRUD 与导入按钮禁用）。
@@ -124,6 +130,7 @@ impl ContactsState {
             if matches!(event, InputEvent::Change) {
                 let query = input.read(cx).value().to_string();
                 this.query = query.clone();
+                this.rebuild_visible_cache();
                 this.selected = 0;
                 this.confirm_delete = None;
                 cx.emit(ContactsEvent::QueryChanged(query));
@@ -136,6 +143,8 @@ impl ContactsState {
             query: String::new(),
             selected_group: None,
             contacts: Vec::new(),
+            cached_groups: Vec::new(),
+            cached_visible: Vec::new(),
             selected: 0,
             demo_mode: false,
             editor: None,
@@ -144,10 +153,19 @@ impl ContactsState {
         }
     }
 
-    /// 注入联系人列表；内部按自定义优先 + 往来邮件数降序排序。
+    /// 注入联系人列表；内部按自定义优先 + 往来邮件数降序排序，并按稳定标识保留选中项。
     pub fn set_contacts(&mut self, items: Vec<KnownContact>) {
+        let prev_identity = self.selected_identity();
         self.contacts = sort_contacts_desc(items);
-        self.selected = 0;
+        self.cached_groups = compute_all_groups(&self.contacts);
+        if let Some(ref g) = self.selected_group {
+            if !self.cached_groups.iter().any(|cg| cg == g) {
+                self.selected_group = None;
+            }
+        }
+        self.rebuild_visible_cache();
+        self.selected =
+            resolve_selected_index(&self.contacts, &self.cached_visible, prev_identity.as_ref());
     }
 
     /// 注入演示模式标记（CRUD / 导入按钮禁用，与全局 demo 惯例一致）。
@@ -330,32 +348,98 @@ impl ContactsState {
         cx.notify();
     }
 
-    /// 收集所有去重后的分组标签。
-    fn all_groups(&self) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        for c in &self.contacts {
-            for g in &c.groups {
-                if !g.is_empty() && !out.iter().any(|existing| existing == g) {
-                    out.push(g.clone());
-                }
-            }
+    fn selected_identity(&self) -> Option<ContactIdentity> {
+        if self.cached_visible.is_empty() {
+            return None;
         }
-        out.sort();
-        out
+        let vis_idx = self.selected.min(self.cached_visible.len() - 1);
+        let contact = self.contacts.get(*self.cached_visible.get(vis_idx)?)?;
+        Some(ContactIdentity {
+            id: contact.id,
+            email: contact.email.clone(),
+        })
     }
 
-    /// 过滤后的联系人（搜索词 + 分组筛选）。
-    fn visible_contacts(&self) -> Vec<&KnownContact> {
-        self.contacts
-            .iter()
-            .filter(|c| {
-                self.selected_group
-                    .as_ref()
-                    .is_none_or(|g| c.groups.iter().any(|cg| cg == g))
-                    && contact_matches(c, &self.query)
-            })
-            .collect()
+    fn rebuild_visible_cache(&mut self) {
+        self.cached_visible =
+            compute_visible_indices(&self.contacts, self.selected_group.as_deref(), &self.query);
     }
+
+    fn emit_export(&self, kind: ContactExportKind, cx: &mut Context<Self>) {
+        let items: Vec<KnownContact> = self
+            .cached_visible
+            .iter()
+            .filter_map(|&ix| self.contacts.get(ix).cloned())
+            .collect();
+        cx.emit(ContactsEvent::ExportContacts { kind, items });
+        cx.notify();
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ContactIdentity {
+    id: u32,
+    email: String,
+}
+
+/// 收集并去重排序所有非空分组标签（O(N·G log G)）。
+fn compute_all_groups(contacts: &[KnownContact]) -> Vec<String> {
+    let mut set: BTreeSet<&str> = BTreeSet::new();
+    for c in contacts {
+        for g in &c.groups {
+            if !g.is_empty() {
+                set.insert(g.as_str());
+            }
+        }
+    }
+    set.into_iter().map(str::to_string).collect()
+}
+
+/// 计算匹配当前分组与搜索词的联系人下标列表。
+fn compute_visible_indices(
+    contacts: &[KnownContact],
+    selected_group: Option<&str>,
+    query: &str,
+) -> Vec<usize> {
+    let q_lower = query.trim().to_lowercase();
+    contacts
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            selected_group.is_none_or(|g| c.groups.iter().any(|cg| cg == g))
+                && contact_matches_lower(c, &q_lower)
+        })
+        .map(|(ix, _)| ix)
+        .collect()
+}
+
+/// 根据刷新前的稳定标识（优先自定义联系人 `id`，其次大小写无关邮箱）解析新的可见下标。
+fn resolve_selected_index(
+    contacts: &[KnownContact],
+    visible_indices: &[usize],
+    prev: Option<&ContactIdentity>,
+) -> usize {
+    let Some(prev) = prev else {
+        return 0;
+    };
+    if prev.id > 0 {
+        if let Some(pos) = visible_indices
+            .iter()
+            .position(|&ix| contacts.get(ix).is_some_and(|c| c.id == prev.id))
+        {
+            return pos;
+        }
+    }
+    if !prev.email.is_empty() {
+        if let Some(pos) = visible_indices.iter().position(|&ix| {
+            contacts
+                .get(ix)
+                .is_some_and(|c| c.email.eq_ignore_ascii_case(&prev.email))
+        }) {
+            return pos;
+        }
+    }
+    0
 }
 
 /// 自定义联系人优先，其余按往来邮件数降序（同数按姓名升序稳定次序）。
@@ -369,15 +453,22 @@ fn sort_contacts_desc(mut items: Vec<KnownContact>) -> Vec<KnownContact> {
     items
 }
 
+fn contact_matches_lower(contact: &KnownContact, q_lower: &str) -> bool {
+    q_lower.is_empty()
+        || contact.name.to_lowercase().contains(q_lower)
+        || contact.email.to_lowercase().contains(q_lower)
+        || contact.organization.to_lowercase().contains(q_lower)
+        || contact.phone.to_lowercase().contains(q_lower)
+        || contact
+            .groups
+            .iter()
+            .any(|g| g.to_lowercase().contains(q_lower))
+}
+
 /// 搜索词匹配：空串匹配全部；否则忽略大小写的子串匹配姓名、邮箱、组织、电话或分组。
+#[cfg(test)]
 fn contact_matches(contact: &KnownContact, query: &str) -> bool {
-    let q = query.trim().to_lowercase();
-    q.is_empty()
-        || contact.name.to_lowercase().contains(&q)
-        || contact.email.to_lowercase().contains(&q)
-        || contact.organization.to_lowercase().contains(&q)
-        || contact.phone.to_lowercase().contains(&q)
-        || contact.groups.iter().any(|g| g.to_lowercase().contains(&q))
+    contact_matches_lower(contact, &query.trim().to_lowercase())
 }
 
 /// 联系人行（头像 + 姓名/邮箱 + 邮件数胶囊）。
@@ -470,26 +561,32 @@ impl Render for ContactsState {
             p.accent_soft(),
         );
 
-        let visible = self.visible_contacts();
-        let selected = if visible.is_empty() {
+        let visible_len = self.cached_visible.len();
+        let selected = if visible_len == 0 {
             0
         } else {
-            self.selected.min(visible.len() - 1)
+            self.selected.min(visible_len - 1)
         };
-        let selected_contact = visible.get(selected).cloned();
-        let visible_len = visible.len();
+        let selected_contact = self
+            .cached_visible
+            .get(selected)
+            .and_then(|&ix| self.contacts.get(ix));
 
-        let rows: Vec<Stateful<Div>> = visible
+        let rows: Vec<Stateful<Div>> = self
+            .cached_visible
             .iter()
             .enumerate()
-            .map(|(ix, contact)| {
-                contact_row(contact, ix == selected, &p).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        // 选中该联系人（下标指向当前过滤后的列表）。
-                        this.selected = ix;
-                        cx.notify();
-                    },
-                ))
+            .filter_map(|(ix, &contact_ix)| {
+                let contact = self.contacts.get(contact_ix)?;
+                Some(
+                    contact_row(contact, ix == selected, &p).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            // 选中该联系人（下标指向当前过滤后的列表）。
+                            this.selected = ix;
+                            cx.notify();
+                        },
+                    )),
+                )
             })
             .collect();
 
@@ -513,45 +610,32 @@ impl Render for ContactsState {
                 ))
             });
 
-        // F-5：「导出 ▾」下拉，导出当前过滤后的联系人列表。
-        let export_items: Vec<KnownContact> = visible.iter().map(|c| (*c).clone()).collect();
+        // F-5：「导出 ▾」下拉，导出当前过滤后的联系人列表（点击时再按需组装）。
         let entity = cx.entity();
         let export_button = Button::new("contact-export")
             .ghost()
             .compact()
             .icon(IconName::Download)
-            .disabled(export_items.is_empty())
-            .tooltip(if export_items.is_empty() {
+            .disabled(visible_len == 0)
+            .tooltip(if visible_len == 0 {
                 "暂无可导出的联系人"
             } else {
                 "导出联系人"
             })
             .dropdown_menu(move |menu, _, _| {
-                let items = export_items.clone();
-                let entity = entity.clone();
-                let vcf_items = items.clone();
                 let entity_vcf = entity.clone();
+                let entity_csv = entity.clone();
                 menu.item(
                     PopupMenuItem::new("导出为 vCard (.vcf)").on_click(move |_, _, cx| {
-                        let items = vcf_items.clone();
-                        entity_vcf.update(cx, |_this, cx| {
-                            cx.emit(ContactsEvent::ExportContacts {
-                                kind: ContactExportKind::Vcard,
-                                items,
-                            });
-                            cx.notify();
+                        entity_vcf.update(cx, |this, cx| {
+                            this.emit_export(ContactExportKind::Vcard, cx);
                         });
                     }),
                 )
                 .item(
                     PopupMenuItem::new("导出为 CSV (.csv)").on_click(move |_, _, cx| {
-                        let items = items.clone();
-                        entity.update(cx, |_this, cx| {
-                            cx.emit(ContactsEvent::ExportContacts {
-                                kind: ContactExportKind::Csv,
-                                items,
-                            });
-                            cx.notify();
+                        entity_csv.update(cx, |this, cx| {
+                            this.emit_export(ContactExportKind::Csv, cx);
                         });
                     }),
                 )
@@ -1136,8 +1220,7 @@ impl Render for ContactsState {
                                     .flex_shrink_0()
                                     .child(Input::new(&self.search_input)),
                             )
-                            .when(!self.all_groups().is_empty(), |col| {
-                                let groups = self.all_groups();
+                            .when(!self.cached_groups.is_empty(), |col| {
                                 let selected_group = self.selected_group.clone();
                                 col.child(
                                     h_flex()
@@ -1153,25 +1236,29 @@ impl Render for ContactsState {
                                                 .label("全部")
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.selected_group = None;
+                                                    this.rebuild_visible_cache();
                                                     this.selected = 0;
                                                     cx.notify();
                                                 })),
                                         )
-                                        .children(groups.into_iter().enumerate().map(|(i, g)| {
-                                            let is_sel =
-                                                selected_group.as_deref() == Some(g.as_str());
-                                            let g_click = g.clone();
-                                            Button::new(("contact-group", i))
-                                                .ghost()
-                                                .compact()
-                                                .selected(is_sel)
-                                                .label(g)
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.selected_group = Some(g_click.clone());
-                                                    this.selected = 0;
-                                                    cx.notify();
-                                                }))
-                                        })),
+                                        .children(self.cached_groups.iter().enumerate().map(
+                                            |(i, g)| {
+                                                let is_sel =
+                                                    selected_group.as_deref() == Some(g.as_str());
+                                                let g_click = g.clone();
+                                                Button::new(("contact-group", i))
+                                                    .ghost()
+                                                    .compact()
+                                                    .selected(is_sel)
+                                                    .label(g.clone())
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.selected_group = Some(g_click.clone());
+                                                        this.rebuild_visible_cache();
+                                                        this.selected = 0;
+                                                        cx.notify();
+                                                    }))
+                                            },
+                                        )),
                                 )
                             })
                             .child(
@@ -1181,7 +1268,7 @@ impl Render for ContactsState {
                                     .min_h_0()
                                     .overflow_y_scrollbar()
                                     .py_1()
-                                    .when(visible.is_empty(), |el| {
+                                    .when(visible_len == 0, |el| {
                                         el.child(
                                             div()
                                                 .px_3()
@@ -1261,5 +1348,77 @@ mod tests {
         assert_eq!(sorted[0].email, "custom@example.com");
         assert!(!sorted[1].custom);
         assert_eq!(sorted[1].name, "高");
+    }
+
+    #[test]
+    fn compute_all_groups_dedups_and_sorts_ignoring_empty() {
+        let mut a = contact("A", "a@example.com", 1);
+        a.groups = vec!["工作".to_string(), "".to_string(), "VIP".to_string()];
+        let mut b = contact("B", "b@example.com", 2);
+        b.groups = vec!["VIP".to_string(), "家庭".to_string()];
+        assert_eq!(
+            compute_all_groups(&[a, b]),
+            vec!["VIP".to_string(), "家庭".to_string(), "工作".to_string()]
+        );
+    }
+
+    #[test]
+    fn compute_visible_indices_filters_by_group_and_query() {
+        let mut a = contact("Alice", "alice@acme.test", 5);
+        a.groups = vec!["工作".to_string()];
+        let mut b = contact("Bob", "bob@home.test", 3);
+        b.groups = vec!["家庭".to_string()];
+        let c = contact("Charlie", "charlie@acme.test", 1);
+        let list = [a, b, c];
+
+        assert_eq!(compute_visible_indices(&list, None, ""), vec![0, 1, 2]);
+        assert_eq!(compute_visible_indices(&list, Some("工作"), ""), vec![0]);
+        assert_eq!(compute_visible_indices(&list, None, "ACME"), vec![0, 2]);
+        assert_eq!(
+            compute_visible_indices(&list, Some("工作"), "charlie"),
+            Vec::<usize>::new()
+        );
+    }
+
+    #[test]
+    fn resolve_selected_index_preserves_contact_by_id_or_email_across_refresh() {
+        let mut custom_bob = contact("Bob", "bob@example.com", 1);
+        custom_bob.custom = true;
+        custom_bob.id = 42;
+        let alice = contact("Alice", "alice@example.com", 10);
+        let carol = contact("Carol", "carol@example.com", 2);
+        let list = sort_contacts_desc(vec![alice.clone(), custom_bob.clone(), carol.clone()]);
+        let visible = compute_visible_indices(&list, None, "");
+
+        // 按自定义联系人 ID 保留（即便邮箱已修改、排序位置变化）。
+        let mut updated_bob = custom_bob;
+        updated_bob.email = "bob.new@example.com".to_string();
+        let list2 = sort_contacts_desc(vec![carol.clone(), updated_bob, alice.clone()]);
+        let visible2 = compute_visible_indices(&list2, None, "");
+        let prev_custom = ContactIdentity {
+            id: 42,
+            email: "bob@example.com".to_string(),
+        };
+        let idx = resolve_selected_index(&list2, &visible2, Some(&prev_custom));
+        assert_eq!(list2[visible2[idx]].id, 42);
+
+        // 按邮箱（大小写无关）保留聚合联系人（id == 0）。
+        let mut dave = contact("Dave", "dave@example.com", 99);
+        dave.custom = false;
+        let list3 = sort_contacts_desc(vec![carol, dave, alice]);
+        let visible3 = compute_visible_indices(&list3, None, "");
+        let prev_agg = ContactIdentity {
+            id: 0,
+            email: "ALICE@EXAMPLE.COM".to_string(),
+        };
+        let idx_alice = resolve_selected_index(&list3, &visible3, Some(&prev_agg));
+        assert_eq!(list3[visible3[idx_alice]].email, "alice@example.com");
+
+        // 找不到目标时回退到 0。
+        let missing = ContactIdentity {
+            id: 999,
+            email: "gone@example.com".to_string(),
+        };
+        assert_eq!(resolve_selected_index(&list, &visible, Some(&missing)), 0);
     }
 }

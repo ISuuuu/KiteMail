@@ -117,6 +117,136 @@ pub(crate) fn top_insertion_offset(html: &str) -> usize {
     pos
 }
 
+/// 按引号感知查找 HTML 标签结束符 `>` 的后一位字节索引。
+fn find_tag_end_quote_aware(html: &str, mut i: usize) -> Option<usize> {
+    let bytes = html.as_bytes();
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(i + 1),
+            None => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_closing_raw_tag_end(html: &str, start: usize, close_prefix: &[u8]) -> Option<usize> {
+    let bytes = html.as_bytes();
+    let mut i = start;
+    while i + close_prefix.len() <= bytes.len() {
+        if bytes[i..i + close_prefix.len()].eq_ignore_ascii_case(close_prefix)
+            && bytes
+                .get(i + close_prefix.len())
+                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
+        {
+            return find_tag_end_quote_aware(html, i + close_prefix.len());
+        }
+        i += 1;
+    }
+    None
+}
+
+/// 兜底剥离 HTML 邮件中的 `<link ...>` / `</link>` 标签（如外链样式表、`dns-prefetch`、
+/// `preconnect`、图标预取等），保留注释与 `<style>`/`<script>`/`<textarea>`/`<title>` 原始内容。
+pub(crate) fn strip_link_tags(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let bytes = html.as_bytes();
+    let len = bytes.len();
+    let mut pos = 0usize;
+
+    while pos < len {
+        let Some(rel) = html[pos..].find('<') else {
+            out.push_str(&html[pos..]);
+            break;
+        };
+        out.push_str(&html[pos..pos + rel]);
+        let tag_start = pos + rel;
+
+        if html[tag_start..].starts_with("<!--") {
+            if let Some(end_rel) = html[tag_start + 4..].find("-->") {
+                let end = tag_start + 4 + end_rel + 3;
+                out.push_str(&html[tag_start..end]);
+                pos = end;
+            } else {
+                out.push_str(&html[tag_start..]);
+                break;
+            }
+            continue;
+        }
+
+        if bytes
+            .get(tag_start + 1)
+            .is_some_and(|b| *b == b'!' || *b == b'?')
+        {
+            if let Some(tag_end) = find_tag_end_quote_aware(html, tag_start + 1) {
+                out.push_str(&html[tag_start..tag_end]);
+                pos = tag_end;
+            } else {
+                out.push_str(&html[tag_start..]);
+                break;
+            }
+            continue;
+        }
+
+        let Some(tag_end) = find_tag_end_quote_aware(html, tag_start + 1) else {
+            out.push_str(&html[tag_start..]);
+            break;
+        };
+
+        let inner = &html[tag_start + 1..tag_end - 1];
+        let trimmed = inner.trim_start();
+        let is_closing = trimmed.starts_with('/');
+        let name_slice = if is_closing {
+            trimmed[1..].trim_start()
+        } else {
+            trimmed
+        };
+        let name_end = name_slice
+            .find(|c: char| c.is_ascii_whitespace() || c == '/')
+            .unwrap_or(name_slice.len());
+        let tag_name = &name_slice[..name_end];
+
+        if tag_name.eq_ignore_ascii_case("link") {
+            pos = tag_end;
+            continue;
+        }
+
+        if !is_closing {
+            let close_prefix: Option<&[u8]> = if tag_name.eq_ignore_ascii_case("style") {
+                Some(b"</style")
+            } else if tag_name.eq_ignore_ascii_case("script") {
+                Some(b"</script")
+            } else if tag_name.eq_ignore_ascii_case("textarea") {
+                Some(b"</textarea")
+            } else if tag_name.eq_ignore_ascii_case("title") {
+                Some(b"</title")
+            } else {
+                None
+            };
+            if let Some(prefix) = close_prefix {
+                if let Some(close_end) = find_closing_raw_tag_end(html, tag_end, prefix) {
+                    out.push_str(&html[tag_start..close_end]);
+                    pos = close_end;
+                } else {
+                    out.push_str(&html[tag_start..]);
+                    break;
+                }
+                continue;
+            }
+        }
+
+        out.push_str(&html[tag_start..tag_end]);
+        pos = tag_end;
+    }
+
+    out
+}
+
 fn build_card_frame_html(
     body_text: &str,
     body_html: Option<&str>,
@@ -126,11 +256,12 @@ fn build_card_frame_html(
 ) -> (String, usize) {
     let (source_html, blocked_images) =
         if let Some(raw_html) = body_html.filter(|s| !s.trim().is_empty()) {
-            if block_remote {
+            let (base, blocked) = if block_remote {
                 strip_remote_images_for_webview(raw_html)
             } else {
                 (raw_html.to_string(), 0)
-            }
+            };
+            (strip_link_tags(&base), blocked)
         } else {
             (plain_text_to_html(body_text), 0)
         };
@@ -1140,5 +1271,56 @@ mod tests {
             .unwrap();
         let p_pos = doc_dt.find("<p><!-- <head> -->").unwrap();
         assert!(dt_pos < csp_pos && csp_pos < p_pos);
+    }
+
+    #[test]
+    fn strip_link_tags_removes_link_elements_and_preserves_other_markup() {
+        let raw = concat!(
+            "<head>",
+            "<link rel=\"stylesheet\" href=\"https://evil.example/a.css\">",
+            "<LINK rel='dns-prefetch' title='a>b' href='//tracker.example' />",
+            "<style>/* <link rel=\"stylesheet\"> */ p { color: #111; }</style>",
+            "<!-- <link rel=\"icon\" href=\"https://evil.example/fav.ico\"> -->",
+            "</head>",
+            "<body><linker>keep</linker><p>ok</p></link></body>"
+        );
+        let cleaned = strip_link_tags(raw);
+        assert!(!cleaned.contains("evil.example/a.css"));
+        assert!(!cleaned.contains("tracker.example"));
+        assert!(!cleaned.contains("</link>"));
+        assert!(cleaned.contains("/* <link rel=\"stylesheet\"> */"));
+        assert!(
+            cleaned.contains("<!-- <link rel=\"icon\" href=\"https://evil.example/fav.ico\"> -->")
+        );
+        assert!(cleaned.contains("<linker>keep</linker>"));
+        assert!(cleaned.contains("<p>ok</p>"));
+
+        for block_remote in [true, false] {
+            let (frame_doc, _) = build_card_frame_html(
+                "ok",
+                Some("<link rel=\"stylesheet\" href=\"https://evil.example/x.css\"><p>Hi</p>"),
+                block_remote,
+                false,
+                100,
+            );
+            assert!(!frame_doc.contains("<link"));
+            assert!(frame_doc.contains("<p>Hi</p>"));
+        }
+    }
+
+    #[test]
+    fn bridge_scripts_enforce_height_cap_and_dom_clobbering_guards() {
+        let thread_js = include_str!("reader_thread.js");
+        let scroll_js = include_str!("thread_scroll.js");
+        assert!(thread_js.contains("MAX_FRAME_HEIGHT = 65536"));
+        assert!(thread_js.contains("overflow-y"));
+        for js in [thread_js, scroll_js] {
+            assert!(js.contains("Document.prototype"));
+            assert!(js.contains("Node.prototype"));
+            assert!(js.contains("Element.prototype"));
+            assert!(js.contains("docQuerySelector.call(doc"));
+            assert!(js.contains("docCreateElement.call(doc"));
+            assert!(js.contains("elClosest.call("));
+        }
     }
 }

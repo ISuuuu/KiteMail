@@ -16,7 +16,7 @@
 //!   「移回收件箱」（对齐原版 message_row / card_menu 语义）；
 //!   草稿视图行右键为「打开草稿 / 删除草稿」。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -32,7 +32,7 @@ use gpui_kit::{
     Styled, Window, WindowControlArea,
 };
 use kitemail_mail_core::config::ListColumn;
-use kitemail_mail_core::{date_group_label, LocalDraft, MessageSort, MessageSummary, SearchScope};
+use kitemail_mail_core::{LocalDraft, MessageSort, MessageSummary, SearchScope};
 
 use crate::app::{
     ColumnResizeDrag, CurrentView, HylkiApp, PendingRowAction, ReaderPosition, RightPaneMode,
@@ -68,6 +68,84 @@ const ROW_HEIGHT: f32 = 82.0;
 /// 紧凑列表行最小高度（偏好 compact_list，隐藏摘要行，方案文档五.2）。
 const COMPACT_ROW_HEIGHT: f32 = 64.0;
 
+const DATE_GROUP_LABELS: [&str; 5] = ["今天", "昨天", "最近 7 天", "最近 14 天", "更早"];
+
+fn find_message_summary_in_app(app: &HylkiApp, msg_id: u32) -> Option<&MessageSummary> {
+    app.current_page
+        .items
+        .iter()
+        .chain(app.server_search_results.iter())
+        .chain(app.thread_children_cache.values().flatten())
+        .find(|m| m.id == msg_id)
+}
+
+/// 仅在存在服务端搜索结果时构造去重表，返回需要追加到列表尾部的远端结果下标。
+fn collect_extra_remote_indices(local: &[MessageSummary], remote: &[MessageSummary]) -> Vec<usize> {
+    if remote.is_empty() {
+        return Vec::new();
+    }
+    let cap = local.len() + remote.len();
+    let mut seen_ids: HashSet<u32> = HashSet::with_capacity(cap);
+    let mut seen_uid_keys: HashSet<(u32, u32)> = HashSet::with_capacity(cap);
+    for msg in local {
+        seen_ids.insert(msg.id);
+        seen_uid_keys.insert((msg.account_id, msg.uid));
+    }
+    let mut extra = Vec::new();
+    for (idx, msg) in remote.iter().enumerate() {
+        if !seen_ids.contains(&msg.id) && !seen_uid_keys.contains(&(msg.account_id, msg.uid)) {
+            seen_ids.insert(msg.id);
+            seen_uid_keys.insert((msg.account_id, msg.uid));
+            extra.push(idx);
+        }
+    }
+    extra
+}
+
+fn local_day_from_ts(ts: i64) -> Option<chrono::NaiveDate> {
+    chrono::DateTime::from_timestamp(ts, 0).map(|dt| dt.with_timezone(&chrono::Local).date_naive())
+}
+
+fn date_group_index_for_day(date_ts: i64, today: Option<chrono::NaiveDate>) -> usize {
+    if date_ts <= 0 {
+        return 4;
+    }
+    let Some(today) = today else {
+        return 4;
+    };
+    let Some(msg_day) = local_day_from_ts(date_ts) else {
+        return 4;
+    };
+    let delta_days = today.signed_duration_since(msg_day).num_days();
+    if delta_days <= 0 {
+        0
+    } else if delta_days == 1 {
+        1
+    } else if delta_days <= 6 {
+        2
+    } else if delta_days <= 13 {
+        3
+    } else {
+        4
+    }
+}
+
+fn compute_date_group_plan<'a>(
+    items: impl Iterator<Item = &'a MessageSummary>,
+    item_len_hint: usize,
+    now_ts: i64,
+) -> (Vec<u8>, [usize; 5]) {
+    let today = local_day_from_ts(now_ts);
+    let mut indices = Vec::with_capacity(item_len_hint);
+    let mut counts = [0usize; 5];
+    for msg in items {
+        let g = date_group_index_for_day(msg.date_ts, today);
+        indices.push(g as u8);
+        counts[g] += 1;
+    }
+    (indices, counts)
+}
+
 /// 邮件行右键菜单（方案文档五.3 + B-2）。
 ///
 /// `draft` 为 `Some` 时该行是本地草稿行，菜单切换为「打开草稿 / 删除草稿」。
@@ -86,10 +164,6 @@ fn row_context_menu(
     let message_id = msg.id;
     let folder_id = msg.folder_id;
     let uid = msg.uid;
-    let folder_path = msg.folder_path.clone();
-    let msg_tags = msg.tags.clone();
-    let msg_sender = msg.sender.clone();
-    let msg_subject = msg.subject.clone();
     let snoozed_until_ts = msg.snoozed_until_ts;
     row.context_menu(move |menu, window, cx| {
         let entity = entity.clone();
@@ -142,17 +216,6 @@ fn row_context_menu(
         let entity_for_copy = entity.clone();
         let entity_for_source = entity.clone();
         let entity_for_eml = entity.clone();
-        // 内层 on_click 为 move 闭包，需逐项克隆（外层 builder 是 Fn，可多次调用）。
-        let folder_path_for_seen = folder_path.clone();
-        let folder_path_for_flag = folder_path.clone();
-        let folder_path_for_reply = folder_path.clone();
-        let folder_path_for_reply_all = folder_path.clone();
-        let folder_path_for_forward = folder_path.clone();
-        let folder_path_for_edit_new = folder_path.clone();
-        let folder_path_for_copy = folder_path.clone();
-        let folder_path_for_source = folder_path.clone();
-        let folder_path_for_eml = folder_path.clone();
-        let current_folder_path = folder_path.clone();
         let (
             demo_mode,
             exporting_eml,
@@ -160,6 +223,10 @@ fn row_context_menu(
             inbox_path,
             folders_for_move,
             all_folders_for_copy,
+            folder_path,
+            msg_tags,
+            msg_sender,
+            msg_subject,
         ) = {
             let app = entity.read(cx);
             let account_folders: Vec<(String, String)> = app
@@ -188,6 +255,7 @@ fn row_context_menu(
                     (a.id, app.account_label_for(a.id), folders)
                 })
                 .collect();
+            let summary = find_message_summary_in_app(&app, message_id);
             (
                 app.demo_mode,
                 app.pending_eml_export == Some(message_id),
@@ -195,14 +263,29 @@ fn row_context_menu(
                 app.inbox_folder_path(account_id),
                 account_folders,
                 all_account_folders,
+                summary.map(|m| m.folder_path.clone()).unwrap_or_default(),
+                summary.map(|m| m.tags.clone()).unwrap_or_default(),
+                summary.map(|m| m.sender.clone()).unwrap_or_default(),
+                summary.map(|m| m.subject.clone()).unwrap_or_default(),
             )
         };
-        let tags_for_menu = msg_tags.clone();
-        let sender_for_contact = msg_sender.clone();
-        let sender_for_filter = msg_sender.clone();
-        let subject_for_filter = msg_subject.clone();
+        let folder_path: SharedString = folder_path.into();
+        let folder_path_for_seen = folder_path.clone();
+        let folder_path_for_flag = folder_path.clone();
+        let folder_path_for_reply = folder_path.clone();
+        let folder_path_for_reply_all = folder_path.clone();
+        let folder_path_for_forward = folder_path.clone();
+        let folder_path_for_edit_new = folder_path.clone();
+        let folder_path_for_copy = folder_path.clone();
+        let folder_path_for_source = folder_path.clone();
+        let folder_path_for_eml = folder_path.clone();
+        let current_folder_path = folder_path.clone();
+        let tags_for_menu = msg_tags;
+        let sender_for_contact: SharedString = msg_sender.into();
+        let sender_for_filter = sender_for_contact.clone();
+        let subject_for_filter = msg_subject;
         let entity_for_popout = entity.clone();
-        let folder_path_for_popout = folder_path.clone();
+        let folder_path_for_popout = folder_path;
         // B-2 顶部：独立窗口 / 回复 / 回复全部 / 转发（正文未就绪时挂起动作，加载后执行）。
         let mut menu = menu
             .item(
@@ -288,30 +371,18 @@ fn row_context_menu(
                     "标记为未读"
                 })
                 .on_click(move |_, _, cx| {
+                    let path = folder_path_for_seen.to_string();
                     entity.update(cx, |this, cx| {
-                        this.set_row_seen(
-                            account_id,
-                            message_id,
-                            uid,
-                            folder_path_for_seen.clone(),
-                            !unread,
-                            cx,
-                        );
+                        this.set_row_seen(account_id, message_id, uid, path, !unread, cx);
                     });
                 }),
             )
             .item(
                 PopupMenuItem::new(if flagged { "取消星标" } else { "加星标" }).on_click(
                     move |_, _, cx| {
+                        let path = folder_path_for_flag.to_string();
                         entity_for_flag.update(cx, |this, cx| {
-                            this.set_row_flagged(
-                                account_id,
-                                message_id,
-                                uid,
-                                folder_path_for_flag.clone(),
-                                !flagged,
-                                cx,
-                            );
+                            this.set_row_flagged(account_id, message_id, uid, path, !flagged, cx);
                         });
                     },
                 ),
@@ -416,7 +487,7 @@ fn row_context_menu(
                         return sub;
                     }
                     for (fname, fpath) in &folders_for_move {
-                        let is_current = *fpath == current_folder_path;
+                        let is_current = fpath.as_str() == current_folder_path.as_ref();
                         let target_path = fpath.clone();
                         let e_move = entity_for_move.clone();
                         sub = sub.item(
@@ -525,7 +596,7 @@ fn row_context_menu(
                 })
                 .disabled(exporting_eml)
                 .on_click(move |_, _, cx| {
-                    let p = folder_path_for_eml.clone();
+                    let p = folder_path_for_eml.to_string();
                     entity_for_eml.update(cx, |this, cx| {
                         this.request_export_eml(account_id, message_id, uid, p, cx);
                     });
@@ -655,12 +726,12 @@ fn render_headings_bar(
     app: &HylkiApp,
     p: &theme::HylkiPalette,
     list: &EffectiveList,
+    wide_columns: &[(ListColumn, f32)],
+    show_recipients: bool,
     cx: &mut Context<HylkiApp>,
 ) -> gpui_kit::AnyElement {
-    let columns = visible_columns(app, list);
     let current_sort = app.list_sort;
     let show_avatars = list.show_avatars;
-    let show_recipients = app.list_view_shows_recipients();
 
     let mut bar = h_flex()
         .id("list-headings-bar")
@@ -685,8 +756,7 @@ fn render_headings_bar(
     // 未读圆点占位
     bar = bar.child(div().w(px(10.0)).flex_shrink_0());
 
-    for col in columns {
-        let width = app.column_width(col);
+    for &(col, width) in wide_columns {
         let arrow = column_sort_arrow(col, current_sort);
         let is_sorted = arrow.is_some();
         let next_sort = column_sort_for(col, current_sort);
@@ -763,6 +833,17 @@ fn render_headings_bar(
     bar.into_any_element()
 }
 
+struct RowRenderShared<'a> {
+    show_account_tag: bool,
+    show_recipients: bool,
+    list_focused: bool,
+    now_ts: i64,
+    list: EffectiveList,
+    wide_columns: &'a [(ListColumn, f32)],
+    date_style: &'a str,
+    clock_style: &'a str,
+}
+
 /// 列表行（圆角卡片 / 宽表单行表格）。
 ///
 /// P3 状态参数：`list_focused` 为「列表持焦点」近似态（见 render 中的计算），
@@ -773,22 +854,19 @@ fn message_row(
     msg: &MessageSummary,
     draft: Option<LocalDraft>,
     is_selected: bool,
-    show_account_tag: bool,
-    list_focused: bool,
     kbd_cursor: bool,
-    list: &EffectiveList,
-    now_ts: i64,
+    shared: &RowRenderShared<'_>,
     p: &theme::HylkiPalette,
     cx: &mut Context<HylkiApp>,
 ) -> ContextMenu<Stateful<Div>> {
     // 行内细项（布局 / 头像 / 主题 / 标签 / 摘要 / 星标 / 附件）统一读有效状态，
     // 与列头、摘要区域共用同一份，避免各入口各自读偏好。
+    let list = &shared.list;
     let is_wide = list.layout.is_single_line();
     let account_id = msg.account_id;
     let msg_id = msg.id;
     let uid = msg.uid;
     let unread = msg.unread;
-    let folder_path = msg.folder_path.clone();
     let (sender_name, sender_email) = crate::app::split_sender(&msg.sender);
     let display_name = if sender_name.is_empty() {
         msg.sender.clone()
@@ -796,49 +874,46 @@ fn message_row(
         sender_name
     };
     // B-6：已发送 / 草稿视图第 1 行显示「致：收件人」（多个收件人由 truncate 截断）。
-    let show_recipients = app.list_view_shows_recipients();
+    let show_recipients = shared.show_recipients;
     let recipients_text = msg.recipients.trim();
     let first_line = if show_recipients && !recipients_text.is_empty() {
         format!("致：{recipients_text}")
     } else {
         display_name.clone()
     };
-    let acc_email = if show_account_tag || sender_email.is_empty() {
-        app.account_email_for(account_id).to_string()
-    } else {
-        String::new()
-    };
-    let (acc_label, acc_color) = if show_account_tag {
-        (
-            app.account_label_for(account_id),
-            app.account_color_for(account_id).unwrap_or(p.accent),
-        )
-    } else {
-        (String::new(), p.accent)
-    };
-    // 头像取色键优先用发件人自身邮箱。
+    // 头像取色键优先用发件人自身邮箱，缺失时才读账号邮箱。
     let avatar_key = if sender_email.is_empty() {
-        acc_email.clone()
+        app.account_email_for(account_id).to_string()
     } else {
         sender_email
     };
     // 偏好「列表密度」：紧凑模式行高约 64px 且隐藏摘要行（方案文档五.2）；
     // 第 9 项：密度与布局分开，专注模式的列表布局不再改写普通紧凑密度。
     let compact = list.compact;
+    let (acc_label, acc_color) =
+        if shared.show_account_tag && !is_wide && !compact && list.preview_lines > 0 {
+            (
+                app.account_label_for(account_id),
+                app.account_color_for(account_id).unwrap_or(p.accent),
+            )
+        } else {
+            (String::new(), p.accent)
+        };
     // WP-01：选中行双态（对齐 Linux theme.rs install_scheme_css 高优先级动态
     // 样式与 styles.css row:selected 区块）：列表持焦点时选中行是 100% accent
     // 纯色底，行上文字 / 图标全部反白 accent_fg；焦点离开列表（阅读器 / 写信
     // 器 / 文本输入）时选中行退为中性灰 alpha(@window_fg_color, 0.14)，文字保
     // 持正文色（dimming, never vanishing，如同侧栏选中项）。
+    let list_focused = shared.list_focused;
     let active_sel = is_selected && list_focused;
     let inactive_sel = is_selected && !list_focused;
     let is_thread_expanded = app.expanded_threads.contains(&msg_id);
     let date_text = kitemail_mail_core::format_message_date(
         msg.date_ts,
         &msg.date_display,
-        &app.prefs.date_style,
-        &app.prefs.clock_style,
-        now_ts,
+        shared.date_style,
+        shared.clock_style,
+        shared.now_ts,
     );
 
     let row_base = h_flex()
@@ -912,7 +987,6 @@ fn message_row(
         })
         .on_click({
             let draft = draft.clone();
-            let folder_path = folder_path.clone();
             cx.listener(move |this, event: &gpui_kit::ClickEvent, window, cx| {
                 // P3：点击行视为列表持焦点，并清除键盘游标（原版 kbd-cursor 在
                 // 点击时移除，a click never draws it）。
@@ -935,6 +1009,9 @@ fn message_row(
                             this.toggle_message_selection(msg_id, cx);
                         } else {
                             this.selected_message_ids.clear();
+                            let folder_path = find_message_summary_in_app(this, msg_id)
+                                .map(|m| m.folder_path.clone())
+                                .unwrap_or_default();
                             if is_double_click {
                                 this.open_message_in_window_from_double_click(
                                     account_id,
@@ -983,9 +1060,7 @@ fn message_row(
                         )
                     }),
             );
-        let columns = visible_columns(app, list);
-        for col in columns {
-            let width = app.column_width(col);
+        for &(col, width) in shared.wide_columns {
             let cell = match col {
                 ListColumn::Star => div()
                     .w(px(width))
@@ -1176,7 +1251,6 @@ fn message_row(
                             .child(SharedString::from(msg.subject.clone())),
                     )
                     .when(msg.thread_count > 1, |el| {
-                        let msg_chip = msg.clone();
                         el.child(
                             div()
                                 .id(("thread-chip", msg_id))
@@ -1201,7 +1275,11 @@ fn message_row(
                                 })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
-                                    this.toggle_thread_expand(&msg_chip, cx);
+                                    if let Some(target) =
+                                        find_message_summary_in_app(this, msg_id).cloned()
+                                    {
+                                        this.toggle_thread_expand(&target, cx);
+                                    }
                                 }))
                                 .child(SharedString::from(format!(
                                     "{} {}",
@@ -1316,7 +1394,6 @@ fn message_row(
                                     )
                                     // B-4 + WP-08 会话计数胶囊（点击在列表内联展开/收起子邮件树）。
                                     .when(msg.thread_count > 1, |icons| {
-                                        let msg_chip = msg.clone();
                                         icons.child(
                                             div()
                                                 .id(("thread-chip", msg_id))
@@ -1341,7 +1418,12 @@ fn message_row(
                                                 })
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     cx.stop_propagation();
-                                                    this.toggle_thread_expand(&msg_chip, cx);
+                                                    if let Some(target) =
+                                                        find_message_summary_in_app(this, msg_id)
+                                                            .cloned()
+                                                    {
+                                                        this.toggle_thread_expand(&target, cx);
+                                                    }
                                                 }))
                                                 .child(SharedString::from(format!(
                                                     "{} {}",
@@ -1505,10 +1587,32 @@ pub(crate) fn render(
     let eff_state = app.effective_state();
     let list_eff = eff_state.list;
     let is_wide = !drafts_view && list_eff.layout.is_single_line();
-    // 草稿视图没有列头语义，行始终按卡片呈现。
-    let draft_list = EffectiveList {
-        layout: crate::ui::effective_state::EffectiveListLayout::Cards,
-        ..list_eff
+    let show_recipients = app.list_view_shows_recipients();
+    let wide_columns: Vec<(ListColumn, f32)> = if is_wide {
+        visible_columns(app, &list_eff)
+            .into_iter()
+            .map(|col| (col, app.column_width(col)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let row_shared = RowRenderShared {
+        show_account_tag,
+        show_recipients,
+        list_focused,
+        now_ts,
+        list: if drafts_view {
+            // 草稿视图没有列头语义，行始终按卡片呈现。
+            EffectiveList {
+                layout: crate::ui::effective_state::EffectiveListLayout::Cards,
+                ..list_eff
+            }
+        } else {
+            list_eff
+        },
+        wide_columns: &wide_columns,
+        date_style: &app.prefs.date_style,
+        clock_style: &app.prefs.clock_style,
     };
     let draft_rows: Vec<gpui_kit::AnyElement> = if drafts_view {
         app.drafts
@@ -1521,12 +1625,9 @@ pub(crate) fn render(
                     &summary,
                     Some(d.clone()),
                     false,
-                    show_account_tag,
-                    list_focused,
                     // 草稿行不参与键盘游标（无选择语义）。
                     false,
-                    &draft_list,
-                    now_ts,
+                    &row_shared,
                     &p,
                     cx,
                 )
@@ -1537,54 +1638,63 @@ pub(crate) fn render(
         Vec::new()
     };
 
-    // 合并本地结果与服务端在线搜索命中（按 id 与 (account_id, uid) 去重）。
-    let mut merged_items: Vec<&MessageSummary> = Vec::new();
-    let mut extra_remote_count = 0usize;
-    if !drafts_view {
-        let mut seen_ids: HashSet<u32> = HashSet::new();
-        let mut seen_uid_keys: HashSet<(u32, u32)> = HashSet::new();
-        for msg in &app.current_page.items {
-            seen_ids.insert(msg.id);
-            seen_uid_keys.insert((msg.account_id, msg.uid));
-            merged_items.push(msg);
-        }
-        if has_search_query && app.server_search_query.trim() == app.search_query.trim() {
-            for msg in &app.server_search_results {
-                if !seen_ids.contains(&msg.id)
-                    && !seen_uid_keys.contains(&(msg.account_id, msg.uid))
-                {
-                    seen_ids.insert(msg.id);
-                    seen_uid_keys.insert((msg.account_id, msg.uid));
-                    merged_items.push(msg);
-                    extra_remote_count += 1;
-                }
-            }
-        }
-    }
+    // 合并本地结果与服务端在线搜索命中（仅在存在匹配的远端命中时构建去重表）。
+    let extra_remote_indices = if !drafts_view
+        && has_search_query
+        && app.server_search_query.trim() == app.search_query.trim()
+    {
+        collect_extra_remote_indices(&app.current_page.items, &app.server_search_results)
+    } else {
+        Vec::new()
+    };
+    let extra_remote_count = extra_remote_indices.len();
+    let merged_len = if drafts_view {
+        0
+    } else {
+        app.current_page.items.len() + extra_remote_count
+    };
 
     // 常规邮件行：按时间排序且未关闭分组偏好时在列表行之间插入 5 档可折叠日期分组头
     // （今天 / 昨天 / 最近 7 天 / 最近 14 天 / 更早）。
     let show_date_groups =
         !drafts_view && app.prefs.list_group_by_date && current_sort.uses_date_groups();
-    let mut group_counts: HashMap<&'static str, usize> = HashMap::new();
-    if show_date_groups {
-        for msg in &merged_items {
-            let g = date_group_label(msg.date_ts, now_ts);
-            *group_counts.entry(g).or_insert(0) += 1;
-        }
-    }
-    let mut filtered_rows: Vec<gpui_kit::AnyElement> = Vec::with_capacity(merged_items.len() + 8);
+    let (group_indices, group_counts) = if show_date_groups {
+        let items_iter = app.current_page.items.iter().chain(
+            extra_remote_indices
+                .iter()
+                .map(|&ix| &app.server_search_results[ix]),
+        );
+        compute_date_group_plan(items_iter, merged_len, now_ts)
+    } else {
+        (Vec::new(), [0usize; 5])
+    };
+    let mut filtered_rows: Vec<gpui_kit::AnyElement> = if drafts_view {
+        Vec::new()
+    } else {
+        Vec::with_capacity(merged_len + 8)
+    };
     if !drafts_view {
         let collapses_threads = app.current_list_collapses_threads();
-        let mut last_group: Option<&'static str> = None;
-        for msg in &merged_items {
+        let selected_thread_msgs = app
+            .selected_message
+            .as_ref()
+            .map(|sel| sel.thread_messages.as_slice())
+            .unwrap_or(&[]);
+        let mut last_group: Option<usize> = None;
+        let items_iter = app.current_page.items.iter().chain(
+            extra_remote_indices
+                .iter()
+                .map(|&ix| &app.server_search_results[ix]),
+        );
+        for (item_idx, msg) in items_iter.enumerate() {
             let mut group_collapsed = false;
             if show_date_groups {
-                let group = date_group_label(msg.date_ts, now_ts);
+                let group_idx = group_indices[item_idx] as usize;
+                let group = DATE_GROUP_LABELS[group_idx];
                 group_collapsed = app.collapsed_day_groups.contains(group);
-                if last_group != Some(group) {
-                    last_group = Some(group);
-                    let count = group_counts.get(group).copied().unwrap_or(0);
+                if last_group != Some(group_idx) {
+                    last_group = Some(group_idx);
+                    let count = group_counts[group_idx];
                     let entity_menu = cx.entity();
                     let group_header = h_flex()
                         .id(SharedString::from(format!("day-section-{group}")))
@@ -1644,36 +1754,19 @@ pub(crate) fn render(
             if group_collapsed {
                 continue;
             }
-            let is_collapsed_head = collapses_threads
-                && msg.thread_count > 1
-                && !app.expanded_threads.contains(&msg.id);
+            let thread_expanded = msg.thread_count > 1 && app.expanded_threads.contains(&msg.id);
+            let is_collapsed_head = collapses_threads && msg.thread_count > 1 && !thread_expanded;
             let is_selected = selected_id == Some(msg.id)
                 || app.selected_message_ids.contains(&msg.id)
-                || (is_collapsed_head
-                    && app
-                        .selected_message
-                        .as_ref()
-                        .is_some_and(|sel| sel.thread_messages.iter().any(|tm| tm.id == msg.id)));
+                || (is_collapsed_head && selected_thread_msgs.iter().any(|tm| tm.id == msg.id));
             // P3：键盘游标行（j/k、方向键移动，点击行后清除）。
             let kbd_cursor = app.kbd_cursor_message_id == Some(msg.id);
             filtered_rows.push(
-                message_row(
-                    app,
-                    msg,
-                    None,
-                    is_selected,
-                    show_account_tag,
-                    list_focused,
-                    kbd_cursor,
-                    &list_eff,
-                    now_ts,
-                    &p,
-                    cx,
-                )
-                .into_any_element(),
+                message_row(app, msg, None, is_selected, kbd_cursor, &row_shared, &p, cx)
+                    .into_any_element(),
             );
             // WP-08：若当前会话已展开，在头行下方内联渲染子邮件树（.thread-child & .thread-node）。
-            if msg.thread_count > 1 && app.expanded_threads.contains(&msg.id) {
+            if thread_expanded {
                 if let Some(children) = app.thread_children_cache.get(&msg.id) {
                     let n = children.len();
                     for (idx, child) in children.iter().enumerate() {
@@ -1733,11 +1826,8 @@ pub(crate) fn render(
                                 child,
                                 None,
                                 child_sel,
-                                show_account_tag,
-                                list_focused,
                                 child_kbd,
-                                &list_eff,
-                                now_ts,
+                                &row_shared,
                                 &p,
                                 cx,
                             )));
@@ -1767,7 +1857,7 @@ pub(crate) fn render(
     let has_visible_rows = if drafts_view {
         !draft_rows.is_empty()
     } else {
-        !merged_items.is_empty()
+        merged_len > 0
     };
 
     let count_text = if drafts_view {
@@ -1954,7 +2044,14 @@ pub(crate) fn render(
         // WP-08：宽表列头栏（.list-headings-bar）；显示条件读有效状态
         // （单行布局 + 普通 / 专注各自的列标题开关）。
         .when(is_wide && list_eff.show_headings, |el| {
-            el.child(render_headings_bar(app, &p, &list_eff, cx))
+            el.child(render_headings_bar(
+                app,
+                &p,
+                &list_eff,
+                &wide_columns,
+                show_recipients,
+                cx,
+            ))
         })
         // 列表（滚到底部自动预加载下一批 100 条）。
         .child(
@@ -2266,4 +2363,77 @@ fn render_bulk_bar(
                 ),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn msg(id: u32, account_id: u32, uid: u32, date_ts: i64) -> MessageSummary {
+        MessageSummary {
+            id,
+            account_id,
+            folder_id: 1,
+            folder_path: "INBOX".to_string(),
+            uid,
+            sender: "alice@example.com".to_string(),
+            subject: "Subj".to_string(),
+            preview: String::new(),
+            date_ts,
+            date_display: String::new(),
+            unread: false,
+            flagged: false,
+            has_attachment: false,
+            recipients: String::new(),
+            thread_count: 1,
+            importance: 0,
+            tags: Vec::new(),
+            answered: false,
+            forwarded: false,
+            snoozed_until_ts: 0,
+        }
+    }
+
+    #[test]
+    fn collect_extra_remote_indices_skips_empty_and_dedups_by_id_or_account_uid() {
+        let local = vec![
+            msg(1, 10, 100, 1_700_000_000),
+            msg(2, 10, 200, 1_700_000_000),
+        ];
+        assert!(collect_extra_remote_indices(&local, &[]).is_empty());
+
+        let remote = vec![
+            msg(1, 99, 999, 1),  // 同 id 去重
+            msg(88, 10, 200, 1), // 同 (account_id, uid) 去重
+            msg(3, 10, 300, 1),  // 保留
+            msg(3, 11, 301, 1),  // 远端自身同 id 去重
+            msg(4, 11, 302, 1),  // 保留
+        ];
+        assert_eq!(collect_extra_remote_indices(&local, &remote), vec![2, 4]);
+    }
+
+    #[test]
+    fn compute_date_group_plan_matches_mail_core_date_group_label() {
+        let now_ts = 1_700_000_000i64;
+        let samples = vec![
+            msg(1, 1, 1, 0),
+            msg(2, 1, 2, -100),
+            msg(3, 1, 3, now_ts + 3600),
+            msg(4, 1, 4, now_ts),
+            msg(5, 1, 5, now_ts - 86_400),
+            msg(6, 1, 6, now_ts - 3 * 86_400),
+            msg(7, 1, 7, now_ts - 10 * 86_400),
+            msg(8, 1, 8, now_ts - 30 * 86_400),
+        ];
+        let (indices, counts) = compute_date_group_plan(samples.iter(), samples.len(), now_ts);
+        assert_eq!(indices.len(), samples.len());
+        let mut expected_counts = [0usize; 5];
+        for (idx, item) in samples.iter().enumerate() {
+            let expected = kitemail_mail_core::date_group_label(item.date_ts, now_ts);
+            let actual = DATE_GROUP_LABELS[indices[idx] as usize];
+            assert_eq!(actual, expected);
+            expected_counts[indices[idx] as usize] += 1;
+        }
+        assert_eq!(counts, expected_counts);
+    }
 }
