@@ -3,8 +3,7 @@
 //!   （账号管理 / 显示隐藏账号列表 / 全屏 / 切换亮暗主题 / 偏好设置 /
 //!   命令面板 Ctrl+K / 键盘快捷键 F1 / 关于，分组顺序对齐原版主菜单）。
 //! - 「写邮件」分割按钮：全宽蓝色主按钮（38px 高、圆角 8px、accent 色），
-//!   存在草稿模板时右侧紧贴 28px 下拉小箭头（从模板新建；模板数据源在
-//!   Windows 端尚未落地，见 [`compose_templates`]）。
+//!   存在草稿模板时右侧紧贴 28px 下拉小箭头（从模板新建，见 [`compose_templates`]）。
 //! - 统一导航区（34px 高、圆角 8、左图标 + 名称 + 右侧未读数胶囊）：
 //!   收件箱 / 已加星标 / 已发送 / 草稿箱 / 归档 / 发件箱待处理。
 //!   WP-07：≥2 个启用账号时，收件箱 / 已发送 / 草稿箱 / 归档行左侧显示
@@ -417,13 +416,8 @@ fn hidden_by_collapsed_ancestors(
 }
 
 /// 写信模板列表（Split Compose Button 的数据源，按钮仅在非空时渲染）。
-///
-/// Windows 端尚无「模板」存储（原版保存在 IMAP Templates 文件夹，Windows 端
-/// 的「保存为模板」在 WP-10 落地），因此当前恒为空：写信主按钮右侧的 28px
-/// 下拉箭头按「无模板时隐藏」的降级语义不渲染。WP-10 落地模板后，把真实
-/// 模板填入该函数即可点亮，UI 与弹窗逻辑已就绪。
-fn compose_templates(_app: &HylkiApp) -> Vec<SharedString> {
-    Vec::new()
+fn compose_templates(app: &HylkiApp) -> &[kitemail_mail_core::MailTemplate] {
+    &app.templates
 }
 
 /// 统一导航行：图标 + 名称 + 右侧胶囊（34px 高、圆角 8px，柔和选中态避免与中栏撞色）。
@@ -2062,9 +2056,8 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                 )
                 .child(menu_button),
         )
-        // 全宽蓝色「写邮件」按钮（38px、圆角 8px）；存在草稿模板时右侧紧贴
-        // 28px 下拉小箭头，弹出模板列表从模板新建（WP-07 Split Compose
-        // Button；模板数据源见 compose_templates，当前为空时箭头隐藏）。
+        // 全宽蓝色「写邮件」按钮（38px、圆角 8px）；存在写信模板时右侧紧贴
+        // 28px 下拉小箭头，弹出模板列表从模板新建（WP-07 / WP-10-5 Split Compose Button）。
         .child(div().px_3().pb_2().flex_shrink_0().child({
             let templates = compose_templates(app);
             let entity_for_templates = cx.entity();
@@ -2085,6 +2078,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                     ),
                 )
                 .when(!templates.is_empty(), |el| {
+                    let templates = templates.to_vec();
                     let entity_for_tpl_popup = entity_for_templates.clone();
                     el.child(
                         Button::new("sb-compose-templates")
@@ -2096,15 +2090,20 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                             .dropdown_menu(move |menu, _, _| {
                                 let entity_for_templates = entity_for_templates.clone();
                                 let mut menu = menu;
-                                for name in templates.iter().cloned() {
+                                for tpl in templates.iter() {
+                                    let tpl_item = tpl.clone();
                                     let entity = entity_for_templates.clone();
-                                    menu = menu.item(PopupMenuItem::new(name).on_click(
-                                        move |_, window, cx| {
-                                            entity.update(cx, |this, cx| {
-                                                this.start_new_compose(window, cx);
-                                            });
-                                        },
-                                    ));
+                                    menu =
+                                        menu.item(PopupMenuItem::new(tpl.name.clone()).on_click(
+                                            move |_, window, cx| {
+                                                entity.update(cx, |this, cx| {
+                                                    this.start_new_compose(window, cx);
+                                                    this.apply_compose_template(
+                                                        &tpl_item, window, cx,
+                                                    );
+                                                });
+                                            },
+                                        ));
                                 }
                                 menu
                             })
@@ -2697,7 +2696,7 @@ fn main_menu_button(
         .on_open_change(move |open, _, cx| {
             entity_for_open.update(cx, |app, cx| {
                 app.main_menu_open = *open;
-                app.set_reader_popup_open(*open);
+                app.sync_reader_popup_occlusion();
                 cx.notify();
             });
         })
@@ -2979,8 +2978,8 @@ fn menu_theme_grid(s: &MenuPanelState, entity: &Entity<HylkiApp>) -> Div {
                 .on_click(move |_, _, cx| {
                     entity.update(cx, |app, cx| {
                         app.main_menu_open = false;
-                        app.set_reader_popup_open(false);
                         app.mutate_preferences(cx, |prefs| prefs.theme_id = theme_id.to_string());
+                        app.sync_reader_popup_occlusion();
                         cx.notify();
                     });
                 }),
@@ -2989,8 +2988,9 @@ fn menu_theme_grid(s: &MenuPanelState, entity: &Entity<HylkiApp>) -> Div {
     grid
 }
 
-/// 弹层动作行：执行前先收起弹层并撤销正文 WebView2 让位（对齐原 dropdown
-/// `on_open_change` 的快照机制）。`enabled` 为 `None` 时行置灰不可点。
+/// 弹层动作行：先收起弹层并执行动作，再统一重算正文 WebView2 让位态，
+/// 避免打开弹窗时先恢复 WebView 造成闪现、或与 `on_open_change` 重复修改计数。
+/// `enabled` 为 `None` 时行置灰不可点。
 fn menu_row(
     s: &MenuPanelState,
     entity: &Entity<HylkiApp>,
@@ -3022,8 +3022,8 @@ fn menu_row(
             .on_click(move |_, window, cx| {
                 entity.update(cx, |app, cx| {
                     app.main_menu_open = false;
-                    app.set_reader_popup_open(false);
                     on_action(app, window, cx);
+                    app.sync_reader_popup_occlusion();
                     cx.notify();
                 });
             });
