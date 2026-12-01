@@ -151,7 +151,7 @@ pub fn ocs_share_path(remote_dir: &str, remote_name: &str) -> String {
     if parts.is_empty() {
         format!("/{remote_name}")
     } else {
-        format!("{}/{remote_name}", parts.join("/"))
+        format!("/{}/{remote_name}", parts.join("/"))
     }
 }
 
@@ -202,6 +202,24 @@ pub fn extract_share_url(body: &str) -> Result<String, String> {
         return Err("服务端返回的分享链接协议不受支持（仅允许 http/https）".to_string());
     }
     Ok(url.to_string())
+}
+
+/// 提取 OCS 分享链接并校验其与配置的 Nextcloud 服务器同源，防止恶意/劫持应答返回跨源钓鱼链接。
+pub fn extract_share_url_for_base(base: &str, body: &str) -> Result<String, String> {
+    let url = extract_share_url(body)?;
+    let base_parsed =
+        url::Url::parse(base).map_err(|_| "Nextcloud 服务器地址格式无效".to_string())?;
+    let share_parsed =
+        url::Url::parse(&url).map_err(|_| "服务端返回的分享链接格式无效".to_string())?;
+    let same_origin = share_parsed
+        .scheme()
+        .eq_ignore_ascii_case(base_parsed.scheme())
+        && share_parsed.host() == base_parsed.host()
+        && share_parsed.port_or_known_default() == base_parsed.port_or_known_default();
+    if !same_origin {
+        return Err("服务端返回的分享链接与配置的 Nextcloud 服务器不同源，已拦截".to_string());
+    }
+    Ok(url)
 }
 
 /// 人类可读的文件大小（与写信附件列表观感一致）。
@@ -268,8 +286,9 @@ pub struct ShareOutcome {
     pub url: String,
 }
 
-fn http_agent(timeout_secs: u64) -> ureq::Agent {
-    ureq::AgentBuilder::new()
+fn http_agent(target_url: &str, timeout_secs: u64) -> ureq::Agent {
+    let (builder, _) = crate::proxy::agent_builder(target_url);
+    builder
         .timeout(Duration::from_secs(timeout_secs))
         .redirects(0)
         .build()
@@ -289,7 +308,7 @@ pub fn verify_nextcloud(base: &str, username: &str, password: &str) -> Result<St
     }
     let base = validate_base_url(base)?;
     let url = format!("{base}/ocs/v2.php/cloud/user?format=json");
-    let body = http_agent(PROBE_TIMEOUT_SECS)
+    let body = http_agent(&url, PROBE_TIMEOUT_SECS)
         .get(&url)
         .set("Authorization", &basic_auth_header(username, password))
         .set("OCS-APIRequest", "true")
@@ -304,7 +323,7 @@ pub fn verify_nextcloud(base: &str, username: &str, password: &str) -> Result<St
         .ok_or_else(|| "服务端有应答，但不是 Nextcloud 格式，请确认地址指向站点根目录".to_string())
 }
 
-/// 先打开本地文件句柄再读取其元信息，消除 `metadata` 与 `open` 之间的 TOCTOU。
+/// 先打开本地文件句柄再读取其元信息并校验为普通文件，消除 `metadata` 与 `open` 之间的 TOCTOU。
 fn open_local_file_with_meta(path: &Path) -> Result<(std::fs::File, String, u64), String> {
     let name = path
         .file_name()
@@ -312,16 +331,19 @@ fn open_local_file_with_meta(path: &Path) -> Result<(std::fs::File, String, u64)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "文件没有可用的文件名".to_string())?;
     let file = std::fs::File::open(path).map_err(|e| format!("无法读取文件 {name}：{e}"))?;
-    let size = file
+    let meta = file
         .metadata()
-        .map_err(|e| format!("无法读取文件 {name}：{e}"))?
-        .len();
+        .map_err(|e| format!("无法读取文件 {name}：{e}"))?;
+    if !meta.is_file() {
+        return Err(format!("只能上传普通文件：{name}"));
+    }
+    let size = meta.len();
     Ok((file, name, size))
 }
 
 /// 上传 `path` 到账号的远程目录并创建只读公开分享链接。
 ///
-/// 同名文件已存在时自动加时间戳改名，不覆盖云端已有文件。
+/// 使用 `If-None-Match: *` 消除 HEAD-then-PUT 竞态，同名冲突（412）时自动加时间戳改名。
 pub fn upload_and_share(
     base: &str,
     username: &str,
@@ -329,6 +351,8 @@ pub fn upload_and_share(
     password: &str,
     path: &Path,
 ) -> Result<ShareOutcome, String> {
+    use std::io::{Seek, SeekFrom};
+
     if normalize_base_url(base).is_empty() || username.trim().is_empty() || password.is_empty() {
         return Err("云账号配置不完整：缺少服务器地址、用户名或密码".to_string());
     }
@@ -337,33 +361,45 @@ pub fn upload_and_share(
     let root = webdav_files_root(&base, username);
     let authz = basic_auth_header(username, password);
     let dir = encoded_remote_dir(remote_dir);
-    let probe_agent = http_agent(PROBE_TIMEOUT_SECS);
-    let upload_agent = http_agent(HTTP_TIMEOUT_SECS);
+    let probe_agent = http_agent(&base, PROBE_TIMEOUT_SECS);
+    let upload_agent = http_agent(&base, HTTP_TIMEOUT_SECS);
 
     make_folders(&probe_agent, &root, &dir, &authz)?;
 
-    // 同名占用检测：HEAD 命中即换时间戳名，避免覆盖他人文件。
     let mut remote_name = name.clone();
-    let probe = probe_agent
-        .head(&format!(
-            "{root}{dir}/{}",
-            percent_encode_segment(&remote_name)
-        ))
-        .set("Authorization", &authz)
-        .call();
-    if matches!(probe, Ok(_)) {
-        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
-        remote_name = stamped_file_name(&name, &stamp);
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let mut uploaded = false;
+    for attempt in 0..4 {
+        if attempt > 0 {
+            file.seek(SeekFrom::Start(0))
+                .map_err(|e| format!("重置本地文件读取位置失败：{e}"))?;
+            let unique_stamp = if attempt == 1 {
+                stamp.clone()
+            } else {
+                format!("{stamp}-{attempt}")
+            };
+            remote_name = stamped_file_name(&name, &unique_stamp);
+        }
+        let target = format!("{root}{dir}/{}", percent_encode_segment(&remote_name));
+        match upload_agent
+            .put(&target)
+            .set("Authorization", &authz)
+            .set("If-None-Match", "*")
+            .set("Content-Length", &size.to_string())
+            .set("Content-Type", "application/octet-stream")
+            .send(&mut file)
+        {
+            Ok(_) => {
+                uploaded = true;
+                break;
+            }
+            Err(ureq::Error::Status(412, _)) if attempt < 3 => continue,
+            Err(e) => return Err(http_err(&format!("上传 {name}"), e)),
+        }
     }
-
-    let target = format!("{root}{dir}/{}", percent_encode_segment(&remote_name));
-    upload_agent
-        .put(&target)
-        .set("Authorization", &authz)
-        .set("Content-Length", &size.to_string())
-        .set("Content-Type", "application/octet-stream")
-        .send(&mut file)
-        .map_err(|e| http_err(&format!("上传 {name}"), e))?;
+    if !uploaded {
+        return Err(format!("上传 {name}失败：云端同名文件冲突"));
+    }
 
     // OCS 公开链接：shareType=3 公开、permissions=1 只读；传未二次编码的规范路径。
     let share_path = ocs_share_path(remote_dir, &remote_name);
@@ -381,7 +417,7 @@ pub fn upload_and_share(
         .map_err(|e| http_err("已上传，但创建分享链接", e))?
         .into_string()
         .map_err(|e| format!("已上传，但无法读取分享应答：{e}"))?;
-    let url = extract_share_url(&share_body)?;
+    let url = extract_share_url_for_base(&base, &share_body)?;
     Ok(ShareOutcome {
         file_name: remote_name,
         size_bytes: size,
@@ -546,12 +582,24 @@ mod tests {
 
         assert_eq!(
             ocs_share_path("邮件附件/2026", "report 1.pdf"),
-            "邮件附件/2026/report 1.pdf"
+            "/邮件附件/2026/report 1.pdf"
         );
         assert_eq!(ocs_share_path("", "report 1.pdf"), "/report 1.pdf");
 
         let bad_scheme = r#"{"ocs":{"data":{"url":"javascript:alert(1)"}}}"#;
         assert!(extract_share_url(bad_scheme).is_err());
+
+        let same_origin_ok = r#"{"ocs":{"data":{"url":"https://cloud.example.com:443/s/abc"}}}"#;
+        assert!(extract_share_url_for_base("https://cloud.example.com", same_origin_ok).is_ok());
+        let cross_origin = r#"{"ocs":{"data":{"url":"https://evil.example.com/s/abc"}}}"#;
+        assert!(extract_share_url_for_base("https://cloud.example.com", cross_origin).is_err());
+        let downgrade = r#"{"ocs":{"data":{"url":"http://cloud.example.com/s/abc"}}}"#;
+        assert!(extract_share_url_for_base("https://cloud.example.com", downgrade).is_err());
+
+        let dir = std::env::temp_dir().join(format!("kitemail-nc-dir-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        assert!(open_local_file_with_meta(&dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
 
         let escaped = compose_link_line("a[b](c).pdf", "https://c.example.com/s/(x)[y]", 1024);
         assert!(escaped.contains(r"a\[b\]\(c\).pdf"));

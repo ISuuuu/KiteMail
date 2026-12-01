@@ -32,9 +32,15 @@ impl Key {
     pub fn generate() -> Result<Key, String> {
         let mut bytes = [0u8; 32];
         getrandom::getrandom(&mut bytes).map_err(|e| format!("无法生成随机密钥: {e}"))?;
-        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-        bytes.fill(0);
-        Ok(Key(hex.into()))
+        let mut hex = String::with_capacity(64);
+        for b in &bytes {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        crate::secrets::zeroize_bytes(&mut bytes);
+        let key = Key(hex.as_str().into());
+        crate::secrets::zeroize_string(&mut hex);
+        Ok(key)
     }
 
     pub fn from_hex(text: &str) -> Option<Key> {
@@ -109,7 +115,7 @@ pub struct WindowsKeyringStore {
 impl Default for WindowsKeyringStore {
     fn default() -> Self {
         Self {
-            service: "kitemail-desktop-cache".to_string(),
+            service: crate::secrets::current_service_name(),
             account: "sqlite-at-rest-key".to_string(),
         }
     }
@@ -117,21 +123,22 @@ impl Default for WindowsKeyringStore {
 
 impl KeyStore for WindowsKeyringStore {
     fn read(&self) -> Result<Option<String>, String> {
-        let entry = keyring::Entry::new(&self.service, &self.account)
-            .map_err(|e| format!("凭据管理器初始化失败: {e}"))?;
-        match entry.get_password() {
-            Ok(secret) => Ok(Some(secret)),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(e) => Err(format!("读取凭据失败: {e}")),
-        }
+        crate::secrets::read_entry_optional(
+            &self.service,
+            &self.account,
+            "数据库加密密钥",
+            "读取凭据失败",
+        )
     }
 
     fn store(&self, key: &Key) -> Result<(), String> {
-        let entry = keyring::Entry::new(&self.service, &self.account)
-            .map_err(|e| format!("凭据管理器初始化失败: {e}"))?;
-        entry
-            .set_password(key.hex())
-            .map_err(|e| format!("保存凭据失败: {e}"))
+        crate::secrets::write_entry(
+            &self.service,
+            &self.account,
+            key.hex(),
+            "数据库加密密钥",
+            "保存凭据失败",
+        )
     }
 }
 
@@ -174,9 +181,17 @@ pub fn prepare_with_store(
         return Ok(Protection::Plain);
     }
 
+    if !is_sqlcipher_available() {
+        return Err(Problem::SqlCipherUnsupported);
+    }
+
     let key = match store.read().map_err(Problem::KeyringUnavailable)? {
-        Some(raw) => Key::from_hex(&raw)
-            .ok_or_else(|| Problem::WrongKey("密钥长度或十六进制格式不合法".to_string()))?,
+        Some(mut raw) => {
+            let parsed = Key::from_hex(&raw)
+                .ok_or_else(|| Problem::WrongKey("密钥长度或十六进制格式不合法".to_string()));
+            crate::secrets::zeroize_string(&mut raw);
+            parsed?
+        }
         None => {
             if state == FileState::Encrypted {
                 return Err(Problem::KeyMissing);
@@ -187,9 +202,6 @@ pub fn prepare_with_store(
         }
     };
 
-    if !is_sqlcipher_available() {
-        return Err(Problem::SqlCipherUnsupported);
-    }
     Ok(Protection::Encrypted(key))
 }
 
@@ -230,8 +242,12 @@ mod tests {
         let store = MemStore(RefCell::new(None));
         let res = prepare_with_store(&db, true, &store);
         assert_eq!(res, Err(Problem::SqlCipherUnsupported));
-        // Key was still generated and persisted into KeyStore.
-        assert!(store.read().unwrap().is_some());
+        // SQLCipher 不可用时，不得提前生成并写入密钥到 KeyStore。
+        assert!(store.read().unwrap().is_none());
+        assert_eq!(
+            WindowsKeyringStore::default().service,
+            crate::secrets::current_service_name()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

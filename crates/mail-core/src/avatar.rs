@@ -163,6 +163,27 @@ fn is_valid_dns_label(label: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
+const KNOWN_CC_SLDS: &[&str] = &[
+    "ac", "ad", "co", "com", "ed", "edu", "firm", "gen", "go", "gov", "gr", "id", "ind", "info",
+    "lg", "ltd", "me", "mil", "ne", "net", "nom", "or", "org", "plc", "presse", "res", "sch", "tm",
+    "web",
+];
+
+fn is_three_label_public_suffix(labels: &[&str]) -> bool {
+    if labels.len() < 3 {
+        return false;
+    }
+    let tail = &labels[labels.len() - 3..];
+    // 典型 3 段公共后缀：澳大利亚州级教育/政府域（*.edu.au / *.gov.au）与美国学区（*.k12.*.us）
+    (tail[2] == "au"
+        && matches!(tail[1], "edu" | "gov")
+        && matches!(
+            tail[0],
+            "act" | "nsw" | "nt" | "qld" | "sa" | "tas" | "vic" | "wa"
+        ))
+        || (tail[2] == "us" && tail[0] == "k12" && tail[1].len() == 2)
+}
+
 pub fn domain_of(email: &str) -> Option<String> {
     let (_, raw_host) = email.trim().rsplit_once('@')?;
     let host = raw_host.trim().trim_end_matches('.').to_ascii_lowercase();
@@ -181,13 +202,21 @@ pub fn domain_of(email: &str) -> Option<String> {
     if tld.len() < 2 || tld.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let tail = &labels[labels.len().saturating_sub(2)..];
-    let take = if labels.len() > 2 && tail[0].len() <= 3 && tail[1].len() == 2 {
-        3
-    } else {
-        2
-    };
-    Some(labels[labels.len() - take.min(labels.len())..].join("."))
+    let tail2 = &labels[labels.len() - 2..];
+    let is_cc_two_part_suffix = tail2[1].len() == 2 && KNOWN_CC_SLDS.contains(&tail2[0]);
+    if is_three_label_public_suffix(&labels) {
+        if labels.len() == 3 {
+            return None;
+        }
+        return Some(labels[labels.len() - 4..].join("."));
+    }
+    if is_cc_two_part_suffix {
+        if labels.len() == 2 {
+            return None;
+        }
+        return Some(labels[labels.len() - 3..].join("."));
+    }
+    Some(tail2.join("."))
 }
 
 pub fn lookup_builtin_brand(email: &str) -> Option<&'static BrandMeta> {
@@ -391,10 +420,9 @@ pub fn fetch_and_cache_logo(cache_dir: &Path, email: &str) -> Result<Option<Path
         Some(domain) => domain,
         None => return Ok(None),
     };
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(5))
-        .build();
     for url in favicon_candidates(&domain) {
+        let (builder, _) = crate::proxy::public_agent_builder(&url)?;
+        let agent = builder.redirects(0).timeout(Duration::from_secs(5)).build();
         match agent.get(&url).call() {
             Ok(resp) if resp.status() == 200 => {
                 use std::io::Read;
@@ -436,9 +464,8 @@ pub fn fetch_and_cache_gravatar(
         return Ok(None);
     }
     let url = gravatar_url(email, size);
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(5))
-        .build();
+    let (builder, _) = crate::proxy::public_agent_builder(&url)?;
+    let agent = builder.redirects(0).timeout(Duration::from_secs(5)).build();
     match agent.get(&url).call() {
         Ok(resp) if resp.status() == 200 => {
             use std::io::Read;
@@ -447,7 +474,7 @@ pub fn fetch_and_cache_gravatar(
                 .take(512 * 1024)
                 .read_to_end(&mut bytes)
                 .map_err(|e| e.to_string())?;
-            if !bytes.is_empty() {
+            if supported_raster(&bytes) {
                 std::fs::write(&dest, &bytes).map_err(|e| e.to_string())?;
                 return Ok(Some(dest));
             }
@@ -613,5 +640,13 @@ mod tests {
         assert_eq!(domain_of("user@bad-.com"), None);
         assert_eq!(domain_of("user@127.0.0.1"), None);
         assert_eq!(domain_of("user@host name.com"), None);
+        // 2/3 段后缀隐私保护：非公共 SLD 的 2~3 字母 ccTLD 主域不带入子域；公共后缀本身返回 None。
+        assert_eq!(domain_of("user@internal.sap.de").as_deref(), Some("sap.de"));
+        assert_eq!(
+            domain_of("user@mail.school.vic.edu.au").as_deref(),
+            Some("school.vic.edu.au")
+        );
+        assert_eq!(domain_of("user@co.uk"), None);
+        assert_eq!(domain_of("user@vic.edu.au"), None);
     }
 }

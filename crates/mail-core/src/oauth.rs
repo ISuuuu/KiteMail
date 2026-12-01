@@ -25,8 +25,10 @@ const MICROSOFT_AUTH_SCOPES: &str = "https://graph.microsoft.com/Mail.ReadWrite 
 const MICROSOFT_IMAP_SCOPES: &str =
     "https://outlook.office.com/IMAP.AccessAsUser.All offline_access";
 
-fn oauth_agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
+fn oauth_agent(target_url: &str) -> ureq::Agent {
+    let (builder, _) = crate::proxy::agent_builder(target_url);
+    builder
+        .https_only(target_url.starts_with("https://"))
         .redirects(0)
         .timeout(Duration::from_secs(20))
         .build()
@@ -275,7 +277,7 @@ pub fn run_microsoft_oauth_login(
 
     let code = wait_for_oauth_callback(&listener, &state, Duration::from_secs(180))?;
 
-    let token_resp = oauth_agent()
+    let token_resp = oauth_agent(MICROSOFT_TOKEN_URL)
         .post(MICROSOFT_TOKEN_URL)
         .send_form(&[
             ("client_id", client_id.as_str()),
@@ -341,7 +343,7 @@ fn refresh_microsoft_token_with_scope(
         custom_client_id.trim()
     };
 
-    let resp = oauth_agent()
+    let resp = oauth_agent(MICROSOFT_TOKEN_URL)
         .post(MICROSOFT_TOKEN_URL)
         .send_form(&[
             ("client_id", client_id),
@@ -371,8 +373,10 @@ fn refresh_microsoft_token_with_scope(
 }
 
 fn fetch_me(access_token: &str) -> Result<(String, String), String> {
-    let resp = oauth_agent()
-        .get("https://graph.microsoft.com/v1.0/me?$select=displayName,mail,userPrincipalName")
+    const ME_URL: &str =
+        "https://graph.microsoft.com/v1.0/me?$select=displayName,mail,userPrincipalName";
+    let resp = oauth_agent(ME_URL)
+        .get(ME_URL)
         .set("Authorization", &format!("Bearer {access_token}"))
         .call()
         .map_err(format_ureq_error)
@@ -477,7 +481,7 @@ pub fn refresh_custom_token(
     {
         form.push(("client_secret", secret.trim()));
     }
-    let resp = oauth_agent()
+    let resp = oauth_agent(&cfg.token_url)
         .post(&cfg.token_url)
         .send_form(&form)
         .map_err(format_ureq_error)

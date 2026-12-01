@@ -4,8 +4,9 @@
 //! → Windows WinHTTP（PAC 自动配置脚本、手动代理与 `ProxyOverride`、WPAD 自动检测）。
 //! 每次构造请求都实时读取，不静态缓存，确保用户开关或切换代理端口后立即生效。
 
-use std::net::IpAddr;
-use std::sync::Arc;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 const HTTPS_ENV_KEYS: [&str; 6] = [
     "HTTPS_PROXY",
@@ -22,6 +23,7 @@ const HTTP_ENV_KEYS: [&str; 4] = ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_
 pub(crate) struct ResolvedProxy {
     pub proxy: ureq::Proxy,
     pub display: String,
+    pub cache_key: String,
 }
 
 /// 实时探测目标 URL 应走的代理（环境变量优先，其次系统代理）。
@@ -32,6 +34,143 @@ pub(crate) fn resolve(target_url: &str) -> Option<ResolvedProxy> {
 /// 构造更新请求用的 `AgentBuilder`，同时返回脱敏代理地址（直连时为 `None`）。
 pub(crate) fn agent_builder(target_url: &str) -> (ureq::AgentBuilder, Option<String>) {
     build_agent(resolve(target_url))
+}
+
+/// 使用已解析的代理配置构造 `AgentBuilder`，避免重复调用 `resolve`。
+pub(crate) fn agent_builder_from_resolved(
+    resolved: Option<ResolvedProxy>,
+) -> (ureq::AgentBuilder, Option<String>) {
+    build_agent(resolved)
+}
+
+/// 为开放式远程 HTTP 获取（头像/远程图片）校验目标 URL 不可指向私网/回环/链路本地地址，
+/// 并构造接入系统代理与 DNS 重绑定防护的 `AgentBuilder`。
+pub(crate) fn public_agent_builder(
+    target_url: &str,
+) -> Result<(ureq::AgentBuilder, Option<String>), String> {
+    let resolved = resolve(target_url);
+    let has_proxy = resolved.is_some();
+    validate_public_http_url(target_url, has_proxy)?;
+    let (mut builder, label) = build_agent(resolved);
+    if !has_proxy {
+        builder = builder.resolver(ssrf_safe_resolver);
+    }
+    Ok((builder, label))
+}
+
+/// 判断 IP 是否属于私网、回环、链路本地、未指定或保留网段（SSRF 防护）。
+pub(crate) fn is_private_or_local_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_private_or_local_ipv4(v4),
+        IpAddr::V6(v6) => is_private_or_local_ipv6(v6),
+    }
+}
+
+fn is_private_or_local_ipv4(v4: Ipv4Addr) -> bool {
+    let octets = v4.octets();
+    // 0.0.0.0/8 ("this network"), 127.0.0.0/8 (loopback), 10.0.0.0/8, 172.16.0.0/12,
+    // 192.168.0.0/16, 169.254.0.0/16 (link-local), 100.64.0.0/10 (CGNAT),
+    // 224.0.0.0/4 (multicast) and 240.0.0.0/4 (reserved/broadcast).
+    octets[0] == 0
+        || v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_multicast()
+        || v4.is_broadcast()
+        || (octets[0] == 100 && (octets[1] & 0xc0) == 64)
+        || octets[0] >= 240
+}
+
+fn is_private_or_local_ipv6(v6: Ipv6Addr) -> bool {
+    if let Some(mapped) = v6.to_ipv4_mapped() {
+        return is_private_or_local_ipv4(mapped);
+    }
+    let segs = v6.segments();
+    // IPv4-compatible IPv6 ::w.x.y.z (non-:: and non-::1)
+    if segs[..6] == [0, 0, 0, 0, 0, 0] && !(segs[6] == 0 && segs[7] <= 1) {
+        let octets = v6.octets();
+        let compat = Ipv4Addr::new(octets[12], octets[13], octets[14], octets[15]);
+        return is_private_or_local_ipv4(compat);
+    }
+    v6.is_unspecified()
+        || v6.is_loopback()
+        || v6.is_multicast()
+        || (segs[0] & 0xfe00) == 0xfc00 // fc00::/7 (Unique Local Address)
+        || (segs[0] & 0xffc0) == 0xfe80 // fe80::/10 (Link-Local)
+        || (segs[0] & 0xffc0) == 0xfec0 // fec0::/10 (Deprecated Site-Local)
+}
+
+/// 判断主机名或 IP 字面量是否为本地回环地址（用于允许本地调试的 `http://` 服务）。
+pub(crate) fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    if trimmed.eq_ignore_ascii_case("localhost")
+        || trimmed.to_ascii_lowercase().ends_with(".localhost")
+    {
+        return true;
+    }
+    trimmed.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// 校验远程 HTTP(S) 目标不得指向私网、回环或链路本地主机/IP（含本地 DNS 解析结果校验）。
+pub(crate) fn validate_public_http_url(raw_url: &str, has_proxy: bool) -> Result<url::Url, String> {
+    let parsed = url::Url::parse(raw_url).map_err(|_| "无效的远程 HTTP 地址".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("仅支持 http:// 或 https:// 协议".to_string());
+    }
+    let Some(host) = parsed.host() else {
+        return Err("远程地址缺少主机名".to_string());
+    };
+    match host {
+        url::Host::Ipv4(v4) => {
+            if is_private_or_local_ipv4(v4) {
+                return Err("出于安全考虑，已拦截对私网或本地回环 IP 的访问".to_string());
+            }
+        }
+        url::Host::Ipv6(v6) => {
+            if is_private_or_local_ipv6(v6) {
+                return Err("出于安全考虑，已拦截对私网或本地回环 IP 的访问".to_string());
+            }
+        }
+        url::Host::Domain(domain) => {
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            if lower.is_empty()
+                || lower == "localhost"
+                || lower.ends_with(".localhost")
+                || lower.ends_with(".local")
+            {
+                return Err("出于安全考虑，已拦截对本地域名的访问".to_string());
+            }
+            if let Some(port) = parsed.port_or_known_default() {
+                if let Ok(addrs) = (domain, port).to_socket_addrs() {
+                    let resolved: Vec<SocketAddr> = addrs.collect();
+                    if resolved
+                        .iter()
+                        .any(|addr| is_private_or_local_ip(addr.ip()))
+                    {
+                        return Err("出于安全考虑，目标域名解析到了私网或本地回环 IP".to_string());
+                    }
+                } else if !has_proxy {
+                    // 无代理时若 DNS 解析失败，后续 ureq 会返回标准网络错误；此处不伪造 DNS 错误。
+                }
+            }
+        }
+    }
+    Ok(parsed)
+}
+
+fn ssrf_safe_resolver(netloc: &str) -> std::io::Result<Vec<SocketAddr>> {
+    let addrs: Vec<SocketAddr> = netloc.to_socket_addrs()?.collect();
+    if addrs.iter().any(|addr| is_private_or_local_ip(addr.ip())) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "出于安全考虑，已拦截解析为私网或本地回环 IP 的连接",
+        ));
+    }
+    Ok(addrs)
 }
 
 fn build_agent(resolved: Option<ResolvedProxy>) -> (ureq::AgentBuilder, Option<String>) {
@@ -169,7 +308,11 @@ fn parse(value: &str) -> Option<ResolvedProxy> {
         None => display.clone(),
     };
     let proxy = ureq::Proxy::new(&ureq_spec).ok()?;
-    Some(ResolvedProxy { proxy, display })
+    Some(ResolvedProxy {
+        proxy,
+        display,
+        cache_key: ureq_spec,
+    })
 }
 
 fn strip_pac_directive(value: &str) -> Option<String> {
@@ -208,21 +351,21 @@ fn strip_pac_directive(value: &str) -> Option<String> {
     }
 }
 
-/// 从分号分隔的代理列表（如 `http=host:port;https=host:port` 或 PAC 返回串）中按目标协议挑选可用代理，
-/// 前一条目无效时自动回退到后续候选。
+/// 从分号或空白符分隔的代理列表（如 `http=host:port;https=host:port`、`http=a:1 https=b:2`
+/// 或 PAC 返回串）中按目标协议挑选可用代理；遇到 `DIRECT` 立即短路直连，不再回退后续候选。
 fn select_proxy(server_list: &str, target_scheme: &str) -> Option<ResolvedProxy> {
     let mut https_bucket = Vec::new();
     let mut http_bucket = Vec::new();
     let mut plain_bucket = Vec::new();
     let mut socks_bucket = Vec::new();
 
-    for entry in server_list
-        .split(';')
-        .map(str::trim)
-        .filter(|entry| !entry.is_empty())
-    {
-        match entry.split_once('=') {
-            Some((proto, addr)) => {
+    'outer: for chunk in server_list.split(';') {
+        let mut tokens = chunk.split_whitespace().peekable();
+        while let Some(tok) = tokens.next() {
+            if tok.eq_ignore_ascii_case("DIRECT") {
+                break 'outer;
+            }
+            if let Some((proto, addr)) = tok.split_once('=') {
                 let proto = proto.trim();
                 let addr = addr.trim();
                 if addr.is_empty() {
@@ -242,8 +385,25 @@ fn select_proxy(server_list: &str, target_scheme: &str) -> Option<ResolvedProxy>
                 } else if proto.eq_ignore_ascii_case("socks4a") {
                     socks_bucket.push(with_default_scheme(addr, "socks4a"));
                 }
+                continue;
             }
-            None => plain_bucket.push(entry.to_string()),
+            let is_pac_directive = tok.eq_ignore_ascii_case("PROXY")
+                || tok.eq_ignore_ascii_case("HTTP")
+                || tok.eq_ignore_ascii_case("SOCKS")
+                || tok.eq_ignore_ascii_case("SOCKS5")
+                || tok.eq_ignore_ascii_case("SOCKS5H")
+                || tok.eq_ignore_ascii_case("SOCKS4")
+                || tok.eq_ignore_ascii_case("SOCKS4A");
+            if is_pac_directive {
+                if let Some(next) = tokens.peek() {
+                    if !next.eq_ignore_ascii_case("DIRECT") && !next.contains('=') {
+                        let addr = tokens.next().unwrap();
+                        plain_bucket.push(format!("{tok} {addr}"));
+                        continue;
+                    }
+                }
+            }
+            plain_bucket.push(tok.to_string());
         }
     }
 
@@ -391,6 +551,46 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
+const WPAD_FAIL_TTL: Duration = Duration::from_secs(60);
+
+fn wpad_negative_cache() -> &'static Mutex<Option<Instant>> {
+    static CACHE: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WpadProbeStatus {
+    Ok,
+    Failed,
+}
+
+fn resolve_wpad_cached_with<T>(
+    cache: &Mutex<Option<Instant>>,
+    now: Instant,
+    ttl: Duration,
+    probe: impl FnOnce() -> (WpadProbeStatus, Option<T>),
+) -> Option<T> {
+    {
+        let guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(failed_at) = *guard {
+            if now.saturating_duration_since(failed_at) < ttl {
+                return None;
+            }
+        }
+    }
+    let (status, result) = probe();
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match status {
+        WpadProbeStatus::Failed => *guard = Some(now),
+        WpadProbeStatus::Ok => *guard = None,
+    }
+    result
+}
+
 #[cfg(windows)]
 fn platform(target_url: &str) -> Option<ResolvedProxy> {
     winhttp::resolve(target_url)
@@ -403,7 +603,8 @@ fn platform(_target_url: &str) -> Option<ResolvedProxy> {
 
 #[cfg(windows)]
 mod winhttp {
-    use windows_sys::Win32::Foundation::{GlobalFree, FALSE, TRUE};
+    use std::time::Instant;
+    use windows_sys::Win32::Foundation::{GlobalFree, FALSE};
     use windows_sys::Win32::Networking::WinHttp::{
         WinHttpCloseHandle, WinHttpGetIEProxyConfigForCurrentUser, WinHttpGetProxyForUrl,
         WinHttpOpen, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_NAMED_PROXY,
@@ -412,7 +613,10 @@ mod winhttp {
         WINHTTP_CURRENT_USER_IE_PROXY_CONFIG, WINHTTP_PROXY_INFO,
     };
 
-    use super::{matches_bypass, parse_target, select_proxy, ResolvedProxy};
+    use super::{
+        matches_bypass, parse_target, resolve_wpad_cached_with, select_proxy, wpad_negative_cache,
+        ResolvedProxy, WpadProbeStatus, WPAD_FAIL_TTL,
+    };
 
     enum AutoProxyOutcome {
         Direct,
@@ -508,16 +712,23 @@ mod winhttp {
         }
 
         if ie_config.fAutoDetect != FALSE {
-            if let AutoProxyOutcome::Proxy(resolved) = resolve_auto_proxy(
-                target_url,
-                &target_scheme,
-                target_host.as_deref(),
-                target_port,
-                2000,
-                None,
-            ) {
-                return Some(resolved);
-            }
+            return resolve_wpad_cached_with(
+                wpad_negative_cache(),
+                Instant::now(),
+                WPAD_FAIL_TTL,
+                || match resolve_auto_proxy(
+                    target_url,
+                    &target_scheme,
+                    target_host.as_deref(),
+                    target_port,
+                    2000,
+                    None,
+                ) {
+                    AutoProxyOutcome::Proxy(resolved) => (WpadProbeStatus::Ok, Some(resolved)),
+                    AutoProxyOutcome::Direct => (WpadProbeStatus::Ok, None),
+                    AutoProxyOutcome::Unavailable => (WpadProbeStatus::Failed, None),
+                },
+            );
         }
 
         None
@@ -546,7 +757,8 @@ mod winhttp {
                 lpszAutoConfigUrl: url_w.as_ptr(),
                 lpvReserved: std::ptr::null_mut(),
                 dwReserved: 0,
-                fAutoLogonIfChallenged: TRUE,
+                // 禁止在 WPAD/PAC 质询时自动发送当前用户 NTLMv2 凭据哈希。
+                fAutoLogonIfChallenged: FALSE,
             },
             None => WINHTTP_AUTOPROXY_OPTIONS {
                 dwFlags: WINHTTP_AUTOPROXY_AUTO_DETECT,
@@ -554,7 +766,7 @@ mod winhttp {
                 lpszAutoConfigUrl: std::ptr::null(),
                 lpvReserved: std::ptr::null_mut(),
                 dwReserved: 0,
-                fAutoLogonIfChallenged: TRUE,
+                fAutoLogonIfChallenged: FALSE,
             },
         };
 
@@ -852,5 +1064,102 @@ mod tests {
 
         let captured = server.join().unwrap();
         assert!(captured.starts_with("CONNECT example.com:443 HTTP/1.1\r\n"));
+    }
+
+    #[test]
+    fn select_proxy_short_circuits_on_direct_and_supports_whitespace() {
+        assert!(select_proxy("DIRECT; PROXY 127.0.0.1:7897", "https").is_none());
+        assert!(select_proxy("DIRECT; https=127.0.0.1:7897", "https").is_none());
+        assert!(select_proxy("PROXY :0; DIRECT; PROXY 127.0.0.1:7897", "https").is_none());
+        assert!(select_proxy("PROXY [::1]:7897; DIRECT; PROXY 127.0.0.1:7897", "https").is_none());
+        assert_eq!(
+            select_proxy("http=127.0.0.1:7890 https=127.0.0.1:7891", "https")
+                .map(|p| p.display)
+                .as_deref(),
+            Some("http://127.0.0.1:7891")
+        );
+        assert_eq!(
+            select_proxy("127.0.0.1:7890 127.0.0.2:8080", "https")
+                .map(|p| p.display)
+                .as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+    }
+
+    #[test]
+    fn wpad_negative_cache_skips_repeat_probes_within_ttl() {
+        let cache = Mutex::new(None);
+        let t0 = Instant::now();
+        let mut calls = 0;
+
+        let r1 = resolve_wpad_cached_with(&cache, t0, Duration::from_secs(60), || {
+            calls += 1;
+            (WpadProbeStatus::Failed, None::<u32>)
+        });
+        assert_eq!(r1, None);
+        assert_eq!(calls, 1);
+
+        let r2 = resolve_wpad_cached_with(
+            &cache,
+            t0 + Duration::from_secs(30),
+            Duration::from_secs(60),
+            || {
+                calls += 1;
+                (WpadProbeStatus::Ok, Some(42u32))
+            },
+        );
+        assert_eq!(r2, None);
+        assert_eq!(calls, 1, "TTL 内应命中负缓存跳过探测");
+
+        let r3 = resolve_wpad_cached_with(
+            &cache,
+            t0 + Duration::from_secs(61),
+            Duration::from_secs(60),
+            || {
+                calls += 1;
+                (WpadProbeStatus::Ok, Some(42u32))
+            },
+        );
+        assert_eq!(r3, Some(42));
+        assert_eq!(calls, 2, "超过 TTL 应重新探测并清除负缓存");
+    }
+
+    #[test]
+    fn private_and_local_ip_and_url_validation_blocks_ssrf_targets() {
+        for addr in [
+            "0.0.0.0",
+            "127.0.0.1",
+            "127.255.255.254",
+            "10.0.0.1",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "::1",
+            "::",
+            "fc00::1",
+            "fd12:3456::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:10.0.0.1",
+        ] {
+            let ip: IpAddr = addr.parse().unwrap();
+            assert!(is_private_or_local_ip(ip), "{addr} should be blocked");
+        }
+        for public in ["8.8.8.8", "1.1.1.1", "172.32.0.1", "2606:4700:4700::1111"] {
+            let ip: IpAddr = public.parse().unwrap();
+            assert!(!is_private_or_local_ip(ip), "{public} should be allowed");
+        }
+
+        assert!(validate_public_http_url("http://127.0.0.1/admin", false).is_err());
+        assert!(validate_public_http_url("http://169.254.169.254/latest", false).is_err());
+        assert!(validate_public_http_url("http://[::1]:8080/", false).is_err());
+        assert!(validate_public_http_url("https://localhost/api", false).is_err());
+        assert!(validate_public_http_url("https://sub.localhost/api", false).is_err());
+        assert!(validate_public_http_url("file:///etc/passwd", false).is_err());
+        assert!(ssrf_safe_resolver("127.0.0.1:80").is_err());
+        assert!(ssrf_safe_resolver("localhost:443").is_err());
     }
 }

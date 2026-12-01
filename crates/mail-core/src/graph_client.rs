@@ -29,13 +29,36 @@ fn validate_graph_url(value: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// 按当前代理配置缓存并复用共享 `ureq::Agent`，实现 HTTP Keep-Alive 与 TLS 会话复用；
+/// 代理配置变化时立即重建，确保实时生效。
 fn graph_agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
+    static CACHED: std::sync::OnceLock<std::sync::Mutex<Option<(String, ureq::Agent)>>> =
+        std::sync::OnceLock::new();
+    let resolved = crate::proxy::resolve(GRAPH_BASE);
+    let key = resolved
+        .as_ref()
+        .map(|p| p.cache_key.as_str())
+        .unwrap_or("")
+        .to_string();
+    let cache = CACHED.get_or_init(|| std::sync::Mutex::new(None));
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((ref cached_key, ref agent)) = *guard {
+        if *cached_key == key {
+            return agent.clone();
+        }
+    }
+    let (builder, _) = crate::proxy::agent_builder_from_resolved(resolved);
+    let agent = builder
+        .https_only(true)
         .redirects(0)
         .timeout_connect(std::time::Duration::from_secs(10))
         .timeout_read(std::time::Duration::from_secs(30))
         .timeout_write(std::time::Duration::from_secs(30))
-        .build()
+        .build();
+    *guard = Some((key, agent.clone()));
+    agent
 }
 
 fn require_graph_success(response: ureq::Response) -> Result<ureq::Response, String> {
@@ -125,10 +148,7 @@ impl GraphWellKnownRole {
 /// `junkemail` / `archive`），用于在列表存在同名自定义文件夹（如第三方客户端建的 `Trash`）时
 /// 准确识别系统文件夹，避免冒充标准角色。单项 404 或网络失败静默跳过。
 fn fetch_well_known_roles(access_token: &str) -> HashMap<String, GraphWellKnownRole> {
-    let agent = ureq::AgentBuilder::new()
-        .redirects(0)
-        .timeout(std::time::Duration::from_secs(10))
-        .build();
+    let agent = graph_agent();
     let auth = format!("Bearer {access_token}");
     let mut roles = HashMap::new();
     // 分两批每批最多 3 并发，低于 Exchange Online 单邮箱 4 并发上限，避免触发 429 限流。
@@ -143,6 +163,7 @@ fn fetch_well_known_roles(access_token: &str) -> HashMap<String, GraphWellKnownR
                         let url = format!("{GRAPH_BASE}/mailFolders/{wk}?$select=id");
                         let resp = agent
                             .get(&url)
+                            .timeout(std::time::Duration::from_secs(10))
                             .set("Authorization", auth)
                             .call()
                             .ok()
@@ -242,10 +263,7 @@ fn parse_graph_folders_json(
 /// Fetch mail folders via Microsoft Graph (following `@odata.nextLink` up to
 /// [`MAX_GRAPH_FOLDER_PAGES`] pages so large mailboxes are never truncated).
 pub fn fetch_folders(access_token: &str) -> Result<Vec<(RemoteFolder, bool)>, String> {
-    let agent = ureq::AgentBuilder::new()
-        .redirects(0)
-        .timeout(std::time::Duration::from_secs(15))
-        .build();
+    let agent = graph_agent();
     let auth = format!("Bearer {access_token}");
     let mut next_url = Some(format!(
         "{GRAPH_BASE}/mailFolders?$top=100&$select=id,displayName,unreadItemCount,totalItemCount"
@@ -263,6 +281,7 @@ pub fn fetch_folders(access_token: &str) -> Result<Vec<(RemoteFolder, bool)>, St
         validate_graph_url(&url)?;
         let resp = agent
             .get(&url)
+            .timeout(std::time::Duration::from_secs(15))
             .set("Authorization", &auth)
             .call()
             .map_err(format_graph_error)

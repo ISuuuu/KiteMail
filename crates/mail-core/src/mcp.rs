@@ -2,8 +2,9 @@
 //!
 //! 架构概览：
 //! - 监听：启用设置时在当前用户令牌下创建 Windows 命名管道
-//!   `\\.\pipe\<配置路径>`（默认 `\\.\pipe\kitemail-mcp`）。默认安全描述符由
-//!   创建进程的用户令牌继承，仅当前用户可连接（最小闭环不额外收紧 ACL）。
+//!   `\\.\pipe\<配置路径>`（默认 `\\.\pipe\kitemail-mcp`）。显式设置仅限当前用户的
+//!   DACL（`FILE_GENERIC_READ | FILE_GENERIC_WRITE`，移除多余权限），附加
+//!   Medium Integrity Level SACL（阻止低完整性进程写入）与 `PIPE_REJECT_REMOTE_CLIENTS`。
 //! - 协议：JSON Lines 子集（每连接逐请求-响应，一行一个 JSON 请求）：
 //!   请求 `{"id": 1, "method": "list_inbox", "params": {...}}`，
 //!   成功响应 `{"id": 1, "ok": true, "result": {...}}`，
@@ -18,9 +19,8 @@
 //!   不缓存权限快照，设置页开关与锁屏即时生效。
 //! - 生命周期：禁用、路径变更或应用退出时关闭监听并清理连接。
 
-use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 
 use serde_json::{json, Value};
 
@@ -32,7 +32,12 @@ use crate::{MailPage, MessageSort, QuickFilterSet};
 pub const DEFAULT_PIPE_PATH: &str = r"\\.\pipe\kitemail-mcp";
 
 /// 单行请求最大字节数，超限直接断开（防恶意超长行撑爆内存）。
-const MAX_LINE_BYTES: u64 = 1024 * 1024;
+const MAX_LINE_BYTES: usize = 1024 * 1024;
+/// 单连接读/空闲超时（毫秒），防止空闲连接长期占满 16 个并发槽位导致饿死。
+#[cfg(windows)]
+const CONN_READ_TIMEOUT_MS: u32 = 30_000;
+#[cfg(windows)]
+const CONN_WRITE_TIMEOUT_MS: u32 = 10_000;
 /// 单次返回的邮件条数上限。
 const MAX_LIMIT: usize = 200;
 /// 单次返回的默认条数。
@@ -448,6 +453,12 @@ fn lock_shared(shared: &SharedArc) -> std::sync::MutexGuard<'_, SharedInner> {
 pub struct McpServerHandle {
     shared: SharedArc,
     stop: StopArc,
+    #[cfg(windows)]
+    shutdown_event: std::sync::Arc<win_pipe::EventHandle>,
+    #[cfg(windows)]
+    conn_done: std::sync::Arc<(Mutex<()>, Condvar)>,
+    #[cfg(windows)]
+    accept_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl McpServerHandle {
@@ -462,6 +473,11 @@ impl McpServerHandle {
         #[cfg(windows)]
         let first = win_pipe::PipeInstance::create(&pipe_path, true)
             .map_err(|code| pipe_start_error_message(code, &pipe_path))?;
+        #[cfg(windows)]
+        let shutdown_event = std::sync::Arc::new(
+            win_pipe::EventHandle::new()
+                .map_err(|code| pipe_start_error_message(code, &pipe_path))?,
+        );
         #[cfg(not(windows))]
         let _ = pipe_path;
 
@@ -477,16 +493,27 @@ impl McpServerHandle {
                 last_error: None,
             })),
             stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(windows)]
+            shutdown_event: std::sync::Arc::clone(&shutdown_event),
+            #[cfg(windows)]
+            conn_done: std::sync::Arc::new((Mutex::new(()), Condvar::new())),
+            #[cfg(windows)]
+            accept_thread: Mutex::new(None),
         });
 
         #[cfg(windows)]
         {
             let shared = std::sync::Arc::clone(&handle.shared);
             let stop = std::sync::Arc::clone(&handle.stop);
-            std::thread::Builder::new()
+            let conn_done = std::sync::Arc::clone(&handle.conn_done);
+            let jh = std::thread::Builder::new()
                 .name("kitemail-mcp-server".to_string())
-                .spawn(move || accept_loop(shared, stop, first))
+                .spawn(move || accept_loop(shared, stop, shutdown_event, conn_done, first))
                 .map_err(|e| format!("启动 MCP 监听线程失败: {e}"))?;
+            *handle
+                .accept_thread
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(jh);
         }
         Ok(handle)
     }
@@ -512,24 +539,45 @@ impl McpServerHandle {
         lock_shared(&self.shared).locked = locked;
     }
 
-    /// 停止监听并清理连接（幂等；Drop 时同样调用）。通过置停止位并向管道
-    /// 发起一次本地空连接唤醒阻塞中的 accept。
+    /// 停止监听并清理连接（幂等；Drop 时同样调用）。通过置停止位与退出事件
+    /// 中断阻塞中的 `ConnectNamedPipe` 与所有在途连接读写，并等待句柄释放。
     pub fn shutdown(&self) {
         self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
-        let path = {
+        {
             let mut inner = lock_shared(&self.shared);
             inner.listening = false;
             inner.enabled = false;
-            inner.path.clone()
-        };
-        if !path.is_empty() {
-            #[cfg(windows)]
+        }
+        #[cfg(windows)]
+        {
+            self.shutdown_event.signal();
+            if let Some(jh) = self
+                .accept_thread
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
             {
-                let _ = win_pipe::wake_pending_accept(&path);
+                let _ = jh.join();
             }
-            #[cfg(not(windows))]
-            {
-                let _ = std::fs::File::open(&path);
+            let (lock, cv) = &*self.conn_done;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let mut guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while lock_shared(&self.shared).active_connections > 0 {
+                let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                    break;
+                };
+                if rem.is_zero() {
+                    break;
+                }
+                let (next_guard, res) = cv
+                    .wait_timeout(guard, rem)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard = next_guard;
+                if res.timed_out() {
+                    break;
+                }
             }
         }
     }
@@ -545,7 +593,14 @@ impl Drop for McpServerHandle {
 // accept 循环与连接处理（后台线程）
 // ---------------------------------------------------------------------------
 
-fn accept_loop(shared: SharedArc, stop: StopArc, first: win_pipe::PipeInstance) {
+#[cfg(windows)]
+fn accept_loop(
+    shared: SharedArc,
+    stop: StopArc,
+    shutdown_event: std::sync::Arc<win_pipe::EventHandle>,
+    conn_done: std::sync::Arc<(Mutex<()>, Condvar)>,
+    first: win_pipe::PipeInstance,
+) {
     let mut pending: Option<win_pipe::PipeInstance> = Some(first);
     loop {
         if stop.load(std::sync::atomic::Ordering::SeqCst) {
@@ -554,31 +609,41 @@ fn accept_loop(shared: SharedArc, stop: StopArc, first: win_pipe::PipeInstance) 
         let Some(pipe) = pending.take() else {
             break;
         };
-        // 等待客户端连接；停止时由本地空连接唤醒。
-        if pipe.connect().is_err() {
-            // 连接失败（客户端已消失等）：关闭当前实例并重建后重试。
+        // 等待客户端连接；停止时由 shutdown_event 中断重叠 ConnectNamedPipe。
+        if pipe.connect(&shutdown_event).is_err() {
             pipe.disconnect();
-            if !recreate_next(&shared, &stop, &mut pending) {
+            drop(pipe);
+            if stop.load(std::sync::atomic::Ordering::SeqCst)
+                || !recreate_next(&shared, &stop, &mut pending)
+            {
                 break;
             }
             continue;
         }
         if stop.load(std::sync::atomic::Ordering::SeqCst) {
             pipe.disconnect();
+            drop(pipe);
             break;
         }
         if lock_shared(&shared).active_connections < MAX_ACTIVE_CONNECTIONS {
             lock_shared(&shared).active_connections += 1;
             let conn_shared = std::sync::Arc::clone(&shared);
+            let conn_stop = std::sync::Arc::clone(&stop);
+            let conn_event = std::sync::Arc::clone(&shutdown_event);
+            let conn_notify = std::sync::Arc::clone(&conn_done);
             if std::thread::Builder::new()
                 .name("kitemail-mcp-conn".to_string())
-                .spawn(move || serve_connection(pipe, conn_shared))
+                .spawn(move || {
+                    serve_connection(pipe, conn_shared, conn_stop, conn_event, conn_notify)
+                })
                 .is_err()
             {
                 lock_shared(&shared).active_connections -= 1;
+                conn_done.1.notify_all();
             }
         } else {
             pipe.disconnect();
+            drop(pipe);
         }
         // 为下一轮 accept 创建新管道实例；失败时记录启动错误并停止监听。
         if stop.load(std::sync::atomic::Ordering::SeqCst) {
@@ -602,6 +667,7 @@ fn accept_loop(shared: SharedArc, stop: StopArc, first: win_pipe::PipeInstance) 
 
 /// 为下一轮 accept 创建新管道实例；失败时记录启动错误。返回 `false`
 /// 表示应退出循环。
+#[cfg(windows)]
 fn recreate_next(
     shared: &SharedArc,
     stop: &StopArc,
@@ -628,22 +694,30 @@ fn recreate_next(
 const MAX_ACTIVE_CONNECTIONS: u32 = 16;
 
 /// 单连接生命周期：活跃连接计数守卫 + 逐行请求-响应。
+#[cfg(windows)]
 struct ConnGuard {
     shared: SharedArc,
+    conn_done: std::sync::Arc<(Mutex<()>, Condvar)>,
 }
 
+#[cfg(windows)]
 impl ConnGuard {
-    fn new(shared: &SharedArc) -> Self {
+    fn new(shared: &SharedArc, conn_done: std::sync::Arc<(Mutex<()>, Condvar)>) -> Self {
         Self {
             shared: std::sync::Arc::clone(shared),
+            conn_done,
         }
     }
 }
 
+#[cfg(windows)]
 impl Drop for ConnGuard {
     fn drop(&mut self) {
-        let mut inner = lock_shared(&self.shared);
-        inner.active_connections = inner.active_connections.saturating_sub(1);
+        {
+            let mut inner = lock_shared(&self.shared);
+            inner.active_connections = inner.active_connections.saturating_sub(1);
+        }
+        self.conn_done.1.notify_all();
     }
 }
 
@@ -654,44 +728,81 @@ fn oversized_line_response() -> String {
     )
 }
 
-fn serve_connection(pipe: win_pipe::PipeInstance, shared: SharedArc) {
-    let _guard = ConnGuard::new(&shared);
-    {
-        let mut reader = BufReader::new(&pipe.server);
-        loop {
-            let mut buf = Vec::new();
-            let mut taken = reader.by_ref().take(MAX_LINE_BYTES);
-            let n = match taken.read_until(b'\n', &mut buf) {
-                Ok(n) => n,
-                Err(_) => break,
-            };
-            if n == 0 {
-                break;
+#[cfg(windows)]
+fn serve_connection(
+    pipe: win_pipe::PipeInstance,
+    shared: SharedArc,
+    stop: StopArc,
+    shutdown_event: std::sync::Arc<win_pipe::EventHandle>,
+    conn_done: std::sync::Arc<(Mutex<()>, Condvar)>,
+) {
+    let _guard = ConnGuard::new(&shared, conn_done);
+    let mut pending = Vec::<u8>::new();
+    let mut chunk = [0u8; 8192];
+
+    'conn: loop {
+        if stop.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
+        // 处理缓冲区里已累积的完整行。
+        while let Some(nl_pos) = pending.iter().position(|&b| b == b'\n') {
+            let raw_line: Vec<u8> = pending.drain(..=nl_pos).collect();
+            if raw_line.len() > MAX_LINE_BYTES {
+                let _ = write_response_line(&pipe, &oversized_line_response(), &shutdown_event);
+                break 'conn;
             }
-            let oversized = n as u64 >= MAX_LINE_BYTES && !buf.ends_with(b"\n");
-            if oversized {
-                let _ = writeln_response(&pipe.server, &oversized_line_response());
-                break;
-            }
-            let line = String::from_utf8_lossy(&buf);
-            let line = line.trim_end_matches(['\n', '\r']);
+            let line_str = String::from_utf8_lossy(&raw_line);
+            let line = line_str.trim_end_matches(['\n', '\r']);
             if line.trim().is_empty() {
                 continue;
             }
             let response = handle_line(line, &shared);
-            if writeln_response(&pipe.server, &response).is_err() {
-                break;
+            if write_response_line(&pipe, &response, &shutdown_event).is_err() {
+                break 'conn;
             }
         }
+        if pending.len() >= MAX_LINE_BYTES {
+            let _ = write_response_line(&pipe, &oversized_line_response(), &shutdown_event);
+            break;
+        }
+        match pipe.read_chunk(&mut chunk, &shutdown_event, CONN_READ_TIMEOUT_MS) {
+            Ok(0) => {
+                if !pending.is_empty() && !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    let line_str = String::from_utf8_lossy(&pending);
+                    let line = line_str.trim_end_matches(['\n', '\r']);
+                    if !line.trim().is_empty() {
+                        let response = handle_line(line, &shared);
+                        let _ = write_response_line(&pipe, &response, &shutdown_event);
+                    }
+                }
+                break;
+            }
+            Ok(n) => {
+                pending.extend_from_slice(&chunk[..n]);
+                if pending.len() > MAX_LINE_BYTES && !pending.contains(&b'\n') {
+                    let _ = write_response_line(&pipe, &oversized_line_response(), &shutdown_event);
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
     }
+
     pipe.disconnect();
-    // 先释放内核管道句柄，再让 `_guard` 递减活跃连接数，避免 `recreate_next` 竞态撞上限。
+    // 先释放内核管道句柄，再让 `_guard` 递减活跃连接数并唤醒等待关闭的线程。
     drop(pipe);
 }
 
-fn writeln_response(mut file: &std::fs::File, body: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    writeln!(file, "{body}")
+#[cfg(windows)]
+fn write_response_line(
+    pipe: &win_pipe::PipeInstance,
+    body: &str,
+    shutdown_event: &win_pipe::EventHandle,
+) -> std::io::Result<()> {
+    let mut payload = Vec::with_capacity(body.len() + 1);
+    payload.extend_from_slice(body.as_bytes());
+    payload.push(b'\n');
+    pipe.write_all(&payload, shutdown_event, CONN_WRITE_TIMEOUT_MS)
 }
 
 /// 一行请求的完整处理：解析 → 现场授权 → 执行 → 组装响应。
@@ -711,17 +822,27 @@ fn handle_line(line: &str, shared: &SharedArc) -> String {
             inner.data_dir.clone(),
         )
     };
-    // 账号范围每次请求现场读取：账号增删 / 启停即时生效。
-    let enabled_account_ids: Vec<u32> = config::load_accounts_in(&data_dir)
-        .unwrap_or_default()
-        .into_iter()
+    // 账号范围每次请求现场仅读取一次 accounts.toml：账号增删 / 启停即时生效，同时避免 list_inbox 重复读盘。
+    let accounts = config::load_accounts_in(&data_dir).unwrap_or_default();
+    let enabled_account_ids: Vec<u32> = accounts
+        .iter()
         .filter(|acc| acc.enabled)
         .map(|acc| acc.id)
         .collect();
     if let Err(reject) = authorize(state, caps, &method, &enabled_account_ids) {
         return error_response(id, &reject);
     }
-    match execute(&method, &data_dir, &enabled_account_ids) {
+    let unified_account_ids: Vec<u32> = accounts
+        .iter()
+        .filter(|acc| acc.enabled && acc.in_unified)
+        .map(|acc| acc.id)
+        .collect();
+    match execute_with_unified(
+        &method,
+        &data_dir,
+        &enabled_account_ids,
+        &unified_account_ids,
+    ) {
         Ok(result) => json!({"id": id, "ok": true, "result": result}).to_string(),
         Err(reject) => error_response(id, &reject),
     }
@@ -753,10 +874,36 @@ fn page_to_json(page: MailPage) -> Value {
     })
 }
 
+#[cfg(test)]
 fn execute(
     method: &McpMethod,
     data_dir: &std::path::Path,
     enabled_account_ids: &[u32],
+) -> Result<Value, McpReject> {
+    let unified_account_ids: Vec<u32> = if matches!(
+        method,
+        McpMethod::ListInbox {
+            account_id: None,
+            ..
+        }
+    ) {
+        config::load_accounts_in(data_dir)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|acc| acc.enabled && acc.in_unified)
+            .map(|acc| acc.id)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    execute_with_unified(method, data_dir, enabled_account_ids, &unified_account_ids)
+}
+
+fn execute_with_unified(
+    method: &McpMethod,
+    data_dir: &std::path::Path,
+    enabled_account_ids: &[u32],
+    unified_account_ids: &[u32],
 ) -> Result<Value, McpReject> {
     let store = open_store(data_dir)?;
     let internal_err = |_| McpReject::new(McpErrorCode::Internal, "查询本地邮件缓存失败");
@@ -766,15 +913,9 @@ fn execute(
             offset,
             limit,
         } => {
-            let unified: Vec<u32> = config::load_accounts_in(data_dir)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|acc| acc.enabled && acc.in_unified)
-                .map(|acc| acc.id)
-                .collect();
             let ids = match account_id {
                 Some(id) => vec![*id],
-                None => unified,
+                None => unified_account_ids.to_vec(),
             };
             let page = store
                 .list_unified_inbox_for_accounts(
@@ -842,38 +983,122 @@ fn execute(
 
 #[cfg(windows)]
 mod win_pipe {
-    use std::fs::File;
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
+    use std::io;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_PIPE_CONNECTED, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE,
+        CloseHandle, GetLastError, ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_IO_PENDING,
+        ERROR_OPERATION_ABORTED, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+        WAIT_TIMEOUT,
     };
     use windows_sys::Win32::Security::{
-        AddAccessAllowedAce, GetLengthSid, GetTokenInformation, InitializeAcl,
-        InitializeSecurityDescriptor, SetSecurityDescriptorDacl, SetSecurityDescriptorOwner,
-        TokenUser, ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, PSECURITY_DESCRIPTOR,
-        SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, TOKEN_USER,
+        AddAccessAllowedAce, AddMandatoryAce, AllocateAndInitializeSid, FreeSid, GetLengthSid,
+        GetTokenInformation, InitializeAcl, InitializeSecurityDescriptor,
+        SetSecurityDescriptorDacl, SetSecurityDescriptorOwner, SetSecurityDescriptorSacl,
+        TokenUser, ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, PSECURITY_DESCRIPTOR, PSID,
+        SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_MANDATORY_LABEL_AUTHORITY,
+        SYSTEM_MANDATORY_LABEL_ACE, TOKEN_USER,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_ALL_ACCESS, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+        ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
+        FILE_GENERIC_READ, FILE_GENERIC_WRITE, PIPE_ACCESS_DUPLEX,
     };
     use windows_sys::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
         PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
+    use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateEventW(
+            lp_event_attributes: *const SECURITY_ATTRIBUTES,
+            b_manual_reset: i32,
+            b_initial_state: i32,
+            lp_name: *const u16,
+        ) -> HANDLE;
+        fn SetEvent(h_event: HANDLE) -> i32;
+        fn WaitForMultipleObjects(
+            n_count: u32,
+            lp_handles: *const HANDLE,
+            b_wait_all: i32,
+            dw_milliseconds: u32,
+        ) -> u32;
+    }
 
     const BUFFER_BYTES: u32 = 64 * 1024;
     const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
+    const SECURITY_MANDATORY_MEDIUM_RID: u32 = 0x0000_2000;
+    const SYSTEM_MANDATORY_LABEL_NO_WRITE_UP: u32 = 0x1;
+    const INFINITE: u32 = 0xFFFF_FFFF;
     /// Windows 8+ `GetCurrentProcessToken()` 伪句柄常量。
     const CURRENT_PROCESS_TOKEN: HANDLE = (-4isize) as HANDLE;
 
-    /// 一个管道服务实例（一次 accept 的服务端句柄）。
+    /// RAII 封装 Win32 事件对象句柄。
+    pub(super) struct EventHandle(HANDLE);
+
+    unsafe impl Send for EventHandle {}
+    unsafe impl Sync for EventHandle {}
+
+    impl EventHandle {
+        pub(super) fn new() -> Result<Self, u32> {
+            let h = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+            if h.is_null() || h == INVALID_HANDLE_VALUE {
+                return Err(unsafe { GetLastError() });
+            }
+            Ok(Self(h))
+        }
+
+        pub(super) fn raw(&self) -> HANDLE {
+            self.0
+        }
+
+        pub(super) fn signal(&self) {
+            unsafe {
+                SetEvent(self.0);
+            }
+        }
+    }
+
+    impl Drop for EventHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    struct SidGuard(PSID);
+    impl Drop for SidGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    FreeSid(self.0);
+                }
+            }
+        }
+    }
+
+    /// 一个重叠 I/O 管道服务实例（一次 accept 的服务端句柄）。
     pub(super) struct PipeInstance {
-        pub(super) server: File,
+        handle: HANDLE,
+    }
+
+    unsafe impl Send for PipeInstance {}
+
+    impl Drop for PipeInstance {
+        fn drop(&mut self) {
+            if !self.handle.is_null() && self.handle != INVALID_HANDLE_VALUE {
+                unsafe {
+                    CloseHandle(self.handle);
+                }
+            }
+        }
     }
 
     impl PipeInstance {
-        /// 使用显式仅限当前用户读写的 DACL 创建命名管道实例，并拒绝远程客户端连接。
+        /// 使用显式仅限当前用户读写（`FILE_GENERIC_READ | FILE_GENERIC_WRITE`）的 DACL 与
+        /// Medium Integrity Level SACL 创建命名管道实例，并拒绝远程客户端连接。
         pub(super) fn create(path: &str, first_instance: bool) -> Result<Self, u32> {
             let Some(name) = path.strip_prefix(r"\\.\pipe\").or_else(|| {
                 path.to_ascii_lowercase()
@@ -896,13 +1121,14 @@ mod win_pipe {
                     &mut needed,
                 );
             }
-            let mut token_buf = vec![0u8; (needed as usize).max(128)];
+            // 使用 Vec<u64> 保证 8 字节对齐，避免 *const TOKEN_USER 对齐 UB。
+            let mut token_buf = vec![0u64; ((needed as usize).max(128)).div_ceil(8)];
             let ok = unsafe {
                 GetTokenInformation(
                     CURRENT_PROCESS_TOKEN,
                     TokenUser,
                     token_buf.as_mut_ptr().cast(),
-                    token_buf.len() as u32,
+                    (token_buf.len() * std::mem::size_of::<u64>()) as u32,
                     &mut needed,
                 )
             };
@@ -915,20 +1141,67 @@ mod win_pipe {
                 return Err(unsafe { GetLastError() });
             }
 
+            let mut medium_sid_raw: PSID = std::ptr::null_mut();
+            let sid_ok = unsafe {
+                AllocateAndInitializeSid(
+                    &SECURITY_MANDATORY_LABEL_AUTHORITY,
+                    1,
+                    SECURITY_MANDATORY_MEDIUM_RID,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    &mut medium_sid_raw,
+                )
+            };
+            if sid_ok == 0 || medium_sid_raw.is_null() {
+                return Err(unsafe { GetLastError() });
+            }
+            let _medium_guard = SidGuard(medium_sid_raw);
+            let medium_sid_len = unsafe { GetLengthSid(medium_sid_raw) } as usize;
+            if medium_sid_len == 0 {
+                return Err(unsafe { GetLastError() });
+            }
+
             let acl_bytes = std::mem::size_of::<ACL>() + std::mem::size_of::<ACCESS_ALLOWED_ACE>()
                 - std::mem::size_of::<u32>()
                 + sid_len;
             let mut acl_buf = vec![0u32; acl_bytes.div_ceil(4)];
             let acl_ptr = acl_buf.as_mut_ptr() as *mut ACL;
+
+            let sacl_bytes = std::mem::size_of::<ACL>()
+                + std::mem::size_of::<SYSTEM_MANDATORY_LABEL_ACE>()
+                - std::mem::size_of::<u32>()
+                + medium_sid_len;
+            let mut sacl_buf = vec![0u32; sacl_bytes.div_ceil(4)];
+            let sacl_ptr = sacl_buf.as_mut_ptr() as *mut ACL;
+
             let mut sd: SECURITY_DESCRIPTOR = unsafe { std::mem::zeroed() };
             let sd_ptr: PSECURITY_DESCRIPTOR = (&mut sd as *mut SECURITY_DESCRIPTOR).cast();
 
             let acl_ok = unsafe {
                 InitializeAcl(acl_ptr, (acl_buf.len() * 4) as u32, ACL_REVISION) != 0
-                    && AddAccessAllowedAce(acl_ptr, ACL_REVISION, FILE_ALL_ACCESS, user_sid) != 0
+                    && AddAccessAllowedAce(
+                        acl_ptr,
+                        ACL_REVISION,
+                        FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+                        user_sid,
+                    ) != 0
+                    && InitializeAcl(sacl_ptr, (sacl_buf.len() * 4) as u32, ACL_REVISION) != 0
+                    && AddMandatoryAce(
+                        sacl_ptr,
+                        ACL_REVISION,
+                        0,
+                        SYSTEM_MANDATORY_LABEL_NO_WRITE_UP,
+                        medium_sid_raw,
+                    ) != 0
                     && InitializeSecurityDescriptor(sd_ptr, SECURITY_DESCRIPTOR_REVISION) != 0
                     && SetSecurityDescriptorOwner(sd_ptr, user_sid, 0) != 0
                     && SetSecurityDescriptorDacl(sd_ptr, 1, acl_ptr, 0) != 0
+                    && SetSecurityDescriptorSacl(sd_ptr, 1, sacl_ptr, 0) != 0
             };
             if !acl_ok {
                 return Err(unsafe { GetLastError() });
@@ -940,11 +1213,10 @@ mod win_pipe {
                 bInheritHandle: 0,
             };
 
-            let open_mode = if first_instance {
-                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE
-            } else {
-                PIPE_ACCESS_DUPLEX
-            };
+            let mut open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
+            if first_instance {
+                open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
+            }
             let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
             let handle = unsafe {
                 CreateNamedPipeW(
@@ -961,16 +1233,15 @@ mod win_pipe {
             if handle == INVALID_HANDLE_VALUE {
                 return Err(unsafe { GetLastError() });
             }
-            Ok(Self {
-                server: unsafe { File::from_raw_handle(handle as RawHandle) },
-            })
+            Ok(Self { handle })
         }
 
-        /// 阻塞等待客户端连接。`ERROR_PIPE_CONNECTED` 视为已连接竞态成功。
-        pub(super) fn connect(&self) -> Result<(), u32> {
-            let ok = unsafe {
-                ConnectNamedPipe(self.server.as_raw_handle() as HANDLE, std::ptr::null_mut())
-            };
+        /// 重叠等待客户端连接；可被 `shutdown_event` 立即中断并取消在途重叠 I/O。
+        pub(super) fn connect(&self, shutdown_event: &EventHandle) -> Result<(), u32> {
+            let io_event = EventHandle::new()?;
+            let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+            ov.hEvent = io_event.raw();
+            let ok = unsafe { ConnectNamedPipe(self.handle, &mut ov) };
             if ok != 0 {
                 return Ok(());
             }
@@ -978,36 +1249,148 @@ mod win_pipe {
             if err == ERROR_PIPE_CONNECTED {
                 return Ok(());
             }
-            Err(err)
+            if err != ERROR_IO_PENDING {
+                return Err(err);
+            }
+            let handles = [io_event.raw(), shutdown_event.raw()];
+            let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+            if wait == WAIT_OBJECT_0 {
+                let mut transferred: u32 = 0;
+                if unsafe { GetOverlappedResult(self.handle, &ov, &mut transferred, 0) } != 0 {
+                    return Ok(());
+                }
+                let res_err = unsafe { GetLastError() };
+                if res_err == ERROR_PIPE_CONNECTED {
+                    return Ok(());
+                }
+                return Err(res_err);
+            }
+            unsafe {
+                CancelIoEx(self.handle, &ov);
+                let mut transferred: u32 = 0;
+                GetOverlappedResult(self.handle, &ov, &mut transferred, 1);
+            }
+            Err(ERROR_OPERATION_ABORTED)
+        }
+
+        /// 带超时与退出事件中断的重叠读。
+        pub(super) fn read_chunk(
+            &self,
+            buf: &mut [u8],
+            shutdown_event: &EventHandle,
+            timeout_ms: u32,
+        ) -> io::Result<usize> {
+            let io_event =
+                EventHandle::new().map_err(|c| io::Error::from_raw_os_error(c as i32))?;
+            let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+            ov.hEvent = io_event.raw();
+            let mut read_bytes: u32 = 0;
+            let ok = unsafe {
+                ReadFile(
+                    self.handle,
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
+                    &mut read_bytes,
+                    &mut ov,
+                )
+            };
+            if ok != 0 {
+                return Ok(read_bytes as usize);
+            }
+            let err = unsafe { GetLastError() };
+            if err == ERROR_BROKEN_PIPE || err == ERROR_HANDLE_EOF {
+                return Ok(0);
+            }
+            if err != ERROR_IO_PENDING {
+                return Err(io::Error::from_raw_os_error(err as i32));
+            }
+            let handles = [io_event.raw(), shutdown_event.raw()];
+            let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, timeout_ms) };
+            if wait == WAIT_OBJECT_0 {
+                if unsafe { GetOverlappedResult(self.handle, &ov, &mut read_bytes, 0) } != 0 {
+                    return Ok(read_bytes as usize);
+                }
+                let res_err = unsafe { GetLastError() };
+                if res_err == ERROR_BROKEN_PIPE || res_err == ERROR_HANDLE_EOF {
+                    return Ok(0);
+                }
+                return Err(io::Error::from_raw_os_error(res_err as i32));
+            }
+            unsafe {
+                CancelIoEx(self.handle, &ov);
+                let mut ignored: u32 = 0;
+                GetOverlappedResult(self.handle, &ov, &mut ignored, 1);
+            }
+            if wait == WAIT_TIMEOUT {
+                Err(io::Error::new(io::ErrorKind::TimedOut, "管道读取超时"))
+            } else {
+                Err(io::Error::new(io::ErrorKind::Interrupted, "MCP 服务已停止"))
+            }
+        }
+
+        /// 带超时与退出事件中断的重叠写。
+        pub(super) fn write_all(
+            &self,
+            data: &[u8],
+            shutdown_event: &EventHandle,
+            timeout_ms: u32,
+        ) -> io::Result<()> {
+            let mut offset = 0usize;
+            while offset < data.len() {
+                let slice = &data[offset..];
+                let io_event =
+                    EventHandle::new().map_err(|c| io::Error::from_raw_os_error(c as i32))?;
+                let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+                ov.hEvent = io_event.raw();
+                let mut written: u32 = 0;
+                let ok = unsafe {
+                    WriteFile(
+                        self.handle,
+                        slice.as_ptr(),
+                        slice.len() as u32,
+                        &mut written,
+                        &mut ov,
+                    )
+                };
+                if ok != 0 {
+                    offset += written as usize;
+                    continue;
+                }
+                let err = unsafe { GetLastError() };
+                if err != ERROR_IO_PENDING {
+                    return Err(io::Error::from_raw_os_error(err as i32));
+                }
+                let handles = [io_event.raw(), shutdown_event.raw()];
+                let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, timeout_ms) };
+                if wait == WAIT_OBJECT_0 {
+                    if unsafe { GetOverlappedResult(self.handle, &ov, &mut written, 0) } != 0 {
+                        offset += written as usize;
+                        continue;
+                    }
+                    let res_err = unsafe { GetLastError() };
+                    return Err(io::Error::from_raw_os_error(res_err as i32));
+                }
+                unsafe {
+                    CancelIoEx(self.handle, &ov);
+                    let mut ignored: u32 = 0;
+                    GetOverlappedResult(self.handle, &ov, &mut ignored, 1);
+                }
+                return Err(io::Error::new(
+                    if wait == WAIT_TIMEOUT {
+                        io::ErrorKind::TimedOut
+                    } else {
+                        io::ErrorKind::Interrupted
+                    },
+                    "管道写入中断或超时",
+                ));
+            }
+            Ok(())
         }
 
         /// 结束当前实例上的客户端会话。
         pub(super) fn disconnect(&self) {
-            unsafe { DisconnectNamedPipe(self.server.as_raw_handle() as HANDLE) };
+            unsafe { DisconnectNamedPipe(self.handle) };
         }
-    }
-
-    // 句柄生命周期由 `File` 的 Drop 统一关闭，不重复实现 Drop。
-
-    /// 本地空连接：用于唤醒阻塞中的 accept 以完成停止。
-    pub(super) fn wake_pending_accept(path: &str) -> Result<(), u32> {
-        let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
-        let handle = unsafe {
-            CreateFileW(
-                wide.as_ptr(),
-                GENERIC_READ,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                std::ptr::null(),
-                OPEN_EXISTING,
-                0,
-                std::ptr::null_mut(),
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE {
-            return Err(unsafe { GetLastError() });
-        }
-        unsafe { CloseHandle(handle) };
-        Ok(())
     }
 }
 
@@ -1441,6 +1824,33 @@ mod tests {
         drop(client);
         srv.shutdown();
         assert!(!srv.status().listening);
+        assert_eq!(srv.status().active_connections, 0);
+
+        // 校验 shutdown 后句柄已释放，同路径立即重启不报 ERROR_ACCESS_DENIED。
+        let srv2 = McpServerHandle::start(
+            dir.clone(),
+            path.clone(),
+            McpCaps {
+                read: true,
+                search: true,
+                draft: false,
+                flags: false,
+            },
+            false,
+        )
+        .expect("shutdown 后应能立即在同一管道路径重启");
+        // 即使还有空闲客户端连接阻塞在读取上，shutdown() 也必须立即中断并释放句柄。
+        let idle_client = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("连接第二个命名管道");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        srv2.shutdown();
+        assert!(!srv2.status().listening);
+        assert_eq!(srv2.status().active_connections, 0);
+        drop(idle_client);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -3,40 +3,14 @@
 use std::future::Future;
 use std::io::Read;
 use std::pin::Pin;
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use tokio::sync::Semaphore;
 
 const MAX_BYTES: u64 = 50 * 1024 * 1024;
+const MAX_REDIRECTS: usize = 5;
 const MAX_CONCURRENT_FETCHES: u32 = 8;
 static FETCH_SLOTS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_FETCHES as usize);
-
-fn build_agent() -> ureq::Agent {
-    let mut builder = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30));
-
-    let proxy_env = std::env::var("HTTPS_PROXY")
-        .or_else(|_| std::env::var("https_proxy"))
-        .or_else(|_| std::env::var("HTTP_PROXY"))
-        .or_else(|_| std::env::var("http_proxy"));
-    if let Ok(raw) = proxy_env {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            if let Ok(proxy) = ureq::Proxy::new(trimmed) {
-                builder = builder.proxy(proxy);
-            }
-        }
-    }
-
-    builder.build()
-}
-
-fn shared_agent() -> &'static ureq::Agent {
-    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(build_agent)
-}
 
 fn is_http_url(url: &str) -> bool {
     let lower = url.get(..8).unwrap_or(url).to_ascii_lowercase();
@@ -44,23 +18,15 @@ fn is_http_url(url: &str) -> bool {
 }
 
 /// Fetch `url` over HTTP/HTTPS and return `(status, content_type, body_bytes)`.
+/// Routes via live system/env proxy (`proxy::public_agent_builder`), blocks SSRF private/loopback IPs,
+/// and validates every redirect target against the same SSRF guard.
 pub fn fetch_remote_image(url: &str) -> Result<(u16, String, Vec<u8>), String> {
     if !is_http_url(url) {
         return Err(format!("unsupported remote image scheme: {url}"));
     }
 
-    let response = match shared_agent()
-        .get(url)
-        .set("Accept", "image/*,*/*;q=0.8")
-        .call()
-    {
-        Ok(resp) => resp,
-        Err(ureq::Error::Status(code, resp)) => {
-            let ct = resp.header("Content-Type").unwrap_or("").to_string();
-            return Ok((code, ct, Vec::new()));
-        }
-        Err(ureq::Error::Transport(err)) => return Err(err.to_string()),
-    };
+    let mut current_url = url.to_string();
+    let response = loop_redirects(&mut current_url)?;
 
     let status = response.status();
     let content_type = response.header("Content-Type").unwrap_or("").to_string();
@@ -75,6 +41,58 @@ pub fn fetch_remote_image(url: &str) -> Result<(u16, String, Vec<u8>), String> {
     }
 
     Ok((status, content_type, bytes))
+}
+
+fn loop_redirects(current_url: &mut String) -> Result<ureq::Response, String> {
+    for hop in 0..=MAX_REDIRECTS {
+        let (builder, _) = crate::proxy::public_agent_builder(current_url)?;
+        let agent = builder
+            .timeout_connect(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .redirects(0)
+            .build();
+        let resp = match agent
+            .get(current_url)
+            .set("Accept", "image/*,*/*;q=0.8")
+            .call()
+        {
+            Ok(resp) => resp,
+            Err(ureq::Error::Status(code, resp)) => {
+                if (300..400).contains(&code) {
+                    if let Some(loc) = resp.header("Location") {
+                        if hop == MAX_REDIRECTS {
+                            return Err("too many redirects".to_string());
+                        }
+                        let base = url::Url::parse(current_url).map_err(|e| e.to_string())?;
+                        let next = base.join(loc).map_err(|e| e.to_string())?;
+                        if !is_http_url(next.as_str()) {
+                            return Err("blocked redirect to non-http scheme".to_string());
+                        }
+                        *current_url = next.to_string();
+                        continue;
+                    }
+                }
+                return Ok(resp);
+            }
+            Err(ureq::Error::Transport(err)) => return Err(err.to_string()),
+        };
+        if (300..400).contains(&resp.status()) {
+            if let Some(loc) = resp.header("Location") {
+                if hop == MAX_REDIRECTS {
+                    return Err("too many redirects".to_string());
+                }
+                let base = url::Url::parse(current_url).map_err(|e| e.to_string())?;
+                let next = base.join(loc).map_err(|e| e.to_string())?;
+                if !is_http_url(next.as_str()) {
+                    return Err("blocked redirect to non-http scheme".to_string());
+                }
+                *current_url = next.to_string();
+                continue;
+            }
+        }
+        return Ok(resp);
+    }
+    Err("too many redirects".to_string())
 }
 
 /// Async wrapper around [`fetch_remote_image`] running on a background thread
@@ -106,6 +124,9 @@ mod tests {
     fn rejects_non_http_schemes() {
         assert!(fetch_remote_image("file:///C:/secret.png").is_err());
         assert!(fetch_remote_image("javascript:alert(1)").is_err());
+        assert!(fetch_remote_image("http://127.0.0.1:8080/a.png").is_err());
+        assert!(fetch_remote_image("http://169.254.169.254/latest").is_err());
+        assert!(fetch_remote_image("http://localhost/a.png").is_err());
         assert!(is_http_url("https://example.com/a.png"));
         assert!(is_http_url("HTTP://example.com/a.png"));
     }

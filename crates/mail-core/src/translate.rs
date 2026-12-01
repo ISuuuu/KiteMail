@@ -177,6 +177,22 @@ pub fn is_valid_http_endpoint(url: &str) -> bool {
     matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some()
 }
 
+/// 校验传输 API Key 时不得经非本地回环的明文 `http://` 发送。
+pub fn ensure_secure_api_key_transport(url: &str, api_key: Option<&str>) -> Result<(), String> {
+    let has_key = api_key.map(str::trim).is_some_and(|k| !k.is_empty());
+    if !has_key {
+        return Ok(());
+    }
+    let parsed = url::Url::parse(url.trim()).map_err(|_| "翻译服务地址无效".to_string())?;
+    if parsed.scheme().eq_ignore_ascii_case("http") {
+        let host = parsed.host_str().unwrap_or_default();
+        if !crate::proxy::is_loopback_host(host) {
+            return Err("非本地回环主机禁止通过明文 HTTP 传输 API Key，请改用 HTTPS".to_string());
+        }
+    }
+    Ok(())
+}
+
 /// `"system"` / 空 → 简体中文（应用界面默认语言）；其余语言代码原样交回。
 pub fn resolve_target(config_value: &str) -> String {
     let value = config_value.trim();
@@ -321,8 +337,12 @@ impl TranslationEngine for LibreTranslateEngine {
         if !is_valid_http_endpoint(&url) {
             return Err(TranslateFailure::BadRequest);
         }
+        if let Err(msg) = ensure_secure_api_key_transport(&url, api_key) {
+            return Err(TranslateFailure::BadResponse(msg));
+        }
         let body = build_request_body(text, "auto", &plan.target, api_key);
-        let agent = ureq::AgentBuilder::new()
+        let (builder, _) = crate::proxy::agent_builder(&url);
+        let agent = builder
             .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
             .redirects(0)
             .build();
@@ -613,5 +633,38 @@ mod tests {
             ),
             Decision::Blocked(BlockReason::NoEndpoint)
         );
+    }
+
+    #[test]
+    fn rejects_plaintext_http_api_key_for_non_loopback_hosts() {
+        assert!(
+            ensure_secure_api_key_transport("https://lt.example.com/translate", Some("k")).is_ok()
+        );
+        assert!(
+            ensure_secure_api_key_transport("http://127.0.0.1:5000/translate", Some("k")).is_ok()
+        );
+        assert!(
+            ensure_secure_api_key_transport("http://localhost:5000/translate", Some("k")).is_ok()
+        );
+        assert!(ensure_secure_api_key_transport("http://[::1]:5000/translate", Some("k")).is_ok());
+        assert!(ensure_secure_api_key_transport("http://lt.example.com/translate", None).is_ok());
+        assert!(
+            ensure_secure_api_key_transport("http://lt.example.com/translate", Some("  ")).is_ok()
+        );
+        assert!(ensure_secure_api_key_transport(
+            "http://lt.example.com/translate",
+            Some("secret-key")
+        )
+        .is_err());
+
+        let plan = TranslatePlan {
+            engine: EngineKind::LibreTranslate,
+            endpoint: "http://lt.example.com".into(),
+            target: "zh-CN".into(),
+        };
+        let err = LibreTranslateEngine
+            .translate(&plan, "hi", Some("secret-key"))
+            .unwrap_err();
+        assert!(err.message().contains("HTTPS"));
     }
 }

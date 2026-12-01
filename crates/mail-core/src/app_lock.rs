@@ -16,6 +16,7 @@ pub const PASSCODE_MAX_LEN: usize = 128;
 const PBKDF2_SCHEME: &str = "pbkdf2_sha256";
 const PBKDF2_ITERATIONS: u32 = 200_000;
 const MIN_VERIFY_ITERATIONS: u32 = 10_000;
+const MAX_VERIFY_ITERATIONS: u32 = 2_000_000;
 const MIN_SALT_LEN: usize = 8;
 const SALT_LEN: usize = 16;
 const DERIVED_KEY_LEN: usize = 32;
@@ -25,25 +26,31 @@ pub const BACKGROUND_IMMEDIATE_GRACE: Duration = Duration::from_millis(1500);
 
 const LOCK_STATE_FILE_NAME: &str = "app_lock.state";
 
-/// 查询数据目录中是否记录了「处于锁定状态」（用于防止锁定后重启绕过）。
+/// 查询数据目录中是否记录了「处于锁定状态」（用于防止锁定后重启绕过；同时检查凭据管理器防删本地标记文件绕过）。
 pub fn is_lock_persisted_in(data_dir: &Path) -> bool {
-    data_dir.join(LOCK_STATE_FILE_NAME).is_file()
+    if data_dir.join(LOCK_STATE_FILE_NAME).is_file() {
+        return true;
+    }
+    crate::secrets::is_app_lock_state_persisted_in(data_dir)
 }
 
-/// 持久化或清除「处于锁定状态」标记（仅在锁定后重启时要求重新解锁）。
+/// 持久化或清除「处于锁定状态」标记（同时同步写入本地状态文件与 Windows 凭据管理器，防删文件绕过）。
 pub fn set_lock_persisted_in(data_dir: &Path, locked: bool) -> Result<(), String> {
     let path = data_dir.join(LOCK_STATE_FILE_NAME);
     if locked {
         fs::create_dir_all(data_dir)
             .map_err(|e| format!("创建锁屏状态目录失败 ({}): {e}", data_dir.display()))?;
         fs::write(&path, b"locked\n")
-            .map_err(|e| format!("写入锁屏状态失败 ({}): {e}", path.display()))
+            .map_err(|e| format!("写入锁屏状态失败 ({}): {e}", path.display()))?;
+        crate::secrets::save_app_lock_state_in(data_dir, true)?;
+        Ok(())
     } else {
         match fs::remove_file(&path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(format!("清除锁屏状态失败 ({}): {e}", path.display())),
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("清除锁屏状态失败 ({}): {e}", path.display())),
         }
+        crate::secrets::save_app_lock_state_in(data_dir, false)
     }
 }
 
@@ -61,48 +68,75 @@ pub fn validate_new_passcode(passcode: &str) -> Result<(), String> {
     Ok(())
 }
 
+struct HmacSha256Key {
+    inner_base: Sha256,
+    outer_base: Sha256,
+}
+
+impl HmacSha256Key {
+    fn new(key: &[u8]) -> Self {
+        const BLOCK_SIZE: usize = 64;
+        let mut key_block = [0u8; BLOCK_SIZE];
+        if key.len() > BLOCK_SIZE {
+            let digest = Sha256::digest(key);
+            key_block[..32].copy_from_slice(&digest);
+        } else {
+            key_block[..key.len()].copy_from_slice(key);
+        }
+
+        let mut ipad = [0x36u8; BLOCK_SIZE];
+        let mut opad = [0x5cu8; BLOCK_SIZE];
+        for i in 0..BLOCK_SIZE {
+            ipad[i] ^= key_block[i];
+            opad[i] ^= key_block[i];
+        }
+
+        let mut inner_base = Sha256::new();
+        inner_base.update(ipad);
+        let mut outer_base = Sha256::new();
+        outer_base.update(opad);
+
+        crate::secrets::zeroize_bytes(&mut key_block);
+        crate::secrets::zeroize_bytes(&mut ipad);
+        crate::secrets::zeroize_bytes(&mut opad);
+
+        Self {
+            inner_base,
+            outer_base,
+        }
+    }
+
+    fn mac(&self, data: &[u8]) -> [u8; 32] {
+        let mut inner = self.inner_base.clone();
+        inner.update(data);
+        let inner_digest = inner.finalize();
+
+        let mut outer = self.outer_base.clone();
+        outer.update(inner_digest);
+        let outer_digest = outer.finalize();
+
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&outer_digest);
+        out
+    }
+}
+
+#[cfg(test)]
 fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    const BLOCK_SIZE: usize = 64;
-    let mut key_block = [0u8; BLOCK_SIZE];
-    if key.len() > BLOCK_SIZE {
-        let digest = Sha256::digest(key);
-        key_block[..32].copy_from_slice(&digest);
-    } else {
-        key_block[..key.len()].copy_from_slice(key);
-    }
-
-    let mut ipad = [0x36u8; BLOCK_SIZE];
-    let mut opad = [0x5cu8; BLOCK_SIZE];
-    for i in 0..BLOCK_SIZE {
-        ipad[i] ^= key_block[i];
-        opad[i] ^= key_block[i];
-    }
-
-    let mut inner = Sha256::new();
-    inner.update(ipad);
-    inner.update(data);
-    let inner_digest = inner.finalize();
-
-    let mut outer = Sha256::new();
-    outer.update(opad);
-    outer.update(inner_digest);
-    let outer_digest = outer.finalize();
-
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&outer_digest);
-    out
+    HmacSha256Key::new(key).mac(data)
 }
 
 /// 标准 RFC 2898 PBKDF2-HMAC-SHA256（单块 32 字节输出，对应 `dkLen = 32`）。
 fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; DERIVED_KEY_LEN] {
+    let hmac = HmacSha256Key::new(password);
     let mut first_input = Vec::with_capacity(salt.len() + 4);
     first_input.extend_from_slice(salt);
     first_input.extend_from_slice(&1u32.to_be_bytes());
 
-    let mut u = hmac_sha256(password, &first_input);
+    let mut u = hmac.mac(&first_input);
     let mut dk = u;
     for _ in 1..iterations {
-        u = hmac_sha256(password, &u);
+        u = hmac.mac(&u);
         for (acc, byte) in dk.iter_mut().zip(u.iter()) {
             *acc ^= *byte;
         }
@@ -157,7 +191,7 @@ pub fn verify_passcode(passcode: &str, stored_hash: &str) -> bool {
     let Ok(iterations) = iter_str.parse::<u32>() else {
         return false;
     };
-    if iterations < MIN_VERIFY_ITERATIONS {
+    if !(MIN_VERIFY_ITERATIONS..=MAX_VERIFY_ITERATIONS).contains(&iterations) {
         return false;
     }
     let Ok(salt) = BASE64_STANDARD.decode(salt_b64) else {
@@ -379,11 +413,15 @@ mod tests {
         assert!(!verify_passcode("wrong-pass", &h1));
         assert!(!verify_passcode("", &h1));
 
-        // 畸形串与迭代次数降级应被拒绝。
+        // 畸形串、迭代次数降级或过高（DoS）应被拒绝。
         assert!(!verify_passcode("secret-1234", "invalid"));
         assert!(!verify_passcode(
             "secret-1234",
             "pbkdf2_sha256$100$c2FsdHNhbHQ=$AAAA"
+        ));
+        assert!(!verify_passcode(
+            "secret-1234",
+            "pbkdf2_sha256$2000001$c2FsdHNhbHQ=$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
         ));
         assert!(!verify_passcode(
             "secret-1234",
@@ -645,6 +683,10 @@ mod tests {
         assert!(!is_lock_persisted_in(&dir));
 
         set_lock_persisted_in(&dir, true).expect("persisting locked state succeeds");
+        assert!(is_lock_persisted_in(&dir));
+
+        // 删掉本地 app_lock.state 后，凭据管理器备份标记仍使锁定状态生效，防重启绕过。
+        let _ = fs::remove_file(dir.join(LOCK_STATE_FILE_NAME));
         assert!(is_lock_persisted_in(&dir));
 
         set_lock_persisted_in(&dir, false).expect("clearing persisted state succeeds");
