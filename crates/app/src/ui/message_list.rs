@@ -201,6 +201,7 @@ struct ListViewSignature {
     preview_lines: u8,
     show_subject: bool,
     show_tags_below: bool,
+    ui_text_scale_percent: u32,
     now_day: Option<chrono::NaiveDate>,
     page_total: usize,
     page_len: usize,
@@ -229,7 +230,7 @@ pub(crate) struct ListViewModelCache {
     signature: Option<ListViewSignature>,
     pub(crate) model: Arc<ListViewModel>,
     last_synced_width: Option<Pixels>,
-    initial_width_refresh_queued: bool,
+    width_refresh_queued_for: Option<Pixels>,
 }
 
 impl ListViewModelCache {
@@ -332,6 +333,9 @@ fn compute_list_view_signature(
         preview_lines: list_eff.preview_lines,
         show_subject: list_eff.show_subject,
         show_tags_below,
+        ui_text_scale_percent: kitemail_mail_core::config::clamp_ui_text_scale(
+            app.prefs.ui_text_scale_percent,
+        ),
         now_day: local_day_from_ts(now_ts),
         page_total: app.current_page.total,
         page_len: app.current_page.items.len(),
@@ -470,14 +474,51 @@ fn build_list_view_model(app: &HylkiApp, now_ts: i64) -> ListViewModel {
     }
 }
 
-fn estimated_row_height(drafts_view: bool, list_eff: &EffectiveList) -> Pixels {
-    if !drafts_view && list_eff.layout.is_single_line() {
-        px(WIDE_ROW_HEIGHT + 2.0)
-    } else if list_eff.compact {
-        px(COMPACT_ROW_HEIGHT + 4.0)
+fn estimated_row_height(
+    drafts_view: bool,
+    list_eff: &EffectiveList,
+    ui_text_scale_percent: u32,
+) -> Pixels {
+    let scale =
+        kitemail_mail_core::config::clamp_ui_text_scale(ui_text_scale_percent) as f32 / 100.0;
+    let base_height = if !drafts_view && list_eff.layout.is_single_line() {
+        WIDE_ROW_HEIGHT + 2.0
     } else {
-        px(96.0)
-    }
+        let show_tags_below = list_eff.show_subject && list_eff.show_tags && list_eff.tags_below;
+        let subject_h = if list_eff.show_subject { 22.0 } else { 0.0 };
+        let tags_h = if show_tags_below { 20.0 } else { 0.0 };
+        if list_eff.compact {
+            (COMPACT_ROW_HEIGHT + 4.0 - 22.0) + subject_h + tags_h
+        } else {
+            let preview_h = if list_eff.preview_lines > 0 {
+                20.0 + (list_eff.preview_lines - 1) as f32 * 16.0
+            } else {
+                0.0
+            };
+            54.0 + subject_h + tags_h + preview_h
+        }
+    };
+    px(base_height * scale)
+}
+
+fn can_tail_append(
+    prev_sig: &ListViewSignature,
+    next_sig: &ListViewSignature,
+    old_rows: &[ListRowModel],
+    new_rows: &[ListRowModel],
+) -> bool {
+    let old_len = old_rows.len();
+    let new_len = new_rows.len();
+    old_len > 0
+        && new_len > old_len
+        && prev_sig.drafts_view == next_sig.drafts_view
+        && prev_sig.is_wide == next_sig.is_wide
+        && prev_sig.compact == next_sig.compact
+        && prev_sig.preview_lines == next_sig.preview_lines
+        && prev_sig.show_subject == next_sig.show_subject
+        && prev_sig.show_tags_below == next_sig.show_tags_below
+        && prev_sig.ui_text_scale_percent == next_sig.ui_text_scale_percent
+        && old_rows == &new_rows[..old_len]
 }
 
 fn sync_list_state(list_state: &ListState, row_count: usize, est_height: Pixels) {
@@ -507,22 +548,41 @@ fn ensure_view_model_with(
         && app.list_state.item_count() == app.list_view_cache.model.rows.len()
         && !width_changed
     {
+        if viewport_width > px(0.0) {
+            app.list_view_cache.width_refresh_queued_for = None;
+        }
         return Arc::clone(&app.list_view_cache.model);
     }
 
-    let model = if sig_matched {
-        Arc::clone(&app.list_view_cache.model)
+    let (model, tail_appended) = if sig_matched {
+        (Arc::clone(&app.list_view_cache.model), false)
     } else {
+        let prev_sig = app.list_view_cache.signature.take();
+        let prev_model = Arc::clone(&app.list_view_cache.model);
         let built = Arc::new(build_list_view_model(app, now_ts));
+        let is_tail_append = !width_changed
+            && app.list_state.item_count() == prev_model.rows.len()
+            && app.list_state.item_count() > 0
+            && prev_sig
+                .as_ref()
+                .is_some_and(|prev| can_tail_append(prev, &sig, &prev_model.rows, &built.rows));
         app.list_view_cache.signature = Some(sig);
         app.list_view_cache.model = Arc::clone(&built);
-        built
+        (built, is_tail_append)
     };
 
-    let est_height = estimated_row_height(model.drafts_view, list_eff);
-    sync_list_state(&app.list_state, model.rows.len(), est_height);
+    if tail_appended {
+        let old_len = app.list_state.item_count();
+        let new_len = model.rows.len();
+        app.list_state.splice(old_len..old_len, new_len - old_len);
+    } else {
+        let est_height =
+            estimated_row_height(model.drafts_view, list_eff, app.prefs.ui_text_scale_percent);
+        sync_list_state(&app.list_state, model.rows.len(), est_height);
+    }
     if viewport_width > px(0.0) {
         app.list_view_cache.last_synced_width = Some(viewport_width);
+        app.list_view_cache.width_refresh_queued_for = None;
     }
     model
 }
@@ -1969,11 +2029,13 @@ pub(crate) fn render(
     let has_more = has_more_local || has_more_remote;
     let is_loading_more = !drafts_view && (app.loading_more_local || app.loading_more_remote);
 
+    let viewport_width = app.list_state.viewport_bounds().size.width;
     if has_visible_rows
-        && app.list_view_cache.last_synced_width.is_none()
-        && !app.list_view_cache.initial_width_refresh_queued
+        && viewport_width > px(0.0)
+        && app.list_view_cache.last_synced_width != Some(viewport_width)
+        && app.list_view_cache.width_refresh_queued_for != Some(viewport_width)
     {
-        app.list_view_cache.initial_width_refresh_queued = true;
+        app.list_view_cache.width_refresh_queued_for = Some(viewport_width);
         let entity = cx.entity();
         cx.defer(move |cx| {
             entity.update(cx, |_, cx| cx.notify());
@@ -2184,11 +2246,34 @@ pub(crate) fn render(
             ))
         })
         // 列表（virtualized 可变行高 `list`，滚到底部自动预加载下一批 100 条）。
-        .child(
+        .child({
+            let entity_for_width = cx.entity();
+            let list_state_for_width = app.list_state.clone();
             div()
                 .relative()
                 .flex_1()
                 .min_h_0()
+                .on_children_prepainted(move |_, _window, cx| {
+                    let width = list_state_for_width.viewport_bounds().size.width;
+                    if width <= px(0.0) {
+                        return;
+                    }
+                    let needs_refresh = {
+                        let app = entity_for_width.read(cx);
+                        app.list_view_cache.model.has_visible_rows
+                            && app.list_view_cache.last_synced_width != Some(width)
+                            && app.list_view_cache.width_refresh_queued_for != Some(width)
+                    };
+                    if needs_refresh {
+                        let entity_for_defer = entity_for_width.clone();
+                        entity_for_width.update(cx, |app, cx| {
+                            app.list_view_cache.width_refresh_queued_for = Some(width);
+                            cx.defer(move |cx| {
+                                entity_for_defer.update(cx, |_, cx| cx.notify());
+                            });
+                        });
+                    }
+                })
                 .on_mouse_up(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
@@ -2488,8 +2573,8 @@ pub(crate) fn render(
                         .with_sizing_behavior(ListSizingBehavior::Auto),
                     )
                     .child(Scrollbar::vertical(&app.list_state))
-                }),
-        )
+                })
+        })
         .when(show_bulk_bar && bulk_bottom, |el| {
             el.child(render_bulk_bar(bulk_count, bulk_demo_mode, true, &p, cx))
         })
@@ -2864,21 +2949,114 @@ mod tests {
             tags_below: false,
             compact: false,
         };
-        assert_eq!(estimated_row_height(false, &eff), px(96.0));
+        assert_eq!(estimated_row_height(false, &eff, 100), px(96.0));
+
+        // 预览行数、隐藏主题、下方标签与字体缩放均反映到估算高度。
+        eff.preview_lines = 0;
+        assert!(estimated_row_height(false, &eff, 100) < px(96.0));
+        eff.preview_lines = 3;
+        assert!(estimated_row_height(false, &eff, 100) > px(96.0));
+        eff.preview_lines = 1;
+        eff.tags_below = true;
+        assert!(estimated_row_height(false, &eff, 100) > px(96.0));
+        eff.tags_below = false;
+        eff.show_subject = false;
+        assert!(estimated_row_height(false, &eff, 100) < px(96.0));
+        eff.show_subject = true;
+        assert!(estimated_row_height(false, &eff, 125) > estimated_row_height(false, &eff, 100));
 
         eff.compact = true;
         assert_eq!(
-            estimated_row_height(false, &eff),
+            estimated_row_height(false, &eff, 100),
             px(COMPACT_ROW_HEIGHT + 4.0)
         );
 
         eff.layout = crate::ui::effective_state::EffectiveListLayout::SingleLine;
-        assert_eq!(estimated_row_height(false, &eff), px(WIDE_ROW_HEIGHT + 2.0));
+        assert_eq!(
+            estimated_row_height(false, &eff, 100),
+            px(WIDE_ROW_HEIGHT + 2.0)
+        );
         // 草稿视图始终走卡片布局，不按单行宽表估算。
         assert_eq!(
-            estimated_row_height(true, &eff),
+            estimated_row_height(true, &eff, 100),
             px(COMPACT_ROW_HEIGHT + 4.0)
         );
+    }
+
+    #[test]
+    fn can_tail_append_requires_matching_layout_and_exact_prefix() {
+        let base_sig = ListViewSignature {
+            drafts_view: false,
+            current_view: CurrentView::AccountFolder,
+            selected_folder_id: 1,
+            demo_mode: false,
+            search_query: String::new(),
+            search_scope: SearchScope::ThisFolder,
+            server_search_query: String::new(),
+            list_sort: MessageSort::DateNewest,
+            list_group_by_date: false,
+            collapses_threads: false,
+            is_wide: false,
+            compact: false,
+            preview_lines: 1,
+            show_subject: true,
+            show_tags_below: false,
+            ui_text_scale_percent: 100,
+            now_day: None,
+            page_total: 100,
+            page_len: 2,
+            remote_len: 0,
+            drafts_len: 0,
+            expanded_len: 0,
+            collapsed_len: 0,
+            thread_cache_len: 0,
+            content_hash: 1,
+        };
+        let mut next_sig = base_sig.clone();
+        next_sig.page_len = 3;
+        next_sig.content_hash = 2;
+
+        let row = |id: u32, ix: usize| ListRowModel {
+            kind: ListRowKind::Message {
+                source: MessageSourceIndex::Page(ix),
+                message_id: id,
+                is_collapsed_head: false,
+            },
+        };
+        let old_rows = vec![row(1, 0), row(2, 1)];
+        let new_rows = vec![row(1, 0), row(2, 1), row(3, 2)];
+        assert!(can_tail_append(&base_sig, &next_sig, &old_rows, &new_rows));
+
+        // 布局参数变化时不可走增量追加。
+        let mut scaled_sig = next_sig.clone();
+        scaled_sig.ui_text_scale_percent = 125;
+        assert!(!can_tail_append(
+            &base_sig,
+            &scaled_sig,
+            &old_rows,
+            &new_rows
+        ));
+
+        // 前缀不一致时不可走增量追加。
+        let replaced_rows = vec![row(99, 0), row(2, 1), row(3, 2)];
+        assert!(!can_tail_append(
+            &base_sig,
+            &next_sig,
+            &old_rows,
+            &replaced_rows
+        ));
+
+        // 验证 ListState::splice 在尾部追加时保留滚动位置。
+        let state = ListState::new(0, gpui_kit::ListAlignment::Top, px(240.0));
+        sync_list_state(&state, 20, px(96.0));
+        state.scroll_to(gpui_kit::ListOffset {
+            item_ix: 12,
+            offset_in_item: px(10.0),
+        });
+        state.splice(20..20, 15);
+        assert_eq!(state.item_count(), 35);
+        assert_eq!(state.logical_scroll_top().item_ix, 12);
+        assert_eq!(state.logical_scroll_top().offset_in_item, px(10.0));
     }
 
     #[test]

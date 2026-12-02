@@ -528,7 +528,13 @@ fn attachment_matches_folder_scope(
         return true;
     }
     let lower = path.to_ascii_lowercase();
-    if lower == "archive" || lower.ends_with("/archive") || path.contains("归档") {
+    if lower == "archive"
+        || lower.ends_with("/archive")
+        || lower.ends_with(".archive")
+        || lower == "[gmail]/all mail"
+        || lower == "[gmail]/所有邮件"
+        || path.contains("归档")
+    {
         return include_archive;
     }
     include_other
@@ -1355,10 +1361,30 @@ impl Render for GalleryState {
                                 cx.processor(
                                     move |this, range: std::ops::Range<usize>, _window, cx| {
                                         let p = crate::theme::current(cx);
-                                        range
+                                        let mut missing_ids = Vec::new();
+                                        let rows = range
                                             .filter_map(|row_ix| {
                                                 let item_indices =
                                                     this.cached_grid_rows.get(row_ix)?;
+                                                for &item_ix in item_indices {
+                                                    if let Some(item) =
+                                                        this.cached_items.get(item_ix)
+                                                    {
+                                                        if item.downloaded
+                                                            && item.is_image
+                                                            && !this
+                                                                .thumbnails
+                                                                .contains_key(&item.attachment_id)
+                                                            && !this
+                                                                .requested_thumbnails
+                                                                .contains(&item.attachment_id)
+                                                            && !missing_ids
+                                                                .contains(&item.attachment_id)
+                                                        {
+                                                            missing_ids.push(item.attachment_id);
+                                                        }
+                                                    }
+                                                }
                                                 Some(gallery_grid_row(
                                                     row_ix,
                                                     item_indices,
@@ -1367,7 +1393,24 @@ impl Render for GalleryState {
                                                     cx,
                                                 ))
                                             })
-                                            .collect()
+                                            .collect();
+                                        if !missing_ids.is_empty() {
+                                            let entity = cx.entity();
+                                            cx.defer(move |cx| {
+                                                entity.update(cx, |this, cx| {
+                                                    for id in missing_ids {
+                                                        if !this.thumbnails.contains_key(&id)
+                                                            && this.requested_thumbnails.insert(id)
+                                                        {
+                                                            cx.emit(
+                                                                GalleryEvent::RequestThumbnail(id),
+                                                            );
+                                                        }
+                                                    }
+                                                });
+                                            });
+                                        }
+                                        rows
                                     },
                                 ),
                             )
@@ -1731,6 +1774,42 @@ mod tests {
         assert!(!attachment_matches_folder_scope(
             None,
             "已归档",
+            false,
+            true
+        ));
+        assert!(attachment_matches_folder_scope(
+            None,
+            "INBOX.Archive",
+            true,
+            false
+        ));
+        assert!(!attachment_matches_folder_scope(
+            None,
+            "INBOX.Archive",
+            false,
+            true
+        ));
+        assert!(attachment_matches_folder_scope(
+            None,
+            "[Gmail]/All Mail",
+            true,
+            false
+        ));
+        assert!(!attachment_matches_folder_scope(
+            None,
+            "[Gmail]/All Mail",
+            false,
+            true
+        ));
+        assert!(attachment_matches_folder_scope(
+            None,
+            "[Gmail]/所有邮件",
+            true,
+            false
+        ));
+        assert!(!attachment_matches_folder_scope(
+            None,
+            "[Gmail]/所有邮件",
             false,
             true
         ));

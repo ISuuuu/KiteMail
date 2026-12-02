@@ -1407,12 +1407,20 @@ impl HylkiApp {
         // 独立窗口首帧渲染会借用主窗口实体，等当前更新释放实体借用后再打开，避免重入 panic。
         let app_entity_for_new = app_entity.clone();
         cx.defer(move |cx| {
-            let still_valid = {
-                let app = app_entity.read(cx);
-                !app.app_locked
-                    && app.compose_session.compose_session_generation == generation
-                    && app.compose_detached
-            };
+            let still_valid = app_entity.update(cx, |app, cx| {
+                if app.app_locked {
+                    if app.compose_session.compose_session_generation == generation
+                        && app.compose_detached
+                        && app.compose_window.is_none()
+                    {
+                        app.compose_detached = false;
+                        app.right_mode = RightPaneMode::Compose;
+                        cx.notify();
+                    }
+                    return false;
+                }
+                app.compose_session.compose_session_generation == generation && app.compose_detached
+            });
             if !still_valid {
                 return;
             }
@@ -1487,6 +1495,18 @@ impl HylkiApp {
         self.right_mode = RightPaneMode::Reader;
         if self.compose_detached || self.compose_window.is_some() {
             self.close_compose_window(cx);
+        }
+        let mut occlusion_changed = false;
+        for source in [
+            PopupOcclusionSource::ComposeFromMenu,
+            PopupOcclusionSource::ComposeFormatMenu,
+            PopupOcclusionSource::ComposeTemplateMenu,
+            PopupOcclusionSource::ComposeScheduleMenu,
+        ] {
+            occlusion_changed |= self.webview.popup_occlusion_sources.remove(&source);
+        }
+        if occlusion_changed {
+            self.sync_reader_popup_occlusion();
         }
     }
 
@@ -1634,6 +1654,9 @@ impl HylkiApp {
         kind: PopoutReplyKind,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.app_locked {
+            return false;
+        }
         let detail = detail.into();
         if self.has_active_compose() && self.compose_has_unsaved_content(cx) {
             self.push_toast(
@@ -1648,7 +1671,11 @@ impl HylkiApp {
                 cx,
             );
             if let Some(handle) = self.compose_window {
+                let entity = cx.entity();
                 cx.defer(move |cx| {
+                    if entity.read(cx).app_locked {
+                        return;
+                    }
                     let _ = handle.update(cx, |_, window, _| window.activate_window());
                 });
             }
@@ -1659,8 +1686,14 @@ impl HylkiApp {
         let entity = cx.entity();
         let handle = self.window_handle;
         cx.defer(move |cx| {
+            if entity.read(cx).app_locked {
+                return;
+            }
             let _ = handle.update(cx, |_, window, cx| {
                 entity.update(cx, |app, cx| {
+                    if app.app_locked {
+                        return;
+                    }
                     let ok = match kind {
                         PopoutReplyKind::Reply => app.start_reply(&detail, window, cx),
                         PopoutReplyKind::ReplyAll => app.start_reply_all(&detail, window, cx),

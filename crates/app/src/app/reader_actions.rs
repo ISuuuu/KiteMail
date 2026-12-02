@@ -12,21 +12,6 @@ impl HylkiApp {
         self.sync_reader_popup_occlusion();
     }
 
-    /// 兼容外部模块（`sidebar.rs` / `message_list_filter.rs`）的旧入口：
-    /// 识别刚同步修改过的 `list_filter_open`，其余交由 `SidebarTemplateMenu` 独立占坑。
-    pub(crate) fn set_reader_popup_open(&mut self, open: bool) {
-        if self.list_filter_open
-            != self
-                .webview
-                .popup_occlusion_sources
-                .contains(&PopupOcclusionSource::ListFilter)
-        {
-            self.sync_reader_popup_occlusion();
-            return;
-        }
-        self.set_popup_occlusion(PopupOcclusionSource::SidebarTemplateMenu, open);
-    }
-
     pub(super) fn sync_occlusion_flag(&mut self, source: PopupOcclusionSource, active: bool) {
         if active {
             self.webview.popup_occlusion_sources.insert(source);
@@ -102,7 +87,7 @@ impl HylkiApp {
         cx.notify();
     }
 
-    /// 居中确认弹窗是否占用正文（菜单类浮层另由 `set_reader_popup_open` 驱动）。
+    /// 居中确认弹窗是否占用正文（菜单类浮层另由 `set_popup_occlusion` 驱动）。
     ///
     /// 这类弹窗同样得让 WebView2 让位，但直接把子窗口藏掉会在遮罩下留出空白；
     /// 打开时改走与菜单一致的快照顶替，正文看起来只是被压暗。

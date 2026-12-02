@@ -40,7 +40,8 @@ use kitemail_mail_core::config::{
 use kitemail_mail_core::{FolderSummary, OutboxItem, OutboxStatus};
 
 use crate::app::{
-    CurrentView, FolderActionPrompt, HylkiApp, MainContentView, ReaderPosition, SidebarDrag,
+    CurrentView, FolderActionPrompt, HylkiApp, MainContentView, PopupOcclusionSource,
+    ReaderPosition, SidebarDrag,
 };
 use crate::theme;
 use crate::ui::avatar;
@@ -2109,7 +2110,10 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                             })
                             .on_open_change(move |open, _, cx| {
                                 entity_for_tpl_popup.update(cx, |app, cx| {
-                                    app.set_reader_popup_open(*open);
+                                    app.set_popup_occlusion(
+                                        PopupOcclusionSource::SidebarTemplateMenu,
+                                        *open,
+                                    );
                                     cx.notify();
                                 });
                             }),
