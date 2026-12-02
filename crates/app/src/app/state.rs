@@ -365,20 +365,67 @@ pub(super) fn receipt_card_state(
 }
 
 /// WebView2 让位来源标识：每个浮层 / 菜单 / 弹窗独立占坑，开关幂等，不再依赖脆弱的布尔 diff 或引用计数。
+///
+/// 阅读器卡片与工具栏可能同时存在多个同类菜单实例（如会话多张卡片或「标签 / 移动到」），
+/// 按消息 ID / 工具栏项索引参数化，避免连续切换时旧菜单的关闭回调误撤让位。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum PopupOcclusionSource {
     MainMenu,
     ListFilter,
     RowMenu,
     Modal,
-    ReaderCardMenu,
+    ReaderCardMenu(u32),
     ReaderOverflow,
-    ReaderToolbarMenu,
+    ReaderToolbarMenu(u8),
     ComposeFromMenu,
     ComposeFormatMenu,
     ComposeTemplateMenu,
     ComposeScheduleMenu,
     SidebarTemplateMenu,
+}
+
+/// 将阅读器工具栏按钮项映射为稳定的 `ReaderToolbarMenu(u8)` 判别索引。
+pub(crate) const fn reader_toolbar_menu_index(item: kitemail_mail_core::config::ToolbarItem) -> u8 {
+    use kitemail_mail_core::config::ToolbarItem as T;
+    match item {
+        T::Reply => 0,
+        T::ReplyAll => 1,
+        T::Forward => 2,
+        T::Star => 3,
+        T::Archive => 4,
+        T::Snooze => 5,
+        T::Delete => 6,
+        T::Spam => 7,
+        T::ReadUnread => 8,
+        T::Tags => 9,
+        T::MoveTo => 10,
+        T::Find => 11,
+        T::Print => 12,
+    }
+}
+
+/// 判断是否属于邮件主区域（列表 / 阅读器 / 写信面板）的面板级遮挡源。
+pub(crate) fn is_mail_panel_occlusion_source(source: &PopupOcclusionSource) -> bool {
+    matches!(
+        source,
+        PopupOcclusionSource::RowMenu
+            | PopupOcclusionSource::ReaderCardMenu(_)
+            | PopupOcclusionSource::ReaderOverflow
+            | PopupOcclusionSource::ReaderToolbarMenu(_)
+            | PopupOcclusionSource::ComposeFromMenu
+            | PopupOcclusionSource::ComposeFormatMenu
+            | PopupOcclusionSource::ComposeTemplateMenu
+            | PopupOcclusionSource::ComposeScheduleMenu
+    )
+}
+
+/// 切换文件夹或主视图时清理已卸载邮件面板的遮挡来源，返回是否发生变更。
+pub(crate) fn clear_unmounted_mail_panel_occlusion_sources(
+    sources: &mut HashSet<PopupOcclusionSource>,
+) -> bool {
+    let before = sources.len();
+    sources.retain(|source| !is_mail_panel_occlusion_source(source));
+    sources.len() != before
 }
 
 /// 多来源 WebView2 让位判定纯函数：任一浮层来源处于开启状态即需让位。

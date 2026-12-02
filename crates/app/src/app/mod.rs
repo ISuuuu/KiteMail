@@ -1570,6 +1570,7 @@ impl HylkiApp {
             self.gallery = Some(entity);
             self.gallery_sub = Some(sub);
         }
+        self.clear_unmounted_panel_occlusion();
         self.main_view = MainContentView::Gallery;
         // P3：切到 Gallery 即导航完成，收起浮层侧栏。
         self.close_sidebar_peek();
@@ -1619,6 +1620,7 @@ impl HylkiApp {
     /// 附件总览「定位到原邮件」：切回三栏并加载该邮件正文。
     pub(super) fn locate_gallery_message(&mut self, message_id: u32, cx: &mut Context<Self>) {
         if self.demo_mode {
+            self.clear_unmounted_panel_occlusion();
             self.main_view = MainContentView::Mail;
             self.right_mode = RightPaneMode::Reader;
             if let Some(detail) = self.demo_message_detail(message_id) {
@@ -1637,6 +1639,7 @@ impl HylkiApp {
             return;
         };
         let account_id = item.account_id;
+        self.clear_unmounted_panel_occlusion();
         self.main_view = MainContentView::Mail;
         self.right_mode = RightPaneMode::Reader;
         self.reader_session.read_mark_generation =
@@ -1797,6 +1800,7 @@ impl HylkiApp {
         if let Some(ref c) = self.contacts {
             c.update(cx, |state, _cx| state.set_demo_mode(self.demo_mode));
         }
+        self.clear_unmounted_panel_occlusion();
         self.main_view = MainContentView::Contacts;
         // P3：切到联系人页即导航完成，收起浮层侧栏。
         self.close_sidebar_peek();
@@ -1811,6 +1815,7 @@ impl HylkiApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.clear_unmounted_panel_occlusion();
         self.main_view = MainContentView::Mail;
         self.start_new_compose(window, cx);
         self.set_recipient_field_text(ComposeAddressField::To, &email, window, cx);
@@ -2662,112 +2667,162 @@ impl HylkiApp {
         &mut self,
         import_accounts: Vec<AccountConfig>,
         cx: &mut Context<Self>,
-    ) -> Result<usize, String> {
+        on_done: impl FnOnce(Result<usize, String>, &mut gpui_kit::AsyncApp) + 'static,
+    ) {
         if self.demo_mode {
-            return Ok(0);
+            cx.spawn(async move |_, cx| {
+                on_done(Ok(0), cx);
+            })
+            .detach();
+            return;
         }
         let data_dir = config::data_dir();
-        let existing = config::load_accounts_in(&data_dir)?;
-        let (merged, added) =
-            kitemail_mail_core::cache::merge_imported_accounts(&existing, &import_accounts);
-        if added == 0 {
-            return Ok(0);
-        }
-        let _verified = config::validate_discovered_account_import(
-            &data_dir,
-            &existing,
-            &import_accounts,
-            &merged,
-        )?;
-        config::save_accounts_in(&data_dir, &merged)?;
-        config::register_known_data_dir(&data_dir);
-        self.accounts = merged;
-        if !self
-            .accounts
-            .iter()
-            .any(|a| a.id == self.compose_account_id && a.enabled)
-        {
-            if let Some(first) = self
-                .accounts
-                .iter()
-                .find(|a| a.enabled)
-                .or_else(|| self.accounts.first())
-            {
-                self.compose_account_id = first.id;
-            }
-        }
-        if !self.accounts.is_empty() && self.right_mode == RightPaneMode::Welcome {
-            self.right_mode = RightPaneMode::Reader;
-        }
-        self.selected_folder_id = UNIFIED_INBOX_FOLDER_ID;
-        self.current_view = CurrentView::UnifiedInbox;
-        self.reset_list_pagination();
-        self.list_session.backfill.on_scope_refresh();
-        if let Some(ref w) = self.worker {
-            w.reset_read_cache();
-            w.send(MailRequest::SetPushEnabled {
-                enabled: self.prefs.push_enabled,
-            });
-            w.send(MailRequest::LoadAllCached);
-        }
-        self.push_settings_or_main_toast(
-            "import-discovered-accounts",
-            ToastKind::Success,
-            format!("已导入 {added} 个关联账号配置，正在加载本地邮件..."),
-            None,
-            cx,
-        );
-        cx.notify();
-        Ok(added)
+        cx.spawn(async move |this, cx| {
+            let io_res = cx
+                .background_executor()
+                .spawn(async move {
+                    let existing = config::load_accounts_in(&data_dir)?;
+                    let (merged, added) = kitemail_mail_core::cache::merge_imported_accounts(
+                        &existing,
+                        &import_accounts,
+                    );
+                    if added == 0 {
+                        return Ok(None);
+                    }
+                    let _verified = config::validate_discovered_account_import(
+                        &data_dir,
+                        &existing,
+                        &import_accounts,
+                        &merged,
+                    )?;
+                    config::save_accounts_in(&data_dir, &merged)?;
+                    config::register_known_data_dir(&data_dir);
+                    Ok::<Option<(Vec<AccountConfig>, usize)>, String>(Some((merged, added)))
+                })
+                .await;
+
+            let callback_res = match io_res {
+                Ok(Some((merged, added))) => {
+                    let _ = this.update(cx, |app, cx| {
+                        if app.demo_mode {
+                            return;
+                        }
+                        app.accounts = merged;
+                        if !app
+                            .accounts
+                            .iter()
+                            .any(|a| a.id == app.compose_account_id && a.enabled)
+                        {
+                            if let Some(first) = app
+                                .accounts
+                                .iter()
+                                .find(|a| a.enabled)
+                                .or_else(|| app.accounts.first())
+                            {
+                                app.compose_account_id = first.id;
+                            }
+                        }
+                        if !app.accounts.is_empty() && app.right_mode == RightPaneMode::Welcome {
+                            app.right_mode = RightPaneMode::Reader;
+                        }
+                        app.selected_folder_id = UNIFIED_INBOX_FOLDER_ID;
+                        app.current_view = CurrentView::UnifiedInbox;
+                        app.reset_list_pagination();
+                        app.list_session.backfill.on_scope_refresh();
+                        if let Some(ref w) = app.worker {
+                            w.reset_read_cache();
+                            w.send(MailRequest::SetPushEnabled {
+                                enabled: app.prefs.push_enabled,
+                            });
+                            w.send(MailRequest::LoadAllCached);
+                        }
+                        app.push_settings_or_main_toast(
+                            "import-discovered-accounts",
+                            ToastKind::Success,
+                            format!("已导入 {added} 个关联账号配置，正在加载本地邮件..."),
+                            None,
+                            cx,
+                        );
+                        cx.notify();
+                    });
+                    Ok(added)
+                }
+                Ok(None) => Ok(0),
+                Err(err) => Err(err),
+            };
+            on_done(callback_res, cx);
+        })
+        .detach();
     }
 
     pub(crate) fn apply_imported_backup(
         &mut self,
         bundle: SettingsBackupBundle,
         cx: &mut Context<Self>,
-    ) -> Result<usize, String> {
-        self.prefs_saver.flush();
-        let count = config::import_settings_bundle_in(&config::data_dir(), &bundle)?;
-        let prev = self.prefs.clone();
-        self.prefs = bundle.preferences;
-        if !self.demo_mode {
-            self.accounts = bundle.accounts;
-            if !self
-                .accounts
-                .iter()
-                .any(|a| a.id == self.compose_account_id && a.enabled)
-            {
-                if let Some(first) = self
-                    .accounts
-                    .iter()
-                    .find(|a| a.enabled)
-                    .or_else(|| self.accounts.first())
-                {
-                    self.compose_account_id = first.id;
+        on_done: impl FnOnce(Result<usize, String>, &mut gpui_kit::AsyncApp) + 'static,
+    ) {
+        let prefs_saver = self.prefs_saver.clone();
+        let data_dir = config::data_dir();
+        cx.spawn(async move |this, cx| {
+            let io_res = cx
+                .background_executor()
+                .spawn(async move {
+                    prefs_saver.flush();
+                    let count = config::import_settings_bundle_in(&data_dir, &bundle)?;
+                    Ok::<(SettingsBackupBundle, usize), String>((bundle, count))
+                })
+                .await;
+
+            let callback_res = match io_res {
+                Ok((bundle, count)) => {
+                    let _ = this.update(cx, |app, cx| {
+                        let prev = app.prefs.clone();
+                        app.prefs = bundle.preferences;
+                        if !app.demo_mode {
+                            app.accounts = bundle.accounts;
+                            if !app
+                                .accounts
+                                .iter()
+                                .any(|a| a.id == app.compose_account_id && a.enabled)
+                            {
+                                if let Some(first) = app
+                                    .accounts
+                                    .iter()
+                                    .find(|a| a.enabled)
+                                    .or_else(|| app.accounts.first())
+                                {
+                                    app.compose_account_id = first.id;
+                                }
+                            }
+                            if app.accounts.is_empty() {
+                                app.right_mode = RightPaneMode::Welcome;
+                            } else if app.right_mode == RightPaneMode::Welcome {
+                                app.right_mode = RightPaneMode::Reader;
+                            }
+                            if let Some(ref w) = app.worker {
+                                w.reset_read_cache();
+                                w.send(MailRequest::SetPushEnabled {
+                                    enabled: app.prefs.push_enabled,
+                                });
+                                w.send(MailRequest::LoadAllCached);
+                            }
+                        }
+                        app.apply_preferences_snapshot(&prev, cx);
+                        app.push_settings_or_main_toast(
+                            "import-backup",
+                            ToastKind::Success,
+                            format!("已导入配置备份（{count} 个账号配置）"),
+                            None,
+                            cx,
+                        );
+                    });
+                    Ok(count)
                 }
-            }
-            if self.accounts.is_empty() {
-                self.right_mode = RightPaneMode::Welcome;
-            } else if self.right_mode == RightPaneMode::Welcome {
-                self.right_mode = RightPaneMode::Reader;
-            }
-            if let Some(ref w) = self.worker {
-                w.reset_read_cache();
-                w.send(MailRequest::SetPushEnabled {
-                    enabled: self.prefs.push_enabled,
-                });
-                w.send(MailRequest::LoadAllCached);
-            }
-        }
-        self.apply_preferences_snapshot(&prev, cx);
-        self.push_settings_or_main_toast(
-            "import-backup",
-            ToastKind::Success,
-            format!("已导入配置备份（{count} 个账号配置）"),
-            None,
-            cx,
-        );
-        Ok(count)
+                Err(err) => Err(err),
+            };
+            on_done(callback_res, cx);
+        })
+        .detach();
     }
 
     /// 关闭当前浮层并卸载对应实体（命令面板 / 快捷键 / 关于）。

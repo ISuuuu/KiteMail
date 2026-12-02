@@ -43,12 +43,14 @@ pub(crate) struct SystemTabState {
     pub(crate) storage_summary_gen: u64,
     pub(crate) autostart_enabled: Option<bool>,
     pub(crate) autostart_loading: bool,
+    pub(crate) autostart_saving: bool,
     pub(crate) pending_mail_dir_switch: Option<(Option<PathBuf>, MailDirInspection)>,
     pub(crate) mail_dir_switching: bool,
     pub(crate) mail_dir_checking: bool,
     pub(crate) mail_dir_switch_active: Option<(MailDirSwitchMode, PathBuf)>,
     pub(crate) mail_dir_feedback: Option<(bool, SharedString)>,
     pub(crate) current_mail_dir_importable: Vec<AccountConfig>,
+    pub(crate) importing_mail_dir_accounts: bool,
     pub(crate) system_feedback: Option<(bool, SharedString)>,
 }
 
@@ -348,8 +350,50 @@ impl SettingsWindow {
         cx.notify();
     }
 
+    pub(crate) fn set_autostart_enabled_async(
+        &mut self,
+        val: bool,
+        app_entity: &Entity<HylkiApp>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tabs.system_mut().autostart_saving {
+            return;
+        }
+        self.tabs.system_mut().autostart_saving = true;
+        self.tabs.system_mut().system_feedback = None;
+        cx.notify();
+
+        let app_weak = app_entity.downgrade();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { crate::autostart::set_autostart_enabled(val) })
+                .await;
+            let _ = this.update(cx, |win, cx| {
+                let sys = win.tabs.system_mut();
+                sys.autostart_saving = false;
+                match res {
+                    Ok(()) => {
+                        sys.autostart_enabled = Some(val);
+                    }
+                    Err(ref err) => {
+                        sys.system_feedback = Some((false, SharedString::from(err.clone())));
+                    }
+                }
+                cx.notify();
+            });
+            if res.is_ok() {
+                let _ = app_weak.update(cx, |app, cx| {
+                    app.mutate_preferences(cx, |p| p.start_at_login = val);
+                });
+            }
+        })
+        .detach();
+    }
+
     pub(crate) fn import_current_mail_dir_accounts(&mut self, cx: &mut Context<Self>) {
         if self.tabs.system_mut().mail_dir_switching
+            || self.tabs.system_mut().importing_mail_dir_accounts
             || self
                 .tabs
                 .system_mut()
@@ -359,32 +403,42 @@ impl SettingsWindow {
             return;
         }
         let to_import = self.tabs.system_mut().current_mail_dir_importable.clone();
-        let mut res = Ok(0usize);
-        self.app.update(cx, |app, cx| {
-            res = app.import_discovered_accounts(to_import, cx);
-        });
-        match res {
-            Ok(added) if added > 0 => {
-                self.invalidate_storage_summary();
-                self.tabs.system_mut().current_mail_dir_importable.clear();
-                self.tabs.system_mut().mail_dir_feedback = Some((
-                    true,
-                    SharedString::from(format!(
-                        "已导入 {added} 个关联账号配置，并自动复用本机已保存的邮箱凭据与本地邮件"
-                    )),
-                ));
-            }
-            Ok(_) => {
-                self.invalidate_storage_summary();
-                self.tabs.system_mut().current_mail_dir_importable.clear();
-                self.tabs.system_mut().mail_dir_feedback =
-                    Some((true, SharedString::from("关联账号已存在于当前配置中")));
-            }
-            Err(err) => {
-                self.tabs.system_mut().mail_dir_feedback = Some((false, SharedString::from(err)));
-            }
-        }
+        self.tabs.system_mut().importing_mail_dir_accounts = true;
+        self.tabs.system_mut().mail_dir_feedback = None;
         cx.notify();
+
+        let win_weak = cx.entity().downgrade();
+        let app_entity = self.app.clone();
+        app_entity.update(cx, |app, cx| {
+            app.import_discovered_accounts(to_import, cx, move |res, cx| {
+                let _ = win_weak.update(cx, |win, cx| {
+                    win.tabs.system_mut().importing_mail_dir_accounts = false;
+                    match res {
+                        Ok(added) if added > 0 => {
+                            win.invalidate_storage_summary();
+                            win.tabs.system_mut().current_mail_dir_importable.clear();
+                            win.tabs.system_mut().mail_dir_feedback = Some((
+                                true,
+                                SharedString::from(format!(
+                                    "已导入 {added} 个关联账号配置，并自动复用本机已保存的邮箱凭据与本地邮件"
+                                )),
+                            ));
+                        }
+                        Ok(_) => {
+                            win.invalidate_storage_summary();
+                            win.tabs.system_mut().current_mail_dir_importable.clear();
+                            win.tabs.system_mut().mail_dir_feedback =
+                                Some((true, SharedString::from("关联账号已存在于当前配置中")));
+                        }
+                        Err(err) => {
+                            win.tabs.system_mut().mail_dir_feedback =
+                                Some((false, SharedString::from(err)));
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        });
     }
 
     pub(crate) fn cancel_mail_dir_switch(&mut self, cx: &mut Context<Self>) {
@@ -986,6 +1040,9 @@ pub(crate) fn render_system(
         "安装版（LocalAppData 配置 + 分账号分库存储）"
     };
     let autostart_on = tab.autostart_enabled.unwrap_or(prefs.start_at_login);
+    let autostart_saving = tab.autostart_saving;
+    let importing_mail_dir_accounts = tab.importing_mail_dir_accounts;
+    let mail_dir_switching = tab.mail_dir_switching;
     let app_clear = app_entity.clone();
     let app_close = app_entity.clone();
     let app_min_tray = app_entity.clone();
@@ -1070,23 +1127,11 @@ pub(crate) fn render_system(
                     bool_switch(
                         "sw-start-at-login",
                         autostart_on,
-                        false,
-                        move |val, _, cx| match crate::autostart::set_autostart_enabled(val) {
-                            Ok(()) => {
-                                win_for_autostart.update(cx, |this, cx| {
-                                    this.tabs.system_mut().autostart_enabled = Some(val);
-                                    cx.notify();
-                                });
-                                app_autostart.update(cx, |app, cx| {
-                                    app.mutate_preferences(cx, |p| p.start_at_login = val);
-                                });
-                            }
-                            Err(err) => {
-                                win_for_autostart.update(cx, |this, cx| {
-                                    this.tabs.system_mut().system_feedback = Some((false, SharedString::from(err)));
-                                    cx.notify();
-                                });
-                            }
+                        autostart_saving,
+                        move |val, _, cx| {
+                            win_for_autostart.update(cx, |this, cx| {
+                                this.set_autostart_enabled_async(val, &app_autostart, cx);
+                            });
                         },
                     ),
                     false,
@@ -1354,7 +1399,12 @@ pub(crate) fn render_system(
                             Button::new("btn-import-mail-dir-accounts")
                                 .primary()
                                 .compact()
-                                .label("导入账号并加载")
+                                .disabled(importing_mail_dir_accounts || mail_dir_switching)
+                                .label(if importing_mail_dir_accounts {
+                                    "正在导入..."
+                                } else {
+                                    "导入账号并加载"
+                                })
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.import_current_mail_dir_accounts(cx);
                                 })),

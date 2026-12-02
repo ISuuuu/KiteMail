@@ -115,6 +115,24 @@ impl SettingsWindow {
             .expect("translation state initialized")
     }
 
+    pub(crate) fn sync_translation_inputs_from_prefs(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tabs.translation.as_ref() else {
+            return;
+        };
+        let url = self.app.read(cx).prefs.translation_api_url.clone();
+        let url_input = tab.url_input.clone();
+        let key_input = tab.key_input.clone();
+        url_input.update(cx, |s, cx| s.set_value(url, window, cx));
+        key_input.update(cx, |s, cx| s.set_value(String::new(), window, cx));
+        if let Some(tab) = self.tabs.translation.as_mut() {
+            tab.feedback = None;
+        }
+    }
+
     pub(crate) fn save_translation_config(&mut self, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.translation.as_mut() else {
             return;

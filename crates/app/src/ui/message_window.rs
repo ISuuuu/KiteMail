@@ -755,7 +755,7 @@ impl Render for MessageWindow {
         };
         let tb_menu_open: ToolbarMenuOpenHandler = {
             let entity = cx.entity();
-            Rc::new(move |open, _, cx| {
+            Rc::new(move |_item, open, _, cx| {
                 entity.update(cx, |this, cx| {
                     this.set_popup_open(open);
                     cx.notify();

@@ -51,6 +51,22 @@ impl SettingsWindow {
         }
         self.tabs.mcp.as_mut().expect("mcp state initialized")
     }
+
+    pub(crate) fn sync_mcp_inputs_from_prefs(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tabs.mcp.as_ref() else {
+            return;
+        };
+        let socket_path = self.app.read(cx).prefs.mcp_socket_path.clone();
+        let socket_input = tab.socket_input.clone();
+        socket_input.update(cx, |s, cx| s.set_value(socket_path, window, cx));
+        if let Some(tab) = self.tabs.mcp.as_mut() {
+            tab.feedback = None;
+        }
+    }
 }
 
 pub(crate) fn render_mcp(

@@ -1775,7 +1775,10 @@ fn smart_folder_icon_falls_back_for_unknown_keys() {
 
 #[test]
 fn popup_occlusion_tracks_multiple_sources_independently() {
-    use crate::app::{compute_reader_popup_occluded, PopupOcclusionSource};
+    use crate::app::{
+        compute_reader_popup_occluded, reader_toolbar_menu_index, PopupOcclusionSource,
+    };
+    use kitemail_mail_core::config::ToolbarItem;
     let mut sources = HashSet::new();
     assert!(!compute_reader_popup_occluded(&sources));
 
@@ -1789,15 +1792,17 @@ fn popup_occlusion_tracks_multiple_sources_independently() {
     assert!(!compute_reader_popup_occluded(&sources));
 
     // 某一个来源关闭时，只要还有其他来源打开就必须继续让位。
+    let toolbar_tags =
+        PopupOcclusionSource::ReaderToolbarMenu(reader_toolbar_menu_index(ToolbarItem::Tags));
     sources.insert(PopupOcclusionSource::MainMenu);
     sources.insert(PopupOcclusionSource::RowMenu);
-    sources.insert(PopupOcclusionSource::ReaderToolbarMenu);
+    sources.insert(toolbar_tags);
     assert!(compute_reader_popup_occluded(&sources));
     sources.remove(&PopupOcclusionSource::MainMenu);
     assert!(compute_reader_popup_occluded(&sources));
     sources.remove(&PopupOcclusionSource::RowMenu);
     assert!(compute_reader_popup_occluded(&sources));
-    sources.remove(&PopupOcclusionSource::ReaderToolbarMenu);
+    sources.remove(&toolbar_tags);
     assert!(!compute_reader_popup_occluded(&sources));
 }
 
@@ -2340,4 +2345,137 @@ fn update_state_cancel_and_drop_remove_pending_temp_dir() {
     st.pending_install = Some((info, pkg2));
     drop(st);
     assert!(!dir2.exists());
+}
+
+#[test]
+fn popup_occlusion_parameterized_card_and_toolbar_menus_avoid_collision() {
+    use crate::app::{
+        compute_reader_popup_occluded, reader_toolbar_menu_index, PopupOcclusionSource,
+    };
+    use kitemail_mail_core::config::ToolbarItem;
+
+    let mut sources = HashSet::new();
+    let card_a = PopupOcclusionSource::ReaderCardMenu(101);
+    let card_b = PopupOcclusionSource::ReaderCardMenu(202);
+    let tb_tags =
+        PopupOcclusionSource::ReaderToolbarMenu(reader_toolbar_menu_index(ToolbarItem::Tags));
+    let tb_move =
+        PopupOcclusionSource::ReaderToolbarMenu(reader_toolbar_menu_index(ToolbarItem::MoveTo));
+
+    assert_ne!(tb_tags, tb_move);
+
+    // 卡片 A 打开后直接切换打开卡片 B，再收到卡片 A 关闭回调，仍应保持让位。
+    sources.insert(card_a);
+    sources.insert(card_b);
+    sources.remove(&card_a);
+    assert!(compute_reader_popup_occluded(&sources));
+    sources.remove(&card_b);
+    assert!(!compute_reader_popup_occluded(&sources));
+
+    // 工具栏「标签」与「移动到」连续切换时同理，互不误撤让位。
+    sources.insert(tb_tags);
+    sources.insert(tb_move);
+    sources.remove(&tb_tags);
+    assert!(compute_reader_popup_occluded(&sources));
+    sources.remove(&tb_move);
+    assert!(!compute_reader_popup_occluded(&sources));
+}
+
+#[test]
+fn clear_unmounted_mail_panel_occlusion_sources_preserves_shell_sources() {
+    use crate::app::state::clear_unmounted_mail_panel_occlusion_sources;
+    use crate::app::PopupOcclusionSource;
+
+    let mut sources = HashSet::from([
+        PopupOcclusionSource::RowMenu,
+        PopupOcclusionSource::ReaderCardMenu(42),
+        PopupOcclusionSource::ReaderOverflow,
+        PopupOcclusionSource::ReaderToolbarMenu(9),
+        PopupOcclusionSource::ComposeFromMenu,
+        PopupOcclusionSource::ComposeFormatMenu,
+        PopupOcclusionSource::ComposeTemplateMenu,
+        PopupOcclusionSource::ComposeScheduleMenu,
+        PopupOcclusionSource::Modal,
+        PopupOcclusionSource::SidebarTemplateMenu,
+    ]);
+
+    assert!(clear_unmounted_mail_panel_occlusion_sources(&mut sources));
+    assert!(sources.contains(&PopupOcclusionSource::Modal));
+    assert!(sources.contains(&PopupOcclusionSource::SidebarTemplateMenu));
+    assert_eq!(sources.len(), 2);
+
+    // 二次清理幂等返回 false。
+    assert!(!clear_unmounted_mail_panel_occlusion_sources(&mut sources));
+}
+
+#[test]
+fn merge_cloud_prompt_paths_and_total_accumulates_historical_and_new_files() {
+    use crate::app::compose_actions::merge_cloud_prompt_paths_and_total;
+    use std::collections::HashMap;
+
+    let mut prompt = vec!["a.zip".to_string(), "b.zip".to_string()];
+    let new_paths = vec!["b.zip".to_string(), "c.zip".to_string()];
+    let sizes = HashMap::from([
+        ("a.zip".to_string(), 15_000_000u64),
+        ("b.zip".to_string(), 20_000_000u64),
+        ("c.zip".to_string(), 30_000_000u64),
+    ]);
+
+    let total = merge_cloud_prompt_paths_and_total(&mut prompt, &new_paths, &sizes);
+    assert_eq!(prompt, vec!["a.zip", "b.zip", "c.zip"]);
+    assert_eq!(total, Some(65_000_000));
+
+    // 若映射缺少任一历史或并发挂载文件，返回 None 避免写入偏小的局部缓存。
+    let mut partial_prompt = vec!["a.zip".to_string(), "missing.zip".to_string()];
+    assert_eq!(
+        merge_cloud_prompt_paths_and_total(&mut partial_prompt, &["c.zip".to_string()], &sizes),
+        None
+    );
+}
+
+#[test]
+fn cleanup_expired_invite_reply_files_removes_only_expired_ics_files() {
+    use crate::app::reader_actions::cleanup_expired_invite_reply_files;
+    use std::time::{Duration, SystemTime};
+
+    let unique = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "hylki-invite-cleanup-{}-{unique}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let expired_ics = dir.join("invite-reply-1-1.ics");
+    let fresh_ics = dir.join("invite-reply-2-2.ics");
+    let unrelated_txt = dir.join("keep.txt");
+    std::fs::write(&expired_ics, b"BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n").unwrap();
+    std::fs::write(&fresh_ics, b"BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n").unwrap();
+    std::fs::write(&unrelated_txt, b"keep").unwrap();
+
+    let real_now = SystemTime::now();
+    // 通过修改文件 mtime 构造过期样本，验证仅清理超过保留窗口的 .ics 文件。
+    let old_time = real_now - Duration::from_secs(25 * 3600);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&expired_ics)
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&unrelated_txt)
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+
+    cleanup_expired_invite_reply_files(&dir, Duration::from_secs(24 * 3600), real_now);
+
+    assert!(!expired_ics.exists(), "expired .ics should be removed");
+    assert!(fresh_ics.exists(), "fresh .ics should be preserved");
+    assert!(unrelated_txt.exists(), "non-.ics files should be untouched");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
