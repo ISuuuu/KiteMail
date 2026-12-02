@@ -10,7 +10,6 @@
 //! 不自动收回主窗口。
 
 use gpui_kit::component::v_flex;
-use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     px, Context, Entity, Focusable, InteractiveElement, IntoElement, ParentElement, Render, Styled,
     Window,
@@ -102,12 +101,12 @@ impl Render for ComposeWindow {
         let app = self.app.clone();
         // 直接借用主应用实体的写信状态渲染；标题栏画在本窗口里，
         // 因此窗口控制按钮由它承载（`pane_top = true`）。
-        let (pane, toasts_overlay) = app.update(cx, |app, cx| {
+        let (pane, toasts_el) = app.update(cx, |app, cx| {
             let pane = app.render_compose_pane(window, cx, true, true);
-            let overlay = app.render_compose_window_toasts(window, cx);
-            (pane, overlay)
+            let toasts = app.render_compose_window_toasts(window, cx);
+            (pane, toasts)
         });
-        v_flex()
+        let mut root = v_flex()
             .relative()
             .size_full()
             .bg(p.canvas)
@@ -119,7 +118,10 @@ impl Render for ComposeWindow {
             .on_action(cx.listener(|this, _: &CloseOverlay, _, cx| {
                 this.app.update(cx, |app, cx| app.request_close_compose(cx));
             }))
-            .child(pane)
-            .when_some(toasts_overlay, |root, overlay| root.child(overlay))
+            .child(v_flex().flex_1().min_h_0().w_full().child(pane));
+        if let Some(el) = toasts_el {
+            root = root.child(el);
+        }
+        root
     }
 }

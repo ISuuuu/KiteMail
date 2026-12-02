@@ -239,10 +239,30 @@ impl HylkiApp {
     }
 
     pub(crate) fn uses_reserved_feedback_strip(&self) -> bool {
+        let pane_has_webview = match self.right_mode {
+            RightPaneMode::Reader => true,
+            RightPaneMode::Compose => {
+                !self.compose_detached
+                    && (self.compose_session.compose_split
+                        || (self.compose_preview && self.compose_format != ComposeFormat::Plain))
+            }
+            RightPaneMode::Welcome => false,
+        };
         self.main_view == MainContentView::Mail
-            && self.right_mode == RightPaneMode::Reader
-            && !self.compose_session.compose_split
+            && pane_has_webview
             && toast::main_window_uses_reserved_strip(
+                self.focus_mode,
+                self.reader_position == ReaderPosition::Below,
+                self.reader_position == ReaderPosition::Hidden,
+                self.auto_rail_active,
+                self.list_session.list_width,
+            )
+    }
+
+    pub(crate) fn uses_list_pane_feedback(&self) -> bool {
+        self.main_view == MainContentView::Mail
+            && !self.uses_reserved_feedback_strip()
+            && toast::main_window_uses_list_pane_feedback(
                 self.focus_mode,
                 self.reader_position == ReaderPosition::Below,
                 self.reader_position == ReaderPosition::Hidden,
@@ -1367,7 +1387,7 @@ impl HylkiApp {
         )
     }
 
-    pub(super) fn render_feedback_block(
+    pub(crate) fn render_feedback_block(
         &self,
         compact_width: bool,
         p: &theme::HylkiPalette,
@@ -1397,6 +1417,7 @@ impl HylkiApp {
         if visible.is_empty() {
             return None;
         }
+        let preview_webview = self.compose_preview && self.compose_format != ComposeFormat::Plain;
         let p = theme::current(cx);
         let ent_act = cx.entity();
         let ent_dismiss = cx.entity();
@@ -1415,6 +1436,26 @@ impl HylkiApp {
                 });
             },
         );
+        if preview_webview {
+            return Some(
+                h_flex()
+                    .w_full()
+                    .flex_shrink_0()
+                    .px_4()
+                    .py_2()
+                    .gap_2()
+                    .items_center()
+                    .justify_center()
+                    .border_t_1()
+                    .border_color(p.border)
+                    .bg(p.sidebar)
+                    .children(
+                        els.into_iter()
+                            .map(|card| div().flex_1().min_w_0().max_w(px(480.0)).child(card)),
+                    )
+                    .into_any_element(),
+            );
+        }
         Some(
             div()
                 .absolute()
@@ -1751,7 +1792,8 @@ impl Render for HylkiApp {
 
         let status_top = self.prefs.status_bar_top;
         let reserved_strip = self.uses_reserved_feedback_strip();
-        let overlay_feedback = if !reserved_strip {
+        let list_pane_feedback = self.uses_list_pane_feedback();
+        let overlay_feedback = if !reserved_strip && !list_pane_feedback {
             self.render_feedback_block(false, &p, cx)
         } else {
             None
@@ -3491,7 +3533,7 @@ pub(crate) fn compute_overlay_webview_clearance(
     }
     let scale = config::clamp_ui_text_scale(ui_text_scale_percent) as f32 / 100.0;
     let bottom_offset = if bottom_status_visible { 36.0 } else { 14.0 };
-    let send_h = if has_send { 82.0 * scale } else { 0.0 };
+    let send_h = if has_send { 92.0 * scale } else { 0.0 };
     let toast_h: f32 = toast_has_detail
         .iter()
         .map(|&has_detail| {

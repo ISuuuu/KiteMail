@@ -86,14 +86,9 @@ impl HylkiApp {
 
     pub(crate) fn compose_webview_bottom_clearance_px(&self) -> f32 {
         if self.compose_detached {
-            let visible = self.toast_hub.compose_toasts.visible();
-            let details: Vec<bool> = visible.iter().map(|t| t.detail.is_some()).collect();
-            return compute_overlay_webview_clearance(
-                self.prefs.ui_text_scale_percent,
-                false,
-                false,
-                &details,
-            );
+            // 独立写信窗在开启 HTML 预览时，Toast 渲染在主内容区下方的独立 GPUI 条带，
+            // WebView2 容器视口已止于该条带上方，无需再向上裁切。
+            return 0.0;
         }
         self.reader_webview_bottom_clearance_px()
     }

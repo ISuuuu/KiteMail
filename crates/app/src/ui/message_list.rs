@@ -2104,6 +2104,10 @@ pub(crate) fn render(
     let controls_in_list = !app.focus_mode
         && app.right_mode != RightPaneMode::Welcome
         && app.reader_position != ReaderPosition::Right;
+    let feedback_el = app
+        .uses_list_pane_feedback()
+        .then(|| app.render_feedback_block(true, &p, cx))
+        .flatten();
 
     // 宽度由外层容器决定（L-2：可拖拽 / Hidden 模式占满），列表本体填满容器。
     v_flex()
@@ -2588,6 +2592,17 @@ pub(crate) fn render(
                 &p,
                 cx,
             ))
+        })
+        .when_some(feedback_el, |el, block| {
+            el.child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .px_2()
+                    .pb_2()
+                    .pt_1p5()
+                    .child(block),
+            )
         })
         .into_any_element()
 }

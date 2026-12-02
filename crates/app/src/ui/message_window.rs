@@ -1255,11 +1255,21 @@ impl Render for MessageWindow {
                     .flex_shrink_0()
                     .w_full()
                     .px_4()
+                    .overflow_hidden()
                     .items_center()
                     .justify_center()
                     .bg(canvas)
                     .when(!cards.is_empty(), |strip| {
-                        strip.child(v_flex().gap_1().items_center().children(cards))
+                        strip.child(
+                            h_flex()
+                                .w_full()
+                                .gap_2()
+                                .items_center()
+                                .justify_center()
+                                .children(cards.into_iter().map(|card| {
+                                    div().flex_1().min_w_0().max_w(px(480.0)).child(card)
+                                })),
+                        )
                     })
             })
     }

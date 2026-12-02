@@ -247,7 +247,7 @@ pub(crate) fn compute_countdown_state(
 pub(crate) fn feedback_strip_height(ui_text_scale_percent: u32) -> f32 {
     let scale =
         kitemail_mail_core::config::clamp_ui_text_scale(ui_text_scale_percent) as f32 / 100.0;
-    (74.0 * scale).round()
+    (88.0 * scale).round()
 }
 
 pub(crate) fn list_pane_fits_toast(list_width: f32) -> bool {
@@ -266,6 +266,20 @@ pub(crate) fn main_window_uses_reserved_strip(
         return false;
     }
     focus_mode || reader_is_below || auto_rail_active || !list_pane_fits_toast(list_width)
+}
+
+/// 判断主窗邮件视图当前是否可将反馈卡片直接落在邮件列表栏底部。
+pub(crate) fn main_window_uses_list_pane_feedback(
+    focus_mode: bool,
+    reader_is_below: bool,
+    reader_is_hidden: bool,
+    auto_rail_active: bool,
+    list_width: f32,
+) -> bool {
+    !focus_mode
+        && !reader_is_below
+        && !auto_rail_active
+        && (reader_is_hidden || list_pane_fits_toast(list_width))
 }
 
 #[cfg(test)]
@@ -456,8 +470,11 @@ pub(crate) fn render_send_toast(
                     .items_center()
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .text_xs()
                             .text_color(p.text_muted)
+                            .truncate()
                             .child(SharedString::from(format!("还有 {extra} 封等待发送"))),
                     )
                     .child(
@@ -586,6 +603,7 @@ pub(crate) fn render_toast_stack(
                                         } else {
                                             p.text
                                         })
+                                        .truncate()
                                         .child(toast.message.clone()),
                                 )
                                 .when_some(toast.detail.clone(), |col, d| {
@@ -701,6 +719,24 @@ mod tests {
         ));
         assert!(!main_window_uses_reserved_strip(
             true, false, true, false, 200.0
+        ));
+        assert!(main_window_uses_list_pane_feedback(
+            false, false, false, false, 340.0
+        ));
+        assert!(!main_window_uses_list_pane_feedback(
+            false, false, false, false, 280.0
+        ));
+        assert!(!main_window_uses_list_pane_feedback(
+            false, true, false, false, 400.0
+        ));
+        assert!(!main_window_uses_list_pane_feedback(
+            true, false, false, false, 400.0
+        ));
+        assert!(!main_window_uses_list_pane_feedback(
+            false, false, false, true, 400.0
+        ));
+        assert!(main_window_uses_list_pane_feedback(
+            false, false, true, false, 200.0
         ));
         assert!(rects_intersect([0, 0, 100, 100], [90, 90, 150, 150]));
         assert!(!rects_intersect([0, 0, 100, 100], [100, 0, 200, 100]));

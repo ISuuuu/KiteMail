@@ -2599,6 +2599,9 @@ impl HylkiApp {
         if self.uses_reserved_feedback_strip() {
             return toast::feedback_strip_height(self.prefs.ui_text_scale_percent);
         }
+        if self.uses_list_pane_feedback() {
+            return 0.0;
+        }
         let has_send = self.active_send_toast_model().is_some();
         let visible = self.toast_hub.toasts.visible();
         let details: Vec<bool> = visible.iter().map(|t| t.detail.is_some()).collect();
