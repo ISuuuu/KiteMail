@@ -27,33 +27,51 @@ pub fn is_sqlcipher_available() -> bool {
         .is_some_and(|v| !v.trim().is_empty())
 }
 
+#[derive(PartialEq, Eq)]
+struct KeyInner([u8; 64]);
+
+impl Drop for KeyInner {
+    fn drop(&mut self) {
+        crate::secrets::zeroize_bytes(&mut self.0);
+    }
+}
+
 /// 32-byte random key encoded as 64 lowercase hex digits.
 #[derive(Clone, PartialEq, Eq)]
-pub struct Key(std::sync::Arc<str>);
+pub struct Key(std::sync::Arc<KeyInner>);
 
 impl Key {
     pub fn generate() -> Result<Key, String> {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
         let mut bytes = [0u8; 32];
         getrandom::getrandom(&mut bytes).map_err(|e| format!("无法生成随机密钥: {e}"))?;
-        let mut hex = String::with_capacity(64);
-        for b in &bytes {
-            use std::fmt::Write as _;
-            let _ = write!(&mut hex, "{b:02x}");
+        let mut hex = [0u8; 64];
+        for (i, &b) in bytes.iter().enumerate() {
+            hex[i * 2] = HEX[(b >> 4) as usize];
+            hex[i * 2 + 1] = HEX[(b & 0x0f) as usize];
         }
         crate::secrets::zeroize_bytes(&mut bytes);
-        let key = Key(hex.as_str().into());
-        crate::secrets::zeroize_string(&mut hex);
+        let key = Key(std::sync::Arc::new(KeyInner(hex)));
+        crate::secrets::zeroize_bytes(&mut hex);
         Ok(key)
     }
 
     pub fn from_hex(text: &str) -> Option<Key> {
         let text = text.trim();
-        (text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit()))
-            .then(|| Key(text.to_ascii_lowercase().into()))
+        if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let mut hex = [0u8; 64];
+        for (dst, src) in hex.iter_mut().zip(text.bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        let key = Key(std::sync::Arc::new(KeyInner(hex)));
+        crate::secrets::zeroize_bytes(&mut hex);
+        Some(key)
     }
 
     pub fn hex(&self) -> &str {
-        &self.0
+        std::str::from_utf8(&self.0 .0).expect("Key always contains 64 ASCII hex bytes")
     }
 }
 
@@ -287,5 +305,13 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn key_inner_drop_zeroizes_secret_bytes() {
+        let mut inner = std::mem::ManuallyDrop::new(KeyInner([b'a'; 64]));
+        // SAFETY: `inner` is owned and never dropped again after `ManuallyDrop::drop`.
+        unsafe { std::mem::ManuallyDrop::drop(&mut inner) };
+        assert!(inner.0.iter().all(|&b| b == 0));
     }
 }

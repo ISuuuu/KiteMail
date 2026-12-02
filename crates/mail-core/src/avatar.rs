@@ -397,6 +397,25 @@ pub fn raster_data_uri(bytes: &[u8]) -> Option<String> {
     Some(format!("data:{mime};base64,{encoded}"))
 }
 
+const MAX_AVATAR_BYTES: usize = 512 * 1024;
+
+fn read_bounded_avatar(
+    reader: impl std::io::Read,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    reader
+        .take((max_bytes + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() > max_bytes {
+        return Err(format!("{label}响应体积超过 {} KiB 上限", max_bytes / 1024));
+    }
+    Ok(bytes)
+}
+
 /// 抓取发件人域名的公司徽标并缓存（`sender_logos` 打开时才调用）。
 ///
 /// 依次尝试站点图标候选地址；全部失败时写 `.miss` 标记，本会话内不再重复请求由调用方
@@ -425,12 +444,7 @@ pub fn fetch_and_cache_logo(cache_dir: &Path, email: &str) -> Result<Option<Path
         let agent = builder.redirects(0).timeout(Duration::from_secs(5)).build();
         match agent.get(&url).call() {
             Ok(resp) if resp.status() == 200 => {
-                use std::io::Read;
-                let mut bytes = Vec::new();
-                resp.into_reader()
-                    .take(512 * 1024)
-                    .read_to_end(&mut bytes)
-                    .map_err(|e| e.to_string())?;
+                let bytes = read_bounded_avatar(resp.into_reader(), MAX_AVATAR_BYTES, "公司徽标")?;
                 if supported_raster(&bytes) {
                     std::fs::write(&dest, &bytes).map_err(|e| e.to_string())?;
                     return Ok(Some(dest));
@@ -468,12 +482,7 @@ pub fn fetch_and_cache_gravatar(
     let agent = builder.redirects(0).timeout(Duration::from_secs(5)).build();
     match agent.get(&url).call() {
         Ok(resp) if resp.status() == 200 => {
-            use std::io::Read;
-            let mut bytes = Vec::new();
-            resp.into_reader()
-                .take(512 * 1024)
-                .read_to_end(&mut bytes)
-                .map_err(|e| e.to_string())?;
+            let bytes = read_bounded_avatar(resp.into_reader(), MAX_AVATAR_BYTES, "Gravatar")?;
             if supported_raster(&bytes) {
                 std::fs::write(&dest, &bytes).map_err(|e| e.to_string())?;
                 return Ok(Some(dest));
@@ -648,5 +657,17 @@ mod tests {
         );
         assert_eq!(domain_of("user@co.uk"), None);
         assert_eq!(domain_of("user@vic.edu.au"), None);
+    }
+
+    #[test]
+    fn bounded_avatar_reader_rejects_oversized_payload_without_truncating() {
+        let exact = vec![0x42u8; MAX_AVATAR_BYTES];
+        let got = read_bounded_avatar(exact.as_slice(), MAX_AVATAR_BYTES, "测试头像").unwrap();
+        assert_eq!(got.len(), MAX_AVATAR_BYTES);
+
+        let oversized = vec![0x42u8; MAX_AVATAR_BYTES + 1];
+        let err =
+            read_bounded_avatar(oversized.as_slice(), MAX_AVATAR_BYTES, "测试头像").unwrap_err();
+        assert!(err.contains("512 KiB"), "{err}");
     }
 }
