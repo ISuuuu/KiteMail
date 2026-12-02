@@ -5320,7 +5320,13 @@ async fn handle_load_message_body(ctx: &WorkerContext, account_id: u32, message_
                 Err(e) => Err(e),
             };
             if let Ok(ref mut fetched) = graph_res {
-                crate::pgp::apply_inbound_async(fetched, None, pgp_decrypt).await;
+                crate::pgp::apply_inbound_with_sender_async(
+                    fetched,
+                    None,
+                    Some(&detail.sender),
+                    pgp_decrypt,
+                )
+                .await;
             }
             graph_res
         }
