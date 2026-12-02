@@ -14,6 +14,7 @@ pub mod demo;
 pub mod download_window;
 pub mod filter_plan;
 pub mod graph_client;
+pub mod html_sanitize;
 pub mod imap_client;
 pub mod inline;
 pub mod invite;
