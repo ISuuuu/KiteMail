@@ -144,17 +144,8 @@ pub(crate) fn play_send(enabled: bool) -> bool {
 
 #[cfg(windows)]
 mod platform {
-    /// `PlaySoundW` 标志（`mmsystem.h`）。
-    const SND_ASYNC: u32 = 0x0001;
-    const SND_NODEFAULT: u32 = 0x0002;
-    const SND_MEMORY: u32 = 0x0004;
-
-    #[link(name = "winmm")]
-    extern "system" {
-        /// Windows 多媒体播放接口；`SND_MEMORY` 下 `sound` 指向内存中的 WAV 镜像。
-        // 需要 windows feature: Win32_Media_Audio
-        fn PlaySoundW(sound: *const u8, hmod: *mut core::ffi::c_void, flags: u32) -> i32;
-    }
+    use windows::core::PCWSTR;
+    use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
 
     pub(super) fn play(wav: &'static [u8]) {
         if wav.is_empty() {
@@ -163,9 +154,9 @@ mod platform {
         // 音源是 `include_bytes!` 的静态数据，异步播放期间始终有效。
         let flags = SND_ASYNC | SND_MEMORY | SND_NODEFAULT;
         // SAFETY: `wav` 指向编译期静态字节，长度覆盖整个 WAV 镜像；标志固定为
-        // 内存异步播放，`hmod` 在 `SND_MEMORY` 下被忽略，传空指针。
+        // 内存异步播放（`SND_MEMORY` 时 `pszSound` 传入内存首地址），`hmod` 传 `None`。
         unsafe {
-            let _ = PlaySoundW(wav.as_ptr(), core::ptr::null_mut(), flags);
+            let _ = PlaySoundW(PCWSTR(wav.as_ptr().cast()), None, flags);
         }
     }
 }

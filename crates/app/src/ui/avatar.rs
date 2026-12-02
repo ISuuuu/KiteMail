@@ -608,9 +608,7 @@ fn word_initials(text: &str) -> Vec<char> {
             match c {
                 '(' | '<' | '[' => depth += 1,
                 ')' | '>' | ']' => {
-                    if depth > 0 {
-                        depth -= 1;
-                    }
+                    depth = depth.saturating_sub(1);
                 }
                 _ if depth > 0 => {}
                 _ => out.push(c),

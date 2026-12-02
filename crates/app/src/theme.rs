@@ -71,7 +71,7 @@ pub(crate) fn reader_body_colors(dark: bool) -> (Hsla, Hsla) {
     if dark {
         (rgb(0x202124).into(), rgb(0xe8eaed).into())
     } else {
-        (white().into(), rgb(0x202124).into())
+        (white(), rgb(0x202124).into())
     }
 }
 
@@ -385,12 +385,11 @@ pub fn apply(theme_id: &'static str, dark: bool, cx: &mut App) {
 /// 由语义色板构造 gpui-kit `ThemeColor`，使 Button / Input / Popover 等
 /// 组件与 Hylki 色板一致。
 fn theme_color_for(p: HylkiPalette, dark: bool) -> ThemeColor {
-    let mut c = (*if dark {
-        ThemeColor::dark()
+    let mut c = if dark {
+        *ThemeColor::dark()
     } else {
-        ThemeColor::light()
-    })
-    .clone();
+        *ThemeColor::light()
+    };
 
     c.background = p.canvas;
     c.foreground = p.text;

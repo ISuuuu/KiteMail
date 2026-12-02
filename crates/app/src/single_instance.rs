@@ -11,11 +11,14 @@ const MAIN_WINDOW_TITLE: &str = "KiteMail";
 
 #[cfg(target_os = "windows")]
 mod win {
-    use core::ffi::c_void;
-
-    use windows::core::BOOL;
+    use windows::core::{BOOL, PCWSTR, PWSTR};
     use windows::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, FALSE, HANDLE, HWND, LPARAM, TRUE,
+    };
+    use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
+    use windows::Win32::System::Threading::{
+        CreateMutexW, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
@@ -23,25 +26,6 @@ mod win {
     };
 
     use super::{MAIN_WINDOW_TITLE, MUTEX_NAME};
-
-    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        // 需要 windows feature: Win32_System_Threading
-        fn CreateMutexW(attrs: *const c_void, initial_owner: i32, name: *const u16) -> *mut c_void;
-        // 需要 windows feature: Win32_System_LibraryLoader
-        fn GetModuleFileNameW(module: *mut c_void, buf: *mut u16, size: u32) -> u32;
-        // 需要 windows feature: Win32_System_Threading
-        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
-        // 需要 windows feature: Win32_System_Threading
-        fn QueryFullProcessImageNameW(
-            process: *mut c_void,
-            flags: u32,
-            buf: *mut u16,
-            size: *mut u32,
-        ) -> i32;
-    }
 
     /// 命名互斥量守卫；进程退出（或守卫被丢弃）时释放句柄。
     pub(crate) struct SingleInstanceGuard {
@@ -97,12 +81,11 @@ mod win {
     fn acquire_named(name: &str) -> Option<SingleInstanceGuard> {
         let wide = to_wide_null(name);
         unsafe {
-            let handle = HANDLE(CreateMutexW(core::ptr::null(), 1, wide.as_ptr()));
-            if handle.is_invalid() {
+            let Ok(handle) = CreateMutexW(None, true, PCWSTR(wide.as_ptr())) else {
                 return Some(SingleInstanceGuard {
                     handle: HANDLE::default(),
                 });
-            }
+            };
             // 必须紧接 CreateMutexW 读取：GetLastError 是每线程的状态。
             if GetLastError() == ERROR_ALREADY_EXISTS {
                 let _ = CloseHandle(handle);
@@ -178,15 +161,19 @@ mod win {
         if self_name.is_empty() {
             return false;
         }
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if process.is_null() {
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
             return false;
-        }
+        };
         let mut buf = [0u16; 1024];
         let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(process, 0, buf.as_mut_ptr(), &mut len);
-        let _ = CloseHandle(HANDLE(process));
-        if ok == 0 || len == 0 {
+        let res = QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        );
+        let _ = CloseHandle(process);
+        if res.is_err() || len == 0 {
             return false;
         }
         let path = String::from_utf16_lossy(&buf[..len as usize]);
@@ -196,7 +183,7 @@ mod win {
     /// 当前进程可执行文件的文件名（不含目录）。
     unsafe fn current_image_file_name() -> String {
         let mut buf = [0u16; 1024];
-        let len = GetModuleFileNameW(core::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32);
+        let len = GetModuleFileNameW(None, &mut buf);
         if len == 0 {
             return String::new();
         }

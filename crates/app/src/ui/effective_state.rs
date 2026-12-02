@@ -466,15 +466,16 @@ mod tests {
     #[test]
     fn normal_mode_uses_plain_prefs_only() {
         let normal = NormalLayout::default();
-        let mut focus = FocusOverrides::default();
-        // 故意把专注覆盖全部反向，普通模式不应该受任何影响。
-        focus.hide_sidebar = true;
-        focus.hide_list = true;
-        focus.rail_sidebar = true;
-        focus.show_tags = false;
-        focus.show_contacts = false;
-        focus.hide_stars = true;
-        focus.preview_lines = 0;
+        let focus = FocusOverrides {
+            hide_sidebar: true,
+            hide_list: true,
+            rail_sidebar: true,
+            show_tags: false,
+            show_contacts: false,
+            hide_stars: true,
+            preview_lines: 0,
+            ..Default::default()
+        };
         let s = resolve(&normal, &focus, false, 900.0);
         assert!(!s.sidebar.focused);
         assert!(s.sidebar.visible);

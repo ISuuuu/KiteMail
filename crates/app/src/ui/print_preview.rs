@@ -310,12 +310,9 @@ fn find_msedge() -> Option<&'static str> {
         r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
         "msedge.exe",
     ];
-    for c in CANDIDATES {
-        if c == "msedge.exe" || Path::new(c).exists() {
-            return Some(c);
-        }
-    }
-    None
+    CANDIDATES
+        .into_iter()
+        .find(|&c| c == "msedge.exe" || Path::new(c).exists())
 }
 
 /// 将打印 HTML 导出为 PDF（通过 Edge 无头打印），返回状态提示。
@@ -517,7 +514,7 @@ pub(crate) fn launch_system_print(
             Err(err) => err.to_string(),
         };
         let _ = std::fs::remove_file(&tmp_html);
-        return Err(format!("打开系统打印页失败: {error}"));
+        Err(format!("打开系统打印页失败: {error}"))
     }
     #[cfg(not(windows))]
     Ok(())
