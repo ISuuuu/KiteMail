@@ -698,6 +698,7 @@ pub async fn fetch_older_folder_headers(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn fetch_older_folder_headers_with_known(
     account: &AccountConfig,
     password: &str,
@@ -1668,6 +1669,7 @@ pub async fn fetch_message_body(
 
 /// On-demand download of a single MIME attachment section via `BODY.PEEK[{section}]`,
 /// falling back to `BODY.PEEK[]` filename matching when the section fetch fails.
+#[allow(clippy::too_many_arguments)]
 pub async fn fetch_attachment_section(
     account: &AccountConfig,
     password: &str,
@@ -1852,6 +1854,521 @@ pub async fn fetch_raw_message(
     raw_body.ok_or_else(|| format!("服务器未返回 UID {uid} 的原始邮件内容"))
 }
 
+/// 内部会话操作错误分类：区分可重建恢复的传输层断线、应保持会话并直接返回
+/// 的协议拒绝（NO/BAD），以及必须立刻中止的 `UIDVALIDITY` 变更。
+enum SessionOpError {
+    Transport(String),
+    Protocol(String),
+    UidValidityChanged,
+}
+
+impl SessionOpError {
+    fn into_string(self) -> String {
+        match self {
+            Self::Transport(m) | Self::Protocol(m) => m,
+            Self::UidValidityChanged => "UIDVALIDITY_CHANGED".to_string(),
+        }
+    }
+}
+
+fn classify_imap_error(op_name: &str, err: async_imap::error::Error) -> SessionOpError {
+    let msg = format!("{op_name}失败: {err}");
+    match err {
+        async_imap::error::Error::Io(_)
+        | async_imap::error::Error::ConnectionLost
+        | async_imap::error::Error::Parse(_) => SessionOpError::Transport(msg),
+        async_imap::error::Error::Bad(_)
+        | async_imap::error::Error::No(_)
+        | async_imap::error::Error::Validate(_)
+        | async_imap::error::Error::Append
+        | _ => SessionOpError::Protocol(msg),
+    }
+}
+
+async fn imap_session_timeout<F, T>(op_name: &str, fut: F) -> Result<T, SessionOpError>
+where
+    F: std::future::Future<Output = Result<T, async_imap::error::Error>>,
+{
+    match tokio::time::timeout(IO_TIMEOUT, fut).await {
+        Ok(Ok(val)) => Ok(val),
+        Ok(Err(e)) => Err(classify_imap_error(op_name, e)),
+        Err(_) => Err(SessionOpError::Transport(format!("{op_name}超时"))),
+    }
+}
+
+/// 持有单条已认证 IMAP 连接的当前 `SELECT` 邮箱与能力缓存。
+struct SelectedImapState<T>
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + std::fmt::Debug,
+{
+    session: async_imap::Session<T>,
+    selected_folder: Option<String>,
+    selected_uid_validity: Option<u32>,
+    caps: Option<(bool, bool)>,
+}
+
+impl<T> SelectedImapState<T>
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + std::fmt::Debug + Send,
+{
+    fn new(session: async_imap::Session<T>) -> Self {
+        Self {
+            session,
+            selected_folder: None,
+            selected_uid_validity: None,
+            caps: None,
+        }
+    }
+
+    async fn ensure_selected(
+        &mut self,
+        folder_path: &str,
+        expected_uid_validity: Option<u32>,
+    ) -> Result<(), SessionOpError> {
+        if self.selected_folder.as_deref() == Some(folder_path) {
+            if let Some(expected) = expected_uid_validity.filter(|&v| v != 0) {
+                let remote = self.selected_uid_validity.unwrap_or(1);
+                if remote != expected {
+                    return Err(SessionOpError::UidValidityChanged);
+                }
+            }
+            return Ok(());
+        }
+        // 切换邮箱前先清空旧选中状态，避免中途失败留下脏缓存。
+        self.selected_folder = None;
+        self.selected_uid_validity = None;
+        let mailbox = imap_session_timeout(
+            &format!("打开文件夹 {folder_path}"),
+            self.session.select(folder_path),
+        )
+        .await?;
+        let remote_validity = mailbox.uid_validity.unwrap_or(1);
+        self.selected_folder = Some(folder_path.to_string());
+        self.selected_uid_validity = Some(remote_validity);
+        verify_uid_validity(&mailbox, expected_uid_validity)
+            .map_err(|_| SessionOpError::UidValidityChanged)?;
+        Ok(())
+    }
+
+    async fn ensure_capabilities(&mut self) -> Result<(bool, bool), SessionOpError> {
+        if let Some(cached) = self.caps {
+            return Ok(cached);
+        }
+        let caps = imap_session_timeout("读取 IMAP 能力", self.session.capabilities()).await?;
+        let has_move = supports_imap_move(caps.iter().filter_map(|cap| match cap {
+            async_imap::types::Capability::Atom(atom) => Some(atom.as_str()),
+            _ => None,
+        }));
+        let has_targeted_expunge =
+            supports_targeted_expunge(caps.iter().filter_map(|cap| match cap {
+                async_imap::types::Capability::Atom(atom) => Some(atom.as_str()),
+                _ => None,
+            }));
+        let pair = (has_move, has_targeted_expunge);
+        self.caps = Some(pair);
+        Ok(pair)
+    }
+
+    async fn store_flag_on_selected(
+        &mut self,
+        uid_set: &str,
+        flag: &str,
+        add: bool,
+    ) -> Result<(), SessionOpError> {
+        let op = if add {
+            "+FLAGS.SILENT"
+        } else {
+            "-FLAGS.SILENT"
+        };
+        let cmd = format!("UID STORE {uid_set} {op} ({flag})");
+        imap_session_timeout(
+            &format!("同步邮件标记 {flag}"),
+            self.session.run_command_and_check_ok(cmd),
+        )
+        .await
+    }
+
+    async fn move_uids_on_selected(
+        &mut self,
+        uid_set: &str,
+        dest_folder: &str,
+    ) -> Result<(), SessionOpError> {
+        if dest_folder.trim().is_empty() {
+            return Err(SessionOpError::Protocol(
+                "目标文件夹路径不能为空".to_string(),
+            ));
+        }
+        let (has_move, has_targeted_expunge) = self.ensure_capabilities().await?;
+        if has_move {
+            imap_session_timeout(
+                &format!("移动邮件到 {dest_folder}"),
+                self.session.uid_mv(uid_set, dest_folder),
+            )
+            .await
+        } else {
+            if !has_targeted_expunge {
+                return Err(SessionOpError::Protocol(
+                    "服务器不支持 MOVE 或 UIDPLUS，无法安全移动邮件".to_string(),
+                ));
+            }
+            let quoted_dest = quote_imap_mailbox(dest_folder).map_err(SessionOpError::Protocol)?;
+            imap_session_timeout(
+                &format!("复制邮件到 {dest_folder}"),
+                self.session.uid_copy(uid_set, &quoted_dest),
+            )
+            .await?;
+            expunge_selected_uid_set(&mut self.session, uid_set).await
+        }
+    }
+
+    async fn delete_uids_on_selected(&mut self, uid_set: &str) -> Result<(), SessionOpError> {
+        let (_, has_targeted_expunge) = self.ensure_capabilities().await?;
+        if !has_targeted_expunge {
+            return Err(SessionOpError::Protocol(
+                "服务器不支持按 UID 清除单封邮件，操作已取消".to_string(),
+            ));
+        }
+        expunge_selected_uid_set(&mut self.session, uid_set).await
+    }
+}
+
+pub(crate) type BoxedImapSessionFuture<'a, S> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<async_imap::Session<S>, String>> + Send + 'a>,
+>;
+
+pub(crate) trait ImapSessionConnector {
+    type Stream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + std::fmt::Debug + Send;
+
+    fn connect(&mut self) -> BoxedImapSessionFuture<'_, Self::Stream>;
+}
+
+struct AccountImapConnector {
+    account: AccountConfig,
+    password: String,
+}
+
+impl ImapSessionConnector for AccountImapConnector {
+    type Stream = TlsStream;
+
+    fn connect(&mut self) -> BoxedImapSessionFuture<'_, Self::Stream> {
+        Box::pin(connect_imap(&self.account, &self.password))
+    }
+}
+
+/// 支持断线单次安全重建、维持/切换当前 `SELECT` 邮箱的通用可复用会话内核。
+pub(crate) struct ManagedImapSession<C: ImapSessionConnector> {
+    connector: C,
+    inner: Option<SelectedImapState<C::Stream>>,
+}
+
+impl<C: ImapSessionConnector> ManagedImapSession<C> {
+    pub(crate) fn new(connector: C) -> Self {
+        Self {
+            connector,
+            inner: None,
+        }
+    }
+
+    pub(crate) fn is_connected(&self) -> bool {
+        self.inner.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn selected_folder(&self) -> Option<&str> {
+        self.inner
+            .as_ref()
+            .and_then(|s| s.selected_folder.as_deref())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn selected_uid_validity(&self) -> Option<u32> {
+        self.inner.as_ref().and_then(|s| s.selected_uid_validity)
+    }
+
+    async fn ensure_connected(&mut self) -> Result<&mut SelectedImapState<C::Stream>, String> {
+        if self.inner.is_none() {
+            let session = self.connector.connect().await?;
+            self.inner = Some(SelectedImapState::new(session));
+        }
+        Ok(self.inner.as_mut().expect("session just initialized"))
+    }
+
+    async fn execute_with_reconnect<P, F, R>(&mut self, params: &P, mut op: F) -> Result<R, String>
+    where
+        P: Sync + ?Sized,
+        F: for<'a> FnMut(
+            &'a mut SelectedImapState<C::Stream>,
+            &'a P,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<R, SessionOpError>> + Send + 'a>,
+        >,
+    {
+        let state = self.ensure_connected().await?;
+        match op(state, params).await {
+            Ok(val) => Ok(val),
+            Err(SessionOpError::Transport(_)) => {
+                // 传输层断线或超时：丢弃失效连接并安全重建一次，重选邮箱后重试。
+                self.inner = None;
+                let state = self.ensure_connected().await?;
+                match op(state, params).await {
+                    Ok(val) => Ok(val),
+                    Err(SessionOpError::Transport(retry_err)) => {
+                        self.inner = None;
+                        Err(retry_err)
+                    }
+                    Err(other) => Err(other.into_string()),
+                }
+            }
+            Err(other) => Err(other.into_string()),
+        }
+    }
+
+    pub(crate) async fn set_flag(
+        &mut self,
+        folder_path: &str,
+        uid: u32,
+        flag: &str,
+        add: bool,
+        expected_uid_validity: Option<u32>,
+    ) -> Result<(), String> {
+        let uid_str = uid.to_string();
+        let params = (
+            folder_path,
+            uid_str.as_str(),
+            flag,
+            add,
+            expected_uid_validity,
+        );
+        self.execute_with_reconnect(
+            &params,
+            |state, &(folder, uid_s, fl, add_flag, validity)| {
+                Box::pin(async move {
+                    state.ensure_selected(folder, validity).await?;
+                    state.store_flag_on_selected(uid_s, fl, add_flag).await
+                })
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn set_flags_batch(
+        &mut self,
+        folder_path: &str,
+        uids: &[u32],
+        flag: &str,
+        add: bool,
+        expected_uid_validity: Option<u32>,
+    ) -> Result<(), String> {
+        let valid_uids: Vec<u32> = uids.iter().copied().filter(|&u| u > 0).collect();
+        if valid_uids.is_empty() {
+            return Ok(());
+        }
+        for chunk in valid_uids.chunks(500) {
+            let set = uid_set(chunk);
+            let params = (folder_path, set.as_str(), flag, add, expected_uid_validity);
+            self.execute_with_reconnect(
+                &params,
+                |state, &(folder, set_ref, fl, add_flag, validity)| {
+                    Box::pin(async move {
+                        state.ensure_selected(folder, validity).await?;
+                        state.store_flag_on_selected(set_ref, fl, add_flag).await
+                    })
+                },
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn move_message(
+        &mut self,
+        src_folder: &str,
+        uid: u32,
+        dest_folder: &str,
+        expected_uid_validity: Option<u32>,
+    ) -> Result<(), String> {
+        if dest_folder.trim().is_empty() {
+            return Err("目标文件夹路径不能为空".to_string());
+        }
+        let uid_str = uid.to_string();
+        let params = (
+            src_folder,
+            uid_str.as_str(),
+            dest_folder,
+            expected_uid_validity,
+        );
+        self.execute_with_reconnect(&params, |state, &(src, uid_s, dest, validity)| {
+            Box::pin(async move {
+                state.ensure_selected(src, validity).await?;
+                state.move_uids_on_selected(uid_s, dest).await
+            })
+        })
+        .await
+    }
+
+    pub(crate) async fn move_messages_batch(
+        &mut self,
+        src_folder: &str,
+        uids: &[u32],
+        dest_folder: &str,
+        expected_uid_validity: Option<u32>,
+    ) -> Result<(), String> {
+        if dest_folder.trim().is_empty() {
+            return Err("目标文件夹路径不能为空".to_string());
+        }
+        let valid_uids: Vec<u32> = uids.iter().copied().filter(|&u| u > 0).collect();
+        if valid_uids.is_empty() {
+            return Ok(());
+        }
+        for chunk in valid_uids.chunks(200) {
+            let set = uid_set(chunk);
+            let params = (src_folder, set.as_str(), dest_folder, expected_uid_validity);
+            self.execute_with_reconnect(&params, |state, &(src, set_ref, dest, validity)| {
+                Box::pin(async move {
+                    state.ensure_selected(src, validity).await?;
+                    state.move_uids_on_selected(set_ref, dest).await
+                })
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn delete_message(
+        &mut self,
+        folder_path: &str,
+        uid: u32,
+        expected_uid_validity: Option<u32>,
+    ) -> Result<(), String> {
+        let uid_str = uid.to_string();
+        let params = (folder_path, uid_str.as_str(), expected_uid_validity);
+        self.execute_with_reconnect(&params, |state, &(folder, uid_s, validity)| {
+            Box::pin(async move {
+                state.ensure_selected(folder, validity).await?;
+                state.delete_uids_on_selected(uid_s).await
+            })
+        })
+        .await
+    }
+
+    pub(crate) async fn close(mut self) {
+        if let Some(mut state) = self.inner.take() {
+            let _ = imap_timeout("IMAP 登出", state.session.logout()).await;
+        }
+    }
+}
+
+/// 短生命周期可复用 IMAP 会话：在批量操作期间复用同一 TCP+TLS+LOGIN 连接，
+/// 维持或按需切换当前 `SELECT` 邮箱并缓存服务器能力，遇断线安全重建，
+/// 遇 `UIDVALIDITY` 异常立即报错中止。
+pub struct ReusableImapSession {
+    account: AccountConfig,
+    password: String,
+    managed: ManagedImapSession<AccountImapConnector>,
+}
+
+impl ReusableImapSession {
+    /// 创建一个惰性连接的短生命周期可复用会话（首次操作时建立连接）。
+    pub fn new(account: AccountConfig, password: String) -> Self {
+        let connector = AccountImapConnector {
+            account: account.clone(),
+            password: password.clone(),
+        };
+        Self {
+            account,
+            password,
+            managed: ManagedImapSession::new(connector),
+        }
+    }
+
+    /// 校验当前会话凭据与连接目标是否仍与最新账号配置一致。
+    pub fn matches_credentials(&self, account: &AccountConfig, password: &str) -> bool {
+        self.account.id == account.id
+            && self.account.imap_host == account.imap_host
+            && self.account.imap_port == account.imap_port
+            && self.account.imap_security == account.imap_security
+            && self.account.imap_username == account.imap_username
+            && self.account.email == account.email
+            && self.password == password
+    }
+
+    /// 在 `folder_path` 上为单个 `uid` 增删标记（复用连接与已选邮箱）。
+    pub async fn set_flag(
+        &mut self,
+        folder_path: &str,
+        uid: u32,
+        flag: &str,
+        add: bool,
+        expected_uid_validity: Option<u32>,
+    ) -> Result<(), String> {
+        self.managed
+            .set_flag(folder_path, uid, flag, add, expected_uid_validity)
+            .await
+    }
+
+    /// 在 `folder_path` 上批量增删一组 `uids` 的标记。
+    pub async fn set_flags_batch(
+        &mut self,
+        folder_path: &str,
+        uids: &[u32],
+        flag: &str,
+        add: bool,
+        expected_uid_validity: Option<u32>,
+    ) -> Result<(), String> {
+        self.managed
+            .set_flags_batch(folder_path, uids, flag, add, expected_uid_validity)
+            .await
+    }
+
+    /// 将 `src_folder` 内的 `uid` 移到 `dest_folder`（复用连接、已选邮箱与能力缓存）。
+    pub async fn move_message(
+        &mut self,
+        src_folder: &str,
+        uid: u32,
+        dest_folder: &str,
+        expected_uid_validity: Option<u32>,
+    ) -> Result<(), String> {
+        self.managed
+            .move_message(src_folder, uid, dest_folder, expected_uid_validity)
+            .await
+    }
+
+    /// 将 `src_folder` 内的批量 `uids` 移到 `dest_folder`。
+    pub async fn move_messages_batch(
+        &mut self,
+        src_folder: &str,
+        uids: &[u32],
+        dest_folder: &str,
+        expected_uid_validity: Option<u32>,
+    ) -> Result<(), String> {
+        self.managed
+            .move_messages_batch(src_folder, uids, dest_folder, expected_uid_validity)
+            .await
+    }
+
+    /// 在无废纸篓时对 `folder_path` 中的 `uid` 执行安全定向清除（`\Deleted` + `UID EXPUNGE`）。
+    pub async fn delete_message(
+        &mut self,
+        folder_path: &str,
+        uid: u32,
+        expected_uid_validity: Option<u32>,
+    ) -> Result<(), String> {
+        self.managed
+            .delete_message(folder_path, uid, expected_uid_validity)
+            .await
+    }
+
+    /// 底层 IMAP 连接当前是否仍处于活动状态。
+    pub fn is_connected(&self) -> bool {
+        self.managed.is_connected()
+    }
+
+    /// 显式登出并关闭底层会话。
+    pub async fn close(self) {
+        self.managed.close().await;
+    }
+}
+
 /// Add or remove `\Seen` or `\Flagged` on the server for `uid`.
 pub async fn set_flag(
     account: &AccountConfig,
@@ -1862,31 +2379,12 @@ pub async fn set_flag(
     add: bool,
     expected_uid_validity: Option<u32>,
 ) -> Result<(), String> {
-    let mut session = connect_imap(account, password).await?;
-    let mailbox = imap_timeout(
-        &format!("打开文件夹 {folder_path}"),
-        session.select(folder_path),
-    )
-    .await?;
-    verify_uid_validity(&mailbox, expected_uid_validity)?;
-
-    let op = if add {
-        "+FLAGS.SILENT"
-    } else {
-        "-FLAGS.SILENT"
-    };
-    let query = format!("{op} ({flag})");
-    imap_timeout(&format!("同步邮件标记 {flag}"), async {
-        let mut stream = session
-            .uid_store(uid.to_string(), query)
-            .await
-            .map_err(|e| format!("{e}"))?;
-        while stream.next().await.is_some() {}
-        Ok::<(), String>(())
-    })
-    .await?;
-    let _ = imap_timeout("IMAP 登出", session.logout()).await;
-    Ok(())
+    let mut session = ReusableImapSession::new(account.clone(), password.to_string());
+    let res = session
+        .set_flag(folder_path, uid, flag, add, expected_uid_validity)
+        .await;
+    session.close().await;
+    res
 }
 
 /// Batch-mark every message in `folder_path` as `\Seen` on the server:
@@ -2119,19 +2617,12 @@ pub async fn move_message(
     dest_folder: &str,
     expected_uid_validity: Option<u32>,
 ) -> Result<(), String> {
-    if dest_folder.trim().is_empty() {
-        return Err("目标文件夹路径不能为空".to_string());
-    }
-    let mut session = connect_imap(account, password).await?;
-    let mailbox = imap_timeout(
-        &format!("打开文件夹 {src_folder}"),
-        session.select(src_folder),
-    )
-    .await?;
-    verify_uid_validity(&mailbox, expected_uid_validity)?;
-    move_selected_uid(&mut session, uid, dest_folder).await?;
-    let _ = imap_timeout("IMAP 登出", session.logout()).await;
-    Ok(())
+    let mut session = ReusableImapSession::new(account.clone(), password.to_string());
+    let res = session
+        .move_message(src_folder, uid, dest_folder, expected_uid_validity)
+        .await;
+    session.close().await;
+    res
 }
 
 /// F-3 撤销：在 `current_folder` 中按 RFC Message-ID 头检索邮件并移回
@@ -2187,6 +2678,25 @@ where
     }
 }
 
+async fn expunge_selected_uid_set<T>(
+    session: &mut async_imap::Session<T>,
+    uid_set: &str,
+) -> Result<(), SessionOpError>
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + std::fmt::Debug + Send,
+{
+    imap_session_timeout(
+        "标记邮件删除",
+        session.run_command_and_check_ok(format!("UID STORE {uid_set} +FLAGS.SILENT (\\Deleted)")),
+    )
+    .await?;
+    imap_session_timeout(
+        "清除指定邮件",
+        session.run_command_and_check_ok(format!("UID EXPUNGE {uid_set}")),
+    )
+    .await
+}
+
 async fn expunge_selected_uid<T>(
     session: &mut async_imap::Session<T>,
     uid: u32,
@@ -2194,16 +2704,9 @@ async fn expunge_selected_uid<T>(
 where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + std::fmt::Debug + Send,
 {
-    imap_timeout(
-        "标记邮件删除",
-        session.run_command_and_check_ok(format!("UID STORE {uid} +FLAGS.SILENT (\\Deleted)")),
-    )
-    .await?;
-    imap_timeout(
-        "清除指定邮件",
-        session.run_command_and_check_ok(format!("UID EXPUNGE {uid}")),
-    )
-    .await
+    expunge_selected_uid_set(session, &uid.to_string())
+        .await
+        .map_err(SessionOpError::into_string)
 }
 
 /// Permanently delete one message when the server has no dedicated trash folder.
@@ -2214,17 +2717,12 @@ pub async fn delete_message(
     uid: u32,
     expected_uid_validity: Option<u32>,
 ) -> Result<(), String> {
-    let mut session = connect_imap(account, password).await?;
-    let mailbox = imap_timeout(
-        &format!("打开文件夹 {folder_path}"),
-        session.select(folder_path),
-    )
-    .await?;
-    verify_uid_validity(&mailbox, expected_uid_validity)?;
-    require_targeted_expunge(&mut session).await?;
-    expunge_selected_uid(&mut session, uid).await?;
-    let _ = imap_timeout("IMAP 登出", session.logout()).await;
-    Ok(())
+    let mut session = ReusableImapSession::new(account.clone(), password.to_string());
+    let res = session
+        .delete_message(folder_path, uid, expected_uid_validity)
+        .await;
+    session.close().await;
+    res
 }
 
 /// 自动清空（审计第 5 项）用的精确 UID 清除。
@@ -2762,7 +3260,9 @@ fn decode_imap_mutf7_run(run: &str) -> Option<String> {
         .ok()
         .filter(|b| !b.is_empty() && b.len() % 2 == 0)?;
     let units: Vec<u16> = bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|p| u16::from_be_bytes([p[0], p[1]]))
         .collect();
     String::from_utf16(&units).ok()
@@ -3992,5 +4492,336 @@ mod tests {
         assert_eq!(rc, 0);
         assert_ne!(val, 0, "SO_KEEPALIVE should be enabled");
         let _ = accept.await.unwrap();
+    }
+
+    struct DuplexConnector {
+        connect_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        drop_after_first_store: bool,
+        supports_move: bool,
+        inbox_uid_validity: u32,
+        archive_uid_validity: u32,
+        transcript: std::sync::Arc<std::sync::Mutex<Vec<Vec<String>>>>,
+    }
+
+    impl super::ImapSessionConnector for DuplexConnector {
+        type Stream = tokio::io::DuplexStream;
+
+        fn connect(
+            &mut self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<async_imap::Session<Self::Stream>, String>>
+                    + Send
+                    + '_,
+            >,
+        > {
+            use std::sync::atomic::Ordering;
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+            let attempt = self.connect_count.fetch_add(1, Ordering::SeqCst) + 1;
+            let drop_first = self.drop_after_first_store && attempt == 1;
+            let supports_move = self.supports_move;
+            let inbox_v = self.inbox_uid_validity;
+            let archive_v = self.archive_uid_validity;
+            let transcript = std::sync::Arc::clone(&self.transcript);
+
+            Box::pin(async move {
+                let (client, server) = tokio::io::duplex(8192);
+                tokio::spawn(async move {
+                    let mut io = BufReader::new(server);
+                    let mut cmds = Vec::new();
+                    let mut stores_seen = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        let n = match io.read_line(&mut line).await {
+                            Ok(n) => n,
+                            Err(_) => break,
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        let trimmed = line.trim_end();
+                        let Some((tag, cmd)) = trimmed.split_once(' ') else {
+                            break;
+                        };
+                        cmds.push(cmd.to_string());
+                        let upper = cmd.to_ascii_uppercase();
+                        if upper.starts_with("LOGIN ") {
+                            let _ = io
+                                .get_mut()
+                                .write_all(format!("{tag} OK logged in\r\n").as_bytes())
+                                .await;
+                        } else if upper.starts_with("SELECT ") {
+                            let validity = if upper.contains("ARCHIVE") {
+                                archive_v
+                            } else {
+                                inbox_v
+                            };
+                            let _ = io
+                                .get_mut()
+                                .write_all(
+                                    format!(
+                                        "* 5 EXISTS\r\n* OK [UIDVALIDITY {validity}] ok\r\n{tag} OK [READ-WRITE] selected\r\n"
+                                    )
+                                    .as_bytes(),
+                                )
+                                .await;
+                        } else if upper == "CAPABILITY" {
+                            let cap_line = if supports_move {
+                                "* CAPABILITY IMAP4rev1 MOVE UIDPLUS"
+                            } else {
+                                "* CAPABILITY IMAP4rev1 UIDPLUS"
+                            };
+                            let _ = io
+                                .get_mut()
+                                .write_all(format!("{cap_line}\r\n{tag} OK cap\r\n").as_bytes())
+                                .await;
+                        } else if upper.starts_with("UID STORE ") {
+                            stores_seen += 1;
+                            if drop_first && stores_seen == 2 {
+                                // 模拟第二条命令前/中对端意外断线（直接 EOF）。
+                                break;
+                            }
+                            let _ = io
+                                .get_mut()
+                                .write_all(format!("{tag} OK stored\r\n").as_bytes())
+                                .await;
+                        } else if upper.starts_with("UID MOVE ") {
+                            if upper.contains("FORBIDDEN") {
+                                let _ = io
+                                    .get_mut()
+                                    .write_all(format!("{tag} NO mailbox forbidden\r\n").as_bytes())
+                                    .await;
+                            } else {
+                                let _ = io
+                                    .get_mut()
+                                    .write_all(format!("{tag} OK moved\r\n").as_bytes())
+                                    .await;
+                            }
+                        } else if upper.starts_with("UID COPY ") {
+                            let _ = io
+                                .get_mut()
+                                .write_all(format!("{tag} OK copied\r\n").as_bytes())
+                                .await;
+                        } else if upper.starts_with("UID EXPUNGE ") {
+                            let _ = io
+                                .get_mut()
+                                .write_all(format!("{tag} OK expunged\r\n").as_bytes())
+                                .await;
+                        } else if upper == "LOGOUT" {
+                            let _ = io
+                                .get_mut()
+                                .write_all(format!("* BYE bye\r\n{tag} OK logout\r\n").as_bytes())
+                                .await;
+                            break;
+                        } else {
+                            let _ = io
+                                .get_mut()
+                                .write_all(format!("{tag} BAD unexpected\r\n").as_bytes())
+                                .await;
+                        }
+                    }
+                    transcript.lock().unwrap().push(cmds);
+                });
+
+                async_imap::Client::new(client)
+                    .login("test", "test")
+                    .await
+                    .map_err(|(e, _)| format!("mock login failed: {e}"))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_session_reuses_connection_and_switches_folder_on_demand() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let connect_count = Arc::new(AtomicUsize::new(0));
+        let transcript = Arc::new(Mutex::new(Vec::new()));
+        let mut session = super::ManagedImapSession::new(DuplexConnector {
+            connect_count: Arc::clone(&connect_count),
+            drop_after_first_store: false,
+            supports_move: true,
+            inbox_uid_validity: 100,
+            archive_uid_validity: 200,
+            transcript: Arc::clone(&transcript),
+        });
+
+        assert!(!session.is_connected());
+        session
+            .set_flag("INBOX", 10, "\\Seen", true, Some(100))
+            .await
+            .unwrap();
+        session
+            .set_flag("INBOX", 11, "\\Flagged", true, Some(100))
+            .await
+            .unwrap();
+        session
+            .move_message("INBOX", 12, "Archive", Some(100))
+            .await
+            .unwrap();
+        session
+            .move_message("INBOX", 13, "Trash", Some(100))
+            .await
+            .unwrap();
+        assert_eq!(session.selected_folder(), Some("INBOX"));
+        assert_eq!(session.selected_uid_validity(), Some(100));
+
+        // 切换到另一邮箱时才发送新的 SELECT；随后在该邮箱连续操作继续复用。
+        session
+            .set_flag("Archive", 20, "\\Seen", false, Some(200))
+            .await
+            .unwrap();
+        session
+            .set_flag("Archive", 21, "\\Seen", true, Some(200))
+            .await
+            .unwrap();
+        assert_eq!(session.selected_folder(), Some("Archive"));
+        assert_eq!(session.selected_uid_validity(), Some(200));
+
+        session.close().await;
+
+        assert_eq!(connect_count.load(Ordering::SeqCst), 1);
+        let log = transcript.lock().unwrap();
+        assert_eq!(log.len(), 1);
+        let select_cmds: Vec<&String> = log[0]
+            .iter()
+            .filter(|c| c.to_ascii_uppercase().starts_with("SELECT "))
+            .collect();
+        assert_eq!(select_cmds, vec!["SELECT \"INBOX\"", "SELECT \"Archive\""]);
+        let cap_cmds = log[0]
+            .iter()
+            .filter(|c| c.eq_ignore_ascii_case("CAPABILITY"))
+            .count();
+        assert_eq!(cap_cmds, 1, "CAPABILITY 应在单次连接内缓存复用");
+    }
+
+    #[tokio::test]
+    async fn managed_session_recovers_once_on_transport_drop_but_not_protocol_no() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let connect_count = Arc::new(AtomicUsize::new(0));
+        let transcript = Arc::new(Mutex::new(Vec::new()));
+        let mut session = super::ManagedImapSession::new(DuplexConnector {
+            connect_count: Arc::clone(&connect_count),
+            drop_after_first_store: true,
+            supports_move: true,
+            inbox_uid_validity: 100,
+            archive_uid_validity: 200,
+            transcript: Arc::clone(&transcript),
+        });
+
+        // 第 1 条命令正常执行。
+        session
+            .set_flag("INBOX", 1, "\\Seen", true, Some(100))
+            .await
+            .unwrap();
+        // 第 2 条命令遇到对端断开：应自动重建第 2 条连接、重选 INBOX 并完成重试。
+        session
+            .set_flag("INBOX", 2, "\\Seen", true, Some(100))
+            .await
+            .unwrap();
+        assert_eq!(connect_count.load(Ordering::SeqCst), 2);
+
+        // IMAP NO 属于协议拒绝，不应触发重建连接，且会话仍可继续后续命令。
+        let err = session
+            .move_message("INBOX", 3, "FORBIDDEN", Some(100))
+            .await
+            .unwrap_err();
+        assert!(err.contains("失败"), "{err}");
+        assert_eq!(connect_count.load(Ordering::SeqCst), 2);
+
+        session
+            .set_flag("INBOX", 4, "\\Flagged", true, Some(100))
+            .await
+            .unwrap();
+        assert_eq!(connect_count.load(Ordering::SeqCst), 2);
+        session.close().await;
+    }
+
+    #[tokio::test]
+    async fn managed_session_aborts_on_uidvalidity_mismatch_without_reconnect() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let connect_count = Arc::new(AtomicUsize::new(0));
+        let transcript = Arc::new(Mutex::new(Vec::new()));
+        let mut session = super::ManagedImapSession::new(DuplexConnector {
+            connect_count: Arc::clone(&connect_count),
+            drop_after_first_store: false,
+            supports_move: true,
+            inbox_uid_validity: 300,
+            archive_uid_validity: 400,
+            transcript: Arc::clone(&transcript),
+        });
+
+        let err = session
+            .move_message("INBOX", 9, "Archive", Some(100))
+            .await
+            .unwrap_err();
+        assert_eq!(err, "UIDVALIDITY_CHANGED");
+        assert_eq!(connect_count.load(Ordering::SeqCst), 1);
+
+        // 即使已经在 INBOX 上缓存了新 UIDVALIDITY=300，传入旧 expected=100 仍必须拒绝。
+        let err2 = session
+            .set_flag("INBOX", 9, "\\Seen", true, Some(100))
+            .await
+            .unwrap_err();
+        assert_eq!(err2, "UIDVALIDITY_CHANGED");
+        assert_eq!(connect_count.load(Ordering::SeqCst), 1);
+
+        session.close().await;
+        let log = transcript.lock().unwrap();
+        assert!(
+            !log[0].iter().any(|c| c.starts_with("UID ")),
+            "UIDVALIDITY 不一致时不得下发任何 UID STORE/MOVE"
+        );
+    }
+
+    #[tokio::test]
+    async fn managed_session_batches_flags_moves_and_delete_fallback_on_single_connection() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let connect_count = Arc::new(AtomicUsize::new(0));
+        let transcript = Arc::new(Mutex::new(Vec::new()));
+        let mut session = super::ManagedImapSession::new(DuplexConnector {
+            connect_count: Arc::clone(&connect_count),
+            drop_after_first_store: false,
+            supports_move: false,
+            inbox_uid_validity: 55,
+            archive_uid_validity: 66,
+            transcript: Arc::clone(&transcript),
+        });
+
+        session
+            .set_flags_batch("INBOX", &[0, 10, 11, 12], "\\Seen", true, Some(55))
+            .await
+            .unwrap();
+        session
+            .move_messages_batch("INBOX", &[10, 11], "Archive Box", Some(55))
+            .await
+            .unwrap();
+        session.delete_message("INBOX", 12, Some(55)).await.unwrap();
+        session.close().await;
+
+        assert_eq!(connect_count.load(Ordering::SeqCst), 1);
+        let log = transcript.lock().unwrap();
+        assert_eq!(log.len(), 1);
+        let cmds = &log[0];
+        assert!(cmds
+            .iter()
+            .any(|c| c == "UID STORE 10,11,12 +FLAGS.SILENT (\\Seen)"));
+        assert!(cmds.iter().any(|c| c == "UID COPY 10,11 \"Archive Box\""));
+        assert!(cmds.iter().any(|c| c == "UID EXPUNGE 10,11"));
+        assert!(cmds.iter().any(|c| c == "UID EXPUNGE 12"));
+        assert_eq!(
+            cmds.iter()
+                .filter(|c| c.eq_ignore_ascii_case("CAPABILITY"))
+                .count(),
+            1
+        );
     }
 }

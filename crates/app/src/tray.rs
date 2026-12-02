@@ -124,6 +124,52 @@ pub(crate) fn push_bounded_notice(queue: &mut VecDeque<Notice>, notice: Notice) 
     queue.push_back(notice);
 }
 
+type WakeupCallback = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Default)]
+struct TrayWakeupInner {
+    callback: Option<WakeupCallback>,
+    channels: Vec<futures::channel::mpsc::Sender<()>>,
+}
+
+/// 托盘命令入队或主窗口最小化状态变化时的轻量唤醒中心（支持多订阅通道与回调）。
+#[derive(Clone, Default)]
+pub(crate) struct TrayWakeupHub {
+    inner: Arc<Mutex<TrayWakeupInner>>,
+}
+
+impl TrayWakeupHub {
+    #[allow(dead_code)]
+    pub(crate) fn subscribe(&self) -> futures::channel::mpsc::Receiver<()> {
+        let (tx, rx) = futures::channel::mpsc::channel(4);
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.channels.push(tx);
+        }
+        rx
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_notifier(&self, notifier: Option<WakeupCallback>) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.callback = notifier;
+        }
+    }
+
+    pub(crate) fn notify(&self) {
+        let callback = {
+            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            guard.channels.retain_mut(|tx| match tx.try_send(()) {
+                Ok(()) => true,
+                Err(err) => !err.is_disconnected(),
+            });
+            guard.callback.clone()
+        };
+        if let Some(cb) = callback {
+            cb();
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod win {
     use super::*;
@@ -133,55 +179,34 @@ mod win {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::thread::JoinHandle;
 
-    type Hwnd = *mut c_void;
-    type Hicon = *mut c_void;
-    type Hinstance = *mut c_void;
-    type Hmenu = *mut c_void;
-    type Hbrush = *mut c_void;
-    type Hcursor = *mut c_void;
-
-    const WM_NULL: u32 = 0x0000;
-    const WM_DESTROY: u32 = 0x0002;
-    const WM_CLOSE: u32 = 0x0010;
-    const WM_COMMAND: u32 = 0x0111;
-    const WM_LBUTTONUP: u32 = 0x0202;
-    const WM_LBUTTONDBLCLK: u32 = 0x0203;
-    const WM_RBUTTONUP: u32 = 0x0205;
-    const WM_CONTEXTMENU: u32 = 0x007B;
-    const WM_USER: u32 = 0x0400;
-    const WM_APP: u32 = 0x8000;
+    use windows::core::{BOOL, PCWSTR};
+    use windows::Win32::Foundation::{
+        FALSE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, TRUE, WPARAM,
+    };
+    use windows::Win32::Graphics::Gdi::HBRUSH;
+    use windows::Win32::UI::Shell::{
+        Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND,
+        NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+        DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EnumThreadWindows, GetCursorPos,
+        GetMessageW, GetWindowLongPtrW, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
+        PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow,
+        SetWindowLongPtrW, ShowWindow, TrackPopupMenuEx, TranslateMessage, UnregisterClassW,
+        GWLP_USERDATA, HCURSOR, HICON, LR_DEFAULTCOLOR, MF_SEPARATOR, MF_STRING, MSG,
+        PBT_APMSUSPEND, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
+        TPM_RIGHTALIGN, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND,
+        WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_POWERBROADCAST,
+        WM_RBUTTONUP, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WNDCLASS_STYLES, WTS_CONSOLE_DISCONNECT,
+        WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK,
+    };
 
     const WM_TRAYICON: u32 = WM_APP + 1;
     const WM_TRAY_BALLOON: u32 = WM_APP + 2;
     const WM_TRAY_TOOLTIP: u32 = WM_APP + 3;
-    const NIN_BALLOONUSERCLICK: u32 = WM_USER + 5;
 
     const TRAY_ICON_ID: u32 = 1;
-    const NIM_ADD: u32 = 0x0000_0000;
-    const NIM_MODIFY: u32 = 0x0000_0001;
-    const NIM_DELETE: u32 = 0x0000_0002;
-
-    const NIF_MESSAGE: u32 = 0x0000_0001;
-    const NIF_ICON: u32 = 0x0000_0002;
-    const NIF_TIP: u32 = 0x0000_0004;
-    const NIF_INFO: u32 = 0x0000_0010;
-    const NIIF_INFO: u32 = 0x0000_0001;
-    /// 气泡静音：不让系统为托盘气球播放默认提示音（提示音由应用自己按开关播放）。
-    const NIIF_NOSOUND: u32 = 0x0000_0010;
-
-    const MF_STRING: u32 = 0x0000_0000;
-    const MF_SEPARATOR: u32 = 0x0000_0800;
-    const TPM_RIGHTALIGN: u32 = 0x0008;
-    const TPM_BOTTOMALIGN: u32 = 0x0020;
-    const TPM_RETURNCMD: u32 = 0x0100;
-    const TPM_NONOTIFY: u32 = 0x0080;
-
-    const SW_HIDE: i32 = 0;
-    const SW_SHOW: i32 = 5;
-    const SW_RESTORE: i32 = 9;
-
-    const GWLP_USERDATA: i32 = -21;
-    const LR_DEFAULTCOLOR: u32 = 0x0000;
 
     const MENU_OPEN: u32 = 1001;
     const MENU_COMPOSE: u32 = 1002;
@@ -190,194 +215,87 @@ mod win {
     const MENU_LOCK: u32 = 1005;
 
     const NOTIFY_FOR_THIS_SESSION: u32 = 0;
-    const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
-    const WTS_CONSOLE_DISCONNECT: usize = 0x2;
-    const WTS_REMOTE_DISCONNECT: usize = 0x4;
-    const WTS_SESSION_LOCK: usize = 0x7;
-    const WM_POWERBROADCAST: u32 = 0x0218;
-    const PBT_APMSUSPEND: usize = 0x4;
 
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    pub(crate) struct Guid {
-        data1: u32,
-        data2: u16,
-        data3: u16,
-        data4: [u8; 8],
-    }
-
-    impl Default for Guid {
-        fn default() -> Self {
-            Self {
-                data1: 0,
-                data2: 0,
-                data3: 0,
-                data4: [0; 8],
-            }
-        }
-    }
-
-    #[repr(C)]
-    pub(crate) struct NotifyIconDataW {
-        cb_size: u32,
-        h_wnd: Hwnd,
-        u_id: u32,
-        u_flags: u32,
-        u_callback_message: u32,
-        h_icon: Hicon,
-        sz_tip: [u16; 128],
-        dw_state: u32,
-        dw_state_mask: u32,
-        sz_info: [u16; 256],
-        u_timeout_or_version: u32,
-        sz_info_title: [u16; 64],
-        dw_info_flags: u32,
-        guid_item: Guid,
-        h_balloon_icon: Hicon,
-    }
-
-    impl NotifyIconDataW {
-        fn zeroed(hwnd: Hwnd) -> Self {
-            Self {
-                cb_size: core::mem::size_of::<Self>() as u32,
-                h_wnd: hwnd,
-                u_id: TRAY_ICON_ID,
-                u_flags: 0,
-                u_callback_message: 0,
-                h_icon: core::ptr::null_mut(),
-                sz_tip: [0; 128],
-                dw_state: 0,
-                dw_state_mask: 0,
-                sz_info: [0; 256],
-                u_timeout_or_version: 0,
-                sz_info_title: [0; 64],
-                dw_info_flags: 0,
-                guid_item: Guid::default(),
-                h_balloon_icon: core::ptr::null_mut(),
-            }
-        }
-    }
-
-    #[repr(C)]
-    struct Point {
-        x: i32,
-        y: i32,
-    }
-
-    #[repr(C)]
-    struct Msg {
-        hwnd: Hwnd,
-        message: u32,
-        wparam: usize,
-        lparam: isize,
-        time: u32,
-        pt: Point,
-        l_private: u32,
-    }
-
-    #[repr(C)]
-    struct WndClassExW {
-        cb_size: u32,
-        style: u32,
-        lpfn_wnd_proc: Option<unsafe extern "system" fn(Hwnd, u32, usize, isize) -> isize>,
-        cb_cls_extra: i32,
-        cb_wnd_extra: i32,
-        h_instance: Hinstance,
-        h_icon: Hicon,
-        h_cursor: Hcursor,
-        hbr_background: Hbrush,
-        lpsz_menu_name: *const u16,
-        lpsz_class_name: *const u16,
-        h_icon_sm: Hicon,
-    }
+    const EVENT_SYSTEM_MINIMIZESTART: u32 = 0x0016;
+    const EVENT_SYSTEM_MINIMIZEEND: u32 = 0x0017;
+    const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn GetModuleHandleW(lp_module_name: *const u16) -> Hinstance;
+        // 需要 windows feature: Win32_System_LibraryLoader
+        fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
+        // 需要 windows feature: Win32_System_Threading
         fn GetCurrentThreadId() -> u32;
     }
 
     #[link(name = "user32")]
     extern "system" {
-        fn RegisterClassExW(lpwcx: *const WndClassExW) -> u16;
-        fn UnregisterClassW(lp_class_name: *const u16, h_instance: Hinstance) -> i32;
-        fn CreateWindowExW(
-            dw_ex_style: u32,
-            lp_class_name: *const u16,
-            lp_window_name: *const u16,
-            dw_style: u32,
-            x: i32,
-            y: i32,
-            n_width: i32,
-            n_height: i32,
-            h_wnd_parent: Hwnd,
-            h_menu: Hmenu,
-            h_instance: Hinstance,
-            lp_param: *mut c_void,
-        ) -> Hwnd;
-        fn DestroyWindow(h_wnd: Hwnd) -> i32;
-        fn DefWindowProcW(h_wnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
-        fn GetMessageW(
-            lp_msg: *mut Msg,
-            h_wnd: Hwnd,
-            w_msg_filter_min: u32,
-            w_msg_filter_max: u32,
-        ) -> i32;
-        fn TranslateMessage(lp_msg: *const Msg) -> i32;
-        fn DispatchMessageW(lp_msg: *const Msg) -> isize;
-        fn PostMessageW(h_wnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> i32;
-        fn PostQuitMessage(n_exit_code: i32);
-        fn SetWindowLongPtrW(h_wnd: Hwnd, n_index: i32, dw_new_long: isize) -> isize;
-        fn GetWindowLongPtrW(h_wnd: Hwnd, n_index: i32) -> isize;
-        fn RegisterWindowMessageW(lp_string: *const u16) -> u32;
-        fn CreateIconFromResourceEx(
-            presbits: *const u8,
-            dw_res_size: u32,
-            f_icon: i32,
-            dw_ver: u32,
-            cx_desired: i32,
-            cy_desired: i32,
-            flags: u32,
-        ) -> Hicon;
-        fn DestroyIcon(h_icon: Hicon) -> i32;
-        fn CreatePopupMenu() -> Hmenu;
-        fn AppendMenuW(
-            h_menu: Hmenu,
-            u_flags: u32,
-            u_id_new_item: usize,
-            lp_new_item: *const u16,
-        ) -> i32;
-        fn TrackPopupMenuEx(
-            h_menu: Hmenu,
-            u_flags: u32,
-            x: i32,
-            y: i32,
-            hwnd: Hwnd,
-            lptpm: *const c_void,
-        ) -> i32;
-        fn DestroyMenu(h_menu: Hmenu) -> i32;
-        fn GetCursorPos(lp_point: *mut Point) -> i32;
-        fn SetForegroundWindow(h_wnd: Hwnd) -> i32;
-        fn ShowWindow(h_wnd: Hwnd, n_cmd_show: i32) -> i32;
-        fn IsIconic(h_wnd: Hwnd) -> i32;
-        fn IsWindow(h_wnd: Hwnd) -> i32;
-        fn IsWindowVisible(h_wnd: Hwnd) -> i32;
-        fn EnumThreadWindows(
-            dw_thread_id: u32,
-            lpfn: extern "system" fn(Hwnd, isize) -> i32,
-            lparam: isize,
-        ) -> i32;
-    }
-
-    #[link(name = "shell32")]
-    extern "system" {
-        fn Shell_NotifyIconW(dw_message: u32, lp_data: *const NotifyIconDataW) -> i32;
+        // 需要 windows feature: Win32_UI_Accessibility
+        fn SetWinEventHook(
+            event_min: u32,
+            event_max: u32,
+            hmod_win_event_proc: *mut c_void,
+            pfn_win_event_proc: unsafe extern "system" fn(
+                *mut c_void,
+                u32,
+                *mut c_void,
+                i32,
+                i32,
+                u32,
+                u32,
+            ),
+            id_process: u32,
+            id_thread: u32,
+            dw_flags: u32,
+        ) -> *mut c_void;
+        // 需要 windows feature: Win32_UI_Accessibility
+        fn UnhookWinEvent(h_win_event_hook: *mut c_void) -> i32;
     }
 
     #[link(name = "wtsapi32")]
     extern "system" {
-        fn WTSRegisterSessionNotification(hwnd: Hwnd, dw_flags: u32) -> i32;
-        fn WTSUnRegisterSessionNotification(hwnd: Hwnd) -> i32;
+        // 需要 windows feature: Win32_System_RemoteDesktop
+        fn WTSRegisterSessionNotification(hwnd: *mut c_void, dw_flags: u32) -> i32;
+        // 需要 windows feature: Win32_System_RemoteDesktop
+        fn WTSUnRegisterSessionNotification(hwnd: *mut c_void) -> i32;
+    }
+
+    thread_local! {
+        static TRAY_EVENT_TARGET: RefCell<Option<(Arc<AtomicUsize>, TrayWakeupHub)>> =
+            const { RefCell::new(None) };
+    }
+
+    unsafe extern "system" fn win_event_proc(
+        _hook: *mut c_void,
+        event: u32,
+        hwnd: *mut c_void,
+        _id_object: i32,
+        _id_child: i32,
+        _event_thread: u32,
+        _event_time: u32,
+    ) {
+        if event != EVENT_SYSTEM_MINIMIZESTART && event != EVENT_SYSTEM_MINIMIZEEND {
+            return;
+        }
+        TRAY_EVENT_TARGET.with(|cell| {
+            let borrowed = cell.borrow();
+            let Some((ref main_hwnd, ref wakeup)) = *borrowed else {
+                return;
+            };
+            let target = main_hwnd.load(Ordering::Acquire);
+            if target != 0 && target == hwnd as usize {
+                wakeup.notify();
+            }
+        });
+    }
+
+    fn new_notify_icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
+        NOTIFYICONDATAW {
+            cbSize: core::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_ICON_ID,
+            ..Default::default()
+        }
     }
 
     fn to_wide_null(s: &str) -> Vec<u16> {
@@ -419,13 +337,25 @@ mod win {
             push_bounded_notice(&mut pending, notice);
         }
         unsafe {
-            PostMessageW(hwnd as Hwnd, WM_TRAY_BALLOON, 0, 0);
+            let _ = PostMessageW(
+                Some(HWND(hwnd as *mut c_void)),
+                WM_TRAY_BALLOON,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+
+    fn enqueue_command(tx: &Sender<TrayCommand>, wakeup: &TrayWakeupHub, cmd: TrayCommand) {
+        if tx.send(cmd).is_ok() {
+            wakeup.notify();
         }
     }
 
     struct TrayWindowState {
         tx: Sender<TrayCommand>,
-        hicon: Hicon,
+        wakeup: TrayWakeupHub,
+        hicon: HICON,
         taskbar_created_msg: u32,
         tray_hwnd: Arc<Mutex<TrayWindowSlot>>,
         pending_balloon: Arc<Mutex<VecDeque<Notice>>>,
@@ -436,136 +366,150 @@ mod win {
         toast: Option<crate::sysnotify::ToastManager>,
     }
 
-    unsafe fn add_tray_icon(hwnd: Hwnd, hicon: Hicon, tooltip: &str) {
-        let mut nid = NotifyIconDataW::zeroed(hwnd);
-        nid.u_flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-        nid.u_callback_message = WM_TRAYICON;
-        nid.h_icon = hicon;
-        write_wide_truncated(&mut nid.sz_tip, tooltip);
-        Shell_NotifyIconW(NIM_ADD, &nid);
+    unsafe fn add_tray_icon(hwnd: HWND, hicon: HICON, tooltip: &str) {
+        let mut nid = new_notify_icon_data(hwnd);
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        nid.uCallbackMessage = WM_TRAYICON;
+        nid.hIcon = hicon;
+        write_wide_truncated(&mut nid.szTip, tooltip);
+        let _ = Shell_NotifyIconW(NIM_ADD, &nid);
     }
 
-    unsafe fn delete_tray_icon(hwnd: Hwnd) {
-        let nid = NotifyIconDataW::zeroed(hwnd);
-        Shell_NotifyIconW(NIM_DELETE, &nid);
+    unsafe fn delete_tray_icon(hwnd: HWND) {
+        let nid = new_notify_icon_data(hwnd);
+        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
     }
 
-    unsafe fn update_tooltip(hwnd: Hwnd, tip: &str) {
-        let mut nid = NotifyIconDataW::zeroed(hwnd);
-        nid.u_flags = NIF_TIP;
-        write_wide_truncated(&mut nid.sz_tip, tip);
-        Shell_NotifyIconW(NIM_MODIFY, &nid);
+    unsafe fn update_tooltip(hwnd: HWND, tip: &str) {
+        let mut nid = new_notify_icon_data(hwnd);
+        nid.uFlags = NIF_TIP;
+        write_wide_truncated(&mut nid.szTip, tip);
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
     }
 
-    unsafe fn show_balloon(hwnd: Hwnd, title: &str, body: &str, silent: bool) {
-        let mut nid = NotifyIconDataW::zeroed(hwnd);
-        nid.u_flags = NIF_INFO;
-        nid.dw_info_flags = if silent {
+    unsafe fn show_balloon(hwnd: HWND, title: &str, body: &str, silent: bool) {
+        let mut nid = new_notify_icon_data(hwnd);
+        nid.uFlags = NIF_INFO;
+        nid.dwInfoFlags = if silent {
             NIIF_INFO | NIIF_NOSOUND
         } else {
             NIIF_INFO
         };
-        write_wide_truncated(&mut nid.sz_info_title, title);
-        write_wide_truncated(&mut nid.sz_info, body);
-        Shell_NotifyIconW(NIM_MODIFY, &nid);
+        write_wide_truncated(&mut nid.szInfoTitle, title);
+        write_wide_truncated(&mut nid.szInfo, body);
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
     }
 
-    unsafe fn show_context_menu(hwnd: Hwnd, state: &Rc<RefCell<TrayWindowState>>) {
+    unsafe fn show_context_menu(hwnd: HWND, state: &Rc<RefCell<TrayWindowState>>) {
         // 先读取所需状态并释放 RefCell 借用，再进入可能重入 WndProc 的 TrackPopupMenuEx。
-        let (lock_enabled, tx) = {
+        let (lock_enabled, tx, wakeup) = {
             let s = state.borrow();
-            (s.lock_enabled.load(Ordering::Acquire), s.tx.clone())
+            (
+                s.lock_enabled.load(Ordering::Acquire),
+                s.tx.clone(),
+                s.wakeup.clone(),
+            )
         };
 
-        let hmenu = CreatePopupMenu();
-        if hmenu.is_null() {
+        let Ok(hmenu) = CreatePopupMenu() else {
             return;
-        }
+        };
         let open_label = to_wide_null("打开 KiteMail");
         let compose_label = to_wide_null("写新邮件");
         let sync_label = to_wide_null("同步所有账号");
         let lock_label = to_wide_null("立即锁定");
         let quit_label = to_wide_null("退出 KiteMail");
 
-        AppendMenuW(hmenu, MF_STRING, MENU_OPEN as usize, open_label.as_ptr());
-        AppendMenuW(
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING,
+            MENU_OPEN as usize,
+            PCWSTR(open_label.as_ptr()),
+        );
+        let _ = AppendMenuW(
             hmenu,
             MF_STRING,
             MENU_COMPOSE as usize,
-            compose_label.as_ptr(),
+            PCWSTR(compose_label.as_ptr()),
         );
-        AppendMenuW(hmenu, MF_STRING, MENU_SYNC as usize, sync_label.as_ptr());
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING,
+            MENU_SYNC as usize,
+            PCWSTR(sync_label.as_ptr()),
+        );
         if lock_enabled {
-            AppendMenuW(hmenu, MF_STRING, MENU_LOCK as usize, lock_label.as_ptr());
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING,
+                MENU_LOCK as usize,
+                PCWSTR(lock_label.as_ptr()),
+            );
         }
-        AppendMenuW(hmenu, MF_SEPARATOR, 0, core::ptr::null());
-        AppendMenuW(hmenu, MF_STRING, MENU_QUIT as usize, quit_label.as_ptr());
+        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING,
+            MENU_QUIT as usize,
+            PCWSTR(quit_label.as_ptr()),
+        );
 
-        let mut pt = Point { x: 0, y: 0 };
-        GetCursorPos(&mut pt);
-        SetForegroundWindow(hwnd);
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
         let cmd = TrackPopupMenuEx(
             hmenu,
-            TPM_RIGHTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
+            (TPM_RIGHTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_NONOTIFY).0,
             pt.x,
             pt.y,
             hwnd,
-            core::ptr::null(),
-        ) as u32;
-        DestroyMenu(hmenu);
+            None,
+        )
+        .0 as u32;
+        let _ = DestroyMenu(hmenu);
         // Win32 托盘弹出菜单规范要求在 TrackPopupMenuEx 后投递 WM_NULL，确保下次点击外部时菜单正常消失。
-        PostMessageW(hwnd, WM_NULL, 0, 0);
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
 
         match cmd {
-            MENU_OPEN => {
-                let _ = tx.send(TrayCommand::ShowWindow);
-            }
-            MENU_COMPOSE => {
-                let _ = tx.send(TrayCommand::NewCompose);
-            }
-            MENU_SYNC => {
-                let _ = tx.send(TrayCommand::SyncAll);
-            }
-            MENU_LOCK => {
-                let _ = tx.send(TrayCommand::LockNow);
-            }
-            MENU_QUIT => {
-                let _ = tx.send(TrayCommand::Quit);
-            }
+            MENU_OPEN => enqueue_command(&tx, &wakeup, TrayCommand::ShowWindow),
+            MENU_COMPOSE => enqueue_command(&tx, &wakeup, TrayCommand::NewCompose),
+            MENU_SYNC => enqueue_command(&tx, &wakeup, TrayCommand::SyncAll),
+            MENU_LOCK => enqueue_command(&tx, &wakeup, TrayCommand::LockNow),
+            MENU_QUIT => enqueue_command(&tx, &wakeup, TrayCommand::Quit),
             _ => {}
         }
     }
 
     unsafe extern "system" fn tray_wnd_proc(
-        hwnd: Hwnd,
+        hwnd: HWND,
         msg: u32,
-        wparam: usize,
-        lparam: isize,
-    ) -> isize {
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
         if msg == WM_CLOSE {
-            DestroyWindow(hwnd);
-            return 0;
+            let _ = DestroyWindow(hwnd);
+            return LRESULT(0);
         }
         if msg == WM_DESTROY {
-            WTSUnRegisterSessionNotification(hwnd);
+            WTSUnRegisterSessionNotification(hwnd.0);
             let raw = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *const RefCell<TrayWindowState>;
             if !raw.is_null() {
                 let state = Rc::from_raw(raw);
                 delete_tray_icon(hwnd);
                 if let Ok(mut guard) = state.try_borrow_mut() {
                     if let Ok(mut slot) = guard.tray_hwnd.lock() {
-                        if slot.hwnd == Some(hwnd as isize) {
+                        if slot.hwnd == Some(hwnd.0 as isize) {
                             slot.hwnd = None;
                         }
                     }
-                    if !guard.hicon.is_null() {
-                        DestroyIcon(guard.hicon);
-                        guard.hicon = core::ptr::null_mut();
+                    if !guard.hicon.is_invalid() {
+                        let _ = DestroyIcon(guard.hicon);
+                        guard.hicon = HICON::default();
                     }
                 };
             }
             PostQuitMessage(0);
-            return 0;
+            return LRESULT(0);
         }
 
         let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<TrayWindowState>;
@@ -579,22 +523,25 @@ mod win {
             };
             if let Some((hicon, tooltip)) = taskbar_info {
                 add_tray_icon(hwnd, hicon, &tooltip);
-                return 0;
+                return LRESULT(0);
             }
             match msg {
                 WM_TRAYICON => {
-                    let event = (lparam as u32) & 0xFFFF;
+                    let event = (lparam.0 as u32) & 0xFFFF;
                     match event {
                         WM_LBUTTONUP | WM_LBUTTONDBLCLK | NIN_BALLOONUSERCLICK => {
-                            let tx = state.borrow().tx.clone();
-                            let _ = tx.send(TrayCommand::ShowWindow);
+                            let (tx, wakeup) = {
+                                let s = state.borrow();
+                                (s.tx.clone(), s.wakeup.clone())
+                            };
+                            enqueue_command(&tx, &wakeup, TrayCommand::ShowWindow);
                         }
                         WM_RBUTTONUP | WM_CONTEXTMENU => {
                             show_context_menu(hwnd, &state);
                         }
                         _ => {}
                     }
-                    return 0;
+                    return LRESULT(0);
                 }
                 WM_TRAY_BALLOON => {
                     let (pending_balloon, toast) = {
@@ -627,7 +574,7 @@ mod win {
                             show_balloon(hwnd, &notice.title, &notice.body, notice.silent);
                         }
                     }
-                    return 0;
+                    return LRESULT(0);
                 }
                 WM_TRAY_TOOLTIP => {
                     let pending_tooltip = Arc::clone(&state.borrow().pending_tooltip);
@@ -639,26 +586,32 @@ mod win {
                         state.borrow_mut().tooltip = tip.clone();
                         update_tooltip(hwnd, &tip);
                     }
-                    return 0;
+                    return LRESULT(0);
                 }
                 WM_WTSSESSION_CHANGE => {
                     if matches!(
-                        wparam,
+                        wparam.0 as u32,
                         WTS_SESSION_LOCK | WTS_CONSOLE_DISCONNECT | WTS_REMOTE_DISCONNECT
                     ) {
-                        let tx = state.borrow().tx.clone();
-                        let _ = tx.send(TrayCommand::SystemLockOrSuspend);
+                        let (tx, wakeup) = {
+                            let s = state.borrow();
+                            (s.tx.clone(), s.wakeup.clone())
+                        };
+                        enqueue_command(&tx, &wakeup, TrayCommand::SystemLockOrSuspend);
                     }
-                    return 0;
+                    return LRESULT(0);
                 }
                 WM_POWERBROADCAST => {
-                    if wparam == PBT_APMSUSPEND {
-                        let tx = state.borrow().tx.clone();
-                        let _ = tx.send(TrayCommand::SystemLockOrSuspend);
+                    if wparam.0 as u32 == PBT_APMSUSPEND {
+                        let (tx, wakeup) = {
+                            let s = state.borrow();
+                            (s.tx.clone(), s.wakeup.clone())
+                        };
+                        enqueue_command(&tx, &wakeup, TrayCommand::SystemLockOrSuspend);
                     }
                 }
                 WM_COMMAND => {
-                    return 0;
+                    return LRESULT(0);
                 }
                 _ => {}
             }
@@ -668,32 +621,36 @@ mod win {
 
     /// 捕获当前 UI 线程的顶层主窗口 HWND。
     pub(crate) fn find_current_thread_main_hwnd() -> usize {
-        extern "system" fn enum_proc(hwnd: Hwnd, lparam: isize) -> i32 {
-            unsafe {
-                let slot = &mut *(lparam as *mut usize);
-                if *slot == 0 && !hwnd.is_null() && IsWindowVisible(hwnd) != 0 {
-                    *slot = hwnd as usize;
-                    return 0;
-                }
+        unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let slot = &mut *(lparam.0 as *mut usize);
+            if *slot == 0 && !hwnd.is_invalid() && IsWindowVisible(hwnd).as_bool() {
+                *slot = hwnd.0 as usize;
+                return FALSE;
             }
-            1
+            TRUE
         }
-        extern "system" fn enum_any_proc(hwnd: Hwnd, lparam: isize) -> i32 {
-            unsafe {
-                let slot = &mut *(lparam as *mut usize);
-                if *slot == 0 && !hwnd.is_null() {
-                    *slot = hwnd as usize;
-                    return 0;
-                }
+        unsafe extern "system" fn enum_any_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let slot = &mut *(lparam.0 as *mut usize);
+            if *slot == 0 && !hwnd.is_invalid() {
+                *slot = hwnd.0 as usize;
+                return FALSE;
             }
-            1
+            TRUE
         }
         let mut found: usize = 0;
         unsafe {
             let tid = GetCurrentThreadId();
-            EnumThreadWindows(tid, enum_proc, (&mut found as *mut usize) as isize);
+            let _ = EnumThreadWindows(
+                tid,
+                Some(enum_proc),
+                LPARAM((&mut found as *mut usize) as isize),
+            );
             if found == 0 {
-                EnumThreadWindows(tid, enum_any_proc, (&mut found as *mut usize) as isize);
+                let _ = EnumThreadWindows(
+                    tid,
+                    Some(enum_any_proc),
+                    LPARAM((&mut found as *mut usize) as isize),
+                );
             }
         }
         found
@@ -718,10 +675,11 @@ mod win {
     pub(crate) struct TrayHandle {
         rx: Mutex<Receiver<TrayCommand>>,
         tray_hwnd: Arc<Mutex<TrayWindowSlot>>,
-        main_hwnd: AtomicUsize,
+        main_hwnd: Arc<AtomicUsize>,
         pending_balloon: Arc<Mutex<VecDeque<Notice>>>,
         pending_tooltip: Arc<Mutex<Option<String>>>,
         lock_enabled: Arc<AtomicBool>,
+        wakeup: TrayWakeupHub,
         thread: Mutex<Option<JoinHandle<()>>>,
     }
 
@@ -730,66 +688,70 @@ mod win {
             let (tx, rx) = mpsc::channel();
             let tray_hwnd = Arc::new(Mutex::new(TrayWindowSlot::default()));
             let tray_hwnd_bg = Arc::clone(&tray_hwnd);
+            let main_hwnd = Arc::new(AtomicUsize::new(0));
+            let main_hwnd_bg = Arc::clone(&main_hwnd);
             let pending_balloon = Arc::new(Mutex::new(VecDeque::new()));
             let pending_balloon_bg = Arc::clone(&pending_balloon);
             let pending_tooltip = Arc::new(Mutex::new(None));
             let pending_tooltip_bg = Arc::clone(&pending_tooltip);
             let lock_enabled = Arc::new(AtomicBool::new(false));
             let lock_enabled_bg = Arc::clone(&lock_enabled);
+            let wakeup = TrayWakeupHub::default();
+            let wakeup_bg = wakeup.clone();
             let thread = std::thread::Builder::new()
                 .name("kitemail-win-tray".to_string())
                 .spawn(move || unsafe {
-                    let hinstance = GetModuleHandleW(core::ptr::null());
+                    let hinstance = HINSTANCE(GetModuleHandleW(core::ptr::null()));
                     let class_name = to_wide_null("KiteMailTrayWindowClass");
-                    let wc = WndClassExW {
-                        cb_size: core::mem::size_of::<WndClassExW>() as u32,
-                        style: 0,
-                        lpfn_wnd_proc: Some(tray_wnd_proc),
-                        cb_cls_extra: 0,
-                        cb_wnd_extra: 0,
-                        h_instance: hinstance,
-                        h_icon: core::ptr::null_mut(),
-                        h_cursor: core::ptr::null_mut(),
-                        hbr_background: core::ptr::null_mut(),
-                        lpsz_menu_name: core::ptr::null(),
-                        lpsz_class_name: class_name.as_ptr(),
-                        h_icon_sm: core::ptr::null_mut(),
+                    let wc = WNDCLASSEXW {
+                        cbSize: core::mem::size_of::<WNDCLASSEXW>() as u32,
+                        style: WNDCLASS_STYLES(0),
+                        lpfnWndProc: Some(tray_wnd_proc),
+                        cbClsExtra: 0,
+                        cbWndExtra: 0,
+                        hInstance: hinstance,
+                        hIcon: HICON::default(),
+                        hCursor: HCURSOR::default(),
+                        hbrBackground: HBRUSH::default(),
+                        lpszMenuName: PCWSTR::null(),
+                        lpszClassName: PCWSTR(class_name.as_ptr()),
+                        hIconSm: HICON::default(),
                     };
                     let class_registered = RegisterClassExW(&wc) != 0;
 
                     let window_title = to_wide_null("KiteMail Tray");
-                    let hwnd = CreateWindowExW(
-                        0,
-                        class_name.as_ptr(),
-                        window_title.as_ptr(),
-                        0,
-                        0,
-                        0,
+                    let Ok(hwnd) = CreateWindowExW(
+                        WINDOW_EX_STYLE(0),
+                        PCWSTR(class_name.as_ptr()),
+                        PCWSTR(window_title.as_ptr()),
+                        WINDOW_STYLE(0),
                         0,
                         0,
-                        core::ptr::null_mut(),
-                        core::ptr::null_mut(),
-                        hinstance,
-                        core::ptr::null_mut(),
-                    );
-                    if hwnd.is_null() {
+                        0,
+                        0,
+                        None,
+                        None,
+                        Some(hinstance),
+                        None,
+                    ) else {
                         if class_registered {
-                            UnregisterClassW(class_name.as_ptr(), hinstance);
+                            let _ = UnregisterClassW(PCWSTR(class_name.as_ptr()), Some(hinstance));
                         }
                         return;
-                    }
+                    };
 
                     let hicon = CreateIconFromResourceEx(
-                        icon_png.as_ptr(),
-                        icon_png.len() as u32,
-                        1,
+                        icon_png,
+                        true,
                         0x0003_0000,
                         32,
                         32,
                         LR_DEFAULTCOLOR,
-                    );
+                    )
+                    .unwrap_or_default();
                     let taskbar_msg_name = to_wide_null("TaskbarCreated");
-                    let taskbar_created_msg = RegisterWindowMessageW(taskbar_msg_name.as_ptr());
+                    let taskbar_created_msg =
+                        RegisterWindowMessageW(PCWSTR(taskbar_msg_name.as_ptr()));
 
                     // WinRT 系统通知管理器在托盘线程创建（windows-core 会自动
                     // 完成 MTA 初始化）；失败时为 None，通知全部走气泡回退。
@@ -801,6 +763,7 @@ mod win {
 
                     let state = Rc::new(RefCell::new(TrayWindowState {
                         tx,
+                        wakeup: wakeup_bg.clone(),
                         hicon,
                         taskbar_created_msg,
                         tray_hwnd: Arc::clone(&tray_hwnd_bg),
@@ -812,33 +775,51 @@ mod win {
                     }));
                     let state_ptr = Rc::into_raw(state);
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
-                    WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
+                    WTSRegisterSessionNotification(hwnd.0, NOTIFY_FOR_THIS_SESSION);
                     add_tray_icon(hwnd, hicon, "KiteMail");
-                    if publish_tray_window(&tray_hwnd_bg, hwnd as isize) {
-                        let mut msg = core::mem::zeroed::<Msg>();
+                    if publish_tray_window(&tray_hwnd_bg, hwnd.0 as isize) {
+                        TRAY_EVENT_TARGET.with(|cell| {
+                            *cell.borrow_mut() = Some((main_hwnd_bg, wakeup_bg));
+                        });
+                        let hook = SetWinEventHook(
+                            EVENT_SYSTEM_MINIMIZESTART,
+                            EVENT_SYSTEM_MINIMIZEEND,
+                            core::ptr::null_mut(),
+                            win_event_proc,
+                            std::process::id(),
+                            0,
+                            WINEVENT_OUTOFCONTEXT,
+                        );
+                        let mut msg = MSG::default();
                         loop {
-                            let ret = GetMessageW(&mut msg, core::ptr::null_mut(), 0, 0);
-                            if ret <= 0 {
+                            let ret = GetMessageW(&mut msg, None, 0, 0);
+                            if ret.0 <= 0 {
                                 break;
                             }
-                            TranslateMessage(&msg);
+                            let _ = TranslateMessage(&msg);
                             DispatchMessageW(&msg);
                         }
+                        if !hook.is_null() {
+                            let _ = UnhookWinEvent(hook);
+                        }
+                        TRAY_EVENT_TARGET.with(|cell| {
+                            *cell.borrow_mut() = None;
+                        });
                         {
                             let mut slot = tray_hwnd_bg.lock().unwrap_or_else(|p| p.into_inner());
-                            if slot.hwnd == Some(hwnd as isize) {
+                            if slot.hwnd == Some(hwnd.0 as isize) {
                                 slot.hwnd = None;
                             }
                         }
-                        if IsWindow(hwnd) != 0 {
-                            DestroyWindow(hwnd);
+                        if IsWindow(Some(hwnd)).as_bool() {
+                            let _ = DestroyWindow(hwnd);
                         }
                     } else {
                         // Shutdown raced with initialization: destroy on the owning thread.
-                        DestroyWindow(hwnd);
+                        let _ = DestroyWindow(hwnd);
                     }
                     if class_registered {
-                        UnregisterClassW(class_name.as_ptr(), hinstance);
+                        let _ = UnregisterClassW(PCWSTR(class_name.as_ptr()), Some(hinstance));
                     }
                 })
                 .ok()?;
@@ -846,12 +827,31 @@ mod win {
             Some(Self {
                 rx: Mutex::new(rx),
                 tray_hwnd,
-                main_hwnd: AtomicUsize::new(0),
+                main_hwnd,
                 pending_balloon,
                 pending_tooltip,
                 lock_enabled,
+                wakeup,
                 thread: Mutex::new(Some(thread)),
             })
+        }
+
+        /// 订阅托盘命令入队 / 主窗口最小化状态变更唤醒信号（供事件驱动消费）。
+        #[allow(dead_code)]
+        pub(crate) fn subscribe_wakeup(&self) -> futures::channel::mpsc::Receiver<()> {
+            self.wakeup.subscribe()
+        }
+
+        /// 注册轻量唤醒回调（与 `subscribe_wakeup` 互补）。
+        #[allow(dead_code)]
+        pub(crate) fn set_wakeup_notifier(&self, notifier: Option<WakeupCallback>) {
+            self.wakeup.set_notifier(notifier);
+        }
+
+        /// 手动触发一次唤醒通知（如窗口属性由调用方变更后）。
+        #[allow(dead_code)]
+        pub(crate) fn notify_wakeup(&self) {
+            self.wakeup.notify();
         }
 
         /// 更新托盘右键菜单是否展示「立即锁定」菜单项。
@@ -866,7 +866,7 @@ mod win {
             }
         }
 
-        fn ensure_main_hwnd(&self) -> Hwnd {
+        fn ensure_main_hwnd(&self) -> HWND {
             let mut raw = self.main_hwnd.load(Ordering::Acquire);
             if raw == 0 {
                 raw = find_current_thread_main_hwnd();
@@ -874,17 +874,17 @@ mod win {
                     self.main_hwnd.store(raw, Ordering::Release);
                 }
             }
-            raw as Hwnd
+            HWND(raw as *mut c_void)
         }
 
         /// 将主窗口隐藏到托盘（不在任务栏显示）。
         pub(crate) fn hide_main_window(&self) -> bool {
             let hwnd = self.ensure_main_hwnd();
-            if hwnd.is_null() {
+            if hwnd.is_invalid() {
                 return false;
             }
             unsafe {
-                ShowWindow(hwnd, SW_HIDE);
+                let _ = ShowWindow(hwnd, SW_HIDE);
             }
             true
         }
@@ -892,26 +892,26 @@ mod win {
         /// 恢复显示主窗口并前置聚焦。
         pub(crate) fn show_main_window(&self) -> bool {
             let hwnd = self.ensure_main_hwnd();
-            if hwnd.is_null() {
+            if hwnd.is_invalid() {
                 return false;
             }
             unsafe {
-                ShowWindow(hwnd, SW_SHOW);
-                if IsIconic(hwnd) != 0 {
-                    ShowWindow(hwnd, SW_RESTORE);
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
                 }
-                SetForegroundWindow(hwnd);
+                let _ = SetForegroundWindow(hwnd);
             }
             true
         }
 
         /// 主窗口当前是否处于可见但最小化状态（供 minimize_to_tray 自动隐藏到托盘）。
         pub(crate) fn is_main_window_minimized(&self) -> bool {
-            let hwnd = self.main_hwnd.load(Ordering::Acquire) as Hwnd;
-            if hwnd.is_null() {
+            let hwnd = HWND(self.main_hwnd.load(Ordering::Acquire) as *mut c_void);
+            if hwnd.is_invalid() {
                 return false;
             }
-            unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) != 0 }
+            unsafe { IsWindowVisible(hwnd).as_bool() && IsIconic(hwnd).as_bool() }
         }
 
         /// 弹出 Windows 托盘气球通知（`NIF_INFO`）。
@@ -955,7 +955,12 @@ mod win {
                 *pending = Some(tooltip);
             }
             unsafe {
-                PostMessageW(hwnd as Hwnd, WM_TRAY_TOOLTIP, 0, 0);
+                let _ = PostMessageW(
+                    Some(HWND(hwnd as *mut c_void)),
+                    WM_TRAY_TOOLTIP,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
             }
         }
 
@@ -977,7 +982,12 @@ mod win {
                 guard.shutdown_requested = true;
                 if let Some(hwnd) = guard.hwnd.take() {
                     unsafe {
-                        PostMessageW(hwnd as Hwnd, WM_CLOSE, 0, 0);
+                        let _ = PostMessageW(
+                            Some(HWND(hwnd as *mut c_void)),
+                            WM_CLOSE,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
                     }
                 }
             }
@@ -993,6 +1003,11 @@ mod win {
         fn drop(&mut self) {
             self.shutdown();
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn notify_icon_data_size() -> usize {
+        core::mem::size_of::<NOTIFYICONDATAW>()
     }
 
     #[cfg(test)]
@@ -1014,11 +1029,28 @@ mod win {
             assert_eq!(request_tray_shutdown(&slot), Some(42));
             assert_eq!(request_tray_shutdown(&slot), None);
         }
-    }
 
-    #[cfg(test)]
-    pub(crate) fn notify_icon_data_size() -> usize {
-        core::mem::size_of::<NotifyIconDataW>()
+        #[test]
+        fn enqueue_command_triggers_wakeup_subscribers() {
+            let (tx, rx) = mpsc::channel();
+            let wakeup = TrayWakeupHub::default();
+            let mut sub = wakeup.subscribe();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_cl = Arc::clone(&hits);
+            wakeup.set_notifier(Some(Arc::new(move || {
+                hits_cl.fetch_add(1, Ordering::Relaxed);
+            })));
+
+            enqueue_command(&tx, &wakeup, TrayCommand::SyncAll);
+            assert_eq!(rx.try_recv().unwrap(), TrayCommand::SyncAll);
+            assert_eq!(hits.load(Ordering::Relaxed), 1);
+            assert!(sub.try_recv().is_ok());
+
+            // 丢弃订阅端后再次触发不会 panic 且会自动清理失效通道。
+            drop(sub);
+            wakeup.notify();
+            assert_eq!(hits.load(Ordering::Relaxed), 2);
+        }
     }
 }
 
@@ -1030,11 +1062,25 @@ mod stub {
         0
     }
 
-    pub(crate) struct TrayHandle;
+    pub(crate) struct TrayHandle {
+        wakeup: TrayWakeupHub,
+    }
 
     impl TrayHandle {
         pub(crate) fn start(_icon_png: &'static [u8]) -> Option<Self> {
             None
+        }
+        #[allow(dead_code)]
+        pub(crate) fn subscribe_wakeup(&self) -> futures::channel::mpsc::Receiver<()> {
+            self.wakeup.subscribe()
+        }
+        #[allow(dead_code)]
+        pub(crate) fn set_wakeup_notifier(&self, notifier: Option<WakeupCallback>) {
+            self.wakeup.set_notifier(notifier);
+        }
+        #[allow(dead_code)]
+        pub(crate) fn notify_wakeup(&self) {
+            self.wakeup.notify();
         }
         pub(crate) fn set_main_hwnd(&self, _hwnd: usize) {}
         pub(crate) fn hide_main_window(&self) -> bool {

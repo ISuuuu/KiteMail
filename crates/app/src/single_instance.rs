@@ -2,8 +2,6 @@
 //!
 //! 启动时先抢占一个命名互斥量；若已有实例在运行，就通过 Win32 找到它的主窗口
 //! （关闭到托盘、窗口处于隐藏状态时同样能找回）还原到前台，然后由 `main` 直接退出。
-//!
-//! 与 `tray.rs` 一样直接调用 Win32 FFI，不额外引入 `windows` crate 特性。
 
 /// 命名互斥量名。`Local\` 前缀表示按登录会话隔离：同一台机器上不同用户可以各自运行一份。
 const MUTEX_NAME: &str = "Local\\KiteMail_SingleInstance_Mutex";
@@ -15,52 +13,46 @@ const MAIN_WINDOW_TITLE: &str = "KiteMail";
 mod win {
     use core::ffi::c_void;
 
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, FALSE, HANDLE, HWND, LPARAM, TRUE,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+        SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+    };
+
     use super::{MAIN_WINDOW_TITLE, MUTEX_NAME};
 
-    type Handle = *mut c_void;
-    type Hwnd = *mut c_void;
-
-    const ERROR_ALREADY_EXISTS: u32 = 183;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-    const SW_SHOW: i32 = 5;
-    const SW_RESTORE: i32 = 9;
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn CreateMutexW(attrs: *const c_void, initial_owner: i32, name: *const u16) -> Handle;
-        fn CloseHandle(handle: Handle) -> i32;
-        fn GetLastError() -> u32;
-        fn GetModuleFileNameW(module: Handle, buf: *mut u16, size: u32) -> u32;
-        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
+        // 需要 windows feature: Win32_System_Threading
+        fn CreateMutexW(attrs: *const c_void, initial_owner: i32, name: *const u16) -> *mut c_void;
+        // 需要 windows feature: Win32_System_LibraryLoader
+        fn GetModuleFileNameW(module: *mut c_void, buf: *mut u16, size: u32) -> u32;
+        // 需要 windows feature: Win32_System_Threading
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        // 需要 windows feature: Win32_System_Threading
         fn QueryFullProcessImageNameW(
-            process: Handle,
+            process: *mut c_void,
             flags: u32,
             buf: *mut u16,
             size: *mut u32,
         ) -> i32;
     }
 
-    #[link(name = "user32")]
-    extern "system" {
-        fn EnumWindows(callback: extern "system" fn(Hwnd, isize) -> i32, lparam: isize) -> i32;
-        fn GetWindowThreadProcessId(hwnd: Hwnd, pid: *mut u32) -> u32;
-        fn GetWindowTextW(hwnd: Hwnd, buf: *mut u16, max_count: i32) -> i32;
-        fn IsIconic(hwnd: Hwnd) -> i32;
-        fn IsWindowVisible(hwnd: Hwnd) -> i32;
-        fn SetForegroundWindow(hwnd: Hwnd) -> i32;
-        fn ShowWindow(hwnd: Hwnd, cmd_show: i32) -> i32;
-    }
-
     /// 命名互斥量守卫；进程退出（或守卫被丢弃）时释放句柄。
     pub(crate) struct SingleInstanceGuard {
-        handle: Handle,
+        handle: HANDLE,
     }
 
     impl Drop for SingleInstanceGuard {
         fn drop(&mut self) {
-            if !self.handle.is_null() {
+            if !self.handle.is_invalid() {
                 unsafe {
-                    CloseHandle(self.handle);
+                    let _ = CloseHandle(self.handle);
                 }
             }
         }
@@ -105,15 +97,15 @@ mod win {
     fn acquire_named(name: &str) -> Option<SingleInstanceGuard> {
         let wide = to_wide_null(name);
         unsafe {
-            let handle = CreateMutexW(core::ptr::null(), 1, wide.as_ptr());
-            if handle.is_null() {
+            let handle = HANDLE(CreateMutexW(core::ptr::null(), 1, wide.as_ptr()));
+            if handle.is_invalid() {
                 return Some(SingleInstanceGuard {
-                    handle: core::ptr::null_mut(),
+                    handle: HANDLE::default(),
                 });
             }
             // 必须紧接 CreateMutexW 读取：GetLastError 是每线程的状态。
             if GetLastError() == ERROR_ALREADY_EXISTS {
-                CloseHandle(handle);
+                let _ = CloseHandle(handle);
                 return None;
             }
             Some(SingleInstanceGuard { handle })
@@ -125,60 +117,60 @@ mod win {
         let self_name = current_image_file_name();
         let mut found = FoundWindows {
             self_name: &self_name,
-            main: 0,
-            fallback: 0,
+            main: HWND::default(),
+            fallback: HWND::default(),
         };
-        EnumWindows(enum_window, (&mut found as *mut FoundWindows) as isize);
-        let hwnd = if found.main != 0 {
+        let _ = EnumWindows(
+            Some(enum_window),
+            LPARAM((&mut found as *mut FoundWindows) as isize),
+        );
+        let hwnd = if !found.main.is_invalid() {
             found.main
         } else {
             found.fallback
         };
-        if hwnd == 0 {
+        if hwnd.is_invalid() {
             return;
         }
-        let hwnd = hwnd as Hwnd;
-        ShowWindow(hwnd, SW_SHOW);
-        if IsIconic(hwnd) != 0 {
-            ShowWindow(hwnd, SW_RESTORE);
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
         }
-        SetForegroundWindow(hwnd);
+        let _ = SetForegroundWindow(hwnd);
     }
 
     /// `EnumWindows` 回调里累积的查找结果。
     struct FoundWindows<'a> {
         self_name: &'a str,
-        /// 标题正好是 `Hylki` 的主窗口。
-        main: usize,
+        /// 标题正好是 `KiteMail` 的主窗口。
+        main: HWND,
         /// 兜底：已有实例的任意可见窗口。
-        fallback: usize,
+        fallback: HWND,
     }
 
-    extern "system" fn enum_window(hwnd: Hwnd, lparam: isize) -> i32 {
-        unsafe {
-            let found = &mut *(lparam as *mut FoundWindows);
-            if hwnd.is_null() {
-                return 1;
-            }
-            let mut pid = 0u32;
-            GetWindowThreadProcessId(hwnd, &mut pid);
-            // 只认别的进程：本进程此时还没有任何窗口。
-            if pid == 0 || pid == std::process::id() {
-                return 1;
-            }
-            // 同名可执行文件才算已有实例，避免误命中其它程序的同名窗口。
-            if !process_matches(pid, found.self_name) {
-                return 1;
-            }
-            if found.main == 0 && window_title(hwnd) == MAIN_WINDOW_TITLE {
-                found.main = hwnd as usize;
-                return 0;
-            }
-            if found.fallback == 0 && IsWindowVisible(hwnd) != 0 {
-                found.fallback = hwnd as usize;
-            }
-            1
+    unsafe extern "system" fn enum_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let found = &mut *(lparam.0 as *mut FoundWindows);
+        if hwnd.is_invalid() {
+            return TRUE;
         }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        // 只认别的进程：本进程此时还没有任何窗口。
+        if pid == 0 || pid == std::process::id() {
+            return TRUE;
+        }
+        // 同名可执行文件才算已有实例，避免误命中其它程序的同名窗口。
+        if !process_matches(pid, found.self_name) {
+            return TRUE;
+        }
+        if found.main.is_invalid() && window_title(hwnd) == MAIN_WINDOW_TITLE {
+            found.main = hwnd;
+            return FALSE;
+        }
+        if found.fallback.is_invalid() && IsWindowVisible(hwnd).as_bool() {
+            found.fallback = hwnd;
+        }
+        TRUE
     }
 
     /// 该进程的可执行文件名是否与当前进程一致。
@@ -193,7 +185,7 @@ mod win {
         let mut buf = [0u16; 1024];
         let mut len = buf.len() as u32;
         let ok = QueryFullProcessImageNameW(process, 0, buf.as_mut_ptr(), &mut len);
-        CloseHandle(process);
+        let _ = CloseHandle(HANDLE(process));
         if ok == 0 || len == 0 {
             return false;
         }
@@ -215,9 +207,9 @@ mod win {
         path.rsplit(['\\', '/']).next().unwrap_or(path)
     }
 
-    unsafe fn window_title(hwnd: Hwnd) -> String {
+    unsafe fn window_title(hwnd: HWND) -> String {
         let mut buf = [0u16; 256];
-        let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        let len = GetWindowTextW(hwnd, &mut buf);
         if len <= 0 {
             return String::new();
         }

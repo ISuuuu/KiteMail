@@ -106,6 +106,312 @@ impl SlotLocks {
     }
 }
 
+/// 交互式连续/批量 IMAP 写操作在空闲此时间后自动登出并释放底层连接。
+const SHORT_LIVED_IMAP_IDLE_TTL: Duration = Duration::from_secs(15);
+
+/// 确定性批次（过滤规则扫描、屏蔽名单清扫、同步后联动）内的惰性可复用 IMAP 会话。
+///
+/// 未触发任何需要远端 IMAP 写入的操作时不会建立连接；一旦触发写入，则在批次内
+/// 复用同一 TCP+TLS+LOGIN 连接与已选邮箱，账号或凭据变化时自动登出旧会话并重建，
+/// 批次结束时由调用方显式 [`BatchImapSession::close`] 释放。
+struct BatchImapSession {
+    session: Option<imap_client::ReusableImapSession>,
+}
+
+impl BatchImapSession {
+    fn new() -> Self {
+        Self { session: None }
+    }
+
+    async fn get_or_init(
+        &mut self,
+        account: &AccountConfig,
+        password: &str,
+    ) -> &mut imap_client::ReusableImapSession {
+        let need_replace = match self.session.as_ref() {
+            Some(existing) => !existing.matches_credentials(account, password),
+            None => true,
+        };
+        if need_replace {
+            if let Some(old) = self.session.take() {
+                old.close().await;
+            }
+            self.session = Some(imap_client::ReusableImapSession::new(
+                account.clone(),
+                password.to_string(),
+            ));
+        }
+        self.session
+            .as_mut()
+            .expect("batch IMAP session initialized")
+    }
+
+    async fn close(mut self) {
+        if let Some(session) = self.session.take() {
+            session.close().await;
+        }
+    }
+}
+
+struct PooledImapEntry {
+    session: imap_client::ReusableImapSession,
+    generation: u64,
+}
+
+type PooledImapSlots =
+    Arc<std::sync::Mutex<HashMap<u32, Arc<tokio::sync::Mutex<Option<PooledImapEntry>>>>>>;
+
+/// 交互式高频操作（批量标记已读/星标、批量移动/归档/删除）的短生命周期每账号会话池。
+///
+/// 每账号最多持有一条 [`imap_client::ReusableImapSession`]，并通过账号级异步互斥锁
+/// 串行复用，避免前端连续下发多封操作时并发新建大量 TCP+TLS+LOGIN 触发服务商限流；
+/// 空闲满 `idle_ttl` 后自动触发 `LOGOUT` 回收连接。
+#[derive(Clone)]
+struct ShortLivedImapPool {
+    idle_ttl: Duration,
+    slots: PooledImapSlots,
+    next_gen: Arc<std::sync::atomic::AtomicU64>,
+    tasks: TaskRegistry,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+}
+
+impl ShortLivedImapPool {
+    fn new(
+        idle_ttl: Duration,
+        tasks: TaskRegistry,
+        shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    ) -> Self {
+        Self {
+            idle_ttl,
+            slots: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            next_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            tasks,
+            shutdown_rx,
+        }
+    }
+
+    fn slot_for(&self, account_id: u32) -> Arc<tokio::sync::Mutex<Option<PooledImapEntry>>> {
+        let mut map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(account_id)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None)))
+            .clone()
+    }
+
+    async fn lease(&self, account: &AccountConfig, password: &str) -> ImapPoolLease {
+        let slot = self.slot_for(account.id);
+        let mut guard = slot.clone().lock_owned().await;
+        let stale = match guard.as_ref() {
+            Some(entry) if !entry.session.matches_credentials(account, password) => guard.take(),
+            _ => None,
+        };
+        if let Some(old) = stale {
+            let _ = tokio::time::timeout(Duration::from_secs(2), old.session.close()).await;
+        }
+        if guard.is_none() {
+            let gen = self
+                .next_gen
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                + 1;
+            *guard = Some(PooledImapEntry {
+                session: imap_client::ReusableImapSession::new(
+                    account.clone(),
+                    password.to_string(),
+                ),
+                generation: gen,
+            });
+        }
+        ImapPoolLease {
+            pool: self.clone(),
+            slot,
+            guard: Some(guard),
+        }
+    }
+
+    fn schedule_idle_evict(
+        &self,
+        slot: Arc<tokio::sync::Mutex<Option<PooledImapEntry>>>,
+        expected_gen: u64,
+    ) {
+        let idle_ttl = self.idle_ttl;
+        let mut shutdown_rx = self.shutdown_rx.clone();
+        self.tasks.spawn(async move {
+            tokio::select! {
+                _ = tokio::time::sleep(idle_ttl) => {}
+                _ = shutdown_rx.changed() => {}
+            }
+            let stale = {
+                let mut guard = slot.lock().await;
+                match guard.as_ref() {
+                    Some(entry) if entry.generation == expected_gen => guard.take(),
+                    _ => None,
+                }
+            };
+            if let Some(entry) = stale {
+                let _ = tokio::time::timeout(Duration::from_secs(2), entry.session.close()).await;
+            }
+        });
+    }
+
+    async fn evict_account(&self, account_id: u32) {
+        let slot = {
+            let map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(&account_id).cloned()
+        };
+        if let Some(slot) = slot {
+            let entry = slot.lock().await.take();
+            if let Some(entry) = entry {
+                let _ = tokio::time::timeout(Duration::from_secs(2), entry.session.close()).await;
+            }
+        }
+    }
+
+    async fn close_all(&self) {
+        let slots: Vec<Arc<tokio::sync::Mutex<Option<PooledImapEntry>>>> = {
+            let mut map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            map.drain().map(|(_, slot)| slot).collect()
+        };
+        for slot in slots {
+            let entry = slot.lock().await.take();
+            if let Some(entry) = entry {
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(500), entry.session.close()).await;
+            }
+        }
+    }
+}
+
+struct ImapPoolLease {
+    pool: ShortLivedImapPool,
+    slot: Arc<tokio::sync::Mutex<Option<PooledImapEntry>>>,
+    guard: Option<tokio::sync::OwnedMutexGuard<Option<PooledImapEntry>>>,
+}
+
+impl ImapPoolLease {
+    fn session_mut(&mut self) -> &mut imap_client::ReusableImapSession {
+        &mut self
+            .guard
+            .as_mut()
+            .expect("pool guard active")
+            .as_mut()
+            .expect("pooled session initialized")
+            .session
+    }
+}
+
+impl Drop for ImapPoolLease {
+    fn drop(&mut self) {
+        let Some(mut guard) = self.guard.take() else {
+            return;
+        };
+        let keep_gen = match guard.as_mut() {
+            Some(entry) if entry.session.is_connected() => {
+                let g = self
+                    .pool
+                    .next_gen
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                    + 1;
+                entry.generation = g;
+                Some(g)
+            }
+            _ => {
+                guard.take();
+                None
+            }
+        };
+        drop(guard);
+        if let Some(expected_gen) = keep_gen {
+            self.pool
+                .schedule_idle_evict(Arc::clone(&self.slot), expected_gen);
+        }
+    }
+}
+
+enum ImapSessionTarget<'a> {
+    Batch(&'a mut BatchImapSession),
+    Pool(&'a ShortLivedImapPool),
+}
+
+impl ImapSessionTarget<'_> {
+    #[allow(clippy::too_many_arguments)]
+    async fn set_flag(
+        &mut self,
+        account: &AccountConfig,
+        password: &str,
+        folder_path: &str,
+        uid: u32,
+        flag: &str,
+        add: bool,
+        expected_uid_validity: Option<u32>,
+    ) -> Result<(), String> {
+        match self {
+            Self::Batch(batch) => {
+                let session = batch.get_or_init(account, password).await;
+                session
+                    .set_flag(folder_path, uid, flag, add, expected_uid_validity)
+                    .await
+            }
+            Self::Pool(pool) => {
+                let mut lease = pool.lease(account, password).await;
+                lease
+                    .session_mut()
+                    .set_flag(folder_path, uid, flag, add, expected_uid_validity)
+                    .await
+            }
+        }
+    }
+
+    async fn move_message(
+        &mut self,
+        account: &AccountConfig,
+        password: &str,
+        src_folder: &str,
+        uid: u32,
+        dest_folder: &str,
+        expected_uid_validity: Option<u32>,
+    ) -> Result<(), String> {
+        match self {
+            Self::Batch(batch) => {
+                let session = batch.get_or_init(account, password).await;
+                session
+                    .move_message(src_folder, uid, dest_folder, expected_uid_validity)
+                    .await
+            }
+            Self::Pool(pool) => {
+                let mut lease = pool.lease(account, password).await;
+                lease
+                    .session_mut()
+                    .move_message(src_folder, uid, dest_folder, expected_uid_validity)
+                    .await
+            }
+        }
+    }
+
+    async fn delete_message(
+        &mut self,
+        account: &AccountConfig,
+        password: &str,
+        folder_path: &str,
+        uid: u32,
+        expected_uid_validity: Option<u32>,
+    ) -> Result<(), String> {
+        match self {
+            Self::Batch(batch) => {
+                let session = batch.get_or_init(account, password).await;
+                session
+                    .delete_message(folder_path, uid, expected_uid_validity)
+                    .await
+            }
+            Self::Pool(pool) => {
+                let mut lease = pool.lease(account, password).await;
+                lease
+                    .session_mut()
+                    .delete_message(folder_path, uid, expected_uid_validity)
+                    .await
+            }
+        }
+    }
+}
+
 /// Thread-safe handle to a lazily opened `CacheStore`.
 ///
 /// Every `rusqlite` operation runs inside `tokio::task::spawn_blocking`, ensuring the
@@ -728,6 +1034,7 @@ impl EventSender {
         Self { tx, on_event: None }
     }
 
+    #[allow(clippy::result_large_err)]
     pub(crate) fn send(
         &self,
         evt: WorkerEvent,
@@ -929,6 +1236,7 @@ struct WorkerContext {
     data_dir: PathBuf,
     main_cache: CacheHandle,
     tokens: SharedTokenCache,
+    imap_sessions: ShortLivedImapPool,
     in_flight_bodies: Arc<std::sync::Mutex<HashSet<u32>>>,
     account_slots: SlotLocks,
     outbox_slots: SlotLocks,
@@ -996,6 +1304,11 @@ async fn worker_loop(
         internal_shutdown_rx.clone(),
         evt_tx.clone(),
     );
+    let imap_sessions = ShortLivedImapPool::new(
+        SHORT_LIVED_IMAP_IDLE_TTL,
+        tasks.clone(),
+        internal_shutdown_rx.clone(),
+    );
 
     if let Some(prefs) = initial_prefs {
         if prefs.keep_downloads_days > 0 {
@@ -1014,6 +1327,7 @@ async fn worker_loop(
         data_dir: data_dir.clone(),
         main_cache: main_cache.clone(),
         tokens: tokens.clone(),
+        imap_sessions: imap_sessions.clone(),
         in_flight_bodies,
         account_slots: account_slots.clone(),
         outbox_slots: outbox_slots.clone(),
@@ -1088,7 +1402,7 @@ async fn worker_loop(
         tokio::pin!(timer);
 
         enum LoopWake {
-            External(Option<MailRequest>),
+            External(Option<Box<MailRequest>>),
             Internal(Option<InternalCmd>),
             Timer,
             Shutdown,
@@ -1103,7 +1417,7 @@ async fn worker_loop(
                     continue;
                 }
             }
-            req = req_rx.recv() => LoopWake::External(req),
+            req = req_rx.recv() => LoopWake::External(req.map(Box::new)),
             cmd = internal_rx.recv() => LoopWake::Internal(cmd),
             _ = &mut timer => LoopWake::Timer,
         };
@@ -1155,6 +1469,7 @@ async fn worker_loop(
             },
             LoopWake::Internal(None) => {}
             LoopWake::External(Some(req)) => {
+                let req = *req;
                 if matches!(req, MailRequest::PrepareQuit) {
                     let (fence_tx, fence_rx) = tokio::sync::oneshot::channel();
                     if local_write_tx
@@ -1169,6 +1484,7 @@ async fn worker_loop(
                         handle.abort();
                     }
                     tasks.abort_all();
+                    imap_sessions.close_all().await;
                     background.checkpoint_and_close_cache(true, true).await;
                     main_cache.checkpoint_and_close(true, true).await;
                     let _ = evt_tx.send(WorkerEvent::QuitPrepared { result: Ok(()) });
@@ -1213,6 +1529,7 @@ async fn worker_loop(
     }
     tasks.abort_all();
     local_write_handle.abort();
+    imap_sessions.close_all().await;
     background.checkpoint_and_close_cache(true, true).await;
     main_cache.checkpoint_and_close(true, true).await;
 }
@@ -1300,6 +1617,7 @@ async fn handle_change_mail_data_dir(
         handle.abort();
     }
     ctx.tasks.abort_all();
+    ctx.imap_sessions.close_all().await;
     let _bg_permit = ctx.background.drain_and_close_cache().await;
     ctx.main_cache.checkpoint_and_close(true, true).await;
 
@@ -1871,7 +2189,7 @@ impl BackgroundJob {
 
     async fn run(
         self,
-        data_dir: &PathBuf,
+        data_dir: &Path,
         tokens: &SharedTokenCache,
         backfill: Arc<tokio::sync::Mutex<BackfillIndexState>>,
         bg_cache: &CacheHandle,
@@ -3002,6 +3320,7 @@ fn dispatch_request(ctx: &WorkerContext, req: MailRequest) {
                     message_id,
                     MoveTarget::Archive,
                     Some(&ctx.background),
+                    Some(ImapSessionTarget::Pool(&ctx.imap_sessions)),
                     &ctx.evt_tx,
                 )
                 .await;
@@ -3021,6 +3340,7 @@ fn dispatch_request(ctx: &WorkerContext, req: MailRequest) {
                     message_id,
                     MoveTarget::Trash,
                     Some(&ctx.background),
+                    Some(ImapSessionTarget::Pool(&ctx.imap_sessions)),
                     &ctx.evt_tx,
                 )
                 .await;
@@ -3041,6 +3361,7 @@ fn dispatch_request(ctx: &WorkerContext, req: MailRequest) {
                     message_id,
                     MoveTarget::Folder(target_folder_path),
                     Some(&ctx.background),
+                    Some(ImapSessionTarget::Pool(&ctx.imap_sessions)),
                     &ctx.evt_tx,
                 )
                 .await;
@@ -3060,6 +3381,7 @@ fn dispatch_request(ctx: &WorkerContext, req: MailRequest) {
                     message_id,
                     MoveTarget::Spam,
                     Some(&ctx.background),
+                    Some(ImapSessionTarget::Pool(&ctx.imap_sessions)),
                     &ctx.evt_tx,
                 )
                 .await;
@@ -3905,6 +4227,7 @@ async fn handle_local_write_cmd(ctx: &WorkerContext, cmd: LocalWriteCmd) {
                     };
                     let data_dir_cl = ctx.data_dir.clone();
                     let tokens_cl = ctx.tokens.clone();
+                    let imap_sessions_cl = ctx.imap_sessions.clone();
                     let evt_tx_cl = ctx.evt_tx.clone();
                     ctx.tasks.spawn(async move {
                         if let Err(e) = push_message_flag_to_server(
@@ -3917,6 +4240,7 @@ async fn handle_local_write_cmd(ctx: &WorkerContext, cmd: LocalWriteCmd) {
                             MessageFlagKind::Seen,
                             seen,
                             uid_validity,
+                            Some(ImapSessionTarget::Pool(&imap_sessions_cl)),
                         )
                         .await
                         {
@@ -3969,6 +4293,7 @@ async fn handle_local_write_cmd(ctx: &WorkerContext, cmd: LocalWriteCmd) {
                     };
                     let data_dir_cl = ctx.data_dir.clone();
                     let tokens_cl = ctx.tokens.clone();
+                    let imap_sessions_cl = ctx.imap_sessions.clone();
                     let evt_tx_cl = ctx.evt_tx.clone();
                     ctx.tasks.spawn(async move {
                         if let Err(e) = push_message_flag_to_server(
@@ -3981,6 +4306,7 @@ async fn handle_local_write_cmd(ctx: &WorkerContext, cmd: LocalWriteCmd) {
                             MessageFlagKind::Flagged,
                             flagged,
                             uid_validity,
+                            Some(ImapSessionTarget::Pool(&imap_sessions_cl)),
                         )
                         .await
                         {
@@ -4431,6 +4757,7 @@ async fn handle_save_and_sync_account(
 
     let account_id = saved_cfg.id;
     let account_enabled = saved_cfg.enabled;
+    ctx.imap_sessions.evict_account(account_id).await;
     let _ = ctx
         .internal_tx
         .try_send(InternalCmd::RefreshWatcher(Box::new(saved_cfg.clone())));
@@ -4731,6 +5058,7 @@ async fn handle_delete_account(ctx: &WorkerContext, account_id: u32) {
         .internal_tx
         .try_send(InternalCmd::StopWatcher { account_id });
     ctx.tokens.remove(account_id).await;
+    ctx.imap_sessions.evict_account(account_id).await;
     let dir = ctx.data_dir.clone();
     let _ = tokio::task::spawn_blocking(move || {
         let deleted_email = config::load_accounts_in(&dir)
@@ -5794,6 +6122,9 @@ async fn handle_set_account_enabled(ctx: &WorkerContext, account_id: u32, enable
 
     match toggle_res {
         Ok((Some(updated), accounts)) => {
+            if !enabled {
+                ctx.imap_sessions.evict_account(account_id).await;
+            }
             let _ = ctx
                 .internal_tx
                 .try_send(InternalCmd::RefreshWatcher(Box::new(updated)));
@@ -6161,10 +6492,11 @@ async fn handle_run_filter_rules(ctx: &WorkerContext, folder_ids: Vec<u32>) {
         });
         return;
     }
+    let mut batch_session = BatchImapSession::new();
     for (account, folder_id, folder_path) in targets {
         let slot = ctx.account_slots.for_key(account.id);
         let _guard = slot.lock().await;
-        run_filter_rules_in_folder(
+        run_filter_rules_in_folder_with_session(
             &ctx.data_dir,
             &ctx.main_cache,
             &ctx.tokens,
@@ -6173,10 +6505,12 @@ async fn handle_run_filter_rules(ctx: &WorkerContext, folder_ids: Vec<u32>) {
             &folder_path,
             false,
             &mut report,
+            &mut batch_session,
             &ctx.evt_tx,
         )
         .await;
     }
+    batch_session.close().await;
     let _ = ctx.evt_tx.send(WorkerEvent::FilterRulesFinished {
         account_id: None,
         report,
@@ -6273,6 +6607,33 @@ async fn sweep_blocked_senders_in_folder(
     folder_path: &str,
     evt_tx: &EventSender,
 ) -> BlockedSweepOutcome {
+    let mut batch_session = BatchImapSession::new();
+    let outcome = sweep_blocked_senders_in_folder_with_session(
+        data_dir,
+        cache,
+        tokens,
+        account,
+        folder_id,
+        folder_path,
+        &mut batch_session,
+        evt_tx,
+    )
+    .await;
+    batch_session.close().await;
+    outcome
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sweep_blocked_senders_in_folder_with_session(
+    data_dir: &Path,
+    cache: &CacheHandle,
+    tokens: &SharedTokenCache,
+    account: &AccountConfig,
+    folder_id: u32,
+    folder_path: &str,
+    batch_session: &mut BatchImapSession,
+    evt_tx: &EventSender,
+) -> BlockedSweepOutcome {
     let mut outcome = BlockedSweepOutcome::default();
     let Ok(prefs) = load_preferences_async(data_dir).await else {
         return outcome;
@@ -6339,16 +6700,16 @@ async fn sweep_blocked_senders_in_folder(
                     outcome.matched
                 ),
             });
-            let data_dir_buf = data_dir.to_path_buf();
             for message_id in message_ids {
                 move_message_inner(
-                    &data_dir_buf,
+                    data_dir,
                     cache,
                     tokens,
                     account.id,
                     message_id,
                     MoveTarget::Folder(trash_path.clone()),
                     None,
+                    Some(ImapSessionTarget::Batch(batch_session)),
                     evt_tx,
                 )
                 .await;
@@ -6395,7 +6756,7 @@ enum MessageFlagKind {
 /// 以便按真实结果统计成功与失败。
 #[allow(clippy::too_many_arguments)]
 async fn push_message_flag_to_server(
-    data_dir: &PathBuf,
+    data_dir: &Path,
     tokens: &SharedTokenCache,
     account: &AccountConfig,
     remote_id: Option<String>,
@@ -6404,6 +6765,7 @@ async fn push_message_flag_to_server(
     kind: MessageFlagKind,
     value: bool,
     expected_uid_validity: Option<u32>,
+    imap_target: Option<ImapSessionTarget<'_>>,
 ) -> Result<(), String> {
     match account.auth_backend {
         AuthBackend::MicrosoftGraphOAuth2 => {
@@ -6424,16 +6786,33 @@ async fn push_message_flag_to_server(
                 MessageFlagKind::Seen => "\\Seen",
                 MessageFlagKind::Flagged => "\\Flagged",
             };
-            imap_client::set_flag(
-                account,
-                &sec.imap_password,
-                folder_path,
-                uid,
-                keyword,
-                value,
-                expected_uid_validity,
-            )
-            .await
+            match imap_target {
+                Some(mut target) => {
+                    target
+                        .set_flag(
+                            account,
+                            &sec.imap_password,
+                            folder_path,
+                            uid,
+                            keyword,
+                            value,
+                            expected_uid_validity,
+                        )
+                        .await
+                }
+                None => {
+                    imap_client::set_flag(
+                        account,
+                        &sec.imap_password,
+                        folder_path,
+                        uid,
+                        keyword,
+                        value,
+                        expected_uid_validity,
+                    )
+                    .await
+                }
+            }
         }
     }
 }
@@ -6442,6 +6821,7 @@ async fn push_message_flag_to_server(
 ///
 /// 与请求路径「先改本地、再后台推送」不同：规则执行需要真实结果，服务端拒绝
 /// 时不能把邮件当作已处理，因此顺序反过来。
+#[allow(clippy::too_many_arguments)]
 async fn apply_filter_flag(
     data_dir: &Path,
     cache: &CacheHandle,
@@ -6450,6 +6830,7 @@ async fn apply_filter_flag(
     row: &crate::cache::FilterCandidateRow,
     kind: MessageFlagKind,
     value: bool,
+    batch_session: &mut BatchImapSession,
 ) -> Result<(), String> {
     let is_graph = account.auth_backend == AuthBackend::MicrosoftGraphOAuth2;
     let msg_id = row.message_id;
@@ -6465,7 +6846,7 @@ async fn apply_filter_flag(
         })
         .await?;
     push_message_flag_to_server(
-        &data_dir.to_path_buf(),
+        data_dir,
         tokens,
         account,
         remote_id,
@@ -6474,6 +6855,7 @@ async fn apply_filter_flag(
         kind,
         value,
         expected_uid_validity,
+        Some(ImapSessionTarget::Batch(batch_session)),
     )
     .await?;
     cache
@@ -6631,29 +7013,11 @@ async fn start_filter_forward(
     let outbox_id = match prep {
         FilterForwardPrep::AlreadyDone => return Ok(()),
         FilterForwardPrep::ReuseExisting(id) => {
-            retry_outbox_item(
-                &data_dir.to_path_buf(),
-                cache,
-                tokens,
-                account_id,
-                id,
-                None,
-                evt_tx,
-            )
-            .await;
+            retry_outbox_item(data_dir, cache, tokens, account_id, id, None, evt_tx).await;
             id
         }
         FilterForwardPrep::NewEnqueued(id) => {
-            send_outbox_item(
-                &data_dir.to_path_buf(),
-                cache,
-                tokens,
-                account_id,
-                id,
-                None,
-                evt_tx,
-            )
-            .await;
+            send_outbox_item(data_dir, cache, tokens, account_id, id, None, evt_tx).await;
             id
         }
     };
@@ -6668,6 +7032,7 @@ async fn start_filter_forward(
 /// 收件箱同步只把新到邮件与待重试项交给规划器（`only_new`），手动运行则扫描
 /// 文件夹内全部缓存邮件。正文条件只对已缓存的正文求值，缺正文的项进入待处理，
 /// 不为求值去拉取正文。
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn run_filter_rules_in_folder(
     data_dir: &Path,
@@ -6678,6 +7043,36 @@ async fn run_filter_rules_in_folder(
     folder_path: &str,
     only_new: bool,
     report: &mut FilterRunReport,
+    evt_tx: &EventSender,
+) {
+    let mut batch_session = BatchImapSession::new();
+    run_filter_rules_in_folder_with_session(
+        data_dir,
+        cache,
+        tokens,
+        account,
+        folder_id,
+        folder_path,
+        only_new,
+        report,
+        &mut batch_session,
+        evt_tx,
+    )
+    .await;
+    batch_session.close().await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_filter_rules_in_folder_with_session(
+    data_dir: &Path,
+    cache: &CacheHandle,
+    tokens: &SharedTokenCache,
+    account: &AccountConfig,
+    folder_id: u32,
+    folder_path: &str,
+    only_new: bool,
+    report: &mut FilterRunReport,
+    batch_session: &mut BatchImapSession,
     evt_tx: &EventSender,
 ) {
     use filter_plan::{
@@ -6758,9 +7153,10 @@ async fn run_filter_rules_in_folder(
             let folders = c.list_folders(account_id).unwrap_or_default();
             let mut forward_starts = c.filter_forward_starts();
             for (key, ts) in forward_rule_keys {
-                if !forward_starts.contains_key(&key) {
-                    let started = c.ensure_filter_forward_start(&key, ts);
-                    forward_starts.insert(key, started);
+                if let std::collections::hash_map::Entry::Vacant(entry) = forward_starts.entry(key)
+                {
+                    let started = c.ensure_filter_forward_start(entry.key(), ts);
+                    entry.insert(started);
                 }
             }
             let forward_taken = c.filter_forward_taken();
@@ -6917,6 +7313,7 @@ async fn run_filter_rules_in_folder(
                         row,
                         MessageFlagKind::Flagged,
                         true,
+                        batch_session,
                     )
                     .await
                     {
@@ -6939,6 +7336,7 @@ async fn run_filter_rules_in_folder(
                         row,
                         MessageFlagKind::Seen,
                         true,
+                        batch_session,
                     )
                     .await
                     {
@@ -6954,13 +7352,14 @@ async fn run_filter_rules_in_folder(
                 }
                 FilterStep::Move(dest) => {
                     move_message_inner(
-                        &data_dir.to_path_buf(),
+                        data_dir,
                         cache,
                         tokens,
                         account.id,
                         row.message_id,
                         MoveTarget::Folder(dest.clone()),
                         None,
+                        Some(ImapSessionTarget::Batch(batch_session)),
                         evt_tx,
                     )
                     .await;
@@ -7176,17 +7575,18 @@ fn reset_filter_state_on_uid_validity_change(
     cached_validity: u32,
     new_validity: u32,
 ) {
-    if cached_validity != 0 && new_validity != 0 && cached_validity != new_validity {
-        if cache
+    if cached_validity != 0
+        && new_validity != 0
+        && cached_validity != new_validity
+        && cache
             .filter_folder_state_opt(account_id, folder_id)
             .is_some()
-        {
-            cache.save_filter_folder_state(
-                account_id,
-                folder_id,
-                &crate::cache::FilterFolderState::default(),
-            );
-        }
+    {
+        cache.save_filter_folder_state(
+            account_id,
+            folder_id,
+            &crate::cache::FilterFolderState::default(),
+        );
     }
 }
 
@@ -7197,13 +7597,14 @@ fn reset_filter_state_on_uid_validity_change(
 /// event channel.
 #[allow(clippy::too_many_arguments)]
 async fn move_message_inner(
-    data_dir: &PathBuf,
+    data_dir: &Path,
     cache: &CacheHandle,
     tokens: &SharedTokenCache,
     account_id: u32,
     message_id: u32,
     target: MoveTarget,
     background: Option<&BackgroundTasks>,
+    imap_target: Option<ImapSessionTarget<'_>>,
     evt_tx: &EventSender,
 ) {
     let Some((detail, uid, _)) = cache
@@ -7336,32 +7737,59 @@ async fn move_message_inner(
                 Ok((expected_uid_validity, Some(dest))) => {
                     dest_for_undo = Some(dest.clone());
                     match load_account_secrets_async(data_dir, &account).await {
-                        Ok(sec) => {
-                            imap_client::move_message(
-                                &account,
-                                &sec.imap_password,
-                                &detail.folder_path,
-                                uid,
-                                &dest,
-                                expected_uid_validity,
-                            )
-                            .await
-                        }
+                        Ok(sec) => match imap_target {
+                            Some(mut target) => {
+                                target
+                                    .move_message(
+                                        &account,
+                                        &sec.imap_password,
+                                        &detail.folder_path,
+                                        uid,
+                                        &dest,
+                                        expected_uid_validity,
+                                    )
+                                    .await
+                            }
+                            None => {
+                                imap_client::move_message(
+                                    &account,
+                                    &sec.imap_password,
+                                    &detail.folder_path,
+                                    uid,
+                                    &dest,
+                                    expected_uid_validity,
+                                )
+                                .await
+                            }
+                        },
                         Err(e) => Err(e),
                     }
                 }
                 Ok((expected_uid_validity, None)) => {
                     match load_account_secrets_async(data_dir, &account).await {
-                        Ok(sec) => {
-                            imap_client::delete_message(
-                                &account,
-                                &sec.imap_password,
-                                &detail.folder_path,
-                                uid,
-                                expected_uid_validity,
-                            )
-                            .await
-                        }
+                        Ok(sec) => match imap_target {
+                            Some(mut target) => {
+                                target
+                                    .delete_message(
+                                        &account,
+                                        &sec.imap_password,
+                                        &detail.folder_path,
+                                        uid,
+                                        expected_uid_validity,
+                                    )
+                                    .await
+                            }
+                            None => {
+                                imap_client::delete_message(
+                                    &account,
+                                    &sec.imap_password,
+                                    &detail.folder_path,
+                                    uid,
+                                    expected_uid_validity,
+                                )
+                                .await
+                            }
+                        },
                         Err(e) => Err(e),
                     }
                 }
@@ -7381,7 +7809,7 @@ async fn move_message_inner(
                 })
                 .await
             {
-                if let (Some(bg), Some(ref dest)) = (background, dest_for_undo.as_ref()) {
+                if let (Some(bg), Some(dest)) = (background, dest_for_undo.as_deref()) {
                     let target_hint = match &target {
                         MoveTarget::Trash => Some(UnifiedView::Trash),
                         MoveTarget::Spam => Some(UnifiedView::Junk),
@@ -7449,7 +7877,7 @@ async fn ensure_graph_token(
 }
 
 async fn download_and_cache_pending_attachment(
-    data_dir: &PathBuf,
+    data_dir: &Path,
     tokens: &SharedTokenCache,
     cache: &CacheHandle,
     attachment_id: u32,
@@ -7853,7 +8281,7 @@ fn apply_auto_empty_removals(
 }
 
 async fn sync_account_inner(
-    data_dir: &PathBuf,
+    data_dir: &Path,
     cache: &CacheHandle,
     tokens: &SharedTokenCache,
     account_id: u32,
@@ -8327,20 +8755,22 @@ async fn sync_folder_inner(
             // 屏蔽发件人：同步成功的收件箱在推送列表与未读计数前先按名单把命中
             // 邮件移入废纸篓，移动结果（缓存已移除）决定随后的事件与新信通知。
             if is_inbox_folder(folder_path, &folder_name) {
-                sweep_blocked_senders_in_folder(
+                let mut batch_session = BatchImapSession::new();
+                sweep_blocked_senders_in_folder_with_session(
                     data_dir,
                     cache,
                     tokens,
                     account,
                     folder_id,
                     folder_path,
+                    &mut batch_session,
                     evt_tx,
                 )
                 .await;
                 // 过滤规则排在屏蔽名单之后：已被移入废纸篓的邮件不再参与规则，
                 // 只把新到邮件与待重试项交给规划器。
                 let mut report = FilterRunReport::default();
-                run_filter_rules_in_folder(
+                run_filter_rules_in_folder_with_session(
                     data_dir,
                     cache,
                     tokens,
@@ -8349,9 +8779,11 @@ async fn sync_folder_inner(
                     folder_path,
                     true,
                     &mut report,
+                    &mut batch_session,
                     evt_tx,
                 )
                 .await;
+                batch_session.close().await;
                 if report.has_news() {
                     let _ = evt_tx.send(WorkerEvent::FilterRulesFinished {
                         account_id: Some(account.id),
@@ -8414,7 +8846,7 @@ struct FolderBatchError {
 /// `Ok(Some((条数, 是否仍有更早)))` = 批次已提交；`Err` = 失败且游标未推进。
 #[allow(clippy::too_many_arguments)]
 async fn fetch_older_batch_for_folder(
-    data_dir: &PathBuf,
+    data_dir: &Path,
     cache: &CacheHandle,
     tokens: &SharedTokenCache,
     fid: u32,
@@ -8604,7 +9036,7 @@ async fn fetch_older_batch_for_folder(
 /// Fetch the next older batch (up to `limit`, default 100) from the remote server for `folder_id`
 /// (`0` = all unified-scope inbox folders that still have older remote messages).
 async fn load_older_messages_inner(
-    data_dir: &PathBuf,
+    data_dir: &Path,
     cache: &CacheHandle,
     tokens: &SharedTokenCache,
     folder_id: u32,
@@ -8766,7 +9198,7 @@ fn window_stops_older_paging(
 /// `BackfillHistoryBatchDone`，由 app 端决定是否续排下一批。失败时游标保留，
 /// 连续失败 3 次放弃该文件夹本次会话并日志说明（不打扰界面）。
 async fn backfill_history_batch_inner(
-    data_dir: &PathBuf,
+    data_dir: &Path,
     cache: &CacheHandle,
     tokens: &SharedTokenCache,
     state: &mut BackfillIndexState,
@@ -8915,71 +9347,38 @@ async fn backfill_history_batch_inner(
         let trusted_receivers = crate::verify::trusted_receiver_domains(
             &crate::verify::account_receiver_domains(account),
         );
-        let results: Vec<(u32, Result<(String, Option<FetchedMessageBody>), String>)> =
-            match account.auth_backend {
-                AuthBackend::Password => {
-                    match load_account_secrets_async(data_dir, account).await {
-                        Ok(sec) => {
-                            let uids: Vec<u32> = missing.iter().map(|(_, uid, _)| *uid).collect();
-                            match imap_client::fetch_index_texts_batch(
-                                account,
-                                &sec.imap_password,
-                                path,
-                                &uids,
-                                validity,
-                            )
-                            .await
-                            {
-                                Ok(batch) => {
-                                    let mut by_uid: std::collections::HashMap<
-                                        u32,
-                                        (String, Option<FetchedMessageBody>),
-                                    > = batch
-                                        .into_iter()
-                                        .map(|(uid, text, full)| (uid, (text, full)))
-                                        .collect();
-                                    missing
-                                        .into_iter()
-                                        .map(|(message_id, uid, _)| {
-                                            let result = match by_uid.remove(&uid) {
-                                                Some(pair) => Ok(pair),
-                                                None => Err("服务器未返回索引正文".to_string()),
-                                            };
-                                            (message_id, result)
-                                        })
-                                        .collect()
-                                }
-                                Err(e) => missing
-                                    .into_iter()
-                                    .map(|(message_id, _, _)| (message_id, Err(e.clone())))
-                                    .collect(),
-                            }
-                        }
-                        Err(e) => missing
-                            .into_iter()
-                            .map(|(message_id, _, _)| (message_id, Err(e.clone())))
-                            .collect(),
-                    }
-                }
-                AuthBackend::MicrosoftGraphOAuth2 => {
-                    match ensure_graph_token(tokens, account).await {
-                        Ok(token) => {
-                            let mut out = Vec::new();
-                            for (message_id, _uid, remote_id) in missing {
-                                if remote_id.is_empty() {
-                                    out.push((message_id, Err("缺少 Graph 邮件标识".to_string())));
-                                    continue;
-                                }
-                                let token = token.clone();
-                                let trusted = trusted_receivers.clone();
-                                let result = tokio::task::spawn_blocking(move || {
-                                    graph_client::fetch_index_text(&token, &remote_id, &trusted)
+        type IndexFetchResult = (u32, Result<(String, Option<FetchedMessageBody>), String>);
+        let results: Vec<IndexFetchResult> = match account.auth_backend {
+            AuthBackend::Password => match load_account_secrets_async(data_dir, account).await {
+                Ok(sec) => {
+                    let uids: Vec<u32> = missing.iter().map(|(_, uid, _)| *uid).collect();
+                    match imap_client::fetch_index_texts_batch(
+                        account,
+                        &sec.imap_password,
+                        path,
+                        &uids,
+                        validity,
+                    )
+                    .await
+                    {
+                        Ok(batch) => {
+                            let mut by_uid: std::collections::HashMap<
+                                u32,
+                                (String, Option<FetchedMessageBody>),
+                            > = batch
+                                .into_iter()
+                                .map(|(uid, text, full)| (uid, (text, full)))
+                                .collect();
+                            missing
+                                .into_iter()
+                                .map(|(message_id, uid, _)| {
+                                    let result = match by_uid.remove(&uid) {
+                                        Some(pair) => Ok(pair),
+                                        None => Err("服务器未返回索引正文".to_string()),
+                                    };
+                                    (message_id, result)
                                 })
-                                .await
-                                .unwrap_or_else(|e| Err(format!("Graph 索引任务异常: {e}")));
-                                out.push((message_id, result));
-                            }
-                            out
+                                .collect()
                         }
                         Err(e) => missing
                             .into_iter()
@@ -8987,7 +9386,36 @@ async fn backfill_history_batch_inner(
                             .collect(),
                     }
                 }
-            };
+                Err(e) => missing
+                    .into_iter()
+                    .map(|(message_id, _, _)| (message_id, Err(e.clone())))
+                    .collect(),
+            },
+            AuthBackend::MicrosoftGraphOAuth2 => match ensure_graph_token(tokens, account).await {
+                Ok(token) => {
+                    let mut out = Vec::new();
+                    for (message_id, _uid, remote_id) in missing {
+                        if remote_id.is_empty() {
+                            out.push((message_id, Err("缺少 Graph 邮件标识".to_string())));
+                            continue;
+                        }
+                        let token = token.clone();
+                        let trusted = trusted_receivers.clone();
+                        let result = tokio::task::spawn_blocking(move || {
+                            graph_client::fetch_index_text(&token, &remote_id, &trusted)
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("Graph 索引任务异常: {e}")));
+                        out.push((message_id, result));
+                    }
+                    out
+                }
+                Err(e) => missing
+                    .into_iter()
+                    .map(|(message_id, _, _)| (message_id, Err(e.clone())))
+                    .collect(),
+            },
+        };
         let (stored_count, needs_resync) = cache
             .run(move |c| {
                 let mut stored_count = 0usize;
@@ -9181,7 +9609,7 @@ fn next_outbox_wait(cache: &CacheStore) -> Duration {
 /// WP-10-5：主循环每次醒来做一次到期巡检。只有确实存在到期记录时才读账号配置
 /// 并异步派发投递，避免每 30 秒白读一次磁盘或阻塞写入通道。
 async fn deliver_due_outbox_tick(
-    data_dir: &PathBuf,
+    data_dir: &Path,
     cache: &CacheHandle,
     tokens: &SharedTokenCache,
     outbox_slots: &SlotLocks,
@@ -9217,7 +9645,7 @@ async fn deliver_due_outbox_tick(
 
 #[allow(clippy::too_many_arguments)]
 async fn deliver_due_outbox(
-    data_dir: &PathBuf,
+    data_dir: &Path,
     cache: &CacheHandle,
     tokens: &SharedTokenCache,
     accounts: &[AccountConfig],
@@ -9241,7 +9669,7 @@ async fn deliver_due_outbox(
             continue;
         }
         let slot = outbox_slots.for_key(account_id);
-        let data_dir = data_dir.clone();
+        let data_dir = data_dir.to_path_buf();
         let cache = cache.clone();
         let tokens = tokens.clone();
         let bg = background.cloned();
@@ -9268,7 +9696,7 @@ async fn deliver_due_outbox(
 /// 保留 `Pending`（失败可重试）；拒绝直接写 `Refused`，此后不再询问。
 #[allow(clippy::too_many_arguments)]
 async fn answer_read_receipt(
-    data_dir: &PathBuf,
+    data_dir: &Path,
     cache: &CacheHandle,
     tokens: &SharedTokenCache,
     account_id: u32,
@@ -9446,7 +9874,7 @@ async fn answer_read_receipt(
 /// 自动投递路径（SendDraft 立即发送 / 启动恢复 / 重新启用账号续发）：
 /// 仅领取仍处于 Queued 且已到期的记录，已被领取或未到期则静默跳过。
 async fn send_outbox_item(
-    data_dir: &PathBuf,
+    data_dir: &Path,
     cache: &CacheHandle,
     tokens: &SharedTokenCache,
     account_id: u32,
@@ -9478,7 +9906,7 @@ async fn send_outbox_item(
 /// 用户显式触发路径（手动重发 / 撤销倒计时到期的立即发送）：
 /// Queued / Failed 均可领取，绕过到期检查。
 async fn retry_outbox_item(
-    data_dir: &PathBuf,
+    data_dir: &Path,
     cache: &CacheHandle,
     tokens: &SharedTokenCache,
     account_id: u32,
@@ -9595,7 +10023,7 @@ fn resolve_imap_sent_append_target(
 /// 投递一条已领取（Sending）的发件箱记录。
 #[allow(clippy::too_many_arguments)]
 async fn deliver_outbox_item(
-    data_dir: &PathBuf,
+    data_dir: &Path,
     cache: &CacheHandle,
     tokens: &SharedTokenCache,
     account_id: u32,
@@ -9640,7 +10068,7 @@ async fn deliver_outbox_item(
     // OpenPGP 发信前置准备（审计第 17 项）：按发件身份 + 全部收件人核对真实密钥，
     // 生成加密/签名计划。Err 表示必须拦截发送（缺密钥 / 引擎失败），保留可编辑草稿。
     let pgp_preparation = {
-        let data_dir_pgp = data_dir.clone();
+        let data_dir_pgp = data_dir.to_path_buf();
         let from_email = crate::pgp::extract_email_address(&item.from_addr)
             .unwrap_or_else(|| account.email.trim().to_string());
         let mut recipients: Vec<String> = Vec::new();
@@ -9914,7 +10342,7 @@ fn unsubscribe_one_click_post(url: &str) -> Result<(), String> {
 /// Search remote IMAP / Graph servers for `query` concurrently across enabled accounts,
 /// committing matched headers to the local cache so the user can open any hit immediately.
 async fn search_server_inner(
-    data_dir: &PathBuf,
+    data_dir: &Path,
     cache: &CacheHandle,
     tokens: &SharedTokenCache,
     raw_query: &str,
@@ -10085,7 +10513,7 @@ async fn search_server_inner(
     });
 }
 
-fn load_account_config(data_dir: &PathBuf, account_id: u32) -> Result<AccountConfig, String> {
+fn load_account_config(data_dir: &Path, account_id: u32) -> Result<AccountConfig, String> {
     let accounts = config::load_accounts_in(data_dir)?;
     accounts
         .into_iter()
@@ -10139,18 +10567,18 @@ mod tests {
         let mut edited = old.clone();
         assert!(!super::needs_target_credential_check(
             &edited,
-            &[old.clone()]
+            std::slice::from_ref(&old)
         ));
         edited.email = " ALICE@EXAMPLE.COM ".into();
         edited.imap_host = "different.example.com".into();
         assert!(!super::needs_target_credential_check(
             &edited,
-            &[old.clone()]
+            std::slice::from_ref(&old)
         ));
         edited.email = "bob@example.com".into();
         assert!(super::needs_target_credential_check(
             &edited,
-            &[old.clone()]
+            std::slice::from_ref(&old)
         ));
         edited.id = 43;
         assert!(super::needs_target_credential_check(&edited, &[old]));
@@ -10309,10 +10737,12 @@ mod tests {
     #[tokio::test]
     async fn token_cache_does_not_cross_account_or_client_identity() {
         let cache = SharedTokenCache::default();
-        let mut account = AccountConfig::default();
-        account.id = 17;
-        account.email = "alice@example.invalid".into();
-        account.oauth_client_id = "client-a".into();
+        let account = AccountConfig {
+            id: 17,
+            email: "alice@example.invalid".into(),
+            oauth_client_id: "client-a".into(),
+            ..Default::default()
+        };
         cache
             .insert(
                 &account,
@@ -10608,8 +11038,10 @@ mod tests {
 
     #[test]
     fn resolve_imap_sent_append_target_respects_server_saves_sent_and_override() {
-        let mut account = AccountConfig::default();
-        account.auth_backend = AuthBackend::Password;
+        let mut account = AccountConfig {
+            auth_backend: AuthBackend::Password,
+            ..Default::default()
+        };
         account.special_folders.server_saves_sent = true;
         assert_eq!(
             resolve_imap_sent_append_target(&account, Some("Sent".to_string())),
@@ -11983,7 +12415,9 @@ mod tests {
             email: "alice@example.com".into(),
             ..Default::default()
         };
-        cache.sync_account_registry(&[acc.clone()]).unwrap();
+        cache
+            .sync_account_registry(std::slice::from_ref(&acc))
+            .unwrap();
         let inbox = cache
             .sync_folders(
                 1,
@@ -12401,5 +12835,66 @@ mod tests {
         assert!(unsubscribe_one_click_post("http://example.com/unsub").is_err());
         assert!(unsubscribe_one_click_post("").is_err());
         assert!(unsubscribe_one_click_post("mailto:unsub@example.com").is_err());
+    }
+
+    #[tokio::test]
+    async fn batch_imap_session_reuses_and_replaces_on_credential_change() {
+        let mut batch = BatchImapSession::new();
+        let acc1 = AccountConfig {
+            id: 1,
+            email: "alice@example.com".into(),
+            imap_host: "imap.example.com".into(),
+            imap_port: 993,
+            ..Default::default()
+        };
+        assert!(batch
+            .get_or_init(&acc1, "secret-1")
+            .await
+            .matches_credentials(&acc1, "secret-1"));
+        assert!(batch.session.is_some());
+
+        // 同账号与凭据不变时直接复用原条目。
+        let first_ptr: *const imap_client::ReusableImapSession =
+            batch.get_or_init(&acc1, "secret-1").await;
+        let second_ptr: *const imap_client::ReusableImapSession =
+            batch.get_or_init(&acc1, "secret-1").await;
+        assert_eq!(first_ptr, second_ptr);
+
+        // 密码或服务器变更时自动替换成新凭据会话。
+        let mut acc2 = acc1.clone();
+        acc2.imap_host = "imap2.example.com".into();
+        let replaced = batch.get_or_init(&acc2, "secret-2").await;
+        assert!(replaced.matches_credentials(&acc2, "secret-2"));
+        assert!(!replaced.matches_credentials(&acc1, "secret-1"));
+
+        batch.close().await;
+    }
+
+    #[tokio::test]
+    async fn short_lived_imap_pool_leases_replaces_and_evicts_slots() {
+        let tasks = TaskRegistry::default();
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let pool = ShortLivedImapPool::new(Duration::from_secs(15), tasks.clone(), shutdown_rx);
+        let acc = AccountConfig {
+            id: 9,
+            email: "bob@example.com".into(),
+            imap_host: "imap.example.com".into(),
+            imap_port: 993,
+            ..Default::default()
+        };
+
+        {
+            let mut lease = pool.lease(&acc, "pw-a").await;
+            assert!(lease.session_mut().matches_credentials(&acc, "pw-a"));
+        }
+        // 未曾实际连接（is_connected == false）的惰性占位会话在归还时自动清理；
+        // 再次租约、凭据变更与驱逐/全清都能安全完成不卡锁。
+        {
+            let mut lease = pool.lease(&acc, "pw-b").await;
+            assert!(lease.session_mut().matches_credentials(&acc, "pw-b"));
+        }
+        pool.evict_account(acc.id).await;
+        pool.close_all().await;
+        tasks.abort_all();
     }
 }
