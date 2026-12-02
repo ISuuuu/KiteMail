@@ -260,23 +260,36 @@ pub fn find_elements(xml: &str, local: &str) -> Vec<String> {
     out
 }
 
-/// 取第一个匹配元素的内部文本（已去 CDATA 包裹并做 XML 反转义）。
+/// 取第一个匹配元素的内部文本（仅对非 CDATA 文本片段执行 XML 反转义）。
 pub fn first_inner(xml: &str, local: &str) -> Option<String> {
     let raw = find_elements(xml, local).into_iter().next()?;
-    Some(unescape_xml(&strip_cdata(&raw)))
+    Some(decode_xml_text(&raw))
 }
 
-/// 去掉 CDATA 包裹（原地保留其余文本）。
-fn strip_cdata(s: &str) -> String {
-    let t = s.trim();
-    if let Some(inner) = t
-        .strip_prefix("<![CDATA[")
-        .and_then(|body| body.strip_suffix("]]>"))
-    {
-        inner.to_string()
-    } else {
-        t.to_string()
+/// 解析元素内部文本：`<![CDATA[...]]>` 片段按字面保留，其余片段执行 XML 实体反转义。
+fn decode_xml_text(s: &str) -> String {
+    let mut rest = s.trim();
+    if !rest.contains("<![CDATA[") {
+        return unescape_xml(rest);
     }
+    let mut out = String::with_capacity(rest.len());
+    while let Some(start) = rest.find("<![CDATA[") {
+        if start > 0 {
+            out.push_str(&unescape_xml(&rest[..start]));
+        }
+        let after_open = &rest[start + "<![CDATA[".len()..];
+        let Some(end) = after_open.find("]]>") else {
+            out.push_str(&unescape_xml(&rest[start..]));
+            rest = "";
+            break;
+        };
+        out.push_str(&after_open[..end]);
+        rest = &after_open[end + "]]>".len()..];
+    }
+    if !rest.is_empty() {
+        out.push_str(&unescape_xml(rest));
+    }
+    out
 }
 
 /// 最小 XML 反转义（CardDAV 应答用到的五个预定义实体）。
@@ -436,6 +449,20 @@ fn extract_principal_href(xml: &str) -> Option<String> {
     first_inner(&block, "href")
 }
 
+/// 从 `addressbook-home-set` 块内部提取全部 `<href>`（同一 `addressbook-home-set` 可包含多个 `<href>`）。
+fn extract_home_set_hrefs(xml: &str) -> Vec<String> {
+    let mut hrefs = Vec::new();
+    for block in find_elements(xml, "addressbook-home-set") {
+        for raw_href in find_elements(&block, "href") {
+            let href = decode_xml_text(&raw_href);
+            if !href.is_empty() {
+                hrefs.push(href);
+            }
+        }
+    }
+    hrefs
+}
+
 /// 发现地址簿：优先走 principal → `addressbook-home-set` → `Depth: 1` 枚举；
 /// 服务器直接给出地址簿 URL 时回退对服务地址本身做 `Depth: 1` 枚举。
 /// 返回 `(地址簿 URL, 显示名)` 列表。
@@ -472,10 +499,7 @@ pub fn discover_addressbooks(
   <d:prop><card:addressbook-home-set/></d:prop>
 </d:propfind>"#,
             ) {
-                for href in find_elements(&home_body, "addressbook-home-set")
-                    .iter()
-                    .filter_map(|block| first_inner(block, "href"))
-                {
+                for href in extract_home_set_hrefs(&home_body) {
                     let resolved_home = resolve_href(&principal_url, &href);
                     if let Ok(home_url) = ensure_same_origin(&base_url, &resolved_home) {
                         if !home_candidates.contains(&home_url) {
@@ -851,6 +875,39 @@ mod tests {
         assert_eq!(
             first_inner(cdata, "address-data").as_deref(),
             Some("BEGIN:VCARD")
+        );
+        let cdata_entities =
+            "<card:address-data><![CDATA[FN:A &amp; B &lt;tag&gt;]]></card:address-data>";
+        assert_eq!(
+            first_inner(cdata_entities, "address-data").as_deref(),
+            Some("FN:A &amp; B &lt;tag&gt;")
+        );
+        let mixed =
+            "<d:displayname>Pre &amp; <![CDATA[Mid &amp; Lit]]> &lt;Post&gt;</d:displayname>";
+        assert_eq!(
+            first_inner(mixed, "displayname").as_deref(),
+            Some("Pre & Mid &amp; Lit <Post>")
+        );
+    }
+
+    #[test]
+    fn home_set_extraction_collects_all_hrefs_within_same_element() {
+        let xml = r#"<d:multistatus><d:response><d:propstat><d:prop>
+            <card:addressbook-home-set>
+                <d:href>/addressbooks/personal/</d:href>
+                <d:href>/addressbooks/shared/</d:href>
+            </card:addressbook-home-set>
+            <card:addressbook-home-set>
+                <d:href>/addressbooks/team/</d:href>
+            </card:addressbook-home-set>
+        </d:prop></d:propstat></d:response></d:multistatus>"#;
+        assert_eq!(
+            extract_home_set_hrefs(xml),
+            vec![
+                "/addressbooks/personal/".to_string(),
+                "/addressbooks/shared/".to_string(),
+                "/addressbooks/team/".to_string(),
+            ]
         );
     }
 

@@ -33,6 +33,7 @@ const WORKER_EVENT_CHANNEL_CAP: usize = 4096;
 #[derive(Clone, Default)]
 struct TaskRegistry {
     next_id: Arc<std::sync::atomic::AtomicU64>,
+    epoch: Arc<std::sync::atomic::AtomicU64>,
     tasks: Arc<std::sync::Mutex<HashMap<u64, tokio::task::AbortHandle>>>,
 }
 
@@ -50,6 +51,10 @@ impl Drop for TaskCleanupGuard {
 }
 
 impl TaskRegistry {
+    fn current_epoch(&self) -> u64 {
+        self.epoch.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     fn spawn<F>(&self, fut: F)
     where
         F: std::future::Future<Output = ()> + Send + 'static,
@@ -57,22 +62,52 @@ impl TaskRegistry {
         let id = self
             .next_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tasks_for_guard = Arc::clone(&self.tasks);
+        let cleanup_guard = TaskCleanupGuard {
+            id,
+            tasks: Arc::clone(&self.tasks),
+        };
         let mut guard = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
         let handle = tokio::spawn(async move {
-            let _guard = TaskCleanupGuard {
-                id,
-                tasks: tasks_for_guard,
-            };
+            let _cleanup = cleanup_guard;
             fut.await;
         });
         guard.insert(id, handle.abort_handle());
     }
 
+    fn spawn_if_epoch<F>(&self, expected_epoch: u64, fut: F) -> Option<tokio::task::AbortHandle>
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let mut guard = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        if self.epoch.load(std::sync::atomic::Ordering::Acquire) != expected_epoch {
+            return None;
+        }
+        let id = self
+            .next_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let cleanup_guard = TaskCleanupGuard {
+            id,
+            tasks: Arc::clone(&self.tasks),
+        };
+        let handle = tokio::spawn(async move {
+            let _cleanup = cleanup_guard;
+            fut.await;
+        });
+        let abort_handle = handle.abort_handle();
+        guard.insert(id, abort_handle.clone());
+        Some(abort_handle)
+    }
+
     fn abort_all(&self) {
         let handles: Vec<tokio::task::AbortHandle> = match self.tasks.lock() {
-            Ok(mut guard) => guard.drain().map(|(_, h)| h).collect(),
-            Err(_) => Vec::new(),
+            Ok(mut guard) => {
+                self.epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                guard.drain().map(|(_, h)| h).collect()
+            }
+            Err(_) => {
+                self.epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                Vec::new()
+            }
         };
         for handle in handles {
             handle.abort();
@@ -157,6 +192,7 @@ struct PooledImapEntry {
 
 type PooledImapSlots =
     Arc<std::sync::Mutex<HashMap<u32, Arc<tokio::sync::Mutex<Option<PooledImapEntry>>>>>>;
+type EvictTimerMap = Arc<std::sync::Mutex<HashMap<u32, (u64, tokio::task::AbortHandle)>>>;
 
 /// 交互式高频操作（批量标记已读/星标、批量移动/归档/删除）的短生命周期每账号会话池。
 ///
@@ -167,6 +203,7 @@ type PooledImapSlots =
 struct ShortLivedImapPool {
     idle_ttl: Duration,
     slots: PooledImapSlots,
+    evict_timers: EvictTimerMap,
     next_gen: Arc<std::sync::atomic::AtomicU64>,
     tasks: TaskRegistry,
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
@@ -181,6 +218,7 @@ impl ShortLivedImapPool {
         Self {
             idle_ttl,
             slots: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            evict_timers: Arc::new(std::sync::Mutex::new(HashMap::new())),
             next_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             tasks,
             shutdown_rx,
@@ -197,6 +235,7 @@ impl ShortLivedImapPool {
     async fn lease(&self, account: &AccountConfig, password: &str) -> ImapPoolLease {
         let slot = self.slot_for(account.id);
         let mut guard = slot.clone().lock_owned().await;
+        let task_epoch = self.tasks.current_epoch();
         let stale = match guard.as_ref() {
             Some(entry) if !entry.session.matches_credentials(account, password) => guard.take(),
             _ => None,
@@ -219,22 +258,55 @@ impl ShortLivedImapPool {
         }
         ImapPoolLease {
             pool: self.clone(),
+            account_id: account.id,
+            task_epoch,
             slot,
             guard: Some(guard),
         }
     }
 
+    fn cancel_idle_evict(&self, account_id: u32) {
+        let prev = {
+            let mut timers = self.evict_timers.lock().unwrap_or_else(|e| e.into_inner());
+            timers.remove(&account_id)
+        };
+        if let Some((_, handle)) = prev {
+            handle.abort();
+        }
+    }
+
     fn schedule_idle_evict(
         &self,
+        account_id: u32,
         slot: Arc<tokio::sync::Mutex<Option<PooledImapEntry>>>,
         expected_gen: u64,
+        task_epoch: u64,
     ) {
+        if *self.shutdown_rx.borrow() {
+            self.cancel_idle_evict(account_id);
+            return;
+        }
         let idle_ttl = self.idle_ttl;
         let mut shutdown_rx = self.shutdown_rx.clone();
-        self.tasks.spawn(async move {
+        let evict_timers = Arc::clone(&self.evict_timers);
+        let mut timers = self.evict_timers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, prev_handle)) = timers.remove(&account_id) {
+            prev_handle.abort();
+        }
+        let timers_for_task = Arc::clone(&evict_timers);
+        let Some(handle) = self.tasks.spawn_if_epoch(task_epoch, async move {
             tokio::select! {
                 _ = tokio::time::sleep(idle_ttl) => {}
                 _ = shutdown_rx.changed() => {}
+            }
+            {
+                let mut map = timers_for_task.lock().unwrap_or_else(|e| e.into_inner());
+                if map
+                    .get(&account_id)
+                    .is_some_and(|(gen, _)| *gen == expected_gen)
+                {
+                    map.remove(&account_id);
+                }
             }
             let stale = {
                 let mut guard = slot.lock().await;
@@ -246,10 +318,14 @@ impl ShortLivedImapPool {
             if let Some(entry) = stale {
                 let _ = tokio::time::timeout(Duration::from_secs(2), entry.session.close()).await;
             }
-        });
+        }) else {
+            return;
+        };
+        timers.insert(account_id, (expected_gen, handle));
     }
 
     async fn evict_account(&self, account_id: u32) {
+        self.cancel_idle_evict(account_id);
         let slot = {
             let map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
             map.get(&account_id).cloned()
@@ -263,6 +339,13 @@ impl ShortLivedImapPool {
     }
 
     async fn close_all(&self) {
+        let handles: Vec<tokio::task::AbortHandle> = {
+            let mut timers = self.evict_timers.lock().unwrap_or_else(|e| e.into_inner());
+            timers.drain().map(|(_, (_, h))| h).collect()
+        };
+        for handle in handles {
+            handle.abort();
+        }
         let slots: Vec<Arc<tokio::sync::Mutex<Option<PooledImapEntry>>>> = {
             let mut map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
             map.drain().map(|(_, slot)| slot).collect()
@@ -279,6 +362,8 @@ impl ShortLivedImapPool {
 
 struct ImapPoolLease {
     pool: ShortLivedImapPool,
+    account_id: u32,
+    task_epoch: u64,
     slot: Arc<tokio::sync::Mutex<Option<PooledImapEntry>>>,
     guard: Option<tokio::sync::OwnedMutexGuard<Option<PooledImapEntry>>>,
 }
@@ -317,8 +402,14 @@ impl Drop for ImapPoolLease {
         };
         drop(guard);
         if let Some(expected_gen) = keep_gen {
-            self.pool
-                .schedule_idle_evict(Arc::clone(&self.slot), expected_gen);
+            self.pool.schedule_idle_evict(
+                self.account_id,
+                Arc::clone(&self.slot),
+                expected_gen,
+                self.task_epoch,
+            );
+        } else {
+            self.pool.cancel_idle_evict(self.account_id);
         }
     }
 }
@@ -1033,6 +1124,23 @@ fn with_shared_cache<T>(
     with_shared_cache_locked(&mut guard, data_dir, f)
 }
 
+fn critical_event_label(evt: &WorkerEvent) -> Option<&'static str> {
+    match evt {
+        WorkerEvent::QuitPrepared { .. } => Some("QuitPrepared"),
+        WorkerEvent::MailDataDirChanged { .. } => Some("MailDataDirChanged"),
+        WorkerEvent::AccountDeleted { .. } => Some("AccountDeleted"),
+        WorkerEvent::BackfillHistoryBatchDone { .. } => Some("BackfillHistoryBatchDone"),
+        WorkerEvent::OutboxEnqueued { .. } => Some("OutboxEnqueued"),
+        WorkerEvent::OutboxEnqueueFailed { .. } => Some("OutboxEnqueueFailed"),
+        WorkerEvent::OutboxUndoResult { .. } => Some("OutboxUndoResult"),
+        WorkerEvent::AccountSyncFinished { .. } => Some("AccountSyncFinished"),
+        WorkerEvent::AccountSaved { .. } => Some("AccountSaved"),
+        WorkerEvent::OAuthReauthorized { .. } => Some("OAuthReauthorized"),
+        WorkerEvent::OAuthRebindRejected { .. } => Some("OAuthRebindRejected"),
+        _ => None,
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct EventSender {
     tx: tokio::sync::mpsc::Sender<WorkerEvent>,
@@ -1052,18 +1160,73 @@ impl EventSender {
         Self { tx, on_event: None }
     }
 
+    fn notify_ui(&self) {
+        if let Some(ref cb) = self.on_event {
+            cb();
+        }
+    }
+
     #[allow(clippy::result_large_err)]
     pub(crate) fn send(
         &self,
         evt: WorkerEvent,
     ) -> Result<(), tokio::sync::mpsc::error::TrySendError<WorkerEvent>> {
-        let res = self.tx.try_send(evt);
-        if res.is_ok() {
-            if let Some(ref cb) = self.on_event {
-                cb();
+        match self.tx.try_send(evt) {
+            Ok(()) => {
+                self.notify_ui();
+                Ok(())
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(e)) => {
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(e))
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Full(mut pending)) => {
+                let Some(label) = critical_event_label(&pending) else {
+                    return Err(tokio::sync::mpsc::error::TrySendError::Full(pending));
+                };
+                self.notify_ui();
+                let is_quit = matches!(pending, WorkerEvent::QuitPrepared { .. });
+                let max_attempts = if is_quit { 40 } else { 16 };
+                for attempt in 0..max_attempts {
+                    if attempt < 4 {
+                        std::thread::yield_now();
+                    } else {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    match self.tx.try_send(pending) {
+                        Ok(()) => {
+                            self.notify_ui();
+                            return Ok(());
+                        }
+                        Err(tokio::sync::mpsc::error::TrySendError::Closed(e)) => {
+                            return Err(tokio::sync::mpsc::error::TrySendError::Closed(e));
+                        }
+                        Err(tokio::sync::mpsc::error::TrySendError::Full(e)) => {
+                            pending = e;
+                            if attempt % 4 == 3 {
+                                self.notify_ui();
+                            }
+                        }
+                    }
+                }
+                if !is_quit {
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        eprintln!("[worker] 事件通道满，关键控制面事件转为异步保底投递: {label}");
+                        let tx = self.tx.clone();
+                        let on_event = self.on_event.clone();
+                        handle.spawn(async move {
+                            if tx.send(pending).await.is_ok() {
+                                if let Some(cb) = on_event {
+                                    cb();
+                                }
+                            }
+                        });
+                        return Ok(());
+                    }
+                }
+                eprintln!("[worker] 事件通道满载超时，关键控制面事件投递失败: {label}");
+                Err(tokio::sync::mpsc::error::TrySendError::Full(pending))
             }
         }
-        res
     }
 }
 
@@ -10427,6 +10590,150 @@ fn unsubscribe_one_click_post(url: &str) -> Result<(), String> {
     }
 }
 
+/// 将 Graph 服务端搜索命中的批处理邮件头写入缓存并按实际落库 UID 取回摘要，
+/// 避免 32 位 UID 哈希碰撞触发线性探测后误返回碰撞的旧邮件。
+fn commit_and_collect_remote_search_summaries(
+    cache: &mut CacheStore,
+    account_id: u32,
+    folder_id: u32,
+    batch: &[(crate::cache::CachedHeaderInput, String)],
+) -> Vec<MessageSummary> {
+    if batch.is_empty() {
+        return Vec::new();
+    }
+    let before_uids = cache.folder_cached_uids(folder_id).unwrap_or_default();
+    if cache
+        .commit_folder_headers_with_remote(account_id, folder_id, 1, batch, None)
+        .is_err()
+    {
+        return Vec::new();
+    }
+    let after_uids = cache.folder_cached_uids(folder_id).unwrap_or_default();
+
+    let mut plain_uids: HashSet<u32> = HashSet::new();
+    let mut wanted_remotes: HashSet<&str> = HashSet::new();
+    for (h, rid) in batch {
+        if rid.is_empty() {
+            plain_uids.insert(h.uid);
+        } else {
+            wanted_remotes.insert(rid.as_str());
+        }
+    }
+
+    let mut checked_uids: HashSet<u32> = HashSet::new();
+    let mut matched_by_id: HashMap<u32, MessageSummary> = HashMap::new();
+    let mut remaining_remotes: HashSet<&str> = wanted_remotes;
+
+    #[allow(clippy::too_many_arguments)]
+    fn inspect_uids(
+        cache: &CacheStore,
+        folder_id: u32,
+        after_uids: &HashSet<u32>,
+        plain_uids: &HashSet<u32>,
+        uids: &[u32],
+        checked_uids: &mut HashSet<u32>,
+        remaining_remotes: &mut HashSet<&str>,
+        matched_by_id: &mut HashMap<u32, MessageSummary>,
+    ) {
+        let query_uids: Vec<u32> = uids
+            .iter()
+            .copied()
+            .filter(|uid| after_uids.contains(uid) && checked_uids.insert(*uid))
+            .collect();
+        if query_uids.is_empty() {
+            return;
+        }
+        let Ok(summaries) = cache.list_summaries_by_uids(folder_id, &query_uids) else {
+            return;
+        };
+        for summary in summaries {
+            if plain_uids.contains(&summary.uid) {
+                matched_by_id.insert(summary.id, summary);
+            } else if !remaining_remotes.is_empty() {
+                if let Ok(Some(rid)) = cache.get_message_remote_id(summary.id) {
+                    if remaining_remotes.remove(rid.as_str()) {
+                        matched_by_id.insert(summary.id, summary);
+                    }
+                }
+            }
+        }
+    }
+
+    // 1. 先检查名义 UID 与本次新落库 UID（覆盖无碰撞与首次碰撞线性探测场景）。
+    let mut initial_candidates: Vec<u32> = batch
+        .iter()
+        .map(|(h, rid)| if rid.is_empty() { h.uid } else { h.uid.max(1) })
+        .collect();
+    initial_candidates.extend(after_uids.difference(&before_uids).copied());
+    inspect_uids(
+        cache,
+        folder_id,
+        &after_uids,
+        &plain_uids,
+        &initial_candidates,
+        &mut checked_uids,
+        &mut remaining_remotes,
+        &mut matched_by_id,
+    );
+
+    // 2. 若某条记录此前已因碰撞落库在其他探测 UID（在 before_uids 中），沿线性探测链查找。
+    if !remaining_remotes.is_empty() {
+        let mut probe_candidates: Vec<u32> = Vec::new();
+        for (h, rid) in batch {
+            if rid.is_empty() || !remaining_remotes.contains(rid.as_str()) {
+                continue;
+            }
+            let start = h.uid.max(1);
+            let mut candidate = start.wrapping_add(1).max(1);
+            let mut steps = 0usize;
+            while candidate != start && after_uids.contains(&candidate) && steps < 256 {
+                probe_candidates.push(candidate);
+                candidate = candidate.wrapping_add(1).max(1);
+                steps += 1;
+            }
+        }
+        inspect_uids(
+            cache,
+            folder_id,
+            &after_uids,
+            &plain_uids,
+            &probe_candidates,
+            &mut checked_uids,
+            &mut remaining_remotes,
+            &mut matched_by_id,
+        );
+    }
+
+    // 3. 极少数兜底：若探测链中间曾经删过邮件导致出现空洞，分片扫描其余 UID 直至全部匹配。
+    if !remaining_remotes.is_empty() {
+        let mut leftover: Vec<u32> = after_uids
+            .iter()
+            .copied()
+            .filter(|uid| !checked_uids.contains(uid))
+            .collect();
+        leftover.sort_unstable();
+        for chunk in leftover.chunks(200) {
+            inspect_uids(
+                cache,
+                folder_id,
+                &after_uids,
+                &plain_uids,
+                chunk,
+                &mut checked_uids,
+                &mut remaining_remotes,
+                &mut matched_by_id,
+            );
+            if remaining_remotes.is_empty() {
+                break;
+            }
+        }
+    }
+
+    let mut out: Vec<MessageSummary> = matched_by_id.into_values().collect();
+    out.sort_by(|a, b| b.date_ts.cmp(&a.date_ts).then_with(|| b.uid.cmp(&a.uid)));
+    out
+}
+
 /// Search remote IMAP / Graph servers for `query` concurrently across enabled accounts,
 /// committing matched headers to the local cache so the user can open any hit immediately.
 async fn search_server_inner(
@@ -10523,13 +10830,9 @@ async fn search_server_inner(
                             }
                             let mut out = Vec::new();
                             for (local_fid, batch) in by_folder {
-                                let uids: Vec<u32> = batch.iter().map(|(h, _)| h.uid).collect();
-                                let _ = c.commit_folder_headers_with_remote(
-                                    account_id, local_fid, 1, &batch, None,
-                                );
-                                if let Ok(summaries) = c.list_summaries_by_uids(local_fid, &uids) {
-                                    out.extend(summaries);
-                                }
+                                out.extend(commit_and_collect_remote_search_summaries(
+                                    c, account_id, local_fid, &batch,
+                                ));
                             }
                             Ok(out)
                         })
@@ -13102,5 +13405,202 @@ mod tests {
         }
         drop(worker);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn event_sender_guarantees_critical_events_under_backpressure() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let sender = EventSender::new(tx, None);
+
+        // 先填满通道，非关键状态事件应立即返回 Full。
+        sender
+            .send(WorkerEvent::Status {
+                account_id: None,
+                text: "fill".into(),
+            })
+            .unwrap();
+        assert!(matches!(
+            sender.send(WorkerEvent::Status {
+                account_id: None,
+                text: "drop".into(),
+            }),
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_))
+        ));
+
+        // 关键控制面事件在通道满时：
+        // 1) 在异步保底或短暂重试后不会丢弃；消费端排空后必须收到该事件。
+        sender
+            .send(WorkerEvent::AccountSyncFinished {
+                account_id: 7,
+                user_initiated: false,
+                failed_folders: Vec::new(),
+            })
+            .unwrap();
+        assert!(matches!(rx.recv().await, Some(WorkerEvent::Status { .. })));
+        assert!(matches!(
+            rx.recv().await,
+            Some(WorkerEvent::AccountSyncFinished { account_id: 7, .. })
+        ));
+
+        // 2) 消费者并发排空时，QuitPrepared 通过重试立即投递成功。
+        sender
+            .send(WorkerEvent::Status {
+                account_id: None,
+                text: "fill-2".into(),
+            })
+            .unwrap();
+        let (tx_drain, rx_drain) = std::sync::mpsc::channel();
+        let drain_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let first = rx.recv().await;
+            let second = rx.recv().await;
+            let _ = tx_drain.send((first, second));
+        });
+        sender
+            .send(WorkerEvent::QuitPrepared { result: Ok(()) })
+            .unwrap();
+        drain_task.await.unwrap();
+        let (first, second) = rx_drain.recv().unwrap();
+        assert!(matches!(first, Some(WorkerEvent::Status { .. })));
+        assert!(matches!(
+            second,
+            Some(WorkerEvent::QuitPrepared { result: Ok(()) })
+        ));
+    }
+
+    #[tokio::test]
+    async fn imap_pool_deduplicates_idle_evict_and_skips_after_abort_or_shutdown() {
+        let tasks = TaskRegistry::default();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let pool = ShortLivedImapPool::new(Duration::from_secs(30), tasks.clone(), shutdown_rx);
+        let slot1 = pool.slot_for(101);
+        let slot2 = pool.slot_for(102);
+        let epoch = tasks.current_epoch();
+
+        // 同一账号连续调度多次空闲驱逐，只保留一个在途定时器。
+        for g in 1..=5 {
+            pool.schedule_idle_evict(101, Arc::clone(&slot1), g, epoch);
+        }
+        pool.schedule_idle_evict(102, Arc::clone(&slot2), 1, epoch);
+        assert_eq!(pool.evict_timers.lock().unwrap().len(), 2);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if tasks.tasks.lock().unwrap().len() == 2 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "被去重的旧定时器未按预期清理: {:?}",
+                tasks.tasks.lock().unwrap().len()
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // abort_all() 推进 epoch 后，持有旧 epoch 的租约归还不得再往 TaskRegistry 派发任务。
+        tasks.abort_all();
+        tokio::task::yield_now().await;
+        assert_eq!(tasks.tasks.lock().unwrap().len(), 0);
+        pool.schedule_idle_evict(101, Arc::clone(&slot1), 6, epoch);
+        tokio::task::yield_now().await;
+        assert_eq!(tasks.tasks.lock().unwrap().len(), 0);
+
+        // 停机标志生效后，即使是新 epoch 也不得再派发驱逐任务。
+        let new_epoch = tasks.current_epoch();
+        let _ = shutdown_tx.send(true);
+        pool.schedule_idle_evict(101, Arc::clone(&slot1), 7, new_epoch);
+        tokio::task::yield_now().await;
+        assert_eq!(tasks.tasks.lock().unwrap().len(), 0);
+
+        pool.close_all().await;
+    }
+
+    #[test]
+    fn remote_search_collects_actual_probed_uid_after_hash_collision() {
+        let root = std::env::temp_dir().join(format!(
+            "hylki-remote-search-collision-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut cache = CacheStore::open_for_data_dir(&root).unwrap();
+        let acc = AccountConfig {
+            id: 1,
+            email: "graph@example.com".into(),
+            auth_backend: AuthBackend::MicrosoftGraphOAuth2,
+            ..Default::default()
+        };
+        cache.sync_account_registry(&[acc]).unwrap();
+        cache
+            .sync_folders(
+                1,
+                &[crate::cache::RemoteFolder {
+                    name: "收件箱".into(),
+                    path: "inbox-graph".into(),
+                    unread_count: 1,
+                    total_count: 1,
+                }],
+            )
+            .unwrap();
+        let fid = cache.list_folders(1).unwrap()[0].id;
+
+        let make_header = |uid: u32, subject: &str, ts: i64| crate::cache::CachedHeaderInput {
+            uid,
+            message_id: format!("<{subject}@example.com>"),
+            in_reply_to: String::new(),
+            references_header: String::new(),
+            sender: "sender@example.com".into(),
+            recipients: "graph@example.com".into(),
+            cc: String::new(),
+            subject: subject.into(),
+            preview: subject.into(),
+            date_ts: ts,
+            date_display: "01-01 00:01".into(),
+            unread: false,
+            flagged: false,
+            has_attachment: false,
+        };
+
+        // 先写入一封占用名义 UID 5000 的旧邮件。
+        cache
+            .commit_folder_headers_with_remote(
+                1,
+                fid,
+                1,
+                &[(
+                    make_header(5000, "OldCollidingMail", 100),
+                    "remote-old".into(),
+                )],
+                None,
+            )
+            .unwrap();
+
+        // 1. 首次搜索命中与旧邮件 32 位哈希碰撞的“新邮件”（名义 UID 同为 5000），
+        // 线性探测应落库为 UID 5001，且仅返回 NewHitMail 而非 OldCollidingMail。
+        let batch = vec![(make_header(5000, "NewHitMail", 200), "remote-new".into())];
+        let first_hits = commit_and_collect_remote_search_summaries(&mut cache, 1, fid, &batch);
+        assert_eq!(first_hits.len(), 1);
+        assert_eq!(first_hits[0].subject, "NewHitMail");
+        assert_eq!(first_hits[0].uid, 5001);
+
+        // 2. 再次搜索同一批结果（此时 remote-new 已缓存于探测 UID 5001），仍只返回 NewHitMail。
+        let second_hits = commit_and_collect_remote_search_summaries(&mut cache, 1, fid, &batch);
+        assert_eq!(second_hits.len(), 1);
+        assert_eq!(second_hits[0].subject, "NewHitMail");
+        assert_eq!(second_hits[0].uid, 5001);
+
+        // 3. 若碰撞占位旧邮件 UID 5000 随后被删除，再次搜索仍能通过 remote_id 找回 UID 5001。
+        let old_summary = cache.list_summaries_by_uids(fid, &[5000]).unwrap();
+        assert_eq!(old_summary.len(), 1);
+        cache.remove_message(old_summary[0].id).unwrap();
+        let third_hits = commit_and_collect_remote_search_summaries(&mut cache, 1, fid, &batch);
+        assert_eq!(third_hits.len(), 1);
+        assert_eq!(third_hits[0].subject, "NewHitMail");
+        assert_eq!(third_hits[0].uid, 5001);
+
+        drop(cache);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

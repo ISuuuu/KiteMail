@@ -569,6 +569,16 @@ fn run_gpg(
 // `--with-colons` 密钥清单解析（纯函数）
 // ---------------------------------------------------------------------------
 
+/// GnuPG 密钥信任等级映射。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PgpKeyTrust {
+    Undefined,
+    Never,
+    Marginal,
+    Full,
+    Ultimate,
+}
+
 /// 从真实密钥环发现的一把密钥。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DiscoveredKey {
@@ -606,6 +616,17 @@ impl DiscoveredKey {
             self.validity.trim().to_ascii_lowercase().as_str(),
             "e" | "r" | "d" | "i" | "n"
         )
+    }
+
+    /// 将 `--with-colons` 有效性字段映射为显式信任分级。
+    pub fn trust_level(&self) -> PgpKeyTrust {
+        match self.validity.trim().to_ascii_lowercase().as_str() {
+            "n" => PgpKeyTrust::Never,
+            "m" => PgpKeyTrust::Marginal,
+            "f" => PgpKeyTrust::Full,
+            "u" => PgpKeyTrust::Ultimate,
+            _ => PgpKeyTrust::Undefined,
+        }
     }
 }
 
@@ -977,6 +998,8 @@ pub enum PgpSignatureState {
     #[default]
     None,
     Valid,
+    /// 签名密码学校验匹配，但公钥信任度未知（`TRUST_UNDEFINED` / 未验证公钥）。
+    Untrusted,
     Invalid,
     MissingKey,
     Unknown,
@@ -1069,6 +1092,26 @@ fn find_header_body_separator(raw: &[u8]) -> Option<(usize, usize)> {
     }
 }
 
+/// 校验边界行尾部是否符合 RFC 2046 §5.1.1：允许 `--{boundary}`（及可选闭合 `--`）后随空格/制表符再换行或结束。
+fn match_boundary_tail(tail: &[u8], allow_close: bool) -> Option<usize> {
+    let mut pos = 0usize;
+    if allow_close && tail.starts_with(b"--") {
+        pos += 2;
+    }
+    while matches!(tail.get(pos), Some(b' ' | b'\t')) {
+        pos += 1;
+    }
+    if tail.get(pos..pos + 2) == Some(b"\r\n") {
+        Some(pos + 2)
+    } else if tail.get(pos) == Some(&b'\n') {
+        Some(pos + 1)
+    } else if allow_close && pos == tail.len() {
+        Some(pos)
+    } else {
+        None
+    }
+}
+
 /// 按 boundary 从原始 MIME 字节精确提取 `multipart/signed` 的第一段（被签名实体原文）。
 fn extract_first_multipart_part_raw(raw: &[u8], boundary: &str) -> Option<Vec<u8>> {
     if boundary.is_empty() {
@@ -1079,18 +1122,15 @@ fn extract_first_multipart_part_raw(raw: &[u8], boundary: &str) -> Option<Vec<u8
     let marker = format!("--{boundary}");
     let marker_bytes = marker.as_bytes();
 
-    // 查找首段边界行 `--{boundary}\r\n` 或 `--{boundary}\n`。
+    // 查找首段边界行 `--{boundary}[ \t]*(\r\n|\n)`（兼容 RFC 2046 §5.1.1 传输填充）。
     let mut part0_start = None;
     let mut i = 0usize;
     while i + marker_bytes.len() <= body.len() {
         let at_line_start = i == 0 || body[i - 1] == b'\n';
         if at_line_start && &body[i..i + marker_bytes.len()] == marker_bytes {
             let after = i + marker_bytes.len();
-            if body.get(after..after + 2) == Some(b"\r\n") {
-                part0_start = Some(after + 2);
-                break;
-            } else if body.get(after) == Some(&b'\n') {
-                part0_start = Some(after + 1);
+            if let Some(tail_len) = match_boundary_tail(&body[after..], false) {
+                part0_start = Some(after + tail_len);
                 break;
             }
         }
@@ -1098,14 +1138,14 @@ fn extract_first_multipart_part_raw(raw: &[u8], boundary: &str) -> Option<Vec<u8
     }
     let part0_start = part0_start?;
 
-    // 查找紧随第一段之后的下一条边界 `\r\n--{boundary}` 或 `\n--{boundary}`。
+    // 查找紧随第一段之后的下一条边界 `(\r\n|\n)--{boundary}(--)?[ \t]*(\r\n|\n|EOF)`。
     let rest = &body[part0_start..];
     let mut j = 0usize;
     while j + marker_bytes.len() < rest.len() {
-        let (nl_len, after_nl) = if rest.get(j..j + 2) == Some(b"\r\n") {
-            (2, j + 2)
+        let after_nl = if rest.get(j..j + 2) == Some(b"\r\n") {
+            j + 2
         } else if rest[j] == b'\n' {
-            (1, j + 1)
+            j + 1
         } else {
             j += 1;
             continue;
@@ -1114,12 +1154,7 @@ fn extract_first_multipart_part_raw(raw: &[u8], boundary: &str) -> Option<Vec<u8
             && &rest[after_nl..after_nl + marker_bytes.len()] == marker_bytes
         {
             let tail = rest.get(after_nl + marker_bytes.len()..).unwrap_or(&[]);
-            let valid_end = tail.is_empty()
-                || tail.starts_with(b"\r\n")
-                || tail.starts_with(b"\n")
-                || tail.starts_with(b"--");
-            if valid_end {
-                let _ = nl_len;
+            if match_boundary_tail(tail, true).is_some() {
                 return Some(rest[..j].to_vec());
             }
         }
@@ -1258,14 +1293,55 @@ pub fn extract_validsig_fingerprints(status_text: &str) -> Vec<String> {
     fps
 }
 
-/// 纯函数校验：`VALIDSIG` 指纹须命中本地可用密钥，且已知的 `From:` 邮箱须与可用 UID 一致（缺省 `From:` 失败关闭），且不得为 `TRUST_NEVER`。
+/// 从 `--status-fd 2` 输出中提取明确的签名密钥信任等级（`TRUST_*` 状态行）。
+pub fn parse_signature_trust(status_text: &str) -> Option<PgpKeyTrust> {
+    let mut seen_never = false;
+    let mut seen_undefined = false;
+    let mut seen_marginal = false;
+    let mut seen_full = false;
+    let mut seen_ultimate = false;
+
+    for line in status_text.lines() {
+        let Some(rest) = line.strip_prefix("[GNUPG:] ") else {
+            continue;
+        };
+        match rest.split_whitespace().next().unwrap_or_default() {
+            "TRUST_NEVER" => seen_never = true,
+            "TRUST_UNDEFINED" => seen_undefined = true,
+            "TRUST_MARGINAL" => seen_marginal = true,
+            "TRUST_FULLY" => seen_full = true,
+            "TRUST_ULTIMATE" => seen_ultimate = true,
+            _ => {}
+        }
+    }
+
+    if seen_never {
+        Some(PgpKeyTrust::Never)
+    } else if seen_ultimate {
+        Some(PgpKeyTrust::Ultimate)
+    } else if seen_full {
+        Some(PgpKeyTrust::Full)
+    } else if seen_marginal {
+        Some(PgpKeyTrust::Marginal)
+    } else if seen_undefined {
+        Some(PgpKeyTrust::Undefined)
+    } else {
+        None
+    }
+}
+
+/// 纯函数校验：`VALIDSIG` 指纹须命中本地可用密钥，且已知的 `From:` 邮箱须与可用 UID 一致（缺省 `From:` 失败关闭），
+/// 不得为 `TRUST_NEVER`，且将 `TRUST_UNDEFINED`/未验证公钥明确区分为 `Untrusted`。
 pub fn verify_validsig_against_keys(
     status_text: &str,
     keys: &[DiscoveredKey],
     from_email: Option<&str>,
 ) -> PgpSignatureState {
     let base = parse_decrypt_status(status_text);
-    if base != PgpSignatureState::Valid {
+    if !matches!(
+        base,
+        PgpSignatureState::Valid | PgpSignatureState::Untrusted
+    ) {
         return base;
     }
     let Some(from) = from_email.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -1284,7 +1360,21 @@ pub fn verify_validsig_against_keys(
     if !key.matches_email(from) {
         return PgpSignatureState::Unknown;
     }
-    PgpSignatureState::Valid
+    if base == PgpSignatureState::Untrusted {
+        return PgpSignatureState::Untrusted;
+    }
+    match (parse_signature_trust(status_text), key.trust_level()) {
+        (Some(PgpKeyTrust::Marginal | PgpKeyTrust::Full | PgpKeyTrust::Ultimate), _) => {
+            PgpSignatureState::Valid
+        }
+        (Some(PgpKeyTrust::Undefined), _) => PgpSignatureState::Untrusted,
+        (Some(PgpKeyTrust::Never), _) => PgpSignatureState::Unknown,
+        (None, PgpKeyTrust::Marginal | PgpKeyTrust::Full | PgpKeyTrust::Ultimate) => {
+            PgpSignatureState::Valid
+        }
+        (None, PgpKeyTrust::Undefined) => PgpSignatureState::Untrusted,
+        (None, PgpKeyTrust::Never) => PgpSignatureState::Unknown,
+    }
 }
 
 fn verify_signer_identity(
@@ -1293,7 +1383,10 @@ fn verify_signer_identity(
     from_email: Option<&str>,
 ) -> PgpSignatureState {
     let base = parse_decrypt_status(status_text);
-    if base != PgpSignatureState::Valid {
+    if !matches!(
+        base,
+        PgpSignatureState::Valid | PgpSignatureState::Untrusted
+    ) {
         return base;
     }
     let Ok(keys) = list_keys(engine) else {
@@ -1438,6 +1531,7 @@ fn process_inbound(
             parse_mime_entity_body(signed_entity).unwrap_or((None, None, false));
         let summary = match sig_state {
             PgpSignatureState::Valid => "签名有效（OpenPGP）".to_string(),
+            PgpSignatureState::Untrusted => "签名来自未验证公钥（OpenPGP 信任度未知）".to_string(),
             PgpSignatureState::Invalid => "签名无效（内容可能被篡改）".to_string(),
             PgpSignatureState::MissingKey => "缺少发件人公钥，无法验签".to_string(),
             PgpSignatureState::None => "未检测到数字签名".to_string(),
@@ -1516,6 +1610,7 @@ fn process_inbound(
         parse_decrypted_body_content(&engine, &output.stdout, is_mime_part, outer_sig, from_email);
     let summary = match signature {
         PgpSignatureState::Valid => "已解密 · 签名有效".to_string(),
+        PgpSignatureState::Untrusted => "已解密 · 签名来自未验证公钥（信任度未知）".to_string(),
         PgpSignatureState::Invalid => "已解密 · 签名无效（内容可能被篡改）".to_string(),
         PgpSignatureState::MissingKey => "已解密 · 缺少发件人公钥，无法验签".to_string(),
         PgpSignatureState::None => "已解密（无数字签名）".to_string(),
@@ -1553,7 +1648,8 @@ fn is_decryption_successful(exit_success: bool, status_text: &str) -> bool {
 }
 
 /// 从 `--status-fd 2` 输出扫描全部 `[GNUPG:]` 状态行并得出验签结论（纯函数）。
-/// 仅当存在 `GOODSIG` 与 `VALIDSIG` 且不存在任何 `BADSIG` / `ERRSIG` / `EXPSIG` / `EXPKEYSIG` / `REVKEYSIG` / `TRUST_NEVER` 时才判定 `Valid`。
+/// 仅当存在 `GOODSIG` 与 `VALIDSIG` 且不存在任何 `BADSIG` / `ERRSIG` / `EXPSIG` / `EXPKEYSIG` / `REVKEYSIG` / `TRUST_NEVER` 时才通过密码学校验；
+/// 若仅为 `TRUST_UNDEFINED`（未验证公钥）且无 `TRUST_MARGINAL`/`TRUST_FULLY`/`TRUST_ULTIMATE`，返回 `Untrusted` 以与受信任密钥区分。
 pub fn parse_decrypt_status(status_text: &str) -> PgpSignatureState {
     let mut has_goodsig = false;
     let mut has_validsig = false;
@@ -1561,6 +1657,8 @@ pub fn parse_decrypt_status(status_text: &str) -> PgpSignatureState {
     let mut has_errsig = false;
     let mut has_no_pubkey = false;
     let mut has_trust_never = false;
+    let mut has_trust_undefined = false;
+    let mut has_trusted_level = false;
 
     for line in status_text.lines() {
         let Some(rest) = line.strip_prefix("[GNUPG:] ") else {
@@ -1573,6 +1671,8 @@ pub fn parse_decrypt_status(status_text: &str) -> PgpSignatureState {
             "ERRSIG" => has_errsig = true,
             "NO_PUBKEY" => has_no_pubkey = true,
             "TRUST_NEVER" => has_trust_never = true,
+            "TRUST_UNDEFINED" => has_trust_undefined = true,
+            "TRUST_MARGINAL" | "TRUST_FULLY" | "TRUST_ULTIMATE" => has_trusted_level = true,
             _ => {}
         }
     }
@@ -1584,7 +1684,11 @@ pub fn parse_decrypt_status(status_text: &str) -> PgpSignatureState {
     } else if has_errsig || has_trust_never {
         PgpSignatureState::Unknown
     } else if has_goodsig && has_validsig {
-        PgpSignatureState::Valid
+        if has_trust_undefined && !has_trusted_level {
+            PgpSignatureState::Untrusted
+        } else {
+            PgpSignatureState::Valid
+        }
     } else if has_goodsig {
         PgpSignatureState::Unknown
     } else {
@@ -2928,5 +3032,97 @@ mod tests {
         assert_eq!(txt2.as_deref(), Some("Plain signed"));
         assert!(!html2.as_deref().unwrap_or_default().contains("Spoofed"));
         assert_eq!(clear_html2, html2.is_none());
+    }
+
+    #[test]
+    fn multipart_boundary_allows_rfc2046_trailing_lwsp_and_trust_distinguishes_unverified_keys() {
+        // 1. RFC 2046 §5.1.1：允许 `--{boundary}` 后随空格/制表符再换行。
+        let signed_with_lwsp = concat!(
+            "From: a@example.com\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/signed; protocol=\"application/pgp-signature\"; boundary=\"siglwsp\"\r\n\r\n",
+            "--siglwsp \t \r\n",
+            "Content-Type: text/plain\r\n\r\n",
+            "Signed with padding\r\n",
+            "--siglwsp\t \r\n",
+            "Content-Type: application/pgp-signature\r\n\r\n",
+            "-----BEGIN PGP SIGNATURE-----\r\nABC\r\n-----END PGP SIGNATURE-----\r\n",
+            "--siglwsp--  \r\n"
+        );
+        match detect_inbound_payload("", Some(signed_with_lwsp.as_bytes())) {
+            Some(PgpPayload::Signed {
+                signed_entity,
+                signature,
+            }) => {
+                assert_eq!(
+                    signed_entity,
+                    b"Content-Type: text/plain\r\n\r\nSigned with padding"
+                );
+                assert!(String::from_utf8_lossy(&signature).contains("BEGIN PGP SIGNATURE"));
+            }
+            other => panic!("expected PgpPayload::Signed, got {other:?}"),
+        }
+
+        // 2. 明确区分 TRUST_UNDEFINED / 未验证公钥与 TRUST_MARGINAL/FULLY/ULTIMATE。
+        let base_status = "[GNUPG:] GOODSIG ABC1 Alice <alice@example.com>\n\
+                           [GNUPG:] VALIDSIG AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA 2026-01-01 1700000000 0 4 0 1 8 00 BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB\n";
+        let undefined_status = format!("{base_status}[GNUPG:] TRUST_UNDEFINED 0 pgp\n");
+        assert_eq!(
+            parse_decrypt_status(&undefined_status),
+            PgpSignatureState::Untrusted
+        );
+        assert_eq!(
+            parse_signature_trust(&undefined_status),
+            Some(PgpKeyTrust::Undefined)
+        );
+
+        for (trust_kw, expected_trust) in [
+            ("TRUST_MARGINAL", PgpKeyTrust::Marginal),
+            ("TRUST_FULLY", PgpKeyTrust::Full),
+            ("TRUST_ULTIMATE", PgpKeyTrust::Ultimate),
+        ] {
+            let trusted_status = format!("{base_status}[GNUPG:] {trust_kw} 0 pgp\n");
+            assert_eq!(
+                parse_decrypt_status(&trusted_status),
+                PgpSignatureState::Valid,
+                "{trust_kw} should yield Valid"
+            );
+            assert_eq!(parse_signature_trust(&trusted_status), Some(expected_trust));
+        }
+
+        let unverified_keys = parse_colon_key_listing(
+            "pub:-:2048:1:BBBB:1600000000:::-:::scESC:\n\
+             fpr:::::::::BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB:\n\
+             uid:-::::::::Alice <alice@example.com>:\n\
+             sub:-:2048:1:AAAA:1600000000:::::s:\n\
+             fpr:::::::::AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA:\n",
+        );
+        assert_eq!(unverified_keys[0].trust_level(), PgpKeyTrust::Undefined);
+        assert_eq!(
+            verify_validsig_against_keys(base_status, &unverified_keys, Some("alice@example.com")),
+            PgpSignatureState::Untrusted
+        );
+
+        let marginal_keys = parse_colon_key_listing(
+            "pub:m:2048:1:BBBB:1600000000:::m:::scESC:\n\
+             fpr:::::::::BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB:\n\
+             uid:m::::::::Alice <alice@example.com>:\n\
+             sub:m:2048:1:AAAA:1600000000:::::s:\n\
+             fpr:::::::::AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA:\n",
+        );
+        assert_eq!(marginal_keys[0].trust_level(), PgpKeyTrust::Marginal);
+        assert_eq!(
+            verify_validsig_against_keys(base_status, &marginal_keys, Some("alice@example.com")),
+            PgpSignatureState::Valid
+        );
+        // 即使本地密钥环标记为 full/marginal，状态流明确报 TRUST_UNDEFINED 时仍按 Untrusted 区分展示。
+        assert_eq!(
+            verify_validsig_against_keys(
+                &undefined_status,
+                &marginal_keys,
+                Some("alice@example.com")
+            ),
+            PgpSignatureState::Untrusted
+        );
     }
 }
