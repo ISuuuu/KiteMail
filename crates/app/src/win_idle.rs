@@ -2,29 +2,18 @@
 
 #[cfg(target_os = "windows")]
 mod win {
-    use core::ffi::c_void;
     use std::time::Duration;
 
-    type Hwnd = *mut c_void;
-
-    #[repr(C)]
-    struct LastInputInfo {
-        cb_size: u32,
-        dw_time: u32,
-    }
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    };
 
     #[link(name = "kernel32")]
     extern "system" {
+        // 需要 windows feature: Win32_System_SystemInformation
         fn GetTickCount() -> u32;
-    }
-
-    #[link(name = "user32")]
-    extern "system" {
-        fn GetLastInputInfo(plii: *mut LastInputInfo) -> i32;
-        fn GetForegroundWindow() -> Hwnd;
-        fn GetWindowThreadProcessId(hwnd: Hwnd, lpdw_process_id: *mut u32) -> u32;
-        fn IsWindowVisible(hwnd: Hwnd) -> i32;
-        fn IsIconic(hwnd: Hwnd) -> i32;
     }
 
     /// 由前后两个 `GetTickCount()` 采样计算空闲时长，容忍 49.7 天回绕与微小逆序抖动。
@@ -39,30 +28,30 @@ mod win {
     /// 返回自上次系统级键盘或鼠标输入以来经过的时长；查询失败时返回 `None`。
     pub(crate) fn system_idle_duration() -> Option<Duration> {
         unsafe {
-            let mut info = LastInputInfo {
-                cb_size: core::mem::size_of::<LastInputInfo>() as u32,
-                dw_time: 0,
+            let mut info = LASTINPUTINFO {
+                cbSize: core::mem::size_of::<LASTINPUTINFO>() as u32,
+                dwTime: 0,
             };
-            if GetLastInputInfo(&mut info) == 0 {
+            if !GetLastInputInfo(&mut info).as_bool() {
                 return None;
             }
             let now_tick = GetTickCount();
-            Some(elapsed_idle_duration(now_tick, info.dw_time))
+            Some(elapsed_idle_duration(now_tick, info.dwTime))
         }
     }
 
     /// 当前活动前台窗口是否属于本进程且处于可见未最小化状态。
     pub(crate) fn is_current_process_foreground() -> bool {
         unsafe {
-            let hwnd = GetForegroundWindow();
-            if hwnd.is_null() {
+            let hwnd: HWND = GetForegroundWindow();
+            if hwnd.is_invalid() {
                 return false;
             }
-            if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+            if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
                 return false;
             }
             let mut pid = 0u32;
-            GetWindowThreadProcessId(hwnd, &mut pid);
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
             pid != 0 && pid == std::process::id()
         }
     }

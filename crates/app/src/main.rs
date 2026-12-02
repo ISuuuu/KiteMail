@@ -193,87 +193,65 @@ impl AssetSource for HylkiAssets {
 /// 覆盖窗口左上角标题栏、任务栏与 Alt+Tab 图标（Vista+ CreateIconFromResourceEx 原生支持 PNG）。
 #[cfg(target_os = "windows")]
 pub(crate) fn apply_window_icon() {
-    type Hwnd = *mut core::ffi::c_void;
-    type Hicon = *mut core::ffi::c_void;
-    const WM_SETICON: u32 = 0x0080;
-    const ICON_SMALL: usize = 0;
-    const ICON_BIG: usize = 1;
-    const LR_DEFAULTCOLOR: u32 = 0x0000;
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{HWND, LPARAM, TRUE, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateIconFromResourceEx, EnumThreadWindows, SendMessageW, HICON, ICON_BIG, ICON_SMALL,
+        LR_DEFAULTCOLOR, WM_SETICON,
+    };
 
     #[link(name = "kernel32")]
     extern "system" {
+        // 需要 windows feature: Win32_System_Threading
         fn GetCurrentThreadId() -> u32;
     }
 
-    #[link(name = "user32")]
-    extern "system" {
-        fn CreateIconFromResourceEx(
-            presbits: *const u8,
-            dw_res_size: u32,
-            f_icon: i32,
-            dw_ver: u32,
-            cx_desired: i32,
-            cy_desired: i32,
-            flags: u32,
-        ) -> Hicon;
-        fn EnumThreadWindows(
-            dw_thread_id: u32,
-            lpfn: extern "system" fn(Hwnd, isize) -> i32,
-            lparam: isize,
-        ) -> i32;
-        fn SendMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
-    }
-
     struct Icons {
-        big: Hicon,
-        small: Hicon,
+        big: HICON,
+        small: HICON,
     }
 
     static CACHED_ICONS: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
 
-    extern "system" fn enum_proc(hwnd: Hwnd, lparam: isize) -> i32 {
-        unsafe {
-            let icons = &*(lparam as *const Icons);
-            if !icons.big.is_null() {
-                SendMessageW(hwnd, WM_SETICON, ICON_BIG, icons.big as isize);
-            }
-            if !icons.small.is_null() {
-                SendMessageW(hwnd, WM_SETICON, ICON_SMALL, icons.small as isize);
-            }
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let icons = &*(lparam.0 as *const Icons);
+        if !icons.big.is_invalid() {
+            SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_BIG as usize)),
+                Some(LPARAM(icons.big.0 as isize)),
+            );
         }
-        1
+        if !icons.small.is_invalid() {
+            SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_SMALL as usize)),
+                Some(LPARAM(icons.small.0 as isize)),
+            );
+        }
+        TRUE
     }
 
     unsafe {
         let &(big, small) = CACHED_ICONS.get_or_init(|| {
-            let big = CreateIconFromResourceEx(
-                APP_ICON_PNG.as_ptr(),
-                APP_ICON_PNG.len() as u32,
-                1,
-                0x0003_0000,
-                64,
-                64,
-                LR_DEFAULTCOLOR,
-            );
-            let small = CreateIconFromResourceEx(
-                APP_ICON_PNG.as_ptr(),
-                APP_ICON_PNG.len() as u32,
-                1,
-                0x0003_0000,
-                32,
-                32,
-                LR_DEFAULTCOLOR,
-            );
-            (big as usize, small as usize)
+            let big =
+                CreateIconFromResourceEx(APP_ICON_PNG, true, 0x0003_0000, 64, 64, LR_DEFAULTCOLOR)
+                    .unwrap_or_default();
+            let small =
+                CreateIconFromResourceEx(APP_ICON_PNG, true, 0x0003_0000, 32, 32, LR_DEFAULTCOLOR)
+                    .unwrap_or_default();
+            (big.0 as usize, small.0 as usize)
         });
         let icons = Icons {
-            big: big as Hicon,
-            small: small as Hicon,
+            big: HICON(big as *mut core::ffi::c_void),
+            small: HICON(small as *mut core::ffi::c_void),
         };
-        EnumThreadWindows(
+        let _ = EnumThreadWindows(
             GetCurrentThreadId(),
-            enum_proc,
-            (&icons as *const Icons) as isize,
+            Some(enum_proc),
+            LPARAM((&icons as *const Icons) as isize),
         );
     }
 }
@@ -483,7 +461,10 @@ mod tests {
         for key in ["a", "s", "d", "f", "/"] {
             let stroke = [Keystroke::parse(key).unwrap()];
             assert_eq!(
-                keymap.bindings_for_input(&stroke, &[root.clone()]).0.len(),
+                keymap
+                    .bindings_for_input(&stroke, std::slice::from_ref(&root))
+                    .0
+                    .len(),
                 1
             );
             let (bindings, pending) =

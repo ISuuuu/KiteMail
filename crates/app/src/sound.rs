@@ -152,6 +152,7 @@ mod platform {
     #[link(name = "winmm")]
     extern "system" {
         /// Windows 多媒体播放接口；`SND_MEMORY` 下 `sound` 指向内存中的 WAV 镜像。
+        // 需要 windows feature: Win32_Media_Audio
         fn PlaySoundW(sound: *const u8, hmod: *mut core::ffi::c_void, flags: u32) -> i32;
     }
 
@@ -190,10 +191,7 @@ mod tests {
             assert_eq!(resolve_sound(id), id, "{id} 应原样解析");
             let bytes = sound_bytes(id);
             assert!(is_wav(bytes), "{id} 应随包一个合法 WAV");
-            assert!(
-                !seen.iter().any(|b| *b == bytes),
-                "{id} 的音源不应与他人重复"
-            );
+            assert!(!seen.contains(&bytes), "{id} 的音源不应与他人重复");
             seen.push(bytes);
         }
         assert_eq!(seen.len(), SOUND_IDS.len());
