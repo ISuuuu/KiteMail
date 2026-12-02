@@ -1303,14 +1303,144 @@ fn count_blocked_links_in_subtree(node: &Handle, blocked: &mut usize, remaining_
     }
 }
 
-fn write_display_attrs(out: &mut String, tag_lower: &str, attrs: &[Attribute], clean_links: bool) {
+fn count_blocked_svg_images_in_subtree(node: &Handle, blocked: &mut usize, remaining_depth: usize) {
+    if remaining_depth == 0 {
+        return;
+    }
+    if let NodeData::Element { name, attrs, .. } = &node.data {
+        let tag = name.local.as_ref().to_ascii_lowercase();
+        if matches!(tag.as_str(), "image" | "feimage")
+            && svg_image_attrs_have_remote_url(&attrs.borrow())
+        {
+            *blocked += 1;
+        }
+    }
+    for child in node.children.borrow().iter() {
+        count_blocked_svg_images_in_subtree(child, blocked, remaining_depth - 1);
+    }
+}
+
+fn count_blocked_attr_urls(attrs: &[Attribute], blocked: &mut usize) {
+    for attr in attrs {
+        let name_lower = attr_name_str(attr).to_ascii_lowercase();
+        let val = attr.value.as_ref();
+        if name_lower == "background" && is_remote_url_token(val) {
+            *blocked += 1;
+        } else if name_lower == "style" {
+            *blocked += sanitize_css(val, CssSanitizeMode::RemoteUrlsOnly).1;
+        }
+    }
+}
+
+fn is_safe_display_attr_uri(attr_name_lower: &str, raw: &str) -> bool {
+    let norm = normalized_uri_for_scheme_check(raw, true);
+    if norm.is_empty() {
+        return true;
+    }
+    if matches!(attr_name_lower, "href" | "xlink:href") {
+        norm.starts_with("http://")
+            || norm.starts_with("https://")
+            || norm.starts_with("mailto:")
+            || norm.starts_with("tel:")
+            || norm.starts_with('#')
+    } else {
+        norm.starts_with("http://")
+            || norm.starts_with("https://")
+            || norm.starts_with("cid:")
+            || is_safe_data_image_uri(&norm)
+    }
+}
+
+fn is_safe_display_srcset(val: &str) -> bool {
+    let mut rest = val;
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ',');
+        if rest.is_empty() {
+            return true;
+        }
+        let is_data = rest.len() >= 5 && rest[..5].eq_ignore_ascii_case("data:");
+        let url_end = if is_data {
+            rest.find(|c: char| c.is_ascii_whitespace())
+                .unwrap_or(rest.len())
+        } else {
+            rest.find(|c: char| c.is_ascii_whitespace() || c == ',')
+                .unwrap_or(rest.len())
+        };
+        let url = &rest[..url_end];
+        if !is_safe_display_attr_uri("src", url) {
+            return false;
+        }
+        rest = &rest[url_end..];
+        if let Some(comma) = rest.find(',') {
+            rest = &rest[comma + 1..];
+        } else {
+            return true;
+        }
+    }
+}
+
+fn write_display_attrs(
+    out: &mut String,
+    tag_lower: &str,
+    attrs: &[Attribute],
+    block_remote_images: bool,
+    clean_links: bool,
+    blocked: &mut usize,
+) {
+    let is_video = tag_lower == "video";
     for attr in attrs {
         let name = attr_name_str(attr);
         let name_lower = name.to_ascii_lowercase();
-        if is_event_handler_attr(&name_lower) {
+        if is_event_handler_attr(&name_lower) || name_lower == "srcdoc" {
             continue;
         }
         let val = attr.value.as_ref();
+        if block_remote_images {
+            if name_lower == "background" && is_remote_url_token(val) {
+                *blocked += 1;
+                continue;
+            }
+            if is_video
+                && matches!(name_lower.as_str(), "poster" | "src" | "data-src")
+                && is_remote_url_token(val)
+            {
+                *blocked += 1;
+                continue;
+            }
+        }
+        if name_lower == "style" {
+            if has_dangerous_inline_css(val) {
+                continue;
+            }
+            if block_remote_images {
+                let (clean_css, n) = sanitize_css(val, CssSanitizeMode::RemoteUrlsOnly);
+                *blocked += n;
+                let _ = write!(out, " style=\"{}\"", escape_html_attr(&clean_css));
+                continue;
+            }
+            let _ = write!(out, " style=\"{}\"", escape_html_attr(val));
+            continue;
+        }
+        if matches!(
+            name_lower.as_str(),
+            "href"
+                | "xlink:href"
+                | "src"
+                | "action"
+                | "formaction"
+                | "poster"
+                | "background"
+                | "data-src"
+                | "data-original"
+                | "lowsrc"
+                | "dynsrc"
+        ) && !is_safe_display_attr_uri(&name_lower, val)
+        {
+            continue;
+        }
+        if name_lower == "srcset" && !is_safe_display_srcset(val) {
+            continue;
+        }
         let cleaned_val;
         let final_val = if clean_links && tag_lower == "a" && name_lower == "href" {
             cleaned_val = strip_tracking_params(val);
@@ -1382,9 +1512,25 @@ pub fn sanitize_html_for_display_with_options(
                     }
                     return;
                 }
+                if tag == "svg" {
+                    if ctx.block_remote_images {
+                        count_blocked_svg_images_in_subtree(node, blocked, remaining_depth - 1);
+                    }
+                    return;
+                }
                 if matches!(
                     tag.as_str(),
-                    "script" | "style" | "iframe" | "object" | "embed" | "noscript" | "template"
+                    "script"
+                        | "style"
+                        | "iframe"
+                        | "object"
+                        | "embed"
+                        | "noscript"
+                        | "template"
+                        | "form"
+                        | "meta"
+                        | "base"
+                        | "math"
                 ) {
                     return;
                 }
@@ -1443,6 +1589,9 @@ pub fn sanitize_html_for_display_with_options(
 
                 if tag == "table" {
                     if is_layout_table_node(node) {
+                        if ctx.block_remote_images {
+                            count_blocked_attr_urls(&attrs_ref, blocked);
+                        }
                         let bold = find_attr(&attrs_ref, "style").is_some_and(has_bold_font_weight);
                         out.push_str("<div>");
                         if bold {
@@ -1468,7 +1617,14 @@ pub fn sanitize_html_for_display_with_options(
                         out.push_str("</div>");
                     } else {
                         out.push_str("<table");
-                        write_display_attrs(out, "table", &attrs_ref, ctx.clean_links);
+                        write_display_attrs(
+                            out,
+                            "table",
+                            &attrs_ref,
+                            ctx.block_remote_images,
+                            ctx.clean_links,
+                            blocked,
+                        );
                         out.push('>');
                         for child in node.children.borrow().iter() {
                             walk(
@@ -1492,6 +1648,9 @@ pub fn sanitize_html_for_display_with_options(
                 match ctx.table_mode {
                     TableDisplayMode::Layout => match tag.as_str() {
                         "tr" | "td" | "th" => {
+                            if ctx.block_remote_images {
+                                count_blocked_attr_urls(&attrs_ref, blocked);
+                            }
                             let bold =
                                 find_attr(&attrs_ref, "style").is_some_and(has_bold_font_weight);
                             out.push_str("<div>");
@@ -1546,7 +1705,14 @@ pub fn sanitize_html_for_display_with_options(
                         "td" | "th" => {
                             out.push('<');
                             out.push_str(&tag);
-                            write_display_attrs(out, &tag, &attrs_ref, ctx.clean_links);
+                            write_display_attrs(
+                                out,
+                                &tag,
+                                &attrs_ref,
+                                ctx.block_remote_images,
+                                ctx.clean_links,
+                                blocked,
+                            );
                             out.push('>');
                             let mut cell_has_content = false;
                             for child in node.children.borrow().iter() {
@@ -1570,6 +1736,9 @@ pub fn sanitize_html_for_display_with_options(
                         "div" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
                             if ctx.in_data_cell =>
                         {
+                            if ctx.block_remote_images {
+                                count_blocked_attr_urls(&attrs_ref, blocked);
+                            }
                             let bold = tag.starts_with('h')
                                 || find_attr(&attrs_ref, "style").is_some_and(has_bold_font_weight);
                             if bold {
@@ -1606,6 +1775,9 @@ pub fn sanitize_html_for_display_with_options(
                     None
                 };
                 if let Some(h) = heading {
+                    if ctx.block_remote_images {
+                        count_blocked_attr_urls(&attrs_ref, blocked);
+                    }
                     let _ = write!(out, "<{h}>");
                     for child in node.children.borrow().iter() {
                         walk(
@@ -1628,7 +1800,14 @@ pub fn sanitize_html_for_display_with_options(
                 let bold = !already_bold && style.is_some_and(has_bold_font_weight);
                 out.push('<');
                 out.push_str(&tag);
-                write_display_attrs(out, &tag, &attrs_ref, ctx.clean_links);
+                write_display_attrs(
+                    out,
+                    &tag,
+                    &attrs_ref,
+                    ctx.block_remote_images,
+                    ctx.clean_links,
+                    blocked,
+                );
                 out.push('>');
                 if !is_void_html_tag(&tag) {
                     if bold {
@@ -2184,5 +2363,65 @@ mod tests {
         assert!(!stripped.contains("tracker.example"), "{stripped}");
         assert!(!stripped.contains("http-equiv"), "{stripped}");
         assert!(blocked >= 6, "blocked={blocked}, stripped={stripped}");
+    }
+
+    #[test]
+    fn display_sanitizer_blocks_remote_video_background_style_and_unsafe_uris_tags() {
+        let raw = concat!(
+            "<meta http-equiv=\"refresh\" content=\"0;url=https://evil.example\">",
+            "<base href=\"https://evil.example/\">",
+            "<form action=\"https://evil.example/post\"><input type=\"text\"></form>",
+            "<svg><image href=\"https://tracker.example/svg.png\" /><script>alert(1)</script></svg>",
+            "<video poster=\"https://tracker.example/poster.jpg\" src=\"https://tracker.example/v.mp4\">Video</video>",
+            "<table background=\"https://tracker.example/tbl.png\"><tr><td background=\"//tracker.example/td.png\">A</td><td>B</td></tr></table>",
+            "<div style=\"background-image: url(&#x68;ttps://tracker.example/bg.png); color: red\">Styled</div>",
+            "<div style=\"background-image: url(data:image/png;base64,AAA)\">InlineBg</div>",
+            "<a href=\"javascript:alert(1)\">js</a>",
+            "<a href=\"&#106;avascript:alert(2)\">ent</a>",
+            "<a href=\"vbscript:msgbox(1)\">vbs</a>",
+            "<a href=\"https://safe.example/doc?utm_source=x\">ok</a>",
+            "<a href=\"mailto:a@example.com\">mail</a>",
+            "<img src=\"data:text/html,<script>1</script>\">",
+            "<img src=\"data:image/png;base64,BBB\">"
+        );
+        let (clean, blocked) = sanitize_html_for_display_with_options(raw, true, true);
+        assert_eq!(blocked, 6, "clean: {clean}");
+        assert!(!clean.contains("<meta"), "{clean}");
+        assert!(!clean.contains("<base"), "{clean}");
+        assert!(!clean.contains("<form"), "{clean}");
+        assert!(!clean.contains("<svg"), "{clean}");
+        assert!(!clean.contains("tracker.example"), "{clean}");
+        assert!(!clean.contains("poster="), "{clean}");
+        assert!(!clean.contains("background="), "{clean}");
+        assert!(!clean.contains("javascript:"), "{clean}");
+        assert!(!clean.contains("vbscript:"), "{clean}");
+        assert!(!clean.contains("data:text/html"), "{clean}");
+        assert!(clean.contains("Video</video>"), "{clean}");
+        assert!(clean.contains("color: red"), "{clean}");
+        assert!(clean.contains("url(data:image/png;base64,AAA)"), "{clean}");
+        assert!(
+            clean.contains("href=\"https://safe.example/doc\""),
+            "{clean}"
+        );
+        assert!(clean.contains("href=\"mailto:a@example.com\""), "{clean}");
+        assert!(
+            clean.contains("src=\"data:image/png;base64,BBB\""),
+            "{clean}"
+        );
+
+        let (allowed, allowed_blocked) = sanitize_html_for_display_with_options(
+            "<video poster=\"https://cdn.example/p.jpg\">V</video><div style=\"background:url(https://cdn.example/b.png)\">D</div>",
+            false,
+            false,
+        );
+        assert_eq!(allowed_blocked, 0);
+        assert!(
+            allowed.contains("poster=\"https://cdn.example/p.jpg\""),
+            "{allowed}"
+        );
+        assert!(
+            allowed.contains("url(https://cdn.example/b.png)"),
+            "{allowed}"
+        );
     }
 }

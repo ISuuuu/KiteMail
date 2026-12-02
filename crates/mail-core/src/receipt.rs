@@ -180,9 +180,13 @@ pub(crate) fn raw_headers(parsed: &mail_parser::Message, name: &str) -> Vec<Stri
 fn addresses(value: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for item in value.split(',') {
-        let addr = match (item.find('<'), item.rfind('>')) {
-            (Some(a), Some(b)) if a < b => item[a + 1..b].trim().to_string(),
-            _ => item
+        let addr = match item.rmatch_indices('<').find_map(|(a, _)| {
+            item[a + 1..]
+                .find('>')
+                .map(|rel_b| item[a + 1..a + 1 + rel_b].trim().to_string())
+        }) {
+            Some(addr) => addr,
+            None => item
                 .split_whitespace()
                 .find(|w| w.contains('@'))
                 .unwrap_or_default()
@@ -847,5 +851,17 @@ mod tests {
         assert!(parsed
             .subject()
             .is_some_and(|s| s.contains("Read: 机密周报")));
+    }
+
+    #[test]
+    fn addresses_uses_rightmost_angle_pair_ignoring_spoofed_display_addr() {
+        let list = address_list(
+            "\"Fake <a@b.com>\" <c@d.com>, \"Bob <x@y.com>\" <real@example.org> (Note)",
+        );
+        assert_eq!(list, vec!["c@d.com", "real@example.org"]);
+        assert!(!contains_identity(
+            "\"Fake <own@example.com>\" <attacker@evil.com>",
+            &["own@example.com".to_string()]
+        ));
     }
 }

@@ -46,9 +46,39 @@ pub struct JmapEmailSummary {
     pub flagged: bool,
 }
 
+fn validate_jmap_endpoint(raw_url: &str) -> Result<url::Url, String> {
+    let parsed =
+        url::Url::parse(raw_url.trim()).map_err(|_| "JMAP 端点地址格式无效".to_string())?;
+    let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) else {
+        return Err("JMAP 端点缺少主机名".to_string());
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("JMAP 端点禁止内嵌凭据".to_string());
+    }
+    match parsed.scheme() {
+        "https" => Ok(parsed),
+        "http" if crate::proxy::is_loopback_host(host) => Ok(parsed),
+        "http" => Err("JMAP 非回环端点禁止使用明文 http://，请改用 https://".to_string()),
+        _ => Err("JMAP 端点仅支持 https:// 协议".to_string()),
+    }
+}
+
+fn ensure_same_origin(base: &url::Url, target: &str) -> Result<url::Url, String> {
+    let parsed = validate_jmap_endpoint(target)?;
+    let same = parsed.scheme().eq_ignore_ascii_case(base.scheme())
+        && parsed.host() == base.host()
+        && parsed.port_or_known_default() == base.port_or_known_default();
+    if !same {
+        return Err("已拦截跨源或协议降级的 JMAP apiUrl".to_string());
+    }
+    Ok(parsed)
+}
+
 pub fn discover_session(base_url: &str, bearer_or_basic_auth: &str) -> Result<JmapSession, String> {
-    let url = format!("{}/.well-known/jmap", base_url.trim_end_matches('/'));
+    let base = validate_jmap_endpoint(base_url)?;
+    let url = format!("{}/.well-known/jmap", base.as_str().trim_end_matches('/'));
     let agent = ureq::AgentBuilder::new()
+        .redirects(0)
         .timeout(Duration::from_secs(15))
         .build();
     let resp = agent
@@ -60,7 +90,14 @@ pub fn discover_session(base_url: &str, bearer_or_basic_auth: &str) -> Result<Jm
     let body: Value = resp
         .into_json()
         .map_err(|e| format!("JMAP 会话 JSON 解析失败: {e}"))?;
-    parse_session(&body)
+    parse_session_for_base(&body, base_url)
+}
+
+pub fn parse_session_for_base(body: &Value, base_url: &str) -> Result<JmapSession, String> {
+    let base = validate_jmap_endpoint(base_url)?;
+    let session = parse_session(body)?;
+    ensure_same_origin(&base, &session.api_url)?;
+    Ok(session)
 }
 
 pub fn parse_session(body: &Value) -> Result<JmapSession, String> {
@@ -69,6 +106,7 @@ pub fn parse_session(body: &Value) -> Result<JmapSession, String> {
         .and_then(|v| v.as_str())
         .ok_or_else(|| "JMAP 会话缺少 apiUrl".to_string())?
         .to_string();
+    validate_jmap_endpoint(&api_url)?;
     let download_url = body
         .get("downloadUrl")
         .and_then(|v| v.as_str())
@@ -103,11 +141,23 @@ pub fn parse_session(body: &Value) -> Result<JmapSession, String> {
     })
 }
 
+pub fn jmap_call_for_base(
+    session: &JmapSession,
+    base_url: &str,
+    auth_header: &str,
+    method_calls: Vec<Value>,
+) -> Result<Value, String> {
+    let base = validate_jmap_endpoint(base_url)?;
+    ensure_same_origin(&base, &session.api_url)?;
+    jmap_call(session, auth_header, method_calls)
+}
+
 pub fn jmap_call(
     session: &JmapSession,
     auth_header: &str,
     method_calls: Vec<Value>,
 ) -> Result<Value, String> {
+    validate_jmap_endpoint(&session.api_url)?;
     let payload = json!({
         "using": [
             "urn:ietf:params:jmap:core",
@@ -117,6 +167,7 @@ pub fn jmap_call(
         "methodCalls": method_calls,
     });
     let agent = ureq::AgentBuilder::new()
+        .redirects(0)
         .timeout(Duration::from_secs(20))
         .build();
     let resp = agent
@@ -255,5 +306,46 @@ mod tests {
         kw.insert("$seen".to_string(), true);
         kw.insert("$flagged".to_string(), true);
         assert_eq!(parse_keywords(&kw), (false, true));
+    }
+
+    #[test]
+    fn validates_https_same_origin_and_allows_loopback_http() {
+        let sess_body = json!({
+            "apiUrl": "https://mail.example/jmap/api/",
+            "primaryAccounts": { "urn:ietf:params:jmap:mail": "u1" }
+        });
+        assert!(parse_session_for_base(&sess_body, "https://mail.example").is_ok());
+
+        // 拒绝非回环明文 http:// 与跨源/端口不一致/协议降级 apiUrl。
+        let http_body = json!({
+            "apiUrl": "http://mail.example/jmap/api/",
+            "primaryAccounts": { "urn:ietf:params:jmap:mail": "u1" }
+        });
+        assert!(parse_session(&http_body).is_err());
+        assert!(parse_session_for_base(&sess_body, "https://evil.example").is_err());
+        assert!(parse_session_for_base(&sess_body, "https://mail.example:8443").is_err());
+
+        // 回环测试允许 http:// 同源。
+        let loopback_body = json!({
+            "apiUrl": "http://127.0.0.1:8080/jmap/api/",
+            "primaryAccounts": { "urn:ietf:params:jmap:mail": "u1" }
+        });
+        let local_sess = parse_session_for_base(&loopback_body, "http://127.0.0.1:8080").unwrap();
+        assert_eq!(local_sess.account_id, "u1");
+        assert!(parse_session_for_base(&loopback_body, "http://127.0.0.1:9090").is_err());
+
+        // jmap_call 直接校验 session.api_url。
+        let insecure = JmapSession {
+            api_url: "http://evil.example/api".to_string(),
+            download_url: String::new(),
+            upload_url: String::new(),
+            account_id: "u1".to_string(),
+            capabilities: Vec::new(),
+        };
+        assert!(jmap_call(&insecure, "Bearer tok", vec![]).is_err());
+        let valid_sess = parse_session(&sess_body).unwrap();
+        assert!(
+            jmap_call_for_base(&valid_sess, "https://other.example", "Bearer tok", vec![]).is_err()
+        );
     }
 }

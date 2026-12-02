@@ -31,7 +31,7 @@ pub enum AuthBackend {
     MicrosoftGraphOAuth2,
 }
 
-/// WP-06：发信别名配置（对齐 Linux `src/config/account.rs` AliasConfig）。
+/// 发信别名配置。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SendAsAlias {
@@ -41,7 +41,7 @@ pub struct SendAsAlias {
     pub is_default: bool,
 }
 
-/// WP-06：多命名 HTML/文本签名配置（对齐 Linux `NamedSignature`）。
+/// 多命名 HTML/文本签名配置。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NamedSignature {
@@ -201,7 +201,7 @@ impl AccountConfig {
         (String::new(), false)
     }
 
-    /// 新邮件使用的签名正文，以及它是不是 HTML（对齐 Linux `AccountConfig::signature_set`）。
+    /// 新邮件使用的签名正文，以及它是不是 HTML。
     /// `default_new_signature == None` 表示「不使用签名」；仅在尚未迁移命名签名列表时退回旧单签名 `signature`。
     pub fn primary_signature(&self) -> (String, bool) {
         self.resolve_signature(self.default_new_signature)
@@ -220,7 +220,7 @@ impl AccountConfig {
     /// 因此不同账号下的同名文件夹互不影响。
     ///
     /// 注意：**隐藏 ≠ 停止后台预取 ≠ 删除本地数据**。隐藏只让侧栏不渲染该行，
-    /// 同步与后台预取仍照常覆盖它，本地缓存也不受影响。若以后要复刻 Linux 的
+    /// 同步与后台预取仍照常覆盖它，本地缓存也不受影响。若以后需要
     /// 「同步时排除隐藏文件夹」，后台文件夹选择器应调用本方法（或读 `hidden_folders`），
     /// 不要再另存一份隐藏列表。
     pub fn is_folder_hidden(&self, path: &str) -> bool {
@@ -645,8 +645,7 @@ pub struct AppPreferences {
     /// L-6：阅读器在下方时列表的高度，逻辑像素；`None` 用默认 360。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub list_below_height: Option<f32>,
-    // ---- WP-05：专注模式（对齐 Linux `src/config/focus.rs` FocusMode，
-    //      兼容映射保留既有 5 个 `focus_*` 旧字段，不迁移不丢数据） ----
+    // ---- 专注模式（兼容映射保留既有 5 个 `focus_*` 旧字段，不迁移不丢数据） ----
     /// 专注模式下折叠列表头部（搜索 / 筛选 / 计数 / 排序收进 ⋯ 菜单）。
     #[serde(default = "default_true")]
     pub focus_list_header: bool,
@@ -725,10 +724,10 @@ pub struct AppPreferences {
     pub focus_unified_trash: bool,
     #[serde(default = "default_true")]
     pub focus_unified_snoozed: bool,
-    /// 专注模式消息列表摘要行数（0..=3，对齐 Linux `preview_line_count`）。
+    /// 专注模式消息列表摘要行数（0..=3）。
     #[serde(default = "default_focus_preview_lines")]
     pub focus_preview_lines: u32,
-    /// 专注模式消息列表布局：`"cards"` / `"single_line"` / `"automatic"`（对齐 Linux `ListLayout`）。
+    /// 专注模式消息列表布局：`"cards"` / `"single_line"` / `"automatic"`。
     #[serde(default = "default_focus_layout")]
     pub focus_layout: String,
     // ---- WP-05：侧边栏 ----
@@ -816,7 +815,7 @@ pub struct AppPreferences {
     #[serde(default = "default_true")]
     pub app_lock_on_system_lock: bool,
     // ---- WP-05：系统 ----
-    /// 已下载邮件保留天数（`0` = 永久；对齐 Linux `[0, 365, 90, 30]`）。
+    /// 已下载邮件保留天数（`0` = 永久，常用选项：`0` / `365` / `90` / `30`）。
     #[serde(default)]
     pub keep_downloads_days: u32,
     /// 登录时自启动（Windows 注册表 `HKCU\...\Run`，见 `autostart` 模块）。
@@ -1193,8 +1192,8 @@ impl AppPreferences {
         ListColumn::from_keys(&self.list_columns)
     }
 
-    /// WP-05：`sender` 是否被黑名单屏蔽。完整邮箱精确匹配；裸域名（如
-    /// `example.com`）匹配该域及其子域（对齐 Linux `app/filters.rs::is_blacklisted`）。
+    /// `sender` 是否被黑名单屏蔽。完整邮箱精确匹配；裸域名（如
+    /// `example.com`）匹配该域及其子域。
     pub fn is_sender_blocked(&self, sender: &str) -> bool {
         let addr = normalize_sender_email(sender);
         if addr.is_empty() {
@@ -1439,13 +1438,13 @@ impl Default for AppPreferences {
 }
 
 // ---------------------------------------------------------------------------
-// WP-05：移植 Linux 的可枚举配置（工具栏按钮 / 列表列 / 通知按钮）与辅助统计。
+// 可枚举配置（工具栏按钮 / 列表列 / 通知按钮）与辅助统计。
 // ---------------------------------------------------------------------------
 
-/// 内置新邮件提示音名（对齐 Linux `BUILTIN_SOUNDS`；无音频后端时仅存配置）。
+/// 内置新邮件提示音名（无音频后端时仅存配置）。
 pub const BUILTIN_SOUNDS: [&str; 4] = ["click", "hum", "string", "swing"];
 
-/// 阅读器工具栏上的一个按钮（对齐 Linux `src/config/toolbar.rs::ToolbarItem`）。
+/// 阅读器工具栏上的一个按钮。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ToolbarItem {
     Reply,
@@ -1556,7 +1555,7 @@ impl Default for ReaderToolbarLayout {
 }
 
 impl ReaderToolbarLayout {
-    /// 左组最多容纳的按钮数（对齐 Linux `TOOLBAR_LEFT_MAX`）。
+    /// 左组最多容纳的按钮数。
     pub const LEFT_MAX: usize = 7;
 
     /// 从配置 key 列表重建（去重、跳过未知名、左组截断到上限）。
@@ -1645,7 +1644,7 @@ pub enum ToolbarSide {
     Right,
 }
 
-/// 单行宽表消息列表的一列（对齐 Linux `src/config/look.rs::ListColumn` 12 列）。
+/// 单行宽表消息列表的一列（共 12 列）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ListColumn {
     Star,
@@ -1678,7 +1677,7 @@ impl ListColumn {
         ListColumn::Date,
     ];
 
-    /// 单行列表默认显示的列（对齐 Linux `ListColumn::DEFAULT`）。
+    /// 单行列表默认显示的列。
     pub const DEFAULT: [ListColumn; 7] = [
         ListColumn::Star,
         ListColumn::Replied,
@@ -1753,7 +1752,7 @@ impl ListColumn {
     }
 }
 
-/// 通知可携带的一个操作按钮（对齐 Linux `NotificationButton`）。
+/// 通知可携带的一个操作按钮。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NotificationButton {
     MarkRead,
@@ -1805,8 +1804,7 @@ impl NotificationButton {
     }
 }
 
-/// 新邮件通知携带的操作按钮集合：六个中最多三个（对齐 Linux 上限，
-/// Windows 通知 portal 同样只显示三条）。
+/// 新邮件通知携带的操作按钮集合：六个中最多三个（Windows 通知同样只显示三条）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NotificationButtons {
     pub mark_read: bool,
@@ -1819,7 +1817,7 @@ pub struct NotificationButtons {
 
 impl Default for NotificationButtons {
     fn default() -> Self {
-        // 对齐 Linux：默认携带 标记已读 / 归档 / 删除。
+        // 默认携带 标记已读 / 归档 / 删除。
         NotificationButtons {
             mark_read: true,
             archive: true,
@@ -3319,7 +3317,7 @@ smtp_separate_credentials = false
         // Missing file yields defaults without error.
         let defaults = load_preferences_in(&base).expect("load missing file");
         assert_eq!(defaults, AppPreferences::default());
-        // WP-07：新用户默认主题对齐 Linux 首位 `system`。
+        // 新用户默认主题为 `system`。
         assert_eq!(defaults.theme_id, "system");
         assert!(defaults.sidebar_favorite_folders.is_empty());
         assert!(defaults.sidebar_hidden_folders.is_empty());
@@ -3564,7 +3562,7 @@ smtp_separate_credentials = false
         // 无效发件人（不含 @）不写入白名单。
         assert_eq!(prefs.allow_remote_sender("(未知发件人)"), None);
 
-        // 字号范围钳制在 50..=250（WP-04 对齐 Linux READER_ZOOM_STEPS）。
+        // 字号范围钳制在 50..=250。
         assert_eq!(clamp_reader_zoom(40), 50);
         assert_eq!(clamp_reader_zoom(50), 50);
         assert_eq!(clamp_reader_zoom(100), 100);
@@ -3596,7 +3594,7 @@ smtp_separate_credentials = false
         fs::create_dir_all(&base).unwrap();
 
         // 空文件走 serde 反序列化路径：全部字段按 serde/Default 回落，
-        // 应与 `AppPreferences::default()` 完全一致（WP-04 对齐 Linux）。
+        // 应与 `AppPreferences::default()` 完全一致。
         fs::write(preferences_file_in(&base), "").expect("write empty prefs");
         let parsed = load_preferences_in(&base).expect("load empty file");
         assert_eq!(parsed, AppPreferences::default());
@@ -3840,8 +3838,7 @@ smtp_separate_credentials = false
         let _ = fs::remove_dir_all(&base);
     }
 
-    /// WP-05：专注模式全部布尔默认值对齐 Linux `FocusMode::default()`
-    ///（含 2 个 Windows 专属行为位），共 34 项。
+    /// 专注模式全部布尔默认值（含 2 个 Windows 专属行为位），共 34 项。
     #[test]
     fn wp05_focus_mode_defaults_match_linux() {
         let p = AppPreferences::default();

@@ -66,10 +66,17 @@ struct Parts<'a> {
 }
 
 fn parts(uri: &str) -> Option<Parts<'_>> {
-    let lower = uri.get(..8)?.to_ascii_lowercase();
-    let rest_at = if lower.starts_with("https://") {
+    let rest_at = if uri
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"https://"))
+    {
         8
-    } else if lower.starts_with("http://") {
+    } else if uri
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"http://"))
+    {
         7
     } else {
         return None;
@@ -83,7 +90,7 @@ fn parts(uri: &str) -> Option<Parts<'_>> {
         None => (before_fragment, None),
     };
     let after_scheme = head.get(rest_at..)?;
-    let (authority, path) = match after_scheme.find('/') {
+    let (authority, path) = match after_scheme.find(['/', '\\']) {
         Some(i) => after_scheme.split_at(i),
         None => (after_scheme, ""),
     };
@@ -353,6 +360,23 @@ mod tests {
         assert_eq!(
             clean_link("https://example.org/item?%75tm_source=nl&%66bclid=9&page=2"),
             "https://example.org/item?page=2"
+        );
+    }
+
+    #[test]
+    fn handles_http_utf8_idn_and_blocks_backslash_authority_bypass() {
+        assert_eq!(clean_link("http://中国.cn?utm_source=1"), "http://中国.cn");
+        assert_eq!(
+            clean_link("http://中国.cn/路径?id=7&fbclid=abc"),
+            "http://中国.cn/路径?id=7"
+        );
+        assert_eq!(validate_web_target("https://\\evil.com"), None);
+        assert_eq!(validate_web_target("http://\\evil.com/path"), None);
+        assert_eq!(
+            unwrap_redirect(
+                "https://nam12.safelinks.protection.outlook.com/?url=https%3A%2F%2F%5Cevil.com"
+            ),
+            None
         );
     }
 }

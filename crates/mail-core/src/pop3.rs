@@ -11,19 +11,34 @@
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
 const POP3_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const POP3_IO_TIMEOUT: Duration = Duration::from_secs(20);
+const POP3_MAX_STATUS_LINE_BYTES: usize = 64 * 1024;
+const POP3_MAX_LINE_BYTES: usize = 1024 * 1024;
+const POP3_MAX_MULTILINE_BYTES: usize = 50 * 1024 * 1024;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pop3Config {
     pub host: String,
     pub port: u16,
     pub tls: bool,
     pub username: String,
     pub password: String,
+}
+
+impl std::fmt::Debug for Pop3Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pop3Config")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("tls", &self.tls)
+            .field("username", &self.username)
+            .field("password", &"***")
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,18 +120,33 @@ impl Pop3Client {
     }
 
     async fn read_status_line(&mut self) -> Result<String, String> {
+        self.read_status_line_with_limit(POP3_MAX_STATUS_LINE_BYTES)
+            .await
+    }
+
+    async fn read_status_line_with_limit(
+        &mut self,
+        max_line_bytes: usize,
+    ) -> Result<String, String> {
         let mut buf = Vec::new();
-        let n = tokio::time::timeout(POP3_IO_TIMEOUT, self.reader.read_until(b'\n', &mut buf))
+        let mut limited = (&mut self.reader).take((max_line_bytes + 1) as u64);
+        let n = tokio::time::timeout(POP3_IO_TIMEOUT, limited.read_until(b'\n', &mut buf))
             .await
             .map_err(|_| "POP3 读取超时".to_string())?
             .map_err(|e| format!("POP3 读取失败: {e}"))?;
         if n == 0 {
             return Err("POP3 连接已关闭".to_string());
         }
+        if buf.len() > max_line_bytes {
+            return Err(format!("POP3 状态行超过 {max_line_bytes} 字节上限"));
+        }
         Ok(String::from_utf8_lossy(trim_crlf(&buf)).into_owned())
     }
 
     async fn send_cmd(&mut self, cmd: &str) -> Result<String, String> {
+        if cmd.contains(['\r', '\n', '\0']) {
+            return Err("POP3 命令包含非法换行或控制字符".to_string());
+        }
         let wire = format!("{cmd}\r\n");
         tokio::time::timeout(
             POP3_IO_TIMEOUT,
@@ -138,17 +168,35 @@ impl Pop3Client {
     }
 
     async fn read_multiline(&mut self) -> Result<Vec<u8>, String> {
+        self.read_multiline_with_limits(POP3_MAX_LINE_BYTES, POP3_MAX_MULTILINE_BYTES)
+            .await
+    }
+
+    async fn read_multiline_with_limits(
+        &mut self,
+        max_line_bytes: usize,
+        max_total_bytes: usize,
+    ) -> Result<Vec<u8>, String> {
         let mut out = Vec::new();
         let mut buf = Vec::new();
+        let mut total_read = 0usize;
         loop {
             buf.clear();
-            let n = tokio::time::timeout(POP3_IO_TIMEOUT, self.reader.read_until(b'\n', &mut buf))
+            let mut limited = (&mut self.reader).take((max_line_bytes + 1) as u64);
+            let n = tokio::time::timeout(POP3_IO_TIMEOUT, limited.read_until(b'\n', &mut buf))
                 .await
                 .map_err(|_| "POP3 读取多行超时".to_string())?
                 .map_err(|e| format!("POP3 读取多行失败: {e}"))?;
             if n == 0 {
                 return Err("POP3 连接在多行响应结束前意外关闭".to_string());
             }
+            if buf.len() > max_line_bytes {
+                return Err(format!("POP3 多行单行长度超过 {max_line_bytes} 字节上限"));
+            }
+            total_read = total_read
+                .checked_add(n)
+                .filter(|&sum| sum <= max_total_bytes)
+                .ok_or_else(|| format!("POP3 多行响应超过 {max_total_bytes} 字节上限"))?;
             let trimmed = trim_crlf(&buf);
             if trimmed == b"." {
                 break;
@@ -161,6 +209,9 @@ impl Pop3Client {
     }
 
     async fn login(&mut self, user: &str, pass: &str) -> Result<(), String> {
+        if user.contains(['\r', '\n', '\0']) || pass.contains(['\r', '\n', '\0']) {
+            return Err("POP3 用户名或密码包含非法换行或控制字符".to_string());
+        }
         self.send_cmd(&format!("USER {user}")).await?;
         self.send_cmd(&format!("PASS {pass}")).await?;
         Ok(())
@@ -379,5 +430,63 @@ mod tests {
         client.dele(1).await.unwrap();
         client.quit().await.unwrap();
         srv.await.unwrap();
+    }
+
+    #[test]
+    fn pop3_config_debug_redacts_password() {
+        let cfg = Pop3Config {
+            host: "pop.example.com".to_string(),
+            port: 995,
+            tls: true,
+            username: "alice".to_string(),
+            password: "super-secret-password".to_string(),
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("super-secret-password"), "{dbg}");
+        assert!(dbg.contains("***"), "{dbg}");
+    }
+
+    #[tokio::test]
+    async fn pop3_rejects_crlf_injection_and_enforces_line_and_total_limits() {
+        let (_server, client_io) = tokio::io::duplex(256);
+        let mut client = Pop3Client {
+            reader: BufReader::new(Box::new(client_io)),
+        };
+        assert!(client.send_cmd("USER alice\r\nQUIT").await.is_err());
+        assert!(client.send_cmd("USER alice\nQUIT").await.is_err());
+        assert!(client.login("alice\r\nQUIT", "pw").await.is_err());
+        assert!(client.login("alice", "pw\r\nDELE 1").await.is_err());
+
+        // Single status line exceeding limit must fail without reading unbounded data.
+        let (mut srv_line, cli_line) = tokio::io::duplex(256);
+        let mut line_client = Pop3Client {
+            reader: BufReader::new(Box::new(cli_line)),
+        };
+        let writer = tokio::spawn(async move {
+            let _ = srv_line.write_all(&[b'A'; 128]).await;
+        });
+        let err = line_client
+            .read_status_line_with_limit(64)
+            .await
+            .unwrap_err();
+        writer.await.unwrap();
+        assert!(err.contains("64"), "{err}");
+
+        // Multiline single-line limit and total byte limit.
+        let (mut srv_ml, cli_ml) = tokio::io::duplex(512);
+        let mut ml_client = Pop3Client {
+            reader: BufReader::new(Box::new(cli_ml)),
+        };
+        let writer2 = tokio::spawn(async move {
+            let _ = srv_ml
+                .write_all(b"line1-1234567890\r\nline2-1234567890\r\n.\r\n")
+                .await;
+        });
+        let err2 = ml_client
+            .read_multiline_with_limits(64, 24)
+            .await
+            .unwrap_err();
+        writer2.await.unwrap();
+        assert!(err2.contains("24"), "{err2}");
     }
 }

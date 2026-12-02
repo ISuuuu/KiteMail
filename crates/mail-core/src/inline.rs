@@ -26,6 +26,33 @@ pub struct InlineImage {
     pub data: Vec<u8>,
 }
 
+fn has_tag_prefix_ci(slice: &str, prefix: &str) -> bool {
+    let bytes = slice.as_bytes();
+    let p = prefix.as_bytes();
+    bytes.len() >= p.len()
+        && bytes[..p.len()].eq_ignore_ascii_case(p)
+        && bytes
+            .get(p.len())
+            .is_none_or(|b| *b == b'>' || b.is_ascii_whitespace() || *b == b'/')
+}
+
+fn find_tag_end_quote_aware(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(i),
+            None => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 /// 把 HTML 里的 `data:image/…;base64,…` 换成 `cid:…`（跳过 `<pre>` / `<code>` 与非标签文本）。
 ///
 /// 返回改写后的 HTML 和要去重发送的图片；相同字节只保留一张。非图片
@@ -46,6 +73,44 @@ pub fn extract_data_images(html: &str) -> (String, Vec<InlineImage>) {
         let tag_start = cursor + rel_lt;
         out.push_str(&html[cursor..tag_start]);
 
+        if pre_depth > 0 || code_depth > 0 {
+            let candidate = &html[tag_start..];
+            let is_pre_or_code_tag = has_tag_prefix_ci(candidate, "</pre")
+                || has_tag_prefix_ci(candidate, "</code")
+                || has_tag_prefix_ci(candidate, "<pre")
+                || has_tag_prefix_ci(candidate, "<code");
+            if !is_pre_or_code_tag {
+                out.push('<');
+                cursor = tag_start + 1;
+                continue;
+            }
+            let is_closing = candidate.as_bytes().get(1) == Some(&b'/');
+            let tag_end = if is_closing {
+                candidate.find('>').map(|rel| tag_start + rel)
+            } else {
+                find_tag_end_quote_aware(bytes, tag_start + 1)
+            };
+            let Some(tag_end) = tag_end else {
+                out.push_str(candidate);
+                break;
+            };
+            let inner = &html[tag_start + 1..tag_end];
+            let trimmed = inner.trim();
+            let self_closing = !is_closing && trimmed.ends_with('/');
+            if has_tag_prefix_ci(candidate, "</pre") {
+                pre_depth = pre_depth.saturating_sub(1);
+            } else if has_tag_prefix_ci(candidate, "</code") {
+                code_depth = code_depth.saturating_sub(1);
+            } else if has_tag_prefix_ci(candidate, "<pre") && !self_closing {
+                pre_depth += 1;
+            } else if has_tag_prefix_ci(candidate, "<code") && !self_closing {
+                code_depth += 1;
+            }
+            out.push_str(&html[tag_start..=tag_end]);
+            cursor = tag_end + 1;
+            continue;
+        }
+
         if html[tag_start..].starts_with("<!--") {
             let end = html[tag_start + 4..]
                 .find("-->")
@@ -56,24 +121,7 @@ pub fn extract_data_images(html: &str) -> (String, Vec<InlineImage>) {
             continue;
         }
 
-        let mut i = tag_start + 1;
-        let mut quote: Option<u8> = None;
-        let mut tag_end = None;
-        while i < bytes.len() {
-            let b = bytes[i];
-            match quote {
-                Some(q) if b == q => quote = None,
-                Some(_) => {}
-                None if b == b'"' || b == b'\'' => quote = Some(b),
-                None if b == b'>' => {
-                    tag_end = Some(i);
-                    break;
-                }
-                None => {}
-            }
-            i += 1;
-        }
-        let Some(tag_end) = tag_end else {
+        let Some(tag_end) = find_tag_end_quote_aware(bytes, tag_start + 1) else {
             out.push_str(&html[tag_start..]);
             break;
         };
@@ -106,12 +154,7 @@ pub fn extract_data_images(html: &str) -> (String, Vec<InlineImage>) {
             }
         }
 
-        if is_closing
-            || pre_depth > 0
-            || code_depth > 0
-            || trimmed.starts_with('!')
-            || trimmed.starts_with('?')
-        {
+        if is_closing || trimmed.starts_with('!') || trimmed.starts_with('?') {
             out.push_str(&html[tag_start..=tag_end]);
         } else {
             out.push('<');
@@ -124,31 +167,90 @@ pub fn extract_data_images(html: &str) -> (String, Vec<InlineImage>) {
 }
 
 fn rewrite_tag_attrs(inner: &str, images: &mut Vec<InlineImage>) -> String {
-    let lower = inner.to_ascii_lowercase();
-    let mut out = String::with_capacity(inner.len());
-    let mut pos = 0usize;
+    let bytes = inner.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut emitted = 0usize;
 
-    while let Some((at, kind)) = next_attr(&lower, pos) {
-        let Some((value_start, value_end, value, quote)) = attr_value(inner, at, kind.len()) else {
-            out.push_str(&inner[pos..at + kind.len()]);
-            pos = at + kind.len();
-            continue;
-        };
-        out.push_str(&inner[pos..value_start]);
-        let rewritten = match kind {
-            Attr::Src => image_from_data_uri(value)
-                .map(|(mime, data)| format!("cid:{}", add_image(mime, data, images))),
-            Attr::Style => rewrite_css_urls(value, images),
-        };
-        match rewritten {
-            Some(value) => out.push_str(&value),
-            None => out.push_str(value),
-        }
-        // 值的收尾引号原样保留。
-        out.push(quote);
-        pos = value_end;
+    let mut pos = 0usize;
+    while pos < len && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
     }
-    out.push_str(&inner[pos..]);
+    while pos < len && !bytes[pos].is_ascii_whitespace() && bytes[pos] != b'/' {
+        pos += 1;
+    }
+
+    while pos < len {
+        while pos < len && (bytes[pos].is_ascii_whitespace() || bytes[pos] == b'/') {
+            pos += 1;
+        }
+        if pos >= len {
+            break;
+        }
+
+        let name_start = pos;
+        while pos < len
+            && !bytes[pos].is_ascii_whitespace()
+            && bytes[pos] != b'='
+            && bytes[pos] != b'/'
+        {
+            pos += 1;
+        }
+        let attr_name = &inner[name_start..pos];
+        let kind = if attr_name.eq_ignore_ascii_case("src") {
+            Some(Attr::Src)
+        } else if attr_name.eq_ignore_ascii_case("style") {
+            Some(Attr::Style)
+        } else {
+            None
+        };
+
+        let mut eq_scan = pos;
+        while eq_scan < len && bytes[eq_scan].is_ascii_whitespace() {
+            eq_scan += 1;
+        }
+        if eq_scan >= len || bytes[eq_scan] != b'=' {
+            continue;
+        }
+
+        pos = eq_scan + 1;
+        while pos < len && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= len {
+            break;
+        }
+
+        let quote = bytes[pos];
+        if quote == b'"' || quote == b'\'' {
+            let value_start = pos + 1;
+            let Some(rel_close) = inner[value_start..].find(quote as char) else {
+                break;
+            };
+            let value_end = value_start + rel_close;
+            let value = &inner[value_start..value_end];
+            if let Some(kind) = kind {
+                let rewritten = match kind {
+                    Attr::Src => image_from_data_uri(value)
+                        .map(|(mime, data)| format!("cid:{}", add_image(mime, data, images))),
+                    Attr::Style => rewrite_css_urls(value, images),
+                };
+                if let Some(rewritten) = rewritten {
+                    out.push_str(&inner[emitted..value_start]);
+                    out.push_str(&rewritten);
+                    out.push(quote as char);
+                    emitted = value_end + 1;
+                }
+            }
+            pos = value_end + 1;
+        } else {
+            while pos < len && !bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+        }
+    }
+
+    out.push_str(&inner[emitted..]);
     out
 }
 
@@ -159,59 +261,6 @@ enum Attr {
     Src,
     /// `style="…url(data:…)…"`
     Style,
-}
-
-impl Attr {
-    fn len(self) -> usize {
-        match self {
-            Attr::Src => 4,
-            Attr::Style => 6,
-        }
-    }
-}
-
-/// 下一个 ` src=` / ` style=` 的位置（前面必须是空白，避开 `data-src=`）。
-fn next_attr(lower: &str, from: usize) -> Option<(usize, Attr)> {
-    let src = find_attr(lower, from, "src=");
-    let style = find_attr(lower, from, "style=");
-    match (src, style) {
-        (Some(src), Some(style)) if src <= style => Some((src, Attr::Src)),
-        (Some(src), None) => Some((src, Attr::Src)),
-        (_, Some(style)) => Some((style, Attr::Style)),
-        (None, None) => None,
-    }
-}
-
-fn find_attr(lower: &str, from: usize, needle: &str) -> Option<usize> {
-    let mut from = from;
-    while let Some(i) = lower.get(from..)?.find(needle) {
-        let at = from + i;
-        if at > 0 {
-            let prev = lower.as_bytes()[at - 1];
-            if prev.is_ascii_whitespace() || prev == b'/' {
-                return Some(at);
-            }
-        }
-        from = at + needle.len();
-    }
-    None
-}
-
-/// 解析 `attr=` 后面带引号的值：返回（值起点，值后的字节，值，引号）。
-fn attr_value(html: &str, at: usize, attr_len: usize) -> Option<(usize, usize, &str, char)> {
-    let after = html.get(at + attr_len..)?;
-    let trimmed = after.trim_start();
-    let spaces = after.len() - trimmed.len();
-    let quote = trimmed.chars().next().filter(|c| *c == '"' || *c == '\'')?;
-    let value_start = at + attr_len + spaces + quote.len_utf8();
-    let rest = html.get(value_start..)?;
-    let len = rest.find(quote)?;
-    Some((
-        value_start,
-        value_start + len + quote.len_utf8(),
-        &rest[..len],
-        quote,
-    ))
 }
 
 /// style 里每个 `url(data:image/…)` 换成 `url(cid:…)`；没有可换的返回 `None`。
@@ -418,5 +467,33 @@ mod tests {
         let (out, images) = extract_data_images(&html);
         assert!(images.is_empty(), "{out}");
         assert_eq!(out, html);
+    }
+
+    #[test]
+    fn quote_aware_attr_scan_and_pre_quote_recovery() {
+        let html = format!(
+            "<img alt=\"demo src='data:image/png;base64,{PNG}'\" title='style=\"background:url(data:image/png;base64,{PNG})\"' src=\"data:image/png;base64,{PNG}\">\
+             <pre>if a < b && s == \"foo</pre>\
+             <code>if c < d && t == 'bar</code>\
+             <pre><code>nested < tag && x == \"y</code></pre>\
+             <div style=\"background-image:url(data:image/png;base64,{PNG})\">after</div>"
+        );
+        let (out, images) = extract_data_images(&html);
+        assert_eq!(images.len(), 1, "{out}");
+        let cid = &images[0].content_id;
+        // `alt` 和 `title` 内的普通文本保持原样，仅真正属性 `src` 与 `<pre>/<code>` 之后的 `style` 被替换。
+        assert!(
+            out.contains(&format!("alt=\"demo src='data:image/png;base64,{PNG}'\"")),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!(
+                "title='style=\"background:url(data:image/png;base64,{PNG})\"'"
+            )),
+            "{out}"
+        );
+        assert!(out.contains(&format!("src=\"cid:{cid}\"")), "{out}");
+        assert!(out.contains(&format!("url(cid:{cid})")), "{out}");
+        assert!(out.contains("<pre>if a < b && s == \"foo</pre>"), "{out}");
     }
 }

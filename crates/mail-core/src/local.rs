@@ -18,7 +18,42 @@ use crate::config::sanitize_windows_component;
 static DELIVER_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn sanitize_folder_segment(raw: &str) -> Option<String> {
-    sanitize_windows_component(raw, false, None)
+    let seg = sanitize_windows_component(raw, false, None)?;
+    if matches!(seg.to_ascii_lowercase().as_str(), "cur" | "new" | "tmp") {
+        Some(format!("_{seg}"))
+    } else {
+        Some(seg)
+    }
+}
+
+fn collect_folders_recursive(
+    dir: &Path,
+    prefix: &str,
+    out: &mut Vec<String>,
+) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if matches!(name.as_str(), "cur" | "new" | "tmp") {
+            continue;
+        }
+        let path = entry.path();
+        let rel = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if path.join("cur").is_dir() {
+            out.push(rel.clone());
+        }
+        collect_folders_recursive(&path, &rel, out)?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -74,15 +109,7 @@ impl Maildir {
 
     pub fn list_folders(&self) -> std::io::Result<Vec<String>> {
         let mut folders = Vec::new();
-        for entry in std::fs::read_dir(&self.root)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.is_dir() && path.join("cur").is_dir() {
-                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    folders.push(name.to_string());
-                }
-            }
-        }
+        collect_folders_recursive(&self.root, "", &mut folders)?;
         folders.sort();
         Ok(folders)
     }
@@ -162,6 +189,14 @@ impl Maildir {
     }
 }
 
+fn is_mboxrd_from_line(line: &[u8]) -> bool {
+    let rest = line
+        .iter()
+        .position(|&b| b != b'>')
+        .map_or(&[][..], |idx| &line[idx..]);
+    rest.starts_with(b"From ")
+}
+
 /// Split an Mboxrd/Mboxo file into individual RFC 822 raw messages.
 pub fn parse_mbox(mbox_bytes: &[u8]) -> Vec<Vec<u8>> {
     let mut messages = Vec::new();
@@ -177,10 +212,11 @@ pub fn parse_mbox(mbox_bytes: &[u8]) -> Vec<Vec<u8>> {
             continue;
         }
         if in_msg {
-            let unescaped = line
-                .strip_prefix(b">")
-                .filter(|r| r.starts_with(b"From "))
-                .unwrap_or(line);
+            let unescaped = if line.starts_with(b">") && is_mboxrd_from_line(line) {
+                &line[1..]
+            } else {
+                line
+            };
             current.extend_from_slice(unescaped);
         }
     }
@@ -190,13 +226,13 @@ pub fn parse_mbox(mbox_bytes: &[u8]) -> Vec<Vec<u8>> {
     messages
 }
 
-/// Export raw RFC 822 messages into Mbox format.
+/// Export raw RFC 822 messages into reversible Mboxrd format.
 pub fn export_mbox(messages: &[&[u8]]) -> Vec<u8> {
     let mut out = Vec::new();
     for raw in messages {
         out.extend_from_slice(b"From MAILER-DAEMON Thu Jan  1 00:00:00 1970\n");
         for line in raw.split_inclusive(|&b| b == b'\n') {
-            if line.starts_with(b"From ") {
+            if is_mboxrd_from_line(line) {
                 out.push(b'>');
             }
             out.extend_from_slice(line);
@@ -269,5 +305,53 @@ mod tests {
         let entries = md.list_entries("INBOX").unwrap();
         assert_eq!(entries.len(), 16);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reserved_maildir_subdirs_are_prefixed_and_nested_folders_list_recursively() {
+        let dir = std::env::temp_dir().join(format!("hylki-maildir-nested-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let md = Maildir::open(&dir).unwrap();
+
+        assert_eq!(md.folder_dir("cur"), dir.join("_cur"));
+        assert_eq!(md.folder_dir("INBOX/cur"), dir.join("INBOX").join("_cur"));
+        assert_eq!(
+            md.folder_dir("Archive/NEW/sub"),
+            dir.join("Archive").join("_NEW").join("sub")
+        );
+
+        md.deliver("Work/2025/Q1", b"Subject: q1\r\n\r\nhi\r\n", true)
+            .unwrap();
+        md.deliver("INBOX/cur", b"Subject: sub\r\n\r\nok\r\n", false)
+            .unwrap();
+
+        let folders = md.list_folders().unwrap();
+        assert!(folders.contains(&"INBOX".to_string()), "{folders:?}");
+        assert!(folders.contains(&"INBOX/_cur".to_string()), "{folders:?}");
+        assert!(folders.contains(&"Work/2025/Q1".to_string()), "{folders:?}");
+        assert!(
+            !folders.iter().any(|f| f.ends_with("/cur") || f == "cur"),
+            "{folders:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mboxrd_from_escaping_is_reversible_across_multiple_depths() {
+        let raw = b"From: a@example.com\nSubject: mboxrd\n\nFrom line\n>From quoted\n>>From double\n>Normal quote\n";
+        let mbox = export_mbox(&[raw]);
+        let mbox_str = String::from_utf8_lossy(&mbox);
+        assert!(mbox_str.contains("\n>From line\n"), "{mbox_str}");
+        assert!(mbox_str.contains("\n>>From quoted\n"), "{mbox_str}");
+        assert!(mbox_str.contains("\n>>>From double\n"), "{mbox_str}");
+        assert!(mbox_str.contains("\n>Normal quote\n"), "{mbox_str}");
+
+        let parsed = parse_mbox(&mbox);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(
+            parsed[0],
+            b"From: a@example.com\nSubject: mboxrd\n\nFrom line\n>From quoted\n>>From double\n>Normal quote\n\n"
+        );
     }
 }
