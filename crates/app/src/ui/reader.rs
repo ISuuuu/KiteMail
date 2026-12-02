@@ -14,7 +14,6 @@ use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::text::{TextView, TextViewState};
@@ -25,15 +24,20 @@ use gpui_kit::{
     div, px, AppContext, Context, DragMoveEvent, Entity, InteractiveElement, IntoElement,
     ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
 };
-use kitemail_mail_core::config;
-use kitemail_mail_core::imap_client::{plain_text_to_html, sanitize_html_for_display_with_options};
-use kitemail_mail_core::mime::{split_quoted_html, split_quoted_plain};
 use kitemail_mail_core::{AttachmentMeta, MailRequest, MessageDetail, ThreadMessage};
 
 use crate::app::{split_sender, HylkiApp, PopupOcclusionSource, ReceiptCardState};
 use crate::theme;
 use crate::ui::attachment_drawer::{self, AttachmentDrawerDrag, DrawerAttachment};
-use crate::ui::message_window::LinkPreviewTooltip;
+use crate::ui::reader_shared::{
+    self, action_button, render_attachment_chip, render_find_bar, render_quote_section,
+    render_receipt_card, render_remote_images_banner, render_spoof_banner, render_trust_badge,
+    resolve_reader_body, trust_badge_info, LinkPreviewTooltip, ReaderBodyInput,
+    ToolbarMenuOpenHandler,
+};
+pub(crate) use crate::ui::reader_shared::{
+    body_loading, first_snippet_line, format_raw_source, recipient_list,
+};
 use crate::ui::reader_toolbar;
 use crate::ui::{avatar, window_controls};
 use crate::webview_host::BodyView;
@@ -42,94 +46,6 @@ use crate::webview_host::BodyView;
 const HEADER_HEIGHT: f32 = 48.0;
 /// 卡片头像尺寸。
 const CARD_AVATAR: f32 = 34.0;
-
-pub(super) fn body_loading(
-    background: gpui_kit::Hsla,
-    foreground: gpui_kit::Hsla,
-    show_message: bool,
-) -> gpui_kit::Div {
-    let base = v_flex()
-        .w_full()
-        .items_center()
-        .justify_center()
-        .bg(background);
-    if show_message {
-        base.text_sm()
-            .text_color(foreground)
-            .child("正在加载邮件正文…")
-    } else {
-        base
-    }
-}
-
-/// 48px 操作栏上的紧凑图标按钮。
-fn action_button(id: &'static str, icon: IconName, tooltip: &'static str) -> Button {
-    Button::new(id)
-        .ghost()
-        .compact()
-        .icon(icon)
-        .tooltip(tooltip)
-}
-
-/// 收件人预览文本（去空白项后以逗号重排）。
-pub(crate) fn recipient_list(raw: &str) -> String {
-    raw.split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-/// 提取折叠卡片用的单行正文摘要。
-pub(crate) fn first_snippet_line(body_text: &str) -> String {
-    body_text
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("")
-        .chars()
-        .take(120)
-        .collect()
-}
-
-/// 组装「查看邮件原文」展示内容（信头 + 原始纯文本 + 可选 HTML 源码）。
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn format_raw_source(
-    rfc_message_id: &str,
-    sender: &str,
-    recipients: &str,
-    cc: &str,
-    date_display: &str,
-    subject: &str,
-    body_text: &str,
-    body_html: Option<&str>,
-) -> String {
-    let mut out = String::new();
-    out.push_str(&format!(
-        "Message-ID: {}\nFrom: {}\nTo: {}\nCc: {}\nDate: {}\nSubject: {}\n",
-        if rfc_message_id.trim().is_empty() {
-            "(无)"
-        } else {
-            rfc_message_id
-        },
-        sender,
-        if recipients.trim().is_empty() {
-            "(无)"
-        } else {
-            recipients
-        },
-        if cc.trim().is_empty() { "(无)" } else { cc },
-        date_display,
-        subject,
-    ));
-    out.push_str("\n--- 纯文本正文 ---\n");
-    out.push_str(body_text);
-    if let Some(html) = body_html.filter(|s| !s.trim().is_empty()) {
-        out.push_str("\n\n--- 原始 HTML 源码 ---\n");
-        out.push_str(html);
-    }
-    out
-}
 
 /// 为单张会话卡片构造独立的 `...` 更多操作菜单（B-2：回复 / 回复全部 / 转发 /
 /// 标为未读 / 星标切换 / 归档 / 删除 / 导出 .eml / 复制正文 / 查看原文）。
@@ -318,70 +234,6 @@ fn build_card_more_menu(
         .into_any_element()
 }
 
-#[cfg(windows)]
-pub(crate) fn render_webview_snapshot(
-    snapshot: crate::webview_host::PopupSnapshot,
-    scale_factor: f32,
-    height_px: Option<f32>,
-) -> gpui_kit::AnyElement {
-    use gpui_kit::StyledImage as _;
-
-    let img_el = if let Some((ox, oy, w, h)) = snapshot.clipped_rect_px {
-        gpui_kit::img(snapshot.image)
-            .absolute()
-            .left(px(ox as f32 / scale_factor))
-            .top(px(oy as f32 / scale_factor))
-            .w(px(w as f32 / scale_factor))
-            .h(px(h as f32 / scale_factor))
-            .object_fit(gpui_kit::ObjectFit::Fill)
-    } else {
-        gpui_kit::img(snapshot.image)
-            .absolute()
-            .inset_0()
-            .size_full()
-            .object_fit(gpui_kit::ObjectFit::Fill)
-    };
-    div()
-        .relative()
-        .overflow_hidden()
-        .w_full()
-        .when_some(height_px, |el, h| el.h(px(h)))
-        .when(height_px.is_none(), |el| el.flex_1().min_h_0())
-        .child(img_el)
-        .into_any_element()
-}
-
-#[cfg(windows)]
-fn compute_webview_rects(
-    bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
-    window: &gpui_kit::Window,
-    reserved_bottom: f32,
-) -> (
-    windows::Win32::Foundation::RECT,
-    windows::Win32::Foundation::RECT,
-) {
-    let scale = window.scale_factor();
-    let rect = windows::Win32::Foundation::RECT {
-        left: (bounds.origin.x.as_f32() * scale).round() as i32,
-        top: (bounds.origin.y.as_f32() * scale).round() as i32,
-        right: ((bounds.origin.x + bounds.size.width).as_f32() * scale).round() as i32,
-        bottom: ((bounds.origin.y + bounds.size.height).as_f32() * scale).round() as i32,
-    };
-    let mask = window.content_mask().bounds;
-    let mut clip = windows::Win32::Foundation::RECT {
-        left: (mask.origin.x.as_f32() * scale).round() as i32,
-        top: (mask.origin.y.as_f32() * scale).round() as i32,
-        right: ((mask.origin.x + mask.size.width).as_f32() * scale).round() as i32,
-        bottom: ((mask.origin.y + mask.size.height).as_f32() * scale).round() as i32,
-    };
-    if reserved_bottom > 0.0 {
-        let max_bottom =
-            ((window.viewport_size().height.as_f32() - reserved_bottom) * scale).round() as i32;
-        clip.bottom = clip.bottom.min(max_bottom);
-    }
-    (rect, clip)
-}
-
 /// 渲染单张邮件正文卡片（用于单封邮件与原生降级视图的多张叠放卡片）。
 ///
 /// `bg_pick` 为 B-5 的单封邮件亮 / 暗背景覆盖（`Some(false)` 强制亮色、
@@ -440,19 +292,9 @@ fn render_message_card(
     } else {
         sender_name
     };
-    let sender_check_badge = spoof.badge;
     // 「未核验」对用户不是可行动的结论（很多服务商干脆不写校验头），因此只在
     // 有明确结论时显示徽标：已验证 / 可疑 / 认证失败。
-    let trust_badge = sender_check_badge.map(|label| {
-        let color = match spoof.trust {
-            kitemail_mail_core::verify::SenderTrust::Pass => gpui_kit::hsla(0.38, 0.65, 0.36, 1.0),
-            kitemail_mail_core::verify::SenderTrust::Suspicious => {
-                gpui_kit::hsla(0.10, 0.85, 0.45, 1.0)
-            }
-            _ => p.danger,
-        };
-        (label, color)
-    });
+    let trust_badge = trust_badge_info(&spoof, p.danger);
     let spoof_banner = spoof.banner;
     let detected_invite = if body_text.contains("BEGIN:VCALENDAR") {
         kitemail_mail_core::invite::parse(body_text)
@@ -538,147 +380,49 @@ fn render_message_card(
     // 否则将纯文本安全转义后通过 TextView::new(&state) 渲染，
     // 并拆出历史引用块以支持默认折叠（`⋯ 显示引用内容 (N 行)`）。
     let body_view_is_native = body_view == BodyView::Native;
-    let (main_html, quoted_part, blocked_images): (String, Option<(String, usize)>, usize) =
-        if let Some(cached) = app.reader_body_cache.get(&msg_id).filter(|c| {
-            c.body_view_is_native == body_view_is_native
-                && c.show_raw_source == show_raw_source
-                && (show_raw_source
-                    || (c.prefer_plain == prefer_plain
-                        && c.block_remote_images == block_remote_images
-                        && c.clean_links == clean_links))
-                && c.raw_html.as_deref() == body_html
-                && c.body_text == body_text
-        }) {
-            (
-                cached.main_html.clone(),
-                cached.quoted_part.clone(),
-                cached.blocked_images,
-            )
-        } else {
-            let computed = if show_raw_source {
-                let raw = format_raw_source(
-                    rfc_message_id,
-                    sender,
-                    recipients,
-                    cc,
-                    &formatted_date,
-                    subject,
-                    body_text,
-                    body_html,
-                );
-                (plain_text_to_html(&raw), None, 0)
-            } else if !prefer_plain {
-                if let Some(raw_html) = body_html.filter(|s| !s.trim().is_empty()) {
-                    let (sanitized, blocked) = sanitize_html_for_display_with_options(
-                        raw_html,
-                        block_remote_images,
-                        clean_links,
-                    );
-                    if body_view_is_native {
-                        let split = split_quoted_html(&sanitized);
-                        (split.main, split.quoted, blocked)
-                    } else {
-                        (String::new(), None, blocked)
-                    }
-                } else {
-                    let split = split_quoted_plain(body_text);
-                    (
-                        plain_text_to_html(&split.main),
-                        split
-                            .quoted
-                            .map(|(q, lines)| (plain_text_to_html(&q), lines)),
-                        0,
-                    )
-                }
-            } else {
-                let split = split_quoted_plain(body_text);
-                (
-                    plain_text_to_html(&split.main),
-                    split
-                        .quoted
-                        .map(|(q, lines)| (plain_text_to_html(&q), lines)),
-                    0,
-                )
-            };
-            app.reader_body_cache.insert(
-                msg_id,
-                crate::app::CachedReaderBody {
-                    body_view_is_native,
-                    show_raw_source,
-                    prefer_plain,
-                    block_remote_images,
-                    clean_links,
-                    raw_html: body_html.map(str::to_string),
-                    body_text: body_text.to_string(),
-                    main_html: computed.0.clone(),
-                    quoted_part: computed.1.clone(),
-                    blocked_images: computed.2,
-                },
-            );
-            computed
-        };
+    let body_input = ReaderBodyInput {
+        body_view_is_native,
+        show_raw_source,
+        prefer_plain,
+        block_remote_images,
+        clean_links,
+        need_body_or_blocked_count: true,
+        need_native_parts: true,
+        rfc_message_id,
+        sender,
+        recipients,
+        cc,
+        formatted_date: &formatted_date,
+        subject,
+        body_text,
+        body_html,
+    };
+    let (main_html, quoted_part, blocked_images, new_cache_entry) = resolve_reader_body(
+        app.reader_session.reader_body_cache.get(&msg_id),
+        &body_input,
+    );
+    if let Some(entry) = new_cache_entry {
+        app.reader_session.reader_body_cache.insert(msg_id, entry);
+    }
     let text_state: Option<Entity<TextViewState>> = if body_view != BodyView::Native {
-        app.reader_text_states.remove(&msg_id);
+        app.reader_session.reader_text_states.remove(&msg_id);
         None
     } else {
         Some(app.ensure_reader_text_state(msg_id, &main_html, cx))
     };
 
     let card_attachment_ids: Vec<u32> = attachments.iter().map(|a| a.id).collect();
+    let entity_for_att = cx.entity();
     let attachment_rows: Vec<gpui_kit::AnyElement> = attachments
         .iter()
         .map(|att| {
             let att_id = att.id;
             let filename = att.filename.clone();
-            let size_text = kitemail_mail_core::config::format_bytes(att.size_bytes as u64);
-            let size_label = if att.downloaded {
-                size_text
-            } else {
-                format!("约 {size_text} · 未下载")
-            };
-            let save_tooltip = if att.downloaded {
-                "保存附件"
-            } else {
-                "下载并保存附件"
-            };
-            h_flex()
-                .items_center()
-                .gap_2()
-                .px_2()
-                .py_1()
-                .rounded(px(8.0))
-                .border_1()
-                .border_color(border)
-                .bg(canvas)
-                .child(
-                    Icon::new(IconName::Paperclip)
-                        .with_size(px(14.0))
-                        .text_color(muted_fg),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .max_w(px(240.0))
-                        .truncate()
-                        .child(SharedString::from(filename.clone())),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(muted_fg)
-                        .child(SharedString::from(size_label)),
-                )
-                .child(
-                    Button::new(("save-att", att_id))
-                        .ghost()
-                        .compact()
-                        .icon(IconName::Download)
-                        .tooltip(save_tooltip)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.save_attachment(att_id, &filename, cx);
-                        })),
-                )
-                .into_any_element()
+            let entity_att = entity_for_att.clone();
+            render_attachment_chip(("save-att", att_id), att, 240.0, p, move |_, cx| {
+                let name = filename.clone();
+                entity_att.update(cx, |this, cx| this.save_attachment(att_id, &name, cx));
+            })
         })
         .collect();
 
@@ -744,19 +488,7 @@ fn render_message_card(
                                         }),
                                 )
                                 .when_some(trust_badge, |el, (label, color)| {
-                                    el.child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded_full()
-                                            .bg(canvas)
-                                            .border_1()
-                                            .border_color(color.opacity(0.45))
-                                            .text_color(color)
-                                            .text_xs()
-                                            .child(SharedString::from(label)),
-                                    )
+                                    el.child(render_trust_badge(label, color, canvas))
                                 })
                                 .child(div().flex_1())
                                 .child(
@@ -830,84 +562,22 @@ fn render_message_card(
             |card, section| card.child(section),
         )
         .when_some(spoof_banner, |card, warning| {
-            card.child(
-                h_flex()
-                    .px_3()
-                    .py_1p5()
-                    .gap_2()
-                    .items_center()
-                    .rounded(px(8.0))
-                    .border_1()
-                    .border_color(p.danger.opacity(0.45))
-                    .bg(p.danger.opacity(0.10))
-                    .child(
-                        Icon::new(IconName::TriangleAlert)
-                            .with_size(px(14.0))
-                            .text_color(p.danger),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.danger)
-                            .child(SharedString::from(warning)),
-                    ),
-            )
+            card.child(render_spoof_banner(warning, p, true))
         })
         .when(receipt_card.visible(), |card| {
-            let send_label = if receipt_card.retry {
-                "重试发送"
-            } else {
-                "发送回执"
-            };
-            let title = if receipt_card.retry {
-                "已读回执尚未送达（可重试）"
-            } else {
-                "发件人请求已读回执（RFC 8098）"
-            };
-            card.child(
-                h_flex()
-                    .px_3()
-                    .py_1p5()
-                    .gap_2()
-                    .items_center()
-                    .justify_between()
-                    .rounded(px(8.0))
-                    .bg(canvas)
-                    .border_1()
-                    .border_color(border)
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.text)
-                            .child(SharedString::from(title)),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1p5()
-                            .child(
-                                Button::new(("send-mdn", msg_id))
-                                    .outline()
-                                    .compact()
-                                    .label(send_label)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.answer_read_receipt(
-                                            account_id, msg_id, true, false, cx,
-                                        );
-                                    })),
-                            )
-                            .child(
-                                Button::new(("ignore-mdn", msg_id))
-                                    .ghost()
-                                    .compact()
-                                    .label("不发送")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.answer_read_receipt(
-                                            account_id, msg_id, false, false, cx,
-                                        );
-                                    })),
-                            ),
-                    ),
-            )
+            card.child(render_receipt_card(
+                ("send-mdn", msg_id),
+                ("ignore-mdn", msg_id),
+                receipt_card,
+                p,
+                move |this: &mut HylkiApp, _, cx| {
+                    this.answer_read_receipt(account_id, msg_id, true, false, cx);
+                },
+                move |this: &mut HylkiApp, _, cx| {
+                    this.answer_read_receipt(account_id, msg_id, false, false, cx);
+                },
+                cx,
+            ))
         })
         .when(detected_invite.is_some() || has_ics_attachment, |card| {
             let title = detected_invite
@@ -1039,30 +709,15 @@ fn render_message_card(
         .when(
             !show_raw_source && blocked_images > 0 && show_remote_banner,
             |card| {
-                card.child(
-                    h_flex()
-                        .px_3()
-                        .py_1p5()
-                        .gap_2()
-                        .items_center()
-                        .justify_between()
-                        .rounded(px(8.0))
-                        .bg(p.accent_soft())
-                        .child(div().text_xs().text_color(p.text).child(SharedString::from(
-                            format!("已拦截 {blocked_images} 张远程图片以保护隐私"),
-                        )))
-                        .child(
-                            h_flex().gap_2().child(
-                                Button::new(("allow-remote-img", msg_id))
-                                    .outline()
-                                    .compact()
-                                    .label("显示本次图片")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.allow_remote_images_for(msg_id, cx);
-                                    })),
-                            ),
-                        ),
-                )
+                card.child(render_remote_images_banner(
+                    ("allow-remote-img", msg_id),
+                    blocked_images,
+                    p,
+                    move |this: &mut HylkiApp, _, cx| {
+                        this.allow_remote_images_for(msg_id, cx);
+                    },
+                    cx,
+                ))
             },
         )
         .when_some(text_state, |card, text_state| {
@@ -1111,94 +766,40 @@ fn render_message_card(
         .when(body_view == BodyView::Html, |card| {
             #[cfg(windows)]
             {
-                let host = app.reader_webview.as_ref().unwrap().clone();
+                let host = app.webview.reader_webview.as_ref().unwrap().clone();
                 let visible =
                     app.reader_webview_base_visible() && !app.reader_webview_yields_to_popup();
-                let (version, _) = host.load_status();
-                if let Some(snapshot) = host.popup_snapshot() {
-                    // 浮层打开期间：同一布局位置换成正文快照，尺寸与子窗口一致。
-                    return card.child(render_webview_snapshot(snapshot, scale_factor, None));
-                }
-                let app_reserved_strip_px = app.reader_webview_bottom_clearance_px();
-                return card.child(
-                    gpui_kit::canvas(
-                        move |bounds, window, cx| {
-                            let (rect, clip) =
-                                compute_webview_rects(bounds, window, app_reserved_strip_px);
-                            cx.defer(move |_| {
-                                if host.load_status() == (version, BodyView::Html) {
-                                    host.set_clipped_bounds(rect, clip);
-                                    host.set_visible(visible);
-                                }
-                            });
-                        },
-                        |_, _, _, _| {},
-                    )
-                    .flex_1()
-                    .min_h_0()
-                    .w_full(),
-                );
+                let reserved_bottom = app.reader_webview_bottom_clearance_px();
+                card.child(reader_shared::render_webview_slot(
+                    host,
+                    visible,
+                    scale_factor,
+                    Some(reserved_bottom),
+                    true,
+                ))
             }
             #[cfg(not(windows))]
             card
         })
         .when_some(quoted_part, |card, (q_html, lines)| {
-            card.child(
-                v_flex()
-                    .gap_2()
-                    .child(
-                        Button::new(("quote-fold-btn", msg_id))
-                            .outline()
-                            .compact()
-                            .label(SharedString::from(if quote_expanded {
-                                format!("▾ 隐藏引用内容 ({lines} 行)")
-                            } else {
-                                format!("⋯ 显示引用内容 ({lines} 行)")
-                            }))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_quote_expanded(msg_id, cx);
-                            })),
-                    )
-                    .when(quote_expanded, |c| {
-                        c.child(
-                            div()
-                                .pl_3()
-                                .bg(body_bg)
-                                .border_l_2()
-                                .border_color(accent.opacity(0.45))
-                                .text_color(body_muted)
-                                .text_size(px((body_font_px - 1.0).max(11.0)))
-                                .child(
-                                    TextView::html(
-                                        SharedString::from(format!("reader-quote-{msg_id}")),
-                                        q_html,
-                                    )
-                                    .selectable(true)
-                                    .image_source(move |uri| {
-                                        crate::webview_host::mail_image_source(
-                                            uri,
-                                            !block_remote_images,
-                                        )
-                                    })
-                                    .on_link_click(move |url, event, _, cx| {
-                                        HylkiApp::open_clicked_mail_link(
-                                            &app_for_quote_link,
-                                            url,
-                                            event,
-                                            cx,
-                                        );
-                                    })
-                                    .link_tooltip(
-                                        |url, _, cx| {
-                                            let url = url.clone();
-                                            cx.new(move |_| LinkPreviewTooltip { url: url.clone() })
-                                                .into()
-                                        },
-                                    ),
-                                ),
-                        )
-                    }),
-            )
+            card.child(render_quote_section(
+                ("quote-fold-btn", msg_id),
+                SharedString::from(format!("reader-quote-{msg_id}")),
+                q_html,
+                lines,
+                quote_expanded,
+                !block_remote_images,
+                Some(body_bg),
+                body_muted,
+                accent.opacity(0.45),
+                (body_font_px - 1.0).max(11.0),
+                app_for_quote_link.clone(),
+                move |this: &mut HylkiApp, _, cx| {
+                    this.toggle_quote_expanded(msg_id, cx);
+                },
+                true,
+                cx,
+            ))
         })
         .when(!body_loaded && !body_pending, |card| {
             card.child(
@@ -1331,7 +932,7 @@ pub(crate) fn render_with_pane_top(
     let owner_color = app.account_color_for(detail.account_id).unwrap_or(accent);
     let flagged = detail.flagged;
     let is_unread = app.selected_message_unread();
-    let prefer_plain = app.reader_prefer_plain;
+    let prefer_plain = app.reader_session.reader_prefer_plain;
     let zoom_percent = app.prefs.reader_zoom_percent.clamp(50, 250);
     let forced_theme_bg = match app.prefs.message_theme.as_str() {
         "light" => Some(false),
@@ -1341,16 +942,16 @@ pub(crate) fn render_with_pane_top(
     let single_message_card = app.prefs.single_message_card;
     let thread_count = detail.thread_messages.len();
     // 占位详情：正文仍在远端加载中，显示加载提示而不是“加载完整正文”按钮。
-    let body_pending = app.pending_body_message_id == Some(detail.id);
+    let body_pending = app.reader_session.pending_body_message_id == Some(detail.id);
 
     // 浮层打开期间正文由 WebView2 快照顶替（见 WebViewHost::set_popup_open），
     // 这里只管其它会盖住正文或被正文盖住的界面状态。
     let unobscured = app.active_modal == crate::app::ActiveModal::None
         && app.print_preview.is_none()
-        && !app.reader_find_open
-        && !app.compose_split
+        && !app.reader_session.reader_find_open
+        && !app.compose_session.compose_split
         && !app.sidebar_peek_open
-        && app.drawer_image_preview.is_none()
+        && app.reader_session.drawer_image_preview.is_none()
         && !app.mail_dir_switching;
 
     let date_style = app.prefs.date_style.clone();
@@ -1365,9 +966,9 @@ pub(crate) fn render_with_pane_top(
 
     #[cfg(windows)]
     let body_view = if thread_count <= 1 {
-        app.reader_webview_is_thread = false;
-        app.reader_thread_synced_folds = None;
-        app.reader_thread_synced_meta = None;
+        app.webview.reader_webview_is_thread = false;
+        app.webview.reader_thread_synced_folds = None;
+        app.webview.reader_thread_synced_meta = None;
         use crate::webview_host::{build_body_document, DocumentAppearance, DocumentMode};
         use std::hash::{Hash, Hasher};
 
@@ -1377,10 +978,15 @@ pub(crate) fn render_with_pane_top(
             html,
             body_pending,
             prefer_plain,
-            app.raw_source_message_ids.contains(&detail.id),
-            app.collapsed_thread_cards.contains(&detail.id),
+            app.reader_session
+                .raw_source_message_ids
+                .contains(&detail.id),
+            app.reader_session
+                .collapsed_thread_cards
+                .contains(&detail.id),
         );
         let forced_dark = app
+            .reader_session
             .message_bg_picks
             .get(&detail.id)
             .copied()
@@ -1396,18 +1002,18 @@ pub(crate) fn render_with_pane_top(
         let key = html.filter(|_| eligible).map(|_| {
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             detail.id.hash(&mut hasher);
-            app.selected_detail_rev.hash(&mut hasher);
+            app.reader_session.selected_detail_rev.hash(&mut hasher);
             appearance.hash(&mut hasher);
             block_remote.hash(&mut hasher);
             false.hash(&mut hasher);
             hasher.finish()
         });
-        if key.is_none() && app.reader_webview_key.take().is_some() {
-            if let Some(host) = app.reader_webview.clone() {
+        if key.is_none() && app.webview.reader_webview_key.take().is_some() {
+            if let Some(host) = app.webview.reader_webview.clone() {
                 cx.defer_in(window, move |this, _, _| {
-                    if this.reader_webview_key.is_none() {
+                    if this.webview.reader_webview_key.is_none() {
                         if host.retire_for_remote_reload(false) {
-                            this.reader_webview = None;
+                            this.webview.reader_webview = None;
                         } else {
                             let _ = host.load(b"<!doctype html>".to_vec());
                         }
@@ -1415,23 +1021,24 @@ pub(crate) fn render_with_pane_top(
                 });
             }
         }
-        let new_key = key.filter(|key| app.reader_webview_key != Some(*key));
+        let new_key = key.filter(|key| app.webview.reader_webview_key != Some(*key));
         if let Some(key) = new_key {
             let document = build_body_document(html.unwrap(), appearance);
-            app.reader_webview_key = Some(key);
+            app.webview.reader_webview_key = Some(key);
             let message_id = detail.id;
             cx.defer_in(window, move |this, window, cx| {
-                if this.reader_webview_key != Some(key)
+                if this.webview.reader_webview_key != Some(key)
                     || this.selected_message.as_ref().map(|message| message.id) != Some(message_id)
                 {
                     return;
                 }
                 if this
+                    .webview
                     .reader_webview
                     .as_ref()
                     .is_some_and(|host| host.retire_for_remote_reload(!block_remote))
                 {
-                    this.reader_webview = None;
+                    this.webview.reader_webview = None;
                 }
                 if let Some(host) = this.ensure_reader_webview(window, cx) {
                     let _ = host.load_document(document, !block_remote, DocumentMode::SingleBody);
@@ -1442,9 +1049,9 @@ pub(crate) fn render_with_pane_top(
         let view = BodyView::for_document(
             eligible && unobscured,
             new_key.is_some(),
-            app.reader_webview.as_deref(),
+            app.webview.reader_webview.as_deref(),
         );
-        if let Some(host) = app.reader_webview.clone() {
+        if let Some(host) = app.webview.reader_webview.clone() {
             if view != BodyView::Html || app.reader_webview_yields_to_popup() {
                 cx.defer_in(window, move |_, _, _| host.set_visible(false));
             }
@@ -1458,8 +1065,10 @@ pub(crate) fn render_with_pane_top(
         use std::hash::{Hash, Hasher};
 
         let thread_eligible = !prefer_plain;
-        let current_folds =
-            crate::app::sorted_thread_collapsed_ids(&detail, &app.collapsed_thread_cards);
+        let current_folds = crate::app::sorted_thread_collapsed_ids(
+            &detail,
+            &app.reader_session.collapsed_thread_cards,
+        );
         let current_meta_hash = {
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             for tm in &detail.thread_messages {
@@ -1474,7 +1083,7 @@ pub(crate) fn render_with_pane_top(
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             true.hash(&mut hasher);
             detail.id.hash(&mut hasher);
-            app.selected_detail_rev.hash(&mut hasher);
+            app.reader_session.selected_detail_rev.hash(&mut hasher);
             detail.thread_messages.len().hash(&mut hasher);
             zoom_percent.hash(&mut hasher);
             app.prefs.ui_text_scale_percent.hash(&mut hasher);
@@ -1495,7 +1104,8 @@ pub(crate) fn render_with_pane_top(
             body_pending.hash(&mut hasher);
             for tm in &detail.thread_messages {
                 tm.id.hash(&mut hasher);
-                app.raw_source_message_ids
+                app.reader_session
+                    .raw_source_message_ids
                     .contains(&tm.id)
                     .hash(&mut hasher);
                 (!app.remote_images_allowed(tm.id)).hash(&mut hasher);
@@ -1503,10 +1113,12 @@ pub(crate) fn render_with_pane_top(
                 tm.receipt.is_some().hash(&mut hasher);
                 tm.receipt_answer.map(|a| a.as_str()).hash(&mut hasher);
                 // 投递在途时卡片要先消失，等 worker 回执再按新状态重建。
-                app.receipt_inflight
+                app.reader_session
+                    .receipt_inflight
                     .contains(&(detail.account_id, tm.id))
                     .hash(&mut hasher);
                 let card_dark = app
+                    .reader_session
                     .message_bg_picks
                     .get(&tm.id)
                     .copied()
@@ -1517,28 +1129,29 @@ pub(crate) fn render_with_pane_top(
             hasher.finish()
         });
 
-        if key.is_none() && app.reader_webview_key.take().is_some() {
-            app.reader_webview_is_thread = false;
-            app.reader_thread_synced_folds = None;
-            app.reader_thread_synced_meta = None;
-            if let Some(host) = app.reader_webview.clone() {
+        if key.is_none() && app.webview.reader_webview_key.take().is_some() {
+            app.webview.reader_webview_is_thread = false;
+            app.webview.reader_thread_synced_folds = None;
+            app.webview.reader_thread_synced_meta = None;
+            if let Some(host) = app.webview.reader_webview.clone() {
                 cx.defer_in(window, move |this, _, _| {
-                    if this.reader_webview_key.is_none() {
+                    if this.webview.reader_webview_key.is_none() {
                         let _ = host.load(b"<!doctype html>".to_vec());
                     }
                 });
             }
         }
 
-        let new_key = key.filter(|key| app.reader_webview_key != Some(*key));
+        let new_key = key.filter(|key| app.webview.reader_webview_key != Some(*key));
         if let Some(key) = new_key {
             let inputs: Vec<ThreadCardRenderInput<'_>> = detail
                 .thread_messages
                 .iter()
                 .map(|tm| {
                     let is_current = tm.id == detail.id;
-                    let is_collapsed = app.collapsed_thread_cards.contains(&tm.id);
+                    let is_collapsed = app.reader_session.collapsed_thread_cards.contains(&tm.id);
                     let card_dark = app
+                        .reader_session
                         .message_bg_picks
                         .get(&tm.id)
                         .copied()
@@ -1578,7 +1191,7 @@ pub(crate) fn render_with_pane_top(
                         message: tm,
                         is_current,
                         is_collapsed,
-                        show_raw_source: app.raw_source_message_ids.contains(&tm.id),
+                        show_raw_source: app.reader_session.raw_source_message_ids.contains(&tm.id),
                         block_remote: !app.remote_images_allowed(tm.id),
                         card_dark,
                         card_pending: is_current && body_pending,
@@ -1594,6 +1207,7 @@ pub(crate) fn render_with_pane_top(
                 })
                 .collect();
             let initial_anchor = app
+                .webview
                 .reader_thread_scroll_anchor
                 .filter(|(d_id, _, _)| *d_id == detail.id)
                 .map(|(_, card_id, offset)| (card_id, offset));
@@ -1613,23 +1227,24 @@ pub(crate) fn render_with_pane_top(
                 initial_anchor,
             };
             let (document, any_remote_allowed) = build_thread_document(&ctx);
-            app.reader_webview_key = Some(key);
-            app.reader_webview_is_thread = true;
-            app.reader_thread_synced_folds = Some(current_folds.clone());
-            app.reader_thread_synced_meta = Some(current_meta_hash);
+            app.webview.reader_webview_key = Some(key);
+            app.webview.reader_webview_is_thread = true;
+            app.webview.reader_thread_synced_folds = Some(current_folds.clone());
+            app.webview.reader_thread_synced_meta = Some(current_meta_hash);
             let message_id = detail.id;
             cx.defer_in(window, move |this, window, cx| {
-                if this.reader_webview_key != Some(key)
+                if this.webview.reader_webview_key != Some(key)
                     || this.selected_message.as_ref().map(|message| message.id) != Some(message_id)
                 {
                     return;
                 }
                 if this
+                    .webview
                     .reader_webview
                     .as_ref()
                     .is_some_and(|host| host.retire_for_remote_reload(any_remote_allowed))
                 {
-                    this.reader_webview = None;
+                    this.webview.reader_webview = None;
                 }
                 if let Some(host) = this.ensure_reader_webview(window, cx) {
                     let _ = host.load_document(
@@ -1645,13 +1260,13 @@ pub(crate) fn render_with_pane_top(
         let view = BodyView::for_document(
             thread_eligible && unobscured,
             new_key.is_some(),
-            app.reader_webview.as_deref(),
+            app.webview.reader_webview.as_deref(),
         );
         if new_key.is_none() && view == BodyView::Html {
-            if let Some(host) = app.reader_webview.clone() {
+            if let Some(host) = app.webview.reader_webview.clone() {
                 let (version, _) = host.load_status();
-                if app.reader_thread_synced_folds.as_ref() != Some(&current_folds) {
-                    app.reader_thread_synced_folds = Some(current_folds.clone());
+                if app.webview.reader_thread_synced_folds.as_ref() != Some(&current_folds) {
+                    app.webview.reader_thread_synced_folds = Some(current_folds.clone());
                     let ids_json = current_folds
                         .iter()
                         .map(u32::to_string)
@@ -1667,8 +1282,8 @@ pub(crate) fn render_with_pane_top(
                         }
                     });
                 }
-                if app.reader_thread_synced_meta != Some(current_meta_hash) {
-                    app.reader_thread_synced_meta = Some(current_meta_hash);
+                if app.webview.reader_thread_synced_meta != Some(current_meta_hash) {
+                    app.webview.reader_thread_synced_meta = Some(current_meta_hash);
                     let meta_items: Vec<String> = detail
                         .thread_messages
                         .iter()
@@ -1694,7 +1309,7 @@ pub(crate) fn render_with_pane_top(
                 }
             }
         }
-        if let Some(host) = app.reader_webview.clone() {
+        if let Some(host) = app.webview.reader_webview.clone() {
             if view != BodyView::Html || app.reader_webview_yields_to_popup() {
                 cx.defer_in(window, move |_, _, _| host.set_visible(false));
             }
@@ -1723,11 +1338,12 @@ pub(crate) fn render_with_pane_top(
         && detail
             .thread_messages
             .iter()
-            .any(|tm| app.collapsed_thread_cards.contains(&tm.id));
+            .any(|tm| app.reader_session.collapsed_thread_cards.contains(&tm.id));
 
     // B-5：标题区亮 / 暗按钮的当前态与目标邮件（会话线程下作用于锚点邮件本身）。
     let bg_msg_id = detail.id;
     let bg_msg_picked_dark = app
+        .reader_session
         .message_bg_picks
         .get(&bg_msg_id)
         .copied()
@@ -1743,8 +1359,9 @@ pub(crate) fn render_with_pane_top(
                 .iter()
                 .map(|tm: &ThreadMessage| {
                     let is_current = tm.id == detail.id;
-                    let is_collapsed = app.collapsed_thread_cards.contains(&tm.id);
-                    let show_raw_source = app.raw_source_message_ids.contains(&tm.id);
+                    let is_collapsed = app.reader_session.collapsed_thread_cards.contains(&tm.id);
+                    let show_raw_source =
+                        app.reader_session.raw_source_message_ids.contains(&tm.id);
                     let block_remote = !app.remote_images_allowed(tm.id);
                     let card_subject = if tm.subject.trim().is_empty() {
                         detail.subject.clone()
@@ -1823,9 +1440,11 @@ pub(crate) fn render_with_pane_top(
                         show_remote_banner,
                         is_collapsed,
                         show_raw_source,
-                        app.expanded_quote_message_ids.contains(&tm.id),
+                        app.reader_session
+                            .expanded_quote_message_ids
+                            .contains(&tm.id),
                         zoom_percent,
-                        app.message_bg_picks.get(&tm.id).copied(),
+                        app.reader_session.message_bg_picks.get(&tm.id).copied(),
                         forced_theme_bg,
                         true,
                         always_show_recipients,
@@ -1843,8 +1462,14 @@ pub(crate) fn render_with_pane_top(
                 .collect()
         }
     } else {
-        let is_collapsed = app.collapsed_thread_cards.contains(&detail.id);
-        let show_raw_source = app.raw_source_message_ids.contains(&detail.id);
+        let is_collapsed = app
+            .reader_session
+            .collapsed_thread_cards
+            .contains(&detail.id);
+        let show_raw_source = app
+            .reader_session
+            .raw_source_message_ids
+            .contains(&detail.id);
         let block_remote = !app.remote_images_allowed(detail.id);
         let eml_exporting = app.pending_eml_export == Some(detail.id);
         let menu = build_card_more_menu(
@@ -1896,9 +1521,11 @@ pub(crate) fn render_with_pane_top(
             show_remote_banner,
             is_collapsed,
             show_raw_source,
-            app.expanded_quote_message_ids.contains(&detail.id),
+            app.reader_session
+                .expanded_quote_message_ids
+                .contains(&detail.id),
             zoom_percent,
-            app.message_bg_picks.get(&detail.id).copied(),
+            app.reader_session.message_bg_picks.get(&detail.id).copied(),
             forced_theme_bg,
             single_message_card,
             always_show_recipients,
@@ -1940,7 +1567,7 @@ pub(crate) fn render_with_pane_top(
             })
             .collect()
     };
-    if !app.attachment_drawer_collapsed {
+    if !app.reader_session.attachment_drawer_collapsed {
         for item in &drawer_items {
             app.ensure_attachment_thumbnail(
                 item.meta.id,
@@ -1951,28 +1578,28 @@ pub(crate) fn render_with_pane_top(
     }
     let drawer_element = attachment_drawer::render_drawer_with_feedback(
         &drawer_items,
-        app.attachment_drawer_collapsed,
-        app.attachment_drawer_height,
-        app.attachment_drawer_list_view,
-        app.attachment_drawer_sort_desc,
+        app.reader_session.attachment_drawer_collapsed,
+        app.reader_session.attachment_drawer_height,
+        app.reader_session.attachment_drawer_list_view,
+        app.reader_session.attachment_drawer_sort_desc,
         app.demo_mode,
-        &app.attachment_thumb_cache,
-        &app.stripping_attachment_ids,
-        app.pending_strip_attachment_id,
+        &app.reader_session.attachment_thumb_cache,
+        &app.reader_session.stripping_attachment_ids,
+        app.reader_session.pending_strip_attachment_id,
         attachment_drawer::DrawerFeedback {
-            downloading_ids: Some(&app.downloading_attachment_ids),
-            saving_all: app.saving_all_attachments,
-            item_errors: Some(&app.attachment_item_errors),
-            drawer_error: app.attachment_drawer_error.as_ref(),
+            downloading_ids: Some(&app.reader_session.downloading_attachment_ids),
+            saving_all: app.reader_session.saving_all_attachments,
+            item_errors: Some(&app.reader_session.attachment_item_errors),
+            drawer_error: app.reader_session.attachment_drawer_error.as_ref(),
         },
         cx,
     );
 
-    let find_open = app.reader_find_open;
-    let find_input = app.reader_find_input.clone();
-    let find_query = app.reader_find_query.clone();
-    let find_active = app.reader_find_active_match;
-    let find_total = app.reader_find_total_matches;
+    let find_open = app.reader_session.reader_find_open;
+    let find_input = app.reader_session.reader_find_input.clone();
+    let find_query = app.reader_session.reader_find_query.clone();
+    let find_active = app.reader_session.reader_find_active_match;
+    let find_total = app.reader_session.reader_find_total_matches;
 
     // 第 10 项：按 `prefs.reader_toolbar()` 生成左组 / 右组 / 溢出菜单，折叠按
     // 阅读器窗格可用宽度（不是整个窗口宽度）判定；「始终折叠」与专注模式折叠走
@@ -2012,53 +1639,26 @@ pub(crate) fn render_with_pane_top(
         })
     };
     let tb_menu: reader_toolbar::ToolbarMenuBuilder = {
-        let entity = cx.entity();
-        let folders = account_folders.clone();
-        let current_folder = current_folder_path.clone();
+        let e_move = cx.entity();
+        let e_tag = cx.entity();
         let tags: Vec<String> = app.available_tags.iter().map(|t| t.name.clone()).collect();
-        Rc::new(move |item, mut menu, _, _| match item {
-            config::ToolbarItem::MoveTo => {
-                if folders.is_empty() {
-                    return menu.item(PopupMenuItem::new("暂无可用文件夹").disabled(true));
-                }
-                for (folder_name, folder_path) in &folders {
-                    let is_current = *folder_path == current_folder;
-                    let target_path = folder_path.clone();
-                    let entity_for_item = entity.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(folder_name.clone())
-                            .disabled(is_current)
-                            .when(is_current, |item| item.icon(Icon::new(IconName::Check)))
-                            .on_click(move |_, _, cx| {
-                                let path = target_path.clone();
-                                entity_for_item.update(cx, |app, cx| {
-                                    app.move_message(move_account_id, move_message_id, path, cx);
-                                });
-                            }),
-                    );
-                }
-                menu
-            }
-            config::ToolbarItem::Tags => {
-                if tags.is_empty() {
-                    return menu.item(PopupMenuItem::new("暂无标签").disabled(true));
-                }
-                for name in &tags {
-                    let tag = name.clone();
-                    let entity_for_item = entity.clone();
-                    menu = menu.item(PopupMenuItem::new(name.clone()).on_click(move |_, _, cx| {
-                        let tag = tag.clone();
-                        entity_for_item.update(cx, |app, cx| {
-                            app.toggle_message_tag(move_account_id, move_message_id, &tag, cx);
-                        });
-                    }));
-                }
-                menu
-            }
-            _ => menu,
-        })
+        reader_shared::build_toolbar_menu(
+            account_folders,
+            current_folder_path,
+            tags,
+            Rc::new(move |path, _, cx| {
+                e_move.update(cx, |app, cx| {
+                    app.move_message(move_account_id, move_message_id, path, cx);
+                });
+            }),
+            Rc::new(move |tag, _, cx| {
+                e_tag.update(cx, |app, cx| {
+                    app.toggle_message_tag(move_account_id, move_message_id, &tag, cx);
+                });
+            }),
+        )
     };
-    let tb_menu_open: Rc<dyn Fn(bool, &mut Window, &mut gpui_kit::App)> = {
+    let tb_menu_open: ToolbarMenuOpenHandler = {
         let entity = cx.entity();
         Rc::new(move |open, _, cx| {
             entity.update(cx, |app, cx| {
@@ -2215,68 +1815,19 @@ pub(crate) fn render_with_pane_top(
         )
         // WP-09：阅读器页内查找栏（Ctrl+F）。
         .when(find_open, |root| {
-            let match_text = if find_query.trim().is_empty() {
-                String::new()
-            } else if find_total == 0 {
-                "无匹配".to_string()
-            } else {
-                format!("{} / {}", find_active + 1, find_total)
-            };
-            root.child(
-                h_flex()
-                    .px_4()
-                    .py_1p5()
-                    .gap_2()
-                    .items_center()
-                    .bg(p.surface_raised)
-                    .border_b_1()
-                    .border_color(border)
-                    .child(
-                        div()
-                            .w(px(260.0))
-                            .child(Input::new(&find_input).small().cleanable(true)),
-                    )
-                    .when(!match_text.is_empty(), |bar| {
-                        bar.child(
-                            div()
-                                .text_xs()
-                                .text_color(muted_fg)
-                                .child(SharedString::from(match_text)),
-                        )
-                    })
-                    .child(
-                        Button::new("reader-find-prev")
-                            .ghost()
-                            .compact()
-                            .icon(IconName::ChevronUp)
-                            .disabled(find_total == 0)
-                            .tooltip("上一个匹配 (Shift+Enter)")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.step_reader_find(-1, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("reader-find-next")
-                            .ghost()
-                            .compact()
-                            .icon(IconName::ChevronDown)
-                            .disabled(find_total == 0)
-                            .tooltip("下一个匹配 (Enter)")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.step_reader_find(1, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("reader-find-close")
-                            .ghost()
-                            .compact()
-                            .icon(IconName::X)
-                            .tooltip("关闭查找 (Esc)")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_reader_find(window, cx);
-                            })),
-                    ),
-            )
+            root.child(render_find_bar(
+                "reader",
+                &find_input,
+                &find_query,
+                find_active,
+                find_total,
+                &p,
+                true,
+                |this: &mut HylkiApp, _, cx| this.step_reader_find(-1, cx),
+                |this: &mut HylkiApp, _, cx| this.step_reader_find(1, cx),
+                |this: &mut HylkiApp, window, cx| this.toggle_reader_find(window, cx),
+                cx,
+            ))
         })
         // 标题区（8px 24px 8px，L-5 实测顶边距）：账号胶囊 + 缩放胶囊 + 可选会话数胶囊
         // + 阅读视图 & 亮暗切换（B-5）+ 展开/折叠全部 & 保存全部附件 + 20px 粗体主题。
@@ -2439,38 +1990,18 @@ pub(crate) fn render_with_pane_top(
             #[cfg(windows)]
             let thread_webview_el: Option<gpui_kit::AnyElement> = if thread_count > 1 {
                 if body_view == BodyView::Html {
-                    let host = app.reader_webview.as_ref().unwrap().clone();
-                    let (version, _) = host.load_status();
+                    let host = app.webview.reader_webview.as_ref().unwrap().clone();
                     let visible =
                         app.reader_webview_base_visible() && !app.reader_webview_yields_to_popup();
                     let scale_factor = window.scale_factor();
-                    let app_reserved_strip_px = app.reader_webview_bottom_clearance_px();
-                    if let Some(snapshot) = host.popup_snapshot() {
-                        Some(render_webview_snapshot(snapshot, scale_factor, None))
-                    } else {
-                        Some(
-                            gpui_kit::canvas(
-                                move |bounds, window, cx| {
-                                    let (rect, clip) = compute_webview_rects(
-                                        bounds,
-                                        window,
-                                        app_reserved_strip_px,
-                                    );
-                                    cx.defer(move |_| {
-                                        if host.load_status() == (version, BodyView::Html) {
-                                            host.set_clipped_bounds(rect, clip);
-                                            host.set_visible(visible);
-                                        }
-                                    });
-                                },
-                                |_, _, _, _| {},
-                            )
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .into_any_element(),
-                        )
-                    }
+                    let reserved_bottom = app.reader_webview_bottom_clearance_px();
+                    Some(reader_shared::render_webview_slot(
+                        host,
+                        visible,
+                        scale_factor,
+                        Some(reserved_bottom),
+                        true,
+                    ))
                 } else if body_view == BodyView::Loading {
                     Some(
                         body_loading(canvas, muted_fg, body_pending)

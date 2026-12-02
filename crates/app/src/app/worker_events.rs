@@ -1,0 +1,2264 @@
+//! 后台 Worker 事件消费、账号轮询调度与历史回溯驱动。
+
+use super::*;
+
+impl HylkiApp {
+    pub(super) fn apply_worker_events(&mut self, events: Vec<WorkerEvent>, cx: &mut Context<Self>) {
+        let mut folders_updated = false;
+        let mut reload_view_after_folder_sync = false;
+        let mut refresh_thread_accounts: HashSet<u32> = HashSet::new();
+        let mut total_new_unread: u32 = 0;
+        let mut notify_account_id: Option<u32> = None;
+        let mut latest_unread_preview: Option<NotifyPreview> = None;
+
+        for evt in events {
+            // 发信提示音只在 worker 确认服务端已接收（`DraftSent`）后播放一次；
+            // 撤销、仅落盘排队与投递失败都不发声。
+            if is_delivery_confirmed(&evt) {
+                sound::play_send(self.prefs.send_sound_enabled);
+            }
+            match evt {
+                WorkerEvent::AccountVerified { ok, message } => {
+                    self.cfg_feedback = Some((ok, SharedString::from(message)));
+                    if !ok {
+                        self.with_settings_window(cx, |win, _, cx| win.on_account_save_failed(cx));
+                    }
+                }
+                WorkerEvent::AccountSaved { account } => {
+                    if let Some(existing) = self.accounts.iter_mut().find(|a| a.id == account.id) {
+                        *existing = account.clone();
+                    } else {
+                        self.accounts.push(account.clone());
+                    }
+                    if account.enabled {
+                        self.compose_account_id = account.id;
+                        self.syncing_accounts.insert(account.id);
+                    }
+                    self.account_sync_errors.remove(&account.id);
+                    self.expanded_account_errors.remove(&account.id);
+                    self.right_mode = RightPaneMode::Reader;
+                    self.cfg_feedback = Some((
+                        true,
+                        SharedString::from(format!("账号 {} 已保存，正在同步...", account.email)),
+                    ));
+                    let account_for_win = account.clone();
+                    self.with_settings_window(cx, move |win, window, cx| {
+                        win.on_account_saved(&account_for_win, window, cx);
+                    });
+                    if self.current_view.is_unified() {
+                        self.reload_current_page(cx);
+                    }
+                    self.toast_hub.status_line =
+                        SharedString::from(format!("账号 {} 已保存，正在同步...", account.email));
+                    self.push_settings_or_main_toast(
+                        format!("account-saved-{}", account.id),
+                        ToastKind::Success,
+                        format!("账号 {} 已保存", account.email),
+                        None,
+                        cx,
+                    );
+                }
+                WorkerEvent::AccountDeleted { account_id } => {
+                    self.accounts.retain(|a| a.id != account_id);
+                    // 审计第 6 项：账号删除后清理它的轮询到期记录。
+                    self.list_session.poll_last_sync.remove(&account_id);
+                    self.folders_by_account.remove(&account_id);
+                    self.outbox_by_account.remove(&account_id);
+                    self.list_session.last_unread_by_account.remove(&account_id);
+                    self.syncing_accounts.remove(&account_id);
+                    self.account_sync_errors.remove(&account_id);
+                    self.expanded_account_errors.remove(&account_id);
+                    self.reader_session
+                        .receipt_inflight
+                        .retain(|&(aid, _)| aid != account_id);
+                    self.reader_session
+                        .receipt_auto_attempted
+                        .retain(|&(aid, _)| aid != account_id);
+                    if self
+                        .list_session
+                        .pending_remove_account
+                        .as_ref()
+                        .is_some_and(|(id, _)| *id == account_id)
+                    {
+                        self.list_session.pending_remove_account = None;
+                    }
+                    folders_updated = true;
+                    self.selected_folder_id = UNIFIED_INBOX_FOLDER_ID;
+                    self.current_view = CurrentView::UnifiedInbox;
+                    self.clear_selected_message();
+                    self.with_settings_window(cx, move |win, window, cx| {
+                        win.on_account_deleted(account_id, window, cx);
+                    });
+                    if self.accounts.is_empty() {
+                        self.current_page = MailPage {
+                            folder_id: UNIFIED_INBOX_FOLDER_ID,
+                            offset: 0,
+                            total: 0,
+                            items: Vec::new(),
+                        };
+                    } else if self.current_view.is_unified() {
+                        self.reload_current_page(cx);
+                    }
+                    self.right_mode = if self.accounts.is_empty() {
+                        RightPaneMode::Welcome
+                    } else {
+                        RightPaneMode::Reader
+                    };
+                    self.clear_transient_status_line();
+                    self.push_settings_or_main_toast(
+                        "account-deleted",
+                        ToastKind::Success,
+                        "账号及本地缓存已移除",
+                        None,
+                        cx,
+                    );
+                }
+                WorkerEvent::AccountsUpdated { accounts } => {
+                    // 审计第 6 项：账号保存 / 启停 / 删除后重算按账号轮询的到期记录。
+                    let prev_accounts = std::mem::replace(&mut self.accounts, accounts);
+                    self.list_session.poll_last_sync = refresh_poll_schedule(
+                        &self.accounts,
+                        &prev_accounts,
+                        &self.list_session.poll_last_sync,
+                        Instant::now(),
+                    );
+                    if !self
+                        .accounts
+                        .iter()
+                        .any(|a| a.id == self.compose_account_id && a.enabled)
+                    {
+                        if let Some(first) = self
+                            .accounts
+                            .iter()
+                            .find(|a| a.enabled)
+                            .or_else(|| self.accounts.first())
+                        {
+                            self.compose_account_id = first.id;
+                        }
+                    }
+                    if self.accounts.is_empty() {
+                        self.right_mode = RightPaneMode::Welcome;
+                    } else if self.right_mode == RightPaneMode::Welcome {
+                        self.right_mode = RightPaneMode::Reader;
+                    }
+                    // 任务一：停用账号不再静默切换写信账号。写信界面检测到当前所选
+                    // 账号停用时显示提示，由用户明确选择可用账号后才能发送。
+                    if self.current_view == CurrentView::AccountFolder {
+                        let current_disabled =
+                            self.folders_by_account.iter().any(|(&acc_id, folders)| {
+                                folders.iter().any(|f| f.id == self.selected_folder_id)
+                                    && self.accounts.iter().any(|a| a.id == acc_id && !a.enabled)
+                            });
+                        if current_disabled {
+                            self.selected_folder_id = UNIFIED_INBOX_FOLDER_ID;
+                            self.current_view = CurrentView::UnifiedInbox;
+                            self.clear_selected_message();
+                        }
+                    }
+                    folders_updated = true;
+                    if self.current_view.is_unified() {
+                        self.reload_current_page(cx);
+                    }
+                    // 任务四：账号列表变化（保存 / 启停）后重新允许后台历史索引
+                    // 探测，续排由随后的页面事件驱动。
+                    self.list_session.backfill.on_scope_refresh();
+                }
+                WorkerEvent::FoldersLoaded {
+                    account_id,
+                    folders,
+                } => {
+                    let inbox_unread: u32 = folders
+                        .iter()
+                        .filter(|f| {
+                            f.path.eq_ignore_ascii_case("INBOX") || f.name.contains("收件箱")
+                        })
+                        .map(|f| f.unread_count)
+                        .sum();
+                    let delta = detect_new_unread(
+                        &mut self.list_session.last_unread_by_account,
+                        account_id,
+                        inbox_unread,
+                    );
+                    if delta > 0 {
+                        total_new_unread = total_new_unread.saturating_add(delta);
+                        notify_account_id = Some(account_id);
+                    }
+                    let selected_removed = folder_selection_removed(
+                        self.current_view,
+                        self.selected_folder_id,
+                        self.folders_by_account.get(&account_id).map(Vec::as_slice),
+                        &folders,
+                    );
+                    self.folders_by_account.insert(account_id, folders);
+                    // 启动恢复的账号文件夹视图要等文件夹清单到达才能解析
+                    // 视图排序覆盖；解析到不同排序时重载当前页。
+                    if self.current_view == CurrentView::AccountFolder
+                        && self
+                            .folders_by_account
+                            .values()
+                            .any(|fs| fs.iter().any(|f| f.id == self.selected_folder_id))
+                    {
+                        let prev_sort = self.list_sort;
+                        self.resolve_list_sort_for_current_view();
+                        if self.list_sort != prev_sort {
+                            self.reset_list_pagination();
+                            self.reload_current_page(cx);
+                        }
+                    }
+                    if self.folder_action_busy {
+                        self.folder_action_busy = false;
+                        self.folder_action = None;
+                        self.folder_action_error = None;
+                    }
+                    if selected_removed {
+                        self.selected_folder_id = UNIFIED_INBOX_FOLDER_ID;
+                        self.current_view = CurrentView::UnifiedInbox;
+                        self.clear_selected_message();
+                        self.reset_list_pagination();
+                        self.reload_current_page(cx);
+                    }
+                    folders_updated = true;
+                    // 任务四：新文件夹可能出现（首次同步 / 新账号），重新允许
+                    // 后台历史索引探测；实际续排仍由下一个事件驱动点执行。
+                    self.list_session.backfill.on_scope_refresh();
+                }
+                WorkerEvent::MessagesPageLoaded(page) => {
+                    if latest_unread_preview.is_none() {
+                        if let Some(msg) = page.items.iter().find(|m| m.unread) {
+                            let (name, email) = split_sender(&msg.sender);
+                            let from = if name.is_empty() {
+                                if email.is_empty() {
+                                    msg.sender.clone()
+                                } else {
+                                    email
+                                }
+                            } else {
+                                name
+                            };
+                            latest_unread_preview = Some(NotifyPreview {
+                                sender: from,
+                                subject: msg.subject.clone(),
+                                reference: MailNotificationRef::new(
+                                    msg.account_id,
+                                    msg.folder_id,
+                                    msg.id,
+                                    msg.uid,
+                                ),
+                            });
+                        }
+                    }
+                    let current_sig = self.active_list_signature();
+                    let matched_req = self.take_matching_page_request(
+                        |sig| match &sig.view {
+                            PageViewSignature::UnifiedInbox => {
+                                page.folder_id == UNIFIED_INBOX_FOLDER_ID
+                            }
+                            PageViewSignature::AccountFolder { folder_id } => {
+                                page.folder_id == *folder_id
+                            }
+                            _ => false,
+                        },
+                        page.offset,
+                    );
+
+                    if let Some(req) = matched_req {
+                        let is_fresh = req.generation == self.list_session.page_request_generation
+                            && current_sig.as_ref() == Some(&req.signature);
+                        if is_fresh {
+                            self.loading_more_local = false;
+                            self.merge_loaded_page(page, cx);
+                        } else if self.list_session.inflight_page_requests.is_empty() {
+                            self.loading_more_local = false;
+                        }
+                    } else if self.list_session.inflight_page_requests.is_empty() {
+                        // 后台同步（LoadAllCached / SyncAllAccounts / SyncFolder 等）主动推送的默认首页。
+                        self.loading_more_local = false;
+                        let page_matches = match self.current_view {
+                            CurrentView::UnifiedInbox => {
+                                !self.demo_mode && page.folder_id == UNIFIED_INBOX_FOLDER_ID
+                            }
+                            CurrentView::AccountFolder => page.folder_id == self.selected_folder_id,
+                            _ => false,
+                        };
+                        if page_matches {
+                            if self.is_default_unfiltered_list_params() {
+                                self.merge_loaded_page(page, cx);
+                            } else {
+                                self.reload_current_page(cx);
+                            }
+                        } else if matches!(
+                            self.current_view,
+                            CurrentView::UnifiedInbox | CurrentView::AccountFolder
+                        ) {
+                            self.reload_current_page(cx);
+                        }
+                    }
+                    // 任务四：首屏页面就绪后启动后台历史索引；此后每次列表页
+                    // 事件都会顺带检查是否需要续排（in-flight 保证最多一个批次）。
+                    self.maybe_drive_backfill(cx);
+                }
+                WorkerEvent::OlderMessagesLoaded {
+                    folder_id: _,
+                    fetched_count,
+                    has_more_remote: _,
+                } => {
+                    self.loading_more_remote = false;
+                    self.clear_transient_status_line();
+                    if fetched_count > 0 {
+                        self.push_toast(
+                            "older-messages",
+                            ToastKind::Success,
+                            format!("已加载 {fetched_count} 封更早邮件"),
+                            None,
+                            cx,
+                        );
+                        self.reload_current_page(cx);
+                    } else {
+                        self.push_toast(
+                            "older-messages",
+                            ToastKind::Info,
+                            "已加载全部历史邮件",
+                            None,
+                            cx,
+                        );
+                    }
+                }
+                WorkerEvent::BackfillHistoryBatchDone {
+                    folder_id,
+                    fetched_count,
+                    body_only,
+                    has_more_remote,
+                } => {
+                    // 仅当本批确有新邮件头落盘且展示范围覆盖该文件夹（统一视图
+                    // 或正选中该文件夹）时才刷新页面；后台其他文件夹或纯正文
+                    // 索引批次不重绘，避免索引期间列表高频抖动。
+                    let view_covers_folder =
+                        !matches!(self.current_view, CurrentView::AccountFolder)
+                            || folder_id == self.selected_folder_id;
+                    if fetched_count > 0 && !body_only && view_covers_folder {
+                        self.reload_current_page(cx);
+                    }
+                    self.list_session.backfill.on_batch_done(has_more_remote);
+                    self.maybe_drive_backfill(cx);
+                }
+                WorkerEvent::MessageBodyLoaded(detail) => {
+                    let popped_out = self
+                        .reader_session
+                        .pending_popout_message_ids
+                        .remove(&detail.id);
+                    let detail = Arc::new(detail);
+                    if popped_out {
+                        self.pop_out_message_window(Arc::clone(&detail), cx);
+                    }
+                    if !should_update_main_reader_on_body_loaded(
+                        detail.id,
+                        self.reader_session.pending_body_message_id,
+                        popped_out,
+                        self.selected_message.as_ref().map(|m| m.id),
+                    ) {
+                        // 用户已切换主阅读器邮件，或仅在独立窗口打开：不覆盖主阅读器。
+                        continue;
+                    }
+                    let pending = self.list_session.pending_row_action.take();
+                    let mark_thread_seen =
+                        self.reader_session.pending_mark_thread_seen.take() == Some(detail.id);
+                    self.set_selected_message(Arc::clone(&detail));
+                    if mark_thread_seen && self.is_collapsed_thread_head(detail.id) {
+                        self.mark_thread_same_folder_unread_seen(&detail);
+                    }
+                    // B-2：行菜单挂起的动作（回复 / 复制正文 / 查看原文）在正文就绪后执行。
+                    if let Some((msg_id, action)) = pending {
+                        if msg_id == detail.id {
+                            // 同样运行在 `HylkiApp::update` 内部，需延后一 tick 再更新自身实体。
+                            let entity = cx.entity();
+                            let handle = self.window_handle;
+                            cx.defer(move |cx| {
+                                let _ = handle.update(cx, |_, window, cx| {
+                                    entity.update(cx, |app, cx| {
+                                        app.finish_pending_row_action(&detail, window, cx);
+                                    });
+                                });
+                            });
+                        } else {
+                            self.list_session.pending_row_action = Some((msg_id, action));
+                        }
+                    }
+                }
+                WorkerEvent::ReceiptAnswered {
+                    account_id,
+                    message_id,
+                    answer,
+                    result,
+                } => {
+                    self.reader_session
+                        .receipt_inflight
+                        .remove(&(account_id, message_id));
+                    if let Some(state) = answer {
+                        // 回执卡片按新的处理状态重绘：会话卡片与单封详情同步。
+                        if let Some(detail_arc) = self.selected_message.as_mut().filter(|d| {
+                            d.id == message_id
+                                || d.thread_messages.iter().any(|m| m.id == message_id)
+                        }) {
+                            let detail = Arc::make_mut(detail_arc);
+                            if detail.id == message_id {
+                                detail.receipt_answer = Some(state);
+                            }
+                            for tm in detail.thread_messages.iter_mut() {
+                                if tm.id == message_id {
+                                    tm.receipt_answer = Some(state);
+                                }
+                            }
+                            self.reader_session.selected_detail_rev =
+                                self.reader_session.selected_detail_rev.wrapping_add(1);
+                        }
+                    }
+                    match result {
+                        Ok(()) if answer == Some(ReceiptAnswer::Sent) => self.push_toast(
+                            "read-receipt",
+                            ToastKind::Success,
+                            "已读回执已发送",
+                            None,
+                            cx,
+                        ),
+                        Ok(()) => {}
+                        Err(message) => self.push_toast(
+                            "read-receipt",
+                            ToastKind::Error,
+                            format!("已读回执未发出：{message}"),
+                            None,
+                            cx,
+                        ),
+                    }
+                    cx.notify();
+                }
+                WorkerEvent::RawMessageFetched { message_id, bytes } => {
+                    // B-2：.eml 原始字节已取回，弹系统保存对话框写出「主题.eml」。
+                    self.pending_eml_export = None;
+                    let subject = self
+                        .selected_message
+                        .as_ref()
+                        .filter(|d| d.id == message_id)
+                        .map(|d| d.subject.clone())
+                        .or_else(|| {
+                            self.current_page
+                                .items
+                                .iter()
+                                .find(|m| m.id == message_id)
+                                .map(|m| m.subject.clone())
+                        })
+                        .unwrap_or_else(|| "邮件".to_string());
+                    self.export_eml_bytes(&subject, bytes, cx);
+                }
+                WorkerEvent::DraftsUpdated { drafts } => {
+                    self.drafts = drafts;
+                }
+                WorkerEvent::TemplatesUpdated { templates } => {
+                    self.templates = templates;
+                }
+                WorkerEvent::OutboxUpdated { account_id, items } => {
+                    // 若正在撤销的令牌还在等待结果，不提前清除，等 OutboxUndoResult 统一处理。
+                    self.compose_session.pending_sends.retain(|p| {
+                        if p.account_id != account_id
+                            || p.undo_requested
+                            || p.enqueue_failed.is_some()
+                        {
+                            return true;
+                        }
+                        let Some(outbox_id) = p.outbox_id else {
+                            return true;
+                        };
+                        match items.iter().find(|item| item.id == outbox_id) {
+                            Some(item) => matches!(
+                                item.status,
+                                kitemail_mail_core::OutboxStatus::Queued
+                                    | kitemail_mail_core::OutboxStatus::Sending
+                            ),
+                            None => false,
+                        }
+                    });
+                    for p in &mut self.compose_session.pending_sends {
+                        if p.account_id == account_id {
+                            if let Some(outbox_id) = p.outbox_id {
+                                if items.iter().any(|item| {
+                                    item.id == outbox_id
+                                        && item.status == kitemail_mail_core::OutboxStatus::Sending
+                                }) {
+                                    p.sending_now = true;
+                                }
+                            }
+                        }
+                    }
+                    self.expanded_outbox_errors.retain(|(aid, oid)| {
+                        *aid != account_id || items.iter().any(|item| item.id == *oid)
+                    });
+                    if let Some((aid, oid)) = self.focused_outbox_item {
+                        if aid == account_id && !items.iter().any(|item| item.id == oid) {
+                            self.focused_outbox_item = None;
+                        }
+                    }
+                    if items.is_empty() {
+                        self.outbox_by_account.remove(&account_id);
+                    } else {
+                        self.outbox_by_account.insert(account_id, items);
+                    }
+                }
+                WorkerEvent::OutboxEnqueued {
+                    token,
+                    account_id,
+                    outbox_id,
+                    send_at,
+                    scheduled,
+                } => {
+                    let Some(pos) = self
+                        .compose_session
+                        .pending_sends
+                        .iter()
+                        .position(|p| p.token == token)
+                    else {
+                        continue;
+                    };
+                    let is_scheduled = scheduled
+                        || self.compose_session.pending_sends[pos]
+                            .scheduled_at
+                            .is_some();
+                    let undo_requested = {
+                        let pending = &mut self.compose_session.pending_sends[pos];
+                        pending.outbox_id = Some(outbox_id);
+                        pending.deadline_utc_secs = send_at;
+                        pending.undo_requested
+                    };
+                    if is_scheduled {
+                        if undo_requested {
+                            let result = self
+                                .worker
+                                .as_ref()
+                                .ok_or_else(|| "邮件后台线程不可用".to_string())
+                                .and_then(|w| {
+                                    w.send_checked(MailRequest::UndoOutboxItem {
+                                        account_id,
+                                        outbox_id,
+                                        token,
+                                    })
+                                });
+                            if let Err(message) = result {
+                                self.quitting = false;
+                                self.update.cancel_install();
+                                if let Some(p) = self
+                                    .compose_session
+                                    .pending_sends
+                                    .iter_mut()
+                                    .find(|p| p.token == token)
+                                {
+                                    p.undo_requested = false;
+                                }
+                                self.push_toast(
+                                    format!("undo-fail-{token}"),
+                                    ToastKind::Error,
+                                    message,
+                                    None,
+                                    cx,
+                                );
+                            }
+                        } else {
+                            let scheduled_at = self.compose_session.pending_sends[pos]
+                                .scheduled_at
+                                .or(send_at);
+                            self.compose_session.pending_sends.remove(pos);
+                            let when = scheduled_at
+                                .map(compose_schedule::schedule_label)
+                                .unwrap_or_else(|| "指定时间".to_string());
+                            self.push_toast(
+                                format!("scheduled-ok-{outbox_id}"),
+                                ToastKind::Success,
+                                format!("已排入定时发送：{when}"),
+                                Some(ToastAction {
+                                    label: "查看发件箱".into(),
+                                    primary: false,
+                                    kind: ToastActionKind::ViewOutbox {
+                                        account_id,
+                                        outbox_id,
+                                    },
+                                }),
+                                cx,
+                            );
+                            if self.quitting {
+                                self.quit_app(cx);
+                            }
+                        }
+                    } else if self.quitting && !undo_requested {
+                        // 退出保留发件箱 queued 状态与原有 send_at。
+                        self.quit_app(cx);
+                    } else if undo_requested {
+                        let result = self
+                            .worker
+                            .as_ref()
+                            .ok_or_else(|| "邮件后台线程不可用".to_string())
+                            .and_then(|w| {
+                                w.send_checked(MailRequest::UndoOutboxItem {
+                                    account_id,
+                                    outbox_id,
+                                    token,
+                                })
+                            });
+                        if let Err(message) = result {
+                            self.quitting = false;
+                            self.update.cancel_install();
+                            if let Some(p) = self
+                                .compose_session
+                                .pending_sends
+                                .iter_mut()
+                                .find(|p| p.token == token)
+                            {
+                                p.undo_requested = false;
+                            }
+                            self.push_toast(
+                                format!("undo-fail-{token}"),
+                                ToastKind::Error,
+                                message,
+                                None,
+                                cx,
+                            );
+                        }
+                    } else if self.compose_session.pending_sends[pos].commit_requested
+                        || self.compose_session.pending_sends[pos].total_delay_secs == 0
+                    {
+                        self.commit_pending_send(token, cx);
+                    } else {
+                        self.ensure_send_ticker(cx);
+                    }
+                    cx.notify();
+                }
+                WorkerEvent::OutboxEnqueueFailed {
+                    token,
+                    message,
+                    recovered_draft_id,
+                } => {
+                    self.quitting = false;
+                    self.update.cancel_install();
+                    if let Some(pos) = self
+                        .compose_session
+                        .pending_sends
+                        .iter()
+                        .position(|p| p.token == token)
+                    {
+                        if recovered_draft_id.is_some() {
+                            self.compose_session.pending_sends.remove(pos);
+                        } else {
+                            let pending = &mut self.compose_session.pending_sends[pos];
+                            pending.undo_requested = false;
+                            pending.commit_requested = false;
+                            pending.sending_now = false;
+                            pending.enqueue_failed = Some(SharedString::from(message.clone()));
+                        }
+                    }
+                    if recovered_draft_id.is_some() {
+                        self.push_recovery_toast(
+                            format!("enqueue-fail-{token}"),
+                            ToastKind::Error,
+                            format!("发送入队失败：{message}"),
+                            Some("原邮件内容已保存到草稿，可随时继续编辑。".into()),
+                            Some(ToastAction {
+                                label: "查看草稿".into(),
+                                primary: true,
+                                kind: ToastActionKind::ViewDrafts,
+                            }),
+                            cx,
+                        );
+                    } else {
+                        self.push_recovery_toast(
+                            format!("enqueue-fail-{token}"),
+                            ToastKind::Error,
+                            format!("发送入队失败：{message}"),
+                            Some("邮件暂时保留在内存中，请点击恢复编辑以免丢失。".into()),
+                            Some(ToastAction {
+                                label: "恢复编辑".into(),
+                                primary: true,
+                                kind: ToastActionKind::RecoverCompose,
+                            }),
+                            cx,
+                        );
+                    }
+                    cx.notify();
+                }
+                WorkerEvent::QuitPrepared { result } => {
+                    self.quit_preparing = false;
+                    match result {
+                        Ok(()) if self.quitting => {
+                            self.shutdown_tray();
+                            cx.quit();
+                        }
+                        Ok(()) => {}
+                        Err(message) => {
+                            self.quitting = false;
+                            self.update.cancel_install();
+                            self.push_toast("quit-failed", ToastKind::Error, message, None, cx);
+                        }
+                    }
+                }
+                WorkerEvent::OutboxUndoResult {
+                    token,
+                    account_id: _,
+                    outbox_id: _,
+                    result,
+                } => {
+                    if let Some(pos) = self
+                        .compose_session
+                        .pending_sends
+                        .iter()
+                        .position(|p| p.token == token)
+                    {
+                        match result {
+                            Ok(outcome) => {
+                                let origin = self.compose_session.pending_sends[pos].origin;
+                                self.compose_session.pending_sends.remove(pos);
+                                match outcome {
+                                    UndoOutboxOutcome::Restored { draft_id, draft } => {
+                                        let handle = self.window_handle;
+                                        cx.spawn(async move |this, cx| {
+                                            let _ = cx.update(|cx| {
+                                                handle.update(cx, |_, window, cx| {
+                                                    let _ = this.update(cx, |app, cx| {
+                                                        app.handle_restored_draft_from_undo(
+                                                            draft_id,
+                                                            draft,
+                                                            Some(origin),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                })
+                                            });
+                                        })
+                                        .detach();
+                                    }
+                                    UndoOutboxOutcome::AlreadySending => {
+                                        self.push_toast(
+                                            format!("undo-sending-{token}"),
+                                            ToastKind::Warning,
+                                            "邮件已开始投递，无法撤销",
+                                            None,
+                                            cx,
+                                        );
+                                    }
+                                    UndoOutboxOutcome::NotFound => {
+                                        self.push_toast(
+                                            format!("undo-missing-{token}"),
+                                            ToastKind::Info,
+                                            "邮件已发送或不在发件箱队列中",
+                                            None,
+                                            cx,
+                                        );
+                                    }
+                                }
+                            }
+                            Err(message) => {
+                                self.quitting = false;
+                                self.update.cancel_install();
+                                if let Some(pending) =
+                                    self.compose_session.pending_sends.get_mut(pos)
+                                {
+                                    pending.undo_requested = false;
+                                }
+                                self.push_toast(
+                                    format!("undo-err-{token}"),
+                                    ToastKind::Error,
+                                    format!("撤销发送失败：{message}"),
+                                    None,
+                                    cx,
+                                );
+                            }
+                        }
+                    } else if let Ok(outcome) = result {
+                        // 侧栏发件箱直接点击「撤销并恢复草稿 / 取消定时并恢复草稿」
+                        match outcome {
+                            UndoOutboxOutcome::Restored { draft_id, draft } => {
+                                let handle = self.window_handle;
+                                cx.spawn(async move |this, cx| {
+                                    let _ = cx.update(|cx| {
+                                        handle.update(cx, |_, window, cx| {
+                                            let _ = this.update(cx, |app, cx| {
+                                                app.handle_restored_draft_from_undo(
+                                                    draft_id, draft, None, window, cx,
+                                                );
+                                            });
+                                        })
+                                    });
+                                })
+                                .detach();
+                            }
+                            UndoOutboxOutcome::AlreadySending => {
+                                self.push_toast(
+                                    "sidebar-undo-sending",
+                                    ToastKind::Warning,
+                                    "邮件已开始投递，无法撤销",
+                                    None,
+                                    cx,
+                                );
+                            }
+                            UndoOutboxOutcome::NotFound => {
+                                self.push_toast(
+                                    "sidebar-undo-missing",
+                                    ToastKind::Info,
+                                    "发件箱记录已不存在",
+                                    None,
+                                    cx,
+                                );
+                            }
+                        }
+                    } else if let Err(message) = result {
+                        self.push_toast(
+                            "sidebar-undo-err",
+                            ToastKind::Error,
+                            format!("恢复草稿失败：{message}"),
+                            None,
+                            cx,
+                        );
+                    }
+                    if self.quitting {
+                        let has_undo = self
+                            .compose_session
+                            .pending_sends
+                            .iter()
+                            .any(|p| p.undo_requested);
+                        if has_undo {
+                            self.quitting = false;
+                            self.update.cancel_install();
+                        } else {
+                            self.quit_app(cx);
+                        }
+                    }
+                    cx.notify();
+                }
+                WorkerEvent::DraftSent {
+                    account_id,
+                    outbox_id,
+                    subject,
+                } => {
+                    self.compose_session.pending_sends.retain(|p| {
+                        !(p.account_id == account_id && p.outbox_id == Some(outbox_id))
+                    });
+                    let subj = subject.trim();
+                    let msg = if subj.is_empty() {
+                        "邮件已发出".to_string()
+                    } else {
+                        format!("邮件已发出：「{subj}」")
+                    };
+                    self.push_toast(
+                        format!("draft-sent-{account_id}-{outbox_id}"),
+                        ToastKind::Success,
+                        msg,
+                        None,
+                        cx,
+                    );
+                }
+                WorkerEvent::SentCopySaveFailed {
+                    account_id,
+                    outbox_id,
+                    subject,
+                    message,
+                } => {
+                    let subj = subject.trim();
+                    let label = if subj.is_empty() {
+                        "(无主题)".to_string()
+                    } else {
+                        subj.to_string()
+                    };
+                    self.push_recovery_toast(
+                        format!("sent-copy-fail-{account_id}-{outbox_id}"),
+                        ToastKind::Warning,
+                        "邮件已发出，但保存到「已发送」失败",
+                        Some(SharedString::from(format!("{label}：{message}"))),
+                        None,
+                        cx,
+                    );
+                }
+                WorkerEvent::OutboxDeliveryFailed {
+                    account_id,
+                    outbox_id,
+                    status,
+                    subject,
+                    message,
+                } => {
+                    self.compose_session.pending_sends.retain(|p| {
+                        !(p.account_id == account_id && p.outbox_id == Some(outbox_id))
+                    });
+                    self.outbox_expanded = true;
+                    self.focused_outbox_item = Some((account_id, outbox_id));
+                    self.expanded_outbox_errors.insert((account_id, outbox_id));
+                    let subj = subject.trim();
+                    let label = if subj.is_empty() {
+                        "(无主题)".to_string()
+                    } else {
+                        subj.to_string()
+                    };
+                    let uncertain = status == kitemail_mail_core::OutboxStatus::Uncertain;
+                    self.push_recovery_toast(
+                        format!("outbox-delivery-fail-{account_id}-{outbox_id}"),
+                        if uncertain {
+                            ToastKind::Warning
+                        } else {
+                            ToastKind::Error
+                        },
+                        if uncertain {
+                            "发件结果待核对（请勿盲目重发）"
+                        } else {
+                            "邮件发送失败"
+                        },
+                        Some(SharedString::from(format!("{label}：{message}"))),
+                        Some(ToastAction {
+                            label: "查看发件箱".into(),
+                            primary: true,
+                            kind: ToastActionKind::ViewOutbox {
+                                account_id,
+                                outbox_id,
+                            },
+                        }),
+                        cx,
+                    );
+                }
+                WorkerEvent::FolderSyncFailed {
+                    account_id,
+                    folder_id: _,
+                    folder_path,
+                    folder_name,
+                    user_initiated,
+                    removed_from_server,
+                    message,
+                } => {
+                    let display = if folder_name.trim().is_empty() {
+                        folder_path.clone()
+                    } else {
+                        folder_name
+                    };
+                    if removed_from_server {
+                        if user_initiated {
+                            self.push_settings_recovery_or_main_toast(
+                                format!("folder-missing-{account_id}-{folder_path}"),
+                                ToastKind::Warning,
+                                format!("文件夹「{display}」在服务器上已不存在"),
+                                Some(SharedString::from(message)),
+                                Some(ToastAction {
+                                    label: "刷新文件夹".into(),
+                                    primary: true,
+                                    kind: ToastActionKind::RefreshFolders { account_id },
+                                }),
+                                cx,
+                            );
+                        }
+                    } else {
+                        self.account_sync_errors
+                            .insert(account_id, SharedString::from(message.clone()));
+                        if user_initiated {
+                            self.push_settings_recovery_or_main_toast(
+                                format!("folder-sync-fail-{account_id}-{folder_path}"),
+                                ToastKind::Error,
+                                format!("同步文件夹「{display}」失败"),
+                                Some(SharedString::from(message)),
+                                Some(ToastAction {
+                                    label: "重试同步".into(),
+                                    primary: true,
+                                    kind: ToastActionKind::RefreshFolders { account_id },
+                                }),
+                                cx,
+                            );
+                        }
+                    }
+                }
+                WorkerEvent::FolderSynced {
+                    account_id,
+                    folder_id,
+                    folder_path,
+                    folder_name,
+                } => {
+                    if !self.demo_mode {
+                        let special = self
+                            .accounts
+                            .iter()
+                            .find(|a| a.id == account_id)
+                            .map(|a| &a.special_folders);
+                        if folder_matches_current_view(
+                            self.current_view,
+                            self.selected_folder_id,
+                            folder_id,
+                            &folder_name,
+                            &folder_path,
+                            special,
+                        ) {
+                            let account_folder_needs_reapply = self.current_view
+                                == CurrentView::AccountFolder
+                                && (!self.search_query.trim().is_empty()
+                                    || self.quick_filters != QuickFilterSet::default()
+                                    || self.list_sort != MessageSort::DateNewest);
+                            if self.current_view != CurrentView::AccountFolder
+                                || account_folder_needs_reapply
+                            {
+                                reload_view_after_folder_sync = true;
+                            }
+                        }
+                        if is_account_sent_folder(&folder_name, &folder_path, special) {
+                            refresh_thread_accounts.insert(account_id);
+                        }
+                    }
+                }
+                WorkerEvent::FilterRulesFinished {
+                    account_id: _,
+                    report,
+                } => {
+                    // 自动执行只回报有结果的那些轮次；手动运行总会回来，反馈写进
+                    // 设置页的过滤器反馈条。
+                    let text = SharedString::from(report.summary());
+                    let ok = report.failed == 0;
+                    self.with_settings_window(cx, move |win, _, cx| {
+                        win.set_filter_feedback(ok, text.clone(), cx);
+                    });
+                    if report.manual {
+                        self.push_settings_or_main_toast(
+                            "filter-run-report",
+                            if ok {
+                                ToastKind::Success
+                            } else {
+                                ToastKind::Warning
+                            },
+                            report.summary(),
+                            None,
+                            cx,
+                        );
+                    } else if report.failed > 0 {
+                        // 自动执行只在有失败时打扰：失败动作已保留邮件真实状态。
+                        self.push_settings_or_main_toast(
+                            "filter-auto-report",
+                            ToastKind::Warning,
+                            report.summary(),
+                            None,
+                            cx,
+                        );
+                    }
+                    cx.notify();
+                }
+                WorkerEvent::AccountSyncFinished {
+                    account_id,
+                    user_initiated,
+                    failed_folders,
+                } => {
+                    // 审计第 6 项：推送 / 定时 / 手动同步都算这一轮完成，按账号轮询
+                    // 从这里重新起算，避免刚同步完又被定时器判到期（重复同步）。
+                    self.list_session
+                        .poll_last_sync
+                        .insert(account_id, Instant::now());
+                    self.syncing_accounts.remove(&account_id);
+                    if failed_folders.is_empty() {
+                        self.account_sync_errors.remove(&account_id);
+                        self.expanded_account_errors.remove(&account_id);
+                        if user_initiated {
+                            let label = self
+                                .accounts
+                                .iter()
+                                .find(|a| a.id == account_id)
+                                .map(|a| a.display_label())
+                                .unwrap_or_else(|| format!("账号 #{account_id}"));
+                            self.push_settings_or_main_toast(
+                                format!("acc-sync-ok-{account_id}"),
+                                ToastKind::Success,
+                                format!("{label} 已完成同步"),
+                                None,
+                                cx,
+                            );
+                        }
+                    } else {
+                        let summary = failed_folders
+                            .iter()
+                            .map(|(f, e)| format!("{f}: {e}"))
+                            .collect::<Vec<_>>()
+                            .join("；");
+                        self.account_sync_errors
+                            .insert(account_id, SharedString::from(summary.clone()));
+                        if user_initiated {
+                            self.push_settings_recovery_or_main_toast(
+                                format!("acc-sync-partial-{account_id}"),
+                                ToastKind::Warning,
+                                format!("部分文件夹同步失败（{} 个）", failed_folders.len()),
+                                Some(SharedString::from(summary)),
+                                Some(ToastAction {
+                                    label: "账号设置".into(),
+                                    primary: false,
+                                    kind: ToastActionKind::OpenAccountSettings {
+                                        account_id: Some(account_id),
+                                    },
+                                }),
+                                cx,
+                            );
+                        }
+                    }
+                    self.clear_transient_status_line();
+                }
+                WorkerEvent::MessageBodyLoadFailed {
+                    account_id: _,
+                    message_id,
+                    message,
+                } => {
+                    if self.reader_session.pending_body_message_id == Some(message_id) {
+                        self.reader_session.pending_body_message_id = None;
+                    }
+                    if self.reader_session.pending_mark_thread_seen == Some(message_id) {
+                        self.reader_session.pending_mark_thread_seen = None;
+                    }
+                    self.reader_session
+                        .pending_popout_message_ids
+                        .remove(&message_id);
+                    self.push_toast(
+                        format!("body-fail-{message_id}"),
+                        ToastKind::Error,
+                        format!("加载邮件正文失败：{message}"),
+                        None,
+                        cx,
+                    );
+                }
+                WorkerEvent::EmlExportFailed {
+                    account_id: _,
+                    message_id,
+                    message,
+                } => {
+                    if self.pending_eml_export == Some(message_id) {
+                        self.pending_eml_export = None;
+                    }
+                    self.push_toast(
+                        format!("eml-fail-{message_id}"),
+                        ToastKind::Error,
+                        format!("导出 .eml 失败：{message}"),
+                        None,
+                        cx,
+                    );
+                }
+                WorkerEvent::AttachmentSaved { path } => {
+                    self.reader_session.downloading_attachment_ids.clear();
+                    if let Some(ref g) = self.gallery {
+                        g.update(cx, |state, cx| {
+                            for item in self.gallery_items.iter() {
+                                state.set_saving(item.id, false);
+                            }
+                            cx.notify();
+                        });
+                    }
+                    self.push_toast(
+                        "att-saved",
+                        ToastKind::Success,
+                        format!("附件已保存至：{}", path.display()),
+                        None,
+                        cx,
+                    );
+                }
+                WorkerEvent::AttachmentsSaved { count, dest_dir } => {
+                    self.reader_session.saving_all_attachments = false;
+                    self.push_toast(
+                        "att-saved-all",
+                        ToastKind::Success,
+                        format!("已保存 {count} 个附件至：{}", dest_dir.display()),
+                        None,
+                        cx,
+                    );
+                }
+                WorkerEvent::Status { account_id, text } => {
+                    if Self::is_persistent_worker_status(&text) {
+                        self.toast_hub.status_line = SharedString::from(text);
+                    } else {
+                        self.clear_transient_status_line();
+                        if !text.trim().is_empty() {
+                            let key = account_id
+                                .map(|id| format!("worker-status-{id}"))
+                                .unwrap_or_else(|| "worker-status".to_string());
+                            self.push_settings_or_main_toast(key, ToastKind::Info, text, None, cx);
+                        }
+                    }
+                }
+                WorkerEvent::Error {
+                    account_id,
+                    message,
+                } => {
+                    self.pending_eml_export = None;
+                    self.reader_session.pending_body_message_id = None;
+                    self.reader_session.pending_mark_thread_seen = None;
+                    self.reader_session.pending_popout_message_ids.clear();
+                    self.reader_session.downloading_attachment_ids.clear();
+                    self.reader_session.saving_all_attachments = false;
+                    if self.folder_action_busy {
+                        self.folder_action_busy = false;
+                        self.folder_action_error = Some(SharedString::from(message.clone()));
+                    }
+                    self.with_settings_window(cx, |win, _, cx| win.on_account_save_failed(cx));
+                    if self.main_view == MainContentView::Contacts {
+                        if let Some(ref c) = self.contacts {
+                            let msg = message.clone();
+                            c.update(cx, |state, cx| {
+                                state.set_feedback(false, msg);
+                                cx.notify();
+                            });
+                        }
+                    }
+                    if let Some(aid) = self.gallery_preview_pending.take() {
+                        if let Some(ref g) = self.gallery {
+                            let msg = message.clone();
+                            g.update(cx, |state, cx| {
+                                state.set_preview_failed(aid, msg);
+                                cx.notify();
+                            });
+                        }
+                    }
+                    if let Some(aid) = self
+                        .reader_session
+                        .downloading_attachment_ids
+                        .iter()
+                        .next()
+                        .copied()
+                    {
+                        if let Some(ref g) = self.gallery {
+                            let msg = message.clone();
+                            g.update(cx, |state, cx| {
+                                state.set_item_error(aid, msg);
+                                cx.notify();
+                            });
+                        }
+                    }
+                    if let Some(aid) = account_id {
+                        self.account_sync_errors
+                            .insert(aid, SharedString::from(message.clone()));
+                    }
+                    self.clear_transient_status_line();
+                    self.push_settings_or_main_toast(
+                        "worker-error",
+                        ToastKind::Error,
+                        message,
+                        None,
+                        cx,
+                    );
+                }
+                WorkerEvent::OAuthRebindRejected {
+                    account_id: _,
+                    returned_email,
+                } => {
+                    let message = format!(
+                        "微软授权返回了不同的邮箱（{returned_email}），已保留原账号不变。请重新授权并选择原邮箱，或通过「添加账号」接入新邮箱。"
+                    );
+                    self.cfg_feedback = Some((false, SharedString::from(message.clone())));
+                    self.with_settings_window(cx, |win, _, cx| win.on_account_save_failed(cx));
+                    self.push_settings_or_main_toast(
+                        "oauth-rebind-rejected",
+                        ToastKind::Warning,
+                        message,
+                        None,
+                        cx,
+                    );
+                }
+                WorkerEvent::OAuthReauthorized { account_id, email } => {
+                    self.account_sync_errors.remove(&account_id);
+                    let message = format!("账号 {email} 重新授权成功");
+                    self.cfg_feedback = Some((true, SharedString::from(message.clone())));
+                    self.push_settings_or_main_toast(
+                        "oauth-reauth",
+                        ToastKind::Success,
+                        message,
+                        None,
+                        cx,
+                    );
+                }
+                WorkerEvent::MessageArchived {
+                    account_id,
+                    message_id,
+                    dest_folder_path,
+                    rfc_message_id,
+                }
+                | WorkerEvent::MessageMarkedSpam {
+                    account_id,
+                    message_id,
+                    dest_folder_path,
+                    rfc_message_id,
+                } => {
+                    if self
+                        .reader_session
+                        .popout_message_windows
+                        .contains_key(&message_id)
+                    {
+                        let patch = self
+                            .reader_session
+                            .popout_sync_patches
+                            .entry(message_id)
+                            .or_default();
+                        if !dest_folder_path.is_empty() {
+                            patch.folder_path = Some(dest_folder_path.clone());
+                        } else {
+                            patch.deleted = true;
+                        }
+                    }
+                    if let Some(pending) = self.list_session.pending_undo.take() {
+                        if pending.account_id == account_id
+                            && pending.message_id == message_id
+                            && !dest_folder_path.is_empty()
+                            && !rfc_message_id.is_empty()
+                        {
+                            let record = pending.into_record(dest_folder_path, rfc_message_id);
+                            self.set_last_move_undo(record, cx);
+                        }
+                    }
+                    self.after_message_moved(account_id, message_id, cx);
+                }
+                WorkerEvent::MessageDeleted {
+                    account_id,
+                    message_id,
+                    dest_folder_path,
+                    rfc_message_id,
+                } => {
+                    if self
+                        .reader_session
+                        .popout_message_windows
+                        .contains_key(&message_id)
+                    {
+                        self.reader_session
+                            .popout_sync_patches
+                            .entry(message_id)
+                            .or_default()
+                            .deleted = true;
+                    }
+                    if let Some(pending) = self.list_session.pending_undo.take() {
+                        if pending.account_id == account_id
+                            && pending.message_id == message_id
+                            && !dest_folder_path.is_empty()
+                            && !rfc_message_id.is_empty()
+                        {
+                            let record = pending.into_record(dest_folder_path, rfc_message_id);
+                            self.set_last_move_undo(record, cx);
+                        }
+                    }
+                    self.after_message_moved(account_id, message_id, cx);
+                }
+                WorkerEvent::MessageMoved {
+                    account_id,
+                    message_id,
+                    target_folder_path,
+                    rfc_message_id,
+                } => {
+                    if self
+                        .reader_session
+                        .popout_message_windows
+                        .contains_key(&message_id)
+                    {
+                        self.reader_session
+                            .popout_sync_patches
+                            .entry(message_id)
+                            .or_default()
+                            .folder_path = Some(target_folder_path.clone());
+                    }
+                    if let Some(pending) = self.list_session.pending_undo.take() {
+                        if pending.account_id == account_id
+                            && pending.message_id == message_id
+                            && !rfc_message_id.is_empty()
+                        {
+                            let record = pending.into_record(target_folder_path, rfc_message_id);
+                            self.set_last_move_undo(record, cx);
+                        }
+                    }
+                    self.after_message_moved(account_id, message_id, cx);
+                }
+                WorkerEvent::AllFoldersSearchLoaded(page) => {
+                    let current_sig = self.active_list_signature();
+                    let matched_req = self.take_matching_page_request(
+                        |sig| matches!(sig.view, PageViewSignature::AllFoldersSearch { .. }),
+                        page.offset,
+                    );
+                    if let Some(req) = matched_req {
+                        let is_fresh = req.generation == self.list_session.page_request_generation
+                            && current_sig.as_ref() == Some(&req.signature);
+                        if is_fresh {
+                            self.loading_more_local = false;
+                            self.merge_loaded_page(page, cx);
+                        } else if self.list_session.inflight_page_requests.is_empty() {
+                            self.loading_more_local = false;
+                        }
+                    } else if self.list_session.inflight_page_requests.is_empty() {
+                        self.loading_more_local = false;
+                    }
+                }
+                WorkerEvent::ServerSearchResults { query, items } => {
+                    if query.trim() == self.search_query.trim() {
+                        self.server_search_loading = false;
+                        self.server_search_query = query;
+                        self.server_search_results = items;
+                        self.clear_transient_status_line();
+                    }
+                }
+                WorkerEvent::ForwardAttachmentsExported { message_id, paths } => {
+                    if self.compose_session.pending_forward_msg_id == Some(message_id) {
+                        let mut added = 0usize;
+                        for path in paths {
+                            if !self.compose_attachments.contains(&path) {
+                                self.compose_attachments.push(path);
+                                added += 1;
+                            }
+                        }
+                        if added > 0 {
+                            self.push_compose_or_main_toast(
+                                format!("fwd-att-{message_id}"),
+                                ToastKind::Info,
+                                format!("已自动携带原邮件 {added} 个附件"),
+                                None,
+                                cx,
+                            );
+                        }
+                    }
+                }
+                WorkerEvent::UnifiedViewLoaded { view, page } => {
+                    let current_sig = self.active_list_signature();
+                    let matched_req = self.take_matching_page_request(
+                        |sig| matches!(sig.view, PageViewSignature::UnifiedView { view: v } if v == view),
+                        page.offset,
+                    );
+                    if let Some(req) = matched_req {
+                        let is_fresh = req.generation == self.list_session.page_request_generation
+                            && current_sig.as_ref() == Some(&req.signature);
+                        if is_fresh {
+                            self.loading_more_local = false;
+                            self.merge_loaded_page(page, cx);
+                        } else if self.list_session.inflight_page_requests.is_empty() {
+                            self.loading_more_local = false;
+                        }
+                    } else if self.list_session.inflight_page_requests.is_empty() {
+                        self.loading_more_local = false;
+                    }
+                }
+                WorkerEvent::TagsLoaded { tags } => {
+                    self.available_tags = tags;
+                }
+                WorkerEvent::CachedAttachmentsLoaded { items } => {
+                    self.gallery_items = items.clone();
+                    if let Some(ref g) = self.gallery {
+                        g.update(cx, |state, cx| {
+                            state.set_items(items.clone());
+                            cx.notify();
+                        });
+                    }
+                }
+                WorkerEvent::KnownContactsLoaded { items } => {
+                    // 审计第 20 项：写信补全缓存按自动收集开关过滤来源
+                    //（联系人页仍用完整列表，往来统计口径不变）。开关关闭时
+                    // 邮件派生的候选不再进入补全；手工 / 导入 / 已同步的
+                    // CardDAV 联系人始终保留。
+                    let compose_items = if self.prefs.contacts_auto_collect_senders {
+                        items.clone()
+                    } else {
+                        items
+                            .iter()
+                            .filter(|c| {
+                                kitemail_mail_core::cache::contact_visible_for_compose(
+                                    false,
+                                    c.custom,
+                                    c.remote_synced,
+                                )
+                            })
+                            .cloned()
+                            .collect()
+                    };
+                    if let Some((req_gen, req_query)) = self.inflight_contacts_requests.pop_front()
+                    {
+                        let matches_latest = req_gen == self.contacts_request_generation
+                            && req_query == self.contacts_query;
+                        if matches_latest {
+                            if req_query.is_empty() || self.known_contacts.is_empty() {
+                                self.known_contacts = compose_items;
+                            }
+                            if let Some(ref c) = self.contacts {
+                                c.update(cx, |state, cx| {
+                                    state.set_contacts(items);
+                                    cx.notify();
+                                });
+                            }
+                        } else if req_query.is_empty() && self.known_contacts.is_empty() {
+                            self.known_contacts = compose_items;
+                        }
+                    } else {
+                        // 联系人增删改 / 导入 / CardDAV 同步后的全量推送。
+                        self.known_contacts = compose_items;
+                        if self.contacts_query.trim().is_empty() {
+                            if let Some(ref c) = self.contacts {
+                                c.update(cx, |state, cx| {
+                                    state.set_contacts(items);
+                                    cx.notify();
+                                });
+                            }
+                        } else if self.main_view == MainContentView::Contacts {
+                            self.request_known_contacts(cx);
+                        }
+                    }
+                }
+                // F-4：草稿落库回执——绑定新分配的本地草稿 ID，自动保存时显示提示。
+                WorkerEvent::DraftSaved { draft_id } => {
+                    if self.has_active_compose() && draft_id > 0 {
+                        if self.compose_session.compose_draft_id.is_none() {
+                            self.compose_session.compose_draft_id = Some(draft_id);
+                            if self.compose_session.compose_autosave_pending {
+                                self.compose_session.compose_autosaved_new = true;
+                            }
+                        }
+                        if self.compose_session.compose_autosave_pending {
+                            let now = chrono::Local::now().format("%H:%M").to_string();
+                            self.compose_autosaved_at = Some(SharedString::from(now));
+                        }
+                    }
+                    self.compose_session.compose_autosave_pending = false;
+                    cx.notify();
+                }
+                // F-5：批量导入回执（`KnownContactsLoaded` 已先行刷新列表）。
+                WorkerEvent::ContactsImported { added, skipped } => {
+                    let msg =
+                        format!("联系人导入完成：新增 {added} 个，跳过 {skipped} 个（重复或无效）");
+                    if let Some(ref c) = self.contacts {
+                        let m = msg.clone();
+                        c.update(cx, |state, cx| {
+                            state.set_feedback(true, m);
+                            cx.notify();
+                        });
+                    }
+                    self.push_toast("contacts-imported", ToastKind::Success, msg, None, cx);
+                    cx.notify();
+                }
+                WorkerEvent::ThreadChildrenLoaded {
+                    head_message_id,
+                    children,
+                    ..
+                } => {
+                    self.thread_children_cache.insert(head_message_id, children);
+                    cx.notify();
+                }
+                WorkerEvent::MessageTagsUpdated {
+                    message_id, tags, ..
+                } => {
+                    for m in &mut self.current_page.items {
+                        if m.id == message_id {
+                            m.tags = tags.clone();
+                        }
+                    }
+                    self.push_toast("msg-tags", ToastKind::Success, "已更新邮件标签", None, cx);
+                    cx.notify();
+                }
+                WorkerEvent::MessageSnoozed {
+                    message_id,
+                    until_ts,
+                    ..
+                } => {
+                    for m in &mut self.current_page.items {
+                        if m.id == message_id {
+                            m.snoozed_until_ts = until_ts;
+                        }
+                    }
+                    self.push_toast(
+                        "msg-snooze",
+                        ToastKind::Success,
+                        if until_ts > 0 {
+                            "已设置稍后提醒"
+                        } else {
+                            "已取消稍后提醒"
+                        },
+                        None,
+                        cx,
+                    );
+                    cx.notify();
+                }
+                WorkerEvent::MessageCopied {
+                    target_folder_path, ..
+                } => {
+                    self.push_toast(
+                        "msg-copied",
+                        ToastKind::Success,
+                        format!("已复制邮件到 {target_folder_path}"),
+                        None,
+                        cx,
+                    );
+                    cx.notify();
+                }
+                // F-6：附件总览图片预览字节到达（同时回填 WP-09 底部附件抽屉缩略图与大图预览）。
+                WorkerEvent::AttachmentBytesFetched {
+                    attachment_id,
+                    filename,
+                    mime_type,
+                    bytes,
+                } => {
+                    if let Some(fmt) = attachment_drawer::image_format_for_mime(&mime_type) {
+                        let image = Arc::new(Image::from_bytes(fmt, bytes.clone()));
+                        self.cache_attachment_thumb(attachment_id, image.clone());
+                        if let Some((prev_id, _, ref mut slot)) =
+                            self.reader_session.drawer_image_preview
+                        {
+                            if prev_id == attachment_id {
+                                *slot = Some(image);
+                            }
+                        }
+                    }
+                    if let Some(ref g) = self.gallery {
+                        let mime_c = mime_type.clone();
+                        let bytes_c = bytes.clone();
+                        g.update(cx, |state, cx| {
+                            state.set_thumbnail(attachment_id, &mime_c, bytes_c);
+                            cx.notify();
+                        });
+                    }
+                    if self.gallery_preview_pending == Some(attachment_id) {
+                        self.gallery_preview_pending = None;
+                        if let Some(ref g) = self.gallery {
+                            g.update(cx, |state, cx| {
+                                state.set_preview_image(&filename, &mime_type, bytes);
+                                cx.notify();
+                            });
+                        }
+                    }
+                }
+                WorkerEvent::AttachmentDownloaded {
+                    message_id,
+                    attachment_id,
+                    size_bytes,
+                } => {
+                    self.reader_session
+                        .downloading_attachment_ids
+                        .remove(&attachment_id);
+                    self.reader_session
+                        .attachment_item_errors
+                        .remove(&attachment_id);
+                    let mut rev_dirty = false;
+                    if let Some(ref mut detail_arc) = self.selected_message {
+                        let needs_mut = detail_arc.id == message_id
+                            || detail_arc
+                                .thread_messages
+                                .iter()
+                                .any(|tm| tm.id == message_id);
+                        if needs_mut {
+                            let detail = Arc::make_mut(detail_arc);
+                            if detail.id == message_id {
+                                for att in &mut detail.attachments {
+                                    if att.id == attachment_id {
+                                        att.downloaded = true;
+                                        att.size_bytes = size_bytes;
+                                        rev_dirty = true;
+                                    }
+                                }
+                            }
+                            for tm in &mut detail.thread_messages {
+                                if tm.id == message_id {
+                                    for att in &mut tm.attachments {
+                                        if att.id == attachment_id {
+                                            att.downloaded = true;
+                                            att.size_bytes = size_bytes;
+                                            rev_dirty = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if rev_dirty {
+                        self.bump_selected_detail_rev();
+                    }
+                    for item in &mut self.gallery_items {
+                        if item.id == attachment_id {
+                            item.downloaded = true;
+                            item.size_bytes = size_bytes;
+                        }
+                    }
+                    if let Some(ref g) = self.gallery {
+                        g.update(cx, |state, cx| {
+                            state.mark_downloaded(attachment_id, size_bytes);
+                            cx.notify();
+                        });
+                    }
+                    cx.notify();
+                }
+                WorkerEvent::AttachmentStripped {
+                    account_id: _,
+                    message_id,
+                    attachment_id,
+                    attachments,
+                } => {
+                    self.reader_session
+                        .stripping_attachment_ids
+                        .remove(&attachment_id);
+                    if self.reader_session.pending_strip_attachment_id == Some(attachment_id) {
+                        self.reader_session.pending_strip_attachment_id = None;
+                    }
+                    let mut rev_dirty = false;
+                    if let Some(ref mut sel_arc) = self.selected_message {
+                        let needs_mut = sel_arc.id == message_id
+                            || sel_arc.thread_messages.iter().any(|tm| tm.id == message_id);
+                        if needs_mut {
+                            let sel = Arc::make_mut(sel_arc);
+                            if sel.id == message_id {
+                                sel.attachments = attachments.clone();
+                                rev_dirty = true;
+                            }
+                            for tm in &mut sel.thread_messages {
+                                if tm.id == message_id {
+                                    tm.attachments = attachments.clone();
+                                    rev_dirty = true;
+                                }
+                            }
+                        }
+                    }
+                    if rev_dirty {
+                        self.bump_selected_detail_rev();
+                    }
+                }
+                WorkerEvent::AttachmentStripFailed {
+                    account_id: _,
+                    message_id: _,
+                    attachment_id,
+                    message,
+                } => {
+                    self.reader_session
+                        .stripping_attachment_ids
+                        .remove(&attachment_id);
+                    let err_text = format!("剥离附件失败：{message}");
+                    self.reader_session
+                        .attachment_item_errors
+                        .insert(attachment_id, SharedString::from(err_text.clone()));
+                    self.push_toast(
+                        format!("att-strip-fail-{attachment_id}"),
+                        ToastKind::Error,
+                        err_text,
+                        None,
+                        cx,
+                    );
+                }
+                WorkerEvent::MailDataDirChanged {
+                    ok,
+                    mail_data_dir,
+                    message,
+                } => {
+                    self.mail_dir_switching = false;
+                    if let Some(ref w) = self.worker {
+                        w.reset_read_cache();
+                    }
+                    if ok {
+                        self.folders_by_account.clear();
+                        self.outbox_by_account.clear();
+                        self.list_session.last_unread_by_account.clear();
+                        self.clear_selected_message();
+                        self.reader_session.selected_message_is_placeholder = false;
+                        self.selected_message_ids.clear();
+                        self.reader_session.pending_body_message_id = None;
+                        self.reader_session.pending_mark_thread_seen = None;
+                        self.reader_session.pending_popout_message_ids.clear();
+                        self.list_session.pending_row_action = None;
+                        self.reader_session.attachment_thumb_cache.clear();
+                        self.reader_session.attachment_thumb_order.clear();
+                        self.reader_session.attachment_thumb_requested.clear();
+                        self.expanded_threads.clear();
+                        self.thread_children_cache.clear();
+                        self.collapsed_day_groups.clear();
+                        self.gallery_items.clear();
+                        self.reader_session.receipt_inflight.clear();
+                        self.reader_session.receipt_auto_attempted.clear();
+                        self.list_session.backfill.on_scope_refresh();
+                        #[cfg(windows)]
+                        {
+                            self.webview.reader_webview_key = None;
+                            self.webview.reader_webview_is_thread = false;
+                            self.webview.reader_thread_synced_folds = None;
+                            self.webview.reader_thread_synced_meta = None;
+                            self.webview.reader_thread_scroll_anchor = None;
+                        }
+                        self.selected_folder_id = UNIFIED_INBOX_FOLDER_ID;
+                        self.current_view = CurrentView::UnifiedInbox;
+                        self.reset_list_pagination();
+                        self.current_page = MailPage {
+                            folder_id: UNIFIED_INBOX_FOLDER_ID,
+                            offset: 0,
+                            total: 0,
+                            items: Vec::new(),
+                        };
+                        folders_updated = true;
+                        match self.main_view {
+                            MainContentView::Gallery => {
+                                self.request_gallery_items(cx);
+                            }
+                            MainContentView::Contacts => {
+                                self.request_known_contacts(cx);
+                            }
+                            MainContentView::Mail => {}
+                        }
+                        if !self.search_query.trim().is_empty()
+                            || self.quick_filters != QuickFilterSet::default()
+                            || self.list_sort != MessageSort::DateNewest
+                        {
+                            self.reload_current_page(cx);
+                        }
+                    }
+                    self.clear_transient_status_line();
+                    self.push_settings_or_main_toast(
+                        "mail-dir-changed",
+                        if ok {
+                            ToastKind::Success
+                        } else {
+                            ToastKind::Error
+                        },
+                        message.clone(),
+                        None,
+                        cx,
+                    );
+                    let msg_for_win = message;
+                    let dir_for_win = mail_data_dir;
+                    self.with_settings_window(cx, move |win, _, cx| {
+                        win.on_mail_data_dir_changed(ok, &dir_for_win, &msg_for_win, cx);
+                    });
+                }
+            }
+        }
+        if folders_updated {
+            if let Some(ref tray) = self.tray {
+                tray.set_tooltip(tray::format_tray_tooltip(self.unified_unread_count()));
+                if total_new_unread > 0 && self.prefs.desktop_notifications && !self.demo_mode {
+                    let account_label = notify_account_id
+                        .map(|id| self.account_email_for(id))
+                        .filter(|s| !s.is_empty());
+                    let (sender, subject) = match latest_unread_preview.as_ref() {
+                        Some(preview) => (
+                            Some(preview.sender.as_str()),
+                            Some(preview.subject.as_str()),
+                        ),
+                        None => (None, None),
+                    };
+                    let (title, body) = tray::format_new_mail_notification(
+                        total_new_unread,
+                        sender,
+                        subject,
+                        account_label,
+                        self.prefs.notification_show_content && !self.app_locked,
+                    );
+                    // 提示音按通知批次播放一次：`total_new_unread` 已把本批多封
+                    // 新信合并成一条气泡，这里不再逐封触发。气泡恒要求系统静音，
+                    // 声音只由应用按随包音源播放（开关关闭时完全不出声）。
+                    let sound_plan = sound::new_mail_plan(self.prefs.notification_sound_enabled);
+                    // 审计第 16 项：单封新邮件且引用与通知账号一致时，按用户偏好
+                    // 渲染动作按钮（最多 3 个），走 WinRT toast；多封合并通知只
+                    // 显示摘要、不带动作；锁定 / 无引用 / toast 不可用回退气泡。
+                    let actions = sysnotify::select_notification_actions(
+                        &NotificationButtons::from_list(&self.prefs.notification_buttons),
+                    );
+                    let reference = latest_unread_preview.as_ref().and_then(|preview| {
+                        if notify_account_id == Some(preview.reference.account_id) {
+                            Some(preview.reference.clone())
+                        } else {
+                            None
+                        }
+                    });
+                    let use_action_buttons = reference.as_ref().is_some_and(|r| {
+                        sysnotify::should_render_action_buttons(
+                            total_new_unread,
+                            Some(r),
+                            self.app_locked,
+                            &actions,
+                        )
+                    });
+                    if let (true, Some(reference)) = (use_action_buttons, reference.as_ref()) {
+                        tray.show_notification_with_actions(
+                            &title,
+                            &body,
+                            sound_plan.balloon_silent,
+                            &actions,
+                            reference,
+                        );
+                    } else {
+                        tray.show_notification(&title, &body, sound_plan.balloon_silent);
+                    }
+                    if sound_plan.play {
+                        sound::play_new_mail(&self.prefs.notification_sound);
+                    }
+                }
+            }
+        }
+        if reload_view_after_folder_sync {
+            self.reload_current_page(cx);
+        }
+        if !refresh_thread_accounts.is_empty()
+            && !self.reader_session.selected_message_is_placeholder
+            && self.reader_session.pending_body_message_id.is_none()
+        {
+            if let Some(selected_id) = self
+                .selected_message
+                .as_ref()
+                .filter(|m| refresh_thread_accounts.contains(&m.account_id))
+                .map(|m| m.id)
+            {
+                self.spawn_cached_detail_lookup(selected_id, cx, move |app, result, cx| {
+                    let Some((fresh_detail, _)) = result else {
+                        return;
+                    };
+                    if app.reader_session.selected_message_is_placeholder
+                        || app.reader_session.pending_body_message_id.is_some()
+                    {
+                        return;
+                    }
+                    let changed = app.selected_message.as_ref().is_some_and(|prev| {
+                        prev.id == selected_id
+                            && (prev.thread_messages.len() != fresh_detail.thread_messages.len()
+                                || prev
+                                    .thread_messages
+                                    .iter()
+                                    .map(|m| m.id)
+                                    .ne(fresh_detail.thread_messages.iter().map(|m| m.id)))
+                    });
+                    if changed {
+                        app.set_selected_message(fresh_detail);
+                        cx.notify();
+                    }
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn network_metered(&self) -> bool {
+        self.list_session.network_cost.is_metered()
+    }
+
+    /// 审计第 8 项：刷新系统网络计费状态（应用启动、`auto_sync_tick` 周期与
+    /// 省流开关变更时调用）。状态变化时同步 worker 内存标志；从计费恢复为
+    /// 非计费时复用现有后台调度唤醒，续排被暂停的历史索引批次。
+    pub(super) fn refresh_metered_state(&mut self, cx: &mut Context<Self>) {
+        if self.demo_mode || self.list_session.metered_query_inflight {
+            return;
+        }
+        self.list_session.metered_query_inflight = true;
+        cx.spawn(async move |this, cx| {
+            let next = cx
+                .background_executor()
+                .spawn(async move { network_cost::query_network_cost_class() })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.list_session.metered_query_inflight = false;
+                if app.demo_mode || next == app.list_session.network_cost {
+                    return;
+                }
+                let was_metered = app.list_session.network_cost.is_metered();
+                app.list_session.network_cost = next;
+                if let Some(ref w) = app.worker {
+                    w.send(MailRequest::SetMeteredNetwork {
+                        pref_enabled: app.prefs.metered_save_data,
+                        metered: next.is_metered(),
+                    });
+                }
+                if was_metered {
+                    app.maybe_drive_backfill(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 任务四：后台历史索引驱动。仅在无在途批次且本轮未结束时向单队列排下一个
+    /// 批次——已入队的读信、搜索和发信请求会先于下一批执行，当前批次跑完后
+    /// 下一批才排到队尾（事件驱动，无需定时器）。
+    pub(super) fn maybe_drive_backfill(&mut self, cx: &mut Context<Self>) {
+        if self.demo_mode || self.quitting || !self.list_session.backfill.should_queue() {
+            return;
+        }
+        // 审计第 8 项：计费省流生效时不向 worker 排后台历史索引批次
+        // （总开关关闭或状态未知时不改变现有行为）。
+        if !background_task_allowed(
+            self.prefs.metered_save_data,
+            self.network_metered(),
+            TaskSource::Background,
+        ) {
+            return;
+        }
+        let Some(ref w) = self.worker else {
+            return;
+        };
+        self.list_session.backfill.on_batch_queued();
+        w.send(MailRequest::BackfillHistoryBatch);
+        cx.notify();
+    }
+
+    pub(crate) fn sync_account(&mut self, account_id: u32, cx: &mut Context<Self>) {
+        if self.demo_mode {
+            return;
+        }
+        let label = self
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .map(|a| a.display_label())
+            .unwrap_or_else(|| format!("账号 #{account_id}"));
+        if let Some(ref w) = self.worker {
+            self.syncing_accounts.insert(account_id);
+            self.account_sync_errors.remove(&account_id);
+            self.toast_hub.status_line = SharedString::from(format!("正在同步 {label}..."));
+            w.send(MailRequest::SyncAccount {
+                account_id,
+                user_initiated: true,
+            });
+        }
+        cx.notify();
+    }
+
+    /// 右键「刷新此文件夹」：复用现有 `MailRequest::SyncFolder`（demo 模式禁用）。
+    pub(crate) fn refresh_folder(
+        &mut self,
+        account_id: u32,
+        folder_id: u32,
+        folder_path: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.demo_mode {
+            return;
+        }
+        if let Some(ref w) = self.worker {
+            self.toast_hub.status_line = SharedString::from("正在同步文件夹...");
+            w.send(MailRequest::SyncFolder {
+                account_id,
+                folder_id,
+                folder_path,
+                user_initiated: true,
+            });
+        }
+        cx.notify();
+    }
+
+    /// 刷新全部（侧栏刷新按钮 / 命令面板 / F5 共用；阶段三起 Ctrl+R 改为回复）。
+    pub(crate) fn refresh_all(&mut self, cx: &mut Context<Self>) {
+        if self.demo_mode {
+            self.reload_current_page(cx);
+            cx.notify();
+            return;
+        }
+        if let Some(ref w) = self.worker {
+            for acc in self.accounts.iter().filter(|a| a.enabled) {
+                self.syncing_accounts.insert(acc.id);
+                self.account_sync_errors.remove(&acc.id);
+            }
+            self.toast_hub.status_line = SharedString::from("正在独立刷新所有账号...");
+            w.send(MailRequest::SyncAllAccounts {
+                user_initiated: true,
+            });
+        }
+        cx.notify();
+    }
+    pub(super) fn auto_sync_tick(&mut self, cx: &mut Context<Self>) {
+        if self.demo_mode {
+            return;
+        }
+        // 审计第 8 项：借用现成定时器周期探测网络计费状态（状态变化时同步
+        // worker 并在恢复非计费时唤醒后台索引调度）。
+        self.refresh_metered_state(cx);
+        let now = Instant::now();
+        // 停用 / 删除的账号不再保留同步时刻（避免重新启用时沿用旧的到期判断）。
+        let live: HashSet<u32> = self
+            .accounts
+            .iter()
+            .filter(|acc| acc.enabled)
+            .map(|acc| acc.id)
+            .collect();
+        self.list_session
+            .poll_last_sync
+            .retain(|id, _| live.contains(id));
+        let due = poll_due_accounts(
+            &self.accounts,
+            self.prefs.auto_sync_minutes,
+            &self.list_session.poll_last_sync,
+            now,
+        );
+        if due.is_empty() {
+            return;
+        }
+        let Some(ref w) = self.worker else {
+            return;
+        };
+        for account_id in due {
+            // 先记时刻再发请求：即使同步失败或排队中被合并，也要等满一个周期再试。
+            self.list_session.poll_last_sync.insert(account_id, now);
+            self.syncing_accounts.insert(account_id);
+            self.account_sync_errors.remove(&account_id);
+            w.send(MailRequest::SyncAccount {
+                account_id,
+                user_initiated: false,
+            });
+        }
+    }
+}
+
+/// 单个账号的定时轮询参数：已把账号覆盖与全局间隔折算成「有效间隔分钟」。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PollAccount {
+    pub(crate) id: u32,
+    /// 有效间隔分钟；`None` = 该账号不做定时轮询（`Some(0)` 覆盖或全局手动）。
+    pub(crate) interval_minutes: Option<u32>,
+}
+
+/// 账号的有效轮询间隔（审计第 6 项）。
+///
+/// `Some(正数)` 覆盖全局，`None` 继承全局，`Some(0)` 停止该账号的定时轮询
+/// （实时推送仍按推送开关独立生效）。全局为 0（仅手动）时继承者也不轮询。
+pub(crate) fn effective_poll_minutes(account: &AccountConfig, global_minutes: u32) -> Option<u32> {
+    match account.sync_interval_minutes {
+        Some(0) => None,
+        Some(minutes) => Some(minutes),
+        None if global_minutes == 0 => None,
+        None => Some(global_minutes),
+    }
+}
+
+/// 本轮到期、需要发单账号同步的账号 ID（审计第 6 项）。
+///
+/// 纯函数：给定账号列表、全局间隔（含各账号的 `sync_interval_minutes` 覆盖）、
+/// 上一轮同步时刻与当前时间，返回本轮要同步的账号 ID。停用账号永不入列；
+/// 没有同步记录（新账号 / 刚清理过）视为到期。
+pub(crate) fn poll_due_accounts(
+    accounts: &[AccountConfig],
+    global_minutes: u32,
+    last_sync: &HashMap<u32, Instant>,
+    now: Instant,
+) -> Vec<u32> {
+    let polls: Vec<PollAccount> = accounts
+        .iter()
+        .filter(|acc| acc.enabled)
+        .map(|acc| PollAccount {
+            id: acc.id,
+            interval_minutes: effective_poll_minutes(acc, global_minutes),
+        })
+        .collect();
+    due_poll_accounts(&polls, last_sync, now)
+}
+
+/// 本轮到期、需要发单账号同步的账号 ID（审计第 6 项）。
+///
+/// 纯函数：给定各账号的有效间隔、上一轮同步时刻与当前时间，返回到期账号。
+/// 没有同步记录（新账号 / 刚清理过）视为到期；`interval_minutes` 为 `None`
+/// 的账号永不入列。
+pub(crate) fn due_poll_accounts(
+    accounts: &[PollAccount],
+    last_sync: &HashMap<u32, Instant>,
+    now: Instant,
+) -> Vec<u32> {
+    accounts
+        .iter()
+        .filter_map(|acc| {
+            let interval = Duration::from_secs(u64::from(acc.interval_minutes?) * 60);
+            match last_sync.get(&acc.id) {
+                Some(last) => (now >= *last + interval).then_some(acc.id),
+                None => Some(acc.id),
+            }
+        })
+        .collect()
+}
+
+/// 账号列表变化后维护轮询时刻表（审计第 6 项）：停用或删除的账号清理记录；
+/// 新账号、以及轮询周期改过的账号从 `now` 重新起算一个周期。
+pub(crate) fn refresh_poll_schedule(
+    accounts: &[AccountConfig],
+    prev_accounts: &[AccountConfig],
+    prev_last_sync: &HashMap<u32, Instant>,
+    now: Instant,
+) -> HashMap<u32, Instant> {
+    let mut next = HashMap::new();
+    for acc in accounts.iter().filter(|a| a.enabled) {
+        let unchanged = prev_accounts
+            .iter()
+            .find(|old| old.id == acc.id)
+            .is_some_and(|old| old.sync_interval_minutes == acc.sync_interval_minutes);
+        match prev_last_sync.get(&acc.id) {
+            Some(last) if unchanged => {
+                next.insert(acc.id, *last);
+            }
+            // 新账号 / 周期改过 / 刚重新启用：从现在重新起算。
+            _ => {
+                next.insert(acc.id, now);
+            }
+        }
+    }
+    next
+}
+
+pub(crate) fn detect_new_unread(
+    prev_by_account: &mut BTreeMap<u32, u32>,
+    account_id: u32,
+    current_inbox_unread: u32,
+) -> u32 {
+    let delta = match prev_by_account.get(&account_id).copied() {
+        Some(prev) if current_inbox_unread > prev => current_inbox_unread - prev,
+        _ => 0,
+    };
+    prev_by_account.insert(account_id, current_inbox_unread);
+    delta
+}
+
+/// 该事件是否为「worker 已确认服务端接收」的发信终态。
+///
+/// 只有 `DraftSent` 在服务端受理（`SendOutcome::Accepted`）后发出；撤销
+/// （`OutboxUndoResult`）、仅落盘排队（`OutboxEnqueued`）与投递失败
+/// （`OutboxDeliveryFailed` / `OutboxEnqueueFailed`）都不算。
+/// 已发副本保存失败（`SentCopySaveFailed`）虽同属一次成功投递，但它与
+/// `DraftSent` 前后紧邻，据此判定会重复播放，故不触发。
+pub(super) fn is_delivery_confirmed(evt: &WorkerEvent) -> bool {
+    matches!(evt, WorkerEvent::DraftSent { .. })
+}
+
+/// 当当前浏览的具体文件夹原属于该账号、但新的远端文件夹列表不再包含它时返回 `true`。
+/// 通过校验旧列表归属，避免多账号场景下其他账号的 `FoldersLoaded` 误切当前视图。
+pub(super) fn folder_selection_removed(
+    current_view: CurrentView,
+    selected_folder_id: u32,
+    old_folders: Option<&[FolderSummary]>,
+    new_folders: &[FolderSummary],
+) -> bool {
+    current_view == CurrentView::AccountFolder
+        && old_folders.is_some_and(|old| old.iter().any(|f| f.id == selected_folder_id))
+        && !new_folders.iter().any(|f| f.id == selected_folder_id)
+}
+
+/// 账号是否在统一视图范围内：已启用且加入统一收件箱（任务四）。
+/// 与 worker 端 `unified_account_ids` 语义一致；本地未知的账号按范围外处理。
+pub(crate) fn account_in_unified_scope(accounts: &[AccountConfig], account_id: u32) -> bool {
+    accounts
+        .iter()
+        .find(|a| a.id == account_id)
+        .is_some_and(|a| a.enabled && a.in_unified)
+}
+
+/// 统一收件箱视图是否仍有更早的远端历史邮件（任务四纯逻辑抽出便于单测）。
+/// 只统计 `enabled && in_unified` 账号的 INBOX，与列表、未读数、分页拉取同范围。
+pub(crate) fn unified_view_has_more_remote(
+    accounts: &[AccountConfig],
+    folders_by_account: &BTreeMap<u32, Vec<FolderSummary>>,
+) -> bool {
+    folders_by_account
+        .iter()
+        .filter(|(&account_id, _)| account_in_unified_scope(accounts, account_id))
+        .flat_map(|(_, folders)| folders.iter())
+        .any(|f| {
+            (f.path.eq_ignore_ascii_case("INBOX")
+                || f.name.eq_ignore_ascii_case("INBOX")
+                || f.name == "收件箱")
+                && f.has_more_remote
+        })
+}
+
+/// 任务四：后台历史索引驱动状态（纯逻辑抽出便于单测）。
+/// 事件驱动排队——最多保留一个待处理批次，防止批次在队列里堆积；
+/// worker 回「无待索引目标」后本轮停止，账号范围变化后重新允许探测。
+impl BackfillDriveState {
+    /// 当前是否应向队列排下一个后台索引批次。
+    pub(crate) fn should_queue(&self) -> bool {
+        !self.in_flight && !self.exhausted
+    }
+
+    pub(super) fn on_batch_queued(&mut self) {
+        self.in_flight = true;
+    }
+
+    /// 批次完成事件到达：清除在途标志；无剩余候选时结束本轮。
+    pub(super) fn on_batch_done(&mut self, has_more_remote: bool) {
+        self.in_flight = false;
+        if !has_more_remote {
+            self.exhausted = true;
+        }
+    }
+
+    /// 账号范围可能变化（账号保存 / 启停 / 新文件夹出现）：重新允许探测。
+    pub(super) fn on_scope_refresh(&mut self) {
+        self.exhausted = false;
+    }
+}

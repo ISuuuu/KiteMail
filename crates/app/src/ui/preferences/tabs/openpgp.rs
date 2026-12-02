@@ -1,0 +1,620 @@
+//! 偏好设置 — OpenPGP 密钥页（按需初始化密钥登记输入与引擎检测状态）。
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::{h_flex, v_flex, Disableable};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::{
+    div, px, AnyElement, AppContext, Context, Entity, FontWeight, IntoElement, ParentElement,
+    SharedString, Styled, Window,
+};
+use kitemail_mail_core::config::PgpKeyEntry;
+
+use crate::app::HylkiApp;
+use crate::theme::HylkiPalette;
+use crate::ui::preferences::widgets::{
+    empty_row, feedback_banner, pref_switch, setting_group, setting_row, CARD_MAX_WIDTH,
+};
+use crate::ui::preferences::SettingsWindow;
+
+pub(crate) struct OpenPgpTabState {
+    pub(crate) name_input: Entity<InputState>,
+    pub(crate) email_input: Entity<InputState>,
+    pub(crate) fp_input: Entity<InputState>,
+    pub(crate) feedback: Option<(bool, SharedString)>,
+    pub(crate) engine_status: Option<(bool, SharedString)>,
+    pub(crate) busy: bool,
+}
+
+impl OpenPgpTabState {
+    pub(crate) fn new(window: &mut Window, cx: &mut Context<SettingsWindow>) -> Self {
+        let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("姓名（如：张三）"));
+        let email_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder("绑定邮箱（如：user@example.com）"));
+        let fp_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder("40 位指纹（留空自动生成本地标识）"));
+        Self {
+            name_input,
+            email_input,
+            fp_input,
+            feedback: None,
+            engine_status: None,
+            busy: false,
+        }
+    }
+}
+
+impl SettingsWindow {
+    pub(crate) fn ensure_openpgp_state(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> &mut OpenPgpTabState {
+        self.tabs
+            .openpgp
+            .get_or_insert_with(|| OpenPgpTabState::new(window, cx))
+    }
+}
+
+pub(crate) fn render_openpgp(
+    win: &mut SettingsWindow,
+    app_entity: Entity<HylkiApp>,
+    p: &HylkiPalette,
+    window: &mut Window,
+    cx: &mut Context<SettingsWindow>,
+) -> AnyElement {
+    let _ = win.ensure_openpgp_state(window, cx);
+    let Some(tab) = win.tabs.openpgp.as_ref() else {
+        return div().into_any_element();
+    };
+    let (prefs, demo_mode) = {
+        let app = app_entity.read(cx);
+        (app.prefs.clone(), app.demo_mode)
+    };
+    let hl = win.highlighted_row_id;
+
+    let engine_row = tab
+        .engine_status
+        .clone()
+        .map(|(ok, text)| {
+            let icon = if ok { "✔ " } else { "✖ " };
+            div()
+                .px_4()
+                .py_2()
+                .text_xs()
+                .text_color(if ok { p.text } else { p.text_muted })
+                .child(SharedString::from(format!("当前引擎：{icon}{text}")))
+        })
+        .unwrap_or_else(|| {
+            div()
+                .px_4()
+                .py_2()
+                .text_xs()
+                .text_color(p.text_muted)
+                .child(SharedString::from(
+                    "尚未检测本机 GnuPG 引擎（加解密与密钥环读取均通过 gpg 命令行完成）",
+                ))
+        });
+
+    let policy_group = setting_group(
+        "OpenPGP 引擎与发件策略",
+        Some("收发加解密由本机 GnuPG（gpg）执行；WKD / 密钥服务器查找仅在开关开启时发起外部请求"),
+        CARD_MAX_WIDTH,
+        vec![
+            setting_row(
+                "pref-openpgp-engine",
+                "本机 GnuPG 引擎",
+                Some("检测 gpg.exe（PATH 与常见安装路径），读取版本与真实密钥环"),
+                Button::new("pgp-detect-btn")
+                    .outline()
+                    .compact()
+                    .disabled(demo_mode || tab.busy)
+                    .label(if tab.busy {
+                        "检测中…"
+                    } else {
+                        "检测本机引擎"
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let tab = this.ensure_openpgp_state(window, cx);
+                        if tab.busy {
+                            return;
+                        }
+                        tab.busy = true;
+                        tab.feedback = None;
+                        cx.notify();
+                        cx.spawn(async move |this, cx| {
+                            let status = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    match kitemail_mail_core::pgp::detect_engine() {
+                                        Ok(engine) => {
+                                            let text = match kitemail_mail_core::pgp::list_keys(
+                                                &engine,
+                                            ) {
+                                                Ok(keys) => {
+                                                    let secret_count = keys
+                                                        .iter()
+                                                        .filter(|k| k.has_secret)
+                                                        .count();
+                                                    format!(
+                                                        "{} · 密钥 {} 把（含私钥 {} 把）",
+                                                        engine.describe(),
+                                                        keys.len(),
+                                                        secret_count
+                                                    )
+                                                }
+                                                Err(e) => format!(
+                                                    "{}（密钥环读取失败：{e}）",
+                                                    engine.describe()
+                                                ),
+                                            };
+                                            (true, text)
+                                        }
+                                        Err(e) => (false, e),
+                                    }
+                                })
+                                .await;
+                            let _ = this.update(cx, |this, cx| {
+                                if let Some(tab) = this.tabs.openpgp.as_mut() {
+                                    tab.busy = false;
+                                    tab.engine_status =
+                                        Some((status.0, SharedString::from(status.1)));
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    }))
+                    .into_any_element(),
+                demo_mode,
+                hl == Some("pref-openpgp-engine"),
+                p,
+            ),
+            setting_row(
+                "pref-openpgp-policy",
+                "发件加密策略",
+                Some("从不=全部明文；自动=收件人缺钥或引擎不可用时回退明文；必须=缺钥即拦截发送并保留草稿。Graph 账号暂不支持 OpenPGP 封装"),
+                Button::new("pgp-policy-cycle")
+                    .outline()
+                    .compact()
+                    .disabled(demo_mode)
+                    .label(match kitemail_mail_core::pgp::parse_outbound_policy(
+                        &prefs.openpgp_outbound_policy,
+                    ) {
+                        kitemail_mail_core::pgp::PgpOutboundPolicy::Never => "策略: 从不",
+                        kitemail_mail_core::pgp::PgpOutboundPolicy::Auto => "策略: 自动",
+                        kitemail_mail_core::pgp::PgpOutboundPolicy::Require => "策略: 必须",
+                    })
+                    .on_click({
+                        let app_entity = app_entity.clone();
+                        cx.listener(move |_, _, _, cx| {
+                            app_entity.update(cx, |app, cx| {
+                                app.mutate_preferences(cx, |prefs| {
+                                    let next = match kitemail_mail_core::pgp::parse_outbound_policy(
+                                        &prefs.openpgp_outbound_policy,
+                                    ) {
+                                        kitemail_mail_core::pgp::PgpOutboundPolicy::Never => "auto",
+                                        kitemail_mail_core::pgp::PgpOutboundPolicy::Auto => {
+                                            "require"
+                                        }
+                                        kitemail_mail_core::pgp::PgpOutboundPolicy::Require => {
+                                            "never"
+                                        }
+                                    };
+                                    prefs.openpgp_outbound_policy = next.to_string();
+                                });
+                            });
+                        })
+                    })
+                    .into_any_element(),
+                demo_mode,
+                hl == Some("pref-openpgp-policy"),
+                p,
+            ),
+            setting_row(
+                "pref-openpgp-inbound",
+                "收到加密邮件时自动解密 / 验签",
+                Some("命中 PGP/MIME 或内联 PGP 且本机引擎可用时调用 gpg 处理，结果在阅读器顶部显示状态条"),
+                pref_switch(
+                    "sw-openpgp-inbound",
+                    prefs.openpgp_inbound_decrypt,
+                    demo_mode,
+                    app_entity.clone(),
+                    |p, v| p.openpgp_inbound_decrypt = v,
+                ),
+                demo_mode,
+                hl == Some("pref-openpgp-inbound"),
+                p,
+            ),
+            setting_row(
+                "pref-openpgp-wkd",
+                "通过 WKD 查询收件人公钥",
+                Some("向收件人域名发起 Web Key Directory 查询（经本机 gpg；关闭时不发起任何外部请求）"),
+                pref_switch(
+                    "sw-openpgp-wkd",
+                    prefs.openpgp_wkd_lookup,
+                    demo_mode,
+                    app_entity.clone(),
+                    |p, v| p.openpgp_wkd_lookup = v,
+                ),
+                demo_mode,
+                hl == Some("pref-openpgp-wkd"),
+                p,
+            ),
+            setting_row(
+                "pref-openpgp-keyserver",
+                "同时查询 keys.openpgp.org",
+                Some("从公共 OpenPGP 密钥服务器拉取公钥（经本机 gpg；失败静默）"),
+                pref_switch(
+                    "sw-openpgp-keyserver",
+                    prefs.openpgp_keyserver_lookup,
+                    demo_mode,
+                    app_entity.clone(),
+                    |p, v| p.openpgp_keyserver_lookup = v,
+                ),
+                demo_mode,
+                hl == Some("pref-openpgp-keyserver"),
+                p,
+            ),
+        ],
+        p,
+    );
+
+    let mut key_rows: Vec<AnyElement> = Vec::new();
+    if prefs.pgp_keys.is_empty() {
+        key_rows.push(empty_row("尚未登记 OpenPGP 密钥。", p));
+    } else {
+        for (idx, k) in prefs.pgp_keys.iter().enumerate() {
+            let app_trust = app_entity.clone();
+            let app_sign = app_entity.clone();
+            let app_del = app_entity.clone();
+            let key_id = k.id;
+            let title = if k.name.trim().is_empty() {
+                k.email.clone()
+            } else {
+                format!("{} <{}>", k.name.trim(), k.email.trim())
+            };
+            let sub = format!(
+                "指纹: {} · {}",
+                k.fingerprint,
+                if k.has_secret {
+                    "含私钥"
+                } else {
+                    "仅公钥"
+                }
+            );
+            key_rows.push(
+                h_flex()
+                    .w_full()
+                    .min_h(px(56.0))
+                    .px_4()
+                    .py_2()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text)
+                                    .truncate()
+                                    .child(SharedString::from(title)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text_muted)
+                                    .truncate()
+                                    .child(SharedString::from(sub)),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .flex_shrink_0()
+                            .child(
+                                Button::new(("pgp-trust", idx))
+                                    .outline()
+                                    .compact()
+                                    .disabled(demo_mode)
+                                    .label(if k.trusted { "已信任" } else { "信任" })
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        app_trust.update(cx, |app, cx| {
+                                            app.mutate_preferences(cx, |prefs| {
+                                                if let Some(item) = prefs
+                                                    .pgp_keys
+                                                    .iter_mut()
+                                                    .find(|x| x.id == key_id)
+                                                {
+                                                    item.trusted = !item.trusted;
+                                                }
+                                            });
+                                        });
+                                    })),
+                            )
+                            .child(
+                                Button::new(("pgp-sign", idx))
+                                    .outline()
+                                    .compact()
+                                    .disabled(demo_mode)
+                                    .label(if k.sign_by_default {
+                                        "默认签名: 开"
+                                    } else {
+                                        "默认签名: 关"
+                                    })
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        app_sign.update(cx, |app, cx| {
+                                            app.mutate_preferences(cx, |prefs| {
+                                                if let Some(item) = prefs
+                                                    .pgp_keys
+                                                    .iter_mut()
+                                                    .find(|x| x.id == key_id)
+                                                {
+                                                    item.sign_by_default = !item.sign_by_default;
+                                                }
+                                            });
+                                        });
+                                    })),
+                            )
+                            .child(
+                                Button::new(("pgp-del", idx))
+                                    .ghost()
+                                    .compact()
+                                    .disabled(demo_mode)
+                                    .icon(IconName::Trash)
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        app_del.update(cx, |app, cx| {
+                                            app.mutate_preferences(cx, |prefs| {
+                                                prefs.pgp_keys.retain(|x| x.id != key_id);
+                                            });
+                                        });
+                                    })),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
+    }
+
+    let app_add = app_entity.clone();
+    key_rows.push(
+        v_flex()
+            .w_full()
+            .px_4()
+            .py_3()
+            .gap_2()
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&tab.name_input).cleanable(true)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&tab.email_input).cleanable(true)),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&tab.fp_input).cleanable(true)),
+                    )
+                    .child(
+                        Button::new("pgp-add-btn")
+                            .primary()
+                            .compact()
+                            .disabled(demo_mode || tab.busy)
+                            .icon(IconName::Plus)
+                            .label(if tab.busy {
+                                "核对中…"
+                            } else {
+                                "登记密钥"
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let tab = this.ensure_openpgp_state(window, cx);
+                                if tab.busy {
+                                    return;
+                                }
+                                let email = tab.email_input.read(cx).value().trim().to_string();
+                                if email.is_empty() || !email.contains('@') {
+                                    tab.feedback =
+                                        Some((false, "请输入有效的绑定邮箱地址".into()));
+                                    cx.notify();
+                                    return;
+                                }
+                                let name = tab.name_input.read(cx).value().trim().to_string();
+                                let fp = tab.fp_input.read(cx).value().trim().to_string();
+                                if fp.is_empty() {
+                                    let local_fp = format!(
+                                        "LOCAL-{:08X}",
+                                        chrono::Utc::now().timestamp() as u32
+                                    );
+                                    let save_err = app_add.update(cx, |app, cx| {
+                                        app.try_mutate_preferences(cx, |prefs| {
+                                            let next_id = prefs
+                                                .pgp_keys
+                                                .iter()
+                                                .map(|k| k.id)
+                                                .max()
+                                                .unwrap_or(0)
+                                                + 1;
+                                            prefs.pgp_keys.push(PgpKeyEntry {
+                                                id: next_id,
+                                                name,
+                                                email,
+                                                fingerprint: local_fp,
+                                                has_secret: false,
+                                                trusted: true,
+                                                sign_by_default: false,
+                                                encrypt_by_default: false,
+                                                created_at: chrono::Utc::now()
+                                                    .format("%Y-%m-%d")
+                                                    .to_string(),
+                                            });
+                                        })
+                                        .err()
+                                    });
+                                    let tab = this.ensure_openpgp_state(window, cx);
+                                    if let Some(err) = save_err {
+                                        tab.feedback = Some((
+                                            false,
+                                            SharedString::from(format!("保存密钥登记失败：{err}")),
+                                        ));
+                                        cx.notify();
+                                        return;
+                                    }
+                                    let name_in = tab.name_input.clone();
+                                    let email_in = tab.email_input.clone();
+                                    let fp_in = tab.fp_input.clone();
+                                    tab.feedback = Some((
+                                        true,
+                                        SharedString::from(
+                                            "已保存密钥登记。本地登记标识（未填写指纹，未与密钥环绑定）",
+                                        ),
+                                    ));
+                                    name_in.update(cx, |s, cx| s.set_value("", window, cx));
+                                    email_in.update(cx, |s, cx| s.set_value("", window, cx));
+                                    fp_in.update(cx, |s, cx| s.set_value("", window, cx));
+                                    cx.notify();
+                                    return;
+                                }
+
+                                tab.busy = true;
+                                tab.feedback = None;
+                                cx.notify();
+                                let app_for_save = app_add.clone();
+                                cx.spawn(async move |this, cx| {
+                                    let email_bg = email.clone();
+                                    let fp_bg = fp.clone();
+                                    let (has_secret, bound_note) = cx
+                                        .background_executor()
+                                        .spawn(async move {
+                                            let mut has_secret = false;
+                                            let bound_note =
+                                                match kitemail_mail_core::pgp::detect_engine() {
+                                                    Ok(engine) => {
+                                                        let binding =
+                                                            kitemail_mail_core::pgp::check_binding(
+                                                                &engine, &fp_bg, &email_bg,
+                                                            );
+                                                        if binding.matched {
+                                                            has_secret = binding.has_secret;
+                                                            binding.message
+                                                        } else {
+                                                            format!(
+                                                                "{}（已保存登记，未绑定真实密钥）",
+                                                                binding.message
+                                                            )
+                                                        }
+                                                    }
+                                                    Err(e) => format!(
+                                                        "未找到 GnuPG 引擎，无法核对指纹：{e}"
+                                                    ),
+                                                };
+                                            (has_secret, bound_note)
+                                        })
+                                        .await;
+                                    let _ = this.update(cx, |this, cx| {
+                                        let save_err = app_for_save.update(cx, |app, cx| {
+                                            app.try_mutate_preferences(cx, |prefs| {
+                                                let next_id = prefs
+                                                    .pgp_keys
+                                                    .iter()
+                                                    .map(|k| k.id)
+                                                    .max()
+                                                    .unwrap_or(0)
+                                                    + 1;
+                                                prefs.pgp_keys.push(PgpKeyEntry {
+                                                    id: next_id,
+                                                    name,
+                                                    email,
+                                                    fingerprint: fp,
+                                                    has_secret,
+                                                    trusted: true,
+                                                    sign_by_default: false,
+                                                    encrypt_by_default: false,
+                                                    created_at: chrono::Utc::now()
+                                                        .format("%Y-%m-%d")
+                                                        .to_string(),
+                                                });
+                                            })
+                                            .err()
+                                        });
+                                        let handle = this.window_handle;
+                                        let Some(tab) = this.tabs.openpgp.as_mut() else {
+                                            return;
+                                        };
+                                        tab.busy = false;
+                                        if let Some(err) = save_err {
+                                            tab.feedback = Some((
+                                                false,
+                                                SharedString::from(format!(
+                                                    "保存密钥登记失败：{err}"
+                                                )),
+                                            ));
+                                            cx.notify();
+                                            return;
+                                        }
+                                        let name_in = tab.name_input.clone();
+                                        let email_in = tab.email_input.clone();
+                                        let fp_in = tab.fp_input.clone();
+                                        tab.feedback = Some((
+                                            true,
+                                            SharedString::from(format!(
+                                                "已保存密钥登记。{bound_note}"
+                                            )),
+                                        ));
+                                        let _ = handle.update(cx, |_, window, cx| {
+                                            name_in.update(cx, |s, cx| s.set_value("", window, cx));
+                                            email_in
+                                                .update(cx, |s, cx| s.set_value("", window, cx));
+                                            fp_in.update(cx, |s, cx| s.set_value("", window, cx));
+                                        });
+                                        cx.notify();
+                                    });
+                                })
+                                .detach();
+                            })),
+                    ),
+            )
+            .into_any_element(),
+    );
+
+    v_flex()
+        .w_full()
+        .gap_5()
+        .when_some(feedback_banner(tab.feedback.as_ref(), p), |el, b| {
+            el.child(b)
+        })
+        .child(setting_group(
+            "引擎状态",
+            Some("加解密、验签与密钥环读取均通过本机 gpg 命令行完成（无口令密钥优先支持）"),
+            CARD_MAX_WIDTH,
+            vec![engine_row.into_any_element()],
+            p,
+        ))
+        .child(policy_group)
+        .child(setting_group(
+            "已登记密钥列表",
+            Some("按邮箱绑定默认签名/加密策略；删除仅移除本地登记"),
+            CARD_MAX_WIDTH,
+            key_rows,
+            p,
+        ))
+        .into_any_element()
+}

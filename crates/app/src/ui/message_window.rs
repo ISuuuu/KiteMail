@@ -5,27 +5,24 @@
 //! - 回复 / 回复全部 / 转发 / 星标操作通过 `WeakEntity<HylkiApp>` 回传主窗口执行。
 
 use std::collections::{HashMap, HashSet};
-use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::text::{RangeHighlight, TextView, TextViewState};
+use gpui_kit::component::text::{TextView, TextViewState};
 use gpui_kit::component::Icon;
-use gpui_kit::component::{h_flex, v_flex, Disableable, Selectable, Sizable};
+use gpui_kit::component::{h_flex, v_flex, Selectable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    black, div, hsla, px, AnyWindowHandle, AppContext, Context, Entity, FocusHandle, Focusable,
+    div, px, AnyWindowHandle, AppContext, Context, Entity, FocusHandle, Focusable,
     InteractiveElement, IntoElement, ParentElement, Render, SharedString, Styled, WeakEntity,
     Window,
 };
 use kitemail_mail_core::config::{self, AppPreferences};
-use kitemail_mail_core::imap_client::{plain_text_to_html, sanitize_html_for_display_with_options};
-use kitemail_mail_core::mime::{split_quoted_html, split_quoted_plain};
 use kitemail_mail_core::{format_message_datetime, MessageDetail};
 
 use crate::app::{
@@ -33,12 +30,18 @@ use crate::app::{
     ReceiptCardState, ReplyAllCurrent, ReplyCurrent, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::theme;
+use crate::ui::reader_shared::{
+    self, apply_find_highlights, build_toolbar_menu, render_attachment_chip, render_find_bar,
+    render_quote_section, render_receipt_card, render_remote_images_banner, render_spoof_banner,
+    render_trust_badge, resolve_reader_body, trust_badge_info, CachedReaderBody,
+    LinkPreviewTooltip, ReaderBodyInput, ToolbarMenuOpenHandler, WebViewController,
+};
 use crate::ui::toast::{self, ToastAction, ToastActionKind, ToastKind, WindowToastQueue};
 use crate::ui::{avatar, print_preview, reader, reader_toolbar, window_controls};
 use crate::webview_host::{
     build_body_document, supports_document, BodyView, DocumentAppearance, WebViewHost,
 };
-use kitemail_mail_core::verify::{SenderTrust, SpoofWarning};
+use kitemail_mail_core::verify::SpoofWarning;
 
 pub(crate) struct MessageWindow {
     detail: Arc<MessageDetail>,
@@ -54,12 +57,10 @@ pub(crate) struct MessageWindow {
     find_active_match: usize,
     find_total_matches: usize,
     text_states: HashMap<u32, (String, Entity<TextViewState>)>,
-    cached_body: Option<crate::app::CachedReaderBody>,
+    cached_body: Option<CachedReaderBody>,
     focus_handle: FocusHandle,
     window_handle: AnyWindowHandle,
-    webview: Option<Rc<WebViewHost>>,
-    webview_appearance: Option<(DocumentAppearance, bool)>,
-    popup_open: bool,
+    webview: WebViewController,
     /// 已读回执卡片状态（与主阅读器共用 `HylkiApp::receipt_card` 判定）。
     receipt_card: ReceiptCardState,
     /// 发件人仿冒警告显示模型（与主阅读器共用 `HylkiApp::spoof_warning` 判定）。
@@ -78,7 +79,7 @@ impl MessageWindow {
             while rx.next().await.is_some() {
                 if this
                     .update(cx, |this, cx| {
-                        let Some(host) = this.webview.as_ref() else {
+                        let Some(host) = this.webview.host.as_ref() else {
                             return;
                         };
                         let status = Some(host.load_status());
@@ -193,7 +194,7 @@ impl MessageWindow {
                 let message_id = this.detail.id;
                 let (remote_changed, prefs_changed, dark_changed, answer_changed, sync_patch) = {
                     let app_ref = app.read(cx);
-                    let remote_changed = this.webview_appearance.is_some_and(|(_, allowed)| {
+                    let remote_changed = this.webview.appearance.is_some_and(|(_, allowed)| {
                         app_ref.remote_images_allowed(this.detail.id) != allowed
                     });
                     let next_prefs = &app_ref.prefs;
@@ -213,7 +214,7 @@ impl MessageWindow {
                         || this.prefs.reader_toolbar_right != next_prefs.reader_toolbar_right
                         || this.prefs.reader_toolbar_fold_right
                             != next_prefs.reader_toolbar_fold_right;
-                    let dark_changed = this.webview_appearance.is_some_and(|(appearance, _)| {
+                    let dark_changed = this.webview.appearance.is_some_and(|(appearance, _)| {
                         let forced_dark = match next_prefs.message_theme.as_str() {
                             "light" => Some(false),
                             "dark" => Some(true),
@@ -338,9 +339,7 @@ impl MessageWindow {
             cached_body: None,
             focus_handle,
             window_handle,
-            webview: None,
-            webview_appearance: None,
-            popup_open: false,
+            webview: WebViewController::default(),
             receipt_card,
             spoof,
             toasts: WindowToastQueue::default(),
@@ -358,18 +357,8 @@ impl MessageWindow {
     }
 
     fn set_popup_open(&mut self, open: bool) {
-        if open == self.popup_open {
-            return;
-        }
-        self.popup_open = open;
-        #[cfg(windows)]
-        {
-            let base_visible = !open && !self.prefer_plain && !self.find_open;
-            if let Some(host) = self.webview.clone() {
-                let restore_visible = base_visible && host.load_status().1 == BodyView::Html;
-                host.set_popup_open(open, restore_visible);
-            }
-        }
+        let base_visible = !self.prefer_plain && !self.find_open;
+        self.webview.set_popup_open(open, base_visible);
     }
 
     fn push_toast(
@@ -535,57 +524,15 @@ impl MessageWindow {
     }
 
     fn refresh_find_highlights(&mut self, cx: &mut Context<Self>) {
-        let query = self.find_query.trim().to_ascii_lowercase();
-        if query.is_empty() {
-            self.find_total_matches = 0;
-            self.find_active_match = 0;
-            for (_, state) in self.text_states.values() {
-                state.update(cx, |s, cx| s.clear_range_highlights(cx));
-            }
-            cx.notify();
-            return;
-        }
-
-        let mut all_matches: Vec<(Entity<TextViewState>, Vec<Range<usize>>)> = Vec::new();
-        let mut total = 0usize;
-        for (_, state) in self.text_states.values() {
-            let rendered = state.read(cx).rendered_text();
-            let ranges = find_case_insensitive_ranges(rendered.as_str(), &query);
-            total += ranges.len();
-            all_matches.push((state.clone(), ranges));
-        }
+        let states: Vec<Entity<TextViewState>> = self
+            .text_states
+            .values()
+            .map(|(_, state)| state.clone())
+            .collect();
+        let (total, active) =
+            apply_find_highlights(&self.find_query, self.find_active_match, &states, cx);
         self.find_total_matches = total;
-        if total == 0 {
-            self.find_active_match = 0;
-        } else if self.find_active_match >= total {
-            self.find_active_match = 0;
-        }
-
-        let normal_bg = hsla(48.0 / 360.0, 0.96, 0.62, 0.45);
-        let active_bg = hsla(28.0 / 360.0, 0.96, 0.56, 0.78);
-        let mut cursor = 0usize;
-
-        for (state, ranges) in all_matches {
-            let mut highlights = Vec::with_capacity(ranges.len());
-            let mut reveal: Option<Range<usize>> = None;
-            for r in ranges {
-                let is_active = total > 0 && cursor == self.find_active_match;
-                if is_active {
-                    reveal = Some(r.clone());
-                }
-                highlights.push(RangeHighlight::new(
-                    r,
-                    if is_active { active_bg } else { normal_bg },
-                ));
-                cursor += 1;
-            }
-            state.update(cx, |s, cx| {
-                let _ = s.set_range_highlights(highlights, cx);
-                if let Some(r) = reveal {
-                    let _ = s.reveal_range(r, cx);
-                }
-            });
-        }
+        self.find_active_match = active;
         cx.notify();
     }
 
@@ -605,28 +552,6 @@ impl MessageWindow {
             .insert(msg_id, (html.to_string(), state.clone()));
         state
     }
-}
-
-/// 在 UTF-8 字符串中按小写子串查找字节范围（大小写不敏感）。
-pub(crate) fn find_case_insensitive_ranges(
-    haystack: &str,
-    needle_lower: &str,
-) -> Vec<Range<usize>> {
-    if needle_lower.is_empty() || haystack.is_empty() {
-        return Vec::new();
-    }
-    let hay_lower = haystack.to_ascii_lowercase();
-    let mut out = Vec::new();
-    let mut start = 0usize;
-    while let Some(pos) = hay_lower[start..].find(needle_lower) {
-        let abs = start + pos;
-        let end = abs + needle_lower.len();
-        if haystack.is_char_boundary(abs) && haystack.is_char_boundary(end) {
-            out.push(abs..end);
-        }
-        start = end.max(start + 1);
-    }
-    out
 }
 
 impl Render for MessageWindow {
@@ -678,8 +603,8 @@ impl Render for MessageWindow {
         };
         let settings = Some((appearance, allow_remote));
         let mut load_scheduled = false;
-        if self.webview_appearance != settings {
-            self.webview_appearance = settings;
+        if self.webview.appearance != settings {
+            self.webview.appearance = settings;
             if let Some(html) = d
                 .body_html
                 .as_deref()
@@ -688,23 +613,24 @@ impl Render for MessageWindow {
                 let document = build_body_document(html, appearance);
                 load_scheduled = true;
                 cx.defer_in(window, move |this, window, cx| {
-                    if this.webview_appearance != settings {
+                    if this.webview.appearance != settings {
                         return;
                     }
                     if this
                         .webview
+                        .host
                         .as_ref()
                         .is_some_and(|host| host.retire_for_remote_reload(allow_remote))
                     {
-                        this.webview = None;
+                        this.webview.host = None;
                     }
-                    if let Some(host) = &this.webview {
+                    if let Some(host) = &this.webview.host {
                         let _ = host.load_with_remote(document, allow_remote);
                     } else if let Some(host) = WebViewHost::for_window(window, None) {
                         let _ = host.load_with_remote(document, allow_remote);
                         let host = Rc::new(host);
                         this.observe_webview(&host, cx);
-                        this.webview = Some(host);
+                        this.webview.host = Some(host);
                     }
                     cx.notify();
                 });
@@ -713,90 +639,36 @@ impl Render for MessageWindow {
         let body_view = BodyView::for_document(
             !self.prefer_plain && !self.find_open,
             load_scheduled,
-            self.webview.as_deref(),
+            self.webview.host.as_deref(),
         );
-        if let Some(host) = self
-            .webview
-            .clone()
-            .filter(|_| body_view != BodyView::Html || self.popup_open)
-        {
-            cx.defer_in(window, move |_, _, _| host.set_visible(false));
-        }
+        self.webview.hide_if_inactive(body_view, window, cx);
 
         let body_view_is_native = body_view == BodyView::Native;
         let need_blocked_images = body_view_is_native || self.prefs.show_remote_banner;
         let block_remote_images = !allow_remote;
         let clean_links = self.prefs.clean_links;
-        let (main_html, quoted_opt, blocked_images): (String, Option<(String, usize)>, usize) =
-            if !need_blocked_images {
-                (String::new(), None, 0)
-            } else if let Some(cached) = self.cached_body.as_ref().filter(|c| {
-                c.body_view_is_native == body_view_is_native
-                    && !c.show_raw_source
-                    && c.prefer_plain == self.prefer_plain
-                    && c.block_remote_images == block_remote_images
-                    && c.clean_links == clean_links
-                    && c.raw_html == d.body_html
-                    && c.body_text == d.body_text
-            }) {
-                (
-                    cached.main_html.clone(),
-                    cached.quoted_part.clone(),
-                    cached.blocked_images,
-                )
-            } else {
-                let computed = if !self.prefer_plain {
-                    if let Some(raw_html) = d.body_html.as_deref().filter(|s| !s.trim().is_empty())
-                    {
-                        let (clean, blocked) = sanitize_html_for_display_with_options(
-                            raw_html,
-                            block_remote_images,
-                            clean_links,
-                        );
-                        if body_view_is_native {
-                            let split = split_quoted_html(&clean);
-                            (split.main, split.quoted, blocked)
-                        } else {
-                            (String::new(), None, blocked)
-                        }
-                    } else if body_view_is_native {
-                        let split = split_quoted_plain(&d.body_text);
-                        (
-                            plain_text_to_html(&split.main),
-                            split
-                                .quoted
-                                .map(|(q, lines)| (plain_text_to_html(&q), lines)),
-                            0,
-                        )
-                    } else {
-                        (String::new(), None, 0)
-                    }
-                } else if body_view_is_native {
-                    let split = split_quoted_plain(&d.body_text);
-                    (
-                        plain_text_to_html(&split.main),
-                        split
-                            .quoted
-                            .map(|(q, lines)| (plain_text_to_html(&q), lines)),
-                        0,
-                    )
-                } else {
-                    (String::new(), None, 0)
-                };
-                self.cached_body = Some(crate::app::CachedReaderBody {
-                    body_view_is_native,
-                    show_raw_source: false,
-                    prefer_plain: self.prefer_plain,
-                    block_remote_images,
-                    clean_links,
-                    raw_html: d.body_html.clone(),
-                    body_text: d.body_text.clone(),
-                    main_html: computed.0.clone(),
-                    quoted_part: computed.1.clone(),
-                    blocked_images: computed.2,
-                });
-                computed
-            };
+        let body_input = ReaderBodyInput {
+            body_view_is_native,
+            show_raw_source: false,
+            prefer_plain: self.prefer_plain,
+            block_remote_images,
+            clean_links,
+            need_body_or_blocked_count: need_blocked_images,
+            need_native_parts: body_view_is_native,
+            rfc_message_id: &d.rfc_message_id,
+            sender: &d.sender,
+            recipients: &d.recipients,
+            cc: &d.cc,
+            formatted_date: &formatted_date,
+            subject: &d.subject,
+            body_text: &d.body_text,
+            body_html: d.body_html.as_deref(),
+        };
+        let (main_html, quoted_opt, blocked_images, new_cache_entry) =
+            resolve_reader_body(self.cached_body.as_ref(), &body_input);
+        if let Some(entry) = new_cache_entry {
+            self.cached_body = Some(entry);
+        }
 
         let quote_expanded = self.expanded_quote_ids.contains(&d.id);
         let text_state = body_view_is_native.then(|| self.ensure_text_state(d.id, &main_html, cx));
@@ -849,74 +721,39 @@ impl Render for MessageWindow {
         };
         let tb_menu: reader_toolbar::ToolbarMenuBuilder = {
             // 子菜单动作落回主窗实体（移动 / 打标签都走主窗已有请求）。
-            let entity = self.app_entity.clone();
+            let e_move = self.app_entity.clone();
+            let e_tag = self.app_entity.clone();
             let win_entity = cx.entity();
-            let folders = move_folders.clone();
             let current_folder = d.folder_path.clone();
             let account_id = d.account_id;
             let message_id = d.id;
-            let tags = tags.clone();
-            Rc::new(move |item, mut menu, _, _| match item {
-                config::ToolbarItem::MoveTo => {
-                    if folders.is_empty() {
-                        return menu.item(PopupMenuItem::new("暂无可用文件夹").disabled(true));
+            build_toolbar_menu(
+                move_folders,
+                current_folder,
+                tags,
+                Rc::new(move |path, _, cx| {
+                    let mut moved = false;
+                    let _ = e_move.update(cx, |app, cx| {
+                        if !app.demo_mode && app.worker.is_some() {
+                            app.move_message(account_id, message_id, path.clone(), cx);
+                            moved = true;
+                        }
+                    });
+                    if moved {
+                        win_entity.update(cx, |this, cx| {
+                            Arc::make_mut(&mut this.detail).folder_path = path;
+                            cx.notify();
+                        });
                     }
-                    for (folder_name, folder_path) in &folders {
-                        let is_current = *folder_path == current_folder;
-                        let target_path = folder_path.clone();
-                        let entity_for_item = entity.clone();
-                        let win_for_item = win_entity.clone();
-                        menu = menu.item(
-                            PopupMenuItem::new(folder_name.clone())
-                                .disabled(is_current)
-                                .when(is_current, |item| item.icon(Icon::new(IconName::Check)))
-                                .on_click(move |_, _, cx| {
-                                    let path = target_path.clone();
-                                    let mut moved = false;
-                                    let _ = entity_for_item.update(cx, |app, cx| {
-                                        if !app.demo_mode && app.worker.is_some() {
-                                            app.move_message(
-                                                account_id,
-                                                message_id,
-                                                path.clone(),
-                                                cx,
-                                            );
-                                            moved = true;
-                                        }
-                                    });
-                                    if moved {
-                                        win_for_item.update(cx, |this, cx| {
-                                            Arc::make_mut(&mut this.detail).folder_path = path;
-                                            cx.notify();
-                                        });
-                                    }
-                                }),
-                        );
-                    }
-                    menu
-                }
-                config::ToolbarItem::Tags => {
-                    if tags.is_empty() {
-                        return menu.item(PopupMenuItem::new("暂无标签").disabled(true));
-                    }
-                    for name in &tags {
-                        let tag = name.clone();
-                        let entity_for_item = entity.clone();
-                        menu = menu.item(PopupMenuItem::new(name.clone()).on_click(
-                            move |_, _, cx| {
-                                let tag = tag.clone();
-                                let _ = entity_for_item.update(cx, |app, cx| {
-                                    app.toggle_message_tag(account_id, message_id, &tag, cx);
-                                });
-                            },
-                        ));
-                    }
-                    menu
-                }
-                _ => menu,
-            })
+                }),
+                Rc::new(move |tag, _, cx| {
+                    let _ = e_tag.update(cx, |app, cx| {
+                        app.toggle_message_tag(account_id, message_id, &tag, cx);
+                    });
+                }),
+            )
         };
-        let tb_menu_open: Rc<dyn Fn(bool, &mut Window, &mut gpui_kit::App)> = {
+        let tb_menu_open: ToolbarMenuOpenHandler = {
             let entity = cx.entity();
             Rc::new(move |open, _, cx| {
                 entity.update(cx, |this, cx| {
@@ -1097,98 +934,42 @@ impl Render for MessageWindow {
             )
             // 页内查找条。
             .when(self.find_open, |root| {
-                let match_text = if self.find_query.trim().is_empty() {
-                    String::new()
-                } else if self.find_total_matches == 0 {
-                    "无匹配".to_string()
-                } else {
-                    format!(
-                        "{} / {}",
-                        self.find_active_match + 1,
-                        self.find_total_matches
-                    )
-                };
-                root.child(
-                    h_flex()
-                        .px_4()
-                        .py_1p5()
-                        .gap_2()
-                        .items_center()
-                        .bg(p.surface_raised)
-                        .border_b_1()
-                        .border_color(border)
-                        .child(
-                            div()
-                                .w(px(260.0))
-                                .child(Input::new(&self.find_input).small().cleanable(true)),
-                        )
-                        .when(!match_text.is_empty(), |bar| {
-                            bar.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted_fg)
-                                    .child(SharedString::from(match_text)),
-                            )
-                        })
-                        .child(
-                            Button::new("popout-find-prev")
-                                .ghost()
-                                .compact()
-                                .icon(IconName::ChevronUp)
-                                .disabled(self.find_total_matches == 0)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.step_find_match(-1, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("popout-find-next")
-                                .ghost()
-                                .compact()
-                                .icon(IconName::ChevronDown)
-                                .disabled(self.find_total_matches == 0)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.step_find_match(1, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("popout-find-close")
-                                .ghost()
-                                .compact()
-                                .icon(IconName::X)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.toggle_find(window, cx);
-                                })),
-                        ),
-                )
+                root.child(render_find_bar(
+                    "popout",
+                    &self.find_input,
+                    &self.find_query,
+                    self.find_active_match,
+                    self.find_total_matches,
+                    &p,
+                    false,
+                    |this: &mut MessageWindow, _, cx| this.step_find_match(-1, cx),
+                    |this: &mut MessageWindow, _, cx| this.step_find_match(1, cx),
+                    |this: &mut MessageWindow, window, cx| this.toggle_find(window, cx),
+                    cx,
+                ))
             })
-            .when(blocked_images > 0 && self.prefs.show_remote_banner, |root| {
-                let id = d.id;
-                root.child(
-                    h_flex()
-                        .gap_2()
-                        .child(
-                            Button::new("popout-allow-remote")
-                                .outline()
-                                .compact()
-                                .label("显示本次图片")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let _ = this.app_entity.update(cx, |app, cx| app.allow_remote_images_for(id, cx));
-                                    cx.notify();
-                                })),
-                        ),
-                )
-            })
+            .when(
+                blocked_images > 0 && self.prefs.show_remote_banner,
+                |root| {
+                    let id = d.id;
+                    root.child(render_remote_images_banner(
+                        "popout-allow-remote",
+                        blocked_images,
+                        &p,
+                        move |this: &mut MessageWindow, _, cx| {
+                            let _ = this
+                                .app_entity
+                                .update(cx, |app, cx| app.allow_remote_images_for(id, cx));
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                },
+            )
             // 邮件头部信息区：主题、发件人头像/姓名/邮箱/认证状态/时间、收件人/抄送、附件列表。
             .child({
                 let spoof = self.spoof.clone();
-                let trust_badge = spoof.badge.map(|label| {
-                    let color = match spoof.trust {
-                        SenderTrust::Pass => hsla(0.38, 0.65, 0.36, 1.0),
-                        SenderTrust::Suspicious => hsla(0.10, 0.85, 0.45, 1.0),
-                        _ => p.danger,
-                    };
-                    (label, color)
-                });
+                let trust_badge = trust_badge_info(&spoof, p.danger);
                 let app_for_att = self.app_entity.clone();
                 let has_recipients = !d.recipients.trim().is_empty();
                 let has_cc = !d.cc.trim().is_empty();
@@ -1248,19 +1029,7 @@ impl Render for MessageWindow {
                                                 )
                                             })
                                             .when_some(trust_badge, |el, (label, color)| {
-                                                el.child(
-                                                    div()
-                                                        .flex_shrink_0()
-                                                        .px_2()
-                                                        .py_0p5()
-                                                        .rounded_full()
-                                                        .bg(canvas)
-                                                        .border_1()
-                                                        .border_color(color.opacity(0.45))
-                                                        .text_color(color)
-                                                        .text_xs()
-                                                        .child(SharedString::from(label)),
-                                                )
+                                                el.child(render_trust_badge(label, color, canvas))
                                             }),
                                     )
                                     .when(has_recipients || has_cc, |el| {
@@ -1272,14 +1041,16 @@ impl Render for MessageWindow {
                                                 .text_xs()
                                                 .text_color(muted_fg)
                                                 .when(has_recipients, |row| {
-                                                    row.child(div().truncate().child(SharedString::from(format!(
-                                                        "收件人：{d_recip}"
-                                                    ))))
+                                                    row.child(div().truncate().child(
+                                                        SharedString::from(format!(
+                                                            "收件人：{d_recip}"
+                                                        )),
+                                                    ))
                                                 })
                                                 .when(has_cc, |row| {
-                                                    row.child(div().truncate().child(SharedString::from(format!(
-                                                        "抄送：{d_cc}"
-                                                    ))))
+                                                    row.child(div().truncate().child(
+                                                        SharedString::from(format!("抄送：{d_cc}")),
+                                                    ))
                                                 }),
                                         )
                                     }),
@@ -1293,18 +1064,7 @@ impl Render for MessageWindow {
                             ),
                     )
                     .when_some(spoof.banner, |el, banner| {
-                        el.child(
-                            div()
-                                .rounded(px(8.0))
-                                .border_1()
-                                .border_color(p.danger.opacity(0.45))
-                                .bg(p.danger.opacity(0.10))
-                                .text_color(p.danger)
-                                .text_xs()
-                                .px(px(12.0))
-                                .py(px(6.0))
-                                .child(SharedString::from(banner)),
-                        )
+                        el.child(render_spoof_banner(banner, &p, false))
                     })
                     .when(has_att, |el| {
                         el.child(
@@ -1312,188 +1072,83 @@ impl Render for MessageWindow {
                                 .id("popout-att-list")
                                 .max_h(px(120.0))
                                 .overflow_y_scrollbar()
-                                .child(
-                                    h_flex()
-                                        .flex_wrap()
-                                        .gap_2()
-                                        .children(d.attachments.iter().map(|att| {
-                                            let att_id = att.id;
-                                            let filename = att.filename.clone();
-                                            let size_text = kitemail_mail_core::config::format_bytes(
-                                                att.size_bytes as u64,
-                                            );
-                                            let size_label = if att.downloaded {
-                                                size_text
-                                            } else {
-                                                format!("约 {size_text} · 未下载")
-                                            };
-                                            let save_tooltip = if att.downloaded {
-                                                "保存附件"
-                                            } else {
-                                                "下载并保存附件"
-                                            };
-                                            let app_w = app_for_att.clone();
-                                            h_flex()
-                                                .items_center()
-                                                .gap_2()
-                                                .px_2()
-                                                .py_1()
-                                                .rounded(px(8.0))
-                                                .border_1()
-                                                .border_color(border)
-                                                .bg(canvas)
-                                                .child(
-                                                    Icon::new(IconName::Paperclip)
-                                                        .with_size(px(14.0))
-                                                        .text_color(muted_fg),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .max_w(px(200.0))
-                                                        .truncate()
-                                                        .child(SharedString::from(filename.clone())),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(muted_fg)
-                                                        .child(SharedString::from(size_label)),
-                                                )
-                                                .child(
-                                                    Button::new(("popout-save-att", att_id))
-                                                        .ghost()
-                                                        .compact()
-                                                        .icon(IconName::Download)
-                                                        .tooltip(save_tooltip)
-                                                        .on_click(move |_, _, cx| {
-                                                            let fn_clone = filename.clone();
-                                                            let _ = app_w.update(cx, |app, cx| {
-                                                                app.save_attachment(att_id, &fn_clone, cx);
-                                                            });
-                                                        }),
-                                                )
-                                        })),
-                                ),
+                                .child(h_flex().flex_wrap().gap_2().children(
+                                    d.attachments.iter().map(|att| {
+                                        let att_id = att.id;
+                                        let filename = att.filename.clone();
+                                        let app_w = app_for_att.clone();
+                                        render_attachment_chip(
+                                            ("popout-save-att", att_id),
+                                            att,
+                                            200.0,
+                                            &p,
+                                            move |_, cx| {
+                                                let fn_clone = filename.clone();
+                                                let _ = app_w.update(cx, |app, cx| {
+                                                    app.save_attachment(att_id, &fn_clone, cx);
+                                                });
+                                            },
+                                        )
+                                    }),
+                                )),
                         )
                     })
             })
             // 已读回执卡片：与主阅读器同一判定，按钮走同一个处理入口。
             .when(self.receipt_card.visible(), |root| {
-                let send_label = if self.receipt_card.retry {
-                    "重试发送"
-                } else {
-                    "发送回执"
-                };
-                let title = if self.receipt_card.retry {
-                    "已读回执尚未送达（可重试）"
-                } else {
-                    "发件人请求已读回执（RFC 8098）"
-                };
                 root.child(
-                    h_flex()
-                        .flex_shrink_0()
-                        .mx_6()
-                        .mb_3()
-                        .px_3()
-                        .py_1p5()
-                        .gap_2()
-                        .items_center()
-                        .justify_between()
-                        .rounded(px(8.0))
-                        .bg(canvas)
-                        .border_1()
-                        .border_color(border)
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(p.text)
-                                .child(SharedString::from(title)),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_1p5()
-                                .child(
-                                    Button::new("popout-mdn-send")
-                                        .outline()
-                                        .compact()
-                                        .label(send_label)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            let account_id = this.detail.account_id;
-                                            let id = this.detail.id;
-                                            let _ = this.app_entity.update(cx, |app, cx| {
-                                                app.answer_read_receipt(
-                                                    account_id, id, true, false, cx,
-                                                );
-                                            });
-                                            Arc::make_mut(&mut this.detail).receipt_answer =
-                                                Some(kitemail_mail_core::receipt::ReceiptAnswer::Pending);
-                                            this.receipt_card = ReceiptCardState::default();
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Button::new("popout-mdn-ignore")
-                                        .ghost()
-                                        .compact()
-                                        .label("不发送")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            let account_id = this.detail.account_id;
-                                            let id = this.detail.id;
-                                            let _ = this.app_entity.update(cx, |app, cx| {
-                                                app.answer_read_receipt(
-                                                    account_id, id, false, false, cx,
-                                                );
-                                            });
-                                            Arc::make_mut(&mut this.detail).receipt_answer =
-                                                Some(kitemail_mail_core::receipt::ReceiptAnswer::Refused);
-                                            this.receipt_card = ReceiptCardState::default();
-                                            cx.notify();
-                                        })),
-                                ),
-                        ),
+                    render_receipt_card(
+                        "popout-mdn-send",
+                        "popout-mdn-ignore",
+                        self.receipt_card,
+                        &p,
+                        |this: &mut MessageWindow, _, cx| {
+                            let account_id = this.detail.account_id;
+                            let id = this.detail.id;
+                            let _ = this.app_entity.update(cx, |app, cx| {
+                                app.answer_read_receipt(account_id, id, true, false, cx);
+                            });
+                            Arc::make_mut(&mut this.detail).receipt_answer =
+                                Some(kitemail_mail_core::receipt::ReceiptAnswer::Pending);
+                            this.receipt_card = ReceiptCardState::default();
+                            cx.notify();
+                        },
+                        |this: &mut MessageWindow, _, cx| {
+                            let account_id = this.detail.account_id;
+                            let id = this.detail.id;
+                            let _ = this.app_entity.update(cx, |app, cx| {
+                                app.answer_read_receipt(account_id, id, false, false, cx);
+                            });
+                            Arc::make_mut(&mut this.detail).receipt_answer =
+                                Some(kitemail_mail_core::receipt::ReceiptAnswer::Refused);
+                            this.receipt_card = ReceiptCardState::default();
+                            cx.notify();
+                        },
+                        cx,
+                    )
+                    .flex_shrink_0()
+                    .mx_6()
+                    .mb_3(),
                 )
             })
             // 邮件正文滚动区。
             .when(body_view == BodyView::Loading, |root| {
-                root.child(reader::body_loading(background, body_muted, false).flex_1().min_h_0())
+                root.child(
+                    reader::body_loading(background, body_muted, false)
+                        .flex_1()
+                        .min_h_0(),
+                )
             })
             .when(body_view == BodyView::Html, |root| {
-                let host = self.webview.as_ref().unwrap().clone();
-                let visible = !self.popup_open;
-                if let Some(snapshot) = self.popup_open.then(|| host.popup_snapshot()).flatten() {
-                    return root.child(reader::render_webview_snapshot(
-                        snapshot,
-                        window.scale_factor(),
-                        None,
-                    ));
-                }
-                let (version, _) = host.load_status();
-                root.child(
-                    gpui_kit::canvas(
-                        move |bounds, window, cx| {
-                            let scale = window.scale_factor();
-                            let rect = windows::Win32::Foundation::RECT {
-                                left: (bounds.origin.x.as_f32() * scale).round() as i32,
-                                top: (bounds.origin.y.as_f32() * scale).round() as i32,
-                                right: ((bounds.origin.x + bounds.size.width).as_f32() * scale)
-                                    .round() as i32,
-                                bottom: ((bounds.origin.y + bounds.size.height).as_f32() * scale)
-                                    .round() as i32,
-                            };
-                            cx.defer(move |_| {
-                                if host.load_status() == (version, BodyView::Html) {
-                                    host.set_bounds(rect);
-                                    host.set_visible(visible);
-                                }
-                            });
-                        },
-                        |_, _, _, _| {},
-                    )
-                    .flex_1()
-                    .min_h_0()
-                    .w_full(),
-                )
+                let host = self.webview.host.as_ref().unwrap().clone();
+                let visible = !self.webview.popup_open;
+                root.child(reader_shared::render_webview_slot(
+                    host,
+                    visible,
+                    window.scale_factor(),
+                    None,
+                    self.webview.popup_open,
+                ))
             })
             .when_some(text_state, |root, text_state| {
                 root.child(
@@ -1513,65 +1168,55 @@ impl Render for MessageWindow {
                                 .rounded(px(12.0))
                                 .border_1()
                                 .border_color(border)
-                                .child(div().text_size(px(14.0)).child(
-                                    TextView::new(&text_state)
-                                        .image_source(move |uri| crate::webview_host::mail_image_source(uri, allow_remote))
-                                        .on_link_click(move |url, event, _, cx| HylkiApp::open_clicked_mail_link(&app_for_link, url, event, cx))
-                                        .link_tooltip(|url, _, cx| {
-                                        let url = url.clone();
-                                        cx.new(move |_| LinkPreviewTooltip { url: url.clone() })
-                                            .into()
-                                    }),
-                                ))
+                                .child(
+                                    div().text_size(px(14.0)).child(
+                                        TextView::new(&text_state)
+                                            .image_source(move |uri| {
+                                                crate::webview_host::mail_image_source(
+                                                    uri,
+                                                    allow_remote,
+                                                )
+                                            })
+                                            .on_link_click(move |url, event, _, cx| {
+                                                HylkiApp::open_clicked_mail_link(
+                                                    &app_for_link,
+                                                    url,
+                                                    event,
+                                                    cx,
+                                                )
+                                            })
+                                            .link_tooltip(|url, _, cx| {
+                                                let url = url.clone();
+                                                cx.new(move |_| LinkPreviewTooltip {
+                                                    url: url.clone(),
+                                                })
+                                                .into()
+                                            }),
+                                    ),
+                                )
                                 .when_some(quoted_opt, |card, (q_html, lines)| {
                                     let msg_id = d.id;
-                                    card.child(
-                                        v_flex()
-                                            .gap_2()
-                                            .child(
-                                                Button::new("popout-quote-toggle")
-                                                    .outline()
-                                                    .compact()
-                                                    .label(SharedString::from(if quote_expanded {
-                                                        format!("▾ 隐藏引用内容 ({lines} 行)")
-                                                    } else {
-                                                        format!("⋯ 显示引用内容 ({lines} 行)")
-                                                    }))
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            if !this
-                                                                .expanded_quote_ids
-                                                                .remove(&msg_id)
-                                                            {
-                                                                this.expanded_quote_ids
-                                                                    .insert(msg_id);
-                                                            }
-                                                            cx.notify();
-                                                        },
-                                                    )),
-                                            )
-                                            .when(quote_expanded, |c| {
-                                                c.child(
-                                                    div()
-                                                        .pl_3()
-                                                        .border_l_2()
-                                                        .border_color(p.accent.opacity(0.5))
-                                                        .text_color(body_muted)
-                                                        .text_size(px(13.0))
-                                                        .child(
-                                                            TextView::html(
-                                                                SharedString::from(format!(
-                                                                    "popout-quote-{msg_id}"
-                                                                )),
-                                                                q_html,
-                                                            )
-                                                            .selectable(true)
-                                                            .image_source(move |uri| crate::webview_host::mail_image_source(uri, allow_remote))
-                                                            .on_link_click(move |url, event, _, cx| HylkiApp::open_clicked_mail_link(&app_for_quote_link, url, event, cx)),
-                                                        ),
-                                                )
-                                            }),
-                                    )
+                                    card.child(render_quote_section(
+                                        "popout-quote-toggle",
+                                        SharedString::from(format!("popout-quote-{msg_id}")),
+                                        q_html,
+                                        lines,
+                                        quote_expanded,
+                                        allow_remote,
+                                        None,
+                                        body_muted,
+                                        p.accent.opacity(0.5),
+                                        13.0,
+                                        app_for_quote_link.clone(),
+                                        move |this: &mut MessageWindow, _, cx| {
+                                            if !this.expanded_quote_ids.remove(&msg_id) {
+                                                this.expanded_quote_ids.insert(msg_id);
+                                            }
+                                            cx.notify();
+                                        },
+                                        false,
+                                        cx,
+                                    ))
                                 }),
                         ),
                 )
@@ -1588,7 +1233,7 @@ impl Render for MessageWindow {
                     false,
                     &p,
                     move |kind, key, window, cx| {
-                        let _ = entity_act.update(cx, |win, cx| {
+                        entity_act.update(cx, |win, cx| {
                             win.toasts.dismiss_by_key(&key);
                             if matches!(kind, ToastActionKind::FocusActiveCompose) {
                                 let _ = app_act.update(cx, |app, cx| {
@@ -1599,7 +1244,7 @@ impl Render for MessageWindow {
                         });
                     },
                     move |key, _, cx| {
-                        let _ = entity_dis.update(cx, |win, cx| {
+                        entity_dis.update(cx, |win, cx| {
                             win.toasts.dismiss_by_key(&key);
                             cx.notify();
                         });
@@ -1617,37 +1262,5 @@ impl Render for MessageWindow {
                         strip.child(v_flex().gap_1().items_center().children(cards))
                     })
             })
-    }
-}
-
-/// `.link-preview` 链接悬停预览牌视图（对齐 `src/styles.css:1747-1754`）。
-pub(crate) struct LinkPreviewTooltip {
-    pub(crate) url: SharedString,
-}
-
-impl Render for LinkPreviewTooltip {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .bg(black().opacity(0.84))
-            .text_color(hsla(0.0, 0.0, 1.0, 1.0))
-            .px_2p5()
-            .py_1()
-            .rounded(px(6.0))
-            .text_xs()
-            .max_w(px(480.0))
-            .truncate()
-            .child(self.url.clone())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn find_case_insensitive_ranges_finds_all_occurrences() {
-        let ranges = find_case_insensitive_ranges("Hello World, hello hylki!", "hello");
-        assert_eq!(ranges, vec![0..5, 13..18]);
-        assert!(find_case_insensitive_ranges("abc", "").is_empty());
     }
 }

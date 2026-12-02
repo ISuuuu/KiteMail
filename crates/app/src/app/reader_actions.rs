@@ -1,0 +1,2956 @@
+//! 阅读器正文加载、WebView 协调、页内查找、附件抽屉、仿冒/回执及独立读信窗口。
+
+use super::*;
+
+impl HylkiApp {
+    pub(crate) fn set_popup_occlusion(&mut self, source: PopupOcclusionSource, open: bool) {
+        if open {
+            self.webview.popup_occlusion_sources.insert(source);
+        } else {
+            self.webview.popup_occlusion_sources.remove(&source);
+        }
+        self.sync_reader_popup_occlusion();
+    }
+
+    /// 兼容外部模块（`sidebar.rs` / `message_list_filter.rs`）的旧入口：
+    /// 识别刚同步修改过的 `list_filter_open`，其余交由 `SidebarTemplateMenu` 独立占坑。
+    pub(crate) fn set_reader_popup_open(&mut self, open: bool) {
+        if self.list_filter_open
+            != self
+                .webview
+                .popup_occlusion_sources
+                .contains(&PopupOcclusionSource::ListFilter)
+        {
+            self.sync_reader_popup_occlusion();
+            return;
+        }
+        self.set_popup_occlusion(PopupOcclusionSource::SidebarTemplateMenu, open);
+    }
+
+    pub(super) fn sync_occlusion_flag(&mut self, source: PopupOcclusionSource, active: bool) {
+        if active {
+            self.webview.popup_occlusion_sources.insert(source);
+        } else {
+            self.webview.popup_occlusion_sources.remove(&source);
+        }
+    }
+
+    /// 综合主菜单、筛选弹层、行右键菜单、各阅读器/写信下拉与居中确认弹窗，重算 WebView2 让位态。
+    pub(crate) fn sync_reader_popup_occlusion(&mut self) {
+        self.sync_occlusion_flag(PopupOcclusionSource::MainMenu, self.main_menu_open);
+        self.sync_occlusion_flag(PopupOcclusionSource::ListFilter, self.list_filter_open);
+        let modal_occludes = self.reader_modal_occludes();
+        self.sync_occlusion_flag(PopupOcclusionSource::Modal, modal_occludes);
+        let open = compute_reader_popup_occluded(&self.webview.popup_occlusion_sources);
+        if open == self.reader_popup_open {
+            return;
+        }
+        self.reader_popup_open = open;
+        #[cfg(windows)]
+        {
+            let base_visible = !open && self.reader_webview_base_visible();
+            if let Some(host) = self.webview.reader_webview.clone() {
+                let restore_visible = base_visible
+                    && self.webview.reader_webview_key.is_some()
+                    && host.load_status().1 == crate::webview_host::BodyView::Html;
+                host.set_popup_open(open, restore_visible);
+            }
+            if let Some((_, host)) = self.compose_preview_webview.clone() {
+                let restore_visible = !open
+                    && self.compose_preview_webview_base_visible()
+                    && host.load_status().1 == crate::webview_host::BodyView::Html;
+                if open {
+                    host.set_visible(false);
+                } else if restore_visible {
+                    host.set_visible(true);
+                }
+            }
+        }
+    }
+
+    /// 列表行右键菜单打开时让正文 WebView2 让位，并在菜单关闭或释放后恢复。
+    ///
+    /// 行菜单挂在中栏列表上，二级子菜单（移动 / 复制到文件夹、标签、稍后提醒）
+    /// 会伸进右侧正文区；正文 HTML 由 WebView2 子窗口绘制，压在窗口绘制层
+    /// 之上，浮层再高也盖不过它。这里沿用「排序与筛选」弹层同一套做法：
+    /// 打开时走 `sync_reader_popup_occlusion` 给正文拍快照顶替、藏起子窗口，菜单
+    /// 自己 dismiss 或释放后立刻放回。
+    pub(crate) fn attach_row_menu_popup(
+        &mut self,
+        menu: Entity<PopupMenu>,
+        cx: &mut Context<Self>,
+    ) {
+        let menu_id = menu.entity_id();
+        self.webview.row_menu_entity_id = Some(menu_id);
+        self.set_popup_occlusion(PopupOcclusionSource::RowMenu, true);
+        let dismiss_sub =
+            cx.subscribe(&menu, move |this, _menu, _: &gpui_kit::DismissEvent, cx| {
+                if this.webview.row_menu_entity_id == Some(menu_id) {
+                    this.webview.row_menu_entity_id = None;
+                    this.set_popup_occlusion(PopupOcclusionSource::RowMenu, false);
+                    cx.notify();
+                }
+            });
+        let release_sub = cx.observe_release(&menu, move |this, _menu, cx| {
+            if this.webview.row_menu_entity_id == Some(menu_id) {
+                this.webview.row_menu_entity_id = None;
+                this.set_popup_occlusion(PopupOcclusionSource::RowMenu, false);
+                cx.notify();
+            }
+        });
+        self.webview.row_menu_sub = Some((dismiss_sub, release_sub));
+        cx.notify();
+    }
+
+    /// 居中确认弹窗是否占用正文（菜单类浮层另由 `set_reader_popup_open` 驱动）。
+    ///
+    /// 这类弹窗同样得让 WebView2 让位，但直接把子窗口藏掉会在遮罩下留出空白；
+    /// 打开时改走与菜单一致的快照顶替，正文看起来只是被压暗。
+    pub(crate) fn reader_modal_occludes(&self) -> bool {
+        self.list_session.pending_remove_account.is_some()
+            || self.list_session.pending_empty_folder.is_some()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn reader_webview_base_visible(&self) -> bool {
+        self.main_view == MainContentView::Mail
+            && self.selected_message.is_some()
+            && self.right_mode == RightPaneMode::Reader
+            && self.reader_position != ReaderPosition::Hidden
+            && self.active_modal == ActiveModal::None
+            && self.list_session.pending_empty_folder.is_none()
+            && self.list_session.pending_remove_account.is_none()
+            && self.print_preview.is_none()
+            && !self.reader_session.reader_find_open
+            && !self.compose_session.compose_split
+            && !self.sidebar_peek_open
+            && self.reader_session.drawer_image_preview.is_none()
+            && !self.mail_dir_switching
+            && !self.app_locked
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn reader_webview_yields_to_popup(&self) -> bool {
+        self.webview
+            .reader_webview
+            .as_ref()
+            .is_some_and(|host| host.popup_settled())
+    }
+
+    pub(super) fn load_cached_message_detail_in(
+        data_dir: &std::path::Path,
+        message_id: u32,
+        newest_first: bool,
+    ) -> Option<(MessageDetail, bool)> {
+        if !config::global_db_in(data_dir).exists() {
+            return None;
+        }
+        let store =
+            kitemail_mail_core::cache::CacheStore::open_for_data_dir_read_only(data_dir).ok()?;
+        match store.get_message_detail_ordered(message_id, newest_first) {
+            Ok(Some((detail, _uid, body_loaded))) => Some((detail, body_loaded)),
+            _ => None,
+        }
+    }
+
+    /// 在后台线程读取本地已缓存邮件详情（绝不在 UI 主线程同步访问 SQLite）。
+    pub(super) fn spawn_cached_detail_lookup(
+        &self,
+        message_id: u32,
+        cx: &mut Context<Self>,
+        on_done: impl FnOnce(&mut Self, Option<(MessageDetail, bool)>, &mut Context<Self>) + 'static,
+    ) {
+        if self.demo_mode || self.mail_dir_switching || self.worker.is_none() {
+            return;
+        }
+        let newest_first = self.prefs.thread_newest_first;
+        let data_dir = config::data_dir();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    Self::load_cached_message_detail_in(&data_dir, message_id, newest_first)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| on_done(app, res, cx));
+        })
+        .detach();
+    }
+
+    /// 异步尝试命中本地缓存详情；命中完整正文则立即渲染，否则向 worker 请求正文。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn load_message_detail_for_reader(
+        &mut self,
+        account_id: u32,
+        message_id: u32,
+        uid: u32,
+        mark_now: bool,
+        folder_path: &str,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_message_loading(message_id);
+        let folder_path_owned = folder_path.to_string();
+        if self.worker.is_none() || self.demo_mode {
+            return;
+        }
+        let skip_disk = self.mail_dir_switching;
+        let newest_first = self.prefs.thread_newest_first;
+        let data_dir = config::data_dir();
+        cx.spawn(async move |this, cx| {
+            let res = if skip_disk {
+                None
+            } else {
+                cx.background_executor()
+                    .spawn(async move {
+                        Self::load_cached_message_detail_in(&data_dir, message_id, newest_first)
+                    })
+                    .await
+            };
+            let _ = this.update(cx, |app, cx| {
+                if app.reader_session.read_mark_generation != generation
+                    || !app
+                        .selected_message
+                        .as_ref()
+                        .is_some_and(|m| m.id == message_id)
+                {
+                    return;
+                }
+                let is_collapsed_head = app.is_collapsed_thread_head(message_id);
+                if let Some((detail, true)) = res {
+                    let detail = Arc::new(detail);
+                    app.set_selected_message(Arc::clone(&detail));
+                    if mark_now {
+                        app.mark_message_seen_now(account_id, message_id, uid, &folder_path_owned);
+                        if is_collapsed_head {
+                            app.mark_thread_same_folder_unread_seen(&detail);
+                        }
+                    }
+                    if app
+                        .reader_session
+                        .pending_popout_message_ids
+                        .remove(&message_id)
+                        && !app.app_locked
+                    {
+                        app.pop_out_message_window(detail, cx);
+                    }
+                    cx.notify();
+                } else {
+                    app.request_message_detail(
+                        account_id,
+                        message_id,
+                        uid,
+                        mark_now,
+                        &folder_path_owned,
+                    );
+                    if mark_now && is_collapsed_head {
+                        if let Some((cached_meta, _)) = res {
+                            app.mark_thread_same_folder_unread_seen(&cached_meta);
+                        } else {
+                            app.reader_session.pending_mark_thread_seen = Some(message_id);
+                        }
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn ensure_reader_webview(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<std::rc::Rc<crate::webview_host::WebViewHost>> {
+        if let Some(host) = &self.webview.reader_webview {
+            return Some(host.clone());
+        }
+        let host = crate::webview_host::WebViewHost::for_window(window, Some(window.to_async(cx)))?;
+        let (tx, mut rx) = futures::channel::mpsc::channel::<()>(16);
+        host.set_notifier(tx);
+        host.set_svg_renderer(cx.svg_renderer());
+        let host = std::rc::Rc::new(host);
+        self.webview.reader_webview = Some(host.clone());
+        cx.spawn(async move |this, cx| {
+            use futures::StreamExt as _;
+            let mut previous = None;
+            while rx.next().await.is_some() {
+                if this
+                    .update(cx, |this, cx| {
+                        let Some(host) = this.webview.reader_webview.clone() else {
+                            return;
+                        };
+                        if let (Some(detail), Some((msg_id, offset))) =
+                            (this.selected_message.as_ref(), host.last_scroll_anchor())
+                        {
+                            if this.webview.reader_webview_is_thread
+                                && detail.thread_messages.iter().any(|m| m.id == msg_id)
+                            {
+                                this.webview.reader_thread_scroll_anchor =
+                                    Some((detail.id, msg_id, offset));
+                            }
+                        }
+                        let status = Some((host.load_status(), host.popup_settled()));
+                        if status != previous {
+                            previous = status;
+                            cx.notify();
+                        }
+                        if this.active_modal == ActiveModal::None
+                            && !this.reader_session.reader_find_open
+                            && !this.reader_popup_open
+                        {
+                            for link in host.take_links() {
+                                this.open_mail_link(&link, cx);
+                            }
+                            for action in host.take_actions() {
+                                this.handle_thread_webview_action(action, cx);
+                            }
+                        } else {
+                            let _ = host.take_links();
+                            let _ = host.take_actions();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        Some(host)
+    }
+
+    #[cfg(windows)]
+    pub(super) fn handle_thread_webview_action(
+        &mut self,
+        action: crate::webview_host::WebViewAction,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::webview_host::WebViewAction;
+
+        let Some(detail) = self.selected_message.clone() else {
+            return;
+        };
+        if detail.thread_messages.len() <= 1 {
+            return;
+        }
+        let find_tm = |id: u32| detail.thread_messages.iter().find(|m| m.id == id);
+
+        match action {
+            WebViewAction::CardFold { msg_id, collapsed } => {
+                if find_tm(msg_id).is_none() {
+                    return;
+                }
+                if collapsed {
+                    self.reader_session.collapsed_thread_cards.insert(msg_id);
+                } else {
+                    self.reader_session.collapsed_thread_cards.remove(&msg_id);
+                }
+                self.webview.reader_thread_synced_folds = Some(sorted_thread_collapsed_ids(
+                    &detail,
+                    &self.reader_session.collapsed_thread_cards,
+                ));
+                cx.notify();
+            }
+            WebViewAction::CardReply(msg_id)
+            | WebViewAction::CardReplyAll(msg_id)
+            | WebViewAction::CardForward(msg_id) => {
+                let Some(tm) = find_tm(msg_id) else {
+                    return;
+                };
+                let card_detail = build_thread_card_detail(&detail, tm);
+                let entity = cx.entity();
+                let handle = self.window_handle;
+                cx.defer(move |cx| {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        entity.update(cx, |app, cx| match action {
+                            WebViewAction::CardReply(_) => {
+                                app.start_reply(&card_detail, window, cx);
+                            }
+                            WebViewAction::CardReplyAll(_) => {
+                                app.start_reply_all(&card_detail, window, cx);
+                            }
+                            WebViewAction::CardForward(_) => {
+                                app.start_forward(&card_detail, window, cx);
+                            }
+                            _ => {}
+                        });
+                    });
+                });
+            }
+            WebViewAction::CardMarkUnread(msg_id) => {
+                let Some(tm) = find_tm(msg_id) else {
+                    return;
+                };
+                let uid = if tm.uid > 0 { tm.uid } else { detail.uid };
+                let folder_path = if tm.folder_path.is_empty() {
+                    detail.folder_path.clone()
+                } else {
+                    tm.folder_path.clone()
+                };
+                self.set_row_seen(detail.account_id, tm.id, uid, folder_path, false, cx);
+            }
+            WebViewAction::CardToggleFlag(msg_id) => {
+                let Some(tm) = find_tm(msg_id) else {
+                    return;
+                };
+                let uid = if tm.uid > 0 { tm.uid } else { detail.uid };
+                let folder_path = if tm.folder_path.is_empty() {
+                    detail.folder_path.clone()
+                } else {
+                    tm.folder_path.clone()
+                };
+                self.set_row_flagged(detail.account_id, tm.id, uid, folder_path, !tm.flagged, cx);
+            }
+            WebViewAction::CardArchive(msg_id) => {
+                if find_tm(msg_id).is_some() {
+                    self.archive_message(detail.account_id, msg_id, cx);
+                }
+            }
+            WebViewAction::CardDelete(msg_id) => {
+                if find_tm(msg_id).is_some() {
+                    self.delete_message(detail.account_id, msg_id, cx);
+                }
+            }
+            WebViewAction::CardExportEml(msg_id) => {
+                let Some(tm) = find_tm(msg_id) else {
+                    return;
+                };
+                let uid = if tm.uid > 0 { tm.uid } else { detail.uid };
+                let folder_path = if tm.folder_path.is_empty() {
+                    detail.folder_path.clone()
+                } else {
+                    tm.folder_path.clone()
+                };
+                self.request_export_eml(detail.account_id, tm.id, uid, folder_path, cx);
+            }
+            WebViewAction::CardCopyBody(msg_id) => {
+                let Some(tm) = find_tm(msg_id) else {
+                    return;
+                };
+                self.copy_text_to_clipboard(tm.body_text.clone(), cx);
+            }
+            WebViewAction::CardToggleRaw(msg_id) => {
+                if find_tm(msg_id).is_some() {
+                    self.toggle_raw_source(msg_id, cx);
+                }
+            }
+            WebViewAction::CardUnsubscribe(msg_id) => {
+                if msg_id == detail.id {
+                    if let Some(url) = detail.unsubscribe_url.clone() {
+                        self.trigger_unsubscribe(&url, detail.unsubscribe_one_click, cx);
+                    }
+                }
+            }
+            WebViewAction::CardAllowRemote(msg_id) => {
+                if find_tm(msg_id).is_some() {
+                    self.allow_remote_images_for(msg_id, cx);
+                }
+            }
+            WebViewAction::CardLoadBody(msg_id) => {
+                if find_tm(msg_id).is_some() {
+                    if let Some(ref w) = self.worker {
+                        w.send(MailRequest::LoadMessageBody {
+                            account_id: detail.account_id,
+                            message_id: msg_id,
+                        });
+                        cx.notify();
+                    }
+                }
+            }
+            WebViewAction::CardSaveAttachment(att_id) => {
+                if let Some(att) = detail
+                    .thread_messages
+                    .iter()
+                    .flat_map(|m| m.attachments.iter())
+                    .find(|a| a.id == att_id)
+                {
+                    let filename = att.filename.clone();
+                    self.save_attachment(att_id, &filename, cx);
+                }
+            }
+            WebViewAction::CardSaveAllAttachments(msg_id) => {
+                if let Some(tm) = find_tm(msg_id) {
+                    let ids: Vec<u32> = tm.attachments.iter().map(|a| a.id).collect();
+                    self.save_all_attachments(ids, cx);
+                }
+            }
+            WebViewAction::CardIcsReply { msg_id, status } => {
+                if let Some(tm) = find_tm(msg_id) {
+                    if tm.body_text.contains("BEGIN:VCALENDAR") {
+                        if let Some(inv) = kitemail_mail_core::invite::parse(&tm.body_text) {
+                            let account_id = detail.account_id;
+                            self.reply_to_calendar_invite(account_id, msg_id, &inv, status, cx);
+                        } else {
+                            self.push_toast(
+                                "ics-reply-unparsed",
+                                ToastKind::Warning,
+                                "无法解析此日程邀请内容，请保存附件后在日历应用中处理",
+                                None,
+                                cx,
+                            );
+                        }
+                    } else {
+                        self.push_toast(
+                            "ics-reply-unparsed",
+                            ToastKind::Warning,
+                            "当前邮件正文中未包含可解析的日历邀请",
+                            None,
+                            cx,
+                        );
+                    }
+                }
+            }
+            WebViewAction::CardMdn { msg_id, send } => {
+                // WebView 卡片的「发送回执 / 不发送」与原生卡片走同一入口。
+                if find_tm(msg_id).is_some() {
+                    let account_id = detail.account_id;
+                    self.answer_read_receipt(account_id, msg_id, send, false, cx);
+                }
+            }
+            WebViewAction::ScrollAnchor { .. } => {}
+        }
+    }
+
+    pub(crate) fn select_message(
+        &mut self,
+        account_id: u32,
+        message_id: u32,
+        uid: u32,
+        unread: bool,
+        folder_path: &str,
+        cx: &mut Context<Self>,
+    ) {
+        // P3：选中邮件即导航完成，收起浮层侧栏（浮层打开时列表仍可点选）。
+        self.close_sidebar_peek();
+        self.right_mode = RightPaneMode::Reader;
+        self.reader_session.pending_mark_thread_seen = None;
+        self.reader_session.read_mark_generation =
+            self.reader_session.read_mark_generation.wrapping_add(1);
+        let gen = self.reader_session.read_mark_generation;
+
+        // L-6：阅读器关闭时点击邮件仅选中不展示（对齐原版 select_without_reader 语义），
+        // 轻量 Toast 提示如何重新打开；正文仍拉取以支撑回复 / 复制等动作，但不自动标已读。
+        let reader_hidden = self.reader_position == ReaderPosition::Hidden;
+        if reader_hidden {
+            self.push_toast(
+                "reader-hidden-hint",
+                ToastKind::Info,
+                "阅读器已关闭：按 Ctrl+Alt+1 重新打开",
+                None,
+                cx,
+            );
+        }
+
+        let mark_mode = self.prefs.read_mark_mode.as_str();
+        let should_mark_now = unread && !reader_hidden && mark_mode == "shown";
+        let should_mark_delay = unread && !reader_hidden && mark_mode == "delay";
+
+        if self.demo_mode {
+            if let Some(detail) = self.demo_message_detail(message_id) {
+                self.set_selected_message(detail);
+            } else {
+                self.clear_selected_message();
+            }
+            if should_mark_now {
+                self.mark_message_seen_now(account_id, message_id, uid, folder_path);
+            } else if should_mark_delay {
+                self.schedule_delayed_read_mark(
+                    gen,
+                    account_id,
+                    message_id,
+                    uid,
+                    folder_path.to_string(),
+                    cx,
+                );
+            }
+            cx.notify();
+            return;
+        }
+        self.load_message_detail_for_reader(
+            account_id,
+            message_id,
+            uid,
+            should_mark_now,
+            folder_path,
+            gen,
+            cx,
+        );
+        if should_mark_delay {
+            self.schedule_delayed_read_mark(
+                gen,
+                account_id,
+                message_id,
+                uid,
+                folder_path.to_string(),
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    pub(super) fn schedule_delayed_read_mark(
+        &self,
+        generation: u64,
+        account_id: u32,
+        message_id: u32,
+        uid: u32,
+        folder_path: String,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            let _ = this.update(cx, |app, cx| {
+                if app.reader_session.read_mark_generation == generation
+                    && app
+                        .selected_message
+                        .as_ref()
+                        .is_some_and(|m| m.id == message_id)
+                {
+                    app.mark_message_seen_now(account_id, message_id, uid, &folder_path);
+                    if app.is_collapsed_thread_head(message_id) {
+                        if let Some(detail) = app
+                            .selected_message
+                            .as_ref()
+                            .filter(|m| {
+                                m.id == message_id
+                                    && !app.reader_session.selected_message_is_placeholder
+                            })
+                            .cloned()
+                        {
+                            app.mark_thread_same_folder_unread_seen(&detail);
+                        } else {
+                            app.reader_session.pending_mark_thread_seen = Some(message_id);
+                            app.spawn_cached_detail_lookup(message_id, cx, move |app, res, cx| {
+                                if app.reader_session.read_mark_generation == generation {
+                                    if let Some((cached_meta, _)) = res {
+                                        app.reader_session.pending_mark_thread_seen = None;
+                                        app.mark_thread_same_folder_unread_seen(&cached_meta);
+                                        cx.notify();
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn request_message_detail(
+        &mut self,
+        account_id: u32,
+        message_id: u32,
+        uid: u32,
+        mark_seen: bool,
+        folder_path: &str,
+    ) {
+        if let Some(ref w) = self.worker {
+            self.reader_session.pending_body_message_id = Some(message_id);
+            w.send(MailRequest::LoadMessageBody {
+                account_id,
+                message_id,
+            });
+            if mark_seen {
+                self.mark_message_seen_now(account_id, message_id, uid, folder_path);
+            }
+        }
+    }
+
+    /// 当前阅读邮件在列表中的未读状态（默认已读）。
+    pub(crate) fn selected_message_unread(&self) -> bool {
+        let Some(detail) = self.selected_message.as_ref() else {
+            return false;
+        };
+        self.find_list_summary(detail.id)
+            .map(|m| m.unread)
+            .or_else(|| {
+                detail
+                    .thread_messages
+                    .iter()
+                    .find(|tm| tm.id == detail.id)
+                    .map(|tm| tm.unread)
+            })
+            .unwrap_or(false)
+    }
+
+    /// 标记已读 / 未读（双向切换，复用现有 `MailRequest::SetSeen`）。
+    pub(crate) fn toggle_message_seen(&mut self, cx: &mut Context<Self>) {
+        let Some(detail) = self.selected_message.clone() else {
+            return;
+        };
+        // 当前未读则标为已读（seen = true），当前已读则标为未读（seen = false）。
+        let next_seen = self.selected_message_unread();
+        self.sync_local_seen_state(detail.id, next_seen);
+        if !self.demo_mode {
+            if let Some(ref w) = self.worker {
+                w.send(MailRequest::SetSeen {
+                    account_id: detail.account_id,
+                    folder_path: detail.folder_path.clone(),
+                    message_id: detail.id,
+                    uid: detail.uid,
+                    seen: next_seen,
+                });
+            }
+            if next_seen && self.is_collapsed_thread_head(detail.id) {
+                self.mark_thread_same_folder_unread_seen(&detail);
+            }
+        }
+        self.push_toast(
+            "mark-seen",
+            ToastKind::Success,
+            if next_seen {
+                "已标记为已读"
+            } else {
+                "已标记为未读"
+            },
+            None,
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// 切换阅读器「原样 HTML / 纯文本」显示模式。
+    pub(crate) fn toggle_reader_plain_mode(&mut self, cx: &mut Context<Self>) {
+        self.reader_session.reader_prefer_plain = !self.reader_session.reader_prefer_plain;
+        cx.notify();
+    }
+
+    /// 把指定邮件标为已读 / 未读（独立阅读窗工具栏使用，不依赖主窗选中项）。
+    pub(crate) fn set_seen_for_message(
+        &mut self,
+        detail: &MessageDetail,
+        seen: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_local_seen_state(detail.id, seen);
+        if !self.demo_mode {
+            if let Some(ref w) = self.worker {
+                w.send(MailRequest::SetSeen {
+                    account_id: detail.account_id,
+                    folder_path: detail.folder_path.clone(),
+                    message_id: detail.id,
+                    uid: detail.uid,
+                    seen,
+                });
+            }
+        }
+        self.push_toast(
+            "mark-seen",
+            ToastKind::Success,
+            if seen {
+                "已标记为已读"
+            } else {
+                "已标记为未读"
+            },
+            None,
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// 阅读器工具栏按钮的统一分发（第 10 项）：按 `ToolbarItem` 落到已有动作，
+    /// 动作作用于主阅读器的当前邮件；独立阅读窗用同一套 `ToolbarItem` 语义，
+    /// 分发见 `MessageWindow::run_toolbar_item`（目标为本窗邮件）。
+    pub(crate) fn run_reader_toolbar_item(
+        &mut self,
+        item: config::ToolbarItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(detail) = self.selected_message.clone() else {
+            return;
+        };
+        match item {
+            config::ToolbarItem::Reply => {
+                self.start_reply(&detail, window, cx);
+            }
+            config::ToolbarItem::ReplyAll => {
+                self.start_reply_all(&detail, window, cx);
+            }
+            config::ToolbarItem::Forward => {
+                self.start_forward(&detail, window, cx);
+            }
+            config::ToolbarItem::Star => self.toggle_flagged(&detail, cx),
+            config::ToolbarItem::Archive => self.archive_selected(cx),
+            // 稍后处理尚未实现：按钮不会渲染到这里。
+            config::ToolbarItem::Snooze => {}
+            config::ToolbarItem::Delete => self.delete_selected(cx),
+            config::ToolbarItem::Spam => self.mark_spam_selected(cx),
+            config::ToolbarItem::ReadUnread => self.toggle_message_seen(cx),
+            // 「标签」「移动到」由各自的子菜单处理。
+            config::ToolbarItem::Tags | config::ToolbarItem::MoveTo => {}
+            config::ToolbarItem::Find => self.toggle_reader_find(window, cx),
+            config::ToolbarItem::Print => self.open_print_preview((*detail).clone(), cx),
+        }
+    }
+
+    /// 临时允许指定邮件加载远程图片。
+    pub(crate) fn allow_remote_images_for(&mut self, message_id: u32, cx: &mut Context<Self>) {
+        self.reader_session
+            .allowed_remote_image_ids
+            .insert(message_id);
+        cx.notify();
+    }
+
+    /// 按偏好顺序返回演示邮件详情。
+    pub(super) fn demo_message_detail(&self, message_id: u32) -> Option<MessageDetail> {
+        let mut detail = self.demo_store.get_message_detail(message_id)?;
+        if !self.prefs.thread_newest_first && detail.thread_messages.len() > 1 {
+            detail.thread_messages.reverse();
+        }
+        Some(detail)
+    }
+
+    /// 立即用列表摘要构造占位详情，让列表高亮与阅读器在远端正文返回前先切换。
+    pub(super) fn show_message_loading(&mut self, message_id: u32) {
+        if self
+            .selected_message
+            .as_ref()
+            .is_some_and(|d| d.id == message_id)
+        {
+            return;
+        }
+        let Some(msg) = self.find_list_summary(message_id) else {
+            return;
+        };
+        let placeholder = MessageDetail {
+            id: msg.id,
+            account_id: msg.account_id,
+            folder_id: msg.folder_id,
+            folder_path: msg.folder_path.clone(),
+            uid: msg.uid,
+            rfc_message_id: String::new(),
+            sender: msg.sender.clone(),
+            recipients: msg.recipients.clone(),
+            cc: String::new(),
+            subject: msg.subject.clone(),
+            date_ts: msg.date_ts,
+            date_display: msg.date_display.clone(),
+            body_text: String::new(),
+            body_html: None,
+            flagged: msg.flagged,
+            attachments: Vec::new(),
+            thread_messages: Vec::new(),
+            unsubscribe_url: None,
+            unsubscribe_one_click: false,
+            auth_results: None,
+            receipt: None,
+            receipt_answer: None,
+            sender_check: None,
+            pgp_status: None,
+        };
+        self.reader_session.selected_message_is_placeholder = true;
+        self.selected_message = Some(Arc::new(placeholder));
+        self.bump_selected_detail_rev();
+    }
+
+    #[inline]
+    pub(crate) fn bump_selected_detail_rev(&mut self) {
+        self.reader_session.selected_detail_rev =
+            self.reader_session.selected_detail_rev.wrapping_add(1);
+    }
+
+    pub(super) fn clear_selected_message(&mut self) {
+        if self.selected_message.take().is_some() {
+            self.bump_selected_detail_rev();
+        }
+    }
+
+    /// 更新当前选中邮件详情并初始化会话卡片折叠态 / 原文态。
+    pub(super) fn set_selected_message(&mut self, detail: impl Into<Arc<MessageDetail>>) {
+        let detail = detail.into();
+        // 占位详情（空正文 / 空会话）切到真实详情时必须按新会话重新初始化折叠态；
+        // 已经是同一封完整邮件（重复点击 / 缓存命中）时保留现有折叠态。
+        let was_pending = self.reader_session.pending_body_message_id == Some(detail.id)
+            && self.selected_message.as_ref().is_some_and(|prev| {
+                prev.id == detail.id && prev.body_text.is_empty() && prev.thread_messages.is_empty()
+            });
+        let same_thread = !was_pending
+            && self.selected_message.as_ref().is_some_and(|prev| {
+                prev.id == detail.id || prev.thread_messages.iter().any(|m| m.id == detail.id)
+            });
+        if same_thread {
+            // 同一会话内加载单张卡片正文：保留其他卡片状态，但确保刚加载的卡片处于展开态。
+            self.reader_session
+                .collapsed_thread_cards
+                .remove(&detail.id);
+        } else {
+            self.reader_session.raw_source_message_ids.clear();
+            #[cfg(windows)]
+            {
+                self.webview.reader_thread_scroll_anchor = None;
+            }
+            // F-7：切换会话时清除未确认的退订横幅。
+            self.reader_session.pending_unsubscribe = None;
+            if self.focus_mode && self.prefs.focus_reader_view {
+                self.reader_session.reader_prefer_plain = true;
+            } else {
+                match self.prefs.reader_default_mode.as_str() {
+                    "on" => self.reader_session.reader_prefer_plain = true,
+                    "off" => self.reader_session.reader_prefer_plain = false,
+                    _ => {}
+                }
+            }
+            self.reader_session.collapsed_thread_cards = compute_default_collapsed_cards(
+                &detail,
+                self.prefs.thread_newest_first,
+                self.prefs.effective_fold_messages_mode(),
+            );
+        }
+        self.reader_session.pending_body_message_id = None;
+        self.reader_session.selected_message_is_placeholder = false;
+        self.selected_message = Some(detail);
+        self.bump_selected_detail_rev();
+    }
+
+    /// 切换指定会话卡片的折叠/展开态。
+    pub(crate) fn toggle_thread_card_collapsed(&mut self, msg_id: u32, cx: &mut Context<Self>) {
+        if !self.reader_session.collapsed_thread_cards.remove(&msg_id) {
+            self.reader_session.collapsed_thread_cards.insert(msg_id);
+        }
+        cx.notify();
+    }
+
+    /// 展开当前会话中的全部卡片。
+    pub(crate) fn expand_all_thread_cards(&mut self, cx: &mut Context<Self>) {
+        self.reader_session.collapsed_thread_cards.clear();
+        cx.notify();
+    }
+
+    /// 折叠当前会话中的较早卡片（保留最新一封展开）。
+    pub(crate) fn collapse_older_thread_cards(&mut self, cx: &mut Context<Self>) {
+        if let Some(ref detail) = self.selected_message {
+            if detail.thread_messages.len() >= 2 {
+                let newest_id = if self.prefs.thread_newest_first {
+                    detail.thread_messages.first().map(|m| m.id)
+                } else {
+                    detail.thread_messages.last().map(|m| m.id)
+                };
+                self.reader_session.collapsed_thread_cards = detail
+                    .thread_messages
+                    .iter()
+                    .map(|m| m.id)
+                    .filter(|&id| Some(id) != newest_id)
+                    .collect();
+            }
+        }
+        cx.notify();
+    }
+
+    /// 切换指定卡片的「查看邮件原文 / 返回正文」视图。
+    pub(crate) fn toggle_raw_source(&mut self, msg_id: u32, cx: &mut Context<Self>) {
+        if !self.reader_session.raw_source_message_ids.remove(&msg_id) {
+            self.reader_session.raw_source_message_ids.insert(msg_id);
+            self.reader_session.collapsed_thread_cards.remove(&msg_id);
+        }
+        cx.notify();
+    }
+
+    /// 调整阅读器正文字号缩放（步进 ±10%，范围 50..=250）并持久化。
+    pub(crate) fn adjust_reader_zoom(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let next = (self.prefs.reader_zoom_percent as i32 + delta).clamp(50, 250) as u32;
+        self.set_reader_zoom(next, cx);
+    }
+
+    /// 设置阅读器正文字号缩放百分比（范围 50..=250）并持久化。
+    pub(crate) fn set_reader_zoom(&mut self, percent: u32, cx: &mut Context<Self>) {
+        let clamped = config::clamp_reader_zoom(percent);
+        if self.prefs.reader_zoom_percent != clamped {
+            self.mutate_preferences(cx, |p| p.reader_zoom_percent = clamped);
+            cx.notify();
+        }
+    }
+
+    /// 复制任意文本到系统剪贴板（供单张会话卡片复制正文使用）。
+    pub(crate) fn copy_text_to_clipboard(&mut self, text: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.push_toast(
+            "clipboard-copy",
+            ToastKind::Success,
+            "已复制邮件正文到剪贴板",
+            None,
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// 复制当前阅读邮件的正文到系统剪贴板。
+    pub(crate) fn copy_selected_body(&mut self, cx: &mut Context<Self>) {
+        let Some(detail) = self.selected_message.as_ref() else {
+            return;
+        };
+        let text = detail.body_text.clone();
+        self.copy_text_to_clipboard(text, cx);
+    }
+
+    pub(crate) fn toggle_flagged(&mut self, detail: &MessageDetail, cx: &mut Context<Self>) {
+        let next_flagged = !detail.flagged;
+        self.sync_local_flagged_state(detail.id, next_flagged);
+        if !self.demo_mode {
+            if let Some(ref w) = self.worker {
+                w.send(MailRequest::SetFlagged {
+                    account_id: detail.account_id,
+                    folder_path: detail.folder_path.clone(),
+                    message_id: detail.id,
+                    uid: detail.uid,
+                    flagged: next_flagged,
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    // ---- 迭代 2：归档 / 删除与列表行操作（方案文档五.3）----
+
+    /// 归档 / 删除 / 移动 / 标垃圾完成后的公共收尾：清空正在显示的目标邮件并刷新当前列表；
+    /// F-2：被移除邮件正显示在阅读态时，自动推进选中相邻下一封（末尾则上一封）并加载其正文。
+    pub(crate) fn request_export_eml(
+        &mut self,
+        account_id: u32,
+        message_id: u32,
+        uid: u32,
+        folder_path: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pending_eml_export == Some(message_id) {
+            return;
+        }
+        if self.demo_mode {
+            match self.demo_message_detail(message_id) {
+                Some(detail) => {
+                    let bytes = compose_demo_eml(&detail);
+                    self.export_eml_bytes(&detail.subject, bytes, cx);
+                }
+                None => {
+                    self.push_toast(
+                        "eml-demo-unavailable",
+                        ToastKind::Info,
+                        "演示数据没有该邮件的原始正文，无法导出",
+                        None,
+                        cx,
+                    );
+                }
+            }
+            cx.notify();
+            return;
+        }
+        self.pending_eml_export = Some(message_id);
+        self.push_toast(
+            "eml-fetch",
+            ToastKind::Info,
+            "正在获取邮件原文...",
+            None,
+            cx,
+        );
+        if let Some(ref w) = self.worker {
+            w.send(MailRequest::FetchRawMessage {
+                account_id,
+                message_id,
+                uid,
+                folder_path,
+            });
+        }
+        cx.notify();
+    }
+
+    /// B-2：弹系统保存对话框并把 .eml 字节写出（文件名 = 过滤非法字符后的主题）。
+    pub(super) fn export_eml_bytes(
+        &mut self,
+        subject: &str,
+        bytes: Vec<u8>,
+        cx: &mut Context<Self>,
+    ) {
+        let filename = format!("{}.eml", sanitize_filename(subject));
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    rfd::FileDialog::new()
+                        .set_file_name(&filename)
+                        .save_file()
+                        .map(|dest| {
+                            let result = std::fs::write(&dest, &bytes);
+                            (dest, result)
+                        })
+                })
+                .await;
+            if let Some((dest, result)) = result {
+                let _ = this.update(cx, |app, cx| {
+                    match result {
+                        Ok(()) => app.push_toast(
+                            "eml-exported",
+                            ToastKind::Success,
+                            format!("已导出邮件原文至：{}", dest.display()),
+                            None,
+                            cx,
+                        ),
+                        Err(e) => app.push_toast(
+                            "eml-exported",
+                            ToastKind::Error,
+                            format!("保存邮件原文失败：{e}"),
+                            None,
+                            cx,
+                        ),
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// 查找账号的收件箱文件夹路径（B-2 Trash/Junk 恢复目标）。
+    pub(super) fn spawn_translation_job(
+        &mut self,
+        plan: kitemail_mail_core::translate::TranslatePlan,
+        text: String,
+        target: TranslateTarget,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { kitemail_mail_core::translate::run_translation(&plan, &text) })
+                .await;
+            let _ = this.update(cx, |app, cx| match target {
+                TranslateTarget::Reader(msg_id) => {
+                    app.finish_reader_translation(msg_id, generation, result, cx);
+                }
+                TranslateTarget::Composer => {
+                    app.finish_compose_translation(generation, result, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 阅读端入口：点「翻译正文」后按偏好决策，放行则后台翻译整段正文
+    /// （不含历史引用；原生卡片暂无选中提取能力，回包卡片上会注明）。
+    pub(crate) fn request_reader_translation(
+        &mut self,
+        msg_id: u32,
+        body_text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let text = crate::ui::translate::translate_main_body(body_text);
+        let prefs = &self.prefs;
+        let decision = kitemail_mail_core::translate::decide(
+            &prefs.translation_engine,
+            &prefs.translation_api_url,
+            &prefs.translation_target_language,
+            true,
+            prefs.translation_offer_reader,
+            prefs.translation_offer_composer,
+            kitemail_mail_core::translate::Surface::Reader,
+            &text,
+        );
+        match decision {
+            kitemail_mail_core::translate::Decision::Blocked(reason) => {
+                self.push_toast(
+                    "translate-blocked",
+                    ToastKind::Warning,
+                    reason.message(),
+                    None,
+                    cx,
+                );
+            }
+            kitemail_mail_core::translate::Decision::Plan(plan) => {
+                self.reader_session.reader_translation_generation += 1;
+                let generation = self.reader_session.reader_translation_generation;
+                self.reader_translation = Some(crate::ui::translate::ReaderTranslationState {
+                    msg_id,
+                    generation,
+                    run: crate::ui::translate::TranslateRunState::Loading,
+                    show_translation: true,
+                });
+                self.spawn_translation_job(
+                    plan,
+                    text,
+                    TranslateTarget::Reader(msg_id),
+                    generation,
+                    cx,
+                );
+                cx.notify();
+            }
+        }
+    }
+
+    /// 阅读端回包：邮件 ID 或代际任一变化（切走邮件 / 又发起新请求）即丢弃。
+    pub(super) fn finish_reader_translation(
+        &mut self,
+        msg_id: u32,
+        generation: u64,
+        result: Result<String, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.reader_translation.as_mut() else {
+            return;
+        };
+        if state.msg_id != msg_id || state.generation != generation {
+            return;
+        }
+        state.run = match result {
+            Ok(text) => crate::ui::translate::TranslateRunState::Done(text),
+            Err(err) => crate::ui::translate::TranslateRunState::Failed(err),
+        };
+        cx.notify();
+    }
+
+    /// 译文 / 原文回切。
+    pub(crate) fn toggle_reader_translation_visibility(&mut self, cx: &mut Context<Self>) {
+        if let Some(state) = self.reader_translation.as_mut() {
+            state.show_translation = !state.show_translation;
+            cx.notify();
+        }
+    }
+
+    /// 收起阅读端译文卡片。
+    pub(crate) fn dismiss_reader_translation(&mut self, cx: &mut Context<Self>) {
+        if self.reader_translation.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// 写信端入口：拆出 `-- ` 签名块后翻译正文；先出预览，用户确认才应用。
+    pub(super) fn is_selected_message_ready_for_popout(&self, message_id: u32) -> bool {
+        is_selected_message_ready_for_popout(
+            self.selected_message.as_ref().map(|m| m.id),
+            message_id,
+            self.reader_session.pending_body_message_id,
+            self.reader_session.selected_message_is_placeholder,
+        )
+    }
+
+    pub(crate) fn unregister_popout_message_window(
+        &mut self,
+        message_id: u32,
+        handle: Option<AnyWindowHandle>,
+    ) {
+        let should_remove = match (
+            self.reader_session.popout_message_windows.get(&message_id),
+            handle,
+        ) {
+            (Some(current), Some(target)) => *current == target,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if should_remove {
+            self.reader_session
+                .popout_message_windows
+                .remove(&message_id);
+            self.reader_session.popout_sync_patches.remove(&message_id);
+        }
+    }
+
+    pub(crate) fn popout_sync_state(&self, message_id: u32) -> PopoutSyncPatch {
+        let mut patch = self
+            .reader_session
+            .popout_sync_patches
+            .get(&message_id)
+            .cloned()
+            .unwrap_or_default();
+        if patch.flagged.is_none() {
+            patch.flagged = self
+                .selected_message
+                .as_ref()
+                .filter(|d| d.id == message_id)
+                .map(|d| d.flagged)
+                .or_else(|| self.find_list_summary(message_id).map(|m| m.flagged));
+        }
+        if patch.unread.is_none() {
+            patch.unread = self.find_list_summary(message_id).map(|m| m.unread);
+        }
+        if patch.folder_path.is_none() {
+            patch.folder_path = self
+                .selected_message
+                .as_ref()
+                .filter(|d| d.id == message_id)
+                .map(|d| d.folder_path.clone())
+                .or_else(|| {
+                    self.find_list_summary(message_id)
+                        .map(|m| m.folder_path.clone())
+                });
+        }
+        patch
+    }
+
+    /// 发送日历邀请回复（RFC 5546 `METHOD:REPLY`）：在后台生成 `.ics` 附件并经统一发信队列发出。
+    pub(crate) fn reply_to_calendar_invite(
+        &mut self,
+        account_id: u32,
+        message_id: u32,
+        invite: &kitemail_mail_core::invite::Invite,
+        status: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.demo_mode {
+            self.push_toast(
+                "ics-reply-demo",
+                ToastKind::Info,
+                "演示模式下无法实际发送日程回复",
+                None,
+                cx,
+            );
+            return;
+        }
+        let organizer_email = invite
+            .organizer
+            .as_ref()
+            .map(|o| o.email.trim().to_string())
+            .unwrap_or_default();
+        if organizer_email.is_empty() || !organizer_email.contains('@') {
+            self.push_toast(
+                "ics-reply-no-org",
+                ToastKind::Warning,
+                "此日程邀请缺少组织者邮箱，无法发送回复",
+                None,
+                cx,
+            );
+            return;
+        }
+        let Some(acc) = self
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id && a.enabled)
+            .or_else(|| self.accounts.iter().find(|a| a.enabled))
+            .cloned()
+        else {
+            self.push_toast(
+                "ics-reply-no-account",
+                ToastKind::Warning,
+                "未找到可用发信账号，无法发送日程回复",
+                None,
+                cx,
+            );
+            return;
+        };
+
+        let status_label = match status {
+            "ACCEPTED" => "已接受",
+            "TENTATIVE" => "暂定",
+            "DECLINED" => "已拒绝",
+            _ => status,
+        };
+        let ics_payload =
+            kitemail_mail_core::invite::reply_ics(invite, &acc.display_name, &acc.email, status);
+        let summary_clean = invite.summary.trim();
+        let subject = if summary_clean.is_empty() {
+            format!("日程回复：{status_label}")
+        } else {
+            format!("{status_label}：{summary_clean}")
+        };
+        let body = if summary_clean.is_empty() {
+            format!("已回复日程邀请：{status_label}。")
+        } else {
+            format!("已回复日程邀请「{summary_clean}」：{status_label}。")
+        };
+        let in_reply_to = self
+            .selected_message
+            .as_ref()
+            .and_then(|d| {
+                if d.id == message_id {
+                    Some(d.rfc_message_id.clone())
+                } else {
+                    d.thread_messages
+                        .iter()
+                        .find(|tm| tm.id == message_id)
+                        .map(|tm| tm.rfc_message_id.clone())
+                }
+            })
+            .unwrap_or_default();
+        let token = self.compose_session.next_send_token;
+        self.compose_session.next_send_token =
+            self.compose_session.next_send_token.wrapping_add(1).max(1);
+        let acc_id = acc.id;
+        let from_addr = if acc.display_name.trim().is_empty() {
+            acc.email.clone()
+        } else {
+            format!("{} <{}>", acc.display_name.trim(), acc.email)
+        };
+        let status_owned = status_label.to_string();
+
+        cx.spawn(async move |this, cx| {
+            let write_res = cx
+                .background_executor()
+                .spawn(async move {
+                    let dir = std::env::temp_dir().join("kitemail-invite-replies");
+                    std::fs::create_dir_all(&dir)?;
+                    let path = dir.join(format!("invite-reply-{message_id}-{token}.ics"));
+                    std::fs::write(&path, ics_payload.as_bytes())?;
+                    Ok::<String, std::io::Error>(path.to_string_lossy().to_string())
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.app_locked {
+                    return;
+                }
+                let ics_path = match write_res {
+                    Ok(p) => p,
+                    Err(e) => {
+                        app.push_toast(
+                            "ics-reply-err",
+                            ToastKind::Error,
+                            format!("生成日程回复附件失败：{e}"),
+                            None,
+                            cx,
+                        );
+                        return;
+                    }
+                };
+                let draft = ComposeDraft {
+                    to: organizer_email.clone(),
+                    cc: String::new(),
+                    bcc: String::new(),
+                    subject,
+                    body,
+                    in_reply_to,
+                    from_addr,
+                    reply_to: String::new(),
+                    body_format: ComposeFormat::Plain.as_str().to_string(),
+                    body_html: None,
+                    attachment_paths: vec![ics_path],
+                };
+                let request = MailRequest::SendDraft {
+                    account_id: acc_id,
+                    draft: draft.clone(),
+                    local_draft_id: None,
+                    undo_token: token,
+                    timing: SendTiming::Immediate,
+                };
+                let result = app
+                    .worker
+                    .as_ref()
+                    .ok_or_else(|| "邮件后台线程不可用".to_string())
+                    .and_then(|w| w.send_checked(request));
+                if let Err(err) = result {
+                    app.push_toast(
+                        "ics-reply-err",
+                        ToastKind::Error,
+                        format!("发送日程回复失败：{err}"),
+                        None,
+                        cx,
+                    );
+                    return;
+                }
+                app.compose_session.pending_sends.push(PendingSend {
+                    token,
+                    account_id: acc_id,
+                    draft,
+                    local_draft_id: None,
+                    total_delay_secs: 0,
+                    deadline_utc_secs: None,
+                    scheduled_at: None,
+                    origin: SendOrigin::MainWindow,
+                    outbox_id: None,
+                    undo_requested: false,
+                    commit_requested: false,
+                    sending_now: false,
+                    enqueue_failed: None,
+                });
+                app.push_toast(
+                    format!("ics-reply-{message_id}"),
+                    ToastKind::Success,
+                    format!("已发送日程回复（{status_owned}）给 {organizer_email}"),
+                    None,
+                    cx,
+                );
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 进入写信会话时决定挂载方式。
+    ///
+    /// 对齐原版 "where composers live"（`src/app/compose_host.rs`）：
+    /// - `split = true`（回复 / 回复全部 / 转发 / 作为新邮件编辑）且偏好
+    ///   `reply_inline` 打开、阅读器里还留着一封可对照的邮件时，写信面板贴在
+    ///   分屏上半部分（默认落点），原邮件在下方对照，中间带可拖拽的 `.split-grab-pill`；
+    /// - `split = false`（新写信 / 打开草稿 / 撤销发送回填）时整栏呈现。
+    ///
+    /// 若此时写信正弹在独立窗口里，先把窗口收回，避免同一份表单在两处渲染。
+    pub(crate) fn save_attachment(&mut self, att_id: u32, filename: &str, cx: &mut Context<Self>) {
+        if self.demo_mode {
+            self.reader_session.attachment_item_errors.insert(
+                att_id,
+                SharedString::from("演示模式下不支持导出真实附件文件"),
+            );
+            cx.notify();
+            return;
+        }
+        self.reader_session.attachment_item_errors.remove(&att_id);
+        self.reader_session.attachment_drawer_error = None;
+        // 在后台线程弹出系统文件保存对话框，避免嵌套 Win32 消息循环阻塞主线程并在事件分发期间重入 AppCell::borrow_mut。
+        let filename = filename.to_string();
+        cx.spawn(async move |this, cx| {
+            let dest = cx
+                .background_executor()
+                .spawn(async move { rfd::FileDialog::new().set_file_name(&filename).save_file() })
+                .await;
+            if let Some(dest) = dest {
+                let _ = this.update(cx, |app, cx| {
+                    app.reader_session.downloading_attachment_ids.insert(att_id);
+                    if let Some(ref w) = app.worker {
+                        w.send(MailRequest::SaveAttachment {
+                            attachment_id: att_id,
+                            dest_path: dest,
+                        });
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// 选择目标目录并批量导出指定附件列表（重名自动追加 `(1)` 后缀）。
+    pub(crate) fn save_all_attachments(
+        &mut self,
+        attachment_ids: Vec<u32>,
+        cx: &mut Context<Self>,
+    ) {
+        if attachment_ids.is_empty() {
+            return;
+        }
+        if self.demo_mode {
+            self.reader_session.attachment_drawer_error =
+                Some(SharedString::from("演示模式下不支持导出真实附件文件"));
+            cx.notify();
+            return;
+        }
+        self.reader_session.attachment_drawer_error = None;
+        // 同上，放到后台线程执行，避免模态目录选择器嵌套消息循环触发 AppCell 重入 panic。
+        cx.spawn(async move |this, cx| {
+            let dest_dir = cx
+                .background_executor()
+                .spawn(async move { rfd::FileDialog::new().pick_folder() })
+                .await;
+            if let Some(dest_dir) = dest_dir {
+                let _ = this.update(cx, |app, cx| {
+                    app.reader_session.saving_all_attachments = true;
+                    if let Some(ref w) = app.worker {
+                        w.send(MailRequest::SaveAllAttachments {
+                            attachment_ids,
+                            dest_dir,
+                        });
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    // ---- WP-09：引用折叠、附件抽屉、页内查找、打印预览与独立窗口 ----
+
+    pub(crate) fn toggle_quote_expanded(&mut self, msg_id: u32, cx: &mut Context<Self>) {
+        if !self
+            .reader_session
+            .expanded_quote_message_ids
+            .remove(&msg_id)
+        {
+            self.reader_session
+                .expanded_quote_message_ids
+                .insert(msg_id);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_attachment_drawer(&mut self, cx: &mut Context<Self>) {
+        self.reader_session.attachment_drawer_collapsed =
+            !self.reader_session.attachment_drawer_collapsed;
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_attachment_drawer_view(&mut self, cx: &mut Context<Self>) {
+        self.reader_session.attachment_drawer_list_view =
+            !self.reader_session.attachment_drawer_list_view;
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_attachment_drawer_sort(&mut self, cx: &mut Context<Self>) {
+        self.reader_session.attachment_drawer_sort_desc =
+            !self.reader_session.attachment_drawer_sort_desc;
+        cx.notify();
+    }
+
+    pub(crate) fn on_attachment_drawer_drag_move(
+        &mut self,
+        event: &DragMoveEvent<AttachmentDrawerDrag>,
+        cx: &mut Context<Self>,
+    ) {
+        let pointer_y = event.event.position.y.as_f32();
+        let bottom_y = event.bounds.bottom().as_f32();
+        // 抽屉位于底部，总高度约为 bottom_y - pointer_y；减去标题与手柄高度（~48px）得到内容区高度。
+        let body_h = (bottom_y - pointer_y - 48.0).clamp(DRAWER_MIN_HEIGHT, DRAWER_MAX_HEIGHT);
+        if !self.reader_session.attachment_drawer_collapsed
+            && (body_h - self.reader_session.attachment_drawer_height).abs() < 0.01
+        {
+            return;
+        }
+        self.reader_session.attachment_drawer_collapsed = false;
+        self.reader_session.attachment_drawer_height = body_h;
+        cx.notify();
+    }
+
+    pub(super) fn cache_attachment_thumb(&mut self, attachment_id: u32, image: Arc<Image>) {
+        const MAX_ATTACHMENT_THUMBS: usize = 128;
+        if self
+            .reader_session
+            .attachment_thumb_cache
+            .contains_key(&attachment_id)
+        {
+            if let Some(pos) = self
+                .reader_session
+                .attachment_thumb_order
+                .iter()
+                .position(|&id| id == attachment_id)
+            {
+                self.reader_session.attachment_thumb_order.remove(pos);
+            }
+            self.reader_session
+                .attachment_thumb_order
+                .push_back(attachment_id);
+            self.reader_session
+                .attachment_thumb_cache
+                .insert(attachment_id, image);
+            return;
+        }
+        while self.reader_session.attachment_thumb_cache.len() >= MAX_ATTACHMENT_THUMBS {
+            if let Some(evicted_id) = self.reader_session.attachment_thumb_order.pop_front() {
+                self.reader_session
+                    .attachment_thumb_cache
+                    .remove(&evicted_id);
+                self.reader_session
+                    .attachment_thumb_requested
+                    .remove(&evicted_id);
+            } else {
+                break;
+            }
+        }
+        self.reader_session
+            .attachment_thumb_order
+            .push_back(attachment_id);
+        self.reader_session
+            .attachment_thumb_cache
+            .insert(attachment_id, image);
+    }
+
+    pub(crate) fn ensure_attachment_thumbnail(
+        &mut self,
+        att_id: u32,
+        mime_type: &str,
+        downloaded: bool,
+    ) {
+        if self.demo_mode
+            || !downloaded
+            || attachment_drawer::image_format_for_mime(mime_type).is_none()
+            || self
+                .reader_session
+                .attachment_thumb_cache
+                .contains_key(&att_id)
+            || !self
+                .reader_session
+                .attachment_thumb_requested
+                .insert(att_id)
+        {
+            return;
+        }
+        if let Some(ref w) = self.worker {
+            w.send(MailRequest::FetchAttachmentBytes {
+                attachment_id: att_id,
+            });
+        }
+    }
+
+    pub(crate) fn ask_strip_attachment(&mut self, att_id: u32, cx: &mut Context<Self>) {
+        self.reader_session.pending_strip_attachment_id = Some(att_id);
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_strip_attachment(&mut self, cx: &mut Context<Self>) {
+        self.reader_session.pending_strip_attachment_id = None;
+        cx.notify();
+    }
+
+    pub(crate) fn confirm_strip_attachment(
+        &mut self,
+        account_id: u32,
+        message_id: u32,
+        attachment_id: u32,
+        attachment_name: String,
+        size_bytes: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.reader_session.pending_strip_attachment_id = None;
+        if self.demo_mode {
+            self.reader_session.attachment_item_errors.insert(
+                attachment_id,
+                SharedString::from("演示模式下不支持修改服务器附件"),
+            );
+            cx.notify();
+            return;
+        }
+        self.reader_session
+            .attachment_item_errors
+            .remove(&attachment_id);
+        self.reader_session
+            .stripping_attachment_ids
+            .insert(attachment_id);
+        if let Some(ref w) = self.worker {
+            w.send(MailRequest::StripAttachment {
+                account_id,
+                message_id,
+                attachment_id,
+                attachment_name,
+                size_bytes,
+            });
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn open_drawer_image_preview(
+        &mut self,
+        att_id: u32,
+        filename: String,
+        mime_type: String,
+        cx: &mut Context<Self>,
+    ) {
+        let cached = self
+            .reader_session
+            .attachment_thumb_cache
+            .get(&att_id)
+            .cloned();
+        if cached.is_none() {
+            self.ensure_attachment_thumbnail(att_id, &mime_type, true);
+        }
+        self.reader_session.drawer_image_preview = Some((att_id, filename, cached));
+        cx.notify();
+    }
+
+    pub(crate) fn close_drawer_image_preview(&mut self, cx: &mut Context<Self>) {
+        self.reader_session.drawer_image_preview = None;
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_reader_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reader_session.reader_find_open = !self.reader_session.reader_find_open;
+        if self.reader_session.reader_find_open {
+            self.reader_session
+                .reader_find_input
+                .update(cx, |s, cx| s.focus(window, cx));
+            self.refresh_reader_find_highlights(cx);
+        } else {
+            self.reader_session.reader_find_query.clear();
+            self.reader_session.reader_find_total_matches = 0;
+            self.reader_session.reader_find_active_match = 0;
+            for (_, state) in self.reader_session.reader_text_states.values() {
+                state.update(cx, |s, cx| s.clear_range_highlights(cx));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn step_reader_find(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.reader_session.reader_find_total_matches == 0 {
+            return;
+        }
+        let len = self.reader_session.reader_find_total_matches as isize;
+        self.reader_session.reader_find_active_match =
+            ((self.reader_session.reader_find_active_match as isize + delta).rem_euclid(len))
+                as usize;
+        self.refresh_reader_find_highlights(cx);
+    }
+
+    pub(crate) fn retain_current_reader_text_states(&mut self) {
+        let Some(detail) = self.selected_message.as_ref() else {
+            self.reader_session.reader_text_states.clear();
+            self.reader_session.reader_body_cache.clear();
+            return;
+        };
+        self.reader_session.reader_text_states.retain(|id, _| {
+            !self.reader_session.collapsed_thread_cards.contains(id)
+                && (*id == detail.id
+                    || detail
+                        .thread_messages
+                        .iter()
+                        .any(|message| message.id == *id))
+        });
+        self.reader_session.reader_body_cache.retain(|id, _| {
+            !self.reader_session.collapsed_thread_cards.contains(id)
+                && (*id == detail.id
+                    || detail
+                        .thread_messages
+                        .iter()
+                        .any(|message| message.id == *id))
+        });
+    }
+
+    pub(crate) fn refresh_reader_find_highlights(&mut self, cx: &mut Context<Self>) {
+        self.retain_current_reader_text_states();
+        let mut ordered_ids: Vec<u32> = self
+            .reader_session
+            .reader_text_states
+            .keys()
+            .copied()
+            .collect();
+        ordered_ids.sort_unstable();
+        let states: Vec<Entity<TextViewState>> = ordered_ids
+            .into_iter()
+            .filter_map(|id| {
+                self.reader_session
+                    .reader_text_states
+                    .get(&id)
+                    .map(|(_, state)| state.clone())
+            })
+            .collect();
+        let (total, active) = crate::ui::reader_shared::apply_find_highlights(
+            &self.reader_session.reader_find_query,
+            self.reader_session.reader_find_active_match,
+            &states,
+            cx,
+        );
+        self.reader_session.reader_find_total_matches = total;
+        self.reader_session.reader_find_active_match = active;
+        cx.notify();
+    }
+
+    pub(crate) fn ensure_reader_text_state(
+        &mut self,
+        msg_id: u32,
+        html: &str,
+        cx: &mut Context<Self>,
+    ) -> Entity<TextViewState> {
+        if let Some((cached_html, state)) = self.reader_session.reader_text_states.get(&msg_id) {
+            if cached_html == html {
+                return state.clone();
+            }
+        }
+        let state = cx.new(|cx| TextViewState::html(html, cx).selectable(true));
+        self.reader_session
+            .reader_text_states
+            .insert(msg_id, (html.to_string(), state.clone()));
+        if self.reader_session.reader_find_open
+            && !self.reader_session.reader_find_query.trim().is_empty()
+        {
+            let entity = cx.entity();
+            cx.defer(move |cx| {
+                entity.update(cx, |this, cx| this.refresh_reader_find_highlights(cx))
+            });
+        }
+        state
+    }
+
+    pub(crate) fn open_print_preview(&mut self, detail: MessageDetail, cx: &mut Context<Self>) {
+        self.reader_session.print_preview_generation += 1;
+        self.print_preview = Some(PrintPreviewState::new(detail));
+        cx.notify();
+    }
+
+    pub(crate) fn close_print_preview(&mut self, cx: &mut Context<Self>) {
+        self.reader_session.print_preview_generation += 1;
+        self.print_preview = None;
+        cx.notify();
+    }
+
+    pub(crate) fn export_print_preview_pdf(&mut self, cx: &mut Context<Self>) {
+        let Some(ref mut pp) = self.print_preview else {
+            return;
+        };
+        if pp.busy {
+            return;
+        }
+        pp.begin_export_pdf();
+        let default_name = format!(
+            "{}.pdf",
+            sanitize_filename(&pp.detail.subject)
+                .chars()
+                .take(48)
+                .collect::<String>()
+        );
+        let state = pp.clone();
+        let date_style = self.prefs.date_style.clone();
+        let clock_style = self.prefs.clock_style.clone();
+        let generation = self.reader_session.print_preview_generation;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    rfd::FileDialog::new()
+                        .add_filter("PDF 文件", &["pdf"])
+                        .set_file_name(&default_name)
+                        .save_file()
+                        .map(|dest| {
+                            print_preview::export_print_pdf(
+                                &state,
+                                &dest,
+                                &date_style,
+                                &clock_style,
+                            )
+                        })
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.reader_session.print_preview_generation != generation {
+                    return;
+                }
+                if let Some(ref mut pp) = app.print_preview {
+                    match result {
+                        Some(Ok(msg)) => pp.mark_pdf_exported(msg),
+                        Some(Err(err)) => pp.set_error(err),
+                        None => pp.clear_feedback(),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn run_system_print(&mut self, cx: &mut Context<Self>) {
+        let Some(ref mut pp) = self.print_preview else {
+            return;
+        };
+        if pp.busy {
+            return;
+        }
+        pp.begin_system_print();
+        let state = pp.clone();
+        let date_style = self.prefs.date_style.clone();
+        let clock_style = self.prefs.clock_style.clone();
+        let generation = self.reader_session.print_preview_generation;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    print_preview::launch_system_print(&state, &date_style, &clock_style)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.reader_session.print_preview_generation != generation {
+                    return;
+                }
+                if let Some(ref mut pp) = app.print_preview {
+                    match result {
+                        Ok(()) => pp.mark_system_print_opened(),
+                        Err(err) => pp.set_error(err),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 右键「在独立窗口中打开」：仅单独弹出该邮件，不改变主窗口当前选中的邮件。
+    pub(crate) fn open_message_in_window(
+        &mut self,
+        account_id: u32,
+        message_id: u32,
+        uid: u32,
+        unread: bool,
+        folder_path: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.app_locked {
+            return;
+        }
+        if let Some(&handle) = self.reader_session.popout_message_windows.get(&message_id) {
+            let app_entity = cx.entity();
+            let folder_path = folder_path.to_string();
+            cx.defer(move |cx| {
+                if app_entity.read(cx).app_locked {
+                    return;
+                }
+                if handle
+                    .update(cx, |_, window, _| window.activate_window())
+                    .is_err()
+                {
+                    app_entity.update(cx, |app, cx| {
+                        if app.app_locked {
+                            return;
+                        }
+                        app.unregister_popout_message_window(message_id, Some(handle));
+                        app.open_message_in_window(
+                            account_id,
+                            message_id,
+                            uid,
+                            unread,
+                            &folder_path,
+                            cx,
+                        );
+                    });
+                }
+            });
+            return;
+        }
+        let mark_shown = unread && self.prefs.read_mark_mode == "shown";
+        let is_collapsed_head = self.is_collapsed_thread_head(message_id);
+        if self.demo_mode {
+            if mark_shown {
+                self.mark_message_seen_now(account_id, message_id, uid, folder_path);
+            }
+            if let Some(detail) = self.demo_message_detail(message_id) {
+                self.pop_out_message_window(detail, cx);
+            }
+            cx.notify();
+            return;
+        }
+        if self.is_selected_message_ready_for_popout(message_id) {
+            if let Some(detail) = self.selected_message.clone() {
+                if mark_shown {
+                    self.mark_message_seen_now(account_id, message_id, uid, folder_path);
+                    if is_collapsed_head {
+                        self.mark_thread_same_folder_unread_seen(&detail);
+                    }
+                }
+                self.pop_out_message_window(detail, cx);
+            }
+            return;
+        }
+        self.reader_session
+            .pending_popout_message_ids
+            .insert(message_id);
+        let folder_path_owned = folder_path.to_string();
+        if self.mail_dir_switching || self.worker.is_none() {
+            return;
+        }
+        self.spawn_cached_detail_lookup(message_id, cx, move |app, res, cx| {
+            if app.app_locked {
+                app.reader_session
+                    .pending_popout_message_ids
+                    .remove(&message_id);
+                return;
+            }
+            if !app
+                .reader_session
+                .pending_popout_message_ids
+                .contains(&message_id)
+            {
+                return;
+            }
+            if let Some((detail, true)) = res {
+                app.reader_session
+                    .pending_popout_message_ids
+                    .remove(&message_id);
+                if mark_shown {
+                    app.mark_message_seen_now(account_id, message_id, uid, &folder_path_owned);
+                    if is_collapsed_head {
+                        app.mark_thread_same_folder_unread_seen(&detail);
+                    }
+                }
+                app.pop_out_message_window(detail, cx);
+                cx.notify();
+                return;
+            }
+            if mark_shown {
+                app.mark_message_seen_now(account_id, message_id, uid, &folder_path_owned);
+                if is_collapsed_head {
+                    if let Some((cached_meta, _)) = res {
+                        app.mark_thread_same_folder_unread_seen(&cached_meta);
+                    }
+                }
+            }
+            if app.reader_session.pending_body_message_id != Some(message_id) {
+                if let Some(ref w) = app.worker {
+                    w.send(MailRequest::LoadMessageBody {
+                        account_id,
+                        message_id,
+                    });
+                }
+            }
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    /// 列表行双击：在主窗口选中并弹出独立窗口；若正文尚未拉取完成，等正文返回后再弹出完整窗。
+    pub(crate) fn open_message_in_window_from_double_click(
+        &mut self,
+        account_id: u32,
+        message_id: u32,
+        uid: u32,
+        unread: bool,
+        folder_path: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.app_locked {
+            return;
+        }
+        if let Some(&handle) = self.reader_session.popout_message_windows.get(&message_id) {
+            let app_entity = cx.entity();
+            let folder_path = folder_path.to_string();
+            cx.defer(move |cx| {
+                if app_entity.read(cx).app_locked {
+                    return;
+                }
+                if handle
+                    .update(cx, |_, window, _| window.activate_window())
+                    .is_err()
+                {
+                    app_entity.update(cx, |app, cx| {
+                        if app.app_locked {
+                            return;
+                        }
+                        app.unregister_popout_message_window(message_id, Some(handle));
+                        app.open_message_in_window_from_double_click(
+                            account_id,
+                            message_id,
+                            uid,
+                            unread,
+                            &folder_path,
+                            cx,
+                        );
+                    });
+                }
+            });
+            return;
+        }
+        if self.is_selected_message_ready_for_popout(message_id) {
+            if let Some(detail) = self.selected_message.clone() {
+                self.pop_out_message_window(detail, cx);
+            }
+            return;
+        }
+        self.reader_session
+            .pending_popout_message_ids
+            .insert(message_id);
+        if self.reader_session.pending_body_message_id != Some(message_id) {
+            self.select_message(account_id, message_id, uid, unread, folder_path, cx);
+        }
+        if self.is_selected_message_ready_for_popout(message_id) {
+            self.reader_session
+                .pending_popout_message_ids
+                .remove(&message_id);
+            if let Some(detail) = self.selected_message.clone() {
+                self.pop_out_message_window(detail, cx);
+            }
+            return;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn pop_out_message_window(
+        &mut self,
+        detail: impl Into<Arc<MessageDetail>>,
+        cx: &mut Context<Self>,
+    ) {
+        let detail = detail.into();
+        if self.app_locked {
+            return;
+        }
+        if let Some(&existing) = self.reader_session.popout_message_windows.get(&detail.id) {
+            let app_entity = cx.entity();
+            let msg_id = detail.id;
+            cx.defer(move |cx| {
+                if app_entity.read(cx).app_locked {
+                    return;
+                }
+                if existing
+                    .update(cx, |_, window, _| window.activate_window())
+                    .is_err()
+                {
+                    app_entity.update(cx, |app, cx| {
+                        if app.app_locked {
+                            return;
+                        }
+                        app.unregister_popout_message_window(msg_id, Some(existing));
+                        app.pop_out_message_window(detail, cx);
+                    });
+                }
+            });
+            return;
+        }
+        let msg_id = detail.id;
+        let app_entity = cx.entity();
+        let app_weak = app_entity.downgrade();
+        let prefs = self.prefs.clone();
+        // 第 10 项：独立阅读窗的工具栏要按当前邮件的未读状态渲染「已读 / 未读」。
+        let detail_unread = self
+            .find_list_summary(detail.id)
+            .map(|m| m.unread)
+            .unwrap_or_else(|| {
+                detail
+                    .thread_messages
+                    .iter()
+                    .find(|tm| tm.id == detail.id)
+                    .map(|tm| tm.unread)
+                    .unwrap_or(false)
+            });
+        let title = if detail.subject.trim().is_empty() {
+            "邮件阅读".to_string()
+        } else {
+            detail.subject.clone()
+        };
+        let offset = popout_cascade_offset(self.reader_session.popout_message_windows.len());
+        let mut centered = Bounds::centered(None, size(px(860.0), px(720.0)), cx);
+        centered.origin.x += px(offset);
+        centered.origin.y += px(offset);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(centered)),
+            titlebar: Some(TitlebarOptions {
+                title: Some(title.clone().into()),
+                appears_transparent: true,
+                traffic_light_position: None,
+            }),
+            ..Default::default()
+        };
+        // 独立窗口首帧会读取主窗口状态，等当前更新释放主窗口实体后再打开。
+        cx.defer(move |cx| {
+            if app_entity.read(cx).app_locked {
+                return;
+            }
+            if let Some(existing) = app_entity
+                .read(cx)
+                .reader_session
+                .popout_message_windows
+                .get(&msg_id)
+                .copied()
+            {
+                if existing
+                    .update(cx, |_, window, _| window.activate_window())
+                    .is_ok()
+                {
+                    return;
+                }
+                app_entity.update(cx, |app, _| {
+                    app.unregister_popout_message_window(msg_id, Some(existing));
+                });
+            }
+            if let Ok((handle, _entity)) = gpui_kit::open_window(options, cx, move |window, cx| {
+                window.set_window_title(&title);
+                cx.new(|cx| MessageWindow::new(detail, detail_unread, app_weak, prefs, window, cx))
+            }) {
+                #[cfg(target_os = "windows")]
+                crate::apply_window_icon();
+                app_entity.update(cx, |app, cx| {
+                    if app.app_locked {
+                        cx.defer(move |cx| {
+                            let _ = handle.update(cx, |_, window, _| window.remove_window());
+                        });
+                        return;
+                    }
+                    app.reader_session
+                        .popout_message_windows
+                        .insert(msg_id, handle);
+                });
+            }
+        });
+    }
+
+    pub(crate) fn remote_images_allowed(&self, id: u32) -> bool {
+        // 审计第 8 项：计费省流时抑制「全局放行远程图片」偏好——未主动请求的
+        // 远程图片一律不加载，仅保留对单封邮件显式点「加载图片」的请求。
+        if !background_task_allowed(
+            self.prefs.metered_save_data,
+            self.network_metered(),
+            TaskSource::Background,
+        ) {
+            return self.reader_session.allowed_remote_image_ids.contains(&id);
+        }
+        self.prefs
+            .allow_message_images(self.reader_session.allowed_remote_image_ids.contains(&id))
+    }
+
+    /// WP-05：按「系统 → 链接打开方式」偏好打开邮件内链接。`system` 走
+    /// gpui 的系统 shell；指定浏览器时优先探测其安装路径并用其打开，
+    /// 未安装时回退系统默认。
+    pub(crate) fn toggle_message_bg_pick(&mut self, message_id: u32, cx: &mut Context<Self>) {
+        let next = match self
+            .reader_session
+            .message_bg_picks
+            .get(&message_id)
+            .copied()
+        {
+            None => !self.dark_mode,
+            Some(picked_dark) => !picked_dark,
+        };
+        self.reader_session
+            .message_bg_picks
+            .insert(message_id, next);
+        cx.notify();
+    }
+
+    /// 列表视图稳定键：统一视图用类别，账号文件夹用账号邮箱 + 远端完整路径
+    /// （对齐 Linux `list_view_name`：改名后路径不变的文件夹仍持有自己的排序）。
+    pub(crate) fn account_identities(&self, account_id: u32) -> Vec<String> {
+        self.accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .map(kitemail_mail_core::receipt::account_identities)
+            .unwrap_or_default()
+    }
+
+    /// 发件人仿冒警告显示模型：三处阅读器（原生卡片 / WebView 会话卡片 /
+    /// 独立阅读窗）共用。优先消费缓存的结构化 `SenderCheck`（抓取时随信头
+    /// 计算落库）；旧缓存缺头为 `None` 时从已取得的信头现场计算，缺头
+    /// 一律按「未核验」处理。`Suspicious` 级别横幅受 `show_spoof_banner`
+    /// 控制，`Fail`（可信来源的认证失败）始终提示。
+    pub(crate) fn spoof_warning(
+        &self,
+        account_id: u32,
+        sender: &str,
+        cached: Option<&kitemail_mail_core::verify::SenderCheck>,
+        auth_results: Option<&str>,
+    ) -> kitemail_mail_core::verify::SpoofWarning {
+        use kitemail_mail_core::verify;
+        let trusted = self.trusted_receiver_domains(account_id);
+        let check = cached.cloned().unwrap_or_else(|| {
+            verify::check_headers(
+                &verify::SenderHeaders::from_parts(sender, None, None, auth_results),
+                &trusted,
+            )
+        });
+        verify::spoof_warning(&check, self.prefs.show_spoof_banner)
+    }
+
+    /// 账号收件域 + 已知收件服务商域名合并出的可信接收域列表。
+    pub(super) fn trusted_receiver_domains(&self, account_id: u32) -> Vec<String> {
+        use kitemail_mail_core::verify;
+        let account_domains = self
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .map(verify::account_receiver_domains)
+            .unwrap_or_default();
+        verify::trusted_receiver_domains(&account_domains)
+    }
+
+    /// 主窗当前详情里某封邮件的回执处理状态：外层 `None` 表示这封邮件不在当前详情中。
+    ///
+    /// 独立阅读窗没有自己的 worker 通道，靠它把 worker 写回的状态同步到本地卡片。
+    pub(crate) fn receipt_answer_for(
+        &self,
+        message_id: u32,
+    ) -> Option<Option<kitemail_mail_core::receipt::ReceiptAnswer>> {
+        let detail = self.selected_message.as_ref()?;
+        if detail.id == message_id {
+            return Some(detail.receipt_answer);
+        }
+        detail
+            .thread_messages
+            .iter()
+            .find(|m| m.id == message_id)
+            .map(|m| m.receipt_answer)
+    }
+
+    /// 查验一封邮件的回执请求：卡片是否显示，以及是否需要自动发送。
+    ///
+    /// 原生阅读器卡片、WebView 会话卡片与独立阅读窗都调用这里，保证三处
+    /// 的显示与自动发送判定完全一致；`card_visible` 表示该卡片此刻真的在屏幕上
+    /// （折叠卡片、隐藏的阅读器传 `false`）。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn receipt_card(
+        &mut self,
+        account_id: u32,
+        message_id: u32,
+        request: Option<&kitemail_mail_core::receipt::ReceiptRequest>,
+        answer: Option<kitemail_mail_core::receipt::ReceiptAnswer>,
+        folder_path: &str,
+        sender: &str,
+        to: &str,
+        cc: &str,
+        card_visible: bool,
+    ) -> ReceiptCardState {
+        use kitemail_mail_core::receipt;
+        let policy = receipt::ReceiptPolicy::parse(&self.prefs.read_receipt_policy);
+        let identities = self.account_identities(account_id);
+        let (outgoing, junk) = receipt::folder_flags(folder_path);
+        let (sender_addr, _) = split_sender(sender);
+        let key_pair = (account_id, message_id);
+        let inflight = self.reader_session.receipt_inflight.contains(&key_pair);
+        let auto_attempted = self
+            .reader_session
+            .receipt_auto_attempted
+            .contains(&key_pair);
+        let facts = receipt::ReceiptFacts {
+            policy,
+            answered: answer.is_some(),
+            outgoing,
+            junk,
+            from_self: identities
+                .iter()
+                .any(|own| own.eq_ignore_ascii_case(sender_addr.trim())),
+            card_visible,
+            self_addressed: receipt::contains_identity(&format!("{to}, {cc}"), &identities),
+            keyless: request.is_some_and(|r| r.message_id.trim().is_empty()),
+        };
+        let (state, should_auto) =
+            resolve_receipt_card(inflight, auto_attempted, request, answer, facts);
+        if should_auto {
+            self.reader_session.receipt_auto_attempted.insert(key_pair);
+            self.dispatch_read_receipt(account_id, message_id);
+        }
+        state
+    }
+
+    /// 派发一次自动回执投递（策略 `always` 且四个前提齐备时），并记为在途。
+    pub(super) fn dispatch_read_receipt(&mut self, account_id: u32, message_id: u32) {
+        if !self
+            .reader_session
+            .receipt_inflight
+            .insert((account_id, message_id))
+        {
+            return;
+        }
+        if let Some(ref w) = self.worker {
+            w.send(MailRequest::AnswerReadReceipt {
+                account_id,
+                message_id,
+                send: true,
+                automatic: true,
+            });
+        } else {
+            self.reader_session
+                .receipt_inflight
+                .remove(&(account_id, message_id));
+        }
+    }
+
+    /// 回执卡片上的「发送回执 / 不发送 / 重试」点击入口。
+    pub(crate) fn answer_read_receipt(
+        &mut self,
+        account_id: u32,
+        message_id: u32,
+        send: bool,
+        automatic: bool,
+        cx: &mut Context<Self>,
+    ) {
+        // 先记为在途：卡片立刻消失，重复渲染与连点都不会重复派发。
+        if !self
+            .reader_session
+            .receipt_inflight
+            .insert((account_id, message_id))
+        {
+            return;
+        }
+        if let Some(ref w) = self.worker {
+            w.send(MailRequest::AnswerReadReceipt {
+                account_id,
+                message_id,
+                send,
+                automatic,
+            });
+        } else {
+            self.reader_session
+                .receipt_inflight
+                .remove(&(account_id, message_id));
+            // 没有 worker 时「不发送」也要就地生效，避免卡片反复出现。
+            if !send {
+                if let Some(detail) = self
+                    .selected_message
+                    .as_mut()
+                    .filter(|d| d.id == message_id)
+                {
+                    Arc::make_mut(detail).receipt_answer =
+                        Some(kitemail_mail_core::receipt::ReceiptAnswer::Refused);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// 退订横幅「退订」按钮：进入卡内二次确认（对齐原版 confirm 流程）。
+    #[allow(dead_code)]
+    pub(crate) fn request_unsubscribe(&mut self, message_id: u32, cx: &mut Context<Self>) {
+        self.reader_session.pending_unsubscribe = Some(message_id);
+        cx.notify();
+    }
+
+    /// 退订确认条「取消」。
+    #[allow(dead_code)]
+    pub(crate) fn cancel_unsubscribe(&mut self, cx: &mut Context<Self>) {
+        self.reader_session.pending_unsubscribe = None;
+        cx.notify();
+    }
+
+    /// 执行退订：one-click 句柄直接 POST（原版行为）；https 打开浏览器；
+    /// mailto 交给系统处理（gpui open_url 走系统 shell，可唤起默认邮件客户端）。
+    pub(crate) fn trigger_unsubscribe(
+        &mut self,
+        url: &str,
+        one_click: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.reader_session.pending_unsubscribe = None;
+        let Some(parsed) = crate::webview_host::parse_external_url(url.trim()) else {
+            self.push_toast(
+                "unsubscribe",
+                ToastKind::Error,
+                "该退订地址不受支持（仅支持有效的 http/https/mailto）",
+                None,
+                cx,
+            );
+            cx.notify();
+            return;
+        };
+        let clean_url = parsed.as_str();
+        if one_click && parsed.scheme() == "https" {
+            if self.demo_mode {
+                self.push_toast(
+                    "unsubscribe",
+                    ToastKind::Info,
+                    "演示模式：已模拟发送一键退订请求（不访问网络）",
+                    None,
+                    cx,
+                );
+                cx.notify();
+                return;
+            }
+            if self.worker.is_some() {
+                self.push_toast(
+                    "unsubscribe",
+                    ToastKind::Info,
+                    "正在发送一键退订请求...",
+                    None,
+                    cx,
+                );
+                if let Some(ref w) = self.worker {
+                    w.send(MailRequest::UnsubscribeOneClick {
+                        url: clean_url.to_string(),
+                    });
+                }
+            }
+        } else if matches!(parsed.scheme(), "http" | "https") {
+            self.push_toast(
+                "unsubscribe",
+                ToastKind::Info,
+                "已在浏览器打开退订页面",
+                None,
+                cx,
+            );
+            self.open_link(clean_url, cx);
+        } else if parsed.scheme() == "mailto" {
+            // gpui open_url 经系统 shell 打开，mailto 唤起默认邮件客户端。
+            self.push_toast(
+                "unsubscribe",
+                ToastKind::Info,
+                "已调用系统邮件客户端发送退订邮件",
+                None,
+                cx,
+            );
+            cx.open_url(clean_url);
+        }
+        cx.notify();
+    }
+
+    /// 确认退订（保留兼容）。
+    #[allow(dead_code)]
+    pub(crate) fn confirm_unsubscribe(&mut self, _message_id: u32, cx: &mut Context<Self>) {
+        if let Some((url, one_click)) = self.selected_message.as_ref().and_then(|d| {
+            d.unsubscribe_url
+                .clone()
+                .map(|u| (u, d.unsubscribe_one_click))
+        }) {
+            self.trigger_unsubscribe(&url, one_click, cx);
+        }
+    }
+
+    /// F-1：会话内步进下一张 (`delta = 1`) / 上一张 (`delta = -1`) 卡片（单键 w / b）。
+    ///
+    /// 复用现有选择路径：把选中锚点切到目标卡片并加载其正文——`set_selected_message`
+    /// 的同会话分支会自动展开目标折叠卡片，阅读器的 is_current 高亮随锚点移动。
+    /// 不做程序化滚动：阅读器滚动容器没有逐卡片锚点（如需可后续加 ScrollHandle）。
+    /// 单卡 / 空会话时无邻卡，no-op。
+    pub(super) fn step_thread_card(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(detail) = self.selected_message.clone() else {
+            return;
+        };
+        let cards = &detail.thread_messages;
+        let current_idx = cards.iter().position(|tm| tm.id == detail.id);
+        let Some(next_idx) = next_adjacent_index(current_idx, cards.len(), delta) else {
+            return;
+        };
+        let card = &cards[next_idx];
+        // 卡片未读态优先取当前列表行；不在列表中则不触发已读标记（传 false）。
+        let unread = self
+            .current_page
+            .items
+            .iter()
+            .find(|m| m.id == card.id)
+            .map(|m| m.unread)
+            .unwrap_or(false);
+        let uid = if card.uid > 0 { card.uid } else { detail.uid };
+        let folder_path = if card.folder_path.is_empty() {
+            detail.folder_path.clone()
+        } else {
+            card.folder_path.clone()
+        };
+        self.select_message(detail.account_id, card.id, uid, unread, &folder_path, cx);
+    }
+
+    // ---- 右栏渲染（阅读态 / 写信 / 账号管理 / 欢迎页由 ui:: 渲染）----
+
+    /// L-2/L-6：Mail 内容区组装——专注模式与阅读器位置（Right / Below / Hidden）路由。
+    ///
+    /// - 专注模式：左栏与列表整体隐藏，右栏（阅读器 / 写信 / 欢迎页）占满。
+    /// - Right：侧栏 | 列表（持久化宽度）| 右栏（左缘拖拽把手）。
+    /// - Below：侧栏 | 垂直分割列（列表上，持久化高度；阅读器下占满，上缘把手）。
+    /// - Hidden：侧栏 | 列表占满（无右栏、无右栏把手）。
+    /// - 欢迎页（无账号）：侧栏 | 列表 | 欢迎页（只有侧栏把手）。
+    pub(crate) fn reader_webview_bottom_clearance_px(&self) -> f32 {
+        if self.uses_reserved_feedback_strip() {
+            return toast::feedback_strip_height(self.prefs.ui_text_scale_percent);
+        }
+        let has_send = self.active_send_toast_model().is_some();
+        let visible = self.toast_hub.toasts.visible();
+        let details: Vec<bool> = visible.iter().map(|t| t.detail.is_some()).collect();
+        compute_overlay_webview_clearance(
+            self.prefs.ui_text_scale_percent,
+            !self.prefs.status_bar_top && !self.toast_hub.status_line.is_empty(),
+            has_send,
+            &details,
+        )
+    }
+
+    pub(super) fn render_mail_body(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        sidebar_el: Option<gpui_kit::AnyElement>,
+    ) -> gpui_kit::AnyElement {
+        // 审计第 9 项：专注模式的两处整栏隐藏与其余细项都读同一份有效状态。
+        let eff = self.effective_state();
+        if eff.sidebar.focused {
+            let show_list = eff.list.visible;
+            let list_el = show_list.then(|| message_list::render(self, window, cx));
+            // 整栏与整个列表都隐藏时，侧栏主菜单一并消失：在非正文顶栏提供
+            // 「退出专注」入口，避免放在正文区被 WebView2 子窗口遮挡。
+            let both_hidden = !eff.sidebar.visible && !show_list;
+            if both_hidden {
+                let p = theme::current(cx);
+                return h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(
+                                h_flex()
+                                    .h(px(32.0))
+                                    .flex_shrink_0()
+                                    .px_3()
+                                    .gap_2()
+                                    .items_center()
+                                    .bg(p.sidebar)
+                                    .border_b_1()
+                                    .border_color(p.border)
+                                    .child(
+                                        div().text_xs().text_color(p.text_muted).child("专注模式"),
+                                    )
+                                    .child(window_controls::drag_spacer())
+                                    .child(
+                                        Button::new("focus-exit-floating")
+                                            .outline()
+                                            .compact()
+                                            .icon(IconName::X)
+                                            .label("退出专注")
+                                            .tooltip("退出专注模式（Ctrl+Shift+F）")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toggle_focus_mode(cx);
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .child(self.render_right_pane(window, cx)),
+                            ),
+                    )
+                    .into_any_element();
+            }
+            return h_flex()
+                .flex_1()
+                .min_h_0()
+                .relative()
+                .children(sidebar_el)
+                .when_some(list_el, |el, list| {
+                    el.child(
+                        div()
+                            .w(px(self.list_session.list_width))
+                            .h_full()
+                            .flex_shrink_0()
+                            .child(list),
+                    )
+                })
+                .child(self.render_right_pane(window, cx))
+                .into_any_element();
+        }
+
+        let list_el = message_list::render(self, window, cx);
+
+        match self.right_mode {
+            RightPaneMode::Welcome => h_flex()
+                .flex_1()
+                .min_h_0()
+                .children(sidebar_el)
+                .child(
+                    div()
+                        .w(px(self.list_session.list_width))
+                        .h_full()
+                        .flex_shrink_0()
+                        .child(list_el),
+                )
+                .child(self.render_right_pane(window, cx))
+                .into_any_element(),
+            RightPaneMode::Compose | RightPaneMode::Reader => match self.reader_position {
+                ReaderPosition::Right => h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .children(sidebar_el)
+                    .child(
+                        div()
+                            .w(px(self.list_session.list_width))
+                            .h_full()
+                            .flex_shrink_0()
+                            .child(list_el),
+                    )
+                    .child(self.render_mail_pane(window, cx))
+                    .into_any_element(),
+                ReaderPosition::Below => h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .children(sidebar_el)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(self.list_session.list_below_height))
+                                    .min_h(px(BELOW_LIST_MIN_HEIGHT))
+                                    .flex_shrink_0()
+                                    .child(list_el),
+                            )
+                            .child(self.render_mail_pane_below(window, cx)),
+                    )
+                    .into_any_element(),
+                ReaderPosition::Hidden => h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .children(sidebar_el)
+                    .child(div().flex_1().min_w_0().h_full().child(list_el))
+                    .into_any_element(),
+            },
+        }
+    }
+
+    /// 右栏容器（阅读器 / 写信）：内容 + 左缘拖拽把手（列表与右栏之间，L-2）。
+    pub(super) fn render_mail_pane(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let inner = self.render_right_pane(window, cx);
+        div()
+            .relative()
+            .flex_1()
+            .min_w(px(READER_MIN_WIDTH))
+            .h_full()
+            .child(inner)
+            .child(
+                resize_handle::<ListDrag, ListDrag>("mail-pane-handle", Axis::Horizontal)
+                    .inside(HandleEdge::Leading)
+                    .on_drag(ListDrag, |_, _, _, cx| cx.new(|_| ListDrag)),
+            )
+            .into_any_element()
+    }
+
+    /// 右栏容器（阅读器在下方）：内容 + 上缘拖拽把手（列表与阅读器之间，L-6）。
+    pub(super) fn render_mail_pane_below(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let inner = self.render_right_pane(window, cx);
+        div()
+            .relative()
+            .flex_1()
+            .w_full()
+            .min_h(px(BELOW_PANE_MIN_HEIGHT))
+            .child(inner)
+            .child(
+                resize_handle::<BelowDrag, BelowDrag>("mail-below-handle", Axis::Vertical)
+                    .inside(HandleEdge::Leading)
+                    .on_drag(BelowDrag, |_, _, _, cx| cx.new(|_| BelowDrag)),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn render_right_pane(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        match self.right_mode {
+            RightPaneMode::Compose => {
+                // WP-10-4：写信已弹出为独立窗口时，主窗口回到阅读器。
+                if self.compose_detached {
+                    return reader::render(self, window, cx);
+                }
+                // WP-10-4：内联上下分屏——写信面板贴顶（默认落点就在手边），
+                // 原邮件留在下半部分可随时对照滚动，中间是 `.split-grab-pill` 拖拽手柄。
+                if self.compose_session.compose_split && self.selected_message.is_some() {
+                    let p = theme::current(cx);
+                    // 窗口控制按钮画在上半部分写信面板的顶栏里。
+                    let compose_el = self.render_compose_pane(window, cx, true, false);
+                    let reader_el = reader::render_with_pane_top(self, window, cx, false);
+                    return v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .bg(p.canvas)
+                        .child(
+                            div()
+                                .relative()
+                                .h(px(self.compose_session.compose_split_height))
+                                .min_h(px(COMPOSE_SPLIT_MIN_HEIGHT))
+                                .flex_shrink_0()
+                                .child(compose_el)
+                                .child(
+                                    resize_handle::<ComposeSplitDrag, ComposeSplitDrag>(
+                                        "compose-split-handle",
+                                        Axis::Vertical,
+                                    )
+                                    .inside(HandleEdge::Trailing)
+                                    .on_drag(ComposeSplitDrag, |_, _, _, cx| {
+                                        cx.new(|_| ComposeSplitDrag)
+                                    }),
+                                ),
+                        )
+                        .child(div().flex_1().min_h_0().child(reader_el))
+                        .on_drag_move(cx.listener(
+                            |this, event: &DragMoveEvent<ComposeSplitDrag>, _, cx| {
+                                this.on_compose_split_drag_move(event, cx);
+                            },
+                        ))
+                        .into_any_element();
+                }
+                let pane_top = self.pane_at_window_top();
+                self.render_compose_pane(window, cx, pane_top, false)
+            }
+            RightPaneMode::Welcome => welcome::render(self, window, cx),
+            RightPaneMode::Reader => reader::render(self, window, cx),
+        }
+    }
+}
+
+pub(crate) fn build_thread_card_detail(
+    detail: &MessageDetail,
+    tm: &kitemail_mail_core::ThreadMessage,
+) -> MessageDetail {
+    let is_anchor = tm.id == detail.id;
+    let card_subject = if tm.subject.trim().is_empty() {
+        detail.subject.clone()
+    } else {
+        tm.subject.clone()
+    };
+    MessageDetail {
+        id: tm.id,
+        account_id: detail.account_id,
+        folder_id: detail.folder_id,
+        folder_path: if tm.folder_path.is_empty() {
+            detail.folder_path.clone()
+        } else {
+            tm.folder_path.clone()
+        },
+        uid: if tm.uid > 0 { tm.uid } else { detail.uid },
+        rfc_message_id: tm.rfc_message_id.clone(),
+        sender: tm.sender.clone(),
+        recipients: tm.recipients.clone(),
+        cc: tm.cc.clone(),
+        subject: card_subject,
+        date_display: tm.date_display.clone(),
+        date_ts: tm.date_ts,
+        body_text: tm.body_text.clone(),
+        body_html: tm.body_html.clone(),
+        flagged: tm.flagged,
+        attachments: tm.attachments.clone(),
+        thread_messages: Vec::new(),
+        unsubscribe_url: if is_anchor {
+            detail.unsubscribe_url.clone()
+        } else {
+            None
+        },
+        unsubscribe_one_click: is_anchor && detail.unsubscribe_one_click,
+        auth_results: if is_anchor {
+            detail.auth_results.clone()
+        } else {
+            None
+        },
+        sender_check: if is_anchor {
+            detail.sender_check.clone()
+        } else {
+            None
+        },
+        pgp_status: if is_anchor {
+            detail.pgp_status.clone()
+        } else {
+            None
+        },
+        receipt: tm.receipt.clone(),
+        receipt_answer: tm.receipt_answer,
+    }
+}
+
+/// 收集当前会话处于折叠态且排好序的卡片 ID 列表（供与单 WebView2 DOM 增量同步）。
+pub(crate) fn sorted_thread_collapsed_ids(
+    detail: &MessageDetail,
+    collapsed: &HashSet<u32>,
+) -> Vec<u32> {
+    let mut ids: Vec<u32> = detail
+        .thread_messages
+        .iter()
+        .map(|m| m.id)
+        .filter(|id| collapsed.contains(id))
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// 计算多封会话打开时默认折叠的卡片 ID 集合：
+/// - `"never"`: 全部展开；
+/// - `"read"`: 折叠已读非当前、非最新的历史邮件；
+/// - `"all_but_newest"`: 折叠除最新一封与当前选中封之外的全部邮件。
+pub(super) fn compute_default_collapsed_cards(
+    detail: &MessageDetail,
+    thread_newest_first: bool,
+    fold_mode: &str,
+) -> HashSet<u32> {
+    if fold_mode == "never" || detail.thread_messages.len() < 2 {
+        return HashSet::new();
+    }
+    let newest_id = if thread_newest_first {
+        detail.thread_messages.first().map(|m| m.id)
+    } else {
+        detail.thread_messages.last().map(|m| m.id)
+    };
+    detail
+        .thread_messages
+        .iter()
+        .filter(|m| {
+            let keep_open = m.id == detail.id || Some(m.id) == newest_id;
+            if keep_open {
+                return false;
+            }
+            if fold_mode == "read" {
+                !m.unread
+            } else {
+                true
+            }
+        })
+        .map(|m| m.id)
+        .collect()
+}
