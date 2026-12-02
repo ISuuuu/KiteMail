@@ -495,3 +495,119 @@ pub(crate) fn theme_gallery(
         )
         .into_any_element()
 }
+
+pub(crate) fn lookup_label<'a, T: PartialEq>(
+    options: &[(&'a str, T)],
+    current: &T,
+    fallback: &'a str,
+) -> &'a str {
+    options
+        .iter()
+        .find(|(_, v)| v == current)
+        .map(|(l, _)| *l)
+        .unwrap_or(fallback)
+}
+
+pub(crate) fn is_hit(win: &SettingsWindow, row_id: &str) -> bool {
+    win.highlighted_row_id == Some(row_id)
+}
+
+/// WP-05：布尔偏好开关行的通用构造（读取当前值 + 写回偏好并落盘）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prefs_switch_row(
+    app_entity: &Entity<HylkiApp>,
+    switch_id: &'static str,
+    label: impl Into<SharedString>,
+    description: Option<&str>,
+    value: bool,
+    disabled: bool,
+    highlighted: bool,
+    set: impl Fn(&mut kitemail_mail_core::config::AppPreferences, bool) + 'static,
+    p: &HylkiPalette,
+) -> AnyElement {
+    let app = app_entity.clone();
+    setting_row(
+        SharedString::from(format!("{switch_id}-row")),
+        label,
+        description,
+        bool_switch(switch_id, value, disabled, move |val, _, cx| {
+            app.update(cx, |app, cx| {
+                app.mutate_preferences(cx, |p| set(p, val));
+            });
+        }),
+        disabled,
+        highlighted,
+        p,
+    )
+}
+
+pub(crate) fn feedback_banner(
+    fb: Option<&(bool, SharedString)>,
+    p: &HylkiPalette,
+) -> Option<AnyElement> {
+    let (ok, msg) = fb?;
+    Some(
+        div()
+            .w_full()
+            .max_w(px(CARDS_WIDE_MAX_WIDTH))
+            .px_3()
+            .py_2()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(if *ok {
+                p.accent.opacity(0.45)
+            } else {
+                p.danger.opacity(0.45)
+            })
+            .bg(if *ok {
+                p.accent_soft()
+            } else {
+                p.danger.opacity(0.10)
+            })
+            .text_xs()
+            .text_color(if *ok { p.accent } else { p.danger })
+            .child(msg.clone())
+            .into_any_element(),
+    )
+}
+
+pub(crate) fn empty_row(text: &str, p: &HylkiPalette) -> AnyElement {
+    div()
+        .w_full()
+        .px_4()
+        .py_3()
+        .text_xs()
+        .text_color(p.text_muted)
+        .child(SharedString::from(text.to_string()))
+        .into_any_element()
+}
+
+pub(crate) fn pref_switch(
+    id: &'static str,
+    checked: bool,
+    disabled: bool,
+    app_entity: Entity<HylkiApp>,
+    mutate: impl Fn(&mut kitemail_mail_core::config::AppPreferences, bool) + 'static,
+) -> AnyElement {
+    bool_switch(id, checked, disabled, move |val, _, cx| {
+        app_entity.update(cx, |app, cx| {
+            app.mutate_preferences(cx, |p| mutate(p, val));
+        });
+    })
+}
+
+/// MCP 专用开关：走 `mutate_preferences` 统一入口，使能力 / 启用 / 路径变更
+/// 立即同步到本地命名管道服务（审计第 21 项）。
+pub(crate) fn mcp_pref_switch(
+    id: &'static str,
+    checked: bool,
+    disabled: bool,
+    app_entity: Entity<HylkiApp>,
+    mutate: impl Fn(&mut kitemail_mail_core::config::AppPreferences, bool) + 'static,
+) -> AnyElement {
+    bool_switch(id, checked, disabled, move |val, _, cx| {
+        app_entity.update(cx, |app, cx| {
+            app.mutate_preferences(cx, |p| mutate(p, val));
+        });
+    })
+}

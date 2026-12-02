@@ -21,6 +21,7 @@ pub(crate) mod message_window;
 pub(crate) mod preferences;
 pub(crate) mod print_preview;
 pub(crate) mod reader;
+pub(crate) mod reader_shared;
 pub(crate) mod reader_toolbar;
 pub(crate) mod sidebar;
 pub(crate) mod toast;

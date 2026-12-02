@@ -7,6 +7,8 @@
 //!   「外观」分组（72px 实时预览 + 10 色板 + 首字母/Emoji/自定义图片）、
 //!   「签名」分组与「同步」分组（逐账号推送覆盖与手动同步）。
 
+use std::rc::Rc;
+
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
@@ -17,7 +19,7 @@ use gpui_kit::component::text::TextView;
 use gpui_kit::component::{h_flex, v_flex, Disableable, Icon, Selectable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, img, px, rgb, white, AnyElement, AppContext, Context, Entity, FontWeight, Hsla,
+    div, img, px, rgb, white, AnyElement, App, AppContext, Context, Entity, FontWeight, Hsla,
     InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement, Render, SharedString,
     StatefulInteractiveElement, Styled, StyledImage, Window,
 };
@@ -34,7 +36,6 @@ use crate::ui::avatar::{self, ACCOUNT_ACCENT_COLORS};
 use crate::ui::preferences::widgets::{
     combo_button, combo_button_dynamic, setting_group, CARD_MAX_WIDTH,
 };
-use crate::ui::preferences::SettingsWindow;
 use crate::ui::toast::ToastKind;
 
 /// 常用快捷 Emoji 预设列表。
@@ -644,7 +645,53 @@ fn normalize_signatures(signatures: &mut [NamedSignature]) {
     }
 }
 
-impl SettingsWindow {
+pub(crate) type NewAccountCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+pub(crate) type EditAccountCallback = Rc<dyn Fn(u32, &mut Window, &mut App)>;
+
+/// 独立账号管理与编辑状态容器（与 `SettingsWindow` 解耦，按需懒加载）。
+pub(crate) struct AccountsPanel {
+    pub(crate) app: Entity<HylkiApp>,
+    pub(crate) form: AccountFormState,
+    pub(crate) editor_open: bool,
+    pub(crate) confirm_remove_in_editor: bool,
+    pub(crate) file_dialog_open: bool,
+    pub(crate) highlighted: bool,
+    on_new: NewAccountCallback,
+    on_edit: EditAccountCallback,
+}
+
+impl AccountsPanel {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        app: Entity<HylkiApp>,
+        edit_account: Option<&AccountConfig>,
+        preset_idx: Option<usize>,
+        editor_open: bool,
+        on_new: NewAccountCallback,
+        on_edit: EditAccountCallback,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut form = AccountFormState::new(edit_account, window, cx);
+        if let Some(idx) = preset_idx {
+            form.apply_provider_for_new(idx, window, cx);
+        }
+        Self {
+            app,
+            form,
+            editor_open,
+            confirm_remove_in_editor: false,
+            file_dialog_open: false,
+            highlighted: false,
+            on_new,
+            on_edit,
+        }
+    }
+
+    pub(crate) fn is_dirty(&self, cx: &App) -> bool {
+        self.editor_open && self.form.is_dirty(cx)
+    }
+
     /// 「导入 HTML…」：选一个 HTML / 文本文件，清洗后放进当前签名。
     /// 本地图片按文件所在目录内联（对齐原版 Import File…）。
     pub(crate) fn import_signature_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -652,7 +699,7 @@ impl SettingsWindow {
             return;
         }
         self.file_dialog_open = true;
-        let generation = self.account_form.session_generation;
+        let generation = self.form.session_generation;
         cx.spawn_in(window, async move |this, cx| {
             let outcome = cx
                 .background_executor()
@@ -676,9 +723,7 @@ impl SettingsWindow {
             let _ = cx.update(|window, cx| {
                 this.update(cx, |this, cx| {
                     this.file_dialog_open = false;
-                    if !this.account_editor_open
-                        || this.account_form.session_generation != generation
-                    {
+                    if !this.editor_open || this.form.session_generation != generation {
                         return;
                     }
                     match read {
@@ -712,13 +757,13 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let idx = self.account_form.active_sig_idx;
-        if let Some(sig) = self.account_form.signatures.get_mut(idx) {
+        let idx = self.form.active_sig_idx;
+        if let Some(sig) = self.form.signatures.get_mut(idx) {
             sig.is_html = is_html;
             sig.body = body.clone();
         }
-        self.account_form.sig_preview &= is_html;
-        self.account_form
+        self.form.sig_preview &= is_html;
+        self.form
             .signature
             .update(cx, |state, cx| state.set_value(body, window, cx));
         cx.notify();
@@ -729,7 +774,7 @@ impl AccountFormState {
     pub(crate) fn new(
         initial: Option<&AccountConfig>,
         window: &mut Window,
-        cx: &mut Context<SettingsWindow>,
+        cx: &mut Context<AccountsPanel>,
     ) -> Self {
         let cfg = initial.cloned().unwrap_or_default();
         let editing_account_id = initial.map(|c| c.id);
@@ -846,9 +891,9 @@ impl AccountFormState {
             |this, input, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::Change) {
                     let email_val = input.read(cx).value().to_string();
-                    this.account_form.validation_error = None;
-                    if this.account_form.label_synced {
-                        this.account_form
+                    this.form.validation_error = None;
+                    if this.form.label_synced {
+                        this.form
                             .label
                             .update(cx, |s, cx| s.set_value(email_val, window, cx));
                     }
@@ -861,9 +906,9 @@ impl AccountFormState {
         cx.subscribe_in(&label, window, |this, input, event: &InputEvent, _, cx| {
             if matches!(event, InputEvent::Change) {
                 let label_val = input.read(cx).value().trim().to_string();
-                let email_val = this.account_form.email.read(cx).value().trim().to_string();
-                this.account_form.label_synced = label_val.is_empty() || label_val == email_val;
-                this.account_form.validation_error = None;
+                let email_val = this.form.email.read(cx).value().trim().to_string();
+                this.form.label_synced = label_val.is_empty() || label_val == email_val;
+                this.form.validation_error = None;
                 cx.notify();
             }
         })
@@ -875,7 +920,7 @@ impl AccountFormState {
             |this, input, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     let raw = input.read(cx).value().trim().to_string();
-                    this.account_form.emoji = if raw.is_empty() {
+                    this.form.emoji = if raw.is_empty() {
                         None
                     } else {
                         Some(raw.chars().take(4).collect())
@@ -896,7 +941,7 @@ impl AccountFormState {
         ] {
             cx.subscribe(watched, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
-                    this.account_form.validation_error = None;
+                    this.form.validation_error = None;
                     cx.notify();
                 }
             })
@@ -978,7 +1023,7 @@ impl AccountFormState {
         &mut self,
         cfg: Option<&AccountConfig>,
         window: &mut Window,
-        cx: &mut Context<SettingsWindow>,
+        cx: &mut App,
     ) {
         self.session_generation = self.session_generation.wrapping_add(1);
         let c = cfg.cloned().unwrap_or_default();
@@ -1083,7 +1128,7 @@ impl AccountFormState {
         &mut self,
         provider_idx: usize,
         window: &mut Window,
-        cx: &mut Context<SettingsWindow>,
+        cx: &mut App,
     ) {
         self.load_account(None, window, cx);
         self.select_provider(provider_idx, window, cx);
@@ -1095,7 +1140,7 @@ impl AccountFormState {
         &mut self,
         provider_idx: usize,
         window: &mut Window,
-        cx: &mut Context<SettingsWindow>,
+        cx: &mut App,
     ) {
         let Some(provider) = ACCOUNT_PROVIDERS.get(provider_idx) else {
             return;
@@ -1119,7 +1164,7 @@ impl AccountFormState {
     }
 
     /// 将当前激活签名的名称与正文从输入框写回 `self.signatures` 列表。
-    pub(crate) fn sync_active_signature_from_inputs(&mut self, cx: &Context<SettingsWindow>) {
+    pub(crate) fn sync_active_signature_from_inputs(&mut self, cx: &App) {
         if let Some(sig) = self.signatures.get_mut(self.active_sig_idx) {
             let name = self.sig_name_input.read(cx).value().trim().to_string();
             sig.name = if name.is_empty() {
@@ -1132,12 +1177,7 @@ impl AccountFormState {
     }
 
     /// 切换到指定索引的命名签名。
-    pub(crate) fn select_signature(
-        &mut self,
-        idx: usize,
-        window: &mut Window,
-        cx: &mut Context<SettingsWindow>,
-    ) {
+    pub(crate) fn select_signature(&mut self, idx: usize, window: &mut Window, cx: &mut App) {
         if idx >= self.signatures.len() {
             return;
         }
@@ -1151,7 +1191,7 @@ impl AccountFormState {
             .update(cx, |s, cx| s.set_value(sig.body, window, cx));
     }
 
-    fn fingerprint(&self, cx: &Context<SettingsWindow>) -> String {
+    fn fingerprint(&self, cx: &App) -> String {
         format!(
             "{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}|{}|{:?}|{:?}|{}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{:?}",
             self.editing_account_id,
@@ -1198,11 +1238,11 @@ impl AccountFormState {
         )
     }
 
-    pub(crate) fn snapshot_clean(&mut self, cx: &Context<SettingsWindow>) {
+    pub(crate) fn snapshot_clean(&mut self, cx: &App) {
         self.initial_fingerprint = self.fingerprint(cx);
     }
 
-    pub(crate) fn is_dirty(&self, cx: &Context<SettingsWindow>) -> bool {
+    pub(crate) fn is_dirty(&self, cx: &App) -> bool {
         self.fingerprint(cx) != self.initial_fingerprint
     }
 
@@ -1213,7 +1253,7 @@ impl AccountFormState {
     }
 
     /// 保存前字段校验；错误文案与 Linux 表单提示保持一致。
-    pub(crate) fn validate_before_save(&self, cx: &Context<SettingsWindow>) -> Result<(), String> {
+    pub(crate) fn validate_before_save(&self, cx: &App) -> Result<(), String> {
         let provider = self.current_provider();
         if provider.kind == ProviderKind::Microsoft && self.editing_account_id.is_none() {
             return Err("请先点击「使用 Microsoft 账号登录」在浏览器中完成授权".to_string());
@@ -1250,7 +1290,7 @@ impl AccountFormState {
     pub(crate) fn collect(
         &self,
         existing_accounts: &[AccountConfig],
-        cx: &Context<SettingsWindow>,
+        cx: &App,
     ) -> (AccountConfig, String, Option<String>) {
         let email = self.email.read(cx).value().trim().to_string();
         let raw_label = self.label.read(cx).value().trim().to_string();
@@ -1439,10 +1479,12 @@ impl AccountFormState {
 
 /// 第一层：邮箱账号列表页（单张 `boxed-list` 卡片 + 拖拽排序 + 启用开关 + 添加按钮）。
 pub(crate) fn render_list_page(
-    win: &SettingsWindow,
+    highlighted: bool,
     app_entity: Entity<HylkiApp>,
+    on_new: NewAccountCallback,
+    on_edit: EditAccountCallback,
     p: &HylkiPalette,
-    cx: &mut Context<SettingsWindow>,
+    cx: &mut Context<AccountsPanel>,
 ) -> AnyElement {
     let (accounts_list, demo_mode, cfg_feedback) = {
         let app = app_entity.read(cx);
@@ -1452,7 +1494,6 @@ pub(crate) fn render_list_page(
             app.cfg_feedback.clone(),
         )
     };
-    let highlighted = win.highlighted_row_id == Some("accounts-manage");
     let data_dir = config::data_dir();
     let accent = p.accent;
     let border = p.border;
@@ -1502,6 +1543,7 @@ pub(crate) fn render_list_page(
                         .child("支持 Microsoft 365 / Outlook OAuth2 及主流 IMAP / SMTP 服务商"),
                 )
                 .when(!demo_mode, |el| {
+                    let on_new_empty = on_new.clone();
                     el.child(
                         div().pt_1().child(
                             Button::new("acct-empty-add")
@@ -1509,9 +1551,9 @@ pub(crate) fn render_list_page(
                                 .compact()
                                 .icon(IconName::Plus)
                                 .label("添加账号…")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_new_account_editor(window, cx);
-                                })),
+                                .on_click(move |_, window, cx| {
+                                    on_new_empty(window, cx);
+                                }),
                         ),
                     )
                 }),
@@ -1547,6 +1589,7 @@ pub(crate) fn render_list_page(
                 label: SharedString::from(display_label.clone()),
             };
 
+            let on_edit_row = on_edit.clone();
             let mut row = h_flex()
                 .id(("acct-row", acc_id))
                 .w_full()
@@ -1557,10 +1600,10 @@ pub(crate) fn render_list_page(
                 .items_center()
                 .cursor_pointer()
                 .hover(move |s| s.bg(surface.opacity(0.65)))
-                .on_click(cx.listener(move |this, _, window, cx| {
+                .on_click(move |_, window, cx| {
                     // 任务二：列表行跳转编辑同样接入未保存确认（保存 / 放弃 / 继续编辑）。
-                    this.request_edit_account_editor(acc_id, window, cx);
-                }));
+                    on_edit_row(acc_id, window, cx);
+                });
 
             if !demo_mode {
                 row = row
@@ -1714,15 +1757,16 @@ pub(crate) fn render_list_page(
                                 ),
                         )
                         .when(!demo_mode, |el| {
+                            let on_new_hdr = on_new.clone();
                             el.child(
                                 Button::new("acct-header-add")
                                     .primary()
                                     .compact()
                                     .icon(IconName::Plus)
                                     .label("添加账号…")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_new_account_editor(window, cx);
-                                    })),
+                                    .on_click(move |_, window, cx| {
+                                        on_new_hdr(window, cx);
+                                    }),
                             )
                         }),
                 )
@@ -1800,14 +1844,14 @@ fn form_entry_row(label: &str, control: AnyElement, muted_fg: Hsla) -> AnyElemen
         .into_any_element()
 }
 
-/// 第二层：账号添加 / 编辑页（顶栏由 `SettingsWindow` 提供返回 / 移除 / 保存）。
+/// 第二层：账号添加 / 编辑页（顶栏由外层设置窗口提供返回 / 移除 / 保存）。
 pub(crate) fn render_editor_page(
-    win: &SettingsWindow,
+    panel: &AccountsPanel,
     app_entity: Entity<HylkiApp>,
     p: &HylkiPalette,
-    cx: &mut Context<SettingsWindow>,
+    cx: &mut Context<AccountsPanel>,
 ) -> AnyElement {
-    let form = &win.account_form;
+    let form = &panel.form;
     let provider = form.current_provider();
     let is_microsoft = provider.kind == ProviderKind::Microsoft;
     let editing_id = form.editing_account_id;
@@ -1857,13 +1901,13 @@ pub(crate) fn render_editor_page(
         .label(provider.label)
         .icon(IconName::ChevronDown)
         .dropdown_menu(move |mut menu, _, cx| {
-            let cur = win_entity.read(cx).account_form.provider_idx;
+            let cur = win_entity.read(cx).form.provider_idx;
             for (idx, item) in ACCOUNT_PROVIDERS.iter().enumerate() {
                 let win_for_item = win_entity.clone();
                 menu = menu.item(PopupMenuItem::new(item.label).checked(idx == cur).on_click(
                     move |_, window, cx| {
-                        let _ = win_for_item.update(cx, |win, cx| {
-                            win.account_form.select_provider(idx, window, cx);
+                        win_for_item.update(cx, |win, cx| {
+                            win.form.select_provider(idx, window, cx);
                             cx.notify();
                         });
                     },
@@ -1996,8 +2040,7 @@ pub(crate) fn render_editor_page(
                         .cursor_pointer()
                         .hover(move |s| s.bg(surface.opacity(0.55)))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.account_form.ms_advanced_expanded =
-                                !this.account_form.ms_advanced_expanded;
+                            this.form.ms_advanced_expanded = !this.form.ms_advanced_expanded;
                             cx.notify();
                         }))
                         .child(
@@ -2060,8 +2103,8 @@ pub(crate) fn render_editor_page(
                     form.imap_tls,
                     demo_mode,
                     move |tls, _, cx| {
-                        let _ = win_for_imap_sec.update(cx, |win, cx| {
-                            win.account_form.imap_tls = tls;
+                        win_for_imap_sec.update(cx, |win, cx| {
+                            win.form.imap_tls = tls;
                             cx.notify();
                         });
                     },
@@ -2105,8 +2148,8 @@ pub(crate) fn render_editor_page(
                     form.smtp_tls,
                     demo_mode,
                     move |tls, _, cx| {
-                        let _ = win_for_smtp_sec.update(cx, |win, cx| {
-                            win.account_form.smtp_tls = tls;
+                        win_for_smtp_sec.update(cx, |win, cx| {
+                            win.form.smtp_tls = tls;
                             cx.notify();
                         });
                     },
@@ -2134,7 +2177,7 @@ pub(crate) fn render_editor_page(
                     Switch::new("acct-smtp-separate")
                         .checked(form.smtp_separate)
                         .on_click(cx.listener(|this, next: &bool, _, cx| {
-                            this.account_form.smtp_separate = *next;
+                            this.form.smtp_separate = *next;
                             cx.notify();
                         })),
                 )
@@ -2177,8 +2220,7 @@ pub(crate) fn render_editor_page(
                         .label("测试连接")
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let existing = app_for_verify.read(cx).accounts.clone();
-                            let (cfg, imap_pwd, smtp_pwd) =
-                                this.account_form.collect(&existing, cx);
+                            let (cfg, imap_pwd, smtp_pwd) = this.form.collect(&existing, cx);
                             app_for_verify.update(cx, |app, cx| {
                                 app.verify_account_config(cfg, imap_pwd, smtp_pwd, cx);
                             });
@@ -2220,7 +2262,7 @@ pub(crate) fn render_editor_page(
                 Switch::new("acct-in-unified")
                     .checked(form.in_unified)
                     .on_click(cx.listener(|this, next: &bool, _, cx| {
-                        this.account_form.in_unified = *next;
+                        this.form.in_unified = *next;
                         cx.notify();
                     })),
             )
@@ -2311,7 +2353,7 @@ pub(crate) fn render_editor_page(
                 .items_center()
                 .justify_center()
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.account_form.color = Some(hex_owned.clone());
+                    this.form.color = Some(hex_owned.clone());
                     cx.notify();
                 }))
                 .child(
@@ -2366,7 +2408,7 @@ pub(crate) fn render_editor_page(
                             .disabled(form.color.is_none())
                             .label("默认")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.account_form.color = None;
+                                this.form.color = None;
                                 cx.notify();
                             })),
                     ),
@@ -2402,7 +2444,7 @@ pub(crate) fn render_editor_page(
                             .selected(form.avatar_mode == AvatarDisplayMode::BrandDefault)
                             .label("默认")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.account_form.avatar_mode = AvatarDisplayMode::BrandDefault;
+                                this.form.avatar_mode = AvatarDisplayMode::BrandDefault;
                                 cx.notify();
                             })),
                     )
@@ -2413,7 +2455,7 @@ pub(crate) fn render_editor_page(
                             .selected(form.avatar_mode == AvatarDisplayMode::InitialsOrEmoji)
                             .label("首字母或 Emoji")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.account_form.avatar_mode = AvatarDisplayMode::InitialsOrEmoji;
+                                this.form.avatar_mode = AvatarDisplayMode::InitialsOrEmoji;
                                 cx.notify();
                             })),
                     )
@@ -2424,7 +2466,7 @@ pub(crate) fn render_editor_page(
                             .selected(form.avatar_mode == AvatarDisplayMode::Picture)
                             .label("图片")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.account_form.avatar_mode = AvatarDisplayMode::Picture;
+                                this.form.avatar_mode = AvatarDisplayMode::Picture;
                                 cx.notify();
                             })),
                     ),
@@ -2504,14 +2546,11 @@ pub(crate) fn render_editor_page(
                                             let glyph = *emoji_choice;
                                             menu = menu.item(PopupMenuItem::new(glyph).on_click(
                                                 move |_, window, cx| {
-                                                    let _ = win_ref.update(cx, |win, cx| {
-                                                        win.account_form.emoji =
-                                                            Some(glyph.to_string());
-                                                        win.account_form
-                                                            .emoji_input
-                                                            .update(cx, |s, cx| {
-                                                                s.set_value(glyph, window, cx)
-                                                            });
+                                                    win_ref.update(cx, |win, cx| {
+                                                        win.form.emoji = Some(glyph.to_string());
+                                                        win.form.emoji_input.update(cx, |s, cx| {
+                                                            s.set_value(glyph, window, cx)
+                                                        });
                                                         cx.notify();
                                                     });
                                                 },
@@ -2521,13 +2560,11 @@ pub(crate) fn render_editor_page(
                                         menu.separator().item(
                                             PopupMenuItem::new("清除 Emoji").on_click(
                                                 move |_, window, cx| {
-                                                    let _ = win_clear.update(cx, |win, cx| {
-                                                        win.account_form.emoji = None;
-                                                        win.account_form
-                                                            .emoji_input
-                                                            .update(cx, |s, cx| {
-                                                                s.set_value("", window, cx)
-                                                            });
+                                                    win_clear.update(cx, |win, cx| {
+                                                        win.form.emoji = None;
+                                                        win.form.emoji_input.update(cx, |s, cx| {
+                                                            s.set_value("", window, cx)
+                                                        });
                                                         cx.notify();
                                                     });
                                                 },
@@ -2589,7 +2626,7 @@ pub(crate) fn render_editor_page(
                                             return;
                                         }
                                         this.file_dialog_open = true;
-                                        let generation = this.account_form.session_generation;
+                                        let generation = this.form.session_generation;
                                         cx.spawn(async move |this, cx| {
                                             let data_dir = config::data_dir();
                                             let outcome = cx
@@ -2613,8 +2650,8 @@ pub(crate) fn render_editor_page(
                                                 let Some(res) = outcome else {
                                                     return;
                                                 };
-                                                if !this.account_editor_open
-                                                    || this.account_form.session_generation
+                                                if !this.editor_open
+                                                    || this.form.session_generation
                                                         != generation
                                                 {
                                                     return;
@@ -2625,15 +2662,15 @@ pub(crate) fn render_editor_page(
                                                             &config::data_dir(),
                                                             &filename,
                                                         );
-                                                        this.account_form.avatar =
+                                                        this.form.avatar =
                                                             Some(filename);
-                                                        this.account_form.avatar_mode =
+                                                        this.form.avatar_mode =
                                                             AvatarDisplayMode::Picture;
-                                                        this.account_form.validation_error =
+                                                        this.form.validation_error =
                                                             None;
                                                     }
                                                     Err(err) => {
-                                                        this.account_form.validation_error =
+                                                        this.form.validation_error =
                                                             Some(SharedString::from(err));
                                                     }
                                                 }
@@ -2650,7 +2687,7 @@ pub(crate) fn render_editor_page(
                                         .compact()
                                         .label("移除图片")
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.account_form.avatar = None;
+                                            this.form.avatar = None;
                                             cx.notify();
                                         })),
                                 )
@@ -2801,9 +2838,7 @@ pub(crate) fn render_editor_page(
                                 .disabled(demo_mode)
                                 .label(if is_def { "默认" } else { "设为默认" })
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    for (i, item) in
-                                        this.account_form.aliases.iter_mut().enumerate()
-                                    {
+                                    for (i, item) in this.form.aliases.iter_mut().enumerate() {
                                         item.is_default = i == idx;
                                     }
                                     cx.notify();
@@ -2817,8 +2852,8 @@ pub(crate) fn render_editor_page(
                                 .icon(IconName::Trash)
                                 .tooltip("移除此别名")
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    if idx < this.account_form.aliases.len() {
-                                        this.account_form.aliases.remove(idx);
+                                    if idx < this.form.aliases.len() {
+                                        this.form.aliases.remove(idx);
                                         cx.notify();
                                     }
                                 })),
@@ -2867,49 +2902,49 @@ pub(crate) fn render_editor_page(
                             .label("添加别名")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 let email = this
-                                    .account_form
+                                    .form
                                     .alias_email_input
                                     .read(cx)
                                     .value()
                                     .trim()
                                     .to_string();
                                 if email.is_empty() || !email.contains('@') {
-                                    this.account_form.validation_error =
+                                    this.form.validation_error =
                                         Some("请输入有效的别名邮箱地址".into());
                                     cx.notify();
                                     return;
                                 }
                                 let name = this
-                                    .account_form
+                                    .form
                                     .alias_name_input
                                     .read(cx)
                                     .value()
                                     .trim()
                                     .to_string();
                                 let reply_to = this
-                                    .account_form
+                                    .form
                                     .alias_reply_to_input
                                     .read(cx)
                                     .value()
                                     .trim()
                                     .to_string();
-                                let is_default = this.account_form.aliases.is_empty();
-                                this.account_form.aliases.push(SendAsAlias {
+                                let is_default = this.form.aliases.is_empty();
+                                this.form.aliases.push(SendAsAlias {
                                     name,
                                     email,
                                     reply_to,
                                     is_default,
                                 });
-                                this.account_form
+                                this.form
                                     .alias_name_input
                                     .update(cx, |s, cx| s.set_value("", window, cx));
-                                this.account_form
+                                this.form
                                     .alias_email_input
                                     .update(cx, |s, cx| s.set_value("", window, cx));
-                                this.account_form
+                                this.form
                                     .alias_reply_to_input
                                     .update(cx, |s, cx| s.set_value("", window, cx));
-                                this.account_form.validation_error = None;
+                                this.form.validation_error = None;
                                 cx.notify();
                             })),
                     ),
@@ -2947,7 +2982,7 @@ pub(crate) fn render_editor_page(
                 .selected(selected)
                 .label(SharedString::from(lbl))
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.account_form.select_signature(idx, window, cx);
+                    this.form.select_signature(idx, window, cx);
                     cx.notify();
                 })),
         );
@@ -2961,14 +2996,14 @@ pub(crate) fn render_editor_page(
                 .icon(IconName::Plus)
                 .label("新建签名")
                 .on_click(cx.listener(|this, _, window, cx| {
-                    this.account_form.sync_active_signature_from_inputs(cx);
-                    let next_idx = this.account_form.signatures.len();
-                    this.account_form.signatures.push(NamedSignature {
+                    this.form.sync_active_signature_from_inputs(cx);
+                    let next_idx = this.form.signatures.len();
+                    this.form.signatures.push(NamedSignature {
                         name: format!("签名 {}", next_idx + 1),
                         body: String::new(),
                         is_html: false,
                     });
-                    this.account_form.select_signature(next_idx, window, cx);
+                    this.form.select_signature(next_idx, window, cx);
                     cx.notify();
                 })),
         )
@@ -2981,27 +3016,27 @@ pub(crate) fn render_editor_page(
                     .icon(IconName::Trash)
                     .tooltip("删除当前签名")
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        if this.account_form.signatures.len() <= 1 {
+                        if this.form.signatures.len() <= 1 {
                             return;
                         }
-                        let rm_idx = this.account_form.active_sig_idx;
-                        this.account_form.signatures.remove(rm_idx);
-                        let next_idx = rm_idx.min(this.account_form.signatures.len() - 1);
-                        this.account_form.active_sig_idx = next_idx;
-                        this.account_form.sig_preview = false;
-                        let sig = this.account_form.signatures[next_idx].clone();
-                        this.account_form
+                        let rm_idx = this.form.active_sig_idx;
+                        this.form.signatures.remove(rm_idx);
+                        let next_idx = rm_idx.min(this.form.signatures.len() - 1);
+                        this.form.active_sig_idx = next_idx;
+                        this.form.sig_preview = false;
+                        let sig = this.form.signatures[next_idx].clone();
+                        this.form
                             .sig_name_input
                             .update(cx, |s, cx| s.set_value(sig.name, window, cx));
-                        this.account_form
+                        this.form
                             .signature
                             .update(cx, |s, cx| s.set_value(sig.body, window, cx));
                         adjust_default_sig_after_remove(
-                            &mut this.account_form.default_new_signature,
+                            &mut this.form.default_new_signature,
                             rm_idx,
                         );
                         adjust_default_sig_after_remove(
-                            &mut this.account_form.default_reply_signature,
+                            &mut this.form.default_reply_signature,
                             rm_idx,
                         );
                         cx.notify();
@@ -3095,12 +3130,11 @@ pub(crate) fn render_editor_page(
                                     "纯文本模式"
                                 })
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(sig) =
-                                        this.account_form.signatures.get_mut(active_sig_idx)
+                                    if let Some(sig) = this.form.signatures.get_mut(active_sig_idx)
                                     {
                                         sig.is_html = !sig.is_html;
                                     }
-                                    this.account_form.sig_preview = false;
+                                    this.form.sig_preview = false;
                                     cx.notify();
                                 })),
                         )
@@ -3125,8 +3159,7 @@ pub(crate) fn render_editor_page(
                                         "预览"
                                     })
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.account_form.sig_preview =
-                                            !this.account_form.sig_preview;
+                                        this.form.sig_preview = !this.form.sig_preview;
                                         cx.notify();
                                     })),
                             )
@@ -3165,8 +3198,8 @@ pub(crate) fn render_editor_page(
                     current_new_sig_val,
                     demo_mode,
                     move |val, _, cx| {
-                        let _ = win_for_sig_new.update(cx, |win, cx| {
-                            win.account_form.default_new_signature = val.parse::<usize>().ok();
+                        win_for_sig_new.update(cx, |win, cx| {
+                            win.form.default_new_signature = val.parse::<usize>().ok();
                             cx.notify();
                         });
                     },
@@ -3194,8 +3227,8 @@ pub(crate) fn render_editor_page(
                     current_reply_sig_val,
                     demo_mode,
                     move |val, _, cx| {
-                        let _ = win_for_sig_reply.update(cx, |win, cx| {
-                            win.account_form.default_reply_signature = val.parse::<usize>().ok();
+                        win_for_sig_reply.update(cx, |win, cx| {
+                            win.form.default_reply_signature = val.parse::<usize>().ok();
                             cx.notify();
                         });
                     },
@@ -3288,13 +3321,13 @@ pub(crate) fn render_editor_page(
                     current_path,
                     demo_mode,
                     move |val, _, cx| {
-                        let _ = win_for_sf.update(cx, |win, cx| {
+                        win_for_sf.update(cx, |win, cx| {
                             match role_key {
-                                "sent" => win.account_form.special_folders.sent = val,
-                                "drafts" => win.account_form.special_folders.drafts = val,
-                                "trash" => win.account_form.special_folders.trash = val,
-                                "junk" => win.account_form.special_folders.junk = val,
-                                "archive" => win.account_form.special_folders.archive = val,
+                                "sent" => win.form.special_folders.sent = val,
+                                "drafts" => win.form.special_folders.drafts = val,
+                                "trash" => win.form.special_folders.trash = val,
+                                "junk" => win.form.special_folders.junk = val,
+                                "archive" => win.form.special_folders.archive = val,
                                 _ => {}
                             }
                             cx.notify();
@@ -3337,8 +3370,8 @@ pub(crate) fn render_editor_page(
                     .checked(form.special_folders.server_saves_sent)
                     .disabled(demo_mode)
                     .on_click(move |checked, _, cx| {
-                        let _ = win_for_sss.update(cx, |win, cx| {
-                            win.account_form.special_folders.server_saves_sent = *checked;
+                        win_for_sss.update(cx, |win, cx| {
+                            win.form.special_folders.server_saves_sent = *checked;
                             cx.notify();
                         });
                     }),
@@ -3421,8 +3454,8 @@ pub(crate) fn render_editor_page(
                 form.push_override,
                 demo_mode,
                 move |val, _, cx| {
-                    let _ = win_for_push.update(cx, |win, cx| {
-                        win.account_form.push_override = val;
+                    win_for_push.update(cx, |win, cx| {
+                        win.form.push_override = val;
                         cx.notify();
                     });
                 },
@@ -3462,8 +3495,8 @@ pub(crate) fn render_editor_page(
                 form.sync_interval_minutes,
                 demo_mode,
                 move |val, _, cx| {
-                    let _ = win_for_sync_int.update(cx, |win, cx| {
-                        win.account_form.sync_interval_minutes = val;
+                    win_for_sync_int.update(cx, |win, cx| {
+                        win.form.sync_interval_minutes = val;
                         cx.notify();
                     });
                 },
@@ -3503,8 +3536,8 @@ pub(crate) fn render_editor_page(
                 form.download_window_days,
                 demo_mode,
                 move |val, _, cx| {
-                    let _ = win_for_dl_win.update(cx, |win, cx| {
-                        win.account_form.download_window_days = val;
+                    win_for_dl_win.update(cx, |win, cx| {
+                        win.form.download_window_days = val;
                         cx.notify();
                     });
                 },
@@ -3532,8 +3565,8 @@ pub(crate) fn render_editor_page(
                 form.auto_empty_trash_days,
                 demo_mode,
                 move |val, _, cx| {
-                    let _ = win_for_trash_days.update(cx, |win, cx| {
-                        win.account_form.auto_empty_trash_days = val;
+                    win_for_trash_days.update(cx, |win, cx| {
+                        win.form.auto_empty_trash_days = val;
                         cx.notify();
                     });
                 },
@@ -3561,8 +3594,8 @@ pub(crate) fn render_editor_page(
                 form.auto_empty_junk_days,
                 demo_mode,
                 move |val, _, cx| {
-                    let _ = win_for_junk_days.update(cx, |win, cx| {
-                        win.account_form.auto_empty_junk_days = val;
+                    win_for_junk_days.update(cx, |win, cx| {
+                        win.form.auto_empty_junk_days = val;
                         cx.notify();
                     });
                 },
@@ -3681,12 +3714,12 @@ pub(crate) fn render_editor_page(
                             .checked(is_hidden)
                             .disabled(demo_mode)
                             .on_click(move |checked, _, cx| {
-                                let _ = win_for_hf.update(cx, |win, cx| {
+                                win_for_hf.update(cx, |win, cx| {
                                     // 审计第 7 项：与侧栏右键隐藏 / 恢复共用同一份语义，
                                     // 结果落在 `AccountConfig.hidden_folders`（唯一的生效来源），
                                     // 保存账号后完整侧栏与图标窄轨立即同步。
                                     config::set_path_hidden(
-                                        &mut win.account_form.hidden_folders,
+                                        &mut win.form.hidden_folders,
                                         &path_for_toggle,
                                         *checked,
                                     );
@@ -3794,7 +3827,7 @@ pub(crate) fn render_editor_page(
                             )
                         }),
                 )
-                .when(win.confirm_remove_in_editor, |el| {
+                .when(panel.confirm_remove_in_editor, |el| {
                     if let Some(acc_id) = editing_id {
                         let app_del = app_for_delete.clone();
                         el.child(
@@ -3923,6 +3956,25 @@ pub(crate) fn render_editor_page(
                 )),
         )
         .into_any_element()
+}
+
+impl Render for AccountsPanel {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = crate::theme::current(cx);
+        let app_entity = self.app.clone();
+        if self.editor_open {
+            render_editor_page(self, app_entity, &p, cx)
+        } else {
+            render_list_page(
+                self.highlighted,
+                app_entity,
+                self.on_new.clone(),
+                self.on_edit.clone(),
+                &p,
+                cx,
+            )
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1,0 +1,1483 @@
+//! 偏好设置 — 系统与存储目录页（含状态、后台统计、目录切换弹窗与诊断导出）。
+
+use std::path::PathBuf;
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::{h_flex, v_flex, Disableable, Icon, Sizable};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::{
+    black, div, px, AnyElement, Context, Entity, FontWeight, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, SharedString, Styled, Window,
+};
+use kitemail_mail_core::cache::{self, MailDirInspection, MailDirSwitchMode};
+use kitemail_mail_core::config::{self, AccountConfig};
+
+use crate::app::HylkiApp;
+use crate::theme::HylkiPalette;
+use crate::ui::preferences::widgets::{
+    bool_switch, combo_button, info_row, is_hit, lookup_label, prefs_switch_row, setting_group,
+    setting_row, CARD_MAX_WIDTH,
+};
+use crate::ui::preferences::SettingsWindow;
+
+/// 已下载邮件保留时长（对齐 Linux `KEEP_DOWNLOADS_DAYS = [0, 365, 90, 30]`）。
+const KEEP_DOWNLOADS_OPTIONS: &[(&str, u32)] =
+    &[("永久保留", 0), ("1 年", 365), ("90 天", 90), ("30 天", 30)];
+
+/// 邮件内链接打开方式。
+const LINK_OPEN_OPTIONS: &[(&str, &str)] = &[
+    ("系统默认浏览器", "system"),
+    ("Microsoft Edge", "edge"),
+    ("Google Chrome", "chrome"),
+    ("Mozilla Firefox", "firefox"),
+];
+
+/// 系统页按需初始化状态（切至系统页或目录切换事件到达时才分配）。
+#[derive(Default)]
+pub(crate) struct SystemTabState {
+    pub(crate) confirm_clear_cache: bool,
+    pub(crate) storage_summary: Option<config::AppStorageSummary>,
+    pub(crate) storage_summary_loading: bool,
+    pub(crate) storage_summary_gen: u64,
+    pub(crate) autostart_enabled: Option<bool>,
+    pub(crate) autostart_loading: bool,
+    pub(crate) pending_mail_dir_switch: Option<(Option<PathBuf>, MailDirInspection)>,
+    pub(crate) mail_dir_switching: bool,
+    pub(crate) mail_dir_checking: bool,
+    pub(crate) mail_dir_switch_active: Option<(MailDirSwitchMode, PathBuf)>,
+    pub(crate) mail_dir_feedback: Option<(bool, SharedString)>,
+    pub(crate) current_mail_dir_importable: Vec<AccountConfig>,
+    pub(crate) system_feedback: Option<(bool, SharedString)>,
+}
+
+impl SettingsWindow {
+    pub(crate) fn ensure_system_data_loaded(&mut self, cx: &mut Context<Self>) {
+        let sys = self.tabs.system_mut();
+        if sys.autostart_enabled.is_none() && !sys.autostart_loading {
+            sys.autostart_loading = true;
+            cx.spawn(async move |this, cx| {
+                let enabled = cx
+                    .background_executor()
+                    .spawn(async move { crate::autostart::is_autostart_enabled() })
+                    .await;
+                let _ = this.update(cx, |win, cx| {
+                    let sys = win.tabs.system_mut();
+                    sys.autostart_loading = false;
+                    if sys.autostart_enabled.is_none() {
+                        sys.autostart_enabled = Some(enabled);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        let sys = self.tabs.system_mut();
+        if sys.storage_summary.is_none() && !sys.storage_summary_loading {
+            sys.storage_summary_loading = true;
+            let gen = sys.storage_summary_gen;
+            let app_dir = config::data_dir();
+            let accounts = self.app.read(cx).accounts.clone();
+            cx.spawn(async move |this, cx| {
+                let (summary, inspection) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let summary = config::app_storage_summary_in(&app_dir);
+                        let inspection = cache::inspect_mail_data_dir_with_app_dir(
+                            &app_dir,
+                            &summary.mail_data_dir,
+                            &accounts,
+                        );
+                        (summary, inspection)
+                    })
+                    .await;
+                let _ = this.update(cx, |win, cx| {
+                    let sys = win.tabs.system_mut();
+                    if sys.storage_summary_gen == gen {
+                        sys.storage_summary_loading = false;
+                        sys.current_mail_dir_importable = inspection.importable_accounts;
+                        sys.storage_summary = Some(summary);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    pub(crate) fn export_diagnostics_log(&mut self, cx: &mut Context<Self>) {
+        let app = self.app.read(cx);
+        let summary = config::app_storage_summary_in(&config::data_dir());
+        let mut domains = 0usize;
+        for acc in &app.accounts {
+            if let Some((_, domain)) = acc.email.rsplit_once('@') {
+                if !domain.is_empty() {
+                    domains += 1;
+                }
+            }
+        }
+        let run_mode = if app.demo_mode {
+            "演示模式（内存模拟）"
+        } else if summary.is_portable {
+            "便携版（EXE 同级 data 配置 + 分库存储）"
+        } else {
+            "安装版（LocalAppData 配置 + 分库存储）"
+        };
+        let mail_dir_kind = if summary.is_custom_mail_dir {
+            "自定义"
+        } else {
+            "默认"
+        };
+        let report = format!(
+            "KiteMail Windows 诊断信息\n=======================\n\
+             版本: v{}\n\
+             运行模式: {}\n\
+             操作系统: {} {}\n\
+             程序配置目录: {}\n\
+             邮件存储目录 ({}): {}\n\
+             配置与全局索引占用: {}（{} 个文件）\n\
+             邮件与附件占用: {}（{} 个文件）\n\
+             已配置账号: {} 个（{} 个含邮箱域名）\n\
+             偏好设置: 主题={} 明暗={:?} 列表布局={} 字号缩放={}%\n\
+             自动同步: {} 分钟 推送={} 计费省流={}\n\
+             黑名单发件人: {} 条\n\
+             导出时间: {}\n",
+            crate::app::app_version(),
+            run_mode,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            summary.app_data_dir.display(),
+            mail_dir_kind,
+            summary.mail_data_dir.display(),
+            config::format_bytes(summary.config_stats.total_bytes),
+            summary.config_stats.file_count,
+            config::format_bytes(summary.mail_stats.total_bytes),
+            summary.mail_stats.file_count,
+            app.accounts.len(),
+            domains,
+            app.prefs.theme_id,
+            app.prefs.dark_mode,
+            app.prefs.list_layout,
+            app.prefs.ui_text_scale_percent,
+            app.prefs.auto_sync_minutes,
+            app.prefs.push_enabled,
+            app.prefs.metered_save_data,
+            app.prefs.blocked_senders.len(),
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+        );
+        if self.file_dialog_open {
+            return;
+        }
+        self.file_dialog_open = true;
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let dest = rfd::FileDialog::new()
+                        .set_file_name("kitemail-diagnostics.txt")
+                        .add_filter("诊断信息文本 (*.txt)", &["txt"])
+                        .save_file()?;
+                    let res = std::fs::write(&dest, report);
+                    Some((dest, res))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.file_dialog_open = false;
+                if let Some((dest, res)) = outcome {
+                    match res {
+                        Ok(()) => {
+                            this.tabs.system_mut().system_feedback = Some((
+                                true,
+                                SharedString::from(format!("诊断信息已导出至：{}", dest.display())),
+                            ));
+                        }
+                        Err(e) => {
+                            this.tabs.system_mut().system_feedback =
+                                Some((false, SharedString::from(format!("写出诊断信息失败: {e}"))));
+                        }
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn open_dir_in_explorer(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
+        let path = path.to_path_buf();
+        cx.spawn(async move |this, cx| {
+            let err = cx
+                .background_executor()
+                .spawn(async move {
+                    if let Err(e) = std::fs::create_dir_all(&path) {
+                        return Some(format!("无法访问或创建目录 ({}): {e}", path.display()));
+                    }
+                    #[cfg(windows)]
+                    let res = std::process::Command::new("explorer.exe")
+                        .arg(&path)
+                        .spawn();
+                    #[cfg(not(windows))]
+                    let res = std::process::Command::new("xdg-open").arg(&path).spawn();
+                    res.err()
+                        .map(|e| format!("打开文件管理器失败 ({}): {e}", path.display()))
+                })
+                .await;
+            if let Some(message) = err {
+                let _ = this.update(cx, |win, cx| {
+                    win.tabs.system_mut().system_feedback =
+                        Some((false, SharedString::from(message)));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn pick_mail_data_dir(&mut self, cx: &mut Context<Self>) {
+        if self.file_dialog_open
+            || self.tabs.system_mut().mail_dir_switching
+            || self.tabs.system_mut().mail_dir_checking
+        {
+            return;
+        }
+        self.file_dialog_open = true;
+        let accounts = self.app.read(cx).accounts.clone();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let picked = rfd::FileDialog::new()
+                        .set_title("选择邮件存储目录")
+                        .pick_folder()?;
+                    let app_dir = config::data_dir();
+                    let current_dir = config::resolve_mail_data_dir_in(&app_dir);
+                    if let Err(err) = cache::validate_target_mail_dir(&current_dir, &picked) {
+                        return Some(Err(err));
+                    }
+                    let inspection =
+                        cache::inspect_mail_data_dir_with_app_dir(&app_dir, &picked, &accounts);
+                    Some(Ok((picked, inspection)))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.file_dialog_open = false;
+                match outcome {
+                    None => {}
+                    Some(Err(err)) => {
+                        this.tabs.system_mut().pending_mail_dir_switch = None;
+                        this.tabs.system_mut().mail_dir_feedback =
+                            Some((false, SharedString::from(err)));
+                    }
+                    Some(Ok((picked, inspection))) => {
+                        this.tabs.system_mut().mail_dir_feedback = None;
+                        this.tabs.system_mut().pending_mail_dir_switch =
+                            Some((Some(picked), inspection));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn request_reset_mail_data_dir(&mut self, cx: &mut Context<Self>) {
+        if self.tabs.system_mut().mail_dir_switching || self.tabs.system_mut().mail_dir_checking {
+            return;
+        }
+        self.tabs.system_mut().mail_dir_checking = true;
+        let accounts = self.app.read(cx).accounts.clone();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let app_dir = config::data_dir();
+                    let current_dir = config::resolve_mail_data_dir_in(&app_dir);
+                    let default_dir = config::default_mail_data_dir_in(&app_dir);
+                    cache::validate_target_mail_dir(&current_dir, &default_dir)?;
+                    Ok::<_, String>(cache::inspect_mail_data_dir_with_app_dir(
+                        &app_dir,
+                        &default_dir,
+                        &accounts,
+                    ))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.tabs.system_mut().mail_dir_checking = false;
+                match outcome {
+                    Ok(inspection) => {
+                        this.tabs.system_mut().mail_dir_feedback = None;
+                        this.tabs.system_mut().pending_mail_dir_switch = Some((None, inspection));
+                    }
+                    Err(err) => {
+                        this.tabs.system_mut().pending_mail_dir_switch = None;
+                        this.tabs.system_mut().mail_dir_feedback =
+                            Some((false, SharedString::from(err)));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn confirm_mail_dir_switch(
+        &mut self,
+        mode: MailDirSwitchMode,
+        import_discovered: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tabs.system_mut().mail_dir_switching {
+            return;
+        }
+        let Some((target_opt, inspection)) = self.tabs.system_mut().pending_mail_dir_switch.take()
+        else {
+            return;
+        };
+        let import_accounts = if import_discovered {
+            inspection.importable_accounts
+        } else {
+            Vec::new()
+        };
+        self.tabs.system_mut().mail_dir_switch_active = Some((mode, inspection.target_dir));
+        self.tabs.system_mut().mail_dir_switching = true;
+        self.tabs.system_mut().mail_dir_feedback = None;
+        self.app.update(cx, |app, cx| {
+            app.change_mail_data_dir(target_opt, mode, import_accounts, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn import_current_mail_dir_accounts(&mut self, cx: &mut Context<Self>) {
+        if self.tabs.system_mut().mail_dir_switching
+            || self
+                .tabs
+                .system_mut()
+                .current_mail_dir_importable
+                .is_empty()
+        {
+            return;
+        }
+        let to_import = self.tabs.system_mut().current_mail_dir_importable.clone();
+        let mut res = Ok(0usize);
+        self.app.update(cx, |app, cx| {
+            res = app.import_discovered_accounts(to_import, cx);
+        });
+        match res {
+            Ok(added) if added > 0 => {
+                self.invalidate_storage_summary();
+                self.tabs.system_mut().current_mail_dir_importable.clear();
+                self.tabs.system_mut().mail_dir_feedback = Some((
+                    true,
+                    SharedString::from(format!(
+                        "已导入 {added} 个关联账号配置，并自动复用本机已保存的邮箱凭据与本地邮件"
+                    )),
+                ));
+            }
+            Ok(_) => {
+                self.invalidate_storage_summary();
+                self.tabs.system_mut().current_mail_dir_importable.clear();
+                self.tabs.system_mut().mail_dir_feedback =
+                    Some((true, SharedString::from("关联账号已存在于当前配置中")));
+            }
+            Err(err) => {
+                self.tabs.system_mut().mail_dir_feedback = Some((false, SharedString::from(err)));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_mail_dir_switch(&mut self, cx: &mut Context<Self>) {
+        if self.tabs.system_mut().mail_dir_switching {
+            return;
+        }
+        self.tabs.system_mut().pending_mail_dir_switch = None;
+        cx.notify();
+    }
+
+    pub(crate) fn invalidate_storage_summary(&mut self) {
+        self.tabs.system_mut().storage_summary = None;
+        self.tabs.system_mut().storage_summary_loading = false;
+        self.tabs.system_mut().storage_summary_gen =
+            self.tabs.system_mut().storage_summary_gen.wrapping_add(1);
+        self.tabs.system_mut().autostart_enabled = None;
+        self.tabs.system_mut().autostart_loading = false;
+    }
+
+    pub(crate) fn on_mail_data_dir_changed(
+        &mut self,
+        ok: bool,
+        _dir: &std::path::Path,
+        message: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.tabs.system_mut().mail_dir_switching = false;
+        self.tabs.system_mut().pending_mail_dir_switch = None;
+        self.tabs.system_mut().mail_dir_switch_active = None;
+        self.invalidate_storage_summary();
+        self.tabs.system_mut().current_mail_dir_importable.clear();
+        self.tabs.system_mut().mail_dir_feedback =
+            Some((ok, SharedString::from(message.to_string())));
+        cx.notify();
+    }
+
+    pub(crate) fn render_mail_dir_modal(
+        &self,
+        p: &HylkiPalette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let sys = self.tabs.system.as_ref()?;
+        if sys.mail_dir_switching {
+            let (mode, target_dir) = sys.mail_dir_switch_active.clone().unwrap_or_else(|| {
+                (
+                    MailDirSwitchMode::ReuseExisting,
+                    config::resolve_mail_data_dir_in(&config::data_dir()),
+                )
+            });
+            let title = match mode {
+                MailDirSwitchMode::MigrateCurrent => "正在迁移邮件存储目录...",
+                MailDirSwitchMode::ReuseExisting => "正在切换邮件存储目录...",
+            };
+            return Some(
+                div()
+                    .id("mail-dir-switch-modal")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .bg(black().opacity(0.45))
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        h_flex()
+                            .size_full()
+                            .items_center()
+                            .justify_center()
+                            .p_6()
+                            .child(
+                                v_flex()
+                                    .w(px(520.0))
+                                    .max_w(px(520.0))
+                                    .bg(p.surface)
+                                    .rounded(px(12.0))
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .shadow_xl()
+                                    .p_5()
+                                    .gap_4()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_2p5()
+                                            .child(
+                                                Icon::new(IconName::RefreshCw)
+                                                    .with_size(px(18.0))
+                                                    .text_color(p.accent),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(p.text)
+                                                    .child(title),
+                                            ),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .rounded(px(8.0))
+                                            .bg(p.canvas)
+                                            .border_1()
+                                            .border_color(p.border)
+                                            .px_3()
+                                            .py_2p5()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(p.text_muted)
+                                                    .child("目标存储目录"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(p.text)
+                                                    .child(target_dir.display().to_string()),
+                                            ),
+                                    )
+                                    .child(div().text_xs().text_color(p.text_muted).child(
+                                        "正在关闭旧连接、处理本地邮件库并重载主窗口，请勿关闭窗口…",
+                                    )),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        let (ref target_opt, ref inspection) = sys.pending_mail_dir_switch.as_ref()?;
+        let current_dir = config::resolve_mail_data_dir_in(&config::data_dir());
+        let has_existing = !inspection.existing_accounts.is_empty();
+        let has_importable = !inspection.importable_accounts.is_empty();
+        let importable_count = inspection.importable_accounts.len();
+        let find_importable_email = |dir_name: &str| -> Option<String> {
+            inspection
+                .importable_accounts
+                .iter()
+                .find(|acc| {
+                    config::resolve_account_storage_dir(acc, &inspection.importable_accounts)
+                        .eq_ignore_ascii_case(dir_name)
+                        || format!("account_{}", acc.id).eq_ignore_ascii_case(dir_name)
+                })
+                .map(|acc| acc.email.clone())
+        };
+        let has_unmatched_existing = inspection.existing_accounts.iter().any(|item| {
+            item.matched_email.is_none() && find_importable_email(&item.dir_name).is_none()
+        });
+        let title = if target_opt.is_some() {
+            "确认切换邮件存储目录"
+        } else {
+            "确认恢复默认邮件存储目录"
+        };
+        let desc = if has_existing && has_importable {
+            format!(
+                "目标目录中已检测到 {} 个账号的邮件库（共 {}），并在关联配置目录发现 {} 个当前尚未导入的账号配置。导入后将自动复用本机已保存的邮箱凭据并立即加载邮件：",
+                inspection.existing_accounts.len(),
+                config::format_bytes(inspection.total_bytes),
+                importable_count
+            )
+        } else if has_importable {
+            format!(
+                "在目标目录关联配置中发现 {} 个当前尚未导入的账号配置。选择「切换并导入」可在切换目录的同时恢复账号配置：",
+                importable_count
+            )
+        } else if has_existing {
+            if has_unmatched_existing {
+                format!(
+                    "目标目录中已检测到 {} 个账号的邮件库（共 {}），但当前客户端未配置对应邮箱账号。需先在「邮箱账号」添加或通过「备份与恢复」导入同邮箱账号后，邮件才会在主窗体显示：",
+                    inspection.existing_accounts.len(),
+                    config::format_bytes(inspection.total_bytes)
+                )
+            } else {
+                format!(
+                    "目标目录中已检测到 {} 个账号的邮件库（共 {}）。请选择复用已有邮件数据，或将当前邮件迁移到此目录：",
+                    inspection.existing_accounts.len(),
+                    config::format_bytes(inspection.total_bytes)
+                )
+            }
+        } else if inspection.current_has_mail_data {
+            if inspection.has_any_entries {
+                "目标目录非空，未检测到现成 KiteMail 账号邮件库。可选择迁移当前全部邮件，或直接启用该目录并从服务器重新同步：".to_string()
+            } else {
+                "目标目录为空（就绪）。可选择迁移当前全部邮件，或直接启用该目录并从服务器重新同步："
+                    .to_string()
+            }
+        } else if inspection.has_any_entries {
+            "目标目录非空且无现成 Hylki 账号邮件库，当前邮件目录也暂无本地缓存邮件。切换后后续新邮件与缓存将保存到目标目录：".to_string()
+        } else {
+            "目标目录为空（就绪），当前邮件目录也暂无本地缓存邮件。切换后后续新邮件与缓存将保存到目标目录：".to_string()
+        };
+
+        let mut card = v_flex()
+            .w(px(560.0))
+            .max_w(px(560.0))
+            .bg(p.surface)
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(p.border)
+            .shadow_xl()
+            .p_5()
+            .gap_4()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text)
+                            .child(title),
+                    )
+                    .child(
+                        Button::new("mail-dir-modal-close")
+                            .ghost()
+                            .compact()
+                            .icon(IconName::Close)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cancel_mail_dir_switch(cx);
+                            })),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .rounded(px(8.0))
+                    .bg(p.canvas)
+                    .border_1()
+                    .border_color(p.border)
+                    .p_3()
+                    .gap_2()
+                    .child(
+                        v_flex()
+                            .gap_0p5()
+                            .child(div().text_xs().text_color(p.text_muted).child("当前目录"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text)
+                                    .child(current_dir.display().to_string()),
+                            ),
+                    )
+                    .child(div().w_full().h(px(1.0)).bg(p.border))
+                    .child(
+                        v_flex()
+                            .gap_0p5()
+                            .child(div().text_xs().text_color(p.text_muted).child("目标目录"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text)
+                                    .child(inspection.target_dir.display().to_string()),
+                            ),
+                    ),
+            )
+            .child(div().text_xs().text_color(p.text_muted).child(desc));
+
+        if has_existing {
+            let mut acc_list = v_flex()
+                .id("mail-dir-modal-accounts")
+                .rounded(px(8.0))
+                .bg(p.surface_raised)
+                .border_1()
+                .border_color(p.border)
+                .px_3()
+                .py_2()
+                .gap_1p5()
+                .max_h(px(180.0))
+                .overflow_y_scrollbar();
+            for item in &inspection.existing_accounts {
+                let right_text = if let Some(ref email) = item.matched_email {
+                    format!(
+                        "匹配当前账号 {} · {}",
+                        email,
+                        config::format_bytes(item.total_bytes)
+                    )
+                } else if let Some(email) = find_importable_email(&item.dir_name) {
+                    format!(
+                        "可导入关联账号 {} · {}",
+                        email,
+                        config::format_bytes(item.total_bytes)
+                    )
+                } else {
+                    format!(
+                        "未关联本地账号 · {}",
+                        config::format_bytes(item.total_bytes)
+                    )
+                };
+                acc_list = acc_list.child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text)
+                                .child(format!("文件夹 {}", item.dir_name)),
+                        )
+                        .child(div().text_xs().text_color(p.text_muted).child(right_text)),
+                );
+            }
+            card = card.child(acc_list);
+        } else if has_importable {
+            let mut acc_list = v_flex()
+                .id("mail-dir-modal-importable")
+                .rounded(px(8.0))
+                .bg(p.surface_raised)
+                .border_1()
+                .border_color(p.border)
+                .px_3()
+                .py_2()
+                .gap_1p5()
+                .max_h(px(160.0))
+                .overflow_y_scrollbar();
+            for acc in &inspection.importable_accounts {
+                acc_list = acc_list.child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text)
+                                .child(acc.email.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.text_muted)
+                                .child("关联配置目录中待导入"),
+                        ),
+                );
+            }
+            card = card.child(acc_list);
+        }
+
+        let actions = if has_importable {
+            h_flex()
+                .flex_wrap()
+                .justify_end()
+                .gap_2()
+                .child(
+                    Button::new("mail-switch-cancel")
+                        .outline()
+                        .compact()
+                        .label("取消")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.cancel_mail_dir_switch(cx);
+                        })),
+                )
+                .when(inspection.current_has_mail_data, |el| {
+                    el.child(
+                        Button::new("mail-switch-migrate")
+                            .outline()
+                            .compact()
+                            .disabled(sys.mail_dir_switching)
+                            .label("迁移当前邮件")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.confirm_mail_dir_switch(
+                                    MailDirSwitchMode::MigrateCurrent,
+                                    false,
+                                    cx,
+                                );
+                            })),
+                    )
+                })
+                .child(
+                    Button::new("mail-switch-reuse-only")
+                        .outline()
+                        .compact()
+                        .disabled(sys.mail_dir_switching)
+                        .label("仅切换目录")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.confirm_mail_dir_switch(
+                                MailDirSwitchMode::ReuseExisting,
+                                false,
+                                cx,
+                            );
+                        })),
+                )
+                .child(
+                    Button::new("mail-switch-reuse-import")
+                        .primary()
+                        .compact()
+                        .disabled(sys.mail_dir_switching)
+                        .label(format!("切换并导入 {importable_count} 个账号"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.confirm_mail_dir_switch(
+                                MailDirSwitchMode::ReuseExisting,
+                                true,
+                                cx,
+                            );
+                        })),
+                )
+        } else if has_existing {
+            h_flex()
+                .flex_wrap()
+                .justify_end()
+                .gap_2()
+                .child(
+                    Button::new("mail-switch-cancel")
+                        .outline()
+                        .compact()
+                        .label("取消")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.cancel_mail_dir_switch(cx);
+                        })),
+                )
+                .when(inspection.current_has_mail_data, |el| {
+                    el.child(
+                        Button::new("mail-switch-migrate")
+                            .outline()
+                            .compact()
+                            .disabled(sys.mail_dir_switching)
+                            .label("迁移当前邮件到此目录")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.confirm_mail_dir_switch(
+                                    MailDirSwitchMode::MigrateCurrent,
+                                    false,
+                                    cx,
+                                );
+                            })),
+                    )
+                })
+                .child(
+                    Button::new("mail-switch-reuse")
+                        .primary()
+                        .compact()
+                        .disabled(sys.mail_dir_switching)
+                        .label("直接使用已有邮件数据（复用）")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.confirm_mail_dir_switch(
+                                MailDirSwitchMode::ReuseExisting,
+                                false,
+                                cx,
+                            );
+                        })),
+                )
+        } else if inspection.current_has_mail_data {
+            h_flex()
+                .flex_wrap()
+                .justify_end()
+                .gap_2()
+                .child(
+                    Button::new("mail-switch-cancel")
+                        .outline()
+                        .compact()
+                        .label("取消")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.cancel_mail_dir_switch(cx);
+                        })),
+                )
+                .child(
+                    Button::new("mail-switch-reuse")
+                        .outline()
+                        .compact()
+                        .disabled(sys.mail_dir_switching)
+                        .label("直接使用该目录（不迁移）")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.confirm_mail_dir_switch(
+                                MailDirSwitchMode::ReuseExisting,
+                                false,
+                                cx,
+                            );
+                        })),
+                )
+                .child(
+                    Button::new("mail-switch-migrate")
+                        .primary()
+                        .compact()
+                        .disabled(sys.mail_dir_switching)
+                        .label("确认迁移当前邮件到此目录")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.confirm_mail_dir_switch(
+                                MailDirSwitchMode::MigrateCurrent,
+                                false,
+                                cx,
+                            );
+                        })),
+                )
+        } else {
+            h_flex()
+                .justify_end()
+                .gap_2()
+                .child(
+                    Button::new("mail-switch-cancel")
+                        .outline()
+                        .compact()
+                        .label("取消")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.cancel_mail_dir_switch(cx);
+                        })),
+                )
+                .child(
+                    Button::new("mail-switch-reuse")
+                        .primary()
+                        .compact()
+                        .disabled(sys.mail_dir_switching)
+                        .label("确认切换到该目录")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.confirm_mail_dir_switch(
+                                MailDirSwitchMode::ReuseExisting,
+                                false,
+                                cx,
+                            );
+                        })),
+                )
+        };
+        card = card.child(actions);
+
+        Some(
+            div()
+                .id("mail-dir-switch-modal")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .bg(black().opacity(0.45))
+                .occlude()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.cancel_mail_dir_switch(cx);
+                    }),
+                )
+                .child(
+                    h_flex()
+                        .size_full()
+                        .items_center()
+                        .justify_center()
+                        .p_6()
+                        .child(card),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+pub(crate) fn render_system(
+    win: &mut SettingsWindow,
+    app_entity: Entity<HylkiApp>,
+    p: &HylkiPalette,
+    _window: &mut Window,
+    cx: &mut Context<SettingsWindow>,
+) -> AnyElement {
+    win.ensure_system_data_loaded(cx);
+    let tab = win.tabs.system_ref().expect("system tab state initialized");
+
+    let demo_mode = app_entity.read(cx).demo_mode;
+    let prefs = app_entity.read(cx).prefs.clone();
+    let summary_opt = tab.storage_summary.as_ref();
+    let app_dir_path = summary_opt
+        .map(|s| s.app_data_dir.clone())
+        .unwrap_or_else(config::data_dir);
+    let app_dir_str = app_dir_path.display().to_string();
+    let mail_dir_path = summary_opt.map(|s| s.mail_data_dir.clone());
+    let is_custom_mail_dir = summary_opt.is_some_and(|s| s.is_custom_mail_dir);
+    let mail_dir_desc = match summary_opt {
+        Some(summary) => format!(
+            "{} · {}",
+            if summary.is_custom_mail_dir {
+                "自定义目录"
+            } else {
+                "默认位置"
+            },
+            summary.mail_data_dir.display()
+        ),
+        None => "正在读取邮件存储目录...".to_string(),
+    };
+    let storage_text = match summary_opt {
+        Some(summary) => format!(
+            "配置与全局索引 {}（{} 文件）· 邮件与附件 {}（{} 文件）",
+            config::format_bytes(summary.config_stats.total_bytes),
+            summary.config_stats.file_count,
+            config::format_bytes(summary.mail_stats.total_bytes),
+            summary.mail_stats.file_count
+        ),
+        None => "正在后台统计磁盘占用...".to_string(),
+    };
+    let run_mode_text = if demo_mode {
+        "演示模式（内存模拟）"
+    } else if summary_opt.map_or_else(kitemail_mail_core::update::is_portable, |s| s.is_portable) {
+        "便携版（EXE 同级 data 配置 + 分账号分库存储）"
+    } else {
+        "安装版（LocalAppData 配置 + 分账号分库存储）"
+    };
+    let autostart_on = tab.autostart_enabled.unwrap_or(prefs.start_at_login);
+    let app_clear = app_entity.clone();
+    let app_close = app_entity.clone();
+    let app_min_tray = app_entity.clone();
+    let app_fullscreen = app_entity.clone();
+    let app_single_key = app_entity.clone();
+    let app_status = app_entity.clone();
+    let app_autostart = app_entity.clone();
+    let app_keep = app_entity.clone();
+    let app_links = app_entity.clone();
+    let win_for_autostart = cx.entity().clone();
+
+    let cache_action: AnyElement = if tab.confirm_clear_cache {
+        h_flex()
+            .gap_2()
+            .child(
+                Button::new("confirm-clear-cache")
+                    .primary()
+                    .compact()
+                    .label("确认清除")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.tabs.system_mut().confirm_clear_cache = false;
+                        this.invalidate_storage_summary();
+                        app_clear.update(cx, |app, cx| {
+                            app.clear_body_caches(cx);
+                        });
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("cancel-clear-cache")
+                    .outline()
+                    .compact()
+                    .label("取消")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.tabs.system_mut().confirm_clear_cache = false;
+                        cx.notify();
+                    })),
+            )
+            .into_any_element()
+    } else {
+        Button::new("btn-clear-cache")
+            .outline()
+            .compact()
+            .disabled(demo_mode)
+            .label("清除正文缓存")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.tabs.system_mut().confirm_clear_cache = true;
+                cx.notify();
+            }))
+            .into_any_element()
+    };
+
+    let mut stack = v_flex().w_full().max_w(px(CARD_MAX_WIDTH)).gap_5();
+
+    if let Some((ok, ref msg)) = tab.system_feedback {
+        stack = stack.child(
+            div()
+                .px_3()
+                .py_2()
+                .rounded(px(8.0))
+                .bg(if ok {
+                    p.accent.opacity(0.12)
+                } else {
+                    p.danger.opacity(0.12)
+                })
+                .text_xs()
+                .text_color(if ok { p.accent } else { p.danger })
+                .child(msg.clone()),
+        );
+    }
+
+    stack
+        .child(setting_group(
+            "窗口、托盘与快捷键",
+            None,
+            CARD_MAX_WIDTH,
+            vec![
+                setting_row(
+                    "pref-start-at-login",
+                    "登录 Windows 时自动启动",
+                    Some("读写 HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run 注册表项"),
+                    bool_switch(
+                        "sw-start-at-login",
+                        autostart_on,
+                        false,
+                        move |val, _, cx| match crate::autostart::set_autostart_enabled(val) {
+                            Ok(()) => {
+                                win_for_autostart.update(cx, |this, cx| {
+                                    this.tabs.system_mut().autostart_enabled = Some(val);
+                                    cx.notify();
+                                });
+                                app_autostart.update(cx, |app, cx| {
+                                    app.mutate_preferences(cx, |p| p.start_at_login = val);
+                                });
+                            }
+                            Err(err) => {
+                                win_for_autostart.update(cx, |this, cx| {
+                                    this.tabs.system_mut().system_feedback = Some((false, SharedString::from(err)));
+                                    cx.notify();
+                                });
+                            }
+                        },
+                    ),
+                    false,
+                    is_hit(win, "pref-start-at-login"),
+                    p,
+                ),
+                setting_row(
+                    "pref-link-open-mode",
+                    "邮件内链接打开方式",
+                    Some("选择点击外部链接或退订页面时使用的浏览器"),
+                    combo_button(
+                        "cb-link-open-mode",
+                        lookup_label(
+                            LINK_OPEN_OPTIONS,
+                            &prefs.link_open_mode.as_str(),
+                            "系统默认浏览器",
+                        ),
+                        LINK_OPEN_OPTIONS,
+                        match prefs.link_open_mode.as_str() {
+                            "edge" => "edge",
+                            "chrome" => "chrome",
+                            "firefox" => "firefox",
+                            _ => "system",
+                        },
+                        false,
+                        move |val: &str, _, cx| {
+                            app_links.update(cx, |app, cx| {
+                                app.mutate_preferences(cx, |p| p.link_open_mode = val.to_string());
+                            });
+                        },
+                    ),
+                    false,
+                    is_hit(win, "pref-link-open-mode"),
+                    p,
+                ),
+                setting_row(
+                    "pref-close-to-minimize",
+                    "关闭主窗口时最小化到托盘",
+                    Some("点击关闭按钮时不退出程序，保持系统托盘后台收取新邮件"),
+                    bool_switch(
+                        "sw-close-tray",
+                        prefs.close_to_minimize,
+                        false,
+                        move |val, _, cx| {
+                            app_close.update(cx, |app, cx| {
+                                app.mutate_preferences(cx, |p| p.close_to_minimize = val);
+                            });
+                        },
+                    ),
+                    false,
+                    is_hit(win, "pref-close-to-minimize"),
+                    p,
+                ),
+                setting_row(
+                    "pref-minimize-to-tray",
+                    "最小化主窗口时隐藏到托盘",
+                    Some("最小化主窗口后从任务栏隐藏，可通过托盘图标单/双击恢复"),
+                    bool_switch(
+                        "sw-min-tray",
+                        prefs.minimize_to_tray,
+                        false,
+                        move |val, _, cx| {
+                            app_min_tray.update(cx, |app, cx| {
+                                app.mutate_preferences(cx, |p| p.minimize_to_tray = val);
+                            });
+                        },
+                    ),
+                    false,
+                    is_hit(win, "pref-minimize-to-tray"),
+                    p,
+                ),
+                setting_row(
+                    "pref-start-fullscreen",
+                    "启动时进入全屏模式",
+                    Some("冷启动创建主窗口后自动切换全屏（可随时按 F11 还原）"),
+                    bool_switch(
+                        "sw-start-fullscreen",
+                        prefs.start_fullscreen,
+                        false,
+                        move |val, _, cx| {
+                            app_fullscreen.update(cx, |app, cx| {
+                                app.mutate_preferences(cx, |p| p.start_fullscreen = val);
+                            });
+                        },
+                    ),
+                    false,
+                    is_hit(win, "pref-start-fullscreen"),
+                    p,
+                ),
+                setting_row(
+                    "pref-single-key-shortcuts",
+                    "启用单键快捷键",
+                    Some("在非输入焦点下响应 j/k/r/a/d/s/m（按 ? 查看速查）"),
+                    bool_switch(
+                        "sw-single-key",
+                        prefs.single_key_shortcuts,
+                        false,
+                        move |val, _, cx| {
+                            app_single_key.update(cx, |app, cx| {
+                                app.mutate_preferences(cx, |p| p.single_key_shortcuts = val);
+                            });
+                        },
+                    ),
+                    false,
+                    is_hit(win, "pref-single-key-shortcuts"),
+                    p,
+                ),
+                setting_row(
+                    "pref-status-bar-top",
+                    "将状态栏置于窗口顶部",
+                    Some("仅将连接与同步状态栏从窗口底部移至顶栏下方（操作提示条仍在底部显示）"),
+                    bool_switch(
+                        "sw-status-top",
+                        prefs.status_bar_top,
+                        false,
+                        move |val, _, cx| {
+                            app_status.update(cx, |app, cx| {
+                                app.mutate_preferences(cx, |p| p.status_bar_top = val);
+                            });
+                        },
+                    ),
+                    false,
+                    is_hit(win, "pref-status-bar-top"),
+                    p,
+                ),
+            ],
+            p,
+        ))
+        .child({
+            let mut storage_rows = vec![
+                setting_row(
+                    "pref-data-dir",
+                    "程序配置目录",
+                    Some(&app_dir_str),
+                    Button::new("btn-open-app-dir")
+                        .outline()
+                        .compact()
+                        .label("打开目录")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_dir_in_explorer(&app_dir_path, cx);
+                        }))
+                        .into_any_element(),
+                    false,
+                    is_hit(win, "pref-data-dir"),
+                    p,
+                ),
+                setting_row(
+                    "pref-mail-data-dir",
+                    "邮件存储目录",
+                    Some(&mail_dir_desc),
+                    h_flex()
+                        .gap_1p5()
+                        .child(
+                            Button::new("btn-pick-mail-dir")
+                                .outline()
+                                .compact()
+                                .disabled(demo_mode || tab.mail_dir_switching)
+                                .label(if tab.mail_dir_switching {
+                                    "切换中..."
+                                } else {
+                                    "更改目录"
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.pick_mail_data_dir(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("btn-open-mail-dir")
+                                .outline()
+                                .compact()
+                                .disabled(mail_dir_path.is_none())
+                                .label("打开目录")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(ref path) = mail_dir_path {
+                                        this.open_dir_in_explorer(path, cx);
+                                    }
+                                })),
+                        )
+                        .when(is_custom_mail_dir, |el| {
+                            el.child(
+                                Button::new("btn-reset-mail-dir")
+                                    .outline()
+                                    .compact()
+                                    .disabled(demo_mode || tab.mail_dir_switching)
+                                    .label("恢复默认")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.request_reset_mail_data_dir(cx);
+                                    })),
+                            )
+                        })
+                        .into_any_element(),
+                    demo_mode || tab.mail_dir_switching,
+                    is_hit(win, "pref-mail-data-dir"),
+                    p,
+                ),
+            ];
+            if let Some((ok, ref msg)) = tab.mail_dir_feedback {
+                storage_rows.push(
+                    h_flex()
+                        .id("pref-mail-dir-feedback")
+                        .w_full()
+                        .px_4()
+                        .py_2p5()
+                        .gap_3()
+                        .items_center()
+                        .justify_between()
+                        .bg(if ok {
+                            p.accent.opacity(0.10)
+                        } else {
+                            p.danger.opacity(0.10)
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(if ok { p.accent } else { p.danger })
+                                .child(msg.clone()),
+                        )
+                        .child(
+                            Button::new("btn-dismiss-mail-dir-feedback")
+                                .ghost()
+                                .compact()
+                                .label("关闭")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.tabs.system_mut().mail_dir_feedback = None;
+                                    cx.notify();
+                                })),
+                        )
+                        .into_any_element(),
+                );
+            }
+            if !demo_mode && !tab.mail_dir_switching && !tab.current_mail_dir_importable.is_empty()
+            {
+                let count = tab.current_mail_dir_importable.len();
+                let preview: String = tab
+                    .current_mail_dir_importable
+                    .iter()
+                    .take(2)
+                    .map(|a| a.email.as_str())
+                    .collect::<Vec<_>>()
+                    .join("、");
+                let suffix = if count > 2 { " 等" } else { "" };
+                storage_rows.push(
+                    h_flex()
+                        .id("pref-mail-dir-importable")
+                        .w_full()
+                        .px_4()
+                        .py_2p5()
+                        .gap_3()
+                        .items_center()
+                        .justify_between()
+                        .bg(p.accent.opacity(0.08))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(p.text)
+                                .child(format!(
+                                    "检测到当前邮件目录关联的 {count} 个未导入账号（{preview}{suffix}），导入后主窗体可立即加载离线邮件"
+                                )),
+                        )
+                        .child(
+                            Button::new("btn-import-mail-dir-accounts")
+                                .primary()
+                                .compact()
+                                .label("导入账号并加载")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.import_current_mail_dir_accounts(cx);
+                                })),
+                        )
+                        .into_any_element(),
+                );
+            }
+            storage_rows.push(info_row(
+                "pref-storage-stats",
+                "本地缓存与附件占用",
+                storage_text,
+                is_hit(win, "pref-storage-stats"),
+                p,
+            ));
+            if let Some(summary) = summary_opt {
+                for acc_stat in &summary.per_account {
+                    storage_rows.push(info_row(
+                        SharedString::from(format!("pref-acc-storage-{}", acc_stat.account_id)),
+                        format!("  · {}", acc_stat.email),
+                        format!(
+                            "文件夹 {} · {}（{} 个文件）",
+                            acc_stat.dir_name,
+                            config::format_bytes(acc_stat.stats.total_bytes),
+                            acc_stat.stats.file_count
+                        ),
+                        false,
+                        p,
+                    ));
+                }
+            }
+            storage_rows.extend([
+                setting_row(
+                    "pref-keep-downloads",
+                    "已下载邮件保留时长",
+                    Some("控制本地 SQLite 缓存的邮件正文保留期限"),
+                    combo_button(
+                        "cb-keep-downloads",
+                        lookup_label(
+                            KEEP_DOWNLOADS_OPTIONS,
+                            &prefs.keep_downloads_days,
+                            "永久保留",
+                        ),
+                        KEEP_DOWNLOADS_OPTIONS,
+                        prefs.keep_downloads_days,
+                        false,
+                        move |val: u32, _, cx| {
+                            app_keep.update(cx, |app, cx| {
+                                app.mutate_preferences(cx, |p| p.keep_downloads_days = val);
+                            });
+                        },
+                    ),
+                    false,
+                    is_hit(win, "pref-keep-downloads"),
+                    p,
+                ),
+                info_row("pref-run-mode", "运行模式", run_mode_text, false, p),
+                setting_row(
+                    "pref-clear-body-cache",
+                    "清除本地邮件正文缓存",
+                    Some("仅移除已缓存的 HTML / 纯文本正文，保留账号配置与邮件列表索引"),
+                    cache_action,
+                    demo_mode,
+                    is_hit(win, "pref-clear-body-cache"),
+                    p,
+                ),
+                setting_row(
+                    "pref-export-log",
+                    "导出诊断日志",
+                    Some("导出脱敏后的环境、缓存统计与偏好摘要文本（不含密码与邮件正文）"),
+                    Button::new("btn-export-log")
+                        .outline()
+                        .compact()
+                        .icon(IconName::Download)
+                        .label("导出日志")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.export_diagnostics_log(cx);
+                        }))
+                        .into_any_element(),
+                    false,
+                    is_hit(win, "pref-export-log"),
+                    p,
+                ),
+            ]);
+            setting_group("本地数据与缓存维护", None, CARD_MAX_WIDTH, storage_rows, p)
+        })
+        .child(setting_group(
+            "软件更新",
+            None,
+            CARD_MAX_WIDTH,
+            vec![prefs_switch_row(
+                &app_entity,
+                "pref-check-updates",
+                "启动时检查更新",
+                Some("启动约 10 秒后读取 GitHub 最新发布；发现新版本时在「关于 KiteMail」中提示并支持安装"),
+                prefs.check_updates,
+                false,
+                is_hit(win, "pref-check-updates"),
+                |p, val| p.check_updates = val,
+                p,
+            )],
+            p,
+        ))
+        .child(setting_group(
+            "关于 KiteMail",
+            None,
+            CARD_MAX_WIDTH,
+            vec![
+                info_row(
+                    "pref-about-version",
+                    "版本号",
+                    format!("v{}", crate::app::app_version()),
+                    is_hit(win, "pref-about-version"),
+                    p,
+                ),
+                info_row(
+                    "pref-about-engine",
+                    "界面与通信内核",
+                    "GPUI Kit + IMAP IDLE + Microsoft Graph OAuth2",
+                    false,
+                    p,
+                ),
+            ],
+            p,
+        ))
+        .into_any_element()
+}

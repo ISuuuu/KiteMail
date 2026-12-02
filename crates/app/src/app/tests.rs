@@ -1,0 +1,2049 @@
+use super::*;
+
+// ---- 审计第 6 项：按账号轮询周期 ----
+
+fn poll_account(id: u32, interval_minutes: Option<u32>) -> PollAccount {
+    PollAccount {
+        id,
+        interval_minutes,
+    }
+}
+
+/// `Some(正数)` 覆盖全局：账号 1 每 5 分钟，账号 2 继承全局 60 分钟。
+#[test]
+fn poll_due_honours_account_override() {
+    let accounts = [
+        poll_account(
+            1,
+            effective_poll_minutes(
+                &AccountConfig {
+                    id: 1,
+                    sync_interval_minutes: Some(5),
+                    ..Default::default()
+                },
+                60,
+            ),
+        ),
+        poll_account(
+            2,
+            effective_poll_minutes(
+                &AccountConfig {
+                    id: 2,
+                    sync_interval_minutes: None,
+                    ..Default::default()
+                },
+                60,
+            ),
+        ),
+    ];
+    assert_eq!(accounts[0].interval_minutes, Some(5));
+    assert_eq!(accounts[1].interval_minutes, Some(60));
+
+    let t0 = Instant::now();
+    let mut last = HashMap::new();
+    last.insert(1u32, t0);
+    last.insert(2u32, t0);
+
+    // 6 分钟后只有 5 分钟周期的账号到期。
+    assert_eq!(
+        due_poll_accounts(&accounts, &last, t0 + Duration::from_secs(360)),
+        vec![1]
+    );
+    // 60 分钟后两个都到期。
+    assert_eq!(
+        due_poll_accounts(&accounts, &last, t0 + Duration::from_secs(3600)),
+        vec![1, 2]
+    );
+}
+
+/// `Some(0)` 停止该账号的定时轮询；全局 0（仅手动）时继承者也不轮询。
+#[test]
+fn poll_due_stops_at_zero_and_manual_global() {
+    let stopped = effective_poll_minutes(
+        &AccountConfig {
+            id: 1,
+            sync_interval_minutes: Some(0),
+            ..Default::default()
+        },
+        5,
+    );
+    assert_eq!(stopped, None);
+    let inherited_manual = effective_poll_minutes(
+        &AccountConfig {
+            id: 2,
+            sync_interval_minutes: None,
+            ..Default::default()
+        },
+        0,
+    );
+    assert_eq!(inherited_manual, None);
+
+    let accounts = [poll_account(1, stopped), poll_account(2, inherited_manual)];
+    let t0 = Instant::now();
+    // 没有同步记录也不再自动入列：只手动同步的账号不该被定时器叫醒。
+    assert!(due_poll_accounts(&accounts, &HashMap::new(), t0).is_empty());
+    assert!(
+        due_poll_accounts(&accounts, &HashMap::new(), t0 + Duration::from_secs(86_400)).is_empty()
+    );
+}
+
+/// 全局手动时不轮询，但账号级 `Some(正数)` 仍按自己的周期覆盖全局。
+#[test]
+fn poll_override_beats_manual_global() {
+    let minutes = effective_poll_minutes(
+        &AccountConfig {
+            id: 3,
+            sync_interval_minutes: Some(15),
+            ..Default::default()
+        },
+        0,
+    );
+    assert_eq!(minutes, Some(15));
+}
+
+/// 禁用 / 删除的账号不进到期表；编辑过的账号从当前时刻重新起算。
+#[test]
+fn poll_schedule_drops_disabled_and_recomputes_edited() {
+    let t0 = Instant::now();
+    let mut prev = HashMap::new();
+    prev.insert(1u32, t0);
+    prev.insert(2u32, t0);
+    prev.insert(3u32, t0);
+
+    let before = [
+        AccountConfig {
+            id: 1,
+            sync_interval_minutes: Some(30),
+            ..Default::default()
+        },
+        AccountConfig {
+            id: 2,
+            sync_interval_minutes: None,
+            enabled: false,
+            ..Default::default()
+        },
+        AccountConfig {
+            id: 3,
+            sync_interval_minutes: None,
+            ..Default::default()
+        },
+    ];
+    // 1 改成每 5 分钟；2 被停用；3 保持不变；4 是新增账号。
+    let after = [
+        AccountConfig {
+            id: 1,
+            sync_interval_minutes: Some(5),
+            ..Default::default()
+        },
+        AccountConfig {
+            id: 2,
+            enabled: false,
+            ..Default::default()
+        },
+        AccountConfig {
+            id: 3,
+            sync_interval_minutes: None,
+            ..Default::default()
+        },
+        AccountConfig {
+            id: 4,
+            ..Default::default()
+        },
+    ];
+    let now = t0 + Duration::from_secs(60);
+    let next = refresh_poll_schedule(&after, &before, &prev, now);
+    assert!(!next.contains_key(&2), "停用账号不进到期表");
+    assert_eq!(next.get(&1), Some(&now), "改过周期后重新起算");
+    assert_eq!(next.get(&3), Some(&t0), "未变的账号沿用原记录");
+    assert_eq!(next.get(&4), Some(&now), "新账号从此刻起算");
+
+    // 停用账号对应的旧记录也一并清掉。
+    assert_eq!(next.len(), 3);
+}
+
+/// 推送与定时同时到达：推送同步完成后本轮完成时间被刷新，定时器不再补一次。
+#[test]
+fn poll_tick_skips_account_synced_by_push() {
+    let t0 = Instant::now();
+    let accounts = [poll_account(1, Some(5))];
+    let mut last = HashMap::new();
+    last.insert(1u32, t0);
+    // 5 分钟到点前，推送已经完成一次同步（`AccountSyncFinished` 刷新了时刻）。
+    let pushed_at = t0 + Duration::from_secs(120);
+    last.insert(1u32, pushed_at);
+    assert!(due_poll_accounts(&accounts, &last, t0 + Duration::from_secs(300)).is_empty());
+    // 推送那次之后满一个周期才轮到定时轮询。
+    assert_eq!(
+        due_poll_accounts(&accounts, &last, pushed_at + Duration::from_secs(300)),
+        vec![1]
+    );
+}
+
+/// 两个账号不同频率：各自按时钟到期，互不牵连。
+#[test]
+fn poll_due_two_accounts_keep_their_own_clock() {
+    let accounts = [poll_account(1, Some(1)), poll_account(2, Some(30))];
+    let t0 = Instant::now();
+    let mut last = HashMap::new();
+    last.insert(1u32, t0);
+    last.insert(2u32, t0);
+    assert_eq!(
+        due_poll_accounts(&accounts, &last, t0 + Duration::from_secs(60)),
+        vec![1]
+    );
+    assert_eq!(
+        due_poll_accounts(&accounts, &last, t0 + Duration::from_secs(120)),
+        vec![1]
+    );
+    assert_eq!(
+        due_poll_accounts(&accounts, &last, t0 + Duration::from_secs(1800)),
+        vec![1, 2]
+    );
+}
+
+/// 同一条判定走账号配置入口：覆盖值、全局间隔与停用状态一起生效。
+#[test]
+fn poll_due_from_account_configs() {
+    let accounts = [
+        AccountConfig {
+            id: 1,
+            sync_interval_minutes: Some(1),
+            ..Default::default()
+        },
+        AccountConfig {
+            id: 2,
+            sync_interval_minutes: Some(30),
+            ..Default::default()
+        },
+        AccountConfig {
+            id: 3,
+            sync_interval_minutes: Some(1),
+            enabled: false,
+            ..Default::default()
+        },
+        AccountConfig {
+            id: 4,
+            sync_interval_minutes: Some(0),
+            ..Default::default()
+        },
+    ];
+    let t0 = Instant::now();
+    let mut last = HashMap::new();
+    for id in [1u32, 2, 3, 4] {
+        last.insert(id, t0);
+    }
+    // 停用（3）与仅手动（4）都不入列；1 分钟周期的 1 先到期。
+    assert_eq!(
+        poll_due_accounts(&accounts, 5, &last, t0 + Duration::from_secs(60)),
+        vec![1]
+    );
+    assert_eq!(
+        poll_due_accounts(&accounts, 5, &last, t0 + Duration::from_secs(1800)),
+        vec![1, 2]
+    );
+}
+
+// ---- WP-10-3 正文格式与语法插入 ----
+
+/// 有选区时包裹选区，无选区时用占位文案。
+#[test]
+fn compose_markup_wraps_selection_or_uses_placeholder() {
+    assert_eq!(ComposeMarkup::Bold.wrap("重点"), "**重点**");
+    assert_eq!(ComposeMarkup::Bold.wrap(""), "**粗体**");
+    assert_eq!(ComposeMarkup::Italic.wrap("斜"), "*斜*");
+    assert_eq!(ComposeMarkup::Strike.wrap("删"), "~~删~~");
+    assert_eq!(ComposeMarkup::InlineCode.wrap("a=1"), "`a=1`");
+    assert_eq!(ComposeMarkup::Link.wrap("官网"), "[官网](https://)");
+    assert_eq!(ComposeMarkup::CodeBlock.wrap("x=1"), "```\nx=1\n```");
+}
+
+/// 列表 / 引用按行加前缀，空行原样保留；有序列表逐行递增编号。
+#[test]
+fn compose_markup_prefixes_lines() {
+    assert_eq!(ComposeMarkup::BulletList.wrap("a\nb"), "- a\n- b");
+    assert_eq!(
+        ComposeMarkup::Quote.wrap("一句\n\n两句"),
+        "> 一句\n\n> 两句"
+    );
+    assert_eq!(ComposeMarkup::NumberedList.wrap("甲\n乙"), "1. 甲\n2. 乙");
+}
+
+/// 源码与纯文本模式直接编辑正文，格式化工具只显示在富文本模式。
+#[test]
+fn only_rich_offers_the_toolbar() {
+    assert!(ComposeFormat::Rich.has_format_toolbar());
+    assert!(!ComposeFormat::Markdown.has_format_toolbar());
+    assert!(!ComposeFormat::Html.has_format_toolbar());
+    assert!(!ComposeFormat::Plain.has_format_toolbar());
+}
+
+/// 格式标识的存入 / 读回是可逆的，未知值退回默认格式。
+#[test]
+fn compose_format_round_trips_through_storage_string() {
+    for format in ComposeFormat::ALL {
+        assert_eq!(ComposeFormat::from_str_lossy(format.as_str()), format);
+    }
+    assert_eq!(ComposeFormat::from_str_lossy(""), ComposeFormat::Rich);
+    assert_eq!(ComposeFormat::from_str_lossy("md"), ComposeFormat::Markdown);
+}
+
+// ---- WP-10-1 收件人胶囊 ----
+
+/// 裸地址、`Name <addr>` 与半成品显示名三种输入的解析结果。
+#[test]
+fn recipient_pill_parses_addresses_and_display_names() {
+    let bare = RecipientPill::parse("marcus@studio.dev").expect("裸地址应解析成功");
+    assert_eq!(bare.label, "marcus@studio.dev");
+    assert_eq!(bare.address, "marcus@studio.dev");
+    assert!(bare.valid);
+
+    let named = RecipientPill::parse(" 张三 <zhang@exmail.qq.com> ").expect("带显示名应解析成功");
+    assert_eq!(named.label, "张三");
+    assert_eq!(named.address, "zhang@exmail.qq.com");
+    assert!(named.valid);
+    assert_eq!(named.to_field_text(), "张三 <zhang@exmail.qq.com>");
+
+    // 只写显示名：成胶囊但标红（valid = false），提示用户补全地址。
+    let half = RecipientPill::parse("李四").expect("显示名也应成胶囊");
+    assert!(!half.valid);
+    assert_eq!(half.label, "李四");
+    assert_eq!(half.address, "李四");
+
+    assert!(RecipientPill::parse("   ").is_none());
+}
+
+/// 邮箱格式校验的边界值。
+#[test]
+fn looks_like_address_rejects_malformed_input() {
+    assert!(looks_like_address("a@b.co"));
+    assert!(looks_like_address("first.last+tag@mail.example.com"));
+    assert!(!looks_like_address(""));
+    assert!(!looks_like_address("张三"));
+    assert!(!looks_like_address("no-at-sign.com"));
+    assert!(!looks_like_address("a@b")); // 域名无点
+    assert!(!looks_like_address("a@.com")); // 域名以点开头
+    assert!(!looks_like_address("a@b.")); // 域名以点结尾
+    assert!(!looks_like_address("@b.com")); // 本地段为空
+    assert!(!looks_like_address("a b@c.com")); // 含空格
+    assert!(!looks_like_address("a@b@c.com")); // 多个 @ 时域名段仍可解析，但本地段含 @
+}
+
+/// WP-10-2：From 身份文本的三种形态（有名字、只有地址、名字为空）。
+#[test]
+fn format_identity_covers_name_and_address_combinations() {
+    assert_eq!(
+        format_identity("Marcus Chen", "marcus@studio.dev"),
+        "Marcus Chen <marcus@studio.dev>"
+    );
+    assert_eq!(
+        format_identity("", "marcus@studio.dev"),
+        "marcus@studio.dev"
+    );
+    assert_eq!(
+        format_identity("  Marcus  ", "  marcus@studio.dev  "),
+        "Marcus <marcus@studio.dev>"
+    );
+    // 地址为空时退化为只显示名字（账号未配置完的中间态）。
+    assert_eq!(format_identity("Marcus", ""), "Marcus");
+}
+
+/// WP-10-2：Reply-To 允许逗号分隔多个地址，非法项必须被识别出来。
+#[test]
+fn reply_to_parts_validate_like_recipients() {
+    let valid = |raw: &str| -> bool {
+        split_recipient_parts(raw)
+            .into_iter()
+            .filter(|p| !p.trim().is_empty())
+            .all(|p| RecipientPill::parse(p.trim()).is_some_and(|pill| pill.valid))
+    };
+    assert!(valid("reply@example.com"));
+    assert!(valid("Support <support@example.com>, ops@example.com"));
+    assert!(!valid("not-an-address"));
+    assert!(!valid("ok@example.com, broken@"));
+}
+
+/// 逗号 / 分号切分：`<>` 内的分隔符不算分隔符，全角符号同样识别。
+#[test]
+fn split_recipient_parts_respects_angle_brackets() {
+    assert_eq!(
+        split_recipient_parts("a@x.com, b@y.com"),
+        vec!["a@x.com", " b@y.com"]
+    );
+    // `<>` 内的分隔符不切分（地址本身含逗号的极端情形）。
+    assert_eq!(
+        split_recipient_parts("Name <a,b@x.com>, k@y.com"),
+        vec!["Name <a,b@x.com>", " k@y.com"]
+    );
+    // 尖括号外的逗号一律视为分隔符：未加引号的显示名 `Doe, John` 无法与
+    // 分隔符区分（RFC 5322 要求用 `"Doe, John" <..>`），按分隔符处理。
+    assert_eq!(
+        split_recipient_parts("Doe, John <j@x.com>"),
+        vec!["Doe", " John <j@x.com>"]
+    );
+    assert_eq!(
+        split_recipient_parts("a@x.com；b@y.com，c@z.com"),
+        vec!["a@x.com", "b@y.com", "c@z.com"]
+    );
+    // 末尾分隔符切出一个空段，由调用方按空白丢弃。
+    assert_eq!(split_recipient_parts("a@x.com,"), vec!["a@x.com", ""]);
+}
+
+/// 胶囊「移到下一个字段」按 To -> Cc -> Bcc -> To 循环。
+#[test]
+fn compose_address_field_cycles_forward() {
+    assert_eq!(ComposeAddressField::To.next(), ComposeAddressField::Cc);
+    assert_eq!(ComposeAddressField::Cc.next(), ComposeAddressField::Bcc);
+    assert_eq!(ComposeAddressField::Bcc.next(), ComposeAddressField::To);
+    assert_eq!(ComposeAddressField::To.index(), 0);
+    assert_eq!(ComposeAddressField::Bcc.index(), 2);
+}
+
+#[test]
+fn split_sender_parses_display_name_and_email() {
+    let (name, email) = split_sender("Marcus Chen <marcus@studio.dev>");
+    assert_eq!(name, "Marcus Chen");
+    assert_eq!(email, "marcus@studio.dev");
+    let (name, email) = split_sender("marcus@studio.dev");
+    assert_eq!(name, "marcus@studio.dev");
+    assert_eq!(email, "");
+    let (name, email) = split_sender(" 张三 <zhang@exmail.qq.com> ");
+    assert_eq!(name, "张三");
+    assert_eq!(email, "zhang@exmail.qq.com");
+}
+
+#[test]
+fn unified_inbox_constant_stays_zero() {
+    assert_eq!(UNIFIED_INBOX_FOLDER_ID, 0);
+}
+
+/// 阶段 3：last_view 字符串 ↔ 统一视图映射（未知值回落 None）。
+#[test]
+fn last_view_strings_map_back_to_views() {
+    assert_eq!(
+        HylkiApp::current_view_from_last(Some("unified")),
+        Some(CurrentView::UnifiedInbox)
+    );
+    assert_eq!(
+        HylkiApp::current_view_from_last(Some("unread")),
+        Some(CurrentView::Unread)
+    );
+    assert_eq!(
+        HylkiApp::current_view_from_last(Some("starred")),
+        Some(CurrentView::Starred)
+    );
+    assert_eq!(
+        HylkiApp::current_view_from_last(Some("sent")),
+        Some(CurrentView::Sent)
+    );
+    assert_eq!(
+        HylkiApp::current_view_from_last(Some("drafts")),
+        Some(CurrentView::Drafts)
+    );
+    assert_eq!(
+        HylkiApp::current_view_from_last(Some("archive")),
+        Some(CurrentView::Archive)
+    );
+    assert_eq!(HylkiApp::current_view_from_last(Some("bogus")), None);
+    assert_eq!(HylkiApp::current_view_from_last(None), None);
+}
+
+#[test]
+fn detect_new_unread_skips_initial_load_and_reports_subsequent_growth() {
+    let mut baseline = BTreeMap::new();
+    // 首次启动加载缓存或初始同步：只记录基线，不触发新邮件通知。
+    assert_eq!(detect_new_unread(&mut baseline, 1, 10), 0);
+    // 未读数不变：不触发通知。
+    assert_eq!(detect_new_unread(&mut baseline, 1, 10), 0);
+    // 后台同步新增 3 封未读：返回增量 3。
+    assert_eq!(detect_new_unread(&mut baseline, 1, 13), 3);
+    // 用户阅读后未读下降：更新基线且不触发通知。
+    assert_eq!(detect_new_unread(&mut baseline, 1, 8), 0);
+    // 再次收到 1 封新邮件：基于最新基线 8 返回 1。
+    assert_eq!(detect_new_unread(&mut baseline, 1, 9), 1);
+}
+
+/// 发信提示音只认 worker 确认投递成功这一终态：撤销、仅落盘排队、投递
+/// 失败与已发副本保存失败都不发声（后者与成功事件紧邻，会重复响）。
+#[test]
+fn send_sound_fires_only_for_confirmed_delivery() {
+    assert!(is_delivery_confirmed(&WorkerEvent::DraftSent {
+        account_id: 1,
+        outbox_id: 2,
+        subject: "周报".to_string(),
+    }));
+    assert!(!is_delivery_confirmed(&WorkerEvent::OutboxEnqueued {
+        token: 1,
+        account_id: 1,
+        outbox_id: 2,
+        send_at: Some(0),
+        scheduled: false,
+    }));
+    assert!(!is_delivery_confirmed(&WorkerEvent::OutboxUndoResult {
+        token: 1,
+        account_id: 1,
+        outbox_id: 2,
+        result: Ok(UndoOutboxOutcome::NotFound),
+    }));
+    assert!(!is_delivery_confirmed(&WorkerEvent::OutboxDeliveryFailed {
+        account_id: 1,
+        outbox_id: 2,
+        status: kitemail_mail_core::OutboxStatus::Failed,
+        subject: "周报".to_string(),
+        message: "SMTP 拒绝".to_string(),
+    }));
+    assert!(!is_delivery_confirmed(&WorkerEvent::SentCopySaveFailed {
+        account_id: 1,
+        outbox_id: 2,
+        subject: "周报".to_string(),
+        message: "APPEND 失败".to_string(),
+    }));
+}
+
+/// 任务四：统一视图历史可用性只统计 `enabled && in_unified` 账号的 INBOX，
+/// 与列表、未读数、分页拉取同范围（对齐 worker 端 unified_account_ids）。
+#[test]
+fn unified_view_has_more_remote_filters_account_scope() {
+    let acc_a = AccountConfig {
+        id: 1,
+        email: "a@qq.com".into(),
+        ..Default::default()
+    };
+    let mut acc_b = AccountConfig {
+        id: 2,
+        email: "b@qq.com".into(),
+        ..Default::default()
+    };
+    acc_b.in_unified = false;
+    let mut acc_c = AccountConfig {
+        id: 3,
+        email: "c@qq.com".into(),
+        ..Default::default()
+    };
+    acc_c.enabled = false;
+    let accounts = vec![acc_a.clone(), acc_b.clone(), acc_c];
+
+    let folder = |id: u32, account_id: u32, more: bool| FolderSummary {
+        id,
+        account_id,
+        name: "收件箱".into(),
+        path: "INBOX".into(),
+        unread_count: 0,
+        total_count: 10,
+        has_more_remote: more,
+    };
+    let mut folders_by_account = BTreeMap::new();
+    folders_by_account.insert(1u32, vec![folder(11, 1, false)]);
+    folders_by_account.insert(2u32, vec![folder(22, 2, true)]);
+    folders_by_account.insert(3u32, vec![folder(33, 3, true)]);
+
+    // 退出统一视图（B）与停用（C）账号的历史不计入统一视图可用性。
+    assert!(!unified_view_has_more_remote(
+        &accounts,
+        &folders_by_account
+    ));
+    assert!(!account_in_unified_scope(&accounts, 2));
+    assert!(!account_in_unified_scope(&accounts, 3));
+
+    folders_by_account.insert(1u32, vec![folder(11, 1, true)]);
+    assert!(unified_view_has_more_remote(&accounts, &folders_by_account));
+
+    // 未知账号（本地列表中不存在）按范围外处理。
+    assert!(!account_in_unified_scope(&accounts, 99));
+}
+
+/// 任务四：批次完成事件驱动的排队节制——同一索引任务最多一个在途批次，
+/// 批次按完成事件逐个排队（事件驱动而非循环连发）。
+#[test]
+fn backfill_drive_state_queues_one_batch_at_a_time() {
+    let mut state = BackfillDriveState::default();
+    let mut queued = 0usize;
+    let drive = |state: &mut BackfillDriveState, queued: &mut usize| {
+        if state.should_queue() {
+            state.on_batch_queued();
+            *queued += 1;
+        }
+    };
+
+    // 首屏就绪：排第 1 批；在途期间任何再次驱动（FoldersLoaded / 页面刷新）都不排队。
+    drive(&mut state, &mut queued);
+    drive(&mut state, &mut queued);
+    assert_eq!(queued, 1);
+
+    // 批次完成（仍有候选）：清除在途并续排下一批——每个完成事件至多排队一次，
+    // 单队列顺序消费保证前台读写信、搜索请求可在批次之间插队。
+    state.on_batch_done(true);
+    drive(&mut state, &mut queued);
+    assert_eq!(queued, 2);
+    assert!(state.in_flight);
+    drive(&mut state, &mut queued);
+    assert_eq!(queued, 2);
+
+    // worker 回无待索引目标：本轮结束，空闲也不再排队。
+    state.on_batch_done(false);
+    assert!(!state.should_queue());
+    drive(&mut state, &mut queued);
+    assert_eq!(queued, 2);
+
+    // 账号范围变化（保存 / 启停 / 新文件夹）重新允许探测。
+    state.on_scope_refresh();
+    drive(&mut state, &mut queued);
+    assert_eq!(queued, 3);
+    assert!(state.in_flight);
+}
+
+#[test]
+fn capture_window_geometry_updates_windowed_and_maximized_states() {
+    use gpui_kit::{size, Bounds};
+    let mut prefs = AppPreferences::default();
+
+    let b1 = Bounds::new(point(px(10.0), px(20.0)), size(px(1400.0), px(860.0)));
+    assert!(capture_window_geometry(
+        &mut prefs,
+        WindowBounds::Windowed(b1)
+    ));
+    assert_eq!(prefs.window_width, Some(1400.0));
+    assert_eq!(prefs.window_height, Some(860.0));
+    assert!(!prefs.window_maximized);
+
+    // 相同尺寸再次保存应返回 false。
+    assert!(!capture_window_geometry(
+        &mut prefs,
+        WindowBounds::Windowed(b1)
+    ));
+
+    // 最大化状态：更新 window_maximized 且保留 restore bounds。
+    assert!(capture_window_geometry(
+        &mut prefs,
+        WindowBounds::Maximized(b1)
+    ));
+    assert!(prefs.window_maximized);
+    assert_eq!(prefs.window_width, Some(1400.0));
+    assert_eq!(prefs.window_height, Some(860.0));
+
+    // 最小化退化尺寸 (0x0) 不应覆盖已记录的有效宽高。
+    let degenerate = Bounds::new(point(px(0.0), px(0.0)), size(px(0.0), px(0.0)));
+    assert!(!capture_window_geometry(
+        &mut prefs,
+        WindowBounds::Maximized(degenerate)
+    ));
+    assert_eq!(prefs.window_width, Some(1400.0));
+    assert_eq!(prefs.window_height, Some(860.0));
+}
+
+#[test]
+fn compute_default_collapsed_cards_keeps_newest_and_current_expanded() {
+    let make_tm = |id: u32, unread: bool| kitemail_mail_core::ThreadMessage {
+        id,
+        rfc_message_id: format!("<{id}@test>"),
+        subject: "Test".to_string(),
+        sender: "a@test".to_string(),
+        recipients: "b@test".to_string(),
+        cc: String::new(),
+        date_display: "10:00".to_string(),
+        date_ts: 0,
+        unread,
+        body_text: "body".to_string(),
+        body_html: None,
+        body_loaded: true,
+        flagged: false,
+        attachments: Vec::new(),
+        uid: id,
+        folder_path: "INBOX".to_string(),
+        receipt: None,
+        receipt_answer: None,
+    };
+    let detail = MessageDetail {
+        id: 2,
+        account_id: 1,
+        folder_id: 1,
+        folder_path: "INBOX".to_string(),
+        uid: 2,
+        rfc_message_id: "<2@test>".to_string(),
+        sender: "a@test".to_string(),
+        recipients: "b@test".to_string(),
+        cc: String::new(),
+        subject: "Test".to_string(),
+        date_display: "10:00".to_string(),
+        date_ts: 0,
+        body_text: "body".to_string(),
+        body_html: None,
+        flagged: false,
+        attachments: Vec::new(),
+        // 降序：4 最新，3 未读，2 当前，1 已读最早。
+        thread_messages: vec![
+            make_tm(4, false),
+            make_tm(3, true),
+            make_tm(2, false),
+            make_tm(1, false),
+        ],
+        unsubscribe_url: None,
+        unsubscribe_one_click: false,
+        auth_results: None,
+        receipt: None,
+        receipt_answer: None,
+        sender_check: None,
+        pgp_status: None,
+    };
+
+    let folded_all = compute_default_collapsed_cards(&detail, true, "all_but_newest");
+    assert!(folded_all.contains(&1));
+    assert!(folded_all.contains(&3));
+    assert!(!folded_all.contains(&2));
+    assert!(!folded_all.contains(&4));
+
+    // 仅折叠已读模式应保留未读邮件 #3 展开。
+    let folded_read = compute_default_collapsed_cards(&detail, true, "read");
+    assert!(folded_read.contains(&1));
+    assert!(!folded_read.contains(&3));
+    assert!(!folded_read.contains(&2));
+    assert!(!folded_read.contains(&4));
+
+    let unfolded = compute_default_collapsed_cards(&detail, true, "never");
+    assert!(unfolded.is_empty());
+}
+
+#[test]
+fn append_signature_inserts_standard_separator() {
+    assert_eq!(append_signature("hello", ""), "hello");
+    assert_eq!(append_signature("hello", "   \n "), "hello");
+    assert_eq!(
+        append_signature("", "张三\n研发部"),
+        "\n\n-- \n张三\n研发部"
+    );
+    assert_eq!(
+        append_signature("\n\n--- 原始邮件 ---\n正文\n", "Best,\nAlice  "),
+        "\n\n--- 原始邮件 ---\n正文\n\n-- \nBest,\nAlice"
+    );
+    assert_eq!(
+        append_signature_with_dashes("", "Alice", false, false, ComposeFormat::Rich),
+        "\n\nAlice"
+    );
+    let above = insert_signature_with_quote(
+        "\n\n--- 引用 ---\n原文",
+        "Alice",
+        false,
+        true,
+        true,
+        ComposeFormat::Rich,
+    );
+    assert!(above.starts_with("\n\n-- \nAlice\n\n--- 引用 ---"));
+    let below = insert_signature_with_quote(
+        "\n\n--- 引用 ---\n原文",
+        "Alice",
+        false,
+        false,
+        false,
+        ComposeFormat::Rich,
+    );
+    assert!(below.ends_with("--- 引用 ---\n原文\n\nAlice"));
+}
+
+/// HTML 签名在 HTML 正文里保留真实标签；在富文本 / 纯文本正文里先转成
+/// 对应表示，不能把标签当文字发出去。
+#[test]
+fn html_signature_follows_the_body_format() {
+    assert_eq!(
+        append_signature_with_dashes(
+            "<p>hi</p>",
+            "<p><b>Ada</b></p>",
+            true,
+            true,
+            ComposeFormat::Html,
+        ),
+        "<p>hi</p>\n\n<div class=\"kitemail-sig\"><br>-- <br><p><b>Ada</b></p></div>"
+    );
+
+    let rich =
+        append_signature_with_dashes("", "<p><b>Ada</b></p>", true, true, ComposeFormat::Rich);
+    assert!(rich.contains("**Ada**"), "{rich}");
+    assert!(!rich.contains("<p>"), "{rich}");
+
+    let plain =
+        append_signature_with_dashes("", "<p><b>Ada</b></p>", true, false, ComposeFormat::Plain);
+    assert_eq!(plain.trim(), "Ada");
+}
+
+#[test]
+fn has_unsaved_compose_content_detects_any_non_empty_field_or_attachment() {
+    assert!(!has_unsaved_compose_content("", " ", "", "\n", "  ", 0));
+    assert!(has_unsaved_compose_content("a@b.com", "", "", "", "", 0));
+    assert!(has_unsaved_compose_content("", "", "", "主题", "", 0));
+    assert!(has_unsaved_compose_content("", "", "", "", "正文", 0));
+    assert!(has_unsaved_compose_content("", "", "", "", "", 1));
+}
+
+#[test]
+fn contact_autocomplete_filters_limits_dedupes_and_applies() {
+    let contacts = vec![
+        KnownContact {
+            name: "林晓明".to_string(),
+            email: "xiaoming@example.com".to_string(),
+            message_count: 10,
+            ..KnownContact::default()
+        },
+        KnownContact {
+            name: "陈思远".to_string(),
+            email: "siyuan@example.org".to_string(),
+            message_count: 8,
+            ..KnownContact::default()
+        },
+        KnownContact {
+            name: String::new(),
+            email: "alice@example.com".to_string(),
+            message_count: 6,
+            ..KnownContact::default()
+        },
+        KnownContact {
+            name: "Bob".to_string(),
+            email: "bob@example.com".to_string(),
+            message_count: 5,
+            ..KnownContact::default()
+        },
+        KnownContact {
+            name: "Carol".to_string(),
+            email: "carol@example.com".to_string(),
+            message_count: 4,
+            ..KnownContact::default()
+        },
+        KnownContact {
+            name: "Dave".to_string(),
+            email: "dave@example.com".to_string(),
+            message_count: 3,
+            ..KnownContact::default()
+        },
+        KnownContact {
+            name: "Eve".to_string(),
+            email: "eve@example.com".to_string(),
+            message_count: 2,
+            ..KnownContact::default()
+        },
+    ];
+
+    // 空输入不弹建议
+    assert!(filter_contact_suggestions("", &contacts, 5).is_empty());
+    assert!(filter_contact_suggestions("xiaoming@example.com, ", &contacts, 5).is_empty());
+
+    // 最多返回 5 条
+    let many = filter_contact_suggestions("example", &contacts, 5);
+    assert_eq!(many.len(), 5);
+
+    // 排除前面已经填过的联系人
+    let after_first =
+        filter_contact_suggestions("林晓明 <xiaoming@example.com>, xiao", &contacts, 5);
+    assert!(after_first.is_empty());
+
+    // 中文姓名匹配 + 补全追加逗号
+    let matched = filter_contact_suggestions("思远", &contacts, 5);
+    assert_eq!(matched.len(), 1);
+    assert_eq!(
+        apply_contact_completion("林晓明 <xiaoming@example.com>, 思远", matched[0]),
+        "林晓明 <xiaoming@example.com>, 陈思远 <siyuan@example.org>, "
+    );
+
+    // 无姓名联系人直接补全邮箱并追加逗号
+    assert_eq!(
+        apply_contact_completion("ali", &contacts[2]),
+        "alice@example.com, "
+    );
+}
+
+#[test]
+fn next_adjacent_index_respects_bounds() {
+    assert_eq!(next_adjacent_index(None, 0, 1), None);
+    assert_eq!(next_adjacent_index(None, 3, 1), Some(0));
+    assert_eq!(next_adjacent_index(None, 3, -1), Some(2));
+    assert_eq!(next_adjacent_index(Some(0), 3, 1), Some(1));
+    assert_eq!(next_adjacent_index(Some(0), 3, -1), None);
+    assert_eq!(next_adjacent_index(Some(2), 3, 1), None);
+    assert_eq!(next_adjacent_index(Some(2), 3, -1), Some(1));
+}
+
+/// F-2：删除 / 归档后自动推进的目标下标（优先后一封，末尾则上一封，单封不推进）。
+#[test]
+fn next_index_after_removal_advances_to_neighbor() {
+    assert_eq!(next_index_after_removal(0, 0), None);
+    assert_eq!(next_index_after_removal(0, 1), None);
+    assert_eq!(next_index_after_removal(0, 2), Some(1));
+    assert_eq!(next_index_after_removal(1, 2), Some(0));
+    assert_eq!(next_index_after_removal(2, 5), Some(3));
+    assert_eq!(next_index_after_removal(4, 5), Some(3));
+}
+
+/// F-1：单键动作共用守卫（Mail 阅读态 + 无浮层 + 非文本输入 + 偏好开关）。
+#[test]
+fn single_key_guard_requires_mail_reader_no_modal_and_pref() {
+    let ok = |text_input_focused, single_key_enabled| {
+        single_key_guard_allows(
+            ActiveModal::None,
+            MainContentView::Mail,
+            RightPaneMode::Reader,
+            text_input_focused,
+            single_key_enabled,
+        )
+    };
+    // 成功路径：阅读态、无浮层、无输入焦点、开关开启。
+    assert!(ok(false, true));
+    // 关闭单键偏好后不生效。
+    assert!(!ok(false, false));
+    // 文本输入聚焦（搜索框 / 写信输入）时不生效。
+    assert!(!ok(true, true));
+    // 浮层打开 / 非阅读态 / 非邮件视图均不生效。
+    assert!(!single_key_guard_allows(
+        ActiveModal::Shortcuts,
+        MainContentView::Mail,
+        RightPaneMode::Reader,
+        false,
+        true
+    ));
+    assert!(!single_key_guard_allows(
+        ActiveModal::None,
+        MainContentView::Mail,
+        RightPaneMode::Compose,
+        false,
+        true
+    ));
+    assert!(!single_key_guard_allows(
+        ActiveModal::None,
+        MainContentView::Contacts,
+        RightPaneMode::Reader,
+        false,
+        true
+    ));
+}
+
+/// B-2：Trash / Junk 文件夹判定（对齐 cache.rs 匹配规则）。
+#[test]
+fn trash_or_junk_folder_detection_matches_cache_rules() {
+    assert!(is_trash_or_junk_folder("已删除", "INBOX/Trash"));
+    assert!(is_trash_or_junk_folder("", "Deleted Messages"));
+    assert!(is_trash_or_junk_folder("垃圾邮件", "Junk"));
+    assert!(is_trash_or_junk_folder("", "spam"));
+    // 普通文件夹不误判。
+    assert!(!is_trash_or_junk_folder("收件箱", "INBOX"));
+    assert!(!is_trash_or_junk_folder("已发送", "Sent"));
+    assert!(!is_trash_or_junk_folder("归档", "Archive"));
+}
+
+/// L-6：阅读器位置枚举与偏好字符串互转（未知值返回 None，加载侧回落 Right）。
+#[test]
+fn reader_position_key_roundtrip() {
+    assert_eq!(ReaderPosition::default(), ReaderPosition::Right);
+    for (key, expected) in [
+        ("right", ReaderPosition::Right),
+        ("below", ReaderPosition::Below),
+        ("off", ReaderPosition::Hidden),
+    ] {
+        assert_eq!(ReaderPosition::from_key(key), Some(expected));
+        assert_eq!(expected.key(), key);
+    }
+    // 未知 / 旧值不解析成功（加载端 unwrap_or_default 回落 Right）。
+    assert_eq!(ReaderPosition::from_key("under"), None);
+    assert_eq!(ReaderPosition::from_key(""), None);
+    assert_eq!(ReaderPosition::from_key("true"), None);
+}
+
+/// L-2：单行表格模式迟滞阈值（进入 ≥600，退出 <560，区间内保持原状态）。
+#[test]
+fn list_wide_hysteresis_matches_original_thresholds() {
+    // 未进入宽模式：≥600 才进入。
+    assert!(!list_wide_next(false, 559.0));
+    assert!(!list_wide_next(false, 599.0));
+    assert!(list_wide_next(false, 600.0));
+    assert!(list_wide_next(false, 900.0));
+    // 已进入宽模式：<560 才退出，560~599 区间保持。
+    assert!(list_wide_next(true, 600.0));
+    assert!(list_wide_next(true, 560.0));
+    assert!(list_wide_next(true, 599.0));
+    assert!(!list_wide_next(true, 559.0));
+}
+
+/// P3：半屏自动窄轨断点（对齐 Linux adw::Breakpoint MaxWidth 1094px：
+/// ≤1094 进入窄轨，>1094 还原宽栏，无迟滞）。
+#[test]
+fn auto_rail_breakpoint_matches_linux_semantics() {
+    // 半屏 1920/2 与验收边界：1094 及以下进入窄轨。
+    assert!(auto_rail_next(960.0));
+    assert!(auto_rail_next(1093.0));
+    assert!(auto_rail_next(1094.0));
+    // 1095 起恢复宽栏。
+    assert!(!auto_rail_next(1095.0));
+    assert!(!auto_rail_next(1280.0));
+    assert!(!auto_rail_next(1440.0));
+}
+
+/// P3：浮层侧栏宽度夹取（沿用手动宽度偏好，上限再夹到窄轨右侧剩余空间）。
+#[test]
+fn peek_sidebar_width_clamps_to_preference_and_viewport() {
+    // 常规半屏窗口：夹取到偏好宽度区间 180~280。
+    assert_eq!(peek_sidebar_width(240.0, 1094.0), 240.0);
+    assert_eq!(peek_sidebar_width(120.0, 1094.0), 180.0);
+    assert_eq!(peek_sidebar_width(400.0, 1094.0), 280.0);
+    // 极窄窗口：不超过窄轨右侧剩余空间，且不为负。
+    assert_eq!(peek_sidebar_width(280.0, 700.0), 280.0);
+    assert_eq!(peek_sidebar_width(280.0, 200.0), 120.0);
+    assert_eq!(peek_sidebar_width(280.0, 60.0), 0.0);
+}
+
+/// L-2：布局常量自洽（侧栏范围、列表 / 阅读器最小值与顶栏收纳阈值关系）。
+#[test]
+fn layout_constants_are_self_consistent() {
+    const {
+        assert!(SIDEBAR_MIN_WIDTH < sidebar::SIDEBAR_WIDTH);
+        assert!(sidebar::SIDEBAR_WIDTH < SIDEBAR_MAX_WIDTH);
+        assert!(LIST_MIN_WIDTH < message_list::LIST_WIDTH);
+        assert!(LIST_WIDE_OFF < LIST_WIDE_ON);
+        // 第 10 项：折叠阈值改由阅读器窗格宽度（减掉左栏与列表）与配置按钮数
+        // 共同决定，见 ui/reader_toolbar.rs 的 fold_threshold / pane_width 单测。
+        assert!(BELOW_LIST_MIN_HEIGHT >= BELOW_PANE_MIN_HEIGHT);
+    }
+}
+
+/// B-6：已发送文件夹判定（对齐 cache.rs SENT_FOLDER_MATCH）。
+#[test]
+fn sent_folder_detection_matches_cache_rules() {
+    assert!(is_sent_folder("已发送", "INBOX/Sent"));
+    assert!(is_sent_folder("", "Sent Messages"));
+    assert!(is_sent_folder("", "sentitems"));
+    assert!(!is_sent_folder("收件箱", "INBOX"));
+    assert!(!is_sent_folder("垃圾邮件", "Junk"));
+}
+
+/// B-2：演示模式合成 .eml 包含基本信头与正文。
+#[test]
+fn compose_demo_eml_includes_headers_and_body() {
+    let detail = MessageDetail {
+        id: 7,
+        account_id: 1,
+        folder_id: 1,
+        folder_path: "INBOX".to_string(),
+        uid: 7,
+        rfc_message_id: "<demo-7@hylki.example>".to_string(),
+        sender: "林晓明 <xiaoming@example.com>".to_string(),
+        recipients: "demo@hylki.example".to_string(),
+        cc: "陈思远 <siyuan@example.org>".to_string(),
+        subject: "周报".to_string(),
+        date_display: "11-21 09:30".to_string(),
+        date_ts: 0,
+        body_text: "正文第一行".to_string(),
+        body_html: None,
+        flagged: false,
+        attachments: Vec::new(),
+        thread_messages: Vec::new(),
+        unsubscribe_url: None,
+        unsubscribe_one_click: false,
+        auth_results: None,
+        receipt: None,
+        receipt_answer: None,
+        sender_check: None,
+        pgp_status: None,
+    };
+    let bytes = compose_demo_eml(&detail);
+    let text = String::from_utf8(bytes).unwrap();
+    assert!(text.starts_with("From: 林晓明 <xiaoming@example.com>\r\n"));
+    assert!(text.contains("To: demo@hylki.example\r\n"));
+    assert!(text.contains("Subject: 周报\r\n"));
+    assert!(text.contains("Message-ID: <demo-7@hylki.example>\r\n"));
+    assert!(text.contains("\r\n\r\n正文第一行"));
+}
+
+#[test]
+fn compose_session_and_split_preferences_respect_detached_and_reply_inline() {
+    assert!(compose_session_active(RightPaneMode::Compose, false));
+    assert!(compose_session_active(RightPaneMode::Reader, true));
+    assert!(!compose_session_active(RightPaneMode::Reader, false));
+    assert!(!compose_session_active(RightPaneMode::Welcome, false));
+
+    // 新建邮件关闭内联（compose_inline=false）但回复内联开启（reply_inline=true）时仍应启用分屏。
+    assert!(should_use_compose_split(true, true, true));
+    assert!(!should_use_compose_split(true, false, true));
+    assert!(!should_use_compose_split(false, true, true));
+    assert!(!should_use_compose_split(true, true, false));
+}
+
+#[test]
+fn popout_readiness_and_main_reader_update_rules_work() {
+    // 仅当不是占位详情、未在加载中且 ID 匹配时才允许直接用 selected_message 弹窗。
+    assert!(is_selected_message_ready_for_popout(
+        Some(42),
+        42,
+        None,
+        false
+    ));
+    assert!(!is_selected_message_ready_for_popout(
+        Some(42),
+        42,
+        None,
+        true
+    ));
+    assert!(!is_selected_message_ready_for_popout(
+        Some(42),
+        42,
+        Some(42),
+        false
+    ));
+    assert!(!is_selected_message_ready_for_popout(
+        Some(10),
+        42,
+        None,
+        false
+    ));
+    assert!(!is_selected_message_ready_for_popout(None, 42, None, false));
+
+    // 右键独立打开其他邮件：不改变主窗口当前邮件。
+    assert!(!should_update_main_reader_on_body_loaded(
+        20,
+        None,
+        true,
+        Some(10)
+    ));
+    // 主窗口正在加载 10 时，独立弹出 20 返回不应更新主窗口。
+    assert!(!should_update_main_reader_on_body_loaded(
+        20,
+        Some(10),
+        true,
+        Some(10)
+    ));
+    // 双击打开 10 且主窗口也在等待 10：主窗口同步更新。
+    assert!(should_update_main_reader_on_body_loaded(
+        10,
+        Some(10),
+        true,
+        Some(10)
+    ));
+    // 主窗口无在途选中请求时，会话内卡片手动「加载完整正文」仍正常更新主窗口。
+    assert!(should_update_main_reader_on_body_loaded(
+        11,
+        None,
+        false,
+        Some(10)
+    ));
+}
+
+#[test]
+fn popout_cascade_offset_wraps_every_eight_windows() {
+    assert_eq!(popout_cascade_offset(0), 0.0);
+    assert_eq!(popout_cascade_offset(1), 28.0);
+    assert_eq!(popout_cascade_offset(7), 196.0);
+    assert_eq!(popout_cascade_offset(8), 0.0);
+}
+
+#[test]
+fn folder_selection_removed_only_fires_for_owning_account_missing_folder() {
+    let mk = |id: u32, path: &str| FolderSummary {
+        id,
+        account_id: 1,
+        name: path.into(),
+        path: path.into(),
+        unread_count: 0,
+        total_count: 0,
+        has_more_remote: false,
+    };
+    let old = vec![mk(11, "INBOX"), mk(12, "Trash")];
+    let after_delete = vec![mk(11, "INBOX")];
+    assert!(folder_selection_removed(
+        CurrentView::AccountFolder,
+        12,
+        Some(&old),
+        &after_delete
+    ));
+    assert!(!folder_selection_removed(
+        CurrentView::AccountFolder,
+        11,
+        Some(&old),
+        &after_delete
+    ));
+    assert!(!folder_selection_removed(
+        CurrentView::AccountFolder,
+        99,
+        Some(&old),
+        &after_delete
+    ));
+    assert!(!folder_selection_removed(
+        CurrentView::AccountFolder,
+        12,
+        None,
+        &after_delete
+    ));
+    assert!(!folder_selection_removed(
+        CurrentView::UnifiedInbox,
+        12,
+        Some(&old),
+        &after_delete
+    ));
+}
+
+#[test]
+fn inbox_folder_detection_handles_imap_and_graph_names() {
+    assert!(is_inbox_folder("收件箱", "INBOX"));
+    assert!(is_inbox_folder("", "inbox"));
+    assert!(is_inbox_folder("Inbox", "custom-graph-id"));
+    assert!(is_inbox_folder("收件箱", "AAMkGraphInboxId"));
+    assert!(!is_inbox_folder("已发送", "Sent"));
+    assert!(!is_inbox_folder("已删除", "Trash"));
+    assert!(!is_inbox_folder("Sub", "INBOX/Sub"));
+}
+
+#[test]
+fn same_folder_unread_thread_targets_filters_self_read_and_other_folders() {
+    let mk_thread_msg =
+        |id: u32, uid: u32, folder_path: &str, unread: bool| kitemail_mail_core::ThreadMessage {
+            id,
+            rfc_message_id: format!("<m-{id}@example.com>"),
+            subject: "项目讨论".to_string(),
+            sender: "alice@example.com".to_string(),
+            recipients: "me@example.com".to_string(),
+            cc: String::new(),
+            date_ts: i64::from(id) * 100,
+            date_display: "10:00".to_string(),
+            body_text: String::new(),
+            body_html: None,
+            body_loaded: false,
+            unread,
+            flagged: false,
+            attachments: Vec::new(),
+            uid,
+            folder_path: folder_path.to_string(),
+            receipt: None,
+            receipt_answer: None,
+        };
+    let detail = MessageDetail {
+        id: 30,
+        account_id: 1,
+        folder_id: 1,
+        folder_path: "INBOX".to_string(),
+        uid: 300,
+        rfc_message_id: "<m-30@example.com>".to_string(),
+        sender: "alice@example.com".to_string(),
+        recipients: "me@example.com".to_string(),
+        cc: String::new(),
+        subject: "Re: 项目讨论".to_string(),
+        date_ts: 3000,
+        date_display: "12:00".to_string(),
+        body_text: "body".to_string(),
+        body_html: None,
+        flagged: false,
+        attachments: Vec::new(),
+        thread_messages: vec![
+            mk_thread_msg(30, 300, "INBOX", true),
+            mk_thread_msg(10, 100, "INBOX", true),
+            mk_thread_msg(11, 101, "inbox", true),
+            mk_thread_msg(12, 102, "INBOX", false),
+            mk_thread_msg(20, 200, "Sent", true),
+            mk_thread_msg(21, 201, "Archive", true),
+        ],
+        unsubscribe_url: None,
+        unsubscribe_one_click: false,
+        auth_results: None,
+        receipt: None,
+        receipt_answer: None,
+        sender_check: None,
+        pgp_status: None,
+    };
+    let targets = collect_same_folder_unread_thread_targets(&detail);
+    assert_eq!(
+        targets,
+        vec![
+            (10, 100, "INBOX".to_string()),
+            (11, 101, "inbox".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn resolve_selected_list_index_falls_back_to_collapsed_thread_head() {
+    let mk_summary = |id: u32, thread_count: u32| MessageSummary {
+        id,
+        account_id: 1,
+        folder_id: 1,
+        folder_path: "INBOX".to_string(),
+        uid: id,
+        sender: "alice@example.com".to_string(),
+        subject: "主题".to_string(),
+        preview: String::new(),
+        date_ts: i64::from(id),
+        date_display: "10:00".to_string(),
+        unread: false,
+        flagged: false,
+        has_attachment: false,
+        recipients: String::new(),
+        thread_count,
+        importance: 0,
+        tags: Vec::new(),
+        answered: false,
+        forwarded: false,
+        snoozed_until_ts: 0,
+    };
+    let mk_card = |id: u32| kitemail_mail_core::ThreadMessage {
+        id,
+        rfc_message_id: String::new(),
+        subject: "主题".to_string(),
+        sender: "alice@example.com".to_string(),
+        recipients: String::new(),
+        cc: String::new(),
+        date_ts: i64::from(id),
+        date_display: "10:00".to_string(),
+        body_text: String::new(),
+        body_html: None,
+        body_loaded: false,
+        unread: false,
+        flagged: false,
+        attachments: Vec::new(),
+        uid: id,
+        folder_path: "INBOX".to_string(),
+        receipt: None,
+        receipt_answer: None,
+    };
+    let items = vec![mk_summary(100, 1), mk_summary(200, 3), mk_summary(300, 1)];
+    let selected_old_card = MessageDetail {
+        id: 150,
+        account_id: 1,
+        folder_id: 1,
+        folder_path: "INBOX".to_string(),
+        uid: 150,
+        rfc_message_id: String::new(),
+        sender: "alice@example.com".to_string(),
+        recipients: String::new(),
+        cc: String::new(),
+        subject: "主题".to_string(),
+        date_ts: 150,
+        date_display: "10:00".to_string(),
+        body_text: String::new(),
+        body_html: None,
+        flagged: false,
+        attachments: Vec::new(),
+        thread_messages: vec![mk_card(200), mk_card(150), mk_card(120)],
+        unsubscribe_url: None,
+        unsubscribe_one_click: false,
+        auth_results: None,
+        receipt: None,
+        receipt_answer: None,
+        sender_check: None,
+        pgp_status: None,
+    };
+    let selected_direct = MessageDetail {
+        id: 300,
+        ..selected_old_card.clone()
+    };
+
+    assert_eq!(
+        resolve_selected_list_index(&items, &selected_direct, |id| id == 200),
+        Some(2)
+    );
+    assert_eq!(
+        resolve_selected_list_index(&items, &selected_old_card, |id| id == 200),
+        Some(1)
+    );
+    assert_eq!(
+        resolve_selected_list_index(&items, &selected_old_card, |_| false),
+        None
+    );
+}
+
+#[test]
+fn send_toast_model_supports_multi_token_and_prioritizes_failed_recovery() {
+    let mk_pending = |token: u64, outbox_id: Option<u32>, subject: &str| PendingSend {
+        token,
+        account_id: 1,
+        draft: ComposeDraft {
+            to: "a@example.com".to_string(),
+            cc: String::new(),
+            bcc: String::new(),
+            subject: subject.to_string(),
+            body: "hi".to_string(),
+            in_reply_to: String::new(),
+            from_addr: String::new(),
+            reply_to: String::new(),
+            body_format: "plain".to_string(),
+            body_html: None,
+            attachment_paths: Vec::new(),
+        },
+        local_draft_id: None,
+        total_delay_secs: 5,
+        deadline_utc_secs: Some(1_700_000_005),
+        scheduled_at: None,
+        origin: SendOrigin::MainWindow,
+        outbox_id,
+        undo_requested: false,
+        commit_requested: false,
+        sending_now: false,
+        enqueue_failed: None,
+    };
+
+    // 连续两封进入倒计时：主 Toast 显示最新一封，附加等待计数为 1 且指向第一封 outbox_id。
+    let list = vec![
+        mk_pending(1, Some(10), "第一封"),
+        mk_pending(2, Some(11), "第二封"),
+    ];
+    let outbox = BTreeMap::new();
+    let vm = build_send_toast_model(&list, &outbox, false).expect("toast model");
+    assert_eq!(vm.token, 2);
+    assert_eq!(vm.extra_waiting_count, 1);
+    assert_eq!(vm.first_extra_target, Some((1, 10)));
+    assert!(matches!(vm.stage, SendToastStage::Countdown { .. }));
+
+    // 回执尚未到达时处于 Saving { cancellable: true }。
+    let pending_receipt = vec![mk_pending(3, None, "待落盘")];
+    let vm_saving = build_send_toast_model(&pending_receipt, &outbox, false).expect("saving");
+    assert!(matches!(
+        vm_saving.stage,
+        SendToastStage::Saving { cancellable: true }
+    ));
+
+    // 入队失败（无草稿兜底）时优先展示恢复入口。
+    let mut failed = mk_pending(4, None, "失败邮件");
+    failed.enqueue_failed = Some(SharedString::from("磁盘只读"));
+    let mixed = vec![failed, mk_pending(5, Some(12), "正常倒计时")];
+    let vm_fail = build_send_toast_model(&mixed, &outbox, false).expect("recovery");
+    assert_eq!(vm_fail.token, 4);
+    assert!(matches!(
+        vm_fail.stage,
+        SendToastStage::EnqueueFailedNeedsRecovery { .. }
+    ));
+}
+
+#[test]
+fn persistent_worker_status_filters_one_off_completions() {
+    assert!(HylkiApp::is_persistent_worker_status(
+        "[a@b.com] 正在同步文件夹与邮件头..."
+    ));
+    assert!(HylkiApp::is_persistent_worker_status(
+        "IMAP 连接已断开，准备重连"
+    ));
+    assert!(!HylkiApp::is_persistent_worker_status(
+        "已创建文件夹「Work」"
+    ));
+    assert!(!HylkiApp::is_persistent_worker_status("正文缓存已清理"));
+    assert!(!HylkiApp::is_persistent_worker_status(
+        "[a@b.com] 已撤销：邮件已移回原文件夹"
+    ));
+}
+
+#[test]
+fn settings_toast_queue_isolates_and_clears_independently_from_main() {
+    let mut main_q = WindowToastQueue::default();
+    let mut settings_q = WindowToastQueue::default();
+    main_q.push_transient("main-only", ToastKind::Info, "主窗提示", None);
+    settings_q.push_transient(
+        "clear-body-cache",
+        ToastKind::Info,
+        "正在清理正文缓存...",
+        None,
+    );
+
+    assert_eq!(main_q.visible().len(), 1);
+    assert_eq!(settings_q.visible().len(), 1);
+    assert_eq!(settings_q.visible()[0].key, "clear-body-cache");
+
+    settings_q = WindowToastQueue::default();
+    assert!(settings_q.visible().is_empty());
+    assert_eq!(main_q.visible().len(), 1);
+}
+
+#[test]
+fn overlay_webview_clearance_is_zero_when_idle_and_scales_when_visible() {
+    assert_eq!(
+        compute_overlay_webview_clearance(100, false, false, &[]),
+        0.0
+    );
+    let one_toast = compute_overlay_webview_clearance(100, false, false, &[false]);
+    let with_status = compute_overlay_webview_clearance(100, true, false, &[false]);
+    let scaled = compute_overlay_webview_clearance(150, false, true, &[true]);
+    assert!(one_toast > 60.0);
+    assert!(with_status > one_toast);
+    assert!(scaled > with_status);
+}
+
+#[test]
+fn parse_update_notes_keeps_full_content_without_truncation() {
+    let mut long_notes = String::from(
+        "Hylki for Windows 架构升级\r\n\r\n### 存储架构与目录管理\r\n\r\n- **分账号分库存储**：每个账号独立目录，",
+    );
+    let tail_marker = "末尾校验条目：完整保留，不被 280 字符截断。";
+    for i in 0..20 {
+        long_notes.push_str(&format!(
+            "\n- **条目 {i}**：包含 `hylki.exe` 与更多更新细节说明。"
+        ));
+    }
+    long_notes.push_str("\n\n");
+    long_notes.push_str(tail_marker);
+
+    let blocks = parse_update_notes(&long_notes).expect("non-empty notes");
+    assert!(matches!(
+        &blocks[0],
+        UpdateNoteBlock::Paragraph(s) if s == "Hylki for Windows 架构升级"
+    ));
+    assert!(matches!(
+        &blocks[1],
+        UpdateNoteBlock::Heading(s) if s == "存储架构与目录管理"
+    ));
+    assert!(matches!(
+        &blocks[2],
+        UpdateNoteBlock::Bullet(s) if s == "分账号分库存储：每个账号独立目录，"
+    ));
+    assert!(matches!(
+        blocks.last(),
+        Some(UpdateNoteBlock::Paragraph(s)) if s == tail_marker
+    ));
+    assert!(blocks.iter().any(|b| matches!(
+        b,
+        UpdateNoteBlock::Bullet(s) if s == "条目 19：包含 hylki.exe 与更多更新细节说明。"
+    )));
+}
+
+#[test]
+fn parse_update_notes_returns_none_for_blank_input() {
+    assert!(parse_update_notes("").is_none());
+    assert!(parse_update_notes("  \r\n\t  ").is_none());
+}
+
+#[test]
+fn folder_matches_current_view_covers_unified_and_custom_special_folders() {
+    let special = config::SpecialFoldersConfig {
+        sent: "Custom/Outbox".to_string(),
+        trash: "Custom/Bin".to_string(),
+        junk: "Custom/Spam".to_string(),
+        archive: "Custom/Vault".to_string(),
+        ..Default::default()
+    };
+
+    // 统一视图精确按角色匹配（含自定义特殊文件夹）。
+    assert!(folder_matches_current_view(
+        CurrentView::Sent,
+        0,
+        10,
+        "Outbox",
+        "custom/outbox",
+        Some(&special),
+    ));
+    assert!(folder_matches_current_view(
+        CurrentView::Sent,
+        0,
+        11,
+        "已发送",
+        "Sent",
+        None,
+    ));
+    assert!(folder_matches_current_view(
+        CurrentView::Trash,
+        0,
+        12,
+        "Bin",
+        "Custom/Bin",
+        Some(&special),
+    ));
+    // Trash 与 Junk 互不串台。
+    assert!(!folder_matches_current_view(
+        CurrentView::Trash,
+        0,
+        13,
+        "垃圾邮件",
+        "Junk",
+        Some(&special),
+    ));
+    assert!(folder_matches_current_view(
+        CurrentView::Junk,
+        0,
+        13,
+        "Spam",
+        "Custom/Spam",
+        Some(&special),
+    ));
+    assert!(!folder_matches_current_view(
+        CurrentView::Junk,
+        0,
+        12,
+        "已删除",
+        "Trash",
+        Some(&special),
+    ));
+    assert!(folder_matches_current_view(
+        CurrentView::Archive,
+        0,
+        14,
+        "Vault",
+        "Custom/Vault",
+        Some(&special),
+    ));
+    assert!(folder_matches_current_view(
+        CurrentView::UnifiedInbox,
+        0,
+        15,
+        "收件箱",
+        "INBOX",
+        None,
+    ));
+    assert!(folder_matches_current_view(
+        CurrentView::Unread,
+        0,
+        15,
+        "INBOX",
+        "INBOX",
+        None,
+    ));
+
+    // Drafts / Starred / Snoozed 不由文件夹同步事件刷新。
+    assert!(!folder_matches_current_view(
+        CurrentView::Drafts,
+        0,
+        16,
+        "草稿箱",
+        "Drafts",
+        None,
+    ));
+    assert!(!folder_matches_current_view(
+        CurrentView::Starred,
+        0,
+        15,
+        "INBOX",
+        "INBOX",
+        None,
+    ));
+    assert!(!folder_matches_current_view(
+        CurrentView::Snoozed,
+        0,
+        15,
+        "INBOX",
+        "INBOX",
+        None,
+    ));
+
+    // AccountFolder 按 folder_id 精确匹配。
+    assert!(folder_matches_current_view(
+        CurrentView::AccountFolder,
+        42,
+        42,
+        "Work",
+        "Work",
+        None,
+    ));
+    assert!(!folder_matches_current_view(
+        CurrentView::AccountFolder,
+        42,
+        43,
+        "Work",
+        "Work",
+        None,
+    ));
+}
+
+fn mdn_facts() -> kitemail_mail_core::receipt::ReceiptFacts {
+    kitemail_mail_core::receipt::ReceiptFacts {
+        policy: kitemail_mail_core::receipt::ReceiptPolicy::Always,
+        card_visible: true,
+        self_addressed: true,
+        ..Default::default()
+    }
+}
+
+/// 卡片状态映射：询问 / 重试 / 不显示三种结果互斥。
+#[test]
+fn receipt_card_state_maps_ask_retry_and_suppress() {
+    use kitemail_mail_core::receipt::{ReceiptAction, ReceiptAnswer};
+    let state = receipt_card_state(ReceiptAction::Ask, None, mdn_facts(), true);
+    assert!(state.ask && !state.retry && state.visible());
+
+    // 折叠卡片和隐藏的阅读器不显示任何回执 UI。
+    let state = receipt_card_state(ReceiptAction::Ask, None, mdn_facts(), false);
+    assert!(!state.visible());
+
+    // 上次投递未确认：只给重试，不再自动重发。
+    let state = receipt_card_state(
+        ReceiptAction::Suppress,
+        Some(ReceiptAnswer::Pending),
+        mdn_facts(),
+        true,
+    );
+    assert!(!state.ask && state.retry && state.visible());
+
+    // 已发 / 已拒绝：卡片彻底消失。
+    for answer in [ReceiptAnswer::Sent, ReceiptAnswer::Refused] {
+        let state = receipt_card_state(ReceiptAction::Suppress, Some(answer), mdn_facts(), true);
+        assert!(!state.visible(), "{answer:?} 之后不应再询问");
+    }
+}
+
+/// 垃圾邮件、已发出、本人发信与缺稳定 ID 的邮件不给重试入口。
+#[test]
+fn receipt_card_state_never_offers_retry_for_untrusted_sources() {
+    use kitemail_mail_core::receipt::ReceiptAnswer;
+    for facts in [
+        kitemail_mail_core::receipt::ReceiptFacts {
+            junk: true,
+            ..mdn_facts()
+        },
+        kitemail_mail_core::receipt::ReceiptFacts {
+            outgoing: true,
+            ..mdn_facts()
+        },
+        kitemail_mail_core::receipt::ReceiptFacts {
+            from_self: true,
+            ..mdn_facts()
+        },
+        kitemail_mail_core::receipt::ReceiptFacts {
+            keyless: true,
+            ..mdn_facts()
+        },
+        kitemail_mail_core::receipt::ReceiptFacts {
+            policy: kitemail_mail_core::receipt::ReceiptPolicy::Never,
+            ..mdn_facts()
+        },
+    ] {
+        let state = receipt_card_state(
+            kitemail_mail_core::receipt::ReceiptAction::Suppress,
+            Some(ReceiptAnswer::Pending),
+            facts,
+            true,
+        );
+        assert!(!state.visible(), "{facts:?} 不应出现重试卡片");
+    }
+}
+
+// ---- 审计第 11 项：智能文件夹按绑定账号与文件夹 ID 进入全局搜索 ----
+
+use crate::app::{resolve_smart_folder_account, smart_folder_icon, SmartAccountScope};
+use gpui_kit::assets::IconName;
+
+fn test_account(id: u32, email: &str, enabled: bool) -> AccountConfig {
+    AccountConfig {
+        id,
+        email: email.into(),
+        enabled,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn resolve_smart_folder_account_unbound_maps_to_all() {
+    assert_eq!(
+        resolve_smart_folder_account("", &[test_account(1, "a@x.com", true)]),
+        SmartAccountScope::All
+    );
+    assert_eq!(
+        resolve_smart_folder_account("   ", &[test_account(1, "a@x.com", true)]),
+        SmartAccountScope::All
+    );
+}
+
+#[test]
+fn resolve_smart_folder_account_matches_email_case_insensitively() {
+    let accounts = [test_account(7, "Alice@Example.COM", true)];
+    assert_eq!(
+        resolve_smart_folder_account("alice@example.com", &accounts),
+        SmartAccountScope::Account(7)
+    );
+    assert_eq!(
+        resolve_smart_folder_account("  ALICE@EXAMPLE.COM  ", &accounts),
+        SmartAccountScope::Account(7)
+    );
+}
+
+#[test]
+fn resolve_smart_folder_account_missing_for_unknown_email() {
+    let accounts = [test_account(1, "a@x.com", true)];
+    assert_eq!(
+        resolve_smart_folder_account("other@x.com", &accounts),
+        SmartAccountScope::Missing
+    );
+}
+
+#[test]
+fn resolve_smart_folder_account_missing_for_disabled_account() {
+    // 绑定账号已停用：解析失败，绝不回退成全部账号。
+    let accounts = [test_account(2, "a@x.com", false)];
+    assert_eq!(
+        resolve_smart_folder_account("a@x.com", &accounts),
+        SmartAccountScope::Missing
+    );
+}
+
+#[test]
+fn smart_folder_icon_maps_saved_keys() {
+    assert_eq!(smart_folder_icon("folder-search"), IconName::FolderSearch);
+    assert_eq!(smart_folder_icon("star"), IconName::Star);
+    assert_eq!(smart_folder_icon("inbox"), IconName::Inbox);
+    assert_eq!(smart_folder_icon("tag"), IconName::Tag);
+    assert_eq!(smart_folder_icon("filter"), IconName::ListFilter);
+}
+
+#[test]
+fn smart_folder_icon_falls_back_for_unknown_keys() {
+    assert_eq!(smart_folder_icon(""), IconName::FolderSearch);
+    assert_eq!(smart_folder_icon("no-such-key"), IconName::FolderSearch);
+    assert_eq!(smart_folder_icon("  star  "), IconName::Star);
+}
+
+#[test]
+fn popup_occlusion_tracks_multiple_sources_independently() {
+    use crate::app::{compute_reader_popup_occluded, PopupOcclusionSource};
+    let mut sources = HashSet::new();
+    assert!(!compute_reader_popup_occluded(&sources));
+
+    sources.insert(PopupOcclusionSource::MainMenu);
+    assert!(compute_reader_popup_occluded(&sources));
+
+    // 幂等性：重复插入或移除同一来源不会产生计数漂移。
+    sources.insert(PopupOcclusionSource::MainMenu);
+    assert!(compute_reader_popup_occluded(&sources));
+    sources.remove(&PopupOcclusionSource::MainMenu);
+    assert!(!compute_reader_popup_occluded(&sources));
+
+    // 某一个来源关闭时，只要还有其他来源打开就必须继续让位。
+    sources.insert(PopupOcclusionSource::MainMenu);
+    sources.insert(PopupOcclusionSource::RowMenu);
+    sources.insert(PopupOcclusionSource::ReaderToolbarMenu);
+    assert!(compute_reader_popup_occluded(&sources));
+    sources.remove(&PopupOcclusionSource::MainMenu);
+    assert!(compute_reader_popup_occluded(&sources));
+    sources.remove(&PopupOcclusionSource::RowMenu);
+    assert!(compute_reader_popup_occluded(&sources));
+    sources.remove(&PopupOcclusionSource::ReaderToolbarMenu);
+    assert!(!compute_reader_popup_occluded(&sources));
+}
+
+#[test]
+fn list_query_signature_detects_folder_query_filter_and_sort_changes() {
+    use crate::app::{ListQuerySignature, PageViewSignature};
+    use kitemail_mail_core::{MessageSort, QuickFilterSet, UnifiedView};
+
+    let base = ListQuerySignature {
+        view: PageViewSignature::AccountFolder { folder_id: 10 },
+        query: "invoice".to_string(),
+        quick_filters: QuickFilterSet::default(),
+        sort: MessageSort::DateNewest,
+    };
+    let diff_folder = ListQuerySignature {
+        view: PageViewSignature::AccountFolder { folder_id: 11 },
+        ..base.clone()
+    };
+    let diff_query = ListQuerySignature {
+        query: "receipt".to_string(),
+        ..base.clone()
+    };
+    let diff_filter = ListQuerySignature {
+        quick_filters: QuickFilterSet {
+            unread: true,
+            ..QuickFilterSet::default()
+        },
+        ..base.clone()
+    };
+    let diff_sort = ListQuerySignature {
+        sort: MessageSort::SenderAsc,
+        ..base.clone()
+    };
+    let unified = ListQuerySignature {
+        view: PageViewSignature::UnifiedView {
+            view: UnifiedView::Starred,
+        },
+        ..base.clone()
+    };
+
+    assert_ne!(base, diff_folder);
+    assert_ne!(base, diff_query);
+    assert_ne!(base, diff_filter);
+    assert_ne!(base, diff_sort);
+    assert_ne!(base, unified);
+}
+
+#[test]
+fn prefs_saver_serializes_async_and_sync_saves_in_order() {
+    use crate::app::PrefsSaver;
+    use kitemail_mail_core::config;
+
+    let dir = std::env::temp_dir().join(format!(
+        "kitemail-prefs-saver-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (err_tx, mut err_rx) = futures::channel::mpsc::channel(4);
+    let saver = PrefsSaver::spawn(err_tx);
+
+    let p1 = AppPreferences {
+        page_size: 50,
+        ..Default::default()
+    };
+    saver.enqueue(1, dir.clone(), p1);
+
+    let p2 = AppPreferences {
+        page_size: 120,
+        ..Default::default()
+    };
+    saver.enqueue(2, dir.clone(), p2);
+    saver.flush();
+
+    let loaded = config::load_preferences_in(&dir).unwrap();
+    assert_eq!(loaded.page_size, 120);
+
+    let p3 = AppPreferences {
+        page_size: 200,
+        ..Default::default()
+    };
+    saver.save_sync(dir.clone(), p3).unwrap();
+    let loaded_sync = config::load_preferences_in(&dir).unwrap();
+    assert_eq!(loaded_sync.page_size, 200);
+    assert!(err_rx.try_recv().is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn resolve_receipt_card_blocks_infinite_auto_resend_when_worker_returns_none() {
+    use crate::app::resolve_receipt_card;
+    use kitemail_mail_core::receipt::ReceiptRequest;
+
+    let req = ReceiptRequest {
+        to: "alice@example.com".to_string(),
+        matches_return_path: true,
+        original_recipient: String::new(),
+        message_id: "<msg-1@example.com>".to_string(),
+    };
+    let facts = mdn_facts();
+
+    // 首次遇到 AutoSend：派发一次自动回执，且本次不画卡片。
+    let (card, should_auto) = resolve_receipt_card(false, false, Some(&req), None, facts);
+    assert!(should_auto);
+    assert!(!card.visible());
+
+    // 在途期间不画也不再派发。
+    let (card, should_auto) = resolve_receipt_card(true, true, Some(&req), None, facts);
+    assert!(!should_auto);
+    assert!(!card.visible());
+
+    // 若 worker 失败回传 answer=None：因 auto_attempted=true，不再自动重发，降级手动卡片。
+    let (card, should_auto) = resolve_receipt_card(false, true, Some(&req), None, facts);
+    assert!(!should_auto);
+    assert!(card.ask && !card.retry && card.visible());
+}
+
+#[test]
+fn notification_reference_validation_requires_cached_detail_and_matching_folder() {
+    use crate::app::notification_reference_valid;
+    use crate::sysnotify::MailNotificationRef;
+    use kitemail_mail_core::MessageDetail;
+
+    let accounts = [test_account(1, "a@x.com", true)];
+    let r = MailNotificationRef::new(1, 10, 42, 100);
+    let detail = MessageDetail {
+        id: 42,
+        account_id: 1,
+        folder_id: 10,
+        folder_path: "INBOX".to_string(),
+        uid: 100,
+        rfc_message_id: String::new(),
+        sender: String::new(),
+        recipients: String::new(),
+        cc: String::new(),
+        subject: String::new(),
+        date_ts: 0,
+        date_display: String::new(),
+        body_text: String::new(),
+        body_html: None,
+        flagged: false,
+        attachments: Vec::new(),
+        thread_messages: Vec::new(),
+        unsubscribe_url: None,
+        unsubscribe_one_click: false,
+        auth_results: None,
+        sender_check: None,
+        pgp_status: None,
+        receipt: None,
+        receipt_answer: None,
+    };
+
+    assert!(notification_reference_valid(
+        &r,
+        &accounts,
+        true,
+        Some(&detail)
+    ));
+    // 缓存缺失（邮件已被删除/失效）绝不放行。
+    assert!(!notification_reference_valid(&r, &accounts, true, None));
+    // 文件夹被移动后 folder_id 不匹配，拒绝。
+    let mut moved = detail.clone();
+    moved.folder_id = 99;
+    assert!(!notification_reference_valid(
+        &r,
+        &accounts,
+        true,
+        Some(&moved)
+    ));
+    // 账号不匹配，拒绝。
+    let mut other_acc = detail;
+    other_acc.account_id = 2;
+    assert!(!notification_reference_valid(
+        &r,
+        &accounts,
+        true,
+        Some(&other_acc)
+    ));
+    // 文件夹不存在，拒绝。
+    assert!(!notification_reference_valid(&r, &accounts, false, None));
+}
+
+#[test]
+fn clamp_calendar_month_bounds_years_to_1970_through_2100() {
+    use crate::app::clamp_calendar_month;
+    assert_eq!(clamp_calendar_month(1970, 1, -1), (1970, 1));
+    assert_eq!(clamp_calendar_month(1970, 1, -1000), (1970, 1));
+    assert_eq!(clamp_calendar_month(2100, 12, 1), (2100, 12));
+    assert_eq!(clamp_calendar_month(2100, 12, 1000), (2100, 12));
+    assert_eq!(clamp_calendar_month(2026, 12, 1), (2027, 1));
+    assert_eq!(clamp_calendar_month(2026, 1, -1), (2025, 12));
+    assert_eq!(clamp_calendar_month(2026, 6, i32::MAX), (2100, 12));
+    assert_eq!(clamp_calendar_month(2026, 6, i32::MIN), (1970, 1));
+}
+
+#[test]
+fn swap_signature_in_body_handles_new_reply_and_empty_transitions() {
+    use crate::app::swap_signature_in_body;
+
+    // 新写信：旧签名替换为新签名。
+    assert_eq!(
+        swap_signature_in_body(
+            "Hello\n\n-- \nAlice",
+            "-- \nAlice",
+            "-- \nBob",
+            false,
+            false
+        ),
+        "Hello\n\n-- \nBob"
+    );
+    // 新写信：旧签名移除后保留空正文或用户正文。
+    assert_eq!(
+        swap_signature_in_body("\n\n-- \nAlice", "-- \nAlice", "", false, false),
+        ""
+    );
+    assert_eq!(
+        swap_signature_in_body("Hello\n\n-- \nAlice", "-- \nAlice", "", false, false),
+        "Hello"
+    );
+    // 回复在引用上方：精确替换引用块前的签名，不动引用正文。
+    assert_eq!(
+        swap_signature_in_body(
+            "\n\n-- \nAlice\n\nOn Mon...\n> hi",
+            "-- \nAlice",
+            "-- \nBob",
+            true,
+            true,
+        ),
+        "\n\n-- \nBob\n\nOn Mon...\n> hi"
+    );
+    assert_eq!(
+        swap_signature_in_body(
+            "\n\n-- \nAlice\n\nOn Mon...\n> hi",
+            "-- \nAlice",
+            "",
+            true,
+            true,
+        ),
+        "\n\nOn Mon...\n> hi"
+    );
+    // 旧账号无签名 -> 新账号有签名。
+    assert_eq!(
+        swap_signature_in_body("On Mon...\n> hi", "", "-- \nBob", true, true),
+        "\n\n-- \nBob\n\nOn Mon...\n> hi"
+    );
+}
