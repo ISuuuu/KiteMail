@@ -493,8 +493,16 @@ fn maybe_install_bridge_script(state: &Rc<RefCell<State>>, view: Option<&ICoreWe
     if let (Some(view), Some(mode)) = (view, mode) {
         // Run the trusted listener in the wrapper. The mail frame stays scriptless.
         let script = match mode {
-            DocumentMode::SingleBody => include_str!("thread_scroll.js"),
-            DocumentMode::ThreadContainer => include_str!("reader_thread.js"),
+            DocumentMode::SingleBody => concat!(
+                include_str!("reader_bridge_common.js"),
+                "\n",
+                include_str!("thread_scroll.js")
+            ),
+            DocumentMode::ThreadContainer => concat!(
+                include_str!("reader_bridge_common.js"),
+                "\n",
+                include_str!("reader_thread.js")
+            ),
         };
         let script: Vec<u16> = script.encode_utf16().chain(Some(0)).collect();
         unsafe {

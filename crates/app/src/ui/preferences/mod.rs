@@ -344,6 +344,21 @@ impl SettingsWindow {
         })
         .detach();
 
+        let mut avatar_rx = crate::ui::avatar::subscribe_avatar_updates();
+        cx.spawn(async move |this, cx| {
+            use futures::StreamExt as _;
+            while avatar_rx.next().await.is_some() {
+                cx.background_executor()
+                    .timer(Duration::from_millis(60))
+                    .await;
+                while avatar_rx.try_recv().is_ok() {}
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         let search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("搜索设置项，如 字体 / 托盘 / 签名...")
         });

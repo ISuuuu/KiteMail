@@ -23,7 +23,7 @@ use gpui_kit::{
 };
 use kitemail_mail_core::{MessageSort, QuickFilterSet};
 
-use crate::app::{DateEnd, HylkiApp};
+use crate::app::{DateEnd, HylkiApp, PopupOcclusionSource};
 use crate::theme;
 
 /// 三列并排所需的最小窗口宽度（低于此值按同一顺序纵向堆叠）。
@@ -97,7 +97,7 @@ pub(crate) fn filter_button(
             entity_for_open.update(cx, |app, cx| {
                 app.list_filter_open = *is_open;
                 // 弹层打开时正文 WebView2 让位，关闭后恢复，避免 HTML 盖住弹层。
-                app.set_reader_popup_open(*is_open);
+                app.set_popup_occlusion(PopupOcclusionSource::ListFilter, *is_open);
                 cx.notify();
             });
         })

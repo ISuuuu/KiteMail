@@ -384,6 +384,7 @@ impl ContactsState {
     }
 
     fn select_index(&mut self, ix: usize) {
+        self.confirm_delete = None;
         if self.cached_rows.is_empty() {
             self.selected = 0;
             return;
@@ -555,7 +556,7 @@ fn contact_row(
         .items_center()
         .rounded(px(8.0))
         .cursor_pointer()
-        .hover(move |s| s.bg(accent_soft))
+        .when(!is_selected, |el| el.hover(move |s| s.bg(accent_soft)))
         // 选中联系人：实心 accent 底 + accent_fg 字，无常驻边框（复刻原版 row:selected）。
         .when(is_selected, |el| el.bg(accent))
         .child(avatar::avatar(&row.name, &row.email, 32.0))

@@ -1310,8 +1310,16 @@ mod tests {
 
     #[test]
     fn bridge_scripts_enforce_height_cap_and_dom_clobbering_guards() {
-        let thread_js = include_str!("reader_thread.js");
-        let scroll_js = include_str!("thread_scroll.js");
+        let thread_js = concat!(
+            include_str!("reader_bridge_common.js"),
+            "\n",
+            include_str!("reader_thread.js")
+        );
+        let scroll_js = concat!(
+            include_str!("reader_bridge_common.js"),
+            "\n",
+            include_str!("thread_scroll.js")
+        );
         assert!(thread_js.contains("MAX_FRAME_HEIGHT = 65536"));
         assert!(thread_js.contains("overflow-y"));
         for js in [thread_js, scroll_js] {
