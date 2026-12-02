@@ -302,6 +302,7 @@ pub(crate) struct SettingsWindow {
     pub(crate) storage_summary_loading: bool,
     pub(crate) storage_summary_gen: u64,
     pub(crate) autostart_enabled: Option<bool>,
+    pub(crate) autostart_loading: bool,
     /// 待二次确认的邮件存储目录切换 `(target_dir_override, target_inspection)`。
     pub(crate) pending_mail_dir_switch: Option<(Option<std::path::PathBuf>, MailDirInspection)>,
     /// 后台正在执行邮件存储目录切换或迁移。
@@ -624,6 +625,7 @@ impl SettingsWindow {
             storage_summary_loading: false,
             storage_summary_gen: 0,
             autostart_enabled: None,
+            autostart_loading: false,
             pending_mail_dir_switch: None,
             mail_dir_switching: false,
             mail_dir_checking: false,
@@ -1849,19 +1851,21 @@ impl SettingsWindow {
         }
         self.file_dialog_open = true;
         cx.spawn(async move |this, cx| {
-            let dest = cx
+            let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    rfd::FileDialog::new()
+                    let dest = rfd::FileDialog::new()
                         .set_file_name("kitemail-diagnostics.txt")
                         .add_filter("诊断信息文本 (*.txt)", &["txt"])
-                        .save_file()
+                        .save_file()?;
+                    let res = std::fs::write(&dest, report);
+                    Some((dest, res))
                 })
                 .await;
-            let _ = this.update(cx, |this, _| this.file_dialog_open = false);
-            if let Some(dest) = dest {
-                let _ = this.update(cx, |this, cx| {
-                    match std::fs::write(&dest, report) {
+            let _ = this.update(cx, |this, cx| {
+                this.file_dialog_open = false;
+                if let Some((dest, res)) = outcome {
+                    match res {
                         Ok(()) => {
                             this.backup_feedback = Some((
                                 true,
@@ -1874,8 +1878,8 @@ impl SettingsWindow {
                         }
                     }
                     cx.notify();
-                });
-            }
+                }
+            });
         })
         .detach();
     }
@@ -1945,25 +1949,32 @@ impl SettingsWindow {
     }
 
     pub(crate) fn open_dir_in_explorer(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
-        if let Err(e) = std::fs::create_dir_all(path) {
-            self.backup_feedback = Some((
-                false,
-                SharedString::from(format!("无法访问或创建目录 ({}): {e}", path.display())),
-            ));
-            cx.notify();
-            return;
-        }
-        #[cfg(windows)]
-        let res = std::process::Command::new("explorer.exe").arg(path).spawn();
-        #[cfg(not(windows))]
-        let res = std::process::Command::new("xdg-open").arg(path).spawn();
-        if let Err(e) = res {
-            self.backup_feedback = Some((
-                false,
-                SharedString::from(format!("打开文件管理器失败 ({}): {e}", path.display())),
-            ));
-            cx.notify();
-        }
+        let path = path.to_path_buf();
+        cx.spawn(async move |this, cx| {
+            let err = cx
+                .background_executor()
+                .spawn(async move {
+                    if let Err(e) = std::fs::create_dir_all(&path) {
+                        return Some(format!("无法访问或创建目录 ({}): {e}", path.display()));
+                    }
+                    #[cfg(windows)]
+                    let res = std::process::Command::new("explorer.exe")
+                        .arg(&path)
+                        .spawn();
+                    #[cfg(not(windows))]
+                    let res = std::process::Command::new("xdg-open").arg(&path).spawn();
+                    res.err()
+                        .map(|e| format!("打开文件管理器失败 ({}): {e}", path.display()))
+                })
+                .await;
+            if let Some(message) = err {
+                let _ = this.update(cx, |win, cx| {
+                    win.backup_feedback = Some((false, SharedString::from(message)));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     pub(crate) fn ensure_tags_loaded(&mut self, cx: &mut Context<Self>) {
@@ -2152,6 +2163,7 @@ impl SettingsWindow {
         self.storage_summary_loading = false;
         self.storage_summary_gen = self.storage_summary_gen.wrapping_add(1);
         self.autostart_enabled = None;
+        self.autostart_loading = false;
     }
 
     pub(crate) fn on_mail_data_dir_changed(
@@ -2171,46 +2183,58 @@ impl SettingsWindow {
     }
 
     pub(crate) fn export_settings_backup(&mut self, cx: &mut Context<Self>) {
-        let exported = match config::export_settings_bundle_in(&config::data_dir()) {
-            Ok(s) => s,
-            Err(e) => {
-                self.backup_feedback = Some((false, SharedString::from(e)));
-                cx.notify();
-                return;
-            }
-        };
         if self.file_dialog_open {
             return;
         }
         self.file_dialog_open = true;
+        let data_dir = config::data_dir();
         cx.spawn(async move |this, cx| {
-            let dest = cx
+            enum ExportOutcome {
+                Cancelled,
+                BundleErr(String),
+                Written(Result<std::path::PathBuf, String>),
+            }
+            let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    rfd::FileDialog::new()
+                    let exported = match config::export_settings_bundle_in(&data_dir) {
+                        Ok(s) => s,
+                        Err(e) => return ExportOutcome::BundleErr(e),
+                    };
+                    let Some(dest) = rfd::FileDialog::new()
                         .set_file_name("kitemail-settings-backup.toml")
                         .add_filter("KiteMail 配置备份 (*.toml)", &["toml"])
                         .save_file()
+                    else {
+                        return ExportOutcome::Cancelled;
+                    };
+                    match std::fs::write(&dest, exported) {
+                        Ok(()) => ExportOutcome::Written(Ok(dest)),
+                        Err(e) => ExportOutcome::Written(Err(format!("写出备份文件失败: {e}"))),
+                    }
                 })
                 .await;
-            let _ = this.update(cx, |this, _| this.file_dialog_open = false);
-            if let Some(dest) = dest {
-                let _ = this.update(cx, |this, cx| {
-                    match std::fs::write(&dest, exported) {
-                        Ok(()) => {
-                            this.backup_feedback = Some((
-                                true,
-                                SharedString::from(format!("配置备份已保存至：{}", dest.display())),
-                            ));
-                        }
-                        Err(e) => {
-                            this.backup_feedback =
-                                Some((false, SharedString::from(format!("写出备份文件失败: {e}"))));
-                        }
+            let _ = this.update(cx, |this, cx| {
+                this.file_dialog_open = false;
+                match outcome {
+                    ExportOutcome::Cancelled => {}
+                    ExportOutcome::BundleErr(e) => {
+                        this.backup_feedback = Some((false, SharedString::from(e)));
+                        cx.notify();
                     }
-                    cx.notify();
-                });
-            }
+                    ExportOutcome::Written(Ok(dest)) => {
+                        this.backup_feedback = Some((
+                            true,
+                            SharedString::from(format!("配置备份已保存至：{}", dest.display())),
+                        ));
+                        cx.notify();
+                    }
+                    ExportOutcome::Written(Err(e)) => {
+                        this.backup_feedback = Some((false, SharedString::from(e)));
+                        cx.notify();
+                    }
+                }
+            });
         })
         .detach();
     }
@@ -2221,30 +2245,28 @@ impl SettingsWindow {
         }
         self.file_dialog_open = true;
         cx.spawn(async move |this, cx| {
-            let src = cx
+            let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    rfd::FileDialog::new()
+                    let src = rfd::FileDialog::new()
                         .add_filter("KiteMail 配置备份 (*.toml)", &["toml"])
-                        .pick_file()
+                        .pick_file()?;
+                    let res = match std::fs::read_to_string(&src) {
+                        Ok(text) => {
+                            config::parse_settings_bundle(&text).map(|bundle| (src, bundle))
+                        }
+                        Err(e) => Err(format!("读取失败: {e}")),
+                    };
+                    Some(res)
                 })
                 .await;
-            let _ = this.update(cx, |this, _| this.file_dialog_open = false);
-            let Some(src) = src else {
-                return;
-            };
             let _ = this.update(cx, |this, cx| {
-                let text = match std::fs::read_to_string(&src) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        this.backup_feedback =
-                            Some((false, SharedString::from(format!("读取失败: {e}"))));
-                        cx.notify();
-                        return;
-                    }
+                this.file_dialog_open = false;
+                let Some(res) = outcome else {
+                    return;
                 };
-                match config::parse_settings_bundle(&text) {
-                    Ok(bundle) => {
+                match res {
+                    Ok((src, bundle)) => {
                         this.pending_backup_import = Some((src, bundle));
                         this.backup_feedback = None;
                     }
@@ -3298,8 +3320,22 @@ impl Render for SettingsWindow {
                 self.ensure_tags_loaded(cx);
             }
             if self.active_tab == PrefTab::System {
-                if self.autostart_enabled.is_none() {
-                    self.autostart_enabled = Some(crate::autostart::is_autostart_enabled());
+                if self.autostart_enabled.is_none() && !self.autostart_loading {
+                    self.autostart_loading = true;
+                    cx.spawn(async move |this, cx| {
+                        let enabled = cx
+                            .background_executor()
+                            .spawn(async move { crate::autostart::is_autostart_enabled() })
+                            .await;
+                        let _ = this.update(cx, |win, cx| {
+                            win.autostart_loading = false;
+                            if win.autostart_enabled.is_none() {
+                                win.autostart_enabled = Some(enabled);
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
                 }
                 if self.storage_summary.is_none() && !self.storage_summary_loading {
                     self.storage_summary_loading = true;

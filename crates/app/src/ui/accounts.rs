@@ -654,20 +654,25 @@ impl SettingsWindow {
         self.file_dialog_open = true;
         let generation = self.account_form.session_generation;
         cx.spawn_in(window, async move |this, cx| {
-            let path = cx
+            let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    rfd::FileDialog::new()
+                    let path = rfd::FileDialog::new()
                         .set_title("选择签名文件")
                         .add_filter("HTML 与文本文件", &["html", "htm", "txt"])
-                        .pick_file()
+                        .pick_file()?;
+                    let res = std::fs::read_to_string(&path).map(|text| {
+                        let body = signature::signature_from_source(&text, path.parent());
+                        let is_html = markup::looks_like_html(&text);
+                        (body, is_html)
+                    });
+                    Some(res)
                 })
                 .await;
-            let Some(path) = path else {
+            let Some(read) = outcome else {
                 let _ = this.update(cx, |this, _| this.file_dialog_open = false);
                 return;
             };
-            let read = std::fs::read_to_string(&path);
             let _ = cx.update(|window, cx| {
                 this.update(cx, |this, cx| {
                     this.file_dialog_open = false;
@@ -677,9 +682,7 @@ impl SettingsWindow {
                         return;
                     }
                     match read {
-                        Ok(text) => {
-                            let body = signature::signature_from_source(&text, path.parent());
-                            let is_html = markup::looks_like_html(&text);
+                        Ok((body, is_html)) => {
                             this.apply_imported_signature(body, is_html, window, cx);
                         }
                         Err(err) => {
@@ -2588,49 +2591,54 @@ pub(crate) fn render_editor_page(
                                         this.file_dialog_open = true;
                                         let generation = this.account_form.session_generation;
                                         cx.spawn(async move |this, cx| {
-                                            let src = cx
+                                            let data_dir = config::data_dir();
+                                            let outcome = cx
                                                 .background_executor()
                                                 .spawn(async move {
-                                                    rfd::FileDialog::new()
+                                                    let src = rfd::FileDialog::new()
                                                         .set_title("选择账号头像图片")
                                                         .add_filter(
                                                             "图片文件",
                                                             &["png", "jpg", "jpeg", "webp", "gif"],
                                                         )
-                                                        .pick_file()
+                                                        .pick_file()?;
+                                                    Some(config::import_avatar_file_in(
+                                                        &data_dir,
+                                                        &src,
+                                                    ))
                                                 })
                                                 .await;
-                                            let _ = this.update(cx, |this, _| {
-                                                this.file_dialog_open = false
+                                            let _ = this.update(cx, |this, cx| {
+                                                this.file_dialog_open = false;
+                                                let Some(res) = outcome else {
+                                                    return;
+                                                };
+                                                if !this.account_editor_open
+                                                    || this.account_form.session_generation
+                                                        != generation
+                                                {
+                                                    return;
+                                                }
+                                                match res {
+                                                    Ok(filename) => {
+                                                        crate::ui::avatar::invalidate_local_avatar_cache(
+                                                            &config::data_dir(),
+                                                            &filename,
+                                                        );
+                                                        this.account_form.avatar =
+                                                            Some(filename);
+                                                        this.account_form.avatar_mode =
+                                                            AvatarDisplayMode::Picture;
+                                                        this.account_form.validation_error =
+                                                            None;
+                                                    }
+                                                    Err(err) => {
+                                                        this.account_form.validation_error =
+                                                            Some(SharedString::from(err));
+                                                    }
+                                                }
+                                                cx.notify();
                                             });
-                                            if let Some(src) = src {
-                                                let _ = this.update(cx, |this, cx| {
-                                                    if !this.account_editor_open
-                                                        || this.account_form.session_generation
-                                                            != generation
-                                                    {
-                                                        return;
-                                                    }
-                                                    match config::import_avatar_file_in(
-                                                        &config::data_dir(),
-                                                        &src,
-                                                    ) {
-                                                        Ok(filename) => {
-                                                            this.account_form.avatar =
-                                                                Some(filename);
-                                                            this.account_form.avatar_mode =
-                                                                AvatarDisplayMode::Picture;
-                                                            this.account_form.validation_error =
-                                                                None;
-                                                        }
-                                                        Err(err) => {
-                                                            this.account_form.validation_error =
-                                                                Some(SharedString::from(err));
-                                                        }
-                                                    }
-                                                    cx.notify();
-                                                });
-                                            }
                                         })
                                         .detach();
                                     })),

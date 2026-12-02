@@ -20,7 +20,8 @@ use gpui_kit::{
 };
 
 use crate::app::{
-    filter_contact_suggestions, ComposeAddressField, ComposeMarkup, HylkiApp, RecipientPill,
+    filter_contact_suggestions, ComposeAddressField, ComposeMarkup, HylkiApp, PopupOcclusionSource,
+    RecipientPill,
 };
 use crate::theme;
 use kitemail_mail_core::imap_client::sanitize_html_for_display;
@@ -189,58 +190,142 @@ fn attachment_size_cache(
     CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-fn cached_attachment_size_label(path: &str) -> String {
-    const TTL: std::time::Duration = std::time::Duration::from_secs(5);
-    let now = std::time::Instant::now();
-    if let Ok(cache) = attachment_size_cache().lock() {
-        if let Some(entry) = cache.get(path) {
-            if now.duration_since(entry.checked_at) < TTL {
-                return entry.label.clone();
-            }
-        }
-    }
-    let label = std::fs::metadata(path)
-        .map(|m| m.len())
-        .map(|bytes| format!("{} KB", (bytes + 1023) / 1024))
-        .unwrap_or_default();
-    if let Ok(mut cache) = attachment_size_cache().lock() {
-        if cache.len() > 256 {
-            cache.clear();
-        }
-        cache.insert(
-            path.to_string(),
-            CachedAttachmentSize {
-                checked_at: now,
-                label: label.clone(),
-            },
-        );
-    }
-    label
+fn attachment_size_inflight() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static INFLIGHT: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    INFLIGHT.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
 }
 
-fn cloud_prompt_size_cache() -> &'static std::sync::Mutex<Option<(Vec<String>, u64)>> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(Vec<String>, u64)>>> =
+/// 渲染路径仅读内存缓存；未命中或过期时在后台线程异步 `std::fs::metadata` 并触发重绘。
+fn cached_attachment_size_label(path: &str, cx: &mut Context<HylkiApp>) -> String {
+    const TTL: std::time::Duration = std::time::Duration::from_secs(5);
+    let now = std::time::Instant::now();
+    let mut cached_label = String::new();
+    let mut fresh = false;
+    if let Ok(cache) = attachment_size_cache().lock() {
+        if let Some(entry) = cache.get(path) {
+            cached_label = entry.label.clone();
+            fresh = now.duration_since(entry.checked_at) < TTL;
+        }
+    }
+    if fresh {
+        return cached_label;
+    }
+
+    let should_spawn = attachment_size_inflight()
+        .lock()
+        .map(|mut set| set.insert(path.to_string()))
+        .unwrap_or(false);
+    if should_spawn {
+        let path_owned = path.to_string();
+        cx.spawn(async move |this, cx| {
+            let path_bg = path_owned.clone();
+            let label = cx
+                .background_executor()
+                .spawn(async move {
+                    std::fs::metadata(&path_bg)
+                        .map(|m| m.len())
+                        .map(|bytes| format!("{} KB", (bytes + 1023) / 1024))
+                        .unwrap_or_default()
+                })
+                .await;
+            if let Ok(mut set) = attachment_size_inflight().lock() {
+                set.remove(&path_owned);
+            }
+            if let Ok(mut cache) = attachment_size_cache().lock() {
+                if cache.len() > 256 {
+                    cache.clear();
+                }
+                cache.insert(
+                    path_owned,
+                    CachedAttachmentSize {
+                        checked_at: std::time::Instant::now(),
+                        label,
+                    },
+                );
+            }
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+    cached_label
+}
+
+struct CloudPromptSizeCache {
+    paths: Vec<String>,
+    total: Option<u64>,
+    inflight: bool,
+}
+
+fn cloud_prompt_size_cache() -> &'static std::sync::Mutex<Option<CloudPromptSizeCache>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<CloudPromptSizeCache>>> =
         std::sync::OnceLock::new();
     CACHE.get_or_init(|| std::sync::Mutex::new(None))
 }
 
-/// 仅在待上传路径列表变更时计算一次总字节数，避免每帧 `render()` 同步调用 `std::fs::metadata`。
-fn cached_cloud_prompt_total_bytes(paths: &[String]) -> u64 {
-    if let Ok(guard) = cloud_prompt_size_cache().lock() {
-        if let Some((cached_paths, total)) = guard.as_ref() {
-            if cached_paths.as_slice() == paths {
-                return *total;
+pub(crate) fn seed_cloud_prompt_size_cache(paths: &[String], total: u64) {
+    if let Ok(mut guard) = cloud_prompt_size_cache().lock() {
+        *guard = Some(CloudPromptSizeCache {
+            paths: paths.to_vec(),
+            total: Some(total),
+            inflight: false,
+        });
+    }
+}
+
+/// 仅读内存缓存；待上传路径列表变更时转交后台线程计算总字节数，绝不在 `render()` 同步调用 `std::fs::metadata`。
+fn cached_cloud_prompt_total_bytes(paths: &[String], cx: &mut Context<HylkiApp>) -> Option<u64> {
+    let mut should_spawn = false;
+    let cached_total = if let Ok(mut guard) = cloud_prompt_size_cache().lock() {
+        match guard.as_mut() {
+            Some(entry) if entry.paths.as_slice() == paths => {
+                if entry.total.is_none() && !entry.inflight {
+                    entry.inflight = true;
+                    should_spawn = true;
+                }
+                entry.total
+            }
+            _ => {
+                *guard = Some(CloudPromptSizeCache {
+                    paths: paths.to_vec(),
+                    total: None,
+                    inflight: true,
+                });
+                should_spawn = true;
+                None
             }
         }
+    } else {
+        None
+    };
+
+    if should_spawn {
+        let paths_owned = paths.to_vec();
+        cx.spawn(async move |this, cx| {
+            let paths_bg = paths_owned.clone();
+            let total: u64 = cx
+                .background_executor()
+                .spawn(async move {
+                    paths_bg
+                        .iter()
+                        .map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+                        .sum()
+                })
+                .await;
+            if let Ok(mut guard) = cloud_prompt_size_cache().lock() {
+                if let Some(entry) = guard.as_mut() {
+                    if entry.paths == paths_owned {
+                        entry.total = Some(total);
+                        entry.inflight = false;
+                    }
+                }
+            }
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
     }
-    let total: u64 = paths
-        .iter()
-        .map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
-        .sum();
-    if let Ok(mut guard) = cloud_prompt_size_cache().lock() {
-        *guard = Some((paths.to_vec(), total));
-    }
-    total
+
+    cached_total
 }
 
 /// 附件芯片（圆角胶囊：📎 文件名 (大小) ×，点击移除）。
@@ -250,7 +335,7 @@ fn attachment_chip(idx: usize, path: &str, cx: &mut Context<HylkiApp>) -> Button
         .and_then(|n| n.to_str())
         .unwrap_or(path)
         .to_string();
-    let size_label = cached_attachment_size_label(path);
+    let size_label = cached_attachment_size_label(path, cx);
     let label = if size_label.is_empty() {
         format!("📎 {name} ×")
     } else {
@@ -446,7 +531,7 @@ fn compose_from_control(
         })
         .on_open_change(move |open, _, cx| {
             ent_popup.update(cx, |app, cx| {
-                app.set_reader_popup_open(*open);
+                app.set_popup_occlusion(PopupOcclusionSource::ComposeFromMenu, *open);
                 cx.notify();
             });
         })
@@ -515,7 +600,7 @@ fn compose_format_bar(
         })
         .on_open_change(move |open, _, cx| {
             ent_fmt_popup.update(cx, |app, cx| {
-                app.set_reader_popup_open(*open);
+                app.set_popup_occlusion(PopupOcclusionSource::ComposeFormatMenu, *open);
                 cx.notify();
             });
         });
@@ -953,8 +1038,9 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                 .map(|a| a.name.clone())
                 .unwrap_or_else(|| "云盘".to_string());
             let count = paths.len();
-            let total = cached_cloud_prompt_total_bytes(paths);
-            let size_text = kitemail_mail_core::cloud_nextcloud::human_size(total);
+            let size_text = cached_cloud_prompt_total_bytes(paths, cx)
+                .map(|total| format!("共 {}", kitemail_mail_core::cloud_nextcloud::human_size(total)))
+                .unwrap_or_else(|| "正在计算大小".to_string());
             el.child(
                 h_flex()
                     .px_3()
@@ -972,7 +1058,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.text)
                             .child(SharedString::from(format!(
-                                "新增 {count} 个附件（共 {size_text}）超过自动上传阈值：将上传到云盘「{account_name}」并替换为只读分享链接插入正文，原附件不再随邮件发送。",
+                                "新增 {count} 个附件（{size_text}）超过自动上传阈值：将上传到云盘「{account_name}」并替换为只读分享链接插入正文，原附件不再随邮件发送。",
                             ))),
                     )
                     .child(

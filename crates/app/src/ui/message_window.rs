@@ -19,15 +19,19 @@ use gpui_kit::component::Icon;
 use gpui_kit::component::{h_flex, v_flex, Disableable, Selectable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    black, div, hsla, px, AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement,
-    ParentElement, Render, SharedString, Styled, WeakEntity, Window,
+    black, div, hsla, px, AnyWindowHandle, AppContext, Context, Entity, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, ParentElement, Render, SharedString, Styled, WeakEntity,
+    Window,
 };
 use kitemail_mail_core::config::{self, AppPreferences};
 use kitemail_mail_core::imap_client::{plain_text_to_html, sanitize_html_for_display_with_options};
 use kitemail_mail_core::mime::{split_quoted_html, split_quoted_plain};
 use kitemail_mail_core::{format_message_datetime, MessageDetail};
 
-use crate::app::{split_sender, HylkiApp, PopoutReplyKind, ReceiptCardState};
+use crate::app::{
+    split_sender, CloseOverlay, CloseSettingsWindow, FocusSearch, HylkiApp, PopoutReplyKind,
+    ReceiptCardState, ReplyAllCurrent, ReplyCurrent, ZoomIn, ZoomOut, ZoomReset,
+};
 use crate::theme;
 use crate::ui::toast::{self, ToastAction, ToastActionKind, ToastKind, WindowToastQueue};
 use crate::ui::{avatar, print_preview, reader, reader_toolbar, window_controls};
@@ -51,7 +55,8 @@ pub(crate) struct MessageWindow {
     find_total_matches: usize,
     text_states: HashMap<u32, (String, Entity<TextViewState>)>,
     cached_body: Option<crate::app::CachedReaderBody>,
-    print_preview: Option<print_preview::PrintPreviewState>,
+    focus_handle: FocusHandle,
+    window_handle: AnyWindowHandle,
     webview: Option<Rc<WebViewHost>>,
     webview_appearance: Option<(DocumentAppearance, bool)>,
     popup_open: bool,
@@ -82,7 +87,7 @@ impl MessageWindow {
                             cx.notify();
                         }
                         let links = host.take_links();
-                        if !this.prefer_plain && !this.find_open && this.print_preview.is_none() {
+                        if !this.prefer_plain && !this.find_open {
                             for link in links {
                                 let _ = this
                                     .app_entity
@@ -109,6 +114,9 @@ impl MessageWindow {
     ) -> Self {
         let initial_scale = config::clamp_ui_text_scale(prefs.ui_text_scale_percent);
         window.set_rem_size(px(16.0 * initial_scale as f32 / 100.0));
+        let focus_handle = cx.focus_handle();
+        focus_handle.focus(window, cx);
+        let window_handle = window.window_handle();
 
         let msg_id = detail.id;
         // 发件人仿冒警告：与主阅读器共用同一判定（Suspicious 受开关控制）。
@@ -166,10 +174,24 @@ impl MessageWindow {
 
         cx.observe_global::<theme::HylkiThemeState>(|_, cx| cx.notify())
             .detach();
+        let mut avatar_rx = avatar::subscribe_avatar_updates();
+        cx.spawn(async move |this, cx| {
+            use futures::StreamExt as _;
+            while avatar_rx.next().await.is_some() {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(60))
+                    .await;
+                while avatar_rx.try_recv().is_ok() {}
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         if let Some(app) = app_entity.upgrade() {
             cx.observe(&app, |this, app, cx| {
                 let message_id = this.detail.id;
-                let (remote_changed, prefs_changed, dark_changed, answer_changed) = {
+                let (remote_changed, prefs_changed, dark_changed, answer_changed, sync_patch) = {
                     let app_ref = app.read(cx);
                     let remote_changed = this.webview_appearance.is_some_and(|(_, allowed)| {
                         app_ref.remote_images_allowed(this.detail.id) != allowed
@@ -203,11 +225,47 @@ impl MessageWindow {
                     let answer_changed = app_ref
                         .receipt_answer_for(message_id)
                         .is_some_and(|answer| answer != this.detail.receipt_answer);
+                    let sync_patch = app_ref.popout_sync_state(message_id);
                     if prefs_changed {
                         this.prefs = next_prefs.clone();
                     }
-                    (remote_changed, prefs_changed, dark_changed, answer_changed)
+                    (
+                        remote_changed,
+                        prefs_changed,
+                        dark_changed,
+                        answer_changed,
+                        sync_patch,
+                    )
                 };
+                if sync_patch.deleted {
+                    let handle = this.window_handle;
+                    let _ = this.app_entity.update(cx, |app, _| {
+                        app.unregister_popout_message_window(message_id, Some(handle));
+                    });
+                    cx.defer(move |cx| {
+                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    });
+                    return;
+                }
+                let mut state_synced = false;
+                if let Some(flagged) = sync_patch.flagged {
+                    if this.detail.flagged != flagged {
+                        Arc::make_mut(&mut this.detail).flagged = flagged;
+                        state_synced = true;
+                    }
+                }
+                if let Some(unread) = sync_patch.unread {
+                    if this.unread != unread {
+                        this.unread = unread;
+                        state_synced = true;
+                    }
+                }
+                if let Some(folder_path) = sync_patch.folder_path {
+                    if this.detail.folder_path != folder_path {
+                        Arc::make_mut(&mut this.detail).folder_path = folder_path;
+                        state_synced = true;
+                    }
+                }
                 if answer_changed {
                     // 先读回最新的处理状态，再按它重算卡片（失败时出现「重试」）。
                     let answer = this
@@ -257,7 +315,7 @@ impl MessageWindow {
                         this.spoof = spoof;
                     }
                 }
-                if remote_changed || prefs_changed || dark_changed {
+                if remote_changed || prefs_changed || dark_changed || state_synced {
                     cx.notify();
                 }
             })
@@ -278,7 +336,8 @@ impl MessageWindow {
             find_total_matches: 0,
             text_states: HashMap::new(),
             cached_body: None,
-            print_preview: None,
+            focus_handle,
+            window_handle,
             webview: None,
             webview_appearance: None,
             popup_open: false,
@@ -289,6 +348,15 @@ impl MessageWindow {
         }
     }
 
+    fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let msg_id = self.detail.id;
+        let handle = window.window_handle();
+        let _ = self.app_entity.update(cx, |app, _| {
+            app.unregister_popout_message_window(msg_id, Some(handle));
+        });
+        window.remove_window();
+    }
+
     fn set_popup_open(&mut self, open: bool) {
         if open == self.popup_open {
             return;
@@ -296,8 +364,7 @@ impl MessageWindow {
         self.popup_open = open;
         #[cfg(windows)]
         {
-            let base_visible =
-                !open && !self.prefer_plain && !self.find_open && self.print_preview.is_none();
+            let base_visible = !open && !self.prefer_plain && !self.find_open;
             if let Some(host) = self.webview.clone() {
                 let restore_visible = base_visible && host.load_status().1 == BodyView::Html;
                 host.set_popup_open(open, restore_visible);
@@ -344,7 +411,7 @@ impl MessageWindow {
             })
             .unwrap_or(false);
         if started {
-            window.remove_window();
+            self.close_window(window, cx);
         } else {
             self.push_toast(
                 "popout-compose-busy",
@@ -395,19 +462,19 @@ impl MessageWindow {
                 let _ = self.app_entity.update(cx, |app, cx| {
                     app.archive_message(d.account_id, d.id, cx);
                 });
-                window.remove_window();
+                self.close_window(window, cx);
             }
             T::Delete => {
                 let _ = self.app_entity.update(cx, |app, cx| {
                     app.delete_message(d.account_id, d.id, cx);
                 });
-                window.remove_window();
+                self.close_window(window, cx);
             }
             T::Spam => {
                 let _ = self.app_entity.update(cx, |app, cx| {
                     app.mark_spam_message(d.account_id, d.id, cx);
                 });
-                window.remove_window();
+                self.close_window(window, cx);
             }
             // 「移动到」「标签」由子菜单处理；「稍后处理」尚未实现。
             T::MoveTo | T::Tags | T::Snooze => {}
@@ -416,11 +483,26 @@ impl MessageWindow {
                 let pp = print_preview::PrintPreviewState::new((*d).clone());
                 let date_style = self.prefs.date_style.clone();
                 let clock_style = self.prefs.clock_style.clone();
-                cx.background_executor()
-                    .spawn(async move {
-                        let _ = print_preview::launch_system_print(&pp, &date_style, &clock_style);
-                    })
-                    .detach();
+                cx.spawn(async move |this, cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move {
+                            print_preview::launch_system_print(&pp, &date_style, &clock_style)
+                        })
+                        .await;
+                    if let Err(err) = result {
+                        let _ = this.update(cx, |win, cx| {
+                            win.push_toast(
+                                "popout-print-error",
+                                ToastKind::Error,
+                                format!("打印失败：{err}"),
+                                None,
+                                cx,
+                            );
+                        });
+                    }
+                })
+                .detach();
             }
         }
     }
@@ -629,7 +711,7 @@ impl Render for MessageWindow {
             }
         }
         let body_view = BodyView::for_document(
-            !self.prefer_plain && !self.find_open && self.print_preview.is_none(),
+            !self.prefer_plain && !self.find_open,
             load_scheduled,
             self.webview.as_deref(),
         );
@@ -642,8 +724,7 @@ impl Render for MessageWindow {
         }
 
         let body_view_is_native = body_view == BodyView::Native;
-        let need_blocked_images =
-            body_view_is_native || (self.prefs.show_remote_banner && self.print_preview.is_none());
+        let need_blocked_images = body_view_is_native || self.prefs.show_remote_banner;
         let block_remote_images = !allow_remote;
         let clean_links = self.prefs.clean_links;
         let (main_html, quoted_opt, blocked_images): (String, Option<(String, usize)>, usize) =
@@ -845,21 +926,74 @@ impl Render for MessageWindow {
             })
         };
 
+        if window.focused(cx).is_none() {
+            self.focus_handle.focus(window, cx);
+        }
         v_flex()
+            .track_focus(&self.focus_handle)
             .size_full()
             .bg(canvas)
             .text_color(p.text)
+            .on_action(cx.listener(|this, _: &CloseSettingsWindow, window, cx| {
+                this.close_window(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+                this.toggle_find(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
+                if this.find_open {
+                    this.toggle_find(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ReplyCurrent, window, cx| {
+                this.compose_from_here(PopoutReplyKind::Reply, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ReplyAllCurrent, window, cx| {
+                this.compose_from_here(PopoutReplyKind::ReplyAll, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| {
+                let _ = this
+                    .app_entity
+                    .update(cx, |app, cx| app.adjust_reader_zoom(10, cx));
+            }))
+            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| {
+                let _ = this
+                    .app_entity
+                    .update(cx, |app, cx| app.adjust_reader_zoom(-10, cx));
+            }))
+            .on_action(cx.listener(|this, _: &ZoomReset, _, cx| {
+                let _ = this
+                    .app_entity
+                    .update(cx, |app, cx| app.set_reader_zoom(100, cx));
+            }))
             .on_key_down(
                 cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
-                    if event.keystroke.modifiers.control
-                        && event.keystroke.key.eq_ignore_ascii_case("f")
-                    {
+                    let mods = event.keystroke.modifiers;
+                    let key = event.keystroke.key.as_str();
+                    if mods.control && !mods.alt {
+                        if !mods.shift && key.eq_ignore_ascii_case("w") {
+                            this.close_window(window, cx);
+                        } else if !mods.shift && key.eq_ignore_ascii_case("r") {
+                            this.compose_from_here(PopoutReplyKind::Reply, window, cx);
+                        } else if mods.shift && key.eq_ignore_ascii_case("r") {
+                            this.compose_from_here(PopoutReplyKind::ReplyAll, window, cx);
+                        } else if key == "=" || key == "+" {
+                            let _ = this
+                                .app_entity
+                                .update(cx, |app, cx| app.adjust_reader_zoom(10, cx));
+                        } else if key == "-" {
+                            let _ = this
+                                .app_entity
+                                .update(cx, |app, cx| app.adjust_reader_zoom(-10, cx));
+                        } else if key == "0" {
+                            let _ = this
+                                .app_entity
+                                .update(cx, |app, cx| app.set_reader_zoom(100, cx));
+                        } else if !mods.shift && key.eq_ignore_ascii_case("f") {
+                            this.toggle_find(window, cx);
+                        }
+                    } else if key == "escape" && this.find_open {
                         this.toggle_find(window, cx);
-                    } else if event.keystroke.key == "escape" && this.find_open {
-                        this.toggle_find(window, cx);
-                    } else if event.keystroke.key == "escape" && this.print_preview.is_some() {
-                        this.print_preview = None;
-                        cx.notify();
                     }
                 }),
             )
@@ -1027,7 +1161,7 @@ impl Render for MessageWindow {
                         ),
                 )
             })
-            .when(blocked_images > 0 && self.prefs.show_remote_banner && self.print_preview.is_none(), |root| {
+            .when(blocked_images > 0 && self.prefs.show_remote_banner, |root| {
                 let id = d.id;
                 root.child(
                     h_flex()

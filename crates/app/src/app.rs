@@ -404,19 +404,182 @@ fn receipt_card_state(
     }
 }
 
+/// WebView2 让位来源标识：每个浮层 / 菜单 / 弹窗独立占坑，开关幂等，不再依赖脆弱的布尔 diff 或引用计数。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum PopupOcclusionSource {
+    MainMenu,
+    ListFilter,
+    RowMenu,
+    Modal,
+    ReaderCardMenu,
+    ReaderOverflow,
+    ReaderToolbarMenu,
+    ComposeFromMenu,
+    ComposeFormatMenu,
+    ComposeTemplateMenu,
+    ComposeScheduleMenu,
+    SidebarTemplateMenu,
+}
+
 /// 多来源 WebView2 让位判定纯函数：任一浮层来源处于开启状态即需让位。
-pub(crate) fn compute_reader_popup_occluded(
-    main_menu_open: bool,
-    list_filter_open: bool,
-    row_menu_open: bool,
-    reader_dropdown_open: usize,
-    modal_occludes: bool,
-) -> bool {
-    main_menu_open
-        || list_filter_open
-        || row_menu_open
-        || reader_dropdown_open > 0
-        || modal_occludes
+pub(crate) fn compute_reader_popup_occluded(sources: &HashSet<PopupOcclusionSource>) -> bool {
+    !sources.is_empty()
+}
+
+/// 列表页请求视图签名（用于异步分页 / 全局搜索 / 统一视图乱序校验）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PageViewSignature {
+    UnifiedInbox,
+    AccountFolder { folder_id: u32 },
+    UnifiedView { view: UnifiedView },
+    AllFoldersSearch { account_id: Option<u32> },
+}
+
+/// 列表页请求参数快照（结合 `folder_id` / `query` / 排序 / 筛选签名）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ListQuerySignature {
+    pub(crate) view: PageViewSignature,
+    pub(crate) query: String,
+    pub(crate) quick_filters: QuickFilterSet,
+    pub(crate) sort: MessageSort,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingPageRequest {
+    pub(crate) generation: u64,
+    pub(crate) signature: ListQuerySignature,
+    pub(crate) offset: usize,
+}
+
+/// 独立读信窗口状态同步快照（主窗口变更星标 / 已读 / 移动 / 删除时同步）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PopoutSyncPatch {
+    pub(crate) flagged: Option<bool>,
+    pub(crate) unread: Option<bool>,
+    pub(crate) folder_path: Option<String>,
+    pub(crate) deleted: bool,
+}
+
+enum PrefsSaveCmd {
+    Save {
+        generation: u64,
+        data_dir: std::path::PathBuf,
+        prefs: Box<AppPreferences>,
+    },
+    SaveSync {
+        data_dir: std::path::PathBuf,
+        prefs: Box<AppPreferences>,
+        reply: std::sync::mpsc::SyncSender<Result<(), String>>,
+    },
+    Flush {
+        reply: std::sync::mpsc::SyncSender<()>,
+    },
+}
+
+/// 序列化异步偏好落盘通道：合并高频写入并保证落盘顺序不乱序，退出前可 `flush()`。
+struct PrefsSaver {
+    tx: std::sync::mpsc::Sender<PrefsSaveCmd>,
+}
+
+impl PrefsSaver {
+    fn spawn(err_tx: futures::channel::mpsc::Sender<(u64, String)>) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel::<PrefsSaveCmd>();
+        let _ = std::thread::Builder::new()
+            .name("kitemail-prefs-saver".to_string())
+            .spawn(move || {
+                fn push_cmd(
+                    cmd: PrefsSaveCmd,
+                    latest_async: &mut Option<(u64, std::path::PathBuf, Box<AppPreferences>)>,
+                    sync_jobs: &mut Vec<(
+                        std::path::PathBuf,
+                        Box<AppPreferences>,
+                        std::sync::mpsc::SyncSender<Result<(), String>>,
+                    )>,
+                    flushes: &mut Vec<std::sync::mpsc::SyncSender<()>>,
+                ) {
+                    match cmd {
+                        PrefsSaveCmd::Save {
+                            generation,
+                            data_dir,
+                            prefs,
+                        } => {
+                            *latest_async = Some((generation, data_dir, prefs));
+                        }
+                        PrefsSaveCmd::SaveSync {
+                            data_dir,
+                            prefs,
+                            reply,
+                        } => {
+                            *latest_async = None;
+                            sync_jobs.push((data_dir, prefs, reply));
+                        }
+                        PrefsSaveCmd::Flush { reply } => {
+                            flushes.push(reply);
+                        }
+                    }
+                }
+
+                while let Ok(first) = rx.recv() {
+                    let mut latest_async = None;
+                    let mut sync_jobs = Vec::new();
+                    let mut flushes = Vec::new();
+                    push_cmd(first, &mut latest_async, &mut sync_jobs, &mut flushes);
+                    while let Ok(next) = rx.try_recv() {
+                        push_cmd(next, &mut latest_async, &mut sync_jobs, &mut flushes);
+                    }
+                    if let Some((gen, dir, prefs)) = latest_async {
+                        if let Err(err) = config::save_preferences_in(&dir, &prefs) {
+                            let _ = err_tx.clone().try_send((gen, err));
+                        }
+                    }
+                    for (dir, prefs, reply) in sync_jobs {
+                        let res = config::save_preferences_in(&dir, &prefs);
+                        let _ = reply.send(res);
+                    }
+                    for reply in flushes {
+                        let _ = reply.send(());
+                    }
+                }
+            });
+        Self { tx }
+    }
+
+    fn enqueue(&self, generation: u64, data_dir: std::path::PathBuf, prefs: AppPreferences) {
+        let _ = self.tx.send(PrefsSaveCmd::Save {
+            generation,
+            data_dir,
+            prefs: Box::new(prefs),
+        });
+    }
+
+    fn save_sync(&self, data_dir: std::path::PathBuf, prefs: AppPreferences) -> Result<(), String> {
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        if self
+            .tx
+            .send(PrefsSaveCmd::SaveSync {
+                data_dir: data_dir.clone(),
+                prefs: Box::new(prefs.clone()),
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            return config::save_preferences_in(&data_dir, &prefs);
+        }
+        reply_rx
+            .recv()
+            .unwrap_or_else(|_| config::save_preferences_in(&data_dir, &prefs))
+    }
+
+    fn flush(&self) {
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        if self
+            .tx
+            .send(PrefsSaveCmd::Flush { reply: reply_tx })
+            .is_ok()
+        {
+            let _ = reply_rx.recv_timeout(Duration::from_secs(2));
+        }
+    }
 }
 
 /// 回执卡片状态与自动发信防重入纯函数：
@@ -1325,11 +1488,7 @@ pub(crate) struct HylkiApp {
     /// 列表行右键菜单的关闭与释放订阅：菜单打开期间正文 WebView2 让位，关闭或释放后恢复。
     row_menu_sub: Option<(Subscription, Subscription)>,
     row_menu_entity_id: Option<gpui_kit::EntityId>,
-    row_menu_open: bool,
-    reader_dropdown_open: usize,
-    synced_main_menu_open: bool,
-    synced_list_filter_open: bool,
-    synced_modal_occludes: bool,
+    popup_occlusion_sources: HashSet<PopupOcclusionSource>,
     /// 主菜单弹层（左上三横线）受控开合；动作点击后收起并撤销正文让位。
     pub(crate) main_menu_open: bool,
     /// 列表「排序与筛选」弹层受控开合（会话级，点击任一项保持打开）。
@@ -1342,6 +1501,8 @@ pub(crate) struct HylkiApp {
     pub(crate) pending_popout_message_ids: std::collections::HashSet<u32>,
     /// 已打开的独立阅读窗口句柄表（按邮件 ID 去重激活，关闭时移除）。
     popout_message_windows: HashMap<u32, AnyWindowHandle>,
+    /// 主窗口对已打开独立阅读窗的状态增量同步（星标 / 已读 / 移动 / 删除）。
+    popout_sync_patches: HashMap<u32, PopoutSyncPatch>,
     /// B-2：正在抓取原始 MIME 以导出 .eml 的邮件 ID（「导出中…」状态，防重复点击）。
     pub(crate) pending_eml_export: Option<u32>,
     /// F-3：进行中的移动 / 删除 / 归档（成功回执到达后转成 `last_move_undo`）。
@@ -1352,6 +1513,15 @@ pub(crate) struct HylkiApp {
     // ---- 阶段 3：全局路由 / 模态 / 偏好（方案文档五.1、五.2）----
     /// 持久化偏好副本（preferences.toml；last_view / last_folder 随切换落盘）。
     pub(crate) prefs: AppPreferences,
+    prefs_saver: PrefsSaver,
+    prefs_save_generation: u64,
+    /// 列表请求单调世代号与在途请求快照（防止旧分页 / 搜索 / 统一视图回包乱序覆盖）。
+    page_request_generation: u64,
+    inflight_page_requests: VecDeque<PendingPageRequest>,
+    /// 联系人请求单调世代号、150ms 输入防抖世代号与在途请求快照。
+    contacts_request_generation: u64,
+    contacts_search_debounce_gen: u64,
+    inflight_contacts_requests: VecDeque<(u64, String)>,
     /// 主内容区当前视图（Mail 三栏 / Gallery / Contacts）。
     pub(crate) main_view: MainContentView,
     /// 主窗口 / 全局浮层。
@@ -1740,7 +1910,65 @@ impl HylkiApp {
             theme::apply(initial_theme_id, true, cx);
         }
 
-        if demo_mode {
+        let (prefs_err_tx, mut prefs_err_rx) = futures::channel::mpsc::channel::<(u64, String)>(8);
+        let prefs_saver = PrefsSaver::spawn(prefs_err_tx);
+        cx.spawn(async move |this, cx| {
+            use futures::StreamExt as _;
+            while let Some((gen, err)) = prefs_err_rx.next().await {
+                if this
+                    .update(cx, |app, cx| {
+                        if app.prefs_save_generation == gen {
+                            app.push_settings_or_main_toast(
+                                "prefs-save-fail",
+                                ToastKind::Error,
+                                err,
+                                None,
+                                cx,
+                            );
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let mut avatar_rx = crate::ui::avatar::subscribe_avatar_updates();
+        cx.spawn(async move |this, cx| {
+            use futures::StreamExt as _;
+            while avatar_rx.next().await.is_some() {
+                cx.background_executor()
+                    .timer(Duration::from_millis(60))
+                    .await;
+                while avatar_rx.try_recv().is_ok() {}
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let (
+            worker,
+            accounts,
+            folders_by_account,
+            selected_folder_id,
+            current_view,
+            current_page,
+            selected_message,
+            right_mode,
+            compose_account_id,
+            known_contacts,
+            status_line,
+            collapsed_thread_cards,
+            initial_app_lock_hash,
+            initial_app_lock_error,
+            initial_app_locked,
+            initial_contacts_gen,
+            initial_inflight_contacts,
+        ) = if demo_mode {
             let demo_contacts = demo_store.list_known_contacts("", 0, 500);
             let current_page = demo_store.list_messages_page(DEMO_INBOX_ID, "", 0, prefs.page_size);
             let mut selected_message = current_page
@@ -1771,380 +1999,177 @@ impl HylkiApp {
                 email: demo_store.accounts[0].email.clone(),
                 ..Default::default()
             };
-            return Self {
-                focus_handle,
-                demo_mode: true,
-                demo_store,
-                worker: None,
-                mcp: None,
-                mcp_last_error: None,
-                accounts: vec![demo_acc],
+            (
+                None,
+                vec![demo_acc],
                 folders_by_account,
-                selected_folder_id: DEMO_INBOX_ID,
-                current_view: CurrentView::UnifiedInbox,
-                loaded_limit: prefs.page_size,
-                list_scroll_handle: ScrollHandle::new(),
-                loading_more_local: false,
-                loading_more_remote: false,
-                backfill: BackfillDriveState::default(),
-                network_cost: network_cost::NetworkCostClass::Unknown,
-                metered_query_inflight: false,
+                DEMO_INBOX_ID,
+                CurrentView::UnifiedInbox,
                 current_page,
                 selected_message,
-                selected_detail_rev: 0,
-                selected_message_is_placeholder: false,
-                pending_body_message_id: None,
-                pending_mark_thread_seen: None,
-                selected_message_ids: HashSet::new(),
-                drafts: Vec::new(),
-                templates: Vec::new(),
-                outbox_by_account: BTreeMap::new(),
-                right_mode: RightPaneMode::Reader,
-                welcome_step: 0,
-                search_input,
-                search_query: String::new(),
-                compose_account_id: 1,
-                compose_draft_id: None,
-                compose_to,
-                compose_cc,
-                compose_bcc,
-                compose_show_cc_bcc: false,
-                compose_from_addr: String::new(),
-                compose_from_custom: false,
-                compose_from,
-                compose_reply_to,
-                compose_subject,
-                compose_body,
-                compose_format: ComposeFormat::default(),
-                compose_preview: false,
-                compose_quoted_html: None,
-                compose_split: false,
-                compose_split_height: COMPOSE_SPLIT_DEFAULT_HEIGHT,
-                compose_detached: false,
-                compose_window: None,
-                compose_schedule_open: false,
-                compose_schedule_input: compose_schedule_input.clone(),
-                compose_schedule_error: None,
-                compose_template_save_open: false,
-                compose_template_name: compose_template_name.clone(),
-                compose_in_reply_to: String::new(),
-                compose_attachments: Vec::new(),
-                compose_confirm_discard: false,
-                pending_forward_msg_id: None,
-                compose_autocomplete_field: None,
-                compose_to_pills: Vec::new(),
-                compose_cc_pills: Vec::new(),
-                compose_bcc_pills: Vec::new(),
-                compose_pill_resume: None,
-                compose_autosave_generation: 0,
-                compose_session_generation: 0,
-                file_dialog_open: false,
-                print_preview_generation: 0,
-                compose_autosave_dirty: false,
-                compose_autosave_pending: false,
-                compose_autosaved_new: false,
-                compose_autosaved_at: None,
-                known_contacts: demo_contacts,
-                available_tags: Vec::new(),
-                folder_action: None,
-                folder_action_input: cx
-                    .new(|cx| InputState::new(window, cx).placeholder("输入文件夹名称…")),
-                folder_action_error: None,
-                folder_action_busy: false,
-                pending_sends: Vec::new(),
-                send_ticker_running: false,
-                quitting: false,
-                quit_preparing: false,
-                next_send_token: 1,
-                compose_attachment_reminder: None,
-                compose_cloud_prompt: None,
-                compose_cloud_busy: 0,
-                reader_translation: None,
-                reader_translation_generation: 0,
-                compose_translation: None,
-                compose_translation_generation: 0,
-                compose_field_errors: ComposeFieldErrors::default(),
-                compose_template_error: None,
-                cfg_feedback: None,
-                status_line: SharedString::from("演示模式 (--demo)：已加载模拟邮件"),
-                toasts: WindowToastQueue::default(),
-                compose_toasts: WindowToastQueue::default(),
-                settings_toasts: WindowToastQueue::default(),
-                toast_expiry_scheduled: false,
-                syncing_accounts: HashSet::new(),
-                account_sync_errors: HashMap::new(),
-                expanded_account_errors: HashSet::new(),
-                outbox_expanded: false,
-                focused_outbox_item: None,
-                expanded_outbox_errors: HashSet::new(),
-                downloading_attachment_ids: HashSet::new(),
-                saving_all_attachments: false,
-                attachment_item_errors: HashMap::new(),
-                attachment_drawer_error: None,
-                update: UpdateState::default(),
-                theme_id: initial_theme_id,
-                dark_mode: initial_dark_mode,
-                system_dark_mode,
-                sidebar_hidden: initial_sidebar_hidden,
-                auto_rail_active: false,
-                sidebar_peek_open: false,
-                list_focused: false,
-                kbd_cursor_message_id: None,
-                search_open: false,
-                list_sort: MessageSort::DateNewest,
-                quick_filters: QuickFilterSet::default(),
-                filter_date_editing: None,
-                filter_cal_year: chrono::Datelike::year(&chrono::Local::now()),
-                filter_cal_month: chrono::Datelike::month(&chrono::Local::now()) as u8,
-                search_scope: SearchScope::ThisFolder,
-                search_account_id: None,
-                active_smart_folder_id: None,
-                server_search_loading: false,
-                server_search_query: String::new(),
-                server_search_results: Vec::new(),
-                collapsed_accounts: HashSet::new(),
-                show_accounts: initial_show_accounts,
-                pending_empty_folder: None,
-                pending_remove_account: None,
-                reader_prefer_plain: initial_reader_prefer_plain,
-                allowed_remote_image_ids: HashSet::new(),
-                collapsed_thread_cards: initial_collapsed,
-                raw_source_message_ids: HashSet::new(),
-                expanded_quote_message_ids: HashSet::new(),
-                attachment_drawer_collapsed: false,
-                attachment_drawer_height: DRAWER_DEFAULT_HEIGHT,
-                attachment_drawer_list_view: false,
-                attachment_drawer_sort_desc: false,
-                attachment_thumb_cache: HashMap::new(),
-                attachment_thumb_order: VecDeque::new(),
-                attachment_thumb_requested: HashSet::new(),
-                stripping_attachment_ids: HashSet::new(),
-                pending_strip_attachment_id: None,
-                drawer_image_preview: None,
-                reader_find_open: false,
-                reader_find_input,
-                reader_find_query: String::new(),
-                reader_find_active_match: 0,
-                reader_find_total_matches: 0,
-                reader_text_states: HashMap::new(),
-                reader_body_cache: HashMap::new(),
-                #[cfg(windows)]
-                reader_webview: None,
-                #[cfg(windows)]
-                compose_preview_webview: None,
-                #[cfg(windows)]
-                compose_preview_webview_key: None,
-                #[cfg(windows)]
-                reader_webview_key: None,
-                #[cfg(windows)]
-                reader_webview_warmup_scheduled: false,
-                #[cfg(windows)]
-                reader_webview_is_thread: false,
-                #[cfg(windows)]
-                reader_thread_synced_folds: None,
-                #[cfg(windows)]
-                reader_thread_synced_meta: None,
-                #[cfg(windows)]
-                reader_thread_scroll_anchor: None,
-                reader_popup_open: false,
-                row_menu_sub: None,
-                row_menu_entity_id: None,
-                row_menu_open: false,
-                reader_dropdown_open: 0,
-                synced_main_menu_open: false,
-                synced_list_filter_open: false,
-                synced_modal_occludes: false,
-                main_menu_open: false,
-                list_filter_open: false,
-                print_preview: None,
-                pending_row_action: None,
-                pending_popout_message_ids: std::collections::HashSet::new(),
-                popout_message_windows: HashMap::new(),
-                pending_eml_export: None,
-                pending_undo: None,
-                last_move_undo: None,
-                prefs,
-                main_view: MainContentView::Mail,
-                active_modal: ActiveModal::None,
-                settings_window: None,
-                settings_window_opening: false,
-                mail_dir_switching: false,
-                mail_dir_switching_label: SharedString::default(),
-                focus_saved_prefer_plain,
-                focus_expanded_accounts: HashSet::new(),
-                read_mark_generation: 0,
-                last_rem_scale: initial_rem_scale,
-                palette: None,
-                palette_sub: None,
-                gallery: None,
-                gallery_sub: None,
-                contacts: None,
-                contacts_sub: None,
-                gallery_items: Vec::new(),
-                gallery_query: String::new(),
-                contacts_query: String::new(),
-                gallery_preview_pending: None,
-                pending_unsubscribe: None,
-                receipt_inflight: HashSet::new(),
-                receipt_auto_attempted: HashSet::new(),
-                // 审计第 6 项：启动已发过一轮全账号同步，这里按同一时刻起算，
-                // 免得自动轮询在启动 30 秒后又来一次。
-                poll_last_sync: existing_accounts
-                    .iter()
-                    .filter(|a| a.enabled)
-                    .map(|a| (a.id, Instant::now()))
-                    .collect(),
-                tray,
-                window_handle,
-                last_unread_by_account: BTreeMap::new(),
-                sidebar_width: initial_sidebar_width,
-                list_width: initial_list_width,
-                list_wide: initial_list_wide,
-                layout_save_deadline: None,
-                layout_save_scheduled: false,
-                reader_position: initial_reader_position,
-                focus_mode: initial_focus_mode,
-                list_below_height: initial_list_below_height,
-                message_bg_picks: HashMap::new(),
-                list_column_widths: HashMap::new(),
-                expanded_threads: HashSet::new(),
-                thread_children_cache: HashMap::new(),
-                collapsed_day_groups: HashSet::new(),
-                app_lock_hash: None,
-                app_locked: false,
-                lock_passcode_input,
-                lock_error: None,
-                lock_verifying: false,
-                lock_failed_attempts: 0,
-                lock_cooldown_until: None,
-                lock_input_needs_focus: false,
-                lock_tracker: AutoLockTracker::new(Instant::now()),
-                restore_detached_compose_on_unlock: false,
-            };
-        }
-
-        let (initial_app_lock_hash, initial_app_lock_error) = match secrets::load_app_lock_hash() {
-            Ok(hash) => (hash, None),
-            Err(err) => (None, Some(err)),
-        };
-        let initial_app_locked = if initial_app_lock_hash.is_some() {
-            app_lock::is_lock_persisted_in(&data_dir)
+                RightPaneMode::Reader,
+                1,
+                demo_contacts,
+                SharedString::from("演示模式 (--demo)：已加载模拟邮件"),
+                initial_collapsed,
+                None,
+                None,
+                false,
+                0u64,
+                VecDeque::new(),
+            )
         } else {
-            let _ = app_lock::set_lock_persisted_in(&data_dir, false);
-            false
-        };
-        if let Some(ref tray_handle) = tray {
-            tray_handle.set_lock_enabled(initial_app_lock_hash.is_some());
-        }
-
-        let (worker_evt_tx, mut worker_evt_rx) = futures::channel::mpsc::channel::<()>(16);
-        let worker = MailWorkerHandle::spawn_with_notifier(
-            data_dir,
-            Some(Arc::new(move || {
-                let _ = worker_evt_tx.clone().try_send(());
-            })),
-        )
-        .ok()
-        .map(Arc::new);
-        if let Some(ref w) = worker {
-            if !existing_accounts.is_empty() {
-                w.send(MailRequest::LoadAllCached);
-                // WP-10-5：写信模板与缓存一起加载，首次打开写信就有模板可选。
-                w.send(MailRequest::LoadTemplates);
-                w.send(MailRequest::ListKnownContacts {
-                    query: String::new(),
-                    offset: 0,
-                    limit: 500,
-                    // 联系人页口径：邮件派生统计不受自动收集开关影响。
-                    auto_collect: true,
-                });
-                w.send(MailRequest::SyncAllAccounts {
-                    user_initiated: false,
-                });
+            let (initial_app_lock_hash, initial_app_lock_error) =
+                match secrets::load_app_lock_hash() {
+                    Ok(hash) => (hash, None),
+                    Err(err) => (None, Some(err)),
+                };
+            let initial_app_locked = if initial_app_lock_hash.is_some() {
+                app_lock::is_lock_persisted_in(&data_dir)
+            } else {
+                let _ = app_lock::set_lock_persisted_in(&data_dir, false);
+                false
+            };
+            if let Some(ref tray_handle) = tray {
+                tray_handle.set_lock_enabled(initial_app_lock_hash.is_some());
             }
-            let weak_worker = Arc::downgrade(w);
-            cx.spawn(async move |this, cx| {
-                use futures::StreamExt as _;
-                loop {
-                    let Some(w) = weak_worker.upgrade() else {
-                        break;
-                    };
-                    let events = w.drain_events();
-                    if !events.is_empty() {
-                        if this
-                            .update(cx, |app, cx| {
-                                app.apply_worker_events(events, cx);
-                            })
-                            .is_err()
-                        {
+
+            let (worker_evt_tx, mut worker_evt_rx) = futures::channel::mpsc::channel::<()>(16);
+            let worker = MailWorkerHandle::spawn_with_notifier(
+                data_dir,
+                Some(Arc::new(move || {
+                    let _ = worker_evt_tx.clone().try_send(());
+                })),
+            )
+            .ok()
+            .map(Arc::new);
+            let mut init_contacts_gen = 0u64;
+            let mut init_inflight_contacts = VecDeque::new();
+            if let Some(ref w) = worker {
+                if !existing_accounts.is_empty() {
+                    w.send(MailRequest::LoadAllCached);
+                    // WP-10-5：写信模板与缓存一起加载，首次打开写信就有模板可选。
+                    w.send(MailRequest::LoadTemplates);
+                    init_contacts_gen = 1;
+                    init_inflight_contacts.push_back((1, String::new()));
+                    w.send(MailRequest::ListKnownContacts {
+                        query: String::new(),
+                        offset: 0,
+                        limit: 500,
+                        // 联系人页口径：邮件派生统计不受自动收集开关影响。
+                        auto_collect: true,
+                    });
+                    w.send(MailRequest::SyncAllAccounts {
+                        user_initiated: false,
+                    });
+                }
+                let weak_worker = Arc::downgrade(w);
+                cx.spawn(async move |this, cx| {
+                    use futures::StreamExt as _;
+                    loop {
+                        let Some(w) = weak_worker.upgrade() else {
+                            break;
+                        };
+                        let events = w.drain_events();
+                        if !events.is_empty() {
+                            if this
+                                .update(cx, |app, cx| {
+                                    app.apply_worker_events(events, cx);
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                        if worker_evt_rx.next().await.is_none() {
                             break;
                         }
-                        continue;
                     }
-                    if worker_evt_rx.next().await.is_none() {
+                })
+                .detach();
+
+                // 方案文档五.2：后台定时刷新——每 30 秒醒来检查一次到期状态，
+                // 间隔由偏好 auto_sync_minutes 控制（0 = 手动），demo 模式不轮询。
+                cx.spawn(async move |this, cx| loop {
+                    cx.background_executor()
+                        .timer(Duration::from_secs(30))
+                        .await;
+                    let res = this.update(cx, |app, cx| app.auto_sync_tick(cx));
+                    if res.is_err() {
                         break;
                     }
-                }
-            })
-            .detach();
+                })
+                .detach();
+            }
 
-            // 方案文档五.2：后台定时刷新——每 30 秒醒来检查一次到期状态，
-            // 间隔由偏好 auto_sync_minutes 控制（0 = 手动），demo 模式不轮询。
-            cx.spawn(async move |this, cx| loop {
-                cx.background_executor()
-                    .timer(Duration::from_secs(30))
-                    .await;
-                let res = this.update(cx, |app, cx| app.auto_sync_tick(cx));
-                if res.is_err() {
-                    break;
-                }
-            })
-            .detach();
-        }
+            let has_account = !existing_accounts.is_empty();
+            let compose_account_id = existing_accounts.first().map(|a| a.id).unwrap_or(1);
+            let status_line = if has_account {
+                SharedString::from("正在从本地缓存加载并同步所有账号...")
+            } else {
+                SharedString::default()
+            };
 
-        let has_account = !existing_accounts.is_empty();
-        let compose_account_id = existing_accounts.first().map(|a| a.id).unwrap_or(1);
-        let status_line = if has_account {
-            SharedString::from("正在从本地缓存加载并同步所有账号...")
-        } else {
-            SharedString::default()
+            // 审计第 8 项：启动时异步识别系统网络计费状态并同步给 worker（避免阻塞 UI 线程 COM 调用）。
+            if let Some(ref w) = worker {
+                w.send(MailRequest::SetMeteredNetwork {
+                    pref_enabled: prefs.metered_save_data,
+                    metered: false,
+                });
+            }
+
+            (
+                worker,
+                existing_accounts,
+                BTreeMap::new(),
+                start_folder_id,
+                start_view,
+                MailPage {
+                    folder_id: UNIFIED_INBOX_FOLDER_ID,
+                    offset: 0,
+                    total: 0,
+                    items: Vec::new(),
+                },
+                None,
+                if has_account {
+                    RightPaneMode::Reader
+                } else {
+                    RightPaneMode::Welcome
+                },
+                compose_account_id,
+                Vec::new(),
+                status_line,
+                HashSet::new(),
+                initial_app_lock_hash,
+                initial_app_lock_error,
+                initial_app_locked,
+                init_contacts_gen,
+                init_inflight_contacts,
+            )
         };
-
-        // 审计第 8 项：启动时异步识别系统网络计费状态并同步给 worker（避免阻塞 UI 线程 COM 调用）。
-        let network_cost = network_cost::NetworkCostClass::Unknown;
-        if let Some(ref w) = worker {
-            w.send(MailRequest::SetMeteredNetwork {
-                pref_enabled: prefs.metered_save_data,
-                metered: false,
-            });
-        }
 
         let mut app = Self {
             focus_handle,
             welcome_step: 0,
-            demo_mode: false,
+            demo_mode,
             demo_store,
             worker,
             mcp: None,
             mcp_last_error: None,
-            accounts: existing_accounts,
-            folders_by_account: BTreeMap::new(),
-            selected_folder_id: start_folder_id,
-            current_view: start_view,
+            accounts,
+            folders_by_account,
+            selected_folder_id,
+            current_view,
             loaded_limit: prefs.page_size,
             list_scroll_handle: ScrollHandle::new(),
             loading_more_local: false,
             loading_more_remote: false,
             backfill: BackfillDriveState::default(),
-            network_cost,
+            network_cost: network_cost::NetworkCostClass::Unknown,
             metered_query_inflight: false,
-            current_page: MailPage {
-                folder_id: UNIFIED_INBOX_FOLDER_ID,
-                offset: 0,
-                total: 0,
-                items: Vec::new(),
-            },
-            selected_message: None,
+            current_page,
+            selected_message,
             selected_detail_rev: 0,
             selected_message_is_placeholder: false,
             pending_body_message_id: None,
@@ -2153,12 +2178,7 @@ impl HylkiApp {
             drafts: Vec::new(),
             templates: Vec::new(),
             outbox_by_account: BTreeMap::new(),
-            // 方案文档页面 2：启动且无账号（非 demo）时进入欢迎向导。
-            right_mode: if has_account {
-                RightPaneMode::Reader
-            } else {
-                RightPaneMode::Welcome
-            },
+            right_mode,
             search_input,
             search_query: String::new(),
             compose_account_id,
@@ -2202,7 +2222,7 @@ impl HylkiApp {
             compose_autosave_pending: false,
             compose_autosaved_new: false,
             compose_autosaved_at: None,
-            known_contacts: Vec::new(),
+            known_contacts,
             available_tags: Vec::new(),
             folder_action: None,
             folder_action_input: cx
@@ -2266,7 +2286,7 @@ impl HylkiApp {
             pending_remove_account: None,
             reader_prefer_plain: initial_reader_prefer_plain,
             allowed_remote_image_ids: HashSet::new(),
-            collapsed_thread_cards: HashSet::new(),
+            collapsed_thread_cards,
             raw_source_message_ids: HashSet::new(),
             expanded_quote_message_ids: HashSet::new(),
             attachment_drawer_collapsed: false,
@@ -2307,21 +2327,25 @@ impl HylkiApp {
             reader_popup_open: false,
             row_menu_sub: None,
             row_menu_entity_id: None,
-            row_menu_open: false,
-            reader_dropdown_open: 0,
-            synced_main_menu_open: false,
-            synced_list_filter_open: false,
-            synced_modal_occludes: false,
+            popup_occlusion_sources: HashSet::new(),
             main_menu_open: false,
             list_filter_open: false,
             print_preview: None,
             pending_row_action: None,
             pending_popout_message_ids: std::collections::HashSet::new(),
             popout_message_windows: HashMap::new(),
+            popout_sync_patches: HashMap::new(),
             pending_eml_export: None,
             pending_undo: None,
             last_move_undo: None,
             prefs,
+            prefs_saver,
+            prefs_save_generation: 0,
+            page_request_generation: 0,
+            inflight_page_requests: VecDeque::new(),
+            contacts_request_generation: initial_contacts_gen,
+            contacts_search_debounce_gen: 0,
+            inflight_contacts_requests: initial_inflight_contacts,
             main_view: MainContentView::Mail,
             active_modal: ActiveModal::None,
             settings_window: None,
@@ -2373,6 +2397,10 @@ impl HylkiApp {
             lock_tracker: AutoLockTracker::new(Instant::now()),
             restore_detached_compose_on_unlock: false,
         };
+
+        if app.demo_mode {
+            return app;
+        }
 
         if let Some(err) = initial_app_lock_error {
             app.push_toast(
@@ -2484,41 +2512,45 @@ impl HylkiApp {
         self.settings_window.is_some() || self.settings_window_opening
     }
 
-    /// 记录窗口里浮层（菜单 / 弹层）的开关。
-    ///
-    /// 浮层画在窗口自己的绘制层里，会被正文的 WebView2 子窗口盖住，所以浮层
-    /// 打开时先给正文拍快照并预解码、再藏起子窗口（见 webview_host.rs 的
-    /// set_popup_open），正文原样不动。浮层一关且当前仍应展示 HTML 正文时立刻把
-    /// webview 放回来——主窗口在设置等另一个窗口激活期间不一定继续出帧，只靠
-    /// 下一个绘制帧恢复会让正文空白一段时间。
-    pub(crate) fn set_reader_popup_open(&mut self, open: bool) {
-        let modal_occludes = self.reader_modal_occludes();
-        if self.main_menu_open != self.synced_main_menu_open {
-            self.synced_main_menu_open = self.main_menu_open;
-        } else if self.list_filter_open != self.synced_list_filter_open {
-            self.synced_list_filter_open = self.list_filter_open;
-        } else if modal_occludes != self.synced_modal_occludes {
-            self.synced_modal_occludes = modal_occludes;
-        } else if open {
-            self.reader_dropdown_open = self.reader_dropdown_open.saturating_add(1);
+    /// 记录已知来源浮层（菜单 / 弹层 / 弹窗）的开关（按来源独立占坑，幂等无引用计数漂移）。
+    pub(crate) fn set_popup_occlusion(&mut self, source: PopupOcclusionSource, open: bool) {
+        if open {
+            self.popup_occlusion_sources.insert(source);
         } else {
-            self.reader_dropdown_open = self.reader_dropdown_open.saturating_sub(1);
+            self.popup_occlusion_sources.remove(&source);
         }
         self.sync_reader_popup_occlusion();
     }
 
-    /// 综合主菜单、筛选弹层、行右键菜单、阅读器下拉引用计数与居中确认弹窗，重算 WebView2 让位态。
+    /// 兼容外部模块（`sidebar.rs` / `message_list_filter.rs`）的旧入口：
+    /// 识别刚同步修改过的 `list_filter_open`，其余交由 `SidebarTemplateMenu` 独立占坑。
+    pub(crate) fn set_reader_popup_open(&mut self, open: bool) {
+        if self.list_filter_open
+            != self
+                .popup_occlusion_sources
+                .contains(&PopupOcclusionSource::ListFilter)
+        {
+            self.sync_reader_popup_occlusion();
+            return;
+        }
+        self.set_popup_occlusion(PopupOcclusionSource::SidebarTemplateMenu, open);
+    }
+
+    fn sync_occlusion_flag(&mut self, source: PopupOcclusionSource, active: bool) {
+        if active {
+            self.popup_occlusion_sources.insert(source);
+        } else {
+            self.popup_occlusion_sources.remove(&source);
+        }
+    }
+
+    /// 综合主菜单、筛选弹层、行右键菜单、各阅读器/写信下拉与居中确认弹窗，重算 WebView2 让位态。
     pub(crate) fn sync_reader_popup_occlusion(&mut self) {
-        self.synced_main_menu_open = self.main_menu_open;
-        self.synced_list_filter_open = self.list_filter_open;
-        self.synced_modal_occludes = self.reader_modal_occludes();
-        let open = compute_reader_popup_occluded(
-            self.main_menu_open,
-            self.list_filter_open,
-            self.row_menu_open,
-            self.reader_dropdown_open,
-            self.synced_modal_occludes,
-        );
+        self.sync_occlusion_flag(PopupOcclusionSource::MainMenu, self.main_menu_open);
+        self.sync_occlusion_flag(PopupOcclusionSource::ListFilter, self.list_filter_open);
+        let modal_occludes = self.reader_modal_occludes();
+        self.sync_occlusion_flag(PopupOcclusionSource::Modal, modal_occludes);
+        let open = compute_reader_popup_occluded(&self.popup_occlusion_sources);
         if open == self.reader_popup_open {
             return;
         }
@@ -2559,22 +2591,19 @@ impl HylkiApp {
     ) {
         let menu_id = menu.entity_id();
         self.row_menu_entity_id = Some(menu_id);
-        self.row_menu_open = true;
-        self.sync_reader_popup_occlusion();
+        self.set_popup_occlusion(PopupOcclusionSource::RowMenu, true);
         let dismiss_sub =
             cx.subscribe(&menu, move |this, _menu, _: &gpui_kit::DismissEvent, cx| {
                 if this.row_menu_entity_id == Some(menu_id) {
                     this.row_menu_entity_id = None;
-                    this.row_menu_open = false;
-                    this.sync_reader_popup_occlusion();
+                    this.set_popup_occlusion(PopupOcclusionSource::RowMenu, false);
                     cx.notify();
                 }
             });
         let release_sub = cx.observe_release(&menu, move |this, _menu, cx| {
             if this.row_menu_entity_id == Some(menu_id) {
                 this.row_menu_entity_id = None;
-                this.row_menu_open = false;
-                this.sync_reader_popup_occlusion();
+                this.set_popup_occlusion(PopupOcclusionSource::RowMenu, false);
                 cx.notify();
             }
         });
@@ -3159,7 +3188,6 @@ impl HylkiApp {
                     self.backfill.on_scope_refresh();
                 }
                 WorkerEvent::MessagesPageLoaded(page) => {
-                    self.loading_more_local = false;
                     if latest_unread_preview.is_none() {
                         if let Some(msg) = page.items.iter().find(|m| m.unread) {
                             let (name, email) = split_sender(&msg.sender);
@@ -3184,29 +3212,51 @@ impl HylkiApp {
                             });
                         }
                     }
-                    // 仅当事件页与当前视图匹配时才采用；统一视图（星标/已发送/归档）
-                    // 忽略文件夹级页面事件。
-                    let page_matches = match self.current_view {
-                        CurrentView::UnifiedInbox => {
-                            !self.demo_mode && page.folder_id == UNIFIED_INBOX_FOLDER_ID
+                    let current_sig = self.active_list_signature();
+                    let matched_req = self.take_matching_page_request(
+                        |sig| match &sig.view {
+                            PageViewSignature::UnifiedInbox => {
+                                page.folder_id == UNIFIED_INBOX_FOLDER_ID
+                            }
+                            PageViewSignature::AccountFolder { folder_id } => {
+                                page.folder_id == *folder_id
+                            }
+                            _ => false,
+                        },
+                        page.offset,
+                    );
+
+                    if let Some(req) = matched_req {
+                        let is_fresh = req.generation == self.page_request_generation
+                            && current_sig.as_ref() == Some(&req.signature);
+                        if is_fresh {
+                            self.loading_more_local = false;
+                            self.merge_loaded_page(page, cx);
+                        } else if self.inflight_page_requests.is_empty() {
+                            self.loading_more_local = false;
                         }
-                        CurrentView::AccountFolder => page.folder_id == self.selected_folder_id,
-                        CurrentView::Unread
-                        | CurrentView::Starred
-                        | CurrentView::Sent
-                        | CurrentView::Drafts
-                        | CurrentView::Archive
-                        | CurrentView::Junk
-                        | CurrentView::Trash
-                        | CurrentView::Snoozed => false,
-                    };
-                    if page_matches {
-                        self.merge_loaded_page(page, cx);
-                    } else if matches!(
-                        self.current_view,
-                        CurrentView::UnifiedInbox | CurrentView::AccountFolder
-                    ) {
-                        self.reload_current_page(cx);
+                    } else if self.inflight_page_requests.is_empty() {
+                        // 后台同步（LoadAllCached / SyncAllAccounts / SyncFolder 等）主动推送的默认首页。
+                        self.loading_more_local = false;
+                        let page_matches = match self.current_view {
+                            CurrentView::UnifiedInbox => {
+                                !self.demo_mode && page.folder_id == UNIFIED_INBOX_FOLDER_ID
+                            }
+                            CurrentView::AccountFolder => page.folder_id == self.selected_folder_id,
+                            _ => false,
+                        };
+                        if page_matches {
+                            if self.is_default_unfiltered_list_params() {
+                                self.merge_loaded_page(page, cx);
+                            } else {
+                                self.reload_current_page(cx);
+                            }
+                        } else if matches!(
+                            self.current_view,
+                            CurrentView::UnifiedInbox | CurrentView::AccountFolder
+                        ) {
+                            self.reload_current_page(cx);
+                        }
                     }
                     // 任务四：首屏页面就绪后启动后台历史索引；此后每次列表页
                     // 事件都会顺带检查是否需要续排（in-flight 保证最多一个批次）。
@@ -4133,18 +4183,44 @@ impl HylkiApp {
                     dest_folder_path,
                     rfc_message_id,
                 }
-                | WorkerEvent::MessageDeleted {
-                    account_id,
-                    message_id,
-                    dest_folder_path,
-                    rfc_message_id,
-                }
                 | WorkerEvent::MessageMarkedSpam {
                     account_id,
                     message_id,
                     dest_folder_path,
                     rfc_message_id,
                 } => {
+                    if self.popout_message_windows.contains_key(&message_id) {
+                        let patch = self.popout_sync_patches.entry(message_id).or_default();
+                        if !dest_folder_path.is_empty() {
+                            patch.folder_path = Some(dest_folder_path.clone());
+                        } else {
+                            patch.deleted = true;
+                        }
+                    }
+                    if let Some(pending) = self.pending_undo.take() {
+                        if pending.account_id == account_id
+                            && pending.message_id == message_id
+                            && !dest_folder_path.is_empty()
+                            && !rfc_message_id.is_empty()
+                        {
+                            let record = pending.into_record(dest_folder_path, rfc_message_id);
+                            self.set_last_move_undo(record, cx);
+                        }
+                    }
+                    self.after_message_moved(account_id, message_id, cx);
+                }
+                WorkerEvent::MessageDeleted {
+                    account_id,
+                    message_id,
+                    dest_folder_path,
+                    rfc_message_id,
+                } => {
+                    if self.popout_message_windows.contains_key(&message_id) {
+                        self.popout_sync_patches
+                            .entry(message_id)
+                            .or_default()
+                            .deleted = true;
+                    }
                     if let Some(pending) = self.pending_undo.take() {
                         if pending.account_id == account_id
                             && pending.message_id == message_id
@@ -4163,6 +4239,12 @@ impl HylkiApp {
                     target_folder_path,
                     rfc_message_id,
                 } => {
+                    if self.popout_message_windows.contains_key(&message_id) {
+                        self.popout_sync_patches
+                            .entry(message_id)
+                            .or_default()
+                            .folder_path = Some(target_folder_path.clone());
+                    }
                     if let Some(pending) = self.pending_undo.take() {
                         if pending.account_id == account_id
                             && pending.message_id == message_id
@@ -4175,11 +4257,22 @@ impl HylkiApp {
                     self.after_message_moved(account_id, message_id, cx);
                 }
                 WorkerEvent::AllFoldersSearchLoaded(page) => {
-                    self.loading_more_local = false;
-                    if self.search_scope == SearchScope::AllFolders
-                        && !self.search_query.trim().is_empty()
-                    {
-                        self.merge_loaded_page(page, cx);
+                    let current_sig = self.active_list_signature();
+                    let matched_req = self.take_matching_page_request(
+                        |sig| matches!(sig.view, PageViewSignature::AllFoldersSearch { .. }),
+                        page.offset,
+                    );
+                    if let Some(req) = matched_req {
+                        let is_fresh = req.generation == self.page_request_generation
+                            && current_sig.as_ref() == Some(&req.signature);
+                        if is_fresh {
+                            self.loading_more_local = false;
+                            self.merge_loaded_page(page, cx);
+                        } else if self.inflight_page_requests.is_empty() {
+                            self.loading_more_local = false;
+                        }
+                    } else if self.inflight_page_requests.is_empty() {
+                        self.loading_more_local = false;
                     }
                 }
                 WorkerEvent::ServerSearchResults { query, items } => {
@@ -4211,9 +4304,22 @@ impl HylkiApp {
                     }
                 }
                 WorkerEvent::UnifiedViewLoaded { view, page } => {
-                    self.loading_more_local = false;
-                    if self.current_view.unified() == Some(view) {
-                        self.merge_loaded_page(page, cx);
+                    let current_sig = self.active_list_signature();
+                    let matched_req = self.take_matching_page_request(
+                        |sig| matches!(sig.view, PageViewSignature::UnifiedView { view: v } if v == view),
+                        page.offset,
+                    );
+                    if let Some(req) = matched_req {
+                        let is_fresh = req.generation == self.page_request_generation
+                            && current_sig.as_ref() == Some(&req.signature);
+                        if is_fresh {
+                            self.loading_more_local = false;
+                            self.merge_loaded_page(page, cx);
+                        } else if self.inflight_page_requests.is_empty() {
+                            self.loading_more_local = false;
+                        }
+                    } else if self.inflight_page_requests.is_empty() {
+                        self.loading_more_local = false;
                     }
                 }
                 WorkerEvent::TagsLoaded { tags } => {
@@ -4248,12 +4354,36 @@ impl HylkiApp {
                             .cloned()
                             .collect()
                     };
-                    self.known_contacts = compose_items;
-                    if let Some(ref c) = self.contacts {
-                        c.update(cx, |state, cx| {
-                            state.set_contacts(items);
-                            cx.notify();
-                        });
+                    if let Some((req_gen, req_query)) = self.inflight_contacts_requests.pop_front()
+                    {
+                        let matches_latest = req_gen == self.contacts_request_generation
+                            && req_query == self.contacts_query;
+                        if matches_latest {
+                            if req_query.is_empty() || self.known_contacts.is_empty() {
+                                self.known_contacts = compose_items;
+                            }
+                            if let Some(ref c) = self.contacts {
+                                c.update(cx, |state, cx| {
+                                    state.set_contacts(items);
+                                    cx.notify();
+                                });
+                            }
+                        } else if req_query.is_empty() && self.known_contacts.is_empty() {
+                            self.known_contacts = compose_items;
+                        }
+                    } else {
+                        // 联系人增删改 / 导入 / CardDAV 同步后的全量推送。
+                        self.known_contacts = compose_items;
+                        if self.contacts_query.trim().is_empty() {
+                            if let Some(ref c) = self.contacts {
+                                c.update(cx, |state, cx| {
+                                    state.set_contacts(items);
+                                    cx.notify();
+                                });
+                            }
+                        } else if self.main_view == MainContentView::Contacts {
+                            self.request_known_contacts(cx);
+                        }
                     }
                 }
                 // F-4：草稿落库回执——绑定新分配的本地草稿 ID，自动保存时显示提示。
@@ -4533,14 +4663,7 @@ impl HylkiApp {
                                 self.request_gallery_items(cx);
                             }
                             MainContentView::Contacts => {
-                                if let Some(ref w) = self.worker {
-                                    w.send(MailRequest::ListKnownContacts {
-                                        query: self.contacts_query.clone(),
-                                        offset: 0,
-                                        limit: 500,
-                                        auto_collect: true,
-                                    });
-                                }
+                                self.request_known_contacts(cx);
                             }
                             MainContentView::Mail => {}
                         }
@@ -4647,19 +4770,28 @@ impl HylkiApp {
                 .filter(|m| refresh_thread_accounts.contains(&m.account_id))
                 .map(|m| m.id)
             {
-                if let Some((fresh_detail, _)) = self.try_load_cached_detail(selected_id) {
-                    let changed = self.selected_message.as_ref().is_some_and(|prev| {
-                        prev.thread_messages.len() != fresh_detail.thread_messages.len()
-                            || prev
-                                .thread_messages
-                                .iter()
-                                .map(|m| m.id)
-                                .ne(fresh_detail.thread_messages.iter().map(|m| m.id))
+                self.spawn_cached_detail_lookup(selected_id, cx, move |app, result, cx| {
+                    let Some((fresh_detail, _)) = result else {
+                        return;
+                    };
+                    if app.selected_message_is_placeholder || app.pending_body_message_id.is_some()
+                    {
+                        return;
+                    }
+                    let changed = app.selected_message.as_ref().is_some_and(|prev| {
+                        prev.id == selected_id
+                            && (prev.thread_messages.len() != fresh_detail.thread_messages.len()
+                                || prev
+                                    .thread_messages
+                                    .iter()
+                                    .map(|m| m.id)
+                                    .ne(fresh_detail.thread_messages.iter().map(|m| m.id)))
                     });
                     if changed {
-                        self.set_selected_message(fresh_detail);
+                        app.set_selected_message(fresh_detail);
+                        cx.notify();
                     }
-                }
+                });
             }
         }
         cx.notify();
@@ -4699,37 +4831,15 @@ impl HylkiApp {
                     && !self.app_locked
                     && self.reader_position != ReaderPosition::Hidden
                     && self.prefs.read_mark_mode == "shown";
-                let is_collapsed_head = self.is_collapsed_thread_head(first.id);
-                if let Some((detail, true)) = self.try_load_cached_detail(first.id) {
-                    self.set_selected_message(detail.clone());
-                    if mark_now {
-                        self.mark_message_seen_now(
-                            first.account_id,
-                            first.id,
-                            first.uid,
-                            &first.folder_path,
-                        );
-                        if is_collapsed_head {
-                            self.mark_thread_same_folder_unread_seen(&detail);
-                        }
-                    }
-                } else {
-                    self.show_message_loading(first.id);
-                    self.request_message_detail(
-                        first.account_id,
-                        first.id,
-                        first.uid,
-                        mark_now,
-                        &first.folder_path,
-                    );
-                    if mark_now && is_collapsed_head {
-                        if let Some((cached_meta, _)) = self.try_load_cached_detail(first.id) {
-                            self.mark_thread_same_folder_unread_seen(&cached_meta);
-                        } else {
-                            self.pending_mark_thread_seen = Some(first.id);
-                        }
-                    }
-                }
+                self.load_message_detail_for_reader(
+                    first.account_id,
+                    first.id,
+                    first.uid,
+                    mark_now,
+                    &first.folder_path,
+                    self.read_mark_generation,
+                    cx,
+                );
             }
         }
     }
@@ -4772,11 +4882,64 @@ impl HylkiApp {
     }
 
     pub(crate) fn reset_list_pagination(&mut self) {
+        self.page_request_generation = self.page_request_generation.wrapping_add(1);
         self.loaded_limit = self.prefs.page_size;
         self.loading_more_local = false;
         self.loading_more_remote = false;
         self.selected_message_ids.clear();
         self.list_scroll_handle.set_offset(point(px(0.0), px(0.0)));
+    }
+
+    fn is_default_unfiltered_list_params(&self) -> bool {
+        self.search_query.trim().is_empty()
+            && self.quick_filters == QuickFilterSet::default()
+            && self.list_sort == MessageSort::DateNewest
+    }
+
+    fn active_list_signature(&self) -> Option<ListQuerySignature> {
+        if self.demo_mode {
+            return None;
+        }
+        let cross_folder_search =
+            !self.search_query.trim().is_empty() && self.search_scope == SearchScope::AllFolders;
+        let view = if cross_folder_search {
+            PageViewSignature::AllFoldersSearch {
+                account_id: self.search_account_id,
+            }
+        } else {
+            match self.current_view {
+                CurrentView::UnifiedInbox => PageViewSignature::UnifiedInbox,
+                CurrentView::AccountFolder => PageViewSignature::AccountFolder {
+                    folder_id: self.selected_folder_id,
+                },
+                CurrentView::Drafts => return None,
+                other => PageViewSignature::UnifiedView {
+                    view: other.unified()?,
+                },
+            }
+        };
+        Some(ListQuerySignature {
+            view,
+            query: self.search_query.clone(),
+            quick_filters: self.quick_filters,
+            sort: self.list_sort,
+        })
+    }
+
+    fn take_matching_page_request(
+        &mut self,
+        matches_view: impl Fn(&ListQuerySignature) -> bool,
+        offset: usize,
+    ) -> Option<PendingPageRequest> {
+        let pos = self
+            .inflight_page_requests
+            .iter()
+            .position(|req| req.offset == offset && matches_view(&req.signature))?;
+        let mut matched = None;
+        for _ in 0..=pos {
+            matched = self.inflight_page_requests.pop_front();
+        }
+        matched
     }
 
     pub(crate) fn reload_current_page(&mut self, cx: &mut Context<Self>) {
@@ -4845,12 +5008,24 @@ impl HylkiApp {
         self.send_page_request(0, limit);
     }
 
-    fn send_page_request(&self, offset: usize, limit: usize) {
+    fn send_page_request(&mut self, offset: usize, limit: usize) {
+        let Some(signature) = self.active_list_signature() else {
+            return;
+        };
         let quick_filters = self.quick_filters;
         let sort = self.list_sort;
         let cross_folder_search =
             !self.search_query.trim().is_empty() && self.search_scope == SearchScope::AllFolders;
         if let Some(ref w) = self.worker {
+            self.page_request_generation = self.page_request_generation.wrapping_add(1);
+            if self.inflight_page_requests.len() >= 32 {
+                self.inflight_page_requests.pop_front();
+            }
+            self.inflight_page_requests.push_back(PendingPageRequest {
+                generation: self.page_request_generation,
+                signature,
+                offset,
+            });
             if cross_folder_search {
                 w.send(MailRequest::SearchAllFolders {
                     query: self.search_query.clone(),
@@ -4931,7 +5106,7 @@ impl HylkiApp {
             self.prefs.sidebar_width = Some(self.sidebar_width);
             self.prefs.list_width = Some(self.list_width);
             self.prefs.list_below_height = Some(self.list_below_height);
-            let _ = config::save_preferences_in(&config::data_dir(), &self.prefs);
+            self.enqueue_preferences_save();
         }
     }
 
@@ -5024,45 +5199,54 @@ impl HylkiApp {
             );
             return;
         }
-        let reference = &activation.reference;
+        let reference = activation.reference;
+        let button = activation.button;
         // 引用有效性：账号仍存在、引用的文件夹仍在，且缓存详情存在并同时匹配 account_id 与 folder_id。
         let folder_path = self
             .folders_by_account
             .get(&reference.account_id)
             .and_then(|folders| folders.iter().find(|f| f.id == reference.folder_id))
             .map(|f| f.path.clone());
-        let cached_detail = self
-            .try_load_cached_detail(reference.message_id)
-            .map(|(detail, _)| detail);
         let Some(folder_path) = folder_path else {
             self.push_notification_action_stale_toast(cx);
             return;
         };
-        if !notification_reference_valid(reference, &self.accounts, true, cached_detail.as_ref()) {
-            self.push_notification_action_stale_toast(cx);
-            return;
-        }
-        match activation.button {
-            None => self.open_message_from_notification(reference, &folder_path, cx),
-            Some(NotificationButton::MarkRead) => {
-                self.mark_notification_message_read(reference, &folder_path, cx);
+        self.spawn_cached_detail_lookup(reference.message_id, cx, move |app, res, cx| {
+            if app.app_locked {
+                return;
             }
-            Some(NotificationButton::Archive) => {
-                self.archive_message(reference.account_id, reference.message_id, cx);
+            let cached_detail = res.map(|(detail, _)| detail);
+            if !notification_reference_valid(
+                &reference,
+                &app.accounts,
+                true,
+                cached_detail.as_ref(),
+            ) {
+                app.push_notification_action_stale_toast(cx);
+                return;
             }
-            Some(NotificationButton::Delete) => {
-                self.delete_message(reference.account_id, reference.message_id, cx);
+            match button {
+                None => app.open_message_from_notification(&reference, &folder_path, cx),
+                Some(NotificationButton::MarkRead) => {
+                    app.mark_notification_message_read(&reference, &folder_path, cx);
+                }
+                Some(NotificationButton::Archive) => {
+                    app.archive_message(reference.account_id, reference.message_id, cx);
+                }
+                Some(NotificationButton::Delete) => {
+                    app.delete_message(reference.account_id, reference.message_id, cx);
+                }
+                Some(NotificationButton::Spam) => {
+                    app.mark_spam_message(reference.account_id, reference.message_id, cx);
+                }
+                Some(NotificationButton::Reply) => {
+                    app.defer_notification_reply_or_forward(&reference, false, cx);
+                }
+                Some(NotificationButton::Forward) => {
+                    app.defer_notification_reply_or_forward(&reference, true, cx);
+                }
             }
-            Some(NotificationButton::Spam) => {
-                self.mark_spam_message(reference.account_id, reference.message_id, cx);
-            }
-            Some(NotificationButton::Reply) => {
-                self.defer_notification_reply_or_forward(reference, false, cx);
-            }
-            Some(NotificationButton::Forward) => {
-                self.defer_notification_reply_or_forward(reference, true, cx);
-            }
-        }
+        });
     }
 
     fn push_notification_action_stale_toast(&mut self, cx: &mut Context<Self>) {
@@ -5160,19 +5344,40 @@ impl HylkiApp {
             );
         }
         // 本方法运行在 `HylkiApp::update` 内部（托盘轮询任务），写信窗口需要
-        // `Window`，故延后到下一 tick（与 `TrayCommand::NewCompose` 同一模式）。
+        // `Window`，故在异步任务中延后执行（与 `TrayCommand::NewCompose` 同一模式）。
         let handle = self.window_handle;
         let entity = cx.entity();
         let message_id = reference.message_id;
-        cx.defer(move |cx| {
+        let has_worker = self.worker.is_some();
+        let demo_mode = self.demo_mode;
+        let mail_dir_switching = self.mail_dir_switching;
+        let newest_first = self.prefs.thread_newest_first;
+        let data_dir = config::data_dir();
+        cx.spawn(async move |_, cx| {
+            let cached = if demo_mode || mail_dir_switching || !has_worker {
+                None
+            } else {
+                cx.background_executor()
+                    .spawn(async move {
+                        Self::load_cached_message_detail_in(&data_dir, message_id, newest_first)
+                            .map(|(detail, _)| detail)
+                    })
+                    .await
+            };
             let _ = handle.update(cx, |_, window, cx| {
-                entity.update(cx, |this, cx| {
+                let _ = entity.update(cx, |this, cx| {
                     if this.app_locked {
                         return;
                     }
                     this.close_modal(cx);
                     this.main_view = MainContentView::Mail;
-                    if let Some((detail, _)) = this.try_load_cached_detail(message_id) {
+                    let detail = this
+                        .selected_message
+                        .as_ref()
+                        .filter(|d| d.id == message_id && !this.selected_message_is_placeholder)
+                        .map(|d| (**d).clone())
+                        .or(cached);
+                    if let Some(detail) = detail {
                         if forward {
                             this.start_forward(&detail, window, cx);
                         } else {
@@ -5189,7 +5394,8 @@ impl HylkiApp {
                     }
                 });
             });
-        });
+        })
+        .detach();
     }
 
     pub(crate) fn has_app_lock_passcode(&self) -> bool {
@@ -5308,6 +5514,8 @@ impl HylkiApp {
             self.restore_detached_compose_on_unlock = true;
             self.close_compose_window(cx);
         }
+        self.pending_popout_message_ids.clear();
+        self.popout_sync_patches.clear();
         let popout_handles: Vec<AnyWindowHandle> = self
             .popout_message_windows
             .drain()
@@ -5346,13 +5554,9 @@ impl HylkiApp {
         self.sidebar_peek_open = false;
         self.main_menu_open = false;
         self.list_filter_open = false;
-        self.synced_main_menu_open = false;
-        self.synced_list_filter_open = false;
-        self.synced_modal_occludes = false;
-        self.row_menu_open = false;
         self.row_menu_entity_id = None;
         self.row_menu_sub = None;
-        self.reader_dropdown_open = 0;
+        self.popup_occlusion_sources.clear();
         self.reader_popup_open = false;
         self.reader_translation = None;
         self.reader_translation_generation = self.reader_translation_generation.wrapping_add(1);
@@ -5481,13 +5685,14 @@ impl HylkiApp {
         });
         if let Some(wb) = bounds_snapshot {
             if capture_window_geometry(&mut self.prefs, wb) {
-                let _ = config::save_preferences_in(&config::data_dir(), &self.prefs);
+                self.enqueue_preferences_save();
             }
         }
-        // L-2：退出前把未及防抖落盘的三栏宽度一并写入。
+        // L-2：退出前把未及防抖落盘的三栏宽度一并写入，并刷盘待写队列。
         if self.layout_save_deadline.take().is_some() {
             self.persist_layout_prefs();
         }
+        self.prefs_saver.flush();
         self.quitting = true;
         if let Some(failed) = self
             .pending_sends
@@ -5947,15 +6152,120 @@ impl HylkiApp {
         cx.notify();
     }
 
-    fn try_load_cached_detail(&self, message_id: u32) -> Option<(MessageDetail, bool)> {
-        if self.demo_mode || self.mail_dir_switching {
+    /// 在后台线程打开只读缓存库读取单封邮件详情，避免捕获非 `Send` 的 `MailWorkerHandle`。
+    fn load_cached_message_detail_in(
+        data_dir: &std::path::Path,
+        message_id: u32,
+        newest_first: bool,
+    ) -> Option<(MessageDetail, bool)> {
+        if !config::global_db_in(data_dir).exists() {
             return None;
         }
-        self.worker.as_ref().and_then(|w| {
-            w.try_load_cached_message(message_id, self.prefs.thread_newest_first)
-                .ok()
-                .flatten()
+        let store =
+            kitemail_mail_core::cache::CacheStore::open_for_data_dir_read_only(data_dir).ok()?;
+        match store.get_message_detail_ordered(message_id, newest_first) {
+            Ok(Some((detail, _uid, body_loaded))) => Some((detail, body_loaded)),
+            _ => None,
+        }
+    }
+
+    /// 在后台线程读取本地已缓存邮件详情（绝不在 UI 主线程同步访问 SQLite）。
+    fn spawn_cached_detail_lookup(
+        &self,
+        message_id: u32,
+        cx: &mut Context<Self>,
+        on_done: impl FnOnce(&mut Self, Option<(MessageDetail, bool)>, &mut Context<Self>) + 'static,
+    ) {
+        if self.demo_mode || self.mail_dir_switching || self.worker.is_none() {
+            return;
+        }
+        let newest_first = self.prefs.thread_newest_first;
+        let data_dir = config::data_dir();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    Self::load_cached_message_detail_in(&data_dir, message_id, newest_first)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| on_done(app, res, cx));
         })
+        .detach();
+    }
+
+    /// 异步尝试命中本地缓存详情；命中完整正文则立即渲染，否则向 worker 请求正文。
+    #[allow(clippy::too_many_arguments)]
+    fn load_message_detail_for_reader(
+        &mut self,
+        account_id: u32,
+        message_id: u32,
+        uid: u32,
+        mark_now: bool,
+        folder_path: &str,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_message_loading(message_id);
+        let folder_path_owned = folder_path.to_string();
+        if self.worker.is_none() || self.demo_mode {
+            return;
+        }
+        let skip_disk = self.mail_dir_switching;
+        let newest_first = self.prefs.thread_newest_first;
+        let data_dir = config::data_dir();
+        cx.spawn(async move |this, cx| {
+            let res = if skip_disk {
+                None
+            } else {
+                cx.background_executor()
+                    .spawn(async move {
+                        Self::load_cached_message_detail_in(&data_dir, message_id, newest_first)
+                    })
+                    .await
+            };
+            let _ = this.update(cx, |app, cx| {
+                if app.read_mark_generation != generation
+                    || !app
+                        .selected_message
+                        .as_ref()
+                        .is_some_and(|m| m.id == message_id)
+                {
+                    return;
+                }
+                let is_collapsed_head = app.is_collapsed_thread_head(message_id);
+                if let Some((detail, true)) = res {
+                    let detail = Arc::new(detail);
+                    app.set_selected_message(Arc::clone(&detail));
+                    if mark_now {
+                        app.mark_message_seen_now(account_id, message_id, uid, &folder_path_owned);
+                        if is_collapsed_head {
+                            app.mark_thread_same_folder_unread_seen(&detail);
+                        }
+                    }
+                    if app.pending_popout_message_ids.remove(&message_id) && !app.app_locked {
+                        app.pop_out_message_window(detail, cx);
+                    }
+                    cx.notify();
+                } else {
+                    app.request_message_detail(
+                        account_id,
+                        message_id,
+                        uid,
+                        mark_now,
+                        &folder_path_owned,
+                    );
+                    if mark_now && is_collapsed_head {
+                        if let Some((cached_meta, _)) = res {
+                            app.mark_thread_same_folder_unread_seen(&cached_meta);
+                        } else {
+                            app.pending_mark_thread_seen = Some(message_id);
+                        }
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     #[cfg(windows)]
@@ -6181,10 +6491,26 @@ impl HylkiApp {
                 if let Some(tm) = find_tm(msg_id) {
                     if tm.body_text.contains("BEGIN:VCALENDAR") {
                         if let Some(inv) = kitemail_mail_core::invite::parse(&tm.body_text) {
-                            let _ = kitemail_mail_core::invite::reply_ics(&inv, "", "", status);
+                            let account_id = detail.account_id;
+                            self.reply_to_calendar_invite(account_id, msg_id, &inv, &status, cx);
+                        } else {
+                            self.push_toast(
+                                "ics-reply-unparsed",
+                                ToastKind::Warning,
+                                "无法解析此日程邀请内容，请保存附件后在日历应用中处理",
+                                None,
+                                cx,
+                            );
                         }
+                    } else {
+                        self.push_toast(
+                            "ics-reply-unparsed",
+                            ToastKind::Warning,
+                            "当前邮件正文中未包含可解析的日历邀请",
+                            None,
+                            cx,
+                        );
                     }
-                    cx.notify();
                 }
             }
             WebViewAction::CardMdn { msg_id, send } => {
@@ -6230,7 +6556,6 @@ impl HylkiApp {
         let mark_mode = self.prefs.read_mark_mode.as_str();
         let should_mark_now = unread && !reader_hidden && mark_mode == "shown";
         let should_mark_delay = unread && !reader_hidden && mark_mode == "delay";
-        let is_collapsed_head = self.is_collapsed_thread_head(message_id);
 
         if self.demo_mode {
             if let Some(detail) = self.demo_message_detail(message_id) {
@@ -6253,35 +6578,15 @@ impl HylkiApp {
             cx.notify();
             return;
         }
-        if let Some((detail, true)) = self.try_load_cached_detail(message_id) {
-            self.set_selected_message(detail.clone());
-            if should_mark_now {
-                self.mark_message_seen_now(account_id, message_id, uid, folder_path);
-                if is_collapsed_head {
-                    self.mark_thread_same_folder_unread_seen(&detail);
-                }
-            } else if should_mark_delay {
-                self.schedule_delayed_read_mark(
-                    gen,
-                    account_id,
-                    message_id,
-                    uid,
-                    folder_path.to_string(),
-                    cx,
-                );
-            }
-            cx.notify();
-            return;
-        }
-        self.show_message_loading(message_id);
-        self.request_message_detail(account_id, message_id, uid, should_mark_now, folder_path);
-        if should_mark_now && is_collapsed_head {
-            if let Some((cached_meta, _)) = self.try_load_cached_detail(message_id) {
-                self.mark_thread_same_folder_unread_seen(&cached_meta);
-            } else {
-                self.pending_mark_thread_seen = Some(message_id);
-            }
-        }
+        self.load_message_detail_for_reader(
+            account_id,
+            message_id,
+            uid,
+            should_mark_now,
+            folder_path,
+            gen,
+            cx,
+        );
         if should_mark_delay {
             self.schedule_delayed_read_mark(
                 gen,
@@ -6322,12 +6627,17 @@ impl HylkiApp {
                             .cloned()
                         {
                             app.mark_thread_same_folder_unread_seen(&detail);
-                        } else if let Some((cached_meta, _)) =
-                            app.try_load_cached_detail(message_id)
-                        {
-                            app.mark_thread_same_folder_unread_seen(&cached_meta);
                         } else {
                             app.pending_mark_thread_seen = Some(message_id);
+                            app.spawn_cached_detail_lookup(message_id, cx, move |app, res, cx| {
+                                if app.read_mark_generation == generation {
+                                    if let Some((cached_meta, _)) = res {
+                                        app.pending_mark_thread_seen = None;
+                                        app.mark_thread_same_folder_unread_seen(&cached_meta);
+                                        cx.notify();
+                                    }
+                                }
+                            });
                         }
                     }
                     cx.notify();
@@ -6393,6 +6703,12 @@ impl HylkiApp {
     }
 
     fn sync_local_seen_state(&mut self, message_id: u32, seen: bool) {
+        if self.popout_message_windows.contains_key(&message_id) {
+            self.popout_sync_patches
+                .entry(message_id)
+                .or_default()
+                .unread = Some(!seen);
+        }
         for item in &mut self.current_page.items {
             if item.id == message_id {
                 item.unread = !seen;
@@ -6418,6 +6734,12 @@ impl HylkiApp {
     }
 
     fn sync_local_flagged_state(&mut self, message_id: u32, flagged: bool) {
+        if self.popout_message_windows.contains_key(&message_id) {
+            self.popout_sync_patches
+                .entry(message_id)
+                .or_default()
+                .flagged = Some(flagged);
+        }
         for item in &mut self.current_page.items {
             if item.id == message_id {
                 item.flagged = flagged;
@@ -6783,10 +7105,7 @@ impl HylkiApp {
     pub(crate) fn set_reader_zoom(&mut self, percent: u32, cx: &mut Context<Self>) {
         let clamped = config::clamp_reader_zoom(percent);
         if self.prefs.reader_zoom_percent != clamped {
-            self.prefs.reader_zoom_percent = clamped;
-            if let Err(e) = config::save_preferences_in(&config::data_dir(), &self.prefs) {
-                self.push_toast("prefs-save-fail", ToastKind::Error, e, None, cx);
-            }
+            self.mutate_preferences(cx, |p| p.reader_zoom_percent = clamped);
             cx.notify();
         }
     }
@@ -7355,9 +7674,13 @@ impl HylkiApp {
                     });
                 }
                 if self.is_collapsed_thread_head(msg.id) {
-                    if let Some((cached_meta, _)) = self.try_load_cached_detail(msg.id) {
-                        self.mark_thread_same_folder_unread_seen(&cached_meta);
-                    }
+                    let msg_id = msg.id;
+                    self.spawn_cached_detail_lookup(msg_id, cx, move |app, res, cx| {
+                        if let Some((cached_meta, _)) = res {
+                            app.mark_thread_same_folder_unread_seen(&cached_meta);
+                            cx.notify();
+                        }
+                    });
                 }
             }
         }
@@ -7386,14 +7709,7 @@ impl HylkiApp {
         }
         let next_flagged = !targets.iter().all(|m| m.flagged);
         for msg in &targets {
-            if let Some(item) = self.current_page.items.iter_mut().find(|m| m.id == msg.id) {
-                item.flagged = next_flagged;
-            }
-            if let Some(sel) = self.selected_message.as_mut() {
-                if sel.id == msg.id {
-                    Arc::make_mut(sel).flagged = next_flagged;
-                }
-            }
+            self.sync_local_flagged_state(msg.id, next_flagged);
             if !self.demo_mode {
                 if let Some(ref w) = self.worker {
                     w.send(MailRequest::SetFlagged {
@@ -7514,17 +7830,20 @@ impl HylkiApp {
             });
         }
         if seen && self.is_collapsed_thread_head(message_id) {
-            let detail = self
+            if let Some(detail) = self
                 .selected_message
                 .as_ref()
                 .filter(|d| d.id == message_id && !self.selected_message_is_placeholder)
                 .cloned()
-                .or_else(|| {
-                    self.try_load_cached_detail(message_id)
-                        .map(|(d, _)| Arc::new(d))
-                });
-            if let Some(detail) = detail {
+            {
                 self.mark_thread_same_folder_unread_seen(&detail);
+            } else {
+                self.spawn_cached_detail_lookup(message_id, cx, move |app, res, cx| {
+                    if let Some((cached_meta, _)) = res {
+                        app.mark_thread_same_folder_unread_seen(&cached_meta);
+                        cx.notify();
+                    }
+                });
             }
         }
         cx.notify();
@@ -8231,9 +8550,15 @@ impl HylkiApp {
     }
 
     /// 确保写信自动补全有联系人缓存。
-    fn ensure_contacts_loaded(&self) {
+    fn ensure_contacts_loaded(&mut self) {
         if !self.demo_mode && self.known_contacts.is_empty() {
             if let Some(ref w) = self.worker {
+                self.contacts_request_generation = self.contacts_request_generation.wrapping_add(1);
+                if self.inflight_contacts_requests.len() >= 32 {
+                    self.inflight_contacts_requests.pop_front();
+                }
+                self.inflight_contacts_requests
+                    .push_back((self.contacts_request_generation, String::new()));
                 w.send(MailRequest::ListKnownContacts {
                     query: String::new(),
                     offset: 0,
@@ -8348,28 +8673,46 @@ impl HylkiApp {
         added_paths: &[String],
         cx: &mut Context<Self>,
     ) {
-        if added_paths.is_empty() {
+        if added_paths.is_empty() || self.ready_cloud_account().is_none() {
             return;
         }
-        let has_ready_account = self.ready_cloud_account().is_some();
-        let total_bytes: u64 = added_paths
-            .iter()
-            .map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
-            .sum();
-        if cloud_nextcloud::cloud_prompt_decision(
-            self.prefs.cloud_auto_upload_threshold_mb,
-            has_ready_account,
-            total_bytes,
-        ) == CloudPromptDecision::Prompt
-        {
-            let prompt = self.compose_cloud_prompt.get_or_insert_with(Vec::new);
-            for path in added_paths {
-                if !prompt.iter().any(|existing| existing == path) {
-                    prompt.push(path.clone());
+        let paths = added_paths.to_vec();
+        let threshold_mb = self.prefs.cloud_auto_upload_threshold_mb;
+        let generation = self.compose_session_generation;
+        cx.spawn(async move |this, cx| {
+            let paths_bg = paths.clone();
+            let total_bytes: u64 = cx
+                .background_executor()
+                .spawn(async move {
+                    paths_bg
+                        .iter()
+                        .map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+                        .sum()
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.compose_session_generation != generation {
+                    return;
                 }
-            }
-            cx.notify();
-        }
+                let has_ready_account = app.ready_cloud_account().is_some();
+                if cloud_nextcloud::cloud_prompt_decision(
+                    threshold_mb,
+                    has_ready_account,
+                    total_bytes,
+                ) == CloudPromptDecision::Prompt
+                {
+                    let prompt = app.compose_cloud_prompt.get_or_insert_with(Vec::new);
+                    for path in &paths {
+                        if !prompt.iter().any(|existing| existing == path) {
+                            prompt.push(path.clone());
+                        }
+                    }
+                    compose::seed_cloud_prompt_size_cache(prompt, total_bytes);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// 用户确认：逐个把待上传附件转存云盘（后台线程），确认前原附件一律保留。
@@ -8915,7 +9258,224 @@ impl HylkiApp {
         };
         if should_remove {
             self.popout_message_windows.remove(&message_id);
+            self.popout_sync_patches.remove(&message_id);
         }
+    }
+
+    pub(crate) fn popout_sync_state(&self, message_id: u32) -> PopoutSyncPatch {
+        let mut patch = self
+            .popout_sync_patches
+            .get(&message_id)
+            .cloned()
+            .unwrap_or_default();
+        if patch.flagged.is_none() {
+            patch.flagged = self
+                .selected_message
+                .as_ref()
+                .filter(|d| d.id == message_id)
+                .map(|d| d.flagged)
+                .or_else(|| self.find_list_summary(message_id).map(|m| m.flagged));
+        }
+        if patch.unread.is_none() {
+            patch.unread = self.find_list_summary(message_id).map(|m| m.unread);
+        }
+        if patch.folder_path.is_none() {
+            patch.folder_path = self
+                .selected_message
+                .as_ref()
+                .filter(|d| d.id == message_id)
+                .map(|d| d.folder_path.clone())
+                .or_else(|| {
+                    self.find_list_summary(message_id)
+                        .map(|m| m.folder_path.clone())
+                });
+        }
+        patch
+    }
+
+    /// 发送日历邀请回复（RFC 5546 `METHOD:REPLY`）：在后台生成 `.ics` 附件并经统一发信队列发出。
+    pub(crate) fn reply_to_calendar_invite(
+        &mut self,
+        account_id: u32,
+        message_id: u32,
+        invite: &kitemail_mail_core::invite::Invite,
+        status: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.demo_mode {
+            self.push_toast(
+                "ics-reply-demo",
+                ToastKind::Info,
+                "演示模式下无法实际发送日程回复",
+                None,
+                cx,
+            );
+            return;
+        }
+        let organizer_email = invite
+            .organizer
+            .as_ref()
+            .map(|o| o.email.trim().to_string())
+            .unwrap_or_default();
+        if organizer_email.is_empty() || !organizer_email.contains('@') {
+            self.push_toast(
+                "ics-reply-no-org",
+                ToastKind::Warning,
+                "此日程邀请缺少组织者邮箱，无法发送回复",
+                None,
+                cx,
+            );
+            return;
+        }
+        let Some(acc) = self
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id && a.enabled)
+            .or_else(|| self.accounts.iter().find(|a| a.enabled))
+            .cloned()
+        else {
+            self.push_toast(
+                "ics-reply-no-account",
+                ToastKind::Warning,
+                "未找到可用发信账号，无法发送日程回复",
+                None,
+                cx,
+            );
+            return;
+        };
+
+        let status_label = match status {
+            "ACCEPTED" => "已接受",
+            "TENTATIVE" => "暂定",
+            "DECLINED" => "已拒绝",
+            _ => status,
+        };
+        let ics_payload =
+            kitemail_mail_core::invite::reply_ics(invite, &acc.display_name, &acc.email, status);
+        let summary_clean = invite.summary.trim();
+        let subject = if summary_clean.is_empty() {
+            format!("日程回复：{status_label}")
+        } else {
+            format!("{status_label}：{summary_clean}")
+        };
+        let body = if summary_clean.is_empty() {
+            format!("已回复日程邀请：{status_label}。")
+        } else {
+            format!("已回复日程邀请「{summary_clean}」：{status_label}。")
+        };
+        let in_reply_to = self
+            .selected_message
+            .as_ref()
+            .and_then(|d| {
+                if d.id == message_id {
+                    Some(d.rfc_message_id.clone())
+                } else {
+                    d.thread_messages
+                        .iter()
+                        .find(|tm| tm.id == message_id)
+                        .map(|tm| tm.rfc_message_id.clone())
+                }
+            })
+            .unwrap_or_default();
+        let token = self.next_send_token;
+        self.next_send_token = self.next_send_token.wrapping_add(1).max(1);
+        let acc_id = acc.id;
+        let from_addr = if acc.display_name.trim().is_empty() {
+            acc.email.clone()
+        } else {
+            format!("{} <{}>", acc.display_name.trim(), acc.email)
+        };
+        let status_owned = status_label.to_string();
+
+        cx.spawn(async move |this, cx| {
+            let write_res = cx
+                .background_executor()
+                .spawn(async move {
+                    let dir = std::env::temp_dir().join("kitemail-invite-replies");
+                    std::fs::create_dir_all(&dir)?;
+                    let path = dir.join(format!("invite-reply-{message_id}-{token}.ics"));
+                    std::fs::write(&path, ics_payload.as_bytes())?;
+                    Ok::<String, std::io::Error>(path.to_string_lossy().to_string())
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.app_locked {
+                    return;
+                }
+                let ics_path = match write_res {
+                    Ok(p) => p,
+                    Err(e) => {
+                        app.push_toast(
+                            "ics-reply-err",
+                            ToastKind::Error,
+                            format!("生成日程回复附件失败：{e}"),
+                            None,
+                            cx,
+                        );
+                        return;
+                    }
+                };
+                let draft = ComposeDraft {
+                    to: organizer_email.clone(),
+                    cc: String::new(),
+                    bcc: String::new(),
+                    subject,
+                    body,
+                    in_reply_to,
+                    from_addr,
+                    reply_to: String::new(),
+                    body_format: ComposeFormat::Plain.as_str().to_string(),
+                    body_html: None,
+                    attachment_paths: vec![ics_path],
+                };
+                let request = MailRequest::SendDraft {
+                    account_id: acc_id,
+                    draft: draft.clone(),
+                    local_draft_id: None,
+                    undo_token: token,
+                    timing: SendTiming::Immediate,
+                };
+                let result = app
+                    .worker
+                    .as_ref()
+                    .ok_or_else(|| "邮件后台线程不可用".to_string())
+                    .and_then(|w| w.send_checked(request));
+                if let Err(err) = result {
+                    app.push_toast(
+                        "ics-reply-err",
+                        ToastKind::Error,
+                        format!("发送日程回复失败：{err}"),
+                        None,
+                        cx,
+                    );
+                    return;
+                }
+                app.pending_sends.push(PendingSend {
+                    token,
+                    account_id: acc_id,
+                    draft,
+                    local_draft_id: None,
+                    total_delay_secs: 0,
+                    deadline_utc_secs: None,
+                    scheduled_at: None,
+                    origin: SendOrigin::MainWindow,
+                    outbox_id: None,
+                    undo_requested: false,
+                    commit_requested: false,
+                    sending_now: false,
+                    enqueue_failed: None,
+                });
+                app.push_toast(
+                    format!("ics-reply-{message_id}"),
+                    ToastKind::Success,
+                    format!("已发送日程回复（{status_owned}）给 {organizer_email}"),
+                    None,
+                    cx,
+                );
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// 进入写信会话时决定挂载方式。
@@ -8979,7 +9539,11 @@ impl HylkiApp {
         }
         if self.compose_detached {
             if let Some(handle) = self.compose_window {
+                let app_entity = cx.entity();
                 cx.defer(move |cx| {
+                    if app_entity.read(cx).app_locked {
+                        return;
+                    }
                     let _ = handle.update(cx, |_, window, _| window.activate_window());
                 });
             }
@@ -9030,6 +9594,13 @@ impl HylkiApp {
                     #[cfg(target_os = "windows")]
                     crate::apply_window_icon();
                     let _ = app_entity.update(cx, |app, cx| {
+                        if app.app_locked {
+                            app.compose_detached = false;
+                            cx.defer(move |cx| {
+                                let _ = handle.update(cx, |_, window, _| window.remove_window());
+                            });
+                            return;
+                        }
                         app.compose_window = Some(handle);
                         app.compose_detached = true;
                         cx.notify();
@@ -9386,18 +9957,46 @@ impl HylkiApp {
 
         if !detail.attachments.is_empty() {
             if self.demo_mode {
-                let dest_dir = std::env::temp_dir().join(format!("kitemail-forward-{}", detail.id));
-                if std::fs::create_dir_all(&dest_dir).is_ok() {
-                    for att in &detail.attachments {
-                        let path = dest_dir.join(&att.filename);
-                        if std::fs::write(&path, format!("Demo attachment: {}", att.filename))
-                            .is_ok()
-                        {
-                            self.compose_attachments
-                                .push(path.to_string_lossy().to_string());
+                let detail_id = detail.id;
+                let filenames: Vec<String> = detail
+                    .attachments
+                    .iter()
+                    .map(|a| a.filename.clone())
+                    .collect();
+                let generation = self.compose_session_generation;
+                cx.spawn(async move |this, cx| {
+                    let paths = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let dest_dir =
+                                std::env::temp_dir().join(format!("kitemail-forward-{detail_id}"));
+                            let mut out = Vec::new();
+                            if std::fs::create_dir_all(&dest_dir).is_ok() {
+                                for filename in filenames {
+                                    let path = dest_dir.join(&filename);
+                                    if std::fs::write(&path, format!("Demo attachment: {filename}"))
+                                        .is_ok()
+                                    {
+                                        out.push(path.to_string_lossy().to_string());
+                                    }
+                                }
+                            }
+                            out
+                        })
+                        .await;
+                    let _ = this.update(cx, |app, cx| {
+                        if app.compose_session_generation != generation {
+                            return;
                         }
-                    }
-                }
+                        for p in paths {
+                            if !app.compose_attachments.contains(&p) {
+                                app.compose_attachments.push(p);
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
             } else if let Some(ref w) = self.worker {
                 w.send(MailRequest::ExportForwardAttachments {
                     message_id: detail.id,
@@ -10286,15 +10885,24 @@ impl HylkiApp {
         folder_path: &str,
         cx: &mut Context<Self>,
     ) {
+        if self.app_locked {
+            return;
+        }
         if let Some(&handle) = self.popout_message_windows.get(&message_id) {
             let app_entity = cx.entity();
             let folder_path = folder_path.to_string();
             cx.defer(move |cx| {
+                if app_entity.read(cx).app_locked {
+                    return;
+                }
                 if handle
                     .update(cx, |_, window, _| window.activate_window())
                     .is_err()
                 {
                     let _ = app_entity.update(cx, |app, cx| {
+                        if app.app_locked {
+                            return;
+                        }
                         app.unregister_popout_message_window(message_id, Some(handle));
                         app.open_message_in_window(
                             account_id,
@@ -10333,34 +10941,49 @@ impl HylkiApp {
             }
             return;
         }
-        if let Some((detail, true)) = self.try_load_cached_detail(message_id) {
-            if mark_shown {
-                self.mark_message_seen_now(account_id, message_id, uid, folder_path);
-                if is_collapsed_head {
-                    self.mark_thread_same_folder_unread_seen(&detail);
-                }
-            }
-            self.pop_out_message_window(detail, cx);
-            cx.notify();
+        self.pending_popout_message_ids.insert(message_id);
+        let folder_path_owned = folder_path.to_string();
+        if self.mail_dir_switching || self.worker.is_none() {
             return;
         }
-        self.pending_popout_message_ids.insert(message_id);
-        if mark_shown {
-            self.mark_message_seen_now(account_id, message_id, uid, folder_path);
-            if is_collapsed_head {
-                if let Some((cached_meta, _)) = self.try_load_cached_detail(message_id) {
-                    self.mark_thread_same_folder_unread_seen(&cached_meta);
+        self.spawn_cached_detail_lookup(message_id, cx, move |app, res, cx| {
+            if app.app_locked {
+                app.pending_popout_message_ids.remove(&message_id);
+                return;
+            }
+            if !app.pending_popout_message_ids.contains(&message_id) {
+                return;
+            }
+            if let Some((detail, true)) = res {
+                app.pending_popout_message_ids.remove(&message_id);
+                if mark_shown {
+                    app.mark_message_seen_now(account_id, message_id, uid, &folder_path_owned);
+                    if is_collapsed_head {
+                        app.mark_thread_same_folder_unread_seen(&detail);
+                    }
+                }
+                app.pop_out_message_window(detail, cx);
+                cx.notify();
+                return;
+            }
+            if mark_shown {
+                app.mark_message_seen_now(account_id, message_id, uid, &folder_path_owned);
+                if is_collapsed_head {
+                    if let Some((cached_meta, _)) = res {
+                        app.mark_thread_same_folder_unread_seen(&cached_meta);
+                    }
                 }
             }
-        }
-        if self.pending_body_message_id != Some(message_id) {
-            if let Some(ref w) = self.worker {
-                w.send(MailRequest::LoadMessageBody {
-                    account_id,
-                    message_id,
-                });
+            if app.pending_body_message_id != Some(message_id) {
+                if let Some(ref w) = app.worker {
+                    w.send(MailRequest::LoadMessageBody {
+                        account_id,
+                        message_id,
+                    });
+                }
             }
-        }
+            cx.notify();
+        });
         cx.notify();
     }
 
@@ -10374,15 +10997,24 @@ impl HylkiApp {
         folder_path: &str,
         cx: &mut Context<Self>,
     ) {
+        if self.app_locked {
+            return;
+        }
         if let Some(&handle) = self.popout_message_windows.get(&message_id) {
             let app_entity = cx.entity();
             let folder_path = folder_path.to_string();
             cx.defer(move |cx| {
+                if app_entity.read(cx).app_locked {
+                    return;
+                }
                 if handle
                     .update(cx, |_, window, _| window.activate_window())
                     .is_err()
                 {
                     let _ = app_entity.update(cx, |app, cx| {
+                        if app.app_locked {
+                            return;
+                        }
                         app.unregister_popout_message_window(message_id, Some(handle));
                         app.open_message_in_window_from_double_click(
                             account_id,
@@ -10403,25 +11035,17 @@ impl HylkiApp {
             }
             return;
         }
+        self.pending_popout_message_ids.insert(message_id);
         if self.pending_body_message_id != Some(message_id) {
             self.select_message(account_id, message_id, uid, unread, folder_path, cx);
         }
         if self.is_selected_message_ready_for_popout(message_id) {
+            self.pending_popout_message_ids.remove(&message_id);
             if let Some(detail) = self.selected_message.clone() {
                 self.pop_out_message_window(detail, cx);
             }
             return;
         }
-        if let Some((detail, true)) = self.try_load_cached_detail(message_id) {
-            self.set_selected_message(detail.clone());
-            if unread && self.prefs.read_mark_mode == "shown" {
-                self.mark_message_seen_now(account_id, message_id, uid, folder_path);
-            }
-            self.pop_out_message_window(detail, cx);
-            cx.notify();
-            return;
-        }
-        self.pending_popout_message_ids.insert(message_id);
         cx.notify();
     }
 
@@ -10438,11 +11062,17 @@ impl HylkiApp {
             let app_entity = cx.entity();
             let msg_id = detail.id;
             cx.defer(move |cx| {
+                if app_entity.read(cx).app_locked {
+                    return;
+                }
                 if existing
                     .update(cx, |_, window, _| window.activate_window())
                     .is_err()
                 {
                     let _ = app_entity.update(cx, |app, cx| {
+                        if app.app_locked {
+                            return;
+                        }
                         app.unregister_popout_message_window(msg_id, Some(existing));
                         app.pop_out_message_window(detail, cx);
                     });
@@ -10511,7 +11141,13 @@ impl HylkiApp {
             }) {
                 #[cfg(target_os = "windows")]
                 crate::apply_window_icon();
-                let _ = app_entity.update(cx, |app, _| {
+                let _ = app_entity.update(cx, |app, cx| {
+                    if app.app_locked {
+                        cx.defer(move |cx| {
+                            let _ = handle.update(cx, |_, window, _| window.remove_window());
+                        });
+                        return;
+                    }
                     app.popout_message_windows.insert(msg_id, handle);
                 });
             }
@@ -11622,12 +12258,8 @@ impl HylkiApp {
 
     /// 菜单「切换亮/暗主题」：即时生效，并把选择固化为 `Some(bool)` 持久化。
     pub(crate) fn toggle_theme(&mut self, cx: &mut Context<Self>) {
-        self.dark_mode = !self.dark_mode;
-        self.prefs.dark_mode = Some(self.dark_mode);
-        theme::apply(self.theme_id, self.dark_mode, cx);
-        if let Err(e) = config::save_preferences_in(&config::data_dir(), &self.prefs) {
-            self.push_toast("prefs-save-fail", ToastKind::Error, e, None, cx);
-        }
+        let next_dark = !self.dark_mode;
+        self.mutate_preferences(cx, |p| p.dark_mode = Some(next_dark));
         cx.notify();
     }
 
@@ -11654,8 +12286,8 @@ impl HylkiApp {
         // 专注期间侧栏的折叠只是暂时的样子（对齐 Linux sidebar_layout_borrowed），
         // 不写回 `sidebar_collapsed`，退出专注后原手动状态照旧。
         if !self.focus_mode && self.prefs.remember_sidebar_collapsed {
-            self.prefs.sidebar_collapsed = self.sidebar_hidden;
-            let _ = config::save_preferences_in(&config::data_dir(), &self.prefs);
+            let collapsed = self.sidebar_hidden;
+            self.mutate_preferences(cx, |p| p.sidebar_collapsed = collapsed);
         }
         cx.notify();
     }
@@ -11712,12 +12344,12 @@ impl HylkiApp {
         )
     }
 
-    /// 把当前三栏宽度写入偏好副本并立即落盘（拖拽结束 / 退出时调用）。
+    /// 把当前三栏宽度写入偏好副本并排入异步序列化落盘队列（拖拽结束 / 退出时调用）。
     fn persist_layout_prefs(&mut self) {
         self.prefs.sidebar_width = Some(self.sidebar_width);
         self.prefs.list_width = Some(self.list_width);
         self.prefs.list_below_height = Some(self.list_below_height);
-        let _ = config::save_preferences_in(&config::data_dir(), &self.prefs);
+        self.enqueue_preferences_save();
     }
 
     /// 宽度拖拽进行中调用：延迟 600ms 防抖落盘（对齐原版 mail_split.rs 的 SAVE_AFTER）。
@@ -11814,16 +12446,13 @@ impl HylkiApp {
             || self.reader_position == ReaderPosition::Right
     }
 
-    /// 切换阅读器位置（菜单 / 快捷键入口），立即落盘（对齐原版 pref! 保存时机）。
+    /// 切换阅读器位置（菜单 / 快捷键入口），经统一 `mutate_preferences` 出口落盘。
     pub(crate) fn set_reader_position(&mut self, position: ReaderPosition, cx: &mut Context<Self>) {
         if self.reader_position == position {
             return;
         }
-        self.reader_position = position;
-        self.prefs.reader_position = position.key().to_string();
-        if let Err(e) = config::save_preferences_in(&config::data_dir(), &self.prefs) {
-            self.push_toast("prefs-save-fail", ToastKind::Error, e, None, cx);
-        } else if position == ReaderPosition::Hidden {
+        self.mutate_preferences(cx, |p| p.reader_position = position.key().to_string());
+        if position == ReaderPosition::Hidden {
             self.push_toast(
                 "reader-hidden",
                 ToastKind::Info,
@@ -11837,21 +12466,19 @@ impl HylkiApp {
 
     /// WP-10：欢迎向导设置主题深浅模式（`None` 跟随系统，`Some(true/false)` 暗/亮）。
     pub(crate) fn set_welcome_dark_mode(&mut self, mode: Option<bool>, cx: &mut Context<Self>) {
-        self.prefs.dark_mode = mode;
-        self.dark_mode = mode.unwrap_or(self.system_dark_mode);
-        let _ = config::save_preferences_in(&config::data_dir(), &self.prefs);
+        self.mutate_preferences(cx, |p| p.dark_mode = mode);
         cx.notify();
     }
 
     /// WP-10：欢迎向导持久化偏好变更。
     pub(crate) fn save_welcome_prefs(&mut self, cx: &mut Context<Self>) {
-        let _ = config::save_preferences_in(&config::data_dir(), &self.prefs);
+        self.enqueue_preferences_save();
         cx.notify();
     }
 
     /// WP-10：完成欢迎向导，有账号则进入收件箱，无账号则进入演示模式。
     pub(crate) fn finish_welcome_wizard(&mut self, cx: &mut Context<Self>) {
-        let _ = config::save_preferences_in(&config::data_dir(), &self.prefs);
+        self.enqueue_preferences_save();
         if self.accounts.is_empty() {
             self.enter_demo_mode(cx);
         } else {
@@ -12941,14 +13568,14 @@ impl HylkiApp {
         cx: &mut Context<Self>,
     ) {
         self.pending_empty_folder = Some((account_id, folder_id, folder_path, folder_name));
-        self.set_reader_popup_open(true);
+        self.sync_reader_popup_occlusion();
         cx.notify();
     }
 
     /// 取消「清空文件夹」确认。
     pub(crate) fn cancel_empty_folder(&mut self, cx: &mut Context<Self>) {
         self.pending_empty_folder = None;
-        self.set_reader_popup_open(false);
+        self.sync_reader_popup_occlusion();
         cx.notify();
     }
 
@@ -12957,7 +13584,7 @@ impl HylkiApp {
         let Some((account_id, folder_id, folder_path, _)) = self.pending_empty_folder.take() else {
             return;
         };
-        self.set_reader_popup_open(false);
+        self.sync_reader_popup_occlusion();
         if self.current_view == CurrentView::AccountFolder && self.selected_folder_id == folder_id {
             self.current_page.items.clear();
             self.current_page.total = 0;
@@ -12993,21 +13620,21 @@ impl HylkiApp {
             return;
         }
         self.pending_remove_account = Some((account_id, account_label));
-        self.set_reader_popup_open(true);
+        self.sync_reader_popup_occlusion();
         cx.notify();
     }
 
     /// 取消「移除账号」确认。
     pub(crate) fn cancel_remove_account(&mut self, cx: &mut Context<Self>) {
         self.pending_remove_account = None;
-        self.set_reader_popup_open(false);
+        self.sync_reader_popup_occlusion();
         cx.notify();
     }
 
     /// 确认移除账号：调用 `delete_account` 清理配置、缓存与凭据。
     pub(crate) fn confirm_remove_account(&mut self, cx: &mut Context<Self>) {
         if let Some((account_id, _)) = self.pending_remove_account.take() {
-            self.set_reader_popup_open(false);
+            self.sync_reader_popup_occlusion();
             self.delete_account(account_id, cx);
         }
     }
@@ -13146,19 +13773,9 @@ impl HylkiApp {
         let account_id = item.account_id;
         self.main_view = MainContentView::Mail;
         self.right_mode = RightPaneMode::Reader;
-        if let Some((detail, true)) = self.try_load_cached_detail(message_id) {
-            self.set_selected_message(detail);
-            cx.notify();
-            return;
-        }
-        self.show_message_loading(message_id);
-        if let Some(ref w) = self.worker {
-            self.pending_body_message_id = Some(message_id);
-            w.send(MailRequest::LoadMessageBody {
-                account_id,
-                message_id,
-            });
-        }
+        self.read_mark_generation = self.read_mark_generation.wrapping_add(1);
+        let gen = self.read_mark_generation;
+        self.load_message_detail_for_reader(account_id, message_id, 0, false, "", gen, cx);
         cx.notify();
     }
 
@@ -13462,6 +14079,14 @@ impl HylkiApp {
             return;
         }
         if let Some(ref w) = self.worker {
+            self.contacts_request_generation = self.contacts_request_generation.wrapping_add(1);
+            if self.inflight_contacts_requests.len() >= 32 {
+                self.inflight_contacts_requests.pop_front();
+            }
+            self.inflight_contacts_requests.push_back((
+                self.contacts_request_generation,
+                self.contacts_query.clone(),
+            ));
             w.send(MailRequest::ListKnownContacts {
                 query: self.contacts_query.clone(),
                 offset: 0,
@@ -13469,6 +14094,27 @@ impl HylkiApp {
                 auto_collect: true,
             });
         }
+    }
+
+    /// 联系人搜索输入 150ms 防抖调度：输入变化先递增世代号，到期且仍是最新输入再发查询。
+    fn schedule_contacts_search(&mut self, cx: &mut Context<Self>) {
+        self.contacts_search_debounce_gen = self.contacts_search_debounce_gen.wrapping_add(1);
+        let debounce_gen = self.contacts_search_debounce_gen;
+        if self.demo_mode {
+            self.request_known_contacts(cx);
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(150))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.contacts_search_debounce_gen == debounce_gen {
+                    app.request_known_contacts(cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// 进入联系人主视图（侧栏底部入口）。
@@ -13481,7 +14127,9 @@ impl HylkiApp {
                 |this, _contacts, event: &ContactsEvent, window, cx| match event {
                     ContactsEvent::QueryChanged(query) => {
                         this.contacts_query = query.clone();
-                        this.request_known_contacts(cx);
+                        this.contacts_request_generation =
+                            this.contacts_request_generation.wrapping_add(1);
+                        this.schedule_contacts_search(cx);
                     }
                     ContactsEvent::ComposeTo(email) => {
                         this.compose_to_contact(email.clone(), window, cx);
@@ -13655,23 +14303,33 @@ impl HylkiApp {
         }
         self.file_dialog_open = true;
         cx.spawn(async move |this, cx| {
-            let path = cx
+            let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    rfd::FileDialog::new()
+                    let path = rfd::FileDialog::new()
                         .add_filter("联系人文件 (vCard / CSV)", &["vcf", "csv"])
-                        .pick_file()
+                        .pick_file()?;
+                    let text = match std::fs::read_to_string(&path) {
+                        Ok(text) => text,
+                        Err(e) => return Some(Err(format!("读取联系人文件失败：{e}"))),
+                    };
+                    // 按扩展名或内容特征（BEGIN:VCARD）识别格式；解析失败的行被跳过。
+                    let contacts = if contacts_io::looks_like_vcard(&path, &text) {
+                        contacts_io::parse_vcards(&text)
+                    } else {
+                        contacts_io::parse_csv_contacts(&text)
+                    };
+                    Some(Ok(contacts))
                 })
                 .await;
-            let _ = this.update(cx, |app, _| app.file_dialog_open = false);
-            let Some(path) = path else {
-                return;
-            };
             let _ = this.update(cx, |app, cx| {
-                let text = match std::fs::read_to_string(&path) {
-                    Ok(text) => text,
-                    Err(e) => {
-                        let err = format!("读取联系人文件失败：{e}");
+                app.file_dialog_open = false;
+                let Some(res) = outcome else {
+                    return;
+                };
+                let contacts = match res {
+                    Ok(c) => c,
+                    Err(err) => {
                         if let Some(ref c) = app.contacts {
                             let m = err.clone();
                             c.update(cx, |state, cx| {
@@ -13683,12 +14341,6 @@ impl HylkiApp {
                         cx.notify();
                         return;
                     }
-                };
-                // 按扩展名或内容特征（BEGIN:VCARD）识别格式；解析失败的行被跳过。
-                let contacts = if contacts_io::looks_like_vcard(&path, &text) {
-                    contacts_io::parse_vcards(&text)
-                } else {
-                    contacts_io::parse_csv_contacts(&text)
                 };
                 if contacts.is_empty() {
                     let msg = "未在文件中找到带邮箱的联系人（支持 vCard 与 CSV）";
@@ -13725,50 +14377,6 @@ impl HylkiApp {
         items: Vec<KnownContact>,
         cx: &mut Context<Self>,
     ) {
-        let (title, filter, default_name, content) = match kind {
-            ContactExportKind::Vcard => (
-                "导出 vCard 联系人",
-                ("vCard 文件", &["vcf"][..]),
-                "contacts.vcf",
-                contacts_io::export_vcards(
-                    &items
-                        .iter()
-                        .map(|c| UserContact {
-                            id: c.id,
-                            email: c.email.clone(),
-                            display_name: c.name.clone(),
-                            notes: c.notes.clone(),
-                            phone: c.phone.clone(),
-                            organization: c.organization.clone(),
-                            job_title: c.job_title.clone(),
-                            birthday: c.birthday.clone(),
-                            groups: c.groups.clone(),
-                        })
-                        .collect::<Vec<_>>(),
-                ),
-            ),
-            ContactExportKind::Csv => (
-                "导出 CSV 联系人",
-                ("CSV 文件", &["csv"][..]),
-                "contacts.csv",
-                contacts_io::export_csv(
-                    &items
-                        .iter()
-                        .map(|c| UserContact {
-                            id: c.id,
-                            email: c.email.clone(),
-                            display_name: c.name.clone(),
-                            notes: c.notes.clone(),
-                            phone: c.phone.clone(),
-                            organization: c.organization.clone(),
-                            job_title: c.job_title.clone(),
-                            birthday: c.birthday.clone(),
-                            groups: c.groups.clone(),
-                        })
-                        .collect::<Vec<_>>(),
-                ),
-            ),
-        };
         if items.is_empty() {
             if let Some(ref c) = self.contacts {
                 c.update(cx, |state, cx| {
@@ -13784,23 +14392,52 @@ impl HylkiApp {
             return;
         }
         self.file_dialog_open = true;
+        let (title, filter_label, filter_exts, default_name) = match kind {
+            ContactExportKind::Vcard => (
+                "导出 vCard 联系人",
+                "vCard 文件",
+                &["vcf"][..],
+                "contacts.vcf",
+            ),
+            ContactExportKind::Csv => ("导出 CSV 联系人", "CSV 文件", &["csv"][..], "contacts.csv"),
+        };
         cx.spawn(async move |this, cx| {
-            let dest = cx
+            let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    rfd::FileDialog::new()
+                    let dest = rfd::FileDialog::new()
                         .set_title(title)
-                        .add_filter(filter.0, filter.1)
+                        .add_filter(filter_label, filter_exts)
                         .set_file_name(default_name)
-                        .save_file()
+                        .save_file()?;
+                    let user_contacts: Vec<UserContact> = items
+                        .iter()
+                        .map(|c| UserContact {
+                            id: c.id,
+                            email: c.email.clone(),
+                            display_name: c.name.clone(),
+                            notes: c.notes.clone(),
+                            phone: c.phone.clone(),
+                            organization: c.organization.clone(),
+                            job_title: c.job_title.clone(),
+                            birthday: c.birthday.clone(),
+                            groups: c.groups.clone(),
+                        })
+                        .collect();
+                    let content = match kind {
+                        ContactExportKind::Vcard => contacts_io::export_vcards(&user_contacts),
+                        ContactExportKind::Csv => contacts_io::export_csv(&user_contacts),
+                    };
+                    let res = std::fs::write(&dest, content);
+                    Some((dest, res))
                 })
                 .await;
-            let _ = this.update(cx, |app, _| app.file_dialog_open = false);
-            let Some(dest) = dest else {
-                return;
-            };
             let _ = this.update(cx, |app, cx| {
-                match std::fs::write(&dest, content) {
+                app.file_dialog_open = false;
+                let Some((dest, res)) = outcome else {
+                    return;
+                };
+                match res {
                     Ok(()) => {
                         let msg = format!("已导出 {} 个联系人至 {}", count, dest.display());
                         if let Some(ref c) = app.contacts {
@@ -13877,6 +14514,9 @@ impl HylkiApp {
 
         cx.spawn(async move |this, cx| {
             let outcome: Option<(AnyWindowHandle, Entity<SettingsWindow>)> = cx.update(|cx| {
+                if app_entity.read(cx).app_locked {
+                    return None;
+                }
                 if let Some((handle, entity)) = existing {
                     let target_copy = target.clone();
                     let ok = handle.update(cx, |_, window, cx| {
@@ -14072,7 +14712,17 @@ impl HylkiApp {
         sound::preview(&self.prefs.notification_sound);
     }
 
-    /// 应用偏好变更并统一触发对应副作用与原子落盘。
+    /// 把当前 `self.prefs` 经序列化异步落盘通道写入磁盘。
+    fn enqueue_preferences_save(&mut self) {
+        self.prefs_save_generation = self.prefs_save_generation.wrapping_add(1);
+        self.prefs_saver.enqueue(
+            self.prefs_save_generation,
+            config::data_dir(),
+            self.prefs.clone(),
+        );
+    }
+
+    /// 应用偏好变更并统一触发对应副作用与异步序列化落盘。
     pub(crate) fn mutate_preferences(
         &mut self,
         cx: &mut Context<Self>,
@@ -14083,7 +14733,7 @@ impl HylkiApp {
         self.apply_preferences_snapshot(&prev, cx);
     }
 
-    /// 应用偏好变更并原子落盘；落盘失败时回滚内存变更、弹错误提示并返回 `Err`，
+    /// 应用偏好变更并经序列化通道原子落盘；落盘失败时回滚内存变更、弹错误提示并返回 `Err`，
     /// 供需要基于落盘结果做内联提示或阻止后续动作的设置页调用。
     pub(crate) fn try_mutate_preferences(
         &mut self,
@@ -14093,7 +14743,11 @@ impl HylkiApp {
         let prev = self.prefs.clone();
         f(&mut self.prefs);
         self.normalize_preferences_bounds();
-        if let Err(e) = config::save_preferences_in(&config::data_dir(), &self.prefs) {
+        self.prefs_save_generation = self.prefs_save_generation.wrapping_add(1);
+        if let Err(e) = self
+            .prefs_saver
+            .save_sync(config::data_dir(), self.prefs.clone())
+        {
             self.prefs = prev;
             self.push_settings_or_main_toast(
                 "prefs-save-fail",
@@ -14122,11 +14776,7 @@ impl HylkiApp {
 
     fn apply_preferences_snapshot(&mut self, prev: &AppPreferences, cx: &mut Context<Self>) {
         self.normalize_preferences_bounds();
-
-        if let Err(e) = config::save_preferences_in(&config::data_dir(), &self.prefs) {
-            self.push_settings_or_main_toast("prefs-save-fail", ToastKind::Error, e, None, cx);
-        }
-
+        self.enqueue_preferences_save();
         self.apply_preferences_side_effects(prev, cx);
     }
 
@@ -14904,7 +15554,7 @@ impl HylkiApp {
                 }
             }
         }
-        let _ = config::save_preferences_in(&config::data_dir(), &self.prefs);
+        self.enqueue_preferences_save();
     }
 
     /// 检查当前窗口焦点是否位于任意文本输入框（防止 Delete / 方向键与打字冲突；
@@ -15583,7 +16233,10 @@ impl HylkiApp {
                             })
                             .on_open_change(move |open, _, cx| {
                                 ent_tpl_popup.update(cx, |app, cx| {
-                                    app.set_reader_popup_open(*open);
+                                    app.set_popup_occlusion(
+                                        PopupOcclusionSource::ComposeTemplateMenu,
+                                        *open,
+                                    );
                                     cx.notify();
                                 });
                             })
@@ -15625,7 +16278,10 @@ impl HylkiApp {
                             })
                             .on_open_change(move |open, _, cx| {
                                 ent_schedule_popup.update(cx, |app, cx| {
-                                    app.set_reader_popup_open(*open);
+                                    app.set_popup_occlusion(
+                                        PopupOcclusionSource::ComposeScheduleMenu,
+                                        *open,
+                                    );
                                     cx.notify();
                                 });
                             })
@@ -20236,18 +20892,113 @@ mod tests {
 
     #[test]
     fn popup_occlusion_tracks_multiple_sources_independently() {
-        use crate::app::compute_reader_popup_occluded;
-        assert!(!compute_reader_popup_occluded(
-            false, false, false, 0, false
-        ));
-        assert!(compute_reader_popup_occluded(true, false, false, 0, false));
-        assert!(compute_reader_popup_occluded(false, true, false, 0, false));
-        assert!(compute_reader_popup_occluded(false, false, true, 0, false));
-        assert!(compute_reader_popup_occluded(false, false, false, 1, false));
-        assert!(compute_reader_popup_occluded(false, false, false, 0, true));
+        use crate::app::{compute_reader_popup_occluded, PopupOcclusionSource};
+        let mut sources = HashSet::new();
+        assert!(!compute_reader_popup_occluded(&sources));
+
+        sources.insert(PopupOcclusionSource::MainMenu);
+        assert!(compute_reader_popup_occluded(&sources));
+
+        // 幂等性：重复插入或移除同一来源不会产生计数漂移。
+        sources.insert(PopupOcclusionSource::MainMenu);
+        assert!(compute_reader_popup_occluded(&sources));
+        sources.remove(&PopupOcclusionSource::MainMenu);
+        assert!(!compute_reader_popup_occluded(&sources));
+
         // 某一个来源关闭时，只要还有其他来源打开就必须继续让位。
-        assert!(compute_reader_popup_occluded(true, false, true, 0, false));
-        assert!(compute_reader_popup_occluded(false, false, false, 1, true));
+        sources.insert(PopupOcclusionSource::MainMenu);
+        sources.insert(PopupOcclusionSource::RowMenu);
+        sources.insert(PopupOcclusionSource::ReaderToolbarMenu);
+        assert!(compute_reader_popup_occluded(&sources));
+        sources.remove(&PopupOcclusionSource::MainMenu);
+        assert!(compute_reader_popup_occluded(&sources));
+        sources.remove(&PopupOcclusionSource::RowMenu);
+        assert!(compute_reader_popup_occluded(&sources));
+        sources.remove(&PopupOcclusionSource::ReaderToolbarMenu);
+        assert!(!compute_reader_popup_occluded(&sources));
+    }
+
+    #[test]
+    fn list_query_signature_detects_folder_query_filter_and_sort_changes() {
+        use crate::app::{ListQuerySignature, PageViewSignature};
+        use kitemail_mail_core::{MessageSort, QuickFilterSet, UnifiedView};
+
+        let base = ListQuerySignature {
+            view: PageViewSignature::AccountFolder { folder_id: 10 },
+            query: "invoice".to_string(),
+            quick_filters: QuickFilterSet::default(),
+            sort: MessageSort::DateNewest,
+        };
+        let diff_folder = ListQuerySignature {
+            view: PageViewSignature::AccountFolder { folder_id: 11 },
+            ..base.clone()
+        };
+        let diff_query = ListQuerySignature {
+            query: "receipt".to_string(),
+            ..base.clone()
+        };
+        let diff_filter = ListQuerySignature {
+            quick_filters: QuickFilterSet {
+                unread: true,
+                ..QuickFilterSet::default()
+            },
+            ..base.clone()
+        };
+        let diff_sort = ListQuerySignature {
+            sort: MessageSort::SenderAsc,
+            ..base.clone()
+        };
+        let unified = ListQuerySignature {
+            view: PageViewSignature::UnifiedView {
+                view: UnifiedView::Starred,
+            },
+            ..base.clone()
+        };
+
+        assert_ne!(base, diff_folder);
+        assert_ne!(base, diff_query);
+        assert_ne!(base, diff_filter);
+        assert_ne!(base, diff_sort);
+        assert_ne!(base, unified);
+    }
+
+    #[test]
+    fn prefs_saver_serializes_async_and_sync_saves_in_order() {
+        use crate::app::PrefsSaver;
+        use kitemail_mail_core::config;
+
+        let dir = std::env::temp_dir().join(format!(
+            "kitemail-prefs-saver-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (err_tx, mut err_rx) = futures::channel::mpsc::channel(4);
+        let saver = PrefsSaver::spawn(err_tx);
+
+        let mut p1 = AppPreferences::default();
+        p1.page_size = 50;
+        saver.enqueue(1, dir.clone(), p1);
+
+        let mut p2 = AppPreferences::default();
+        p2.page_size = 120;
+        saver.enqueue(2, dir.clone(), p2);
+        saver.flush();
+
+        let loaded = config::load_preferences_in(&dir).unwrap();
+        assert_eq!(loaded.page_size, 120);
+
+        let mut p3 = AppPreferences::default();
+        p3.page_size = 200;
+        saver.save_sync(dir.clone(), p3).unwrap();
+        let loaded_sync = config::load_preferences_in(&dir).unwrap();
+        assert_eq!(loaded_sync.page_size, 200);
+        assert!(err_rx.try_recv().is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
