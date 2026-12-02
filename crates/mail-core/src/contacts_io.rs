@@ -15,98 +15,113 @@
 
 use crate::UserContact;
 
-/// 解析 vCard（.vcf）文本为联系人列表；无法解析的卡片跳过。
-pub fn parse_vcards(text: &str) -> Vec<UserContact> {
-    let unfolded = unfold_vcard_lines(text);
-    let mut contacts = Vec::new();
-    let mut display_name = String::new();
-    let mut names: Vec<String> = Vec::new();
-    let mut emails: Vec<String> = Vec::new();
-    let mut notes: Vec<String> = Vec::new();
-    let mut phone = String::new();
-    let mut organization = String::new();
-    let mut job_title = String::new();
-    let mut birthday = String::new();
-    let mut groups: Vec<String> = Vec::new();
+/// vCard 解析选项。
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct VCardParseOptions {
+    pub decode_quoted_printable: bool,
+    pub require_envelope: bool,
+}
+
+/// 单张 vCard 原始解析结果（供联系人导入与 CardDAV 共用）。
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ParsedRawVCard {
+    pub display_name: String,
+    pub name_parts: Vec<String>,
+    pub n_raw: String,
+    pub emails: Vec<String>,
+    pub notes: Vec<String>,
+    pub phone: String,
+    pub organization: String,
+    pub job_title: String,
+    pub birthday: String,
+    pub groups: Vec<String>,
+}
+
+/// 共享 vCard 解析实现：展开 RFC 6350/2426 折行、剥离群组前缀（如 `item1.EMAIL`）、
+/// 按选项解码或跳过 `QUOTED-PRINTABLE`、反转义 `\,` / `\;` / `\n` / `\\` / `\:`，并跳过 `PHOTO`。
+pub(crate) fn parse_raw_vcards(text: &str, opts: VCardParseOptions) -> Vec<ParsedRawVCard> {
+    let unfolded = unfold_vcard_lines(text, opts.decode_quoted_printable);
+    let mut cards = Vec::new();
+    let mut current = ParsedRawVCard::default();
     let mut in_card = false;
+    let mut has_fields = false;
+
     for line in unfolded {
         let upper = line.to_ascii_uppercase();
         if upper.starts_with("BEGIN:VCARD") {
             in_card = true;
-            display_name.clear();
-            names.clear();
-            emails.clear();
-            notes.clear();
-            phone.clear();
-            organization.clear();
-            job_title.clear();
-            birthday.clear();
-            groups.clear();
+            has_fields = false;
+            current = ParsedRawVCard::default();
             continue;
         }
         if upper.starts_with("END:VCARD") {
-            if in_card {
-                contacts.push(build_contact(
-                    &display_name,
-                    &names,
-                    &emails,
-                    &notes,
-                    &phone,
-                    &organization,
-                    &job_title,
-                    &birthday,
-                    &groups,
-                ));
+            if in_card || (!opts.require_envelope && has_fields) {
+                cards.push(std::mem::take(&mut current));
             }
             in_card = false;
+            has_fields = false;
             continue;
         }
         if !in_card {
-            continue;
+            if opts.require_envelope {
+                continue;
+            }
+            in_card = true;
         }
         // 属性名（如 FN;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE）与值以首个 ':' 分隔。
-        let Some((prop, value)) = split_property(&line) else {
+        let Some((prop, raw_value)) = split_property(&line) else {
             continue;
         };
-        let base_prop = prop
-            .split(';')
-            .next()
-            .unwrap_or(prop)
-            .trim()
-            .to_ascii_uppercase();
-        let params_upper = prop.to_ascii_uppercase();
-        let value = if params_upper.contains("QUOTED-PRINTABLE") {
-            decode_quoted_printable(value)
+        let mut head_parts = prop.split(';');
+        let prop_full = head_parts.next().unwrap_or("").trim().to_ascii_uppercase();
+        let base_prop = prop_full
+            .rsplit_once('.')
+            .map(|(_, p)| p)
+            .unwrap_or(prop_full.as_str());
+        if base_prop == "PHOTO" {
+            continue;
+        }
+        let is_qp = head_parts.any(|param| {
+            let param = param.trim().to_ascii_uppercase();
+            param == "QUOTED-PRINTABLE"
+                || param == "ENCODING=QUOTED-PRINTABLE"
+                || param.starts_with("ENCODING=QUOTED")
+        });
+        let value = if is_qp {
+            if !opts.decode_quoted_printable {
+                continue;
+            }
+            decode_quoted_printable(raw_value)
         } else {
-            value.to_string()
+            raw_value.to_string()
         };
-        match base_prop.as_str() {
-            "FN" => display_name = unescape_vcard_value(&value).trim().to_string(),
+        has_fields = true;
+        match base_prop {
+            "FN" => current.display_name = unescape_vcard_value(&value).trim().to_string(),
             "N" => {
-                // N:姓;名;中间名;前缀;后缀 —— 常用姓 + 名拼接。
-                let parts: Vec<String> = split_unescaped_vcard(&value, ';')
+                current.n_raw = value.trim().to_string();
+                current.name_parts = split_unescaped_vcard(&value, ';')
                     .into_iter()
                     .map(|p| p.trim().to_string())
                     .filter(|p| !p.is_empty())
                     .collect();
-                names = parts;
             }
             "EMAIL" => {
                 let email = unescape_vcard_value(&value).trim().to_string();
                 if !email.is_empty() {
-                    emails.push(email);
+                    current.emails.push(email);
                 }
             }
             "NOTE" => {
                 let note = unescape_vcard_value(&value);
                 if !note.trim().is_empty() {
-                    notes.push(note.trim().to_string());
+                    current.notes.push(note.trim().to_string());
                 }
             }
             "TEL" => {
                 let tel = unescape_vcard_value(&value);
-                if phone.is_empty() && !tel.trim().is_empty() {
-                    phone = tel.trim().to_string();
+                if current.phone.is_empty() && !tel.trim().is_empty() {
+                    current.phone = tel.trim().to_string();
                 }
             }
             "ORG" => {
@@ -117,33 +132,51 @@ pub fn parse_vcards(text: &str) -> Vec<UserContact> {
                     .collect::<Vec<_>>()
                     .join(" / ");
                 if !org.trim().is_empty() {
-                    organization = org.trim().to_string();
+                    current.organization = org.trim().to_string();
                 }
             }
             "TITLE" => {
                 let t = unescape_vcard_value(&value);
                 if !t.trim().is_empty() {
-                    job_title = t.trim().to_string();
+                    current.job_title = t.trim().to_string();
                 }
             }
             "BDAY" => {
                 let b = unescape_vcard_value(&value);
                 if !b.trim().is_empty() {
-                    birthday = b.trim().to_string();
+                    current.birthday = b.trim().to_string();
                 }
             }
             "CATEGORIES" => {
                 for g in split_unescaped_vcard(&value, ',') {
                     let g = g.trim();
-                    if !g.is_empty() && !groups.iter().any(|existing| existing == g) {
-                        groups.push(g.to_string());
+                    if !g.is_empty() && !current.groups.iter().any(|existing| existing == g) {
+                        current.groups.push(g.to_string());
                     }
                 }
             }
             _ => {}
         }
     }
-    contacts
+
+    if !opts.require_envelope && in_card && has_fields {
+        cards.push(current);
+    }
+    cards
+}
+
+/// 解析 vCard（.vcf）文本为联系人列表；无法解析的卡片跳过。
+pub fn parse_vcards(text: &str) -> Vec<UserContact> {
+    parse_raw_vcards(
+        text,
+        VCardParseOptions {
+            decode_quoted_printable: true,
+            require_envelope: true,
+        },
+    )
+    .into_iter()
+    .map(build_contact)
+    .collect()
 }
 
 /// 解析 CSV 文本为联系人列表；无表头或表头无邮箱列时返回空列表。
@@ -330,18 +363,19 @@ pub fn looks_like_vcard(path: &std::path::Path, text: &str) -> bool {
 }
 
 /// RFC 6350 / 2426 折行展开：以空格或 Tab 开头的续行拼回上一行。
-/// 仅当当前属性为 `QUOTED-PRINTABLE` 时才移除折行末尾的 QP 软换行 `=`，
+/// 仅当启用 QP 解码且当前属性为 `QUOTED-PRINTABLE` 时才移除折行末尾的 QP 软换行 `=`，
 /// 普通文本行末尾的 `=` 原样保留。
-fn unfold_vcard_lines(text: &str) -> Vec<String> {
+fn unfold_vcard_lines(text: &str, decode_qp: bool) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     for raw in text.split('\n') {
         let raw = raw.trim_end_matches('\r');
         if (raw.starts_with(' ') || raw.starts_with('\t')) && !lines.is_empty() {
             let last = lines.last_mut().unwrap();
-            let is_qp = last
-                .split(':')
-                .next()
-                .is_some_and(|prop| prop.to_ascii_uppercase().contains("QUOTED-PRINTABLE"));
+            let is_qp = decode_qp
+                && last
+                    .split(':')
+                    .next()
+                    .is_some_and(|prop| prop.to_ascii_uppercase().contains("QUOTED-PRINTABLE"));
             if is_qp && last.ends_with('=') {
                 last.pop();
             }
@@ -393,36 +427,26 @@ fn decode_quoted_printable(value: &str) -> String {
 }
 
 /// 组装一张卡片的联系人：无邮箱返回占位空记录（由调用方过滤）。
-fn build_contact(
-    display_name: &str,
-    names: &[String],
-    emails: &[String],
-    notes: &[String],
-    phone: &str,
-    organization: &str,
-    job_title: &str,
-    birthday: &str,
-    groups: &[String],
-) -> UserContact {
+fn build_contact(card: ParsedRawVCard) -> UserContact {
     // FN 优先，其次 N 的「姓 名」拼接。
-    let mut name = display_name.trim().to_string();
+    let mut name = card.display_name.trim().to_string();
     if name.is_empty() {
-        match names.len() {
+        match card.name_parts.len() {
             0 => {}
-            1 => name = names[0].clone(),
-            _ => name = format!("{} {}", names[0], names[1]),
+            1 => name = card.name_parts[0].clone(),
+            _ => name = format!("{} {}", card.name_parts[0], card.name_parts[1]),
         }
     }
     UserContact {
         id: 0,
-        email: emails.first().cloned().unwrap_or_default(),
+        email: card.emails.into_iter().next().unwrap_or_default(),
         display_name: name,
-        notes: notes.join("\n"),
-        phone: phone.to_string(),
-        organization: organization.to_string(),
-        job_title: job_title.to_string(),
-        birthday: birthday.to_string(),
-        groups: groups.to_vec(),
+        notes: card.notes.join("\n"),
+        phone: card.phone,
+        organization: card.organization,
+        job_title: card.job_title,
+        birthday: card.birthday,
+        groups: card.groups,
     }
 }
 
@@ -523,7 +547,7 @@ fn unescape_vcard_value(value: &str) -> String {
     out
 }
 
-fn split_unescaped_vcard(value: &str, sep: char) -> Vec<String> {
+pub(crate) fn split_unescaped_vcard(value: &str, sep: char) -> Vec<String> {
     let mut parts = Vec::new();
     let mut cur = String::new();
     let mut escaped = false;
@@ -704,5 +728,17 @@ mod tests {
         assert_eq!(parsed[0].display_name, "Doe, John; Sr:");
         assert_eq!(parsed[0].notes, "a=1b\nline2\\end");
         assert_eq!(parsed[0].groups, vec!["a,b", "c"]);
+
+        let grouped_and_photo = concat!(
+            "BEGIN:VCARD\r\n",
+            "FN:Bob\r\n",
+            "PHOTO;ENCODING=b;TYPE=JPEG:/9j/4AAQ\r\n",
+            "item1.EMAIL:bob@example.com\r\n",
+            "END:VCARD\r\n"
+        );
+        let parsed2 = parse_vcards(grouped_and_photo);
+        assert_eq!(parsed2.len(), 1);
+        assert_eq!(parsed2[0].display_name, "Bob");
+        assert_eq!(parsed2[0].email, "bob@example.com");
     }
 }

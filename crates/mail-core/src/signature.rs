@@ -11,7 +11,9 @@
 use std::path::Path;
 
 use base64::Engine as _;
+use markup5ever_rcdom::{Handle, NodeData};
 
+use crate::html_sanitize;
 use crate::markup::{self, ComposeFormat};
 
 /// 清洗后保留的标签（对齐原版 ammonia 白名单，外加常见行内/块级标签）。
@@ -160,253 +162,100 @@ pub fn signature_for(format: ComposeFormat, sig: &str, is_html: bool, dashes: bo
 
 /// 纯文本 → 转义后的 HTML，换行变 `<br>`。
 fn escape_text(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\n' => out.push_str("<br>"),
-            _ => out.push(ch),
-        }
-    }
-    out
+    html_sanitize::escape_html_attr(text).replace('\n', "<br>")
 }
 
-fn find_tag_close_gt(html: &str, start: usize) -> Option<usize> {
-    let bytes = html.as_bytes();
-    let mut i = start;
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        let b = bytes[i];
-        match quote {
-            Some(q) if b == q => quote = None,
-            Some(_) => {}
-            None if b == b'"' || b == b'\'' => quote = Some(b),
-            None if b == b'>' => return Some(i),
-            None => {}
-        }
-        i += 1;
-    }
-    None
-}
-
-/// 清洗 HTML；`base` 用来解析相对路径的本地图片。
+/// 基于 HTML5 DOM 清洗 HTML；`base` 用来解析相对路径的本地图片。
 fn sanitize_with_base(html: &str, base: Option<&Path>) -> String {
-    let mut out = String::with_capacity(html.len());
-    let bytes = html.as_bytes();
-    let mut cursor = 0usize;
-    let mut skip: Option<(String, usize)> = None;
-
-    while cursor < html.len() {
-        if bytes[cursor] != b'<' {
-            let next = html[cursor..]
-                .find('<')
-                .map(|rel| cursor + rel)
-                .unwrap_or(html.len());
-            if skip.is_none() {
-                out.push_str(&html[cursor..next]);
-            }
-            cursor = next;
-            continue;
+    fn walk(node: &Handle, base: Option<&Path>, out: &mut String, remaining_depth: usize) {
+        if remaining_depth == 0 {
+            return;
         }
-
-        if html[cursor..].starts_with("<!--") {
-            let end = html[cursor + 4..]
-                .find("-->")
-                .map(|rel| cursor + 4 + rel + 3)
-                .unwrap_or(html.len());
-            cursor = end;
-            continue;
-        }
-
-        let Some(tag_end) = find_tag_close_gt(html, cursor + 1) else {
-            // 未闭合的 `<` 标签直接丢弃，避免截断或泄露属性载荷。
-            break;
-        };
-        let raw = html[cursor + 1..tag_end].trim();
-        cursor = tag_end + 1;
-
-        if raw.is_empty() || raw.starts_with('!') || raw.starts_with('?') {
-            // 注释、DOCTYPE、处理指令：丢掉。
-            continue;
-        }
-        let parsed = parse_tag(raw);
-        let name = parsed.name.as_str();
-
-        if let Some((block, depth)) = skip.as_mut() {
-            let is_raw_text = matches!(block.as_str(), "script" | "style");
-            if parsed.closing && name == block.as_str() {
-                if is_raw_text || *depth <= 1 {
-                    skip = None;
-                } else {
-                    *depth -= 1;
+        match &node.data {
+            NodeData::Document | NodeData::Doctype { .. } => {
+                for child in node.children.borrow().iter() {
+                    walk(child, base, out, remaining_depth - 1);
                 }
-            } else if !is_raw_text
-                && !parsed.closing
-                && name == block.as_str()
-                && !parsed.self_closing
-            {
-                *depth += 1;
             }
-            continue;
-        }
-        if !parsed.closing && DROP_WITH_CONTENT.contains(&name) {
-            if name == "embed" || (matches!(name, "svg" | "math") && parsed.self_closing) {
-                continue;
+            NodeData::Text { contents } => {
+                out.push_str(&html_sanitize::escape_html_text(&contents.borrow()));
             }
-            skip = Some((name.to_string(), 1));
-            continue;
-        }
-        if !ALLOWED_TAGS.contains(&name) {
-            // 不认识的标签只丢标签本身，内容留着。
-            continue;
-        }
-        if parsed.closing {
-            out.push_str("</");
-            out.push_str(name);
-            out.push('>');
-            continue;
-        }
-        out.push('<');
-        out.push_str(name);
-        for (key, value) in &parsed.attrs {
-            let key = key.to_ascii_lowercase();
-            if key.starts_with("on") || key == "style" {
-                continue;
+            NodeData::Comment { .. } | NodeData::ProcessingInstruction { .. } => {}
+            NodeData::Element { name, attrs, .. } => {
+                let tag = name.local.as_ref().to_ascii_lowercase();
+                if DROP_WITH_CONTENT.contains(&tag.as_str()) {
+                    return;
+                }
+                if !ALLOWED_TAGS.contains(&tag.as_str()) {
+                    // 不认识的标签只丢标签本身，内容留着。
+                    for child in node.children.borrow().iter() {
+                        walk(child, base, out, remaining_depth - 1);
+                    }
+                    return;
+                }
+                out.push('<');
+                out.push_str(&tag);
+                for attr in attrs.borrow().iter() {
+                    let key = html_sanitize::attr_name_str(attr).to_ascii_lowercase();
+                    if key.starts_with("on") || key == "style" {
+                        continue;
+                    }
+                    let allowed = GENERIC_ATTRS.contains(&key.as_str())
+                        || (tag == "a" && A_ATTRS.contains(&key.as_str()))
+                        || (tag == "img" && IMG_ATTRS.contains(&key.as_str()));
+                    if !allowed {
+                        continue;
+                    }
+                    let raw_val = attr.value.as_ref();
+                    let value = if key == "src" {
+                        let Some(value) = local_image_data_uri(raw_val, base).or_else(|| {
+                            raw_val
+                                .trim()
+                                .to_ascii_lowercase()
+                                .starts_with("data:image/")
+                                .then(|| raw_val.to_string())
+                        }) else {
+                            continue;
+                        };
+                        value
+                    } else {
+                        raw_val.to_string()
+                    };
+                    if (key == "href" || key == "src")
+                        && !html_sanitize::is_safe_signature_url(&value)
+                    {
+                        continue;
+                    }
+                    out.push(' ');
+                    out.push_str(&key);
+                    out.push_str("=\"");
+                    out.push_str(&html_sanitize::escape_html_attr(&value));
+                    out.push('"');
+                }
+                out.push('>');
+                if !html_sanitize::is_void_html_tag(&tag) {
+                    for child in node.children.borrow().iter() {
+                        walk(child, base, out, remaining_depth - 1);
+                    }
+                    out.push_str("</");
+                    out.push_str(&tag);
+                    out.push('>');
+                }
             }
-            let allowed = GENERIC_ATTRS.contains(&key.as_str())
-                || (name == "a" && A_ATTRS.contains(&key.as_str()))
-                || (name == "img" && IMG_ATTRS.contains(&key.as_str()));
-            if !allowed {
-                continue;
-            }
-            let value = if key == "src" {
-                let Some(value) = local_image_data_uri(value, base).or_else(|| {
-                    value
-                        .trim()
-                        .to_ascii_lowercase()
-                        .starts_with("data:image/")
-                        .then(|| value.clone())
-                }) else {
-                    continue;
-                };
-                value
-            } else {
-                value.clone()
-            };
-            if (key == "href" || key == "src") && !value_allowed(&key, &value) {
-                continue;
-            }
-            out.push(' ');
-            out.push_str(&key);
-            out.push_str("=\"");
-            push_attr_value(&mut out, &value);
-            out.push('"');
         }
-        out.push('>');
+    }
+
+    let mut out = String::with_capacity(html.len());
+    if html_sanitize::contains_document_shell(html) {
+        let dom = html_sanitize::parse_html_document(html);
+        walk(&dom.document, base, &mut out, html_sanitize::MAX_DOM_DEPTH);
+    } else {
+        let dom = html_sanitize::parse_html_fragment(html);
+        for child in html_sanitize::fragment_root_children(&dom) {
+            walk(&child, base, &mut out, html_sanitize::MAX_DOM_DEPTH);
+        }
     }
     out.trim().to_string()
-}
-
-/// 属性值是否可以留着：URL 类属性的协议白名单。
-fn value_allowed(key: &str, value: &str) -> bool {
-    match key {
-        "href" | "src" => url_is_safe(value),
-        _ => true,
-    }
-}
-
-fn decode_html_entities(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    let mut rest = value;
-    while let Some(amp) = rest.find('&') {
-        out.push_str(&rest[..amp]);
-        rest = &rest[amp + 1..];
-        if let Some(after_hash) = rest.strip_prefix('#') {
-            let (hex, digits_src) = match after_hash.strip_prefix(['x', 'X']) {
-                Some(h) => (true, h),
-                None => (false, after_hash),
-            };
-            let len = digits_src
-                .bytes()
-                .take_while(|b| {
-                    if hex {
-                        b.is_ascii_hexdigit()
-                    } else {
-                        b.is_ascii_digit()
-                    }
-                })
-                .count();
-            if len > 0 {
-                let code = u32::from_str_radix(&digits_src[..len], if hex { 16 } else { 10 }).ok();
-                if let Some(ch) = code.and_then(|n| (n != 0).then(|| char::from_u32(n)).flatten()) {
-                    out.push(ch);
-                }
-                rest = digits_src[len..]
-                    .strip_prefix(';')
-                    .unwrap_or(&digits_src[len..]);
-                continue;
-            }
-        } else if let Some(semi) = rest.find(';').filter(|&i| i <= 10) {
-            let name = &rest[..semi];
-            let decoded = match name.to_ascii_lowercase().as_str() {
-                "colon" => Some(':'),
-                "tab" => Some('\t'),
-                "newline" => Some('\n'),
-                "amp" => Some('&'),
-                "lt" => Some('<'),
-                "gt" => Some('>'),
-                "quot" => Some('"'),
-                "apos" => Some('\''),
-                _ => None,
-            };
-            if let Some(ch) = decoded {
-                out.push(ch);
-                rest = &rest[semi + 1..];
-                continue;
-            }
-        }
-        out.push('&');
-    }
-    out.push_str(rest);
-    out
-}
-
-/// 仅允许显式安全协议（`http:`/`https:`/`mailto:`/`tel:`/`cid:`）与安全位图 `data:` URI；
-/// 拒绝协议相对 `//evil.com` 与无协议相对路径。
-fn url_is_safe(value: &str) -> bool {
-    let decoded = decode_html_entities(value);
-    let compact: String = decoded
-        .chars()
-        .filter(|c| !c.is_whitespace() && !c.is_control())
-        .collect();
-    let lower = compact.to_ascii_lowercase();
-    if lower.is_empty() || lower.starts_with("//") || lower.starts_with("\\\\") {
-        return false;
-    }
-    let Some(colon) = lower.find(':') else {
-        return false;
-    };
-    let scheme = &lower[..colon];
-    if scheme.is_empty() || scheme.contains('/') || scheme.contains('?') || scheme.contains('#') {
-        return false;
-    }
-    match scheme {
-        "http" | "https" | "mailto" | "tel" | "cid" => true,
-        "data" => {
-            let rest = &lower[colon + 1..];
-            ["png", "jpeg", "jpg", "gif", "webp", "bmp", "avif"]
-                .iter()
-                .any(|ext| {
-                    rest.strip_prefix("image/")
-                        .and_then(|after| after.strip_prefix(ext))
-                        .is_some_and(|after| after.starts_with(';') || after.starts_with(','))
-                })
-        }
-        _ => false,
-    }
 }
 
 fn is_unc_path(path: &Path) -> bool {
@@ -500,90 +349,6 @@ fn has_url_scheme(value: &str) -> bool {
         }
     }
     true
-}
-
-/// 把属性值写进输出：只断开引号与尖括号，已存在的实体保持原样。
-fn push_attr_value(out: &mut String, value: &str) {
-    for ch in value.chars() {
-        match ch {
-            '"' => out.push_str("&quot;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            _ => out.push(ch),
-        }
-    }
-}
-
-struct ParsedTag {
-    closing: bool,
-    self_closing: bool,
-    name: String,
-    attrs: Vec<(String, String)>,
-}
-
-/// 把 `<...>` 内部拆成标签名与属性；解析不了的片段按原样丢弃。
-fn parse_tag(raw: &str) -> ParsedTag {
-    let mut rest = raw.trim();
-    let closing = rest.starts_with('/');
-    let self_closing = !closing && rest.ends_with('/');
-    if closing {
-        rest = rest[1..].trim_start();
-    }
-    let name: String = rest
-        .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .collect();
-    let mut attrs = Vec::new();
-    let chars: Vec<char> = rest[name.len()..].chars().collect();
-    let mut i = 0usize;
-    while i < chars.len() {
-        while i < chars.len() && (chars[i].is_whitespace() || chars[i] == '/') {
-            i += 1;
-        }
-        if i >= chars.len() {
-            break;
-        }
-        let start = i;
-        while i < chars.len() && !chars[i].is_whitespace() && chars[i] != '=' && chars[i] != '/' {
-            i += 1;
-        }
-        let key: String = chars[start..i].iter().collect();
-        while i < chars.len() && chars[i].is_whitespace() {
-            i += 1;
-        }
-        let mut value = String::new();
-        if i < chars.len() && chars[i] == '=' {
-            i += 1;
-            while i < chars.len() && chars[i].is_whitespace() {
-                i += 1;
-            }
-            if i < chars.len() && (chars[i] == '"' || chars[i] == '\'') {
-                let quote = chars[i];
-                i += 1;
-                while i < chars.len() && chars[i] != quote {
-                    value.push(chars[i]);
-                    i += 1;
-                }
-                if i < chars.len() {
-                    i += 1;
-                }
-            } else {
-                while i < chars.len() && !chars[i].is_whitespace() && chars[i] != '/' {
-                    value.push(chars[i]);
-                    i += 1;
-                }
-            }
-        }
-        if !key.is_empty() {
-            attrs.push((key, value));
-        }
-    }
-    ParsedTag {
-        closing,
-        self_closing,
-        name: name.to_ascii_lowercase(),
-        attrs,
-    }
 }
 
 #[cfg(test)]

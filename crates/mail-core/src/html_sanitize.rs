@@ -1,914 +1,281 @@
-//! HTML/CSS display sanitization, tracking-parameter stripping, and readable-text extraction.
+//! HTML5 DOM parsing, HTML/CSS display sanitization, tracking-parameter stripping,
+//! and shared URI/CSS/entity security primitives for `mail-core`.
 
-/// Convert HTML-only messages into readable plain text while stripping scripts/styles.
-pub fn html_to_readable_text(html: &str) -> String {
-    let mut out = String::with_capacity(html.len() / 2);
-    let mut in_tag = false;
-    let mut skip_block = false;
-    let mut tag_buf = String::new();
+use std::fmt::Write as _;
 
-    for ch in html.chars() {
-        if ch == '<' {
-            in_tag = true;
-            tag_buf.clear();
-            continue;
-        }
-        if ch == '>' && in_tag {
-            in_tag = false;
-            let lower = tag_buf.trim().to_ascii_lowercase();
-            // Skip HTML comments (`<!-- ... -->`).
-            if lower.starts_with("!--") {
-                continue;
-            }
-            if lower.starts_with("script")
-                || lower.starts_with("style")
-                || lower.starts_with("head") && !lower.starts_with("header")
-            {
-                skip_block = true;
-            } else if lower.starts_with("/script")
-                || lower.starts_with("/style")
-                || lower.starts_with("/head") && !lower.starts_with("/header")
-            {
-                skip_block = false;
-            } else if is_block_break_tag(&lower) && !out.is_empty() && !out.ends_with('\n') {
-                out.push('\n');
-            }
-            continue;
-        }
-        if in_tag {
-            tag_buf.push(ch);
-            continue;
-        }
-        if !skip_block {
-            out.push(ch);
-        }
+use html5ever::interface::QualName;
+use html5ever::tree_builder::TreeBuilderOpts;
+use html5ever::{parse_document, parse_fragment, tendril::TendrilSink, Attribute, ParseOpts};
+use markup5ever_rcdom::{Handle, NodeData, RcDom};
+
+pub(crate) const MAX_DOM_DEPTH: usize = 256;
+pub(crate) const HTML_NS: &str = "http://www.w3.org/1999/xhtml";
+const SVG_NS: &str = "http://www.w3.org/2000/svg";
+const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
+
+fn html5_parse_opts() -> ParseOpts {
+    ParseOpts {
+        tree_builder: TreeBuilderOpts {
+            scripting_enabled: false,
+            ..Default::default()
+        },
+        ..Default::default()
     }
-
-    let decoded = out
-        .replace("&nbsp;", " ")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'");
-
-    // Trim trailing spaces per line and collapse 3+ consecutive blank lines into 2.
-    let mut normalized = String::with_capacity(decoded.len());
-    let mut empty_run = 0usize;
-    for line in decoded.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            empty_run += 1;
-            if empty_run <= 1 && !normalized.is_empty() {
-                normalized.push('\n');
-            }
-        } else {
-            if !normalized.is_empty() {
-                normalized.push('\n');
-            }
-            normalized.push_str(trimmed);
-            empty_run = 0;
-        }
-    }
-    normalized
 }
 
-fn is_block_break_tag(lower: &str) -> bool {
-    let name = lower
-        .split(|c: char| c.is_whitespace() || c == '/')
-        .find(|s| !s.is_empty())
-        .unwrap_or("");
-    let is_closing = lower.starts_with('/');
-    matches!(
-        (is_closing, name),
-        (_, "br" | "hr")
-            | (
-                true,
-                "p" | "div"
-                    | "li"
-                    | "tr"
-                    | "table"
-                    | "blockquote"
-                    | "section"
-                    | "article"
-                    | "h1"
-                    | "h2"
-                    | "h3"
-                    | "h4"
-                    | "h5"
-                    | "h6"
-            )
-            | (
-                false,
-                "p" | "div" | "tr" | "li" | "blockquote" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
-            )
+pub(crate) fn parse_html_document(html: &str) -> RcDom {
+    parse_document(RcDom::default(), html5_parse_opts()).one(html)
+}
+
+pub(crate) fn parse_html_fragment(html: &str) -> RcDom {
+    parse_fragment(
+        RcDom::default(),
+        html5_parse_opts(),
+        QualName::new(
+            None,
+            html5ever::Namespace::from(HTML_NS),
+            html5ever::LocalName::from("body"),
+        ),
+        Vec::new(),
     )
+    .one(html)
 }
 
-/// Strip redirectors (up to 4 layers) and common tracking query parameters from
-/// `http(s)://` URLs while preserving legitimate parameters and URL fragments.
-pub fn strip_tracking_params(raw_url: &str) -> String {
-    crate::link_clean::clean_link(raw_url)
-}
-
-fn clean_anchor_tag_href(raw_tag: &str) -> String {
-    let lower = raw_tag.to_ascii_lowercase();
-    let Some(href_pos) = lower.find("href") else {
-        return raw_tag.to_string();
-    };
-    let after_href = &raw_tag[href_pos + 4..];
-    let eq_offset = match after_href.find('=') {
-        Some(idx) if after_href[..idx].trim().is_empty() => idx,
-        _ => return raw_tag.to_string(),
-    };
-    let rest = &after_href[eq_offset + 1..];
-    let ws_len = rest.len() - rest.trim_start().len();
-    let val_start_slice = &rest[ws_len..];
-    let (quote, inner_start_in_rest, inner_end_in_rest) =
-        if let Some(stripped) = val_start_slice.strip_prefix('"') {
-            let Some(end_q) = stripped.find('"') else {
-                return raw_tag.to_string();
-            };
-            (Some('"'), ws_len + 1, ws_len + 1 + end_q)
-        } else if let Some(stripped) = val_start_slice.strip_prefix('\'') {
-            let Some(end_q) = stripped.find('\'') else {
-                return raw_tag.to_string();
-            };
-            (Some('\''), ws_len + 1, ws_len + 1 + end_q)
-        } else {
-            let end_u = val_start_slice
-                .find(|c: char| c.is_whitespace() || c == '>')
-                .unwrap_or(val_start_slice.len());
-            (None, ws_len, ws_len + end_u)
-        };
-    let abs_start = href_pos + 4 + eq_offset + 1 + inner_start_in_rest;
-    let abs_end = href_pos + 4 + eq_offset + 1 + inner_end_in_rest;
-    let _ = quote;
-    let orig_url = &raw_tag[abs_start..abs_end];
-    let cleaned = strip_tracking_params(orig_url);
-    if cleaned == orig_url {
-        return raw_tag.to_string();
+pub(crate) fn fragment_root_children(dom: &RcDom) -> Vec<Handle> {
+    let doc_children = dom.document.children.borrow();
+    if let Some(first) = doc_children.first() {
+        if matches!(&first.data, NodeData::Element { name, .. } if name.local.as_ref().eq_ignore_ascii_case("html"))
+        {
+            return first.children.borrow().clone();
+        }
     }
-    let mut out = String::with_capacity(raw_tag.len());
-    out.push_str(&raw_tag[..abs_start]);
-    out.push_str(&cleaned);
-    out.push_str(&raw_tag[abs_end..]);
+    doc_children.clone()
+}
+
+pub(crate) fn contains_document_shell(html: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let Some(rel) = lower[i..].find('<') else {
+            break;
+        };
+        let pos = i + rel;
+        let rest = &lower[pos..];
+        if let Some(after_comment) = rest.strip_prefix("<!--") {
+            let Some(end_rel) = after_comment.find("-->") else {
+                break;
+            };
+            i = pos + 4 + end_rel + 3;
+            continue;
+        }
+        for pat in ["<!doctype", "<html", "<head", "<body"] {
+            if let Some(after) = rest.strip_prefix(pat) {
+                if after
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c == '>' || c.is_ascii_whitespace() || c == '/')
+                {
+                    return true;
+                }
+            }
+        }
+        i = pos + 1;
+    }
+    false
+}
+
+pub(crate) fn escape_html_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
     out
 }
 
-fn extract_style_attr(inner: &str) -> Option<&str> {
-    let lower = inner.to_ascii_lowercase();
-    let mut search_from = 0usize;
-    while let Some(rel) = lower[search_from..].find("style") {
-        let pos = search_from + rel;
-        let before_ok = pos == 0 || inner.as_bytes()[pos - 1].is_ascii_whitespace();
-        let after = pos + 5;
-        if before_ok {
-            let rest = &inner[after..];
-            let trimmed = rest.trim_start();
-            if let Some(after_eq) = trimmed.strip_prefix('=') {
-                let after_eq = after_eq.trim_start();
-                if let Some(q) = after_eq.bytes().next().filter(|&b| b == b'"' || b == b'\'') {
-                    let content = &after_eq[1..];
-                    if let Some(end) = content.find(q as char) {
-                        return Some(&content[..end]);
-                    }
-                }
-            }
-        }
-        search_from = after;
-    }
-    None
-}
-
-fn style_prop<'a>(style: &'a str, prop: &str) -> Option<&'a str> {
-    for decl in style.split(';') {
-        let Some((name, val)) = decl.split_once(':') else {
-            continue;
-        };
-        if name.trim().eq_ignore_ascii_case(prop) {
-            return Some(val.trim());
+pub(crate) fn escape_html_attr(val: &str) -> String {
+    let mut out = String::with_capacity(val.len());
+    for ch in val.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
         }
     }
-    None
+    out
 }
 
-fn is_void_html_tag(tag: &str) -> bool {
+pub(crate) fn is_void_html_tag(tag_lower: &str) -> bool {
     matches!(
-        tag,
-        "br" | "img" | "hr" | "meta" | "link" | "input" | "wbr" | "col" | "area" | "base"
+        tag_lower,
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
     )
 }
 
-fn has_hidden_attribute(inner: &str) -> bool {
-    let bytes = inner.as_bytes();
-    let mut i = 0usize;
-    // Skip tag name.
-    while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-        i += 1;
+pub(crate) fn attr_name_str(attr: &Attribute) -> String {
+    if attr.name.ns.as_ref() == XLINK_NS {
+        format!("xlink:{}", attr.name.local.as_ref())
+    } else if let Some(prefix) = attr.name.prefix.as_ref() {
+        format!("{}:{}", prefix.as_ref(), attr.name.local.as_ref())
+    } else {
+        attr.name.local.as_ref().to_string()
     }
-    while i < bytes.len() {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() || bytes[i] == b'/' {
-            break;
-        }
-        let name_start = i;
-        while i < bytes.len()
-            && !bytes[i].is_ascii_whitespace()
-            && bytes[i] != b'='
-            && bytes[i] != b'/'
-        {
-            i += 1;
-        }
-        let name = &inner[name_start..i];
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        let has_eq = i < bytes.len() && bytes[i] == b'=';
-        if has_eq {
-            i += 1;
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
-                let quote = bytes[i];
-                i += 1;
-                while i < bytes.len() && bytes[i] != quote {
-                    i += 1;
-                }
-                if i < bytes.len() {
-                    i += 1;
-                }
-            } else {
-                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-                    i += 1;
-                }
-            }
-        }
-        if name.eq_ignore_ascii_case("hidden") {
-            return true;
-        }
-    }
-    false
 }
 
-fn css_zero_value(val: &str) -> bool {
-    let v = val.trim().trim_end_matches("!important").trim();
-    matches!(
-        v.to_ascii_lowercase().as_str(),
-        "0" | "0px" | "0em" | "0rem" | "0pt" | "0%"
-    )
-}
-
-fn is_hidden_html_element(inner: &str) -> bool {
-    if has_hidden_attribute(inner) {
-        return true;
-    }
-    let Some(style) = extract_style_attr(inner) else {
-        return false;
-    };
-    if let Some(display) = style_prop(style, "display") {
-        let v = display.trim().trim_end_matches("!important").trim();
-        if v.eq_ignore_ascii_case("none") {
-            return true;
-        }
-    }
-    if let Some(vis) = style_prop(style, "visibility") {
-        let v = vis.trim().trim_end_matches("!important").trim();
-        if v.eq_ignore_ascii_case("hidden") {
-            return true;
-        }
-    }
-    if style_prop(style, "font-size").is_some_and(css_zero_value)
-        && (style_prop(style, "max-height").is_some_and(css_zero_value)
-            || style_prop(style, "opacity").is_some_and(css_zero_value))
-    {
-        return true;
-    }
-    false
-}
-
-/// Sanitize HTML email bodies for safe native display:
-/// strips `<script>`, `<style>`, `<head>`, `<iframe>`, `<object>`, HTML comments,
-/// and elements hidden via `hidden` / `display: none` / `visibility: hidden`,
-/// optionally removes `<img>` elements referencing remote `http(s)://` URLs,
-/// and optionally strips tracking parameters from `<a href="...">` links.
-/// Returns `(sanitized_html, blocked_remote_image_count)`.
-pub fn sanitize_html_for_display_with_options(
-    html: &str,
-    block_remote_images: bool,
-    clean_links: bool,
-) -> (String, usize) {
-    let mut out = String::with_capacity(html.len());
-    let mut in_tag = false;
-    let mut skip_block: Option<&'static str> = None;
-    let mut hidden_stack: Vec<String> = Vec::new();
-    let mut tag_buf = String::new();
-    let mut blocked_images = 0usize;
-
-    for ch in html.chars() {
-        if ch == '<' {
-            in_tag = true;
-            tag_buf.clear();
-            continue;
-        }
-        if ch == '>' && in_tag {
-            in_tag = false;
-            let trimmed = tag_buf.trim();
-            let is_closing = trimmed.starts_with('/');
-            let after_slash = if is_closing {
-                trimmed[1..].trim_start()
-            } else {
-                trimmed
-            };
-            let name_end = after_slash
-                .find(|c: char| c.is_ascii_whitespace() || c == '/')
-                .unwrap_or(after_slash.len());
-            let tag_name_owned = after_slash[..name_end].to_ascii_lowercase();
-            let tag_name = tag_name_owned.as_str();
-            let attrs = if is_closing {
-                ""
-            } else {
-                &after_slash[name_end..]
-            };
-            let self_closing = trimmed.ends_with('/') || is_void_html_tag(tag_name);
-
-            if trimmed.starts_with("!--") {
-                continue;
-            }
-            if let Some(active) = skip_block {
-                if is_closing && tag_name == active {
-                    skip_block = None;
-                }
-                continue;
-            }
-            if !hidden_stack.is_empty() {
-                if is_closing {
-                    if let Some(pos) = hidden_stack.iter().rposition(|t| t == tag_name) {
-                        hidden_stack.truncate(pos);
-                        continue;
-                    }
-                    if matches!(
-                        tag_name,
-                        "body"
-                            | "html"
-                            | "table"
-                            | "thead"
-                            | "tbody"
-                            | "tfoot"
-                            | "tr"
-                            | "td"
-                            | "th"
-                    ) {
-                        hidden_stack.clear();
-                        // Container closed before malformed hidden tag; fall through to emit `</tag>`.
-                    } else {
-                        continue;
-                    }
-                } else {
-                    let auto_closed = match hidden_stack.last().map(String::as_str) {
-                        Some("p") => matches!(
-                            tag_name,
-                            "p" | "div"
-                                | "table"
-                                | "h1"
-                                | "h2"
-                                | "h3"
-                                | "h4"
-                                | "h5"
-                                | "h6"
-                                | "ul"
-                                | "ol"
-                                | "blockquote"
-                                | "hr"
-                                | "pre"
-                                | "section"
-                                | "article"
-                                | "header"
-                                | "footer"
-                        ),
-                        Some("td" | "th") => matches!(tag_name, "td" | "th" | "tr"),
-                        Some("tr") => tag_name == "tr",
-                        _ => false,
-                    };
-                    if auto_closed {
-                        hidden_stack.pop();
-                        if !hidden_stack.is_empty() {
-                            if !self_closing && !tag_name.is_empty() {
-                                hidden_stack.push(tag_name.to_string());
-                            }
-                            continue;
-                        }
-                        // Unclosed hidden tag was terminated by sibling/block boundary; fall through.
-                    } else {
-                        if !self_closing && !tag_name.is_empty() {
-                            hidden_stack.push(tag_name.to_string());
-                        }
-                        continue;
-                    }
-                }
-            }
-            if !is_closing && matches!(tag_name, "script" | "style" | "head" | "iframe" | "object")
-            {
-                skip_block = Some(match tag_name {
-                    "script" => "script",
-                    "style" => "style",
-                    "head" => "head",
-                    "iframe" => "iframe",
-                    _ => "object",
-                });
-                continue;
-            }
-            if !is_closing && !tag_name.is_empty() && is_hidden_html_element(trimmed) {
-                if !self_closing {
-                    hidden_stack.push(tag_name.to_string());
-                }
-                continue;
-            }
-            if tag_name == "link" {
-                if !is_closing && block_remote_images && link_attrs_have_remote_url(attrs) {
-                    blocked_images += 1;
-                }
-                continue;
-            }
-            if !is_closing && block_remote_images {
-                if tag_name == "img" && img_attrs_have_remote_url(attrs) {
-                    blocked_images += 1;
-                    continue;
-                }
-                if tag_name == "source" && source_attrs_have_remote_url(attrs) {
-                    blocked_images += 1;
-                    continue;
-                }
-                if tag_name == "input" && input_image_attrs_have_remote_url(attrs) {
-                    blocked_images += 1;
-                    continue;
-                }
-                if matches!(tag_name, "image" | "feimage") && svg_image_attrs_have_remote_url(attrs)
-                {
-                    blocked_images += 1;
-                    continue;
-                }
-            }
-            out.push('<');
-            if clean_links && !is_closing && tag_name == "a" {
-                out.push_str(&clean_anchor_tag_href(trimmed));
-            } else {
-                out.push_str(trimmed);
-            }
-            out.push('>');
-            continue;
-        }
-        if in_tag {
-            tag_buf.push(ch);
-            continue;
-        }
-        if skip_block.is_none() && hidden_stack.is_empty() {
-            out.push(ch);
-        }
-    }
-
-    (normalize_layout_tables_for_display(&out), blocked_images)
-}
-
-/// Unwrap email layout `<table>` wrappers into `<div>` blocks so GPUI's
-/// `TextViewState::html` preserves line breaks across nested blocks, while
-/// keeping multi-column leaf data tables intact (turning inner `<p>`/`<div>`
-/// into `<br>` inside their cells).
-fn normalize_layout_tables_for_display(html: &str) -> String {
-    #[derive(Clone, Copy)]
-    enum TokenKind<'a> {
-        Text(&'a str),
-        Tag {
-            raw: &'a str,
-            name_end: usize,
-            is_closing: bool,
-        },
-    }
-
-    let mut tokens: Vec<TokenKind<'_>> = Vec::new();
-    let mut pos = 0usize;
-    let bytes = html.as_bytes();
-    while pos < bytes.len() {
-        let Some(rel_lt) = html[pos..].find('<') else {
-            tokens.push(TokenKind::Text(&html[pos..]));
-            break;
-        };
-        let lt = pos + rel_lt;
-        if lt > pos {
-            tokens.push(TokenKind::Text(&html[pos..lt]));
-        }
-        let Some(rel_gt) = html[lt + 1..].find('>') else {
-            tokens.push(TokenKind::Text(&html[lt..]));
-            break;
-        };
-        let gt = lt + 1 + rel_gt;
-        let inner = html[lt + 1..gt].trim();
-        let is_closing = inner.starts_with('/');
-        let name_slice = inner.trim_start_matches('/');
-        let name_end = name_slice
-            .find(|c: char| c.is_whitespace() || c == '/')
-            .unwrap_or(name_slice.len());
-        tokens.push(TokenKind::Tag {
-            raw: &html[lt..=gt],
-            name_end,
-            is_closing,
-        });
-        pos = gt + 1;
-    }
-
-    struct TableMeta {
-        open_idx: usize,
-        is_presentation: bool,
-        has_nested_table: bool,
-        cur_row_cols: usize,
-        max_cols: usize,
-    }
-
-    let mut is_layout_table = vec![false; tokens.len()];
-    let mut table_of_token: Vec<Option<usize>> = vec![None; tokens.len()];
-    let mut stack: Vec<TableMeta> = Vec::new();
-
-    for (idx, tok) in tokens.iter().enumerate() {
-        let TokenKind::Tag {
-            raw,
-            name_end,
-            is_closing,
-        } = *tok
-        else {
-            continue;
-        };
-        let inner = raw[1..raw.len() - 1].trim();
-        let name_slice = inner.trim_start_matches('/');
-        let tag = name_slice[..name_end].to_ascii_lowercase();
-
-        if !is_closing && tag == "table" {
-            if let Some(parent) = stack.last_mut() {
-                parent.has_nested_table = true;
-            }
-            let lower = inner.to_ascii_lowercase();
-            let is_presentation = lower.contains("role=\"presentation\"")
-                || lower.contains("role='presentation'")
-                || lower.contains("role=presentation")
-                || lower.contains("role=\"none\"")
-                || lower.contains("role='none'");
-            table_of_token[idx] = Some(idx);
-            stack.push(TableMeta {
-                open_idx: idx,
-                is_presentation,
-                has_nested_table: false,
-                cur_row_cols: 0,
-                max_cols: 0,
-            });
-        } else if is_closing && tag == "table" {
-            if let Some(meta) = stack.pop() {
-                let max_cols = meta.max_cols.max(meta.cur_row_cols);
-                let layout = meta.is_presentation || meta.has_nested_table || max_cols <= 1;
-                is_layout_table[meta.open_idx] = layout;
-                is_layout_table[idx] = layout;
-                table_of_token[idx] = Some(meta.open_idx);
-            }
-        } else if let Some(top) = stack.last_mut() {
-            table_of_token[idx] = Some(top.open_idx);
-            if !is_closing && tag == "tr" {
-                top.max_cols = top.max_cols.max(top.cur_row_cols);
-                top.cur_row_cols = 0;
-            } else if is_closing && tag == "tr" {
-                top.max_cols = top.max_cols.max(top.cur_row_cols);
-                top.cur_row_cols = 0;
-            } else if !is_closing && (tag == "td" || tag == "th") {
-                top.cur_row_cols += 1;
-            }
-        }
-    }
-    // Unclosed tables default to layout unwrapping.
-    for meta in stack {
-        is_layout_table[meta.open_idx] = true;
-    }
-
-    fn has_bold_font_weight(style: &str) -> bool {
-        let Some(val) = style_prop(style, "font-weight") else {
-            return false;
-        };
-        let v = val.trim().trim_end_matches("!important").trim();
-        if v.eq_ignore_ascii_case("bold") || v.eq_ignore_ascii_case("bolder") {
-            return true;
-        }
-        v.parse::<u32>().is_ok_and(|n| n >= 600)
-    }
-
-    fn large_font_heading(style: &str) -> Option<&'static str> {
-        let val = style_prop(style, "font-size")?;
-        let v = val.trim().trim_end_matches("!important").trim();
-        let lower = v.to_ascii_lowercase();
-        let px = if let Some(num) = lower.strip_suffix("px") {
-            num.trim().parse::<f32>().ok()?
-        } else if let Some(num) = lower.strip_suffix("pt") {
-            num.trim().parse::<f32>().ok()? * 1.333
-        } else {
-            return None;
-        };
-        if px >= 20.0 {
-            Some("h3")
-        } else if px >= 17.0 {
-            Some("h4")
+pub(crate) fn find_attr<'a>(attrs: &'a [Attribute], name_lower: &str) -> Option<&'a str> {
+    attrs.iter().find_map(|attr| {
+        if attr_name_str(attr).eq_ignore_ascii_case(name_lower) {
+            Some(attr.value.as_ref())
         } else {
             None
         }
-    }
+    })
+}
 
-    struct OpenTagState {
-        orig_tag: String,
-        heading: Option<&'static str>,
-        bold: bool,
-    }
-
-    let mut out = String::with_capacity(html.len());
-    let mut in_data_cell = false;
-    let mut data_cell_has_content = false;
-    let mut open_tags: Vec<OpenTagState> = Vec::new();
-
-    for (idx, tok) in tokens.iter().enumerate() {
-        match *tok {
-            TokenKind::Text(t) => {
-                if in_data_cell && !t.trim().is_empty() {
-                    data_cell_has_content = true;
-                }
-                out.push_str(t);
-            }
-            TokenKind::Tag {
-                raw,
-                name_end,
-                is_closing,
-            } => {
-                let inner = raw[1..raw.len() - 1].trim();
-                let name_slice = inner.trim_start_matches('/');
-                let tag = name_slice[..name_end].to_ascii_lowercase();
-                let self_closing = inner.ends_with('/') || is_void_html_tag(&tag);
-
-                if tag == "center" {
-                    out.push_str(if is_closing { "</div>" } else { "<div>" });
-                    continue;
-                }
-
-                if let Some(open_idx) = table_of_token[idx] {
-                    if is_layout_table[open_idx] {
-                        match tag.as_str() {
-                            "table" | "tr" | "td" | "th" => {
-                                if is_closing {
-                                    if let Some(pos) =
-                                        open_tags.iter().rposition(|s| s.orig_tag == tag)
-                                    {
-                                        let state = open_tags.remove(pos);
-                                        if state.bold {
-                                            out.push_str("</b>");
-                                        }
-                                    }
-                                    out.push_str("</div>");
-                                } else {
-                                    let bold =
-                                        extract_style_attr(inner).is_some_and(has_bold_font_weight);
-                                    out.push_str("<div>");
-                                    if !self_closing {
-                                        if bold {
-                                            out.push_str("<b>");
-                                        }
-                                        open_tags.push(OpenTagState {
-                                            orig_tag: tag,
-                                            heading: None,
-                                            bold,
-                                        });
-                                    }
-                                }
-                                continue;
-                            }
-                            "thead" | "tbody" | "tfoot" => continue,
-                            _ => {}
-                        }
-                    } else {
-                        // Data table: keep <table>/<tr>/<td>/<th>, but turn block
-                        // wrappers inside cells into <br> so cell lines don't merge.
-                        match tag.as_str() {
-                            "td" | "th" => {
-                                in_data_cell = !is_closing;
-                                data_cell_has_content = false;
-                            }
-                            "div" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
-                                if in_data_cell =>
-                            {
-                                if is_closing {
-                                    if let Some(pos) =
-                                        open_tags.iter().rposition(|s| s.orig_tag == tag)
-                                    {
-                                        let state = open_tags.remove(pos);
-                                        if state.bold {
-                                            out.push_str("</b>");
-                                        }
-                                    }
-                                    if data_cell_has_content {
-                                        out.push_str("<br>");
-                                        data_cell_has_content = false;
-                                    }
-                                } else if !self_closing {
-                                    let bold = tag.starts_with('h')
-                                        || extract_style_attr(inner)
-                                            .is_some_and(has_bold_font_weight);
-                                    if bold {
-                                        out.push_str("<b>");
-                                    }
-                                    open_tags.push(OpenTagState {
-                                        orig_tag: tag,
-                                        heading: None,
-                                        bold,
-                                    });
-                                }
-                                continue;
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-
-                if is_closing {
-                    if let Some(pos) = open_tags.iter().rposition(|s| s.orig_tag == tag) {
-                        let state = open_tags.remove(pos);
-                        if state.bold {
-                            out.push_str("</b>");
-                        }
-                        if let Some(h) = state.heading {
-                            out.push_str(&format!("</{h}>"));
-                            continue;
-                        }
-                    }
-                    out.push_str(raw);
-                } else {
-                    let style = extract_style_attr(inner);
-                    let heading = if !in_data_cell && matches!(tag.as_str(), "div" | "p") {
-                        style.and_then(large_font_heading)
-                    } else {
-                        None
-                    };
-                    let already_bold = matches!(
-                        tag.as_str(),
-                        "b" | "strong" | "th" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
-                    );
-                    let bold = heading.is_none()
-                        && !already_bold
-                        && style.is_some_and(has_bold_font_weight);
-
-                    if let Some(h) = heading {
-                        out.push_str(&format!("<{h}>"));
-                    } else {
-                        out.push_str(raw);
-                    }
-                    if !self_closing {
-                        if bold {
-                            out.push_str("<b>");
-                        }
-                        open_tags.push(OpenTagState {
-                            orig_tag: tag,
-                            heading,
-                            bold,
-                        });
-                    }
-                }
-            }
+pub(crate) fn collect_text_content(node: &Handle) -> String {
+    let mut out = String::new();
+    for child in node.children.borrow().iter() {
+        if let NodeData::Text { contents } = &child.data {
+            out.push_str(&contents.borrow());
         }
     }
-
     out
 }
 
-/// Sanitize HTML email bodies for safe native display (legacy default without link cleaning).
-pub fn sanitize_html_for_display(html: &str, block_remote_images: bool) -> (String, usize) {
-    sanitize_html_for_display_with_options(html, block_remote_images, false)
+pub(crate) fn is_event_handler_attr(name_lower: &str) -> bool {
+    name_lower.starts_with("on")
+        && name_lower
+            .as_bytes()
+            .get(2)
+            .is_some_and(u8::is_ascii_alphabetic)
 }
 
-fn find_tag_end_quote_aware(html: &str, start: usize) -> Option<usize> {
-    let bytes = html.as_bytes();
-    let mut quote: Option<u8> = None;
-    let mut i = start;
-    while i < bytes.len() {
-        let b = bytes[i];
-        match quote {
-            Some(q) if b == q => quote = None,
-            Some(_) => {}
-            None if b == b'"' || b == b'\'' => quote = Some(b),
-            None if b == b'>' => return Some(i + 1),
-            None => {}
-        }
-        i += 1;
+/// 统一 HTML 实体还原（命名实体 + 十进制 / 十六进制数字实体，兼容无分号与零填充）。
+pub(crate) fn decode_html_entities(text: &str) -> String {
+    if !text.contains('&') {
+        return text.to_string();
     }
-    None
-}
-
-fn find_closing_raw_tag_end(html: &str, from: usize, close_prefix: &[u8]) -> Option<usize> {
-    let bytes = html.as_bytes();
-    let mut i = from;
-    while i + close_prefix.len() <= bytes.len() {
-        if bytes[i] == b'<' && bytes[i..i + close_prefix.len()].eq_ignore_ascii_case(close_prefix) {
-            let next = bytes.get(i + close_prefix.len()).copied();
-            if next.is_some_and(|c| c.is_ascii_whitespace() || c == b'>' || c == b'/') {
-                if let Some(gt) = bytes[i + close_prefix.len()..]
-                    .iter()
-                    .position(|&b| b == b'>')
-                {
-                    return Some(i + close_prefix.len() + gt + 1);
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('&') {
+        out.push_str(&rest[..start]);
+        rest = &rest[start + 1..];
+        if let Some(after_hash) = rest.strip_prefix('#') {
+            let (hex, digits_src) = match after_hash.strip_prefix(['x', 'X']) {
+                Some(h) => (true, h),
+                None => (false, after_hash),
+            };
+            let len = digits_src
+                .bytes()
+                .take_while(|b| {
+                    if hex {
+                        b.is_ascii_hexdigit()
+                    } else {
+                        b.is_ascii_digit()
+                    }
+                })
+                .count();
+            if len > 0 {
+                let trimmed_digits = digits_src[..len].trim_start_matches('0');
+                let code = if trimmed_digits.is_empty() || trimmed_digits.len() > 8 {
+                    None
+                } else {
+                    u32::from_str_radix(trimmed_digits, if hex { 16 } else { 10 }).ok()
+                };
+                if let Some(ch) = code.and_then(|n| (n != 0).then(|| char::from_u32(n)).flatten()) {
+                    out.push(ch);
                 }
+                rest = digits_src[len..]
+                    .strip_prefix(';')
+                    .unwrap_or(&digits_src[len..]);
+                continue;
             }
+            out.push('&');
+            continue;
         }
-        i += 1;
-    }
-    None
-}
 
-fn decode_html_entities_for_attr(raw: &str) -> String {
-    if !raw.contains('&') {
-        return raw.to_string();
-    }
-    let mut out = String::with_capacity(raw.len());
-    let bytes = raw.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    while i < len {
-        if bytes[i] == b'&' {
-            if let Some(ch_and_end) = try_decode_html_entity(raw, i) {
-                out.push(ch_and_end.0);
-                i = ch_and_end.1;
+        if let Some(semi) = rest.find(';').filter(|&i| i > 0 && i <= 16) {
+            let entity = &rest[..semi];
+            let decoded = match entity {
+                "hellip" => Some('…'),
+                "mdash" => Some('—'),
+                "ndash" => Some('–'),
+                "ldquo" => Some('“'),
+                "rdquo" => Some('”'),
+                "lsquo" => Some('‘'),
+                "rsquo" => Some('’'),
+                _ => match entity.to_ascii_lowercase().as_str() {
+                    "amp" => Some('&'),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    "nbsp" => Some(' '),
+                    "colon" => Some(':'),
+                    "sol" => Some('/'),
+                    "tab" => Some('\t'),
+                    "newline" => Some('\n'),
+                    _ => None,
+                },
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &rest[semi + 1..];
                 continue;
             }
         }
-        let ch = raw[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
+        out.push('&');
     }
+    out.push_str(rest);
     out
 }
 
-fn try_decode_html_entity(raw: &str, amp_pos: usize) -> Option<(char, usize)> {
-    let rest = &raw[amp_pos + 1..];
-    if let Some(hex_or_dec) = rest.strip_prefix('#') {
-        let (is_hex, digits_str) = if let Some(h) = hex_or_dec
-            .strip_prefix('x')
-            .or_else(|| hex_or_dec.strip_prefix('X'))
-        {
-            (true, h)
-        } else {
-            (false, hex_or_dec)
-        };
-        let mut digit_end = 0usize;
-        for b in digits_str.bytes() {
-            let valid = if is_hex {
-                b.is_ascii_hexdigit()
-            } else {
-                b.is_ascii_digit()
-            };
-            if valid {
-                digit_end += 1;
-            } else {
-                break;
-            }
-        }
-        if digit_end == 0 {
-            return None;
-        }
-        let trimmed_digits = digits_str[..digit_end].trim_start_matches('0');
-        let radix = if is_hex { 16 } else { 10 };
-        let code = if trimmed_digits.is_empty() || trimmed_digits.len() > 8 {
-            return None;
-        } else {
-            u32::from_str_radix(trimmed_digits, radix).ok()?
-        };
-        let ch = char::from_u32(code).filter(|c| *c != '\0')?;
-        let after_digits = digits_str.as_bytes().get(digit_end).copied() == Some(b';');
-        let consumed = amp_pos + 2 + usize::from(is_hex) + digit_end + usize::from(after_digits);
-        return Some((ch, consumed));
-    }
-    let semi = rest.find(';')?;
-    if semi == 0 || semi > 16 {
-        return None;
-    }
-    let name = &rest[..semi];
-    let ch = match name.to_ascii_lowercase().as_str() {
-        "amp" => '&',
-        "lt" => '<',
-        "gt" => '>',
-        "quot" => '"',
-        "apos" => '\'',
-        "nbsp" => ' ',
-        "colon" => ':',
-        "sol" => '/',
-        "tab" => '\t',
-        "newline" => '\n',
-        _ => return None,
+pub(crate) fn normalized_uri_for_scheme_check(raw: &str, decode_entities_first: bool) -> String {
+    let decoded = if decode_entities_first {
+        decode_html_entities(raw)
+    } else {
+        raw.to_string()
     };
-    Some((ch, amp_pos + 1 + semi + 1))
+    decoded
+        .chars()
+        .filter(|c| !c.is_ascii_control() && !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase()
 }
 
-fn is_remote_url_token(url: &str) -> bool {
+pub(crate) fn is_safe_data_image_uri(norm_lower: &str) -> bool {
+    let Some(rest) = norm_lower.strip_prefix("data:image/") else {
+        return false;
+    };
+    ["png", "jpeg", "jpg", "gif", "webp", "bmp", "avif"]
+        .iter()
+        .any(|ext| {
+            rest.strip_prefix(ext)
+                .is_some_and(|after| after.starts_with(';') || after.starts_with(','))
+        })
+}
+
+pub(crate) fn is_remote_url_token(url: &str) -> bool {
     let cleaned: String = url
         .chars()
         .filter(|c| !matches!(c, '\t' | '\n' | '\r' | '\x00'..='\x1f' | '\x7f'))
@@ -919,15 +286,69 @@ fn is_remote_url_token(url: &str) -> bool {
         || b.starts_with(b"//")
 }
 
-fn srcset_has_remote_url(val: &str) -> bool {
-    val.split(',').any(|part| {
-        part.split_whitespace()
-            .next()
-            .is_some_and(is_remote_url_token)
-    })
+pub(crate) fn is_safe_http_mailto_uri(raw: &str, decode_entities_first: bool) -> bool {
+    let norm = normalized_uri_for_scheme_check(raw, decode_entities_first);
+    norm.starts_with("http://") || norm.starts_with("https://") || norm.starts_with("mailto:")
 }
 
-fn decode_css_escapes(raw: &str) -> String {
+pub(crate) fn is_safe_markdown_image_uri(raw: &str) -> bool {
+    let norm = normalized_uri_for_scheme_check(raw, true);
+    norm.starts_with("http://") || norm.starts_with("https://") || is_safe_data_image_uri(&norm)
+}
+
+pub(crate) fn is_safe_embed_attr_uri(attr_name: &str, raw: &str) -> bool {
+    let norm = normalized_uri_for_scheme_check(raw, true);
+    if norm.is_empty() {
+        return true;
+    }
+    if attr_name == "href" || attr_name == "xlink:href" {
+        norm.starts_with("http://")
+            || norm.starts_with("https://")
+            || norm.starts_with("mailto:")
+            || norm.starts_with('#')
+    } else {
+        norm.starts_with("http://")
+            || norm.starts_with("https://")
+            || norm.starts_with("cid:")
+            || is_safe_data_image_uri(&norm)
+    }
+}
+
+/// 仅允许显式安全协议（`http:`/`https:`/`mailto:`/`tel:`/`cid:`）与安全位图 `data:` URI；
+/// 拒绝协议相对 `//evil.com` 与无协议相对路径。
+pub(crate) fn is_safe_signature_url(value: &str) -> bool {
+    let lower = normalized_uri_for_scheme_check(value, true);
+    if lower.is_empty() || lower.starts_with("//") || lower.starts_with("\\\\") {
+        return false;
+    }
+    let Some(colon) = lower.find(':') else {
+        return false;
+    };
+    let scheme = &lower[..colon];
+    if scheme.is_empty() || scheme.contains('/') || scheme.contains('?') || scheme.contains('#') {
+        return false;
+    }
+    match scheme {
+        "http" | "https" | "mailto" | "tel" | "cid" => true,
+        "data" => is_safe_data_image_uri(&lower),
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 共享 CSS 解析与净化原语
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CssSanitizeMode {
+    /// 仅拦截远程 `http(s)://` / `//`（`url(...)`、`image-set(...)`、远程 `@import`），保留其余样式。
+    RemoteUrlsOnly,
+    /// 内嵌 HTML 严格净化：拦截全部 `@import`、`expression(...)`、`behavior`、`-moz-binding`、
+    /// `position: fixed -> static`，以及非 `#` / `cid:` / 安全位图 `data:image/*` 的 `url(...)`。
+    EmbedSafe,
+}
+
+pub(crate) fn decode_css_escapes(raw: &str) -> String {
     if !raw.contains('\\') {
         return raw.to_string();
     }
@@ -941,6 +362,15 @@ fn decode_css_escapes(raw: &str) -> String {
         let rest = &raw[idx + 1..];
         if rest.is_empty() {
             break;
+        }
+        if rest.starts_with("\r\n") {
+            chars.next();
+            chars.next();
+            continue;
+        }
+        if rest.starts_with('\n') || rest.starts_with('\r') {
+            chars.next();
+            continue;
         }
         let mut hex_len = 0usize;
         for b in rest.bytes().take(6) {
@@ -974,88 +404,140 @@ fn decode_css_escapes(raw: &str) -> String {
     out
 }
 
-/// 扫描 CSS（`<style>` 内容或 `style` 属性值），跳过 `/* ... */` 注释，
-/// 将引用远程 `http(s)://` / `//` 的 `url(...)` 替换为 `none`，并拦截远程 `@import`。
-fn sanitize_css_remote_urls(css: &str) -> (String, usize) {
-    let mut out = String::with_capacity(css.len());
-    let mut blocked = 0usize;
-    let bytes = css.as_bytes();
-    let len = bytes.len();
+pub(crate) fn strip_css_comments_and_escapes(raw: &str) -> String {
+    let mut no_comments = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
     let mut i = 0usize;
-
-    while i < len {
-        // 保留 CSS 注释原文，避免注释内的示例触发误报。
-        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            let end = css[i + 2..]
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i = raw[i + 2..]
                 .find("*/")
                 .map(|rel| i + 2 + rel + 2)
-                .unwrap_or(len);
-            out.push_str(&css[i..end]);
-            i = end;
+                .unwrap_or(bytes.len());
             continue;
         }
-
-        // 拦截 @import url(...) 或 @import "..."（含 @\import / @\69mport 等 CSS 转义形式）。
-        if bytes[i] == b'@' {
-            if let Some((kw, after_kw)) = read_css_ident(css, i + 1) {
-                if kw == "import"
-                    && bytes.get(after_kw).is_some_and(|b| {
-                        b.is_ascii_whitespace() || *b == b'"' || *b == b'\'' || *b == b'/'
-                    })
-                {
-                    let rule_end = find_css_statement_end(css, after_kw).unwrap_or(len);
-                    let stmt_body = &css[after_kw..rule_end];
-                    if css_import_has_remote_url(stmt_body) {
-                        blocked += 1;
-                        i = rule_end;
-                        continue;
-                    }
-                }
-            }
-        }
-
-        // 检测 `image-set(...)` / `-webkit-image-set(...)`（含裸字符串与 CSS 转义形式）。
-        if let Some((fn_name, inner_start, inner_end, call_end)) = match_css_func_call(css, i) {
-            if fn_name == "url" {
-                let raw_arg = css[inner_start..inner_end].trim();
-                let unquoted = strip_matching_css_quotes(raw_arg);
-                let decoded_arg = decode_css_escapes(unquoted);
-                if is_remote_url_token(&decoded_arg) {
-                    out.push_str("none");
-                    blocked += 1;
-                } else {
-                    out.push_str(&css[i..call_end]);
-                }
-                i = call_end;
-                continue;
-            }
-            if fn_name == "image-set" || fn_name == "-webkit-image-set" {
-                let inner = &css[inner_start..inner_end];
-                let (clean_inner, inner_blocked) = sanitize_css_remote_urls(inner);
-                let has_remote_str = image_set_has_remote_string(&clean_inner);
-                if inner_blocked > 0 || has_remote_str {
-                    out.push_str("none");
-                    blocked += if inner_blocked > 0 { inner_blocked } else { 1 };
-                } else {
-                    out.push_str(&css[i..call_end]);
-                }
-                i = call_end;
-                continue;
-            }
-        }
-
-        let ch = css[i..].chars().next().unwrap();
-        out.push(ch);
+        let ch = raw[i..].chars().next().unwrap();
+        no_comments.push(ch);
         i += ch.len_utf8();
     }
-
-    (out, blocked)
+    decode_css_escapes(&no_comments)
 }
 
-fn find_css_statement_end(css: &str, start: usize) -> Option<usize> {
+pub(crate) fn has_dangerous_inline_css(css: &str) -> bool {
+    let decoded_css = strip_css_comments_and_escapes(css);
+    let norm_style: String = decoded_css
+        .chars()
+        .filter(|c| !c.is_ascii_control() && !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    norm_style.contains("javascript:")
+        || norm_style.contains("vbscript:")
+        || norm_style.contains("expression(")
+        || norm_style.contains("-moz-binding")
+        || norm_style.contains("behavior:")
+}
+
+fn strip_matching_css_quotes(s: &str) -> &str {
+    let b = s.as_bytes();
+    if b.len() >= 2
+        && ((b[0] == b'"' && b[b.len() - 1] == b'"') || (b[0] == b'\'' && b[b.len() - 1] == b'\''))
+    {
+        &s[1..s.len() - 1]
+    } else {
+        s
+    }
+}
+
+fn read_css_ident(css: &str, start: usize) -> Option<(String, usize)> {
     let bytes = css.as_bytes();
-    let mut quote: Option<u8> = None;
     let mut i = start;
+    let mut ident = String::new();
+    while i < bytes.len() && ident.len() < 32 {
+        let b = bytes[i];
+        if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
+            ident.push(b.to_ascii_lowercase() as char);
+            i += 1;
+        } else if b == b'\\' {
+            let rest = &css[i + 1..];
+            if rest.is_empty() || rest.starts_with('\n') || rest.starts_with('\r') {
+                return None;
+            }
+            let mut hex_len = 0usize;
+            for hb in rest.bytes().take(6) {
+                if hb.is_ascii_hexdigit() {
+                    hex_len += 1;
+                } else {
+                    break;
+                }
+            }
+            if hex_len > 0 {
+                let code = u32::from_str_radix(&rest[..hex_len], 16).ok()?;
+                let ch = char::from_u32(code).filter(|c| *c != '\0')?;
+                ident.push(ch.to_ascii_lowercase());
+                i += 1 + hex_len;
+                if i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+            } else {
+                let ch = rest.chars().next()?;
+                ident.push(ch.to_ascii_lowercase());
+                i += 1 + ch.len_utf8();
+            }
+        } else {
+            break;
+        }
+    }
+    if ident.is_empty() {
+        None
+    } else {
+        Some((ident, i))
+    }
+}
+
+fn find_css_paren_end(css: &str, open_paren_pos: usize) -> Option<usize> {
+    let bytes = css.as_bytes();
+    let mut j = open_paren_pos + 1;
+    let mut quote: Option<u8> = None;
+    let mut depth = 1usize;
+    while j < bytes.len() {
+        let b = bytes[j];
+        match quote {
+            Some(_) if b == b'\\' && j + 1 < bytes.len() => j += 2,
+            Some(q) if b == q => {
+                quote = None;
+                j += 1;
+            }
+            Some(_) => j += 1,
+            None if b == b'"' || b == b'\'' => {
+                quote = Some(b);
+                j += 1;
+            }
+            None if b == b'(' => {
+                depth += 1;
+                j += 1;
+            }
+            None if b == b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(j + 1);
+                }
+                j += 1;
+            }
+            None => j += 1,
+        }
+    }
+    None
+}
+
+fn find_css_decl_or_stmt_end(
+    css: &str,
+    start: usize,
+    stop_at_newline: bool,
+) -> (usize, Option<u8>) {
+    let bytes = css.as_bytes();
+    let mut i = start;
+    let mut quote: Option<u8> = None;
+    let mut paren_depth = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
         match quote {
@@ -1075,12 +557,47 @@ fn find_css_statement_end(css: &str, start: usize) -> Option<usize> {
                 quote = Some(b);
                 i += 1;
             }
-            None if b == b';' => return Some(i + 1),
-            None if b == b'\n' => return Some(i),
+            None if b == b'(' => {
+                paren_depth += 1;
+                i += 1;
+            }
+            None if b == b')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                i += 1;
+            }
+            None if paren_depth == 0 && (b == b';' || b == b'}' || b == b'{') => {
+                return (i, Some(b));
+            }
+            None if paren_depth == 0 && stop_at_newline && (b == b'\n' || b == b'\r') => {
+                return (i, Some(b));
+            }
             None => i += 1,
         }
     }
-    None
+    (bytes.len(), None)
+}
+
+fn match_css_url_call(css: &str, start: usize) -> Option<(usize, usize, usize, usize)> {
+    let bytes = css.as_bytes();
+    if start > 0
+        && (bytes[start - 1].is_ascii_alphanumeric()
+            || bytes[start - 1] == b'-'
+            || bytes[start - 1] == b'_')
+    {
+        return None;
+    }
+    let (ident, mut i) = read_css_ident(css, start)?;
+    if ident != "url" {
+        return None;
+    }
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if bytes.get(i).copied() != Some(b'(') {
+        return None;
+    }
+    let call_end = find_css_paren_end(css, i)?;
+    Some((i, i + 1, call_end - 1, call_end))
 }
 
 fn skip_leading_css_ws_and_comments(mut s: &str) -> &str {
@@ -1121,7 +638,31 @@ fn css_import_has_remote_url(body: &str) -> bool {
     false
 }
 
-fn image_set_has_remote_string(inner: &str) -> bool {
+fn is_safe_css_embed_url_value(raw_arg: &str) -> bool {
+    let unquoted = strip_matching_css_quotes(raw_arg.trim());
+    let decoded = decode_css_escapes(unquoted);
+    let compact: String = decoded
+        .chars()
+        .filter(|c| !c.is_ascii_control() && !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if compact.is_empty() {
+        return true;
+    }
+    compact.starts_with('#') || compact.starts_with("cid:") || is_safe_data_image_uri(&compact)
+}
+
+fn is_allowed_css_url(raw_arg: &str, mode: CssSanitizeMode) -> bool {
+    match mode {
+        CssSanitizeMode::RemoteUrlsOnly => {
+            let unquoted = strip_matching_css_quotes(raw_arg.trim());
+            !is_remote_url_token(&decode_css_escapes(unquoted))
+        }
+        CssSanitizeMode::EmbedSafe => is_safe_css_embed_url_value(raw_arg),
+    }
+}
+
+fn image_set_has_disallowed_string(inner: &str, mode: CssSanitizeMode) -> bool {
     let bytes = inner.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
@@ -1141,7 +682,7 @@ fn image_set_has_remote_string(inner: &str) -> bool {
                 j += 1;
             }
             let lit = &inner[i + 1..j.min(bytes.len())];
-            if !in_type && is_remote_url_token(&decode_css_escapes(lit)) {
+            if !in_type && !is_allowed_css_url(lit, mode) {
                 return true;
             }
             i = (j + 1).min(bytes.len());
@@ -1152,525 +693,1090 @@ fn image_set_has_remote_string(inner: &str) -> bool {
     false
 }
 
-fn strip_matching_css_quotes(s: &str) -> &str {
-    let b = s.as_bytes();
-    if b.len() >= 2
-        && ((b[0] == b'"' && b[b.len() - 1] == b'"') || (b[0] == b'\'' && b[b.len() - 1] == b'\''))
-    {
-        &s[1..s.len() - 1]
-    } else {
-        s
+pub(crate) fn sanitize_css(css: &str, mode: CssSanitizeMode) -> (String, usize) {
+    let mut out = String::with_capacity(css.len());
+    let mut blocked = 0usize;
+    let bytes = css.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut at_decl_start = true;
+
+    while i < len {
+        // 保留 CSS 注释原文，避免注释内的示例触发误报。
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            let end = css[i + 2..]
+                .find("*/")
+                .map(|rel| i + 2 + rel + 2)
+                .unwrap_or(len);
+            out.push_str(&css[i..end]);
+            i = end;
+            continue;
+        }
+
+        if bytes[i].is_ascii_whitespace() {
+            out.push(bytes[i] as char);
+            i += 1;
+            continue;
+        }
+
+        if bytes[i] == b'{' || bytes[i] == b';' || bytes[i] == b'}' {
+            out.push(bytes[i] as char);
+            at_decl_start = true;
+            i += 1;
+            continue;
+        }
+
+        // 拦截 @import（含 @\69mport / @\import 等 CSS 转义形式）。
+        if bytes[i] == b'@' {
+            if let Some((kw, after_kw)) = read_css_ident(css, i + 1) {
+                if kw == "import"
+                    && bytes.get(after_kw).is_some_and(|b| {
+                        b.is_ascii_whitespace() || *b == b'"' || *b == b'\'' || *b == b'/'
+                    })
+                {
+                    let (stmt_end, delim) = find_css_decl_or_stmt_end(css, after_kw, true);
+                    let consume_to = if delim == Some(b';') {
+                        stmt_end + 1
+                    } else {
+                        stmt_end
+                    };
+                    let drop_stmt = match mode {
+                        CssSanitizeMode::EmbedSafe => true,
+                        CssSanitizeMode::RemoteUrlsOnly => {
+                            css_import_has_remote_url(&css[after_kw..consume_to])
+                        }
+                    };
+                    if drop_stmt {
+                        blocked += 1;
+                        i = consume_to;
+                        at_decl_start = true;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let is_ident_boundary = i == 0
+            || !(bytes[i - 1].is_ascii_alphanumeric()
+                || bytes[i - 1] == b'-'
+                || bytes[i - 1] == b'_');
+        if is_ident_boundary {
+            if let Some((ident, after_ident)) = read_css_ident(css, i) {
+                let mut k = after_ident;
+                while k < len && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+
+                // EmbedSafe 模式下拦截声明级的 position:fixed / behavior / -moz-binding。
+                if mode == CssSanitizeMode::EmbedSafe
+                    && at_decl_start
+                    && k < len
+                    && bytes[k] == b':'
+                {
+                    let (val_end, delim) = find_css_decl_or_stmt_end(css, k + 1, false);
+                    if delim != Some(b'{') {
+                        if ident == "behavior" || ident == "-moz-binding" {
+                            blocked += 1;
+                            i = if delim == Some(b';') {
+                                val_end + 1
+                            } else {
+                                val_end
+                            };
+                            at_decl_start = true;
+                            continue;
+                        }
+                        if ident == "position" {
+                            let val_decoded = strip_css_comments_and_escapes(&css[k + 1..val_end]);
+                            let val_norm = val_decoded.trim().to_ascii_lowercase();
+                            let val_core = val_norm
+                                .strip_suffix("important")
+                                .map(|s| s.trim_end().strip_suffix('!').unwrap_or(s).trim_end())
+                                .unwrap_or(val_norm.as_str());
+                            if val_core == "fixed" {
+                                out.push_str("position: static");
+                                if delim == Some(b';') {
+                                    out.push(';');
+                                    i = val_end + 1;
+                                } else {
+                                    i = val_end;
+                                }
+                                at_decl_start = true;
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                // 拦截 url(...) / expression(...) / image-set(...) / -webkit-image-set(...)。
+                if k < len && bytes[k] == b'(' {
+                    if let Some(call_end) = find_css_paren_end(css, k) {
+                        if ident == "expression" && mode == CssSanitizeMode::EmbedSafe {
+                            out.push_str("none");
+                            blocked += 1;
+                            i = call_end;
+                            at_decl_start = false;
+                            continue;
+                        }
+                        if ident == "url" {
+                            let inner = &css[k + 1..call_end - 1];
+                            if is_allowed_css_url(inner, mode) {
+                                out.push_str(&css[i..call_end]);
+                            } else {
+                                out.push_str("none");
+                                blocked += 1;
+                            }
+                            i = call_end;
+                            at_decl_start = false;
+                            continue;
+                        }
+                        if ident == "image-set" || ident == "-webkit-image-set" {
+                            let inner = &css[k + 1..call_end - 1];
+                            let (clean_inner, inner_blocked) = sanitize_css(inner, mode);
+                            let bad_str = image_set_has_disallowed_string(&clean_inner, mode);
+                            if inner_blocked > 0 || bad_str {
+                                out.push_str("none");
+                                blocked += if inner_blocked > 0 { inner_blocked } else { 1 };
+                            } else {
+                                out.push_str(&css[i..k + 1]);
+                                out.push_str(&clean_inner);
+                                out.push(')');
+                            }
+                            i = call_end;
+                            at_decl_start = false;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        at_decl_start = false;
+        let ch = css[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
+
+    (out, blocked)
 }
 
-fn read_css_ident(css: &str, start: usize) -> Option<(String, usize)> {
-    let bytes = css.as_bytes();
-    let mut i = start;
-    let mut ident = String::new();
-    while i < bytes.len() && ident.len() < 24 {
-        let b = bytes[i];
-        if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
-            ident.push(b.to_ascii_lowercase() as char);
-            i += 1;
-        } else if b == b'\\' {
-            let rest = &css[i + 1..];
-            if rest.is_empty() || rest.starts_with('\n') || rest.starts_with('\r') {
-                return None;
-            }
-            let mut hex_len = 0usize;
-            for hb in rest.bytes().take(6) {
-                if hb.is_ascii_hexdigit() {
-                    hex_len += 1;
-                } else {
-                    break;
+// ---------------------------------------------------------------------------
+// 1. HTML -> 可读纯文本
+// ---------------------------------------------------------------------------
+
+/// Convert HTML-only messages into readable plain text while stripping scripts/styles.
+pub fn html_to_readable_text(html: &str) -> String {
+    fn walk(node: &Handle, out: &mut String, remaining_depth: usize) {
+        if remaining_depth == 0 {
+            return;
+        }
+        match &node.data {
+            NodeData::Text { contents } => {
+                let raw = contents.borrow();
+                for ch in raw.chars() {
+                    if ch == '\u{00A0}' {
+                        out.push(' ');
+                    } else {
+                        out.push(ch);
+                    }
                 }
             }
-            if hex_len > 0 {
-                let hex_str = &rest[..hex_len];
-                let code = u32::from_str_radix(hex_str, 16).ok()?;
-                let ch = char::from_u32(code).filter(|c| *c != '\0')?;
-                ident.push(ch.to_ascii_lowercase());
-                i += 1 + hex_len;
-                if i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                    i += 1;
+            NodeData::Element { name, .. } => {
+                let tag = name.local.as_ref().to_ascii_lowercase();
+                if matches!(
+                    tag.as_str(),
+                    "script"
+                        | "style"
+                        | "head"
+                        | "noscript"
+                        | "template"
+                        | "svg"
+                        | "math"
+                        | "iframe"
+                        | "object"
+                ) {
+                    return;
                 }
-            } else {
-                let ch = rest.chars().next()?;
-                ident.push(ch.to_ascii_lowercase());
-                i += 1 + ch.len_utf8();
+                let is_break_before = matches!(
+                    tag.as_str(),
+                    "br" | "hr"
+                        | "p"
+                        | "div"
+                        | "tr"
+                        | "li"
+                        | "blockquote"
+                        | "h1"
+                        | "h2"
+                        | "h3"
+                        | "h4"
+                        | "h5"
+                        | "h6"
+                );
+                let is_break_after = matches!(
+                    tag.as_str(),
+                    "p" | "div"
+                        | "li"
+                        | "tr"
+                        | "table"
+                        | "blockquote"
+                        | "section"
+                        | "article"
+                        | "h1"
+                        | "h2"
+                        | "h3"
+                        | "h4"
+                        | "h5"
+                        | "h6"
+                );
+                if is_break_before && !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                for child in node.children.borrow().iter() {
+                    walk(child, out, remaining_depth - 1);
+                }
+                if is_break_after && !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
             }
-        } else {
-            break;
+            NodeData::Document | NodeData::Doctype { .. } => {
+                for child in node.children.borrow().iter() {
+                    walk(child, out, remaining_depth - 1);
+                }
+            }
+            NodeData::Comment { .. } | NodeData::ProcessingInstruction { .. } => {}
         }
     }
-    if ident.is_empty() {
-        None
-    } else {
-        Some((ident, i))
+
+    let dom = parse_html_document(html);
+    let mut raw = String::with_capacity(html.len() / 2);
+    walk(&dom.document, &mut raw, MAX_DOM_DEPTH);
+
+    let mut normalized = String::with_capacity(raw.len());
+    let mut empty_run = 0usize;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            empty_run += 1;
+            if empty_run <= 1 && !normalized.is_empty() {
+                normalized.push('\n');
+            }
+        } else {
+            if !normalized.is_empty() {
+                normalized.push('\n');
+            }
+            normalized.push_str(trimmed);
+            empty_run = 0;
+        }
     }
+    normalized
 }
 
-fn match_css_func_call(css: &str, start: usize) -> Option<(String, usize, usize, usize)> {
-    let bytes = css.as_bytes();
-    if start > 0
-        && (bytes[start - 1].is_ascii_alphanumeric()
-            || bytes[start - 1] == b'-'
-            || bytes[start - 1] == b'_')
-    {
-        return None;
-    }
-    let (ident, mut i) = read_css_ident(css, start)?;
-    if !matches!(ident.as_str(), "url" | "image-set" | "-webkit-image-set") {
-        return None;
-    }
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    if bytes.get(i).copied() != Some(b'(') {
-        return None;
-    }
-    let inner_start = i + 1;
-    let mut j = inner_start;
-    let mut quote: Option<u8> = None;
-    let mut depth = 1usize;
-    while j < bytes.len() {
-        let b = bytes[j];
-        match quote {
-            Some(_) if b == b'\\' && j + 1 < bytes.len() => j += 2,
-            Some(q) if b == q => {
-                quote = None;
-                j += 1;
-            }
-            Some(_) => j += 1,
-            None if b == b'"' || b == b'\'' => {
-                quote = Some(b);
-                j += 1;
-            }
-            None if b == b'(' => {
-                depth += 1;
-                j += 1;
-            }
-            None if b == b')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some((ident, inner_start, j, j + 1));
-                }
-                j += 1;
-            }
-            None => j += 1,
+/// Strip redirectors (up to 4 layers) and common tracking query parameters from
+/// `http(s)://` URLs while preserving legitimate parameters and URL fragments.
+pub fn strip_tracking_params(raw_url: &str) -> String {
+    crate::link_clean::clean_link(raw_url)
+}
+
+// ---------------------------------------------------------------------------
+// 2. 属性与远程资源检测原语
+// ---------------------------------------------------------------------------
+
+fn style_prop<'a>(style: &'a str, prop: &str) -> Option<&'a str> {
+    for decl in style.split(';') {
+        let Some((name, val)) = decl.split_once(':') else {
+            continue;
+        };
+        if name.trim().eq_ignore_ascii_case(prop) {
+            return Some(val.trim());
         }
     }
     None
 }
 
-fn match_css_url_call(css: &str, start: usize) -> Option<(usize, usize, usize, usize)> {
-    let (ident, inner_start, inner_end, call_end) = match_css_func_call(css, start)?;
-    if ident == "url" {
-        Some((
-            inner_start.saturating_sub(1),
-            inner_start,
-            inner_end,
-            call_end,
-        ))
+fn css_zero_value(val: &str) -> bool {
+    let v = val.trim().trim_end_matches("!important").trim();
+    matches!(
+        v.to_ascii_lowercase().as_str(),
+        "0" | "0px" | "0em" | "0rem" | "0pt" | "0%"
+    )
+}
+
+fn is_hidden_html_element(attrs: &[Attribute]) -> bool {
+    if attrs
+        .iter()
+        .any(|a| a.name.local.as_ref().eq_ignore_ascii_case("hidden"))
+    {
+        return true;
+    }
+    let Some(style) = find_attr(attrs, "style") else {
+        return false;
+    };
+    if let Some(display) = style_prop(style, "display") {
+        let v = display.trim().trim_end_matches("!important").trim();
+        if v.eq_ignore_ascii_case("none") {
+            return true;
+        }
+    }
+    if let Some(vis) = style_prop(style, "visibility") {
+        let v = vis.trim().trim_end_matches("!important").trim();
+        if v.eq_ignore_ascii_case("hidden") {
+            return true;
+        }
+    }
+    style_prop(style, "font-size").is_some_and(css_zero_value)
+        && (style_prop(style, "max-height").is_some_and(css_zero_value)
+            || style_prop(style, "opacity").is_some_and(css_zero_value))
+}
+
+fn srcset_has_remote_url(val: &str) -> bool {
+    val.split(',').any(|part| {
+        part.split_whitespace()
+            .next()
+            .is_some_and(is_remote_url_token)
+    })
+}
+
+fn img_attrs_have_remote_url(attrs: &[Attribute]) -> bool {
+    for attr in attrs {
+        let name = attr_name_str(attr).to_ascii_lowercase();
+        let val = attr.value.as_ref();
+        match name.as_str() {
+            "src" | "data-src" | "data-original" | "lowsrc" | "dynsrc" | "background"
+                if is_remote_url_token(val) =>
+            {
+                return true;
+            }
+            "srcset" if srcset_has_remote_url(val) => return true,
+            "style" if sanitize_css(val, CssSanitizeMode::RemoteUrlsOnly).1 > 0 => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn source_attrs_have_remote_url(attrs: &[Attribute]) -> bool {
+    for attr in attrs {
+        let name = attr_name_str(attr).to_ascii_lowercase();
+        let val = attr.value.as_ref();
+        match name.as_str() {
+            "src" | "data-src" if is_remote_url_token(val) => return true,
+            "srcset" if srcset_has_remote_url(val) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn link_attrs_have_remote_url(attrs: &[Attribute]) -> bool {
+    for attr in attrs {
+        let name = attr_name_str(attr).to_ascii_lowercase();
+        let val = attr.value.as_ref();
+        match name.as_str() {
+            "href" if is_remote_url_token(val) => return true,
+            "imagesrcset" if srcset_has_remote_url(val) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn input_image_attrs_have_remote_url(attrs: &[Attribute]) -> bool {
+    let is_image_type =
+        find_attr(attrs, "type").is_some_and(|val| val.trim().eq_ignore_ascii_case("image"));
+    if !is_image_type {
+        return false;
+    }
+    attrs.iter().any(|attr| {
+        let name = attr_name_str(attr).to_ascii_lowercase();
+        matches!(
+            name.as_str(),
+            "src" | "data-src" | "data-original" | "lowsrc"
+        ) && is_remote_url_token(attr.value.as_ref())
+    })
+}
+
+fn svg_image_attrs_have_remote_url(attrs: &[Attribute]) -> bool {
+    for attr in attrs {
+        let name = attr_name_str(attr).to_ascii_lowercase();
+        let val = attr.value.as_ref();
+        match name.as_str() {
+            "href" | "xlink:href" | "src" | "data-src" if is_remote_url_token(val) => return true,
+            "style" if sanitize_css(val, CssSanitizeMode::RemoteUrlsOnly).1 > 0 => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// 3. 原生阅读器显示净化（基于 html5ever DOM）
+// ---------------------------------------------------------------------------
+
+fn has_bold_font_weight(style: &str) -> bool {
+    let Some(val) = style_prop(style, "font-weight") else {
+        return false;
+    };
+    let v = val.trim().trim_end_matches("!important").trim();
+    if v.eq_ignore_ascii_case("bold") || v.eq_ignore_ascii_case("bolder") {
+        return true;
+    }
+    v.parse::<u32>().is_ok_and(|n| n >= 600)
+}
+
+fn large_font_heading(style: &str) -> Option<&'static str> {
+    let val = style_prop(style, "font-size")?;
+    let v = val.trim().trim_end_matches("!important").trim();
+    let lower = v.to_ascii_lowercase();
+    let px = if let Some(num) = lower.strip_suffix("px") {
+        num.trim().parse::<f32>().ok()?
+    } else {
+        lower.strip_suffix("pt")?.trim().parse::<f32>().ok()? * 1.333
+    };
+    if px >= 20.0 {
+        Some("h3")
+    } else if px >= 17.0 {
+        Some("h4")
     } else {
         None
     }
 }
 
-struct ParsedAttr<'a> {
-    raw_span: &'a str,
-    name_lower: String,
-    decoded_val: String,
-}
-
-fn parse_tag_attrs(attrs: &str) -> Vec<ParsedAttr<'_>> {
-    let bytes = attrs.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    let mut out = Vec::new();
-
-    while i < len {
-        while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
-            i += 1;
-        }
-        if i >= len {
-            break;
-        }
-        let attr_start = i;
-        let name_start = i;
-        while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' && bytes[i] != b'/' {
-            i += 1;
-        }
-        let name_lower = attrs[name_start..i].to_ascii_lowercase();
-        while i < len && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        let raw_val = if i < len && bytes[i] == b'=' {
-            i += 1;
-            while i < len && bytes[i].is_ascii_whitespace() {
-                i += 1;
+fn is_layout_table_node(table_node: &Handle) -> bool {
+    if let NodeData::Element { attrs, .. } = &table_node.data {
+        if let Some(role) = find_attr(&attrs.borrow(), "role") {
+            let role_l = role.trim().to_ascii_lowercase();
+            if role_l == "presentation" || role_l == "none" {
+                return true;
             }
-            if i < len && (bytes[i] == b'"' || bytes[i] == b'\'') {
-                let quote = bytes[i];
-                i += 1;
-                let v_start = i;
-                while i < len && bytes[i] != quote {
-                    i += 1;
-                }
-                let v = &attrs[v_start..i];
-                if i < len {
-                    i += 1;
-                }
-                v
-            } else {
-                let v_start = i;
-                while i < len && !bytes[i].is_ascii_whitespace() {
-                    i += 1;
-                }
-                &attrs[v_start..i]
-            }
-        } else {
-            ""
-        };
-        out.push(ParsedAttr {
-            raw_span: &attrs[attr_start..i],
-            name_lower,
-            decoded_val: decode_html_entities_for_attr(raw_val),
-        });
-    }
-    out
-}
-
-fn escape_html_attr_double_quoted(val: &str) -> String {
-    let mut out = String::with_capacity(val.len());
-    for ch in val.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '"' => out.push_str("&quot;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            _ => out.push(ch),
         }
     }
-    out
-}
 
-fn img_attrs_have_remote_url(attrs: &str) -> bool {
-    for attr in parse_tag_attrs(attrs) {
-        match attr.name_lower.as_str() {
-            "src" | "data-src" | "data-original" | "lowsrc" | "dynsrc" | "background" => {
-                if is_remote_url_token(&attr.decoded_val) {
-                    return true;
-                }
-            }
-            "srcset" => {
-                if srcset_has_remote_url(&attr.decoded_val) {
-                    return true;
-                }
-            }
-            "style" => {
-                if sanitize_css_remote_urls(&attr.decoded_val).1 > 0 {
-                    return true;
-                }
-            }
-            _ => {}
+    fn inspect_table_contents(
+        node: &Handle,
+        has_nested: &mut bool,
+        max_cols: &mut usize,
+        remaining_depth: usize,
+    ) {
+        if remaining_depth == 0 || *has_nested {
+            return;
         }
-    }
-    false
-}
-
-fn source_attrs_have_remote_url(attrs: &str) -> bool {
-    for attr in parse_tag_attrs(attrs) {
-        match attr.name_lower.as_str() {
-            "src" | "data-src" => {
-                if is_remote_url_token(&attr.decoded_val) {
-                    return true;
-                }
-            }
-            "srcset" => {
-                if srcset_has_remote_url(&attr.decoded_val) {
-                    return true;
-                }
-            }
-            _ => {}
-        }
-    }
-    false
-}
-
-fn link_attrs_have_remote_url(attrs: &str) -> bool {
-    for attr in parse_tag_attrs(attrs) {
-        match attr.name_lower.as_str() {
-            "href" => {
-                if is_remote_url_token(&attr.decoded_val) {
-                    return true;
-                }
-            }
-            "imagesrcset" => {
-                if srcset_has_remote_url(&attr.decoded_val) {
-                    return true;
-                }
-            }
-            _ => {}
-        }
-    }
-    false
-}
-
-fn input_image_attrs_have_remote_url(attrs: &str) -> bool {
-    let parsed = parse_tag_attrs(attrs);
-    let is_image_type = parsed.iter().any(|attr| {
-        attr.name_lower == "type" && attr.decoded_val.trim().eq_ignore_ascii_case("image")
-    });
-    if !is_image_type {
-        return false;
-    }
-    parsed.iter().any(|attr| {
-        matches!(
-            attr.name_lower.as_str(),
-            "src" | "data-src" | "data-original" | "lowsrc"
-        ) && is_remote_url_token(&attr.decoded_val)
-    })
-}
-
-fn svg_image_attrs_have_remote_url(attrs: &str) -> bool {
-    for attr in parse_tag_attrs(attrs) {
-        match attr.name_lower.as_str() {
-            "href" | "xlink:href" | "src" | "data-src" => {
-                if is_remote_url_token(&attr.decoded_val) {
-                    return true;
-                }
-            }
-            "style" => {
-                if sanitize_css_remote_urls(&attr.decoded_val).1 > 0 {
-                    return true;
-                }
-            }
-            _ => {}
-        }
-    }
-    false
-}
-
-fn rewrite_tag_remote_css_and_background(
-    raw_tag: &str,
-    trimmed_inner: &str,
-    name_end: usize,
-) -> (String, usize) {
-    let tag_head = &trimmed_inner[..name_end];
-    let attrs_raw = &trimmed_inner[name_end..];
-    let self_closing = attrs_raw.trim_end().ends_with('/');
-    let attrs_slice = if self_closing {
-        attrs_raw.trim_end().strip_suffix('/').unwrap_or(attrs_raw)
-    } else {
-        attrs_raw
-    };
-    let parsed = parse_tag_attrs(attrs_slice);
-    let mut changed = false;
-    let mut blocked = 0usize;
-    let mut kept_attrs: Vec<String> = Vec::with_capacity(parsed.len());
-
-    let is_video = tag_head.eq_ignore_ascii_case("video");
-    for attr in parsed {
-        if attr.name_lower == "background" && is_remote_url_token(&attr.decoded_val) {
-            changed = true;
-            blocked += 1;
-            continue;
-        }
-        if is_video
-            && matches!(attr.name_lower.as_str(), "poster" | "src" | "data-src")
-            && is_remote_url_token(&attr.decoded_val)
-        {
-            changed = true;
-            blocked += 1;
-            continue;
-        }
-        if attr.name_lower == "style" {
-            let (clean_css, n) = sanitize_css_remote_urls(&attr.decoded_val);
-            if n > 0 {
-                changed = true;
-                blocked += n;
-                kept_attrs.push(format!(
-                    "style=\"{}\"",
-                    escape_html_attr_double_quoted(&clean_css)
-                ));
+        for child in node.children.borrow().iter() {
+            let NodeData::Element { name, .. } = &child.data else {
                 continue;
+            };
+            let tag = name.local.as_ref().to_ascii_lowercase();
+            match tag.as_str() {
+                "table" => {
+                    *has_nested = true;
+                    return;
+                }
+                "tr" => {
+                    let mut row_cols = 0usize;
+                    for cell in child.children.borrow().iter() {
+                        if let NodeData::Element { name: c_name, .. } = &cell.data {
+                            let c_tag = c_name.local.as_ref().to_ascii_lowercase();
+                            if c_tag == "td" || c_tag == "th" {
+                                row_cols += 1;
+                            }
+                        }
+                    }
+                    *max_cols = (*max_cols).max(row_cols);
+                }
+                "thead" | "tbody" | "tfoot" => {
+                    inspect_table_contents(child, has_nested, max_cols, remaining_depth - 1);
+                }
+                _ => {}
             }
         }
-        kept_attrs.push(attr.raw_span.to_string());
     }
 
-    if !changed {
-        return (raw_tag.to_string(), 0);
-    }
-    let mut rebuilt = String::with_capacity(raw_tag.len());
-    rebuilt.push('<');
-    rebuilt.push_str(tag_head);
-    for attr in kept_attrs {
-        rebuilt.push(' ');
-        rebuilt.push_str(&attr);
-    }
-    if self_closing {
-        rebuilt.push_str(" /");
-    }
-    rebuilt.push('>');
-    (rebuilt, blocked)
+    let mut has_nested = false;
+    let mut max_cols = 0usize;
+    inspect_table_contents(table_node, &mut has_nested, &mut max_cols, 32);
+    has_nested || max_cols <= 1
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TableDisplayMode {
+    None,
+    Layout,
+    Data,
+}
+
+fn count_blocked_links_in_subtree(node: &Handle, blocked: &mut usize, remaining_depth: usize) {
+    if remaining_depth == 0 {
+        return;
+    }
+    if let NodeData::Element { name, attrs, .. } = &node.data {
+        if name.local.as_ref().eq_ignore_ascii_case("link")
+            && link_attrs_have_remote_url(&attrs.borrow())
+        {
+            *blocked += 1;
+        }
+    }
+    for child in node.children.borrow().iter() {
+        count_blocked_links_in_subtree(child, blocked, remaining_depth - 1);
+    }
+}
+
+fn write_display_attrs(out: &mut String, tag_lower: &str, attrs: &[Attribute], clean_links: bool) {
+    for attr in attrs {
+        let name = attr_name_str(attr);
+        let name_lower = name.to_ascii_lowercase();
+        if is_event_handler_attr(&name_lower) {
+            continue;
+        }
+        let val = attr.value.as_ref();
+        let cleaned_val;
+        let final_val = if clean_links && tag_lower == "a" && name_lower == "href" {
+            cleaned_val = strip_tracking_params(val);
+            cleaned_val.as_str()
+        } else {
+            val
+        };
+        let _ = write!(out, " {}=\"{}\"", name, escape_html_attr(final_val));
+    }
+}
+
+/// Sanitize HTML email bodies for safe native display:
+/// strips `<script>`, `<style>`, `<head>`, `<iframe>`, `<object>`, `<link>`, HTML comments,
+/// and elements hidden via `hidden` / `display: none` / `visibility: hidden`,
+/// optionally removes remote images (`<img>`, `<source>`, `<input type="image">`, SVG `<image>`/`<feImage>`),
+/// unwraps layout tables for GPUI display, and optionally strips tracking parameters from `<a href="...">`.
+/// Returns `(sanitized_html, blocked_remote_image_count)`.
+pub fn sanitize_html_for_display_with_options(
+    html: &str,
+    block_remote_images: bool,
+    clean_links: bool,
+) -> (String, usize) {
+    struct Ctx {
+        block_remote_images: bool,
+        clean_links: bool,
+        table_mode: TableDisplayMode,
+        in_data_cell: bool,
+    }
+
+    fn walk(
+        node: &Handle,
+        out: &mut String,
+        blocked: &mut usize,
+        ctx: Ctx,
+        data_cell_has_content: &mut bool,
+        remaining_depth: usize,
+    ) {
+        if remaining_depth == 0 {
+            return;
+        }
+        match &node.data {
+            NodeData::Document | NodeData::Doctype { .. } => {
+                for child in node.children.borrow().iter() {
+                    walk(
+                        child,
+                        out,
+                        blocked,
+                        Ctx { ..ctx },
+                        data_cell_has_content,
+                        remaining_depth - 1,
+                    );
+                }
+            }
+            NodeData::Text { contents } => {
+                let text = contents.borrow();
+                if ctx.in_data_cell && !text.trim().is_empty() {
+                    *data_cell_has_content = true;
+                }
+                out.push_str(&escape_html_text(&text));
+            }
+            NodeData::Comment { .. } | NodeData::ProcessingInstruction { .. } => {}
+            NodeData::Element { name, attrs, .. } => {
+                let tag = name.local.as_ref().to_ascii_lowercase();
+                let attrs_ref = attrs.borrow();
+
+                if tag == "head" {
+                    if ctx.block_remote_images {
+                        count_blocked_links_in_subtree(node, blocked, remaining_depth - 1);
+                    }
+                    return;
+                }
+                if matches!(
+                    tag.as_str(),
+                    "script" | "style" | "iframe" | "object" | "embed" | "noscript" | "template"
+                ) {
+                    return;
+                }
+                if tag == "link" {
+                    if ctx.block_remote_images && link_attrs_have_remote_url(&attrs_ref) {
+                        *blocked += 1;
+                    }
+                    return;
+                }
+                if is_hidden_html_element(&attrs_ref) {
+                    return;
+                }
+                if ctx.block_remote_images {
+                    let blocked_img = match tag.as_str() {
+                        "img" => img_attrs_have_remote_url(&attrs_ref),
+                        "source" => source_attrs_have_remote_url(&attrs_ref),
+                        "input" => input_image_attrs_have_remote_url(&attrs_ref),
+                        "image" | "feimage" => svg_image_attrs_have_remote_url(&attrs_ref),
+                        _ => false,
+                    };
+                    if blocked_img {
+                        *blocked += 1;
+                        return;
+                    }
+                }
+
+                if matches!(tag.as_str(), "html" | "body") {
+                    for child in node.children.borrow().iter() {
+                        walk(
+                            child,
+                            out,
+                            blocked,
+                            Ctx { ..ctx },
+                            data_cell_has_content,
+                            remaining_depth - 1,
+                        );
+                    }
+                    return;
+                }
+
+                if tag == "center" {
+                    out.push_str("<div>");
+                    for child in node.children.borrow().iter() {
+                        walk(
+                            child,
+                            out,
+                            blocked,
+                            Ctx { ..ctx },
+                            data_cell_has_content,
+                            remaining_depth - 1,
+                        );
+                    }
+                    out.push_str("</div>");
+                    return;
+                }
+
+                if tag == "table" {
+                    if is_layout_table_node(node) {
+                        let bold = find_attr(&attrs_ref, "style").is_some_and(has_bold_font_weight);
+                        out.push_str("<div>");
+                        if bold {
+                            out.push_str("<b>");
+                        }
+                        for child in node.children.borrow().iter() {
+                            walk(
+                                child,
+                                out,
+                                blocked,
+                                Ctx {
+                                    table_mode: TableDisplayMode::Layout,
+                                    in_data_cell: false,
+                                    ..ctx
+                                },
+                                &mut false,
+                                remaining_depth - 1,
+                            );
+                        }
+                        if bold {
+                            out.push_str("</b>");
+                        }
+                        out.push_str("</div>");
+                    } else {
+                        out.push_str("<table");
+                        write_display_attrs(out, "table", &attrs_ref, ctx.clean_links);
+                        out.push('>');
+                        for child in node.children.borrow().iter() {
+                            walk(
+                                child,
+                                out,
+                                blocked,
+                                Ctx {
+                                    table_mode: TableDisplayMode::Data,
+                                    in_data_cell: false,
+                                    ..ctx
+                                },
+                                &mut false,
+                                remaining_depth - 1,
+                            );
+                        }
+                        out.push_str("</table>");
+                    }
+                    return;
+                }
+
+                match ctx.table_mode {
+                    TableDisplayMode::Layout => match tag.as_str() {
+                        "tr" | "td" | "th" => {
+                            let bold =
+                                find_attr(&attrs_ref, "style").is_some_and(has_bold_font_weight);
+                            out.push_str("<div>");
+                            if bold {
+                                out.push_str("<b>");
+                            }
+                            for child in node.children.borrow().iter() {
+                                walk(
+                                    child,
+                                    out,
+                                    blocked,
+                                    Ctx { ..ctx },
+                                    data_cell_has_content,
+                                    remaining_depth - 1,
+                                );
+                            }
+                            if bold {
+                                out.push_str("</b>");
+                            }
+                            out.push_str("</div>");
+                            return;
+                        }
+                        "thead" | "tbody" | "tfoot" => {
+                            for child in node.children.borrow().iter() {
+                                walk(
+                                    child,
+                                    out,
+                                    blocked,
+                                    Ctx { ..ctx },
+                                    data_cell_has_content,
+                                    remaining_depth - 1,
+                                );
+                            }
+                            return;
+                        }
+                        _ => {}
+                    },
+                    TableDisplayMode::Data => match tag.as_str() {
+                        "tbody" if attrs_ref.is_empty() => {
+                            for child in node.children.borrow().iter() {
+                                walk(
+                                    child,
+                                    out,
+                                    blocked,
+                                    Ctx { ..ctx },
+                                    data_cell_has_content,
+                                    remaining_depth - 1,
+                                );
+                            }
+                            return;
+                        }
+                        "td" | "th" => {
+                            out.push('<');
+                            out.push_str(&tag);
+                            write_display_attrs(out, &tag, &attrs_ref, ctx.clean_links);
+                            out.push('>');
+                            let mut cell_has_content = false;
+                            for child in node.children.borrow().iter() {
+                                walk(
+                                    child,
+                                    out,
+                                    blocked,
+                                    Ctx {
+                                        in_data_cell: true,
+                                        ..ctx
+                                    },
+                                    &mut cell_has_content,
+                                    remaining_depth - 1,
+                                );
+                            }
+                            out.push_str("</");
+                            out.push_str(&tag);
+                            out.push('>');
+                            return;
+                        }
+                        "div" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+                            if ctx.in_data_cell =>
+                        {
+                            let bold = tag.starts_with('h')
+                                || find_attr(&attrs_ref, "style").is_some_and(has_bold_font_weight);
+                            if bold {
+                                out.push_str("<b>");
+                            }
+                            for child in node.children.borrow().iter() {
+                                walk(
+                                    child,
+                                    out,
+                                    blocked,
+                                    Ctx { ..ctx },
+                                    data_cell_has_content,
+                                    remaining_depth - 1,
+                                );
+                            }
+                            if bold {
+                                out.push_str("</b>");
+                            }
+                            if *data_cell_has_content {
+                                out.push_str("<br>");
+                                *data_cell_has_content = false;
+                            }
+                            return;
+                        }
+                        _ => {}
+                    },
+                    TableDisplayMode::None => {}
+                }
+
+                let style = find_attr(&attrs_ref, "style");
+                let heading = if !ctx.in_data_cell && matches!(tag.as_str(), "div" | "p") {
+                    style.and_then(large_font_heading)
+                } else {
+                    None
+                };
+                if let Some(h) = heading {
+                    let _ = write!(out, "<{h}>");
+                    for child in node.children.borrow().iter() {
+                        walk(
+                            child,
+                            out,
+                            blocked,
+                            Ctx { ..ctx },
+                            data_cell_has_content,
+                            remaining_depth - 1,
+                        );
+                    }
+                    let _ = write!(out, "</{h}>");
+                    return;
+                }
+
+                let already_bold = matches!(
+                    tag.as_str(),
+                    "b" | "strong" | "th" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+                );
+                let bold = !already_bold && style.is_some_and(has_bold_font_weight);
+                out.push('<');
+                out.push_str(&tag);
+                write_display_attrs(out, &tag, &attrs_ref, ctx.clean_links);
+                out.push('>');
+                if !is_void_html_tag(&tag) {
+                    if bold {
+                        out.push_str("<b>");
+                    }
+                    for child in node.children.borrow().iter() {
+                        walk(
+                            child,
+                            out,
+                            blocked,
+                            Ctx { ..ctx },
+                            data_cell_has_content,
+                            remaining_depth - 1,
+                        );
+                    }
+                    if bold {
+                        out.push_str("</b>");
+                    }
+                    out.push_str("</");
+                    out.push_str(&tag);
+                    out.push('>');
+                }
+            }
+        }
+    }
+
+    let dom = parse_html_document(html);
+    let mut out = String::with_capacity(html.len());
+    let mut blocked = 0usize;
+    let mut cell_content = false;
+    walk(
+        &dom.document,
+        &mut out,
+        &mut blocked,
+        Ctx {
+            block_remote_images,
+            clean_links,
+            table_mode: TableDisplayMode::None,
+            in_data_cell: false,
+        },
+        &mut cell_content,
+        MAX_DOM_DEPTH,
+    );
+    (out, blocked)
+}
+
+/// Sanitize HTML email bodies for safe native display (legacy default without link cleaning).
+pub fn sanitize_html_for_display(html: &str, block_remote_images: bool) -> (String, usize) {
+    sanitize_html_for_display_with_options(html, block_remote_images, false)
+}
+
+// ---------------------------------------------------------------------------
+// 4. WebView2 沙箱远程图片/CSS 剥离（基于 html5ever DOM）
+// ---------------------------------------------------------------------------
 
 /// Strip remote `<img>`, `<source srcset>`, `<svg><image>`, remote `background` attributes,
 /// remote CSS `url(...)` / `@import` inside `style`/`<style>`, and `<script>` blocks from HTML
 /// while preserving `<head>`, safe `<style>`, `<table>`, safe inline styles, and `data:`/`cid:`
 /// images for sandboxed WebView2 thread rendering.
+fn has_unclosed_trailing_comment(html: &str) -> bool {
+    let Some(last_open) = html.rfind("<!--") else {
+        return false;
+    };
+    !html[last_open + 4..].contains("-->")
+}
+
 pub fn strip_remote_images_for_webview(html: &str) -> (String, usize) {
-    let mut out = String::with_capacity(html.len());
-    let mut blocked_count = 0usize;
-    let mut dropped_svg_image_depth = 0usize;
-    let bytes = html.as_bytes();
-    let len = bytes.len();
-    let mut pos = 0usize;
-
-    while pos < len {
-        let Some(rel) = html[pos..].find('<') else {
-            out.push_str(&html[pos..]);
-            break;
-        };
-        out.push_str(&html[pos..pos + rel]);
-        let tag_start = pos + rel;
-
-        if html[tag_start..].starts_with("<!--") {
-            if let Some(end_rel) = html[tag_start + 4..].find("-->") {
-                let end = tag_start + 4 + end_rel + 3;
-                out.push_str(&html[tag_start..end]);
-                pos = end;
-            } else {
-                out.push_str(&html[tag_start..]);
-                break;
-            }
-            continue;
-        }
-
-        if bytes
-            .get(tag_start + 1)
-            .is_some_and(|b| *b == b'!' || *b == b'?')
-        {
-            if let Some(tag_end) = find_tag_end_quote_aware(html, tag_start + 1) {
-                out.push_str(&html[tag_start..tag_end]);
-                pos = tag_end;
-            } else {
-                out.push_str(&html[tag_start..]);
-                break;
-            }
-            continue;
-        }
-
-        let Some(tag_end) = find_tag_end_quote_aware(html, tag_start + 1) else {
-            out.push_str(&html[tag_start..]);
-            break;
-        };
-
-        let inner = &html[tag_start + 1..tag_end - 1];
-        let trimmed = inner.trim_start();
-        if trimmed.starts_with('/') {
-            let close_name = trimmed[1..]
-                .trim_start()
-                .split(|c: char| c.is_ascii_whitespace() || c == '/')
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if matches!(close_name.as_str(), "image" | "feimage") && dropped_svg_image_depth > 0 {
-                dropped_svg_image_depth -= 1;
-                pos = tag_end;
-                continue;
-            }
-            if close_name == "link" {
-                pos = tag_end;
-                continue;
-            }
-            out.push_str(&html[tag_start..tag_end]);
-            pos = tag_end;
-            continue;
-        }
-
-        let name_end = trimmed
-            .find(|c: char| c.is_ascii_whitespace() || c == '/')
-            .unwrap_or(trimmed.len());
-        let tag_name = trimmed[..name_end].to_ascii_lowercase();
-        let attrs = &trimmed[name_end..];
-        let self_closing = trimmed.trim_end().ends_with('/');
-
-        if tag_name == "script" {
-            pos = find_closing_raw_tag_end(html, tag_end, b"</script").unwrap_or(len);
-            continue;
-        }
-
-        if tag_name == "style" {
-            if let Some(close_end) = find_closing_raw_tag_end(html, tag_end, b"</style") {
-                let close_start = html[tag_end..close_end]
-                    .rfind('<')
-                    .map(|r| tag_end + r)
-                    .unwrap_or(close_end);
-                let css_body = &html[tag_end..close_start];
-                let (clean_css, css_blocked) = sanitize_css_remote_urls(css_body);
-                blocked_count += css_blocked;
-                out.push_str(&html[tag_start..tag_end]);
-                out.push_str(&clean_css);
-                out.push_str(&html[close_start..close_end]);
-                pos = close_end;
-            } else {
-                let (clean_css, css_blocked) = sanitize_css_remote_urls(&html[tag_end..]);
-                blocked_count += css_blocked;
-                out.push_str(&html[tag_start..tag_end]);
-                out.push_str(&clean_css);
-                break;
-            }
-            continue;
-        }
-
-        if tag_name == "link" {
-            if link_attrs_have_remote_url(attrs) {
-                blocked_count += 1;
-            }
-            pos = tag_end;
-            continue;
-        }
-
-        if tag_name == "img" && img_attrs_have_remote_url(attrs) {
-            blocked_count += 1;
-            pos = tag_end;
-            continue;
-        }
-
-        if tag_name == "input" && input_image_attrs_have_remote_url(attrs) {
-            blocked_count += 1;
-            pos = tag_end;
-            continue;
-        }
-
-        if tag_name == "source" && source_attrs_have_remote_url(attrs) {
-            blocked_count += 1;
-            pos = tag_end;
-            continue;
-        }
-
-        if matches!(tag_name.as_str(), "image" | "feimage")
-            && svg_image_attrs_have_remote_url(attrs)
-        {
-            blocked_count += 1;
-            if !self_closing {
-                dropped_svg_image_depth += 1;
-            }
-            pos = tag_end;
-            continue;
-        }
-
-        let (rewritten_tag, tag_blocked) =
-            rewrite_tag_remote_css_and_background(&html[tag_start..tag_end], trimmed, name_end);
-        blocked_count += tag_blocked;
-        out.push_str(&rewritten_tag);
-        pos = tag_end;
+    struct WalkCfg<'a> {
+        emit_doctype: bool,
+        doctype_kw: &'a str,
+        unclosed_trailing_comment: bool,
     }
 
-    (out, blocked_count)
+    fn walk(
+        node: &Handle,
+        out: &mut String,
+        blocked: &mut usize,
+        cfg: &WalkCfg<'_>,
+        remaining_depth: usize,
+    ) {
+        if remaining_depth == 0 {
+            return;
+        }
+        match &node.data {
+            NodeData::Document => {
+                for child in node.children.borrow().iter() {
+                    walk(child, out, blocked, cfg, remaining_depth - 1);
+                }
+            }
+            NodeData::Doctype { name, .. } => {
+                if cfg.emit_doctype && !name.is_empty() {
+                    let _ = write!(out, "<!{} {}>", cfg.doctype_kw, name.as_ref());
+                }
+            }
+            NodeData::Text { contents } => {
+                out.push_str(&escape_html_text(&contents.borrow()));
+            }
+            NodeData::Comment { contents } => {
+                let raw = contents.as_ref();
+                if cfg.unclosed_trailing_comment && !raw.contains("-->") {
+                    let _ = write!(out, "<!--{raw}");
+                } else {
+                    let safe_comment = raw.replace("-->", "--&gt;");
+                    let _ = write!(out, "<!--{safe_comment}-->");
+                }
+            }
+            NodeData::ProcessingInstruction { .. } => {}
+            NodeData::Element { name, attrs, .. } => {
+                let tag_local = name.local.as_ref();
+                let tag_lower = tag_local.to_ascii_lowercase();
+                let attrs_ref = attrs.borrow();
+
+                if tag_lower == "script" {
+                    return;
+                }
+                if tag_lower == "link" {
+                    if link_attrs_have_remote_url(&attrs_ref) {
+                        *blocked += 1;
+                    }
+                    return;
+                }
+                let drop_remote = match tag_lower.as_str() {
+                    "img" => img_attrs_have_remote_url(&attrs_ref),
+                    "input" => input_image_attrs_have_remote_url(&attrs_ref),
+                    "source" => source_attrs_have_remote_url(&attrs_ref),
+                    "image" | "feimage" => svg_image_attrs_have_remote_url(&attrs_ref),
+                    _ => false,
+                };
+                if drop_remote {
+                    *blocked += 1;
+                    return;
+                }
+
+                if tag_lower == "style" {
+                    out.push_str("<style");
+                    for attr in attrs_ref.iter() {
+                        let attr_name = attr_name_str(attr);
+                        let attr_lower = attr_name.to_ascii_lowercase();
+                        if is_event_handler_attr(&attr_lower) {
+                            continue;
+                        }
+                        let _ = write!(
+                            out,
+                            " {}=\"{}\"",
+                            attr_name,
+                            escape_html_attr(attr.value.as_ref())
+                        );
+                    }
+                    out.push('>');
+                    let raw_css = collect_text_content(node);
+                    let (clean_css, css_blocked) =
+                        sanitize_css(&raw_css, CssSanitizeMode::RemoteUrlsOnly);
+                    *blocked += css_blocked;
+                    out.push_str(&clean_css);
+                    out.push_str("</style>");
+                    return;
+                }
+
+                let is_video = tag_lower == "video";
+                out.push('<');
+                out.push_str(tag_local);
+                for attr in attrs_ref.iter() {
+                    let attr_name = attr_name_str(attr);
+                    let attr_lower = attr_name.to_ascii_lowercase();
+                    let val = attr.value.as_ref();
+                    if attr_lower == "background" && is_remote_url_token(val) {
+                        *blocked += 1;
+                        continue;
+                    }
+                    if is_video
+                        && matches!(attr_lower.as_str(), "poster" | "src" | "data-src")
+                        && is_remote_url_token(val)
+                    {
+                        *blocked += 1;
+                        continue;
+                    }
+                    if attr_lower == "style" {
+                        let (clean_css, n) = sanitize_css(val, CssSanitizeMode::RemoteUrlsOnly);
+                        *blocked += n;
+                        let _ = write!(out, " style=\"{}\"", escape_html_attr(&clean_css));
+                        continue;
+                    }
+                    let _ = write!(out, " {}=\"{}\"", attr_name, escape_html_attr(val));
+                }
+
+                let is_svg = name.ns.as_ref() == SVG_NS;
+                let children = node.children.borrow();
+                if is_svg && children.is_empty() {
+                    out.push_str(" />");
+                    return;
+                }
+                out.push('>');
+                if !is_void_html_tag(&tag_lower) {
+                    for child in children.iter() {
+                        walk(child, out, blocked, cfg, remaining_depth - 1);
+                    }
+                    out.push_str("</");
+                    out.push_str(tag_local);
+                    out.push('>');
+                }
+            }
+        }
+    }
+
+    let is_full_doc = contains_document_shell(html);
+    let doctype_kw = if html.contains("<!doctype") {
+        "doctype"
+    } else {
+        "DOCTYPE"
+    };
+    let unclosed_trailing_comment = has_unclosed_trailing_comment(html);
+    let mut out = String::with_capacity(html.len());
+    let mut blocked = 0usize;
+    if is_full_doc {
+        let dom = parse_html_document(html);
+        let cfg = WalkCfg {
+            emit_doctype: true,
+            doctype_kw,
+            unclosed_trailing_comment,
+        };
+        walk(&dom.document, &mut out, &mut blocked, &cfg, MAX_DOM_DEPTH);
+    } else {
+        let dom = parse_html_fragment(html);
+        let cfg = WalkCfg {
+            emit_doctype: false,
+            doctype_kw,
+            unclosed_trailing_comment,
+        };
+        for child in fragment_root_children(&dom) {
+            walk(&child, &mut out, &mut blocked, &cfg, MAX_DOM_DEPTH);
+        }
+    }
+    (out, blocked)
 }
 
 /// Convert plain text into escaped HTML paragraphs so it can be rendered in a

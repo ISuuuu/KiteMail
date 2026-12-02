@@ -1,11 +1,14 @@
 //! Local database encryption-at-rest key management & SQLCipher boundary.
 //!
-//! Note on offline build boundary:
-//! `desktop/Cargo.lock` bundles `rusqlite` with standard `sqlite3` (`bundled`),
-//! without `sqlcipher`. Therefore `is_sqlcipher_available()` returns `false`
-//! unless built with a SQLCipher-enabled `libsqlite3-sys`. All key generation,
-//! validation, Windows Credential Manager storage, and plain/encrypted file
-//! state detection are fully implemented and ready.
+//! # 模块接线状态与边界说明
+//! - **当前状态**：预留模块，当前**未接入**主缓存（`cache/`）与设置 UI 读写流程。
+//! - **离线构建边界**：
+//!   `Cargo.lock` 中 `rusqlite` 仅绑定标准 `sqlite3`（`bundled`），未启用 `sqlcipher`，
+//!   因此 [`is_sqlcipher_available`] 在标准构建下固定返回 `false`。当 `encrypt == true`
+//!   且运行时不支持 SQLCipher 时，[`prepare_with_store`] 会直接返回
+//!   [`Problem::SqlCipherUnsupported`]，不会提前生成密钥或伪造加密状态。
+//! - **已就绪能力**：32 字节随机密钥生成与内存清零、十六进制校验、Windows 凭据管理器存储
+//!   （[`WindowsKeyringStore`]）以及明文/密文 SQLite 文件头探测（[`file_state`]）。
 
 use std::io::Read;
 use std::path::Path;
@@ -248,6 +251,41 @@ mod tests {
             WindowsKeyringStore::default().service,
             crate::secrets::current_service_name()
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn key_debug_redaction_and_file_state_edge_cases() {
+        let key = Key::generate().unwrap();
+        assert_eq!(format!("{key:?}"), "Key(..)");
+        assert!(Key::from_hex(&"z".repeat(64)).is_none());
+
+        let dir =
+            std::env::temp_dir().join(format!("kitemail-at-rest-edge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let missing = dir.join("missing.db");
+        assert_eq!(file_state(&missing).unwrap(), FileState::Missing);
+
+        let empty = dir.join("empty.db");
+        std::fs::write(&empty, b"").unwrap();
+        assert_eq!(file_state(&empty).unwrap(), FileState::Missing);
+
+        let store = MemStore(RefCell::new(None));
+        assert_eq!(
+            prepare_with_store(&missing, false, &store).unwrap(),
+            Protection::Plain
+        );
+
+        let encrypted = dir.join("cipher.db");
+        std::fs::write(&encrypted, b"not-sqlite-header-bytes").unwrap();
+        assert_eq!(file_state(&encrypted).unwrap(), FileState::Encrypted);
+        assert_eq!(
+            prepare_with_store(&encrypted, false, &store),
+            Err(Problem::SqlCipherUnsupported)
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

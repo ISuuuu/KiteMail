@@ -12,6 +12,12 @@
 //! 不追求完整的 CommonMark 兼容（表格、脚注、定义列表等留给原版
 //! `src/mail/markdown/` 的完整移植，见 WP-12）。
 
+use std::fmt::Write as _;
+
+use markup5ever_rcdom::{Handle, NodeData};
+
+use crate::html_sanitize::{self, CssSanitizeMode};
+
 /// 写信正文的四种格式。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ComposeFormat {
@@ -275,12 +281,9 @@ fn render_markdown(md: &str, hard_breaks: bool) -> String {
 
 /// 围栏代码块的开头：返回围栏字符（`` ` `` 或 `~`）与长度。
 fn fence_open(line: &str) -> Option<char> {
-    for ch in ['`', '~'] {
-        if line.len() >= 3 && line.chars().take(3).all(|c| c == ch) {
-            return Some(ch);
-        }
-    }
-    None
+    ['`', '~']
+        .into_iter()
+        .find(|&ch| line.len() >= 3 && line.chars().take(3).all(|c| c == ch))
 }
 
 /// 是否是该围栏代码块的收尾行。
@@ -346,7 +349,7 @@ fn inline(text: &str) -> String {
     while idx < chars.len() {
         if chars[idx] == '`' {
             let run = chars[idx..].iter().take_while(|c| **c == '`').count();
-            let ticks: String = std::iter::repeat('`').take(run).collect();
+            let ticks = "`".repeat(run);
             let tail: String = chars[idx + run..].iter().collect();
             if let Some(end) = tail.find(&ticks) {
                 let code: String = chars[idx + run..idx + run + tail[..end].chars().count()]
@@ -374,7 +377,7 @@ fn inline(text: &str) -> String {
     // 避免后续 replace_wrapped(..., "_", ...) 破坏 URL 或属性中的下划线。
     out = replace_pairs(&out, "![", "](", ")", |alt, src| {
         let trimmed = src.trim();
-        if is_safe_markdown_image_url(trimmed) {
+        if html_sanitize::is_safe_markdown_image_uri(trimmed) {
             let html = format!("<img src=\"{}\" alt=\"{}\">", trimmed, alt.trim());
             let idx = codes.len();
             codes.push(html);
@@ -385,7 +388,7 @@ fn inline(text: &str) -> String {
     });
     out = replace_pairs(&out, "[", "](", ")", |label, href| {
         let trimmed = href.trim();
-        if is_safe_markdown_link_url(trimmed) {
+        if html_sanitize::is_safe_http_mailto_uri(trimmed, true) {
             let open_tag = format!("<a href=\"{trimmed}\">");
             let idx = codes.len();
             codes.push(open_tag);
@@ -812,238 +815,210 @@ impl Sink for PlainSink {
     }
 }
 
-/// 线性扫描 HTML：只认识写信场景里会出现的标签，未知标签直接丢弃（保留其文本）。
+/// 基于 HTML5 DOM 扫描 HTML：只认识写信场景里会出现的标签，脚本/样式等非正文块整块丢弃，
+/// 其余未知标签保留其文本。
 fn scan_html(html: &str, writer: &mut BlockWriter) {
-    let mut cursor = 0usize;
-    let bytes = html.as_bytes();
-    let mut inline_stack: Vec<InlineKind> = Vec::new();
-    let mut pre_depth = 0usize;
-    // 列表嵌套：true 表示有序列表。
-    let mut list_stack: Vec<bool> = Vec::new();
-    // 链接的 href 在 `</a>` 时才需要，暂存。
-    let mut pending_href: Option<String> = None;
+    struct WalkState {
+        pre_depth: usize,
+        list_stack: Vec<bool>,
+    }
 
-    while cursor < html.len() {
-        if bytes[cursor] == b'<' {
-            let Some(end) = html[cursor..].find('>').map(|offset| cursor + offset) else {
-                break;
-            };
-            let raw = &html[cursor + 1..end];
-            let (closing, _self_closing, name, attrs) = parse_tag(raw);
-            let tag = name.as_str();
-
-            match (closing, tag) {
-                (true, "p") | (true, "div") | (true, "section") | (true, "article") => {
-                    writer.block_boundary();
+    fn walk(
+        node: &Handle,
+        writer: &mut BlockWriter,
+        state: &mut WalkState,
+        remaining_depth: usize,
+    ) {
+        if remaining_depth == 0 {
+            return;
+        }
+        match &node.data {
+            NodeData::Document | NodeData::Doctype { .. } => {
+                for child in node.children.borrow().iter() {
+                    walk(child, writer, state, remaining_depth - 1);
                 }
-                (false, "p") | (false, "div") | (false, "section") | (false, "article") => {
-                    writer.block_boundary();
+            }
+            NodeData::Comment { .. } | NodeData::ProcessingInstruction { .. } => {}
+            NodeData::Text { contents } => {
+                let raw = contents.borrow();
+                let text = if state.pre_depth == 0 {
+                    collapse_whitespace(&raw)
+                } else {
+                    raw.replace('\u{00A0}', " ")
+                };
+                if !text.is_empty() {
+                    writer.text(&text);
                 }
-                (_, "br") => {
-                    writer.sink.newline();
-                    writer.at_line_start = true;
+            }
+            NodeData::Element { name, attrs, .. } => {
+                let tag = name.local.as_ref().to_ascii_lowercase();
+                if matches!(
+                    tag.as_str(),
+                    "script"
+                        | "style"
+                        | "head"
+                        | "noscript"
+                        | "template"
+                        | "svg"
+                        | "math"
+                        | "iframe"
+                        | "object"
+                ) {
+                    return;
                 }
-                (_, "hr") => {
-                    writer.block_boundary();
-                    writer.sink.open_block(BlockKind::Rule);
-                    writer.at_line_start = true;
-                    writer.block_boundary();
-                }
-                (false, "h1")
-                | (false, "h2")
-                | (false, "h3")
-                | (false, "h4")
-                | (false, "h5")
-                | (false, "h6") => {
-                    writer.block_boundary();
-                    let level = tag[1..].parse::<usize>().unwrap_or(1);
-                    writer.sink.open_block(BlockKind::Heading(level));
-                    writer.at_line_start = true;
-                }
-                (true, "h1")
-                | (true, "h2")
-                | (true, "h3")
-                | (true, "h4")
-                | (true, "h5")
-                | (true, "h6") => {
-                    writer.sink.close_block(BlockKind::Heading(1));
-                    writer.block_boundary();
-                }
-                (false, "ul") => {
-                    writer.block_boundary();
-                    list_stack.push(false);
-                    writer.sink.open_block(BlockKind::BulletList);
-                }
-                (true, "ul") => {
-                    list_stack.pop();
-                    writer.sink.close_block(BlockKind::BulletList);
-                    writer.block_boundary();
-                }
-                (false, "ol") => {
-                    writer.block_boundary();
-                    list_stack.push(true);
-                    writer.sink.open_block(BlockKind::OrderedList);
-                }
-                (true, "ol") => {
-                    list_stack.pop();
-                    writer.sink.close_block(BlockKind::OrderedList);
-                    writer.block_boundary();
-                }
-                (false, "li") => {
-                    let ordered = *list_stack.last().unwrap_or(&false);
-                    writer.line_start();
-                    writer.sink.open_block(BlockKind::Item(ordered));
-                    writer.at_line_start = false;
-                }
-                (true, "li") => {
-                    writer.sink.close_block(BlockKind::Item(false));
-                    writer.at_line_start = true;
-                }
-                (false, "blockquote") => {
-                    writer.block_boundary();
-                    writer.sink.open_block(BlockKind::Quote);
-                    writer.at_line_start = false;
-                }
-                (true, "blockquote") => {
-                    writer.sink.close_block(BlockKind::Quote);
-                    writer.block_boundary();
-                }
-                (false, "pre") => {
-                    writer.block_boundary();
-                    writer.sink.open_block(BlockKind::Pre);
-                    writer.at_line_start = true;
-                    pre_depth += 1;
-                }
-                (true, "pre") => {
-                    pre_depth = pre_depth.saturating_sub(1);
-                    writer.sink.close_block(BlockKind::Pre);
-                    writer.block_boundary();
-                }
-                (false, "strong") | (false, "b") => {
-                    writer.sink.open_inline(InlineKind::Strong);
-                    inline_stack.push(InlineKind::Strong);
-                }
-                (true, "strong") | (true, "b") => {
-                    close_inline(writer, &mut inline_stack, InlineKind::Strong)
-                }
-                (false, "em") | (false, "i") => {
-                    writer.sink.open_inline(InlineKind::Em);
-                    inline_stack.push(InlineKind::Em);
-                }
-                (true, "em") | (true, "i") => {
-                    close_inline(writer, &mut inline_stack, InlineKind::Em)
-                }
-                (false, "s") | (false, "del") | (false, "strike") => {
-                    writer.sink.open_inline(InlineKind::Strike);
-                    inline_stack.push(InlineKind::Strike);
-                }
-                (true, "s") | (true, "del") | (true, "strike") => {
-                    close_inline(writer, &mut inline_stack, InlineKind::Strike)
-                }
-                (false, "code") if pre_depth == 0 => {
-                    writer.sink.open_inline(InlineKind::Code);
-                    inline_stack.push(InlineKind::Code);
-                }
-                (true, "code") if pre_depth == 0 => {
-                    close_inline(writer, &mut inline_stack, InlineKind::Code)
-                }
-                (false, "a") => {
-                    pending_href = attr_value(&attrs, "href");
-                    writer.sink.open_inline(InlineKind::Link);
-                    inline_stack.push(InlineKind::Link);
-                }
-                (true, "a") => {
-                    close_inline(writer, &mut inline_stack, InlineKind::Link);
-                    if let Some(href) = pending_href.take() {
-                        if !href.is_empty() {
-                            writer.sink.text(&format!("({href})"));
+                match tag.as_str() {
+                    "p" | "div" | "section" | "article" => {
+                        writer.block_boundary();
+                        for child in node.children.borrow().iter() {
+                            walk(child, writer, state, remaining_depth - 1);
+                        }
+                        writer.block_boundary();
+                    }
+                    "br" => {
+                        writer.sink.newline();
+                        writer.at_line_start = true;
+                    }
+                    "hr" => {
+                        writer.block_boundary();
+                        writer.sink.open_block(BlockKind::Rule);
+                        writer.at_line_start = true;
+                        writer.block_boundary();
+                    }
+                    "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                        writer.block_boundary();
+                        let level = tag[1..].parse::<usize>().unwrap_or(1);
+                        writer.sink.open_block(BlockKind::Heading(level));
+                        writer.at_line_start = true;
+                        for child in node.children.borrow().iter() {
+                            walk(child, writer, state, remaining_depth - 1);
+                        }
+                        writer.sink.close_block(BlockKind::Heading(level));
+                        writer.block_boundary();
+                    }
+                    "ul" => {
+                        writer.block_boundary();
+                        state.list_stack.push(false);
+                        writer.sink.open_block(BlockKind::BulletList);
+                        for child in node.children.borrow().iter() {
+                            walk(child, writer, state, remaining_depth - 1);
+                        }
+                        state.list_stack.pop();
+                        writer.sink.close_block(BlockKind::BulletList);
+                        writer.block_boundary();
+                    }
+                    "ol" => {
+                        writer.block_boundary();
+                        state.list_stack.push(true);
+                        writer.sink.open_block(BlockKind::OrderedList);
+                        for child in node.children.borrow().iter() {
+                            walk(child, writer, state, remaining_depth - 1);
+                        }
+                        state.list_stack.pop();
+                        writer.sink.close_block(BlockKind::OrderedList);
+                        writer.block_boundary();
+                    }
+                    "li" => {
+                        let ordered = *state.list_stack.last().unwrap_or(&false);
+                        writer.line_start();
+                        writer.sink.open_block(BlockKind::Item(ordered));
+                        writer.at_line_start = false;
+                        for child in node.children.borrow().iter() {
+                            walk(child, writer, state, remaining_depth - 1);
+                        }
+                        writer.sink.close_block(BlockKind::Item(ordered));
+                        writer.at_line_start = true;
+                    }
+                    "blockquote" => {
+                        writer.block_boundary();
+                        writer.sink.open_block(BlockKind::Quote);
+                        writer.at_line_start = false;
+                        for child in node.children.borrow().iter() {
+                            walk(child, writer, state, remaining_depth - 1);
+                        }
+                        writer.sink.close_block(BlockKind::Quote);
+                        writer.block_boundary();
+                    }
+                    "pre" => {
+                        writer.block_boundary();
+                        writer.sink.open_block(BlockKind::Pre);
+                        writer.at_line_start = true;
+                        state.pre_depth += 1;
+                        for child in node.children.borrow().iter() {
+                            walk(child, writer, state, remaining_depth - 1);
+                        }
+                        state.pre_depth = state.pre_depth.saturating_sub(1);
+                        writer.sink.close_block(BlockKind::Pre);
+                        writer.block_boundary();
+                    }
+                    "strong" | "b" => {
+                        writer.sink.open_inline(InlineKind::Strong);
+                        for child in node.children.borrow().iter() {
+                            walk(child, writer, state, remaining_depth - 1);
+                        }
+                        writer.sink.close_inline(InlineKind::Strong);
+                    }
+                    "em" | "i" => {
+                        writer.sink.open_inline(InlineKind::Em);
+                        for child in node.children.borrow().iter() {
+                            walk(child, writer, state, remaining_depth - 1);
+                        }
+                        writer.sink.close_inline(InlineKind::Em);
+                    }
+                    "s" | "del" | "strike" => {
+                        writer.sink.open_inline(InlineKind::Strike);
+                        for child in node.children.borrow().iter() {
+                            walk(child, writer, state, remaining_depth - 1);
+                        }
+                        writer.sink.close_inline(InlineKind::Strike);
+                    }
+                    "code" if state.pre_depth == 0 => {
+                        writer.sink.open_inline(InlineKind::Code);
+                        for child in node.children.borrow().iter() {
+                            walk(child, writer, state, remaining_depth - 1);
+                        }
+                        writer.sink.close_inline(InlineKind::Code);
+                    }
+                    "a" => {
+                        let href =
+                            html_sanitize::find_attr(&attrs.borrow(), "href").map(str::to_string);
+                        writer.sink.open_inline(InlineKind::Link);
+                        for child in node.children.borrow().iter() {
+                            walk(child, writer, state, remaining_depth - 1);
+                        }
+                        writer.sink.close_inline(InlineKind::Link);
+                        if let Some(href) = href {
+                            if !href.is_empty() {
+                                writer.sink.text(&format!("({href})"));
+                            }
+                        }
+                    }
+                    "img" => {
+                        let attrs_ref = attrs.borrow();
+                        let src = html_sanitize::find_attr(&attrs_ref, "src").unwrap_or_default();
+                        let alt = html_sanitize::find_attr(&attrs_ref, "alt").unwrap_or_default();
+                        writer.sink.image(alt, src);
+                    }
+                    _ => {
+                        for child in node.children.borrow().iter() {
+                            walk(child, writer, state, remaining_depth - 1);
                         }
                     }
                 }
-                (_, "img") => {
-                    let src = attr_value(&attrs, "src").unwrap_or_default();
-                    let alt = attr_value(&attrs, "alt").unwrap_or_default();
-                    writer.sink.image(&alt, &src);
-                }
-                _ => {}
             }
-            cursor = end + 1;
-            continue;
         }
-
-        // 文本：读到下一个 `<` 为止。
-        let next = html[cursor..]
-            .find('<')
-            .map(|offset| cursor + offset)
-            .unwrap_or(html.len());
-        let mut text = decode_entities(&html[cursor..next]);
-        if pre_depth == 0 {
-            // 非代码块里的空白折成一个空格（HTML 的空白折叠规则），
-            // 但行首/行尾的缩进换行直接丢掉。
-            text = collapse_whitespace(&text);
-        }
-        if !text.is_empty() {
-            writer.text(&text);
-        }
-        cursor = next;
     }
-}
 
-fn close_inline(writer: &mut BlockWriter, stack: &mut Vec<InlineKind>, kind: InlineKind) {
-    if let Some(pos) = stack.iter().rposition(|item| *item == kind) {
-        stack.truncate(pos);
-        writer.sink.close_inline(kind);
-    }
-}
-
-/// 解析 `<tag attr="v">`：返回（是否闭合、是否自闭合、标签名（小写）、原始属性串）。
-fn parse_tag(raw: &str) -> (bool, bool, String, String) {
-    let raw = raw.trim();
-    let self_closing = raw.ends_with('/');
-    let raw = raw.trim_end_matches('/').trim_end();
-    let closing = raw.starts_with('/');
-    let raw = if closing { &raw[1..] } else { raw };
-    let name_end = raw.find(|c: char| c.is_whitespace()).unwrap_or(raw.len());
-    let name = raw[..name_end].to_ascii_lowercase();
-    (closing, self_closing, name, raw[name_end..].to_string())
-}
-
-/// 从属性串里取一个属性值（支持双引号、单引号与无引号）。
-fn attr_value(attrs: &str, key: &str) -> Option<String> {
-    let lower = attrs.to_ascii_lowercase();
-    let mut search_from = 0usize;
-    while let Some(pos) = lower[search_from..].find(key) {
-        let at = search_from + pos;
-        // 属性名必须从边界开始（前面是空白），避免 `data-href` 命中 `href`。
-        let boundary_ok = at > 0
-            && attrs[..at]
-                .chars()
-                .next_back()
-                .is_some_and(|c| c.is_whitespace());
-        if !boundary_ok {
-            search_from = at + key.len();
-            continue;
-        }
-        let rest = &attrs[at + key.len()..];
-        let rest = rest.trim_start();
-        let Some(rest) = rest.strip_prefix('=') else {
-            search_from = at + key.len();
-            continue;
-        };
-        let rest = rest.trim_start();
-        let value = if let Some(inner) = rest.strip_prefix('"') {
-            inner.split('"').next().unwrap_or("").to_string()
-        } else if let Some(inner) = rest.strip_prefix('\'') {
-            inner.split('\'').next().unwrap_or("").to_string()
-        } else {
-            rest.split(|c: char| c.is_whitespace())
-                .next()
-                .unwrap_or("")
-                .to_string()
-        };
-        return Some(decode_entities(&value));
-    }
-    None
+    let mut state = WalkState {
+        pre_depth: 0,
+        list_stack: Vec::new(),
+    };
+    let dom = html_sanitize::parse_html_document(html);
+    walk(
+        &dom.document,
+        writer,
+        &mut state,
+        html_sanitize::MAX_DOM_DEPTH,
+    );
 }
 
 /// HTML 空白折叠：连续空白合成一个空格。
@@ -1066,793 +1041,149 @@ fn collapse_whitespace(text: &str) -> String {
 
 /// HTML 转义（`& < > "`）。
 fn escape_html(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            _ => out.push(ch),
+    html_sanitize::escape_html_attr(text)
+}
+
+fn write_embeddable_attrs(out: &mut String, attrs: &[html5ever::Attribute]) {
+    for attr in attrs {
+        let name = html_sanitize::attr_name_str(attr);
+        let name_lower = name.to_ascii_lowercase();
+        if html_sanitize::is_event_handler_attr(&name_lower) || name_lower == "srcdoc" {
+            continue;
+        }
+        let val = attr.value.as_ref();
+        if matches!(
+            name_lower.as_str(),
+            "href" | "src" | "action" | "formaction" | "poster" | "background" | "xlink:href"
+        ) && !html_sanitize::is_safe_embed_attr_uri(&name_lower, val)
+        {
+            continue;
+        }
+        if name_lower == "style" {
+            if html_sanitize::has_dangerous_inline_css(val) {
+                continue;
+            }
+            let (sanitized_style, _) = html_sanitize::sanitize_css(val, CssSanitizeMode::EmbedSafe);
+            let _ = write!(
+                out,
+                " style=\"{}\"",
+                html_sanitize::escape_html_attr(&sanitized_style)
+            );
+            continue;
+        }
+        let _ = write!(
+            out,
+            " {}=\"{}\"",
+            name,
+            html_sanitize::escape_html_attr(val)
+        );
+    }
+}
+
+fn serialize_embeddable_node(
+    node: &Handle,
+    out: &mut String,
+    emit_doctype: bool,
+    remaining_depth: usize,
+) {
+    if remaining_depth == 0 {
+        return;
+    }
+    match &node.data {
+        NodeData::Document => {
+            for child in node.children.borrow().iter() {
+                serialize_embeddable_node(child, out, emit_doctype, remaining_depth - 1);
+            }
+        }
+        NodeData::Doctype { name, .. } => {
+            if emit_doctype && !name.is_empty() {
+                let _ = write!(out, "<!DOCTYPE {}>", name.as_ref());
+            }
+        }
+        NodeData::Text { contents } => {
+            out.push_str(&html_sanitize::escape_html_text(&contents.borrow()));
+        }
+        NodeData::Comment { .. } | NodeData::ProcessingInstruction { .. } => {}
+        NodeData::Element { name, attrs, .. } => {
+            let tag_local = name.local.as_ref();
+            let tag_lower = tag_local.to_ascii_lowercase();
+            if matches!(
+                tag_lower.as_str(),
+                "script"
+                    | "iframe"
+                    | "form"
+                    | "object"
+                    | "embed"
+                    | "template"
+                    | "noscript"
+                    | "svg"
+                    | "math"
+                    | "base"
+                    | "meta"
+                    | "link"
+            ) {
+                return;
+            }
+            let attrs_ref = attrs.borrow();
+            if tag_lower == "style" {
+                out.push_str("<style");
+                write_embeddable_attrs(out, &attrs_ref);
+                out.push('>');
+                let raw_css = html_sanitize::collect_text_content(node);
+                let (clean_css, _) =
+                    html_sanitize::sanitize_css(&raw_css, CssSanitizeMode::EmbedSafe);
+                out.push_str(&clean_css);
+                out.push_str("</style>");
+                return;
+            }
+            out.push('<');
+            out.push_str(tag_local);
+            write_embeddable_attrs(out, &attrs_ref);
+            out.push('>');
+            if !html_sanitize::is_void_html_tag(&tag_lower) {
+                for child in node.children.borrow().iter() {
+                    serialize_embeddable_node(child, out, emit_doctype, remaining_depth - 1);
+                }
+                out.push_str("</");
+                out.push_str(tag_local);
+                out.push('>');
+            }
         }
     }
-    out
 }
 
-fn normalized_uri_for_scheme_check(raw: &str) -> String {
-    let decoded = decode_entities(raw);
-    decoded
-        .chars()
-        .filter(|c| !c.is_ascii_control() && !c.is_whitespace())
-        .collect::<String>()
-        .to_ascii_lowercase()
-}
-
-fn is_safe_markdown_link_url(raw: &str) -> bool {
-    let norm = normalized_uri_for_scheme_check(raw);
-    norm.starts_with("http://") || norm.starts_with("https://") || norm.starts_with("mailto:")
-}
-
-fn is_safe_markdown_image_url(raw: &str) -> bool {
-    let norm = normalized_uri_for_scheme_check(raw);
-    norm.starts_with("http://")
-        || norm.starts_with("https://")
-        || (norm.starts_with("data:image/") && !norm.starts_with("data:image/svg"))
-}
-
-fn is_safe_embed_attr_uri(attr_name: &str, raw: &str) -> bool {
-    let norm = normalized_uri_for_scheme_check(raw);
-    if norm.is_empty() {
-        return true;
-    }
-    if attr_name == "href" || attr_name == "xlink:href" {
-        norm.starts_with("http://")
-            || norm.starts_with("https://")
-            || norm.starts_with("mailto:")
-            || norm.starts_with('#')
-    } else {
-        norm.starts_with("http://")
-            || norm.starts_with("https://")
-            || norm.starts_with("cid:")
-            || is_safe_data_image_uri(&norm)
-    }
-}
-
-fn is_safe_data_image_uri(norm_lower: &str) -> bool {
-    let Some(rest) = norm_lower.strip_prefix("data:image/") else {
-        return false;
-    };
-    ["png", "jpeg", "jpg", "gif", "webp", "bmp", "avif"]
-        .iter()
-        .any(|ext| {
-            rest.strip_prefix(ext)
-                .is_some_and(|after| after.starts_with(';') || after.starts_with(','))
-        })
-}
-
-/// 净化内嵌 HTML 片段：移除 `<script>` / `<iframe>` / `<form>` / `<base>` / `<meta>` / `<link>` /
+/// 基于 HTML5 DOM 净化内嵌 HTML 片段：移除 `<script>` / `<iframe>` / `<form>` / `<base>` / `<meta>` / `<link>` /
 /// `<svg>` / `<math>` / `<template>` / `<noscript>`，净化 `<style>`，
 /// 剥离 `on*` 事件属性与危险 URI（`javascript:` / `vbscript:` / 非图片 `data:` 等）。
 pub fn sanitize_embeddable_html(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
-    let mut cursor = 0usize;
-    let bytes = html.as_bytes();
-
-    while cursor < html.len() {
-        if bytes[cursor] != b'<' {
-            let next = html[cursor..]
-                .find('<')
-                .map(|rel| cursor + rel)
-                .unwrap_or(html.len());
-            out.push_str(&html[cursor..next]);
-            cursor = next;
-            continue;
+    if html_sanitize::contains_document_shell(html) {
+        let dom = html_sanitize::parse_html_document(html);
+        serialize_embeddable_node(&dom.document, &mut out, true, html_sanitize::MAX_DOM_DEPTH);
+    } else {
+        let dom = html_sanitize::parse_html_fragment(html);
+        for child in html_sanitize::fragment_root_children(&dom) {
+            serialize_embeddable_node(&child, &mut out, false, html_sanitize::MAX_DOM_DEPTH);
         }
+    }
+    out
+}
 
-        // 跳过注释边界检查：原样保留或忽略，避免截断。
-        if html[cursor..].starts_with("<!--") {
-            let end = html[cursor + 4..]
-                .find("-->")
-                .map(|rel| cursor + 4 + rel + 3)
-                .unwrap_or(html.len());
-            out.push_str(&html[cursor..end]);
-            cursor = end;
-            continue;
-        }
-
-        // 查找标签结束 `>`，忽略引号内部的 `>`。
-        let Some(tag_end) = find_tag_close_gt(html, cursor + 1) else {
-            out.push_str(&html[cursor..]);
-            break;
-        };
-        let raw_inside = &html[cursor + 1..tag_end];
-        let trimmed = raw_inside.trim();
-        let closing = trimmed.starts_with('/');
-        let after_slash = if closing {
-            trimmed[1..].trim_start()
-        } else {
-            trimmed
-        };
-        let name_end = after_slash
-            .find(|c: char| c.is_whitespace() || c == '/')
-            .unwrap_or(after_slash.len());
-        let tag_lower = after_slash[..name_end].to_ascii_lowercase();
-        let self_closing = !closing && trimmed.ends_with('/');
-
-        // HTML 文本/原始元素即使写成 `<script/>` 也不会自闭合，必须吞掉到闭合标签为止。
-        if matches!(
-            tag_lower.as_str(),
-            "script" | "iframe" | "form" | "object" | "embed" | "template" | "noscript"
-        ) {
-            cursor = tag_end + 1;
-            let never_self_closes = matches!(
-                tag_lower.as_str(),
-                "script" | "iframe" | "template" | "noscript"
-            );
-            if !closing && (never_self_closes || !self_closing) {
-                let lower_rest = html[cursor..].to_ascii_lowercase();
-                if let Some((_, rel_close)) = find_closing_tag_span(&lower_rest, &tag_lower) {
-                    cursor += rel_close;
-                } else {
-                    // 未闭合的高危标签：直接丢弃后续内容，避免残留可执行载荷。
-                    break;
-                }
-            }
-            continue;
-        }
-
-        // SVG / MathML 在 HTML5 中支持 `<svg/>` 自闭合；非自闭合时整块剥离。
-        if matches!(tag_lower.as_str(), "svg" | "math") {
-            cursor = tag_end + 1;
-            if !closing && !self_closing {
-                let lower_rest = html[cursor..].to_ascii_lowercase();
-                if let Some((_, rel_close)) = find_closing_tag_span(&lower_rest, &tag_lower) {
-                    cursor += rel_close;
-                } else {
-                    break;
-                }
-            }
-            continue;
-        }
-
-        if matches!(tag_lower.as_str(), "base" | "meta" | "link") {
-            cursor = tag_end + 1;
-            continue;
-        }
-
-        if tag_lower == "style" && !closing {
-            let attrs_raw = after_slash[name_end..].trim_end().trim_end_matches('/');
-            let sanitized_attrs = sanitize_tag_attributes(attrs_raw);
-            out.push_str("<style");
-            out.push_str(&sanitized_attrs);
-            out.push('>');
-            cursor = tag_end + 1;
-            let lower_rest = html[cursor..].to_ascii_lowercase();
-            if let Some((rel_css_end, rel_after_close)) =
-                find_closing_tag_span(&lower_rest, "style")
-            {
-                let clean_css = sanitize_css_for_embed(&html[cursor..cursor + rel_css_end]);
-                out.push_str(&clean_css);
-                out.push_str("</style>");
-                cursor += rel_after_close;
-            } else {
-                let clean_css = sanitize_css_for_embed(&html[cursor..]);
-                out.push_str(&clean_css);
-                out.push_str("</style>");
-                break;
-            }
-            continue;
-        }
-
-        if closing
-            || tag_lower.is_empty()
-            || tag_lower.starts_with('!')
-            || tag_lower.starts_with('?')
+fn has_body_tag(html: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    let mut from = 0usize;
+    while let Some(rel) = lower[from..].find("<body") {
+        let after = from + rel + 5;
+        if lower[after..]
+            .chars()
+            .next()
+            .is_some_and(|c| c == '>' || c.is_ascii_whitespace() || c == '/')
         {
-            out.push_str(&html[cursor..=tag_end]);
-            cursor = tag_end + 1;
-            continue;
+            return true;
         }
-
-        let attrs_slice = if self_closing {
-            after_slash[name_end..].trim_end().trim_end_matches('/')
-        } else {
-            &after_slash[name_end..]
-        };
-        let sanitized_attrs = sanitize_tag_attributes(attrs_slice);
-        out.push('<');
-        out.push_str(&after_slash[..name_end]);
-        out.push_str(&sanitized_attrs);
-        if self_closing {
-            out.push_str(" /");
-        }
-        out.push('>');
-        cursor = tag_end + 1;
-    }
-
-    out
-}
-
-fn find_tag_close_gt(html: &str, start: usize) -> Option<usize> {
-    let bytes = html.as_bytes();
-    let mut i = start;
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        let b = bytes[i];
-        match quote {
-            Some(q) if b == q => quote = None,
-            Some(_) => {}
-            None if b == b'"' || b == b'\'' => quote = Some(b),
-            None if b == b'>' => return Some(i),
-            None => {}
-        }
-        i += 1;
-    }
-    None
-}
-
-fn find_closing_tag_span(lower_rest: &str, tag_lower: &str) -> Option<(usize, usize)> {
-    let close_pat = format!("</{tag_lower}");
-    let open_pat = format!("<{tag_lower}");
-    let is_raw_text = matches!(tag_lower, "script" | "style");
-    let mut depth = 1usize;
-    let mut pos = 0usize;
-    let bytes = lower_rest.as_bytes();
-
-    while pos < bytes.len() {
-        let Some(rel) = lower_rest[pos..].find('<') else {
-            break;
-        };
-        let tag_start = pos + rel;
-        if lower_rest[tag_start..].starts_with(&close_pat) {
-            let after = tag_start + close_pat.len();
-            let valid = lower_rest[after..]
-                .chars()
-                .next()
-                .is_some_and(|c| c == '>' || c.is_ascii_whitespace() || c == '/');
-            if valid {
-                let end = lower_rest[after..]
-                    .find('>')
-                    .map(|gt| after + gt + 1)
-                    .unwrap_or(lower_rest.len());
-                if is_raw_text || depth <= 1 {
-                    return Some((tag_start, end));
-                }
-                depth -= 1;
-                pos = end;
-                continue;
-            }
-        } else if !is_raw_text && lower_rest[tag_start..].starts_with(&open_pat) {
-            let after = tag_start + open_pat.len();
-            let valid = lower_rest[after..]
-                .chars()
-                .next()
-                .is_some_and(|c| c == '>' || c.is_ascii_whitespace() || c == '/');
-            if valid {
-                if let Some(gt_end) = find_tag_close_gt(lower_rest, after) {
-                    let inside = lower_rest[after..gt_end].trim_end();
-                    if !inside.ends_with('/') {
-                        depth += 1;
-                    }
-                    pos = gt_end + 1;
-                    continue;
-                }
-            }
-        }
-        pos = tag_start + 1;
-    }
-    None
-}
-
-fn decode_css_escapes_for_embed(raw: &str) -> String {
-    if !raw.contains('\\') {
-        return raw.to_string();
-    }
-    let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.char_indices().peekable();
-    while let Some((idx, ch)) = chars.next() {
-        if ch != '\\' {
-            out.push(ch);
-            continue;
-        }
-        let rest = &raw[idx + 1..];
-        if rest.is_empty() {
-            break;
-        }
-        if rest.starts_with("\r\n") {
-            chars.next();
-            chars.next();
-            continue;
-        }
-        if rest.starts_with('\n') || rest.starts_with('\r') {
-            chars.next();
-            continue;
-        }
-        let mut hex_len = 0usize;
-        for b in rest.bytes().take(6) {
-            if b.is_ascii_hexdigit() {
-                hex_len += 1;
-            } else {
-                break;
-            }
-        }
-        if hex_len > 0 {
-            if let Ok(code) = u32::from_str_radix(&rest[..hex_len], 16) {
-                if let Some(decoded) = char::from_u32(code).filter(|c| *c != '\0') {
-                    out.push(decoded);
-                    for _ in 0..hex_len {
-                        chars.next();
-                    }
-                    if chars
-                        .peek()
-                        .is_some_and(|(_, next_ch)| next_ch.is_ascii_whitespace())
-                    {
-                        chars.next();
-                    }
-                    continue;
-                }
-            }
-        }
-        if let Some((_, escaped)) = chars.next() {
-            out.push(escaped);
-        }
-    }
-    out
-}
-
-fn strip_css_comments_and_escapes(raw: &str) -> String {
-    let mut no_comments = String::with_capacity(raw.len());
-    let bytes = raw.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            i = raw[i + 2..]
-                .find("*/")
-                .map(|rel| i + 2 + rel + 2)
-                .unwrap_or(bytes.len());
-            continue;
-        }
-        let ch = raw[i..].chars().next().unwrap();
-        no_comments.push(ch);
-        i += ch.len_utf8();
-    }
-    decode_css_escapes_for_embed(&no_comments)
-}
-
-fn read_css_ident_decoded(css: &str, start: usize) -> Option<(String, usize)> {
-    let bytes = css.as_bytes();
-    let mut i = start;
-    let mut ident = String::new();
-    while i < bytes.len() && ident.len() < 32 {
-        let b = bytes[i];
-        if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
-            ident.push(b.to_ascii_lowercase() as char);
-            i += 1;
-        } else if b == b'\\' {
-            let rest = &css[i + 1..];
-            if rest.is_empty() || rest.starts_with('\n') || rest.starts_with('\r') {
-                return None;
-            }
-            let mut hex_len = 0usize;
-            for hb in rest.bytes().take(6) {
-                if hb.is_ascii_hexdigit() {
-                    hex_len += 1;
-                } else {
-                    break;
-                }
-            }
-            if hex_len > 0 {
-                let code = u32::from_str_radix(&rest[..hex_len], 16).ok()?;
-                let ch = char::from_u32(code).filter(|c| *c != '\0')?;
-                ident.push(ch.to_ascii_lowercase());
-                i += 1 + hex_len;
-                if i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                    i += 1;
-                }
-            } else {
-                let ch = rest.chars().next()?;
-                ident.push(ch.to_ascii_lowercase());
-                i += 1 + ch.len_utf8();
-            }
-        } else {
-            break;
-        }
-    }
-    if ident.is_empty() {
-        None
-    } else {
-        Some((ident, i))
-    }
-}
-
-fn is_safe_css_url_value(raw_arg: &str) -> bool {
-    let trimmed = raw_arg.trim();
-    let b = trimmed.as_bytes();
-    let unquoted = if b.len() >= 2
-        && ((b[0] == b'"' && b[b.len() - 1] == b'"') || (b[0] == b'\'' && b[b.len() - 1] == b'\''))
-    {
-        &trimmed[1..trimmed.len() - 1]
-    } else {
-        trimmed
-    };
-    let decoded = decode_css_escapes_for_embed(unquoted);
-    let compact: String = decoded
-        .chars()
-        .filter(|c| !c.is_ascii_control() && !c.is_whitespace())
-        .collect::<String>()
-        .to_ascii_lowercase();
-    if compact.is_empty() {
-        return true;
-    }
-    compact.starts_with('#') || compact.starts_with("cid:") || is_safe_data_image_uri(&compact)
-}
-
-fn find_css_paren_end(css: &str, open_paren_pos: usize) -> Option<usize> {
-    let bytes = css.as_bytes();
-    let mut j = open_paren_pos + 1;
-    let mut quote: Option<u8> = None;
-    let mut depth = 1usize;
-    while j < bytes.len() {
-        let b = bytes[j];
-        match quote {
-            Some(_) if b == b'\\' && j + 1 < bytes.len() => j += 2,
-            Some(q) if b == q => {
-                quote = None;
-                j += 1;
-            }
-            Some(_) => j += 1,
-            None if b == b'"' || b == b'\'' => {
-                quote = Some(b);
-                j += 1;
-            }
-            None if b == b'(' => {
-                depth += 1;
-                j += 1;
-            }
-            None if b == b')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(j + 1);
-                }
-                j += 1;
-            }
-            None => j += 1,
-        }
-    }
-    None
-}
-
-fn find_css_decl_or_stmt_end(
-    css: &str,
-    start: usize,
-    stop_at_newline: bool,
-) -> (usize, Option<u8>) {
-    let bytes = css.as_bytes();
-    let mut i = start;
-    let mut quote: Option<u8> = None;
-    let mut paren_depth = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        match quote {
-            Some(_) if b == b'\\' && i + 1 < bytes.len() => i += 2,
-            Some(q) if b == q => {
-                quote = None;
-                i += 1;
-            }
-            Some(_) => i += 1,
-            None if i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'*' => {
-                i = css[i + 2..]
-                    .find("*/")
-                    .map(|rel| i + 2 + rel + 2)
-                    .unwrap_or(bytes.len());
-            }
-            None if b == b'"' || b == b'\'' => {
-                quote = Some(b);
-                i += 1;
-            }
-            None if b == b'(' => {
-                paren_depth += 1;
-                i += 1;
-            }
-            None if b == b')' => {
-                paren_depth = paren_depth.saturating_sub(1);
-                i += 1;
-            }
-            None if paren_depth == 0 && (b == b';' || b == b'}' || b == b'{') => {
-                return (i, Some(b));
-            }
-            None if paren_depth == 0 && stop_at_newline && (b == b'\n' || b == b'\r') => {
-                return (i, Some(b));
-            }
-            None => i += 1,
-        }
-    }
-    (bytes.len(), None)
-}
-
-fn sanitize_css_for_embed(css: &str) -> String {
-    let mut out = String::with_capacity(css.len());
-    let bytes = css.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    let mut at_decl_start = true;
-
-    while i < len {
-        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            let end = css[i + 2..]
-                .find("*/")
-                .map(|rel| i + 2 + rel + 2)
-                .unwrap_or(len);
-            out.push_str(&css[i..end]);
-            i = end;
-            continue;
-        }
-
-        if bytes[i].is_ascii_whitespace() {
-            out.push(bytes[i] as char);
-            i += 1;
-            continue;
-        }
-
-        if bytes[i] == b'{' || bytes[i] == b';' || bytes[i] == b'}' {
-            out.push(bytes[i] as char);
-            at_decl_start = true;
-            i += 1;
-            continue;
-        }
-
-        // 拦截 @import（含 @\69mport / @\import 等 CSS 转义形式）。
-        if bytes[i] == b'@' {
-            if let Some((kw, after_kw)) = read_css_ident_decoded(css, i + 1) {
-                if kw == "import"
-                    && bytes.get(after_kw).is_some_and(|b| {
-                        b.is_ascii_whitespace() || *b == b'"' || *b == b'\'' || *b == b'/'
-                    })
-                {
-                    let (stmt_end, delim) = find_css_decl_or_stmt_end(css, after_kw, true);
-                    i = if delim == Some(b';') {
-                        stmt_end + 1
-                    } else {
-                        stmt_end
-                    };
-                    at_decl_start = true;
-                    continue;
-                }
-            }
-        }
-
-        let is_ident_boundary = i == 0
-            || !(bytes[i - 1].is_ascii_alphanumeric()
-                || bytes[i - 1] == b'-'
-                || bytes[i - 1] == b'_');
-        if is_ident_boundary {
-            if let Some((ident, after_ident)) = read_css_ident_decoded(css, i) {
-                let mut k = after_ident;
-                while k < len && bytes[k].is_ascii_whitespace() {
-                    k += 1;
-                }
-
-                // 拦截声明级的 position:fixed / behavior / -moz-binding。
-                if at_decl_start && k < len && bytes[k] == b':' {
-                    let (val_end, delim) = find_css_decl_or_stmt_end(css, k + 1, false);
-                    if delim != Some(b'{') {
-                        if ident == "behavior" || ident == "-moz-binding" {
-                            i = if delim == Some(b';') {
-                                val_end + 1
-                            } else {
-                                val_end
-                            };
-                            at_decl_start = true;
-                            continue;
-                        }
-                        if ident == "position" {
-                            let val_decoded = strip_css_comments_and_escapes(&css[k + 1..val_end]);
-                            let val_norm = val_decoded.trim().to_ascii_lowercase();
-                            let val_core = val_norm
-                                .strip_suffix("important")
-                                .map(|s| s.trim_end().strip_suffix('!').unwrap_or(s).trim_end())
-                                .unwrap_or(val_norm.as_str());
-                            if val_core == "fixed" {
-                                out.push_str("position: static");
-                                if delim == Some(b';') {
-                                    out.push(';');
-                                    i = val_end + 1;
-                                } else {
-                                    i = val_end;
-                                }
-                                at_decl_start = true;
-                                continue;
-                            }
-                        }
-                    }
-                }
-
-                // 拦截 url(...) / expression(...) / image-set(...) / -webkit-image-set(...)。
-                if k < len && bytes[k] == b'(' {
-                    if let Some(call_end) = find_css_paren_end(css, k) {
-                        if ident == "expression" {
-                            out.push_str("none");
-                            i = call_end;
-                            at_decl_start = false;
-                            continue;
-                        }
-                        if ident == "url" {
-                            let inner = &css[k + 1..call_end - 1];
-                            if is_safe_css_url_value(inner) {
-                                out.push_str(&css[i..call_end]);
-                            } else {
-                                out.push_str("none");
-                            }
-                            i = call_end;
-                            at_decl_start = false;
-                            continue;
-                        }
-                        if ident == "image-set" || ident == "-webkit-image-set" {
-                            let inner = &css[k + 1..call_end - 1];
-                            let clean_inner = sanitize_css_for_embed(inner);
-                            if image_set_has_unsafe_string(&clean_inner) {
-                                out.push_str("none");
-                            } else {
-                                out.push_str(&css[i..k + 1]);
-                                out.push_str(&clean_inner);
-                                out.push(')');
-                            }
-                            i = call_end;
-                            at_decl_start = false;
-                            continue;
-                        }
-                    }
-                }
-            }
-        }
-
-        at_decl_start = false;
-        let ch = css[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-
-    out
-}
-
-fn image_set_has_unsafe_string(inner: &str) -> bool {
-    let bytes = inner.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'"' || b == b'\'' {
-            let before = inner[..i].trim_end();
-            let in_type = before.to_ascii_lowercase().ends_with("type(");
-            let mut j = i + 1;
-            while j < bytes.len() {
-                if bytes[j] == b'\\' && j + 1 < bytes.len() {
-                    j += 2;
-                    continue;
-                }
-                if bytes[j] == b {
-                    break;
-                }
-                j += 1;
-            }
-            let lit = &inner[i + 1..j.min(bytes.len())];
-            if !in_type && !is_safe_css_url_value(lit) {
-                return true;
-            }
-            i = (j + 1).min(bytes.len());
-            continue;
-        }
-        i += 1;
+        from = after;
     }
     false
-}
-
-fn sanitize_tag_attributes(attrs: &str) -> String {
-    let mut out = String::new();
-    let bytes = attrs.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        let name_start = i;
-        while i < bytes.len()
-            && !bytes[i].is_ascii_whitespace()
-            && bytes[i] != b'='
-            && bytes[i] != b'/'
-        {
-            i += 1;
-        }
-        let name = &attrs[name_start..i];
-        if name.is_empty() {
-            continue;
-        }
-        let name_lower = name.to_ascii_lowercase();
-
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        let (has_val, raw_val_token, unquoted_val) = if i < bytes.len() && bytes[i] == b'=' {
-            i += 1;
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
-                let q = bytes[i];
-                let tok_start = i;
-                i += 1;
-                let val_start = i;
-                while i < bytes.len() && bytes[i] != q {
-                    i += 1;
-                }
-                let val_end = i;
-                if i < bytes.len() {
-                    i += 1;
-                }
-                (true, &attrs[tok_start..i], &attrs[val_start..val_end])
-            } else {
-                let val_start = i;
-                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-                    i += 1;
-                }
-                (true, &attrs[val_start..i], &attrs[val_start..i])
-            }
-        } else {
-            (false, "", "")
-        };
-
-        let is_event = name_lower.starts_with("on")
-            && name_lower
-                .as_bytes()
-                .get(2)
-                .is_some_and(u8::is_ascii_alphabetic);
-        if is_event || name_lower == "srcdoc" {
-            continue;
-        }
-        if matches!(
-            name_lower.as_str(),
-            "href" | "src" | "action" | "formaction" | "poster" | "background" | "xlink:href"
-        ) && has_val
-            && !is_safe_embed_attr_uri(&name_lower, unquoted_val)
-        {
-            continue;
-        }
-        if name_lower == "style" && has_val {
-            let decoded_style = decode_entities(unquoted_val);
-            let decoded_css = strip_css_comments_and_escapes(&decoded_style);
-            let norm_style: String = decoded_css
-                .chars()
-                .filter(|c| !c.is_ascii_control() && !c.is_whitespace())
-                .collect::<String>()
-                .to_ascii_lowercase();
-            if norm_style.contains("javascript:")
-                || norm_style.contains("vbscript:")
-                || norm_style.contains("expression(")
-                || norm_style.contains("-moz-binding")
-                || norm_style.contains("behavior:")
-            {
-                continue;
-            }
-            let sanitized_style = sanitize_css_for_embed(&decoded_style);
-            if sanitized_style != decoded_style {
-                let escaped = escape_html(&sanitized_style);
-                out.push_str(" style=\"");
-                out.push_str(&escaped);
-                out.push('"');
-                continue;
-            }
-        }
-
-        out.push(' ');
-        out.push_str(name);
-        if has_val {
-            out.push('=');
-            out.push_str(raw_val_token);
-        }
-    }
-    out
 }
 
 /// 从完整邮件 HTML 中提取可安全嵌入到另一封邮件正文中的片段：
@@ -1863,166 +1194,87 @@ pub fn extract_embeddable_html(raw_html: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    // 仅使用 ASCII 小写转换，保证字节偏移与原字符串严格对齐。
-    let lower = trimmed.to_ascii_lowercase();
-
-    // 收集所有 <style ...>...</style>（通常在 <head> 中，转发 HTML 邮件依赖它们还原样式）。
-    let mut styles = String::new();
-    let mut search_from = 0usize;
-    while let Some(rel_start) = lower[search_from..].find("<style") {
-        let start = search_from + rel_start;
-        let after_tag = start + 6;
-        let valid_boundary = lower[after_tag..]
-            .chars()
-            .next()
-            .is_some_and(|c| c == '>' || c.is_ascii_whitespace());
-        if !valid_boundary {
-            search_from = after_tag;
-            continue;
-        }
-        let Some((_, end_rel)) = find_closing_tag_span(&lower[after_tag..], "style") else {
-            break;
-        };
-        let end = after_tag + end_rel;
-        styles.push_str(&trimmed[start..end]);
-        styles.push('\n');
-        search_from = end;
+    if !html_sanitize::contains_document_shell(trimmed) {
+        return sanitize_embeddable_html(trimmed);
     }
 
-    // 查找 <body>...</body>。
-    let body_fragment = if let Some(body_open_start) = find_tag_start(&lower, "<body") {
-        if let Some(rel_gt) = lower[body_open_start..].find('>') {
-            let open_tag = &trimmed[body_open_start..body_open_start + rel_gt + 1];
-            let content_start = body_open_start + rel_gt + 1;
-            let content_end = lower[content_start..]
-                .rfind("</body>")
-                .map(|rel| content_start + rel)
-                .unwrap_or(trimmed.len());
-            let inner = trimmed[content_start..content_end].trim();
-            if let Some(style_attr) = extract_style_attr(open_tag) {
-                format!("<div style=\"{}\">{inner}</div>", escape_html(&style_attr))
-            } else {
-                format!("<div>{inner}</div>")
+    fn find_element(node: &Handle, target: &str, depth: usize) -> Option<Handle> {
+        if depth == 0 {
+            return None;
+        }
+        if let NodeData::Element { name, .. } = &node.data {
+            if name.local.as_ref().eq_ignore_ascii_case(target) {
+                return Some(node.clone());
             }
-        } else {
-            trimmed.to_string()
         }
-    } else {
-        // 没有 <body> 时去掉外层 <!DOCTYPE> / <html> / <head>...</head> 壳。
-        strip_document_shell(trimmed, &lower)
-    };
-
-    let combined = if styles.is_empty() {
-        body_fragment
-    } else if body_fragment.contains("<style") {
-        // <body> 内部已经自带的 <style> 无需重复前置，仅保留 <head> 中的 <style>。
-        let head_styles = extract_head_styles(trimmed, &lower);
-        if head_styles.is_empty() {
-            body_fragment
-        } else {
-            format!("{head_styles}{body_fragment}")
+        for child in node.children.borrow().iter() {
+            if let Some(found) = find_element(child, target, depth - 1) {
+                return Some(found);
+            }
         }
-    } else {
-        format!("{styles}{body_fragment}")
-    };
-    sanitize_embeddable_html(&combined)
-}
-
-fn find_tag_start(lower: &str, prefix: &str) -> Option<usize> {
-    let mut from = 0usize;
-    while let Some(rel) = lower[from..].find(prefix) {
-        let pos = from + rel;
-        let after = pos + prefix.len();
-        if lower[after..]
-            .chars()
-            .next()
-            .is_some_and(|c| c == '>' || c.is_ascii_whitespace() || c == '/')
-        {
-            return Some(pos);
-        }
-        from = after;
-    }
-    None
-}
-
-fn extract_head_styles(trimmed: &str, lower: &str) -> String {
-    let Some(head_start) = find_tag_start(lower, "<head") else {
-        return String::new();
-    };
-    let Some(rel_end) = lower[head_start..].find("</head>") else {
-        return String::new();
-    };
-    let head_slice = &trimmed[head_start..head_start + rel_end];
-    let head_lower = &lower[head_start..head_start + rel_end];
-    let mut out = String::new();
-    let mut pos = 0usize;
-    while let Some(rel_s) = head_lower[pos..].find("<style") {
-        let s = pos + rel_s;
-        let after = s + 6;
-        if !head_lower[after..]
-            .chars()
-            .next()
-            .is_some_and(|c| c == '>' || c.is_ascii_whitespace())
-        {
-            pos = after;
-            continue;
-        }
-        let Some((_, rel_e)) = find_closing_tag_span(&head_lower[after..], "style") else {
-            break;
-        };
-        let e = after + rel_e;
-        out.push_str(&head_slice[s..e]);
-        out.push('\n');
-        pos = e;
-    }
-    out
-}
-
-fn extract_style_attr(open_tag: &str) -> Option<String> {
-    let lower = open_tag.to_ascii_lowercase();
-    let idx = lower.find("style=")?;
-    let rest = &open_tag[idx + "style=".len()..];
-    let mut chars = rest.chars();
-    let quote = chars.next()?;
-    if quote != '"' && quote != '\'' {
-        return None;
-    }
-    let after_quote = &rest[quote.len_utf8()..];
-    let end = after_quote.find(quote)?;
-    let val = after_quote[..end].trim();
-    if val.is_empty() {
         None
-    } else {
-        Some(val.to_string())
     }
-}
 
-fn strip_document_shell(trimmed: &str, lower: &str) -> String {
-    let mut s = trimmed.to_string();
-    let mut l = lower.to_string();
-    if let Some(head_start) = find_tag_start(&l, "<head") {
-        if let Some(rel_end) = l[head_start..].find("</head>") {
-            let head_end = head_start + rel_end + "</head>".len();
-            s.replace_range(head_start..head_end, "");
-            l = s.to_ascii_lowercase();
+    fn collect_head_styles(node: &Handle, out: &mut String, depth: usize) {
+        if depth == 0 {
+            return;
+        }
+        if let NodeData::Element { name, .. } = &node.data {
+            let tag = name.local.as_ref().to_ascii_lowercase();
+            if tag == "style" {
+                serialize_embeddable_node(node, out, false, depth);
+                out.push('\n');
+                return;
+            }
+            if matches!(
+                tag.as_str(),
+                "script" | "noscript" | "template" | "svg" | "math"
+            ) {
+                return;
+            }
+        }
+        for child in node.children.borrow().iter() {
+            collect_head_styles(child, out, depth - 1);
         }
     }
-    if let Some(dt_start) = l.find("<!doctype") {
-        if let Some(rel_gt) = l[dt_start..].find('>') {
-            s.replace_range(dt_start..dt_start + rel_gt + 1, "");
-            l = s.to_ascii_lowercase();
+
+    let dom = html_sanitize::parse_html_document(trimmed);
+    let has_explicit_body = has_body_tag(trimmed);
+    let mut out = String::with_capacity(trimmed.len());
+
+    if let Some(head) = find_element(&dom.document, "head", 8) {
+        collect_head_styles(&head, &mut out, html_sanitize::MAX_DOM_DEPTH);
+    }
+
+    if let Some(body) = find_element(&dom.document, "body", 8) {
+        let body_style = if let NodeData::Element { attrs, .. } = &body.data {
+            html_sanitize::find_attr(&attrs.borrow(), "style")
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !html_sanitize::has_dangerous_inline_css(s))
+                .map(|s| html_sanitize::sanitize_css(s, CssSanitizeMode::EmbedSafe).0)
+                .filter(|s| !s.trim().is_empty())
+        } else {
+            None
+        };
+        let mut body_inner = String::new();
+        for child in body.children.borrow().iter() {
+            serialize_embeddable_node(child, &mut body_inner, false, html_sanitize::MAX_DOM_DEPTH);
+        }
+        let body_inner = body_inner.trim();
+        if let Some(style) = body_style {
+            let _ = write!(
+                out,
+                "<div style=\"{}\">{body_inner}</div>",
+                html_sanitize::escape_html_attr(&style)
+            );
+        } else if has_explicit_body {
+            let _ = write!(out, "<div>{body_inner}</div>");
+        } else {
+            out.push_str(body_inner);
         }
     }
-    if let Some(html_start) = find_tag_start(&l, "<html") {
-        if let Some(rel_gt) = l[html_start..].find('>') {
-            s.replace_range(html_start..html_start + rel_gt + 1, "");
-            l = s.to_ascii_lowercase();
-        }
-    }
-    if let Some(html_end) = l.rfind("</html>") {
-        s.replace_range(html_end..html_end + "</html>".len(), "");
-    }
-    s.trim().to_string()
+
+    out
 }
 
 /// 将写信编辑区的正文（附言 + 纯文本引用）与原邮件完整 HTML 合并：
@@ -2112,87 +1364,9 @@ pub fn compose_with_quoted_html(
     format!("{before_html}{header_html}{quoted_block}{trailing_sig_html}")
 }
 
-/// HTML 实体还原（命名实体 + 十进制 / 十六进制数字实体，兼容无分号与超长零填充）。
+#[cfg(test)]
 fn decode_entities(text: &str) -> String {
-    if !text.contains('&') {
-        return text.to_string();
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find('&') {
-        out.push_str(&rest[..start]);
-        rest = &rest[start + 1..];
-        if let Some(after_hash) = rest.strip_prefix('#') {
-            let (hex, digits_src) = match after_hash.strip_prefix(['x', 'X']) {
-                Some(h) => (true, h),
-                None => (false, after_hash),
-            };
-            let len = digits_src
-                .bytes()
-                .take_while(|b| {
-                    if hex {
-                        b.is_ascii_hexdigit()
-                    } else {
-                        b.is_ascii_digit()
-                    }
-                })
-                .count();
-            if len > 0 {
-                let raw_digits = &digits_src[..len];
-                let trimmed_digits = raw_digits.trim_start_matches('0');
-                let code = if trimmed_digits.is_empty() {
-                    None
-                } else if trimmed_digits.len() > 8 {
-                    None
-                } else {
-                    u32::from_str_radix(trimmed_digits, if hex { 16 } else { 10 }).ok()
-                };
-                if let Some(ch) = code.and_then(|n| (n != 0).then(|| char::from_u32(n)).flatten()) {
-                    out.push(ch);
-                }
-                rest = digits_src[len..]
-                    .strip_prefix(';')
-                    .unwrap_or(&digits_src[len..]);
-                continue;
-            }
-            out.push('&');
-            continue;
-        }
-
-        if let Some(semi) = rest.find(';').filter(|&i| i > 0 && i <= 12) {
-            let entity = &rest[..semi];
-            let decoded = match entity {
-                "hellip" => Some('…'),
-                "mdash" => Some('—'),
-                "ndash" => Some('–'),
-                "ldquo" => Some('“'),
-                "rdquo" => Some('”'),
-                "lsquo" => Some('‘'),
-                "rsquo" => Some('’'),
-                _ => match entity.to_ascii_lowercase().as_str() {
-                    "amp" => Some('&'),
-                    "lt" => Some('<'),
-                    "gt" => Some('>'),
-                    "quot" => Some('"'),
-                    "apos" => Some('\''),
-                    "nbsp" => Some(' '),
-                    "colon" => Some(':'),
-                    "sol" => Some('/'),
-                    "tab" => Some('\t'),
-                    "newline" => Some('\n'),
-                    _ => None,
-                },
-            };
-            if let Some(ch) = decoded {
-                out.push(ch);
-                rest = &rest[semi + 1..];
-                continue;
-            }
-        }
-        out.push('&');
-    }
-    out.push_str(rest);
-    out
+    html_sanitize::decode_html_entities(text)
 }
 
 #[cfg(test)]

@@ -806,9 +806,6 @@ pub struct AppPreferences {
     /// 已读回执策略：`"ask"` / `"always"` / `"never"`。
     #[serde(default = "default_read_receipt_policy")]
     pub read_receipt_policy: String,
-    /// 本地数据库加密（SQLCipher 后端暂缺，仅存配置，不伪造加密行为）。
-    #[serde(default)]
-    pub encrypt_stored_mail: bool,
     /// 前台无操作自动锁屏分钟数（`0` = 从不，默认 `15`）。
     #[serde(default = "default_app_lock_idle_minutes")]
     pub app_lock_idle_minutes: u32,
@@ -831,12 +828,10 @@ pub struct AppPreferences {
     /// WP-07：收藏文件夹（Favorites 分区；按收藏顺序排列）。
     #[serde(default)]
     pub sidebar_favorite_folders: Vec<SidebarFolderRef>,
-    /// WP-07：隐藏文件夹（不渲染在侧边栏账号树中）。
+    /// 历史遗留隐藏文件夹列表（已由 [`AccountConfig::hidden_folders`] 取代）。
     ///
-    /// 已废弃（审计第 7 项）：隐藏状态的唯一生效来源是 [`AccountConfig::hidden_folders`]。
-    /// 本字段只用于把旧版本写入的记录迁移进账号配置，见
-    /// [`migrate_sidebar_hidden_folders`] / [`commit_hidden_folder_migration`]；
-    /// 迁移完成后保留为空，不再参与侧栏判定。
+    /// 保留本字段仅用于启动时将旧版 `preferences.toml` 记录迁移进账号配置
+    ///（见 [`migrate_sidebar_hidden_folders`] / [`commit_hidden_folder_migration`]）。
     #[serde(default)]
     pub sidebar_hidden_folders: Vec<SidebarFolderRef>,
     /// WP-07：自定义文件夹的特殊角色指定（覆盖按路径推断的角色分类）。
@@ -1406,7 +1401,6 @@ impl Default for AppPreferences {
             use_gravatar: false,
             sender_logos: false,
             read_receipt_policy: default_read_receipt_policy(),
-            encrypt_stored_mail: false,
             app_lock_idle_minutes: default_app_lock_idle_minutes(),
             app_lock_background_timeout: default_app_lock_background_timeout(),
             app_lock_on_system_lock: true,
@@ -2133,7 +2127,7 @@ pub fn data_dir() -> PathBuf {
     #[cfg(not(test))]
     {
         static CACHED_DATA_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-        return CACHED_DATA_DIR.get_or_init(compute_data_dir).clone();
+        CACHED_DATA_DIR.get_or_init(compute_data_dir).clone()
     }
     #[cfg(test)]
     {
@@ -2218,6 +2212,14 @@ pub fn resolve_mail_data_dir_in(app_data_dir: &Path) -> PathBuf {
     default_mail_data_dir_in(app_data_dir)
 }
 
+fn is_single_normal_path_component(trimmed: &str) -> bool {
+    let mut comps = Path::new(trimmed).components();
+    matches!(
+        (comps.next(), comps.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    )
+}
+
 /// 判断目录名是否为单一合法的普通子目录名（防路径穿越及 Windows 保留设备名）。
 pub fn is_valid_single_dir_name(name: &str) -> bool {
     let trimmed = name.trim();
@@ -2235,10 +2237,8 @@ pub fn is_valid_single_dir_name(name: &str) -> bool {
     {
         return false;
     }
-    let mut comps = Path::new(trimmed).components();
-    match (comps.next(), comps.next()) {
-        (Some(std::path::Component::Normal(_)), None) => {}
-        _ => return false,
+    if !is_single_normal_path_component(trimmed) {
+        return false;
     }
     !is_windows_reserved_name(trimmed)
 }
@@ -2277,38 +2277,59 @@ pub(crate) fn is_windows_reserved_name(name: &str) -> bool {
     )
 }
 
-/// 将邮箱地址归一化为安全可读的 Windows 账号目录名（如 `user@outlook.com`）。
-pub fn normalize_email_storage_dir(email: &str) -> String {
-    let cleaned: String = email
+/// 规范化的 Windows 文件/目录名片段清理器：替换 Windows 禁止字符与控制字符为 `_`，
+/// 可选替换空白字符并截断最大字符数，去除首尾 `.` 与空白，命中 Windows 保留设备名时加 `_` 前缀。
+pub(crate) fn sanitize_windows_component(
+    raw: &str,
+    replace_whitespace: bool,
+    max_chars: Option<usize>,
+) -> Option<String> {
+    let cleaned: String = raw
         .trim()
-        .to_lowercase()
         .chars()
         .map(|c| match c {
             '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
-            c if c.is_control() || c.is_whitespace() => '_',
+            c if c.is_control() || (replace_whitespace && c.is_whitespace()) => '_',
             other => other,
         })
         .collect();
-    let trimmed = cleaned.trim_matches(|c| c == '.' || c == ' ');
-    let mut safe = if trimmed.is_empty() {
-        "account".to_string()
-    } else if trimmed.chars().count() > 120 {
-        trimmed
+    let trimmed = cleaned.trim_matches(['.', ' ']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut safe = match max_chars {
+        Some(limit) if trimmed.chars().count() > limit => trimmed
             .chars()
-            .take(120)
+            .take(limit)
             .collect::<String>()
-            .trim_end_matches(|c| c == '.' || c == ' ')
-            .to_string()
-    } else {
-        trimmed.to_string()
+            .trim_end_matches(['.', ' '])
+            .to_string(),
+        _ => trimmed.to_string(),
     };
     if safe.is_empty() {
-        safe = "account".to_string();
+        return None;
     }
     if is_windows_reserved_name(&safe) {
         safe = format!("_{safe}");
     }
-    safe
+    Some(safe)
+}
+
+/// 规范公共 Windows 文件名清理器：替换非法字符并规避 Windows 保留名，结果为空时使用 `fallback`。
+pub fn sanitize_windows_filename(name: &str, fallback: &str) -> String {
+    sanitize_windows_component(name, false, None).unwrap_or_else(|| {
+        if fallback.is_empty() {
+            "attachment".to_string()
+        } else {
+            fallback.to_string()
+        }
+    })
+}
+
+/// 将邮箱地址归一化为安全可读的 Windows 账号目录名（如 `user@outlook.com`）。
+pub fn normalize_email_storage_dir(email: &str) -> String {
+    let lowered = email.trim().to_lowercase();
+    sanitize_windows_component(&lowered, true, Some(120)).unwrap_or_else(|| "account".to_string())
 }
 
 /// 为指定账号确定不冲突的邮件存储子目录名：优先采用显式且合法的 `account.storage_dir`，
@@ -2473,10 +2494,8 @@ pub fn avatar_path_in(dir: &Path, name: &str) -> Option<PathBuf> {
     {
         return None;
     }
-    let mut comps = Path::new(trimmed).components();
-    match (comps.next(), comps.next()) {
-        (Some(std::path::Component::Normal(_)), None) => {}
-        _ => return None,
+    if !is_single_normal_path_component(trimmed) {
+        return None;
     }
     let p = avatars_dir_in(dir).join(trimmed);
     p.is_file().then_some(p)
@@ -2979,7 +2998,7 @@ fn read_known_instances_raw(registry_dir: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// 在指定注册目录（通常为 `%LOCALAPPDATA%\Hylki`）中登记当前活跃配置目录，并自动清理已不存在的旧目录。
+/// 在指定注册目录（通常为 `%LOCALAPPDATA%\KiteMail`）中登记当前活跃配置目录，并自动清理已不存在的旧目录。
 pub(crate) fn register_known_data_dir_in(
     registry_dir: &Path,
     data_dir: &Path,
@@ -3645,11 +3664,13 @@ smtp_separate_credentials = false
         let _ = fs::remove_dir_all(&base);
         let _ = fs::remove_dir_all(&restore);
 
-        let mut prefs = AppPreferences::default();
-        prefs.theme_id = "midnight".to_string();
-        prefs.undo_send_secs = 10;
-        prefs.date_style = "year_first".to_string();
-        prefs.clock_style = "24h".to_string();
+        let prefs = AppPreferences {
+            theme_id: "midnight".to_string(),
+            undo_send_secs: 10,
+            date_style: "year_first".to_string(),
+            clock_style: "24h".to_string(),
+            ..Default::default()
+        };
         save_preferences_in(&base, &prefs).expect("save prefs");
         upsert_account_in(
             &base,
@@ -3688,11 +3709,13 @@ smtp_separate_credentials = false
         let dir =
             std::env::temp_dir().join(format!("hylki-backup-endpoint-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let mut account = AccountConfig::default();
-        account.id = 991;
-        account.email = "backup-security@example.invalid".to_string();
-        account.imap_host = "original.example.invalid".to_string();
-        save_accounts_in(&dir, &[account.clone()]).unwrap();
+        let account = AccountConfig {
+            id: 991,
+            email: "backup-security@example.invalid".to_string(),
+            imap_host: "original.example.invalid".to_string(),
+            ..Default::default()
+        };
+        save_accounts_in(&dir, std::slice::from_ref(&account)).unwrap();
         let prefs = AppPreferences::default();
         save_preferences_in(&dir, &prefs).unwrap();
         let mut replacement = account.clone();
@@ -3746,8 +3769,10 @@ smtp_separate_credentials = false
 
     #[test]
     fn legacy_sender_allowlist_cannot_unblock_another_message() {
-        let mut prefs = AppPreferences::default();
-        prefs.block_remote_images = true;
+        let mut prefs = AppPreferences {
+            block_remote_images: true,
+            ..Default::default()
+        };
         prefs.allow_remote_sender("someone@example.invalid");
         assert!(!prefs.allow_message_images(false));
         assert!(prefs.allow_message_images(true));
@@ -3769,8 +3794,10 @@ smtp_separate_credentials = false
             imap_host: "attacker.invalid".to_string(),
             ..AccountConfig::default()
         };
-        let (merged, added) =
-            crate::cache::merge_imported_accounts(&[existing.clone()], &[skipped.clone()]);
+        let (merged, added) = crate::cache::merge_imported_accounts(
+            std::slice::from_ref(&existing),
+            std::slice::from_ref(&skipped),
+        );
         assert_eq!(added, 0);
         assert!(validate_discovered_account_import(&dir, &[existing], &[skipped], &merged).is_ok());
     }
@@ -4076,59 +4103,63 @@ smtp_separate_credentials = false
         assert!(default_server_saves_sent_for_email("user@outlook.com"));
         assert!(!default_server_saves_sent_for_email("user@company.example"));
 
-        let mut acc = AccountConfig::default();
-        acc.quota_used_bytes = Some(1_200_000_000);
-        acc.quota_total_bytes = Some(15_000_000_000);
-        acc.aliases.push(SendAsAlias {
-            name: "Sales".to_string(),
-            email: "sales@example.com".to_string(),
-            reply_to: "support@example.com".to_string(),
-            is_default: true,
-        });
-        acc.signatures = vec![
-            NamedSignature {
-                name: "商务".to_string(),
-                body: "<b>Best</b>".to_string(),
-                is_html: true,
+        let acc = AccountConfig {
+            quota_used_bytes: Some(1_200_000_000),
+            quota_total_bytes: Some(15_000_000_000),
+            aliases: vec![SendAsAlias {
+                name: "Sales".to_string(),
+                email: "sales@example.com".to_string(),
+                reply_to: "support@example.com".to_string(),
+                is_default: true,
+            }],
+            signatures: vec![
+                NamedSignature {
+                    name: "商务".to_string(),
+                    body: "<b>Best</b>".to_string(),
+                    is_html: true,
+                },
+                NamedSignature {
+                    name: "简短".to_string(),
+                    body: "Thx".to_string(),
+                    is_html: false,
+                },
+            ],
+            default_new_signature: Some(0),
+            default_reply_signature: Some(1),
+            special_folders: SpecialFoldersConfig {
+                sent: "Sent".to_string(),
+                drafts: "Drafts".to_string(),
+                trash: "Trash".to_string(),
+                junk: "Junk".to_string(),
+                archive: "Archive".to_string(),
+                server_saves_sent: true,
             },
-            NamedSignature {
-                name: "简短".to_string(),
-                body: "Thx".to_string(),
-                is_html: false,
-            },
-        ];
-        acc.default_new_signature = Some(0);
-        acc.default_reply_signature = Some(1);
-        acc.special_folders = SpecialFoldersConfig {
-            sent: "Sent".to_string(),
-            drafts: "Drafts".to_string(),
-            trash: "Trash".to_string(),
-            junk: "Junk".to_string(),
-            archive: "Archive".to_string(),
-            server_saves_sent: true,
+            sync_interval_minutes: Some(5),
+            download_window_days: 90,
+            auto_empty_trash_days: 14,
+            auto_empty_junk_days: 7,
+            hidden_folders: vec!["[Gmail]/Important".to_string()],
+            ..Default::default()
         };
-        acc.sync_interval_minutes = Some(5);
-        acc.download_window_days = 90;
-        acc.auto_empty_trash_days = 14;
-        acc.auto_empty_junk_days = 7;
-        acc.hidden_folders = vec!["[Gmail]/Important".to_string()];
 
         let toml_str = toml::to_string(&acc).unwrap();
         let back: AccountConfig = toml::from_str(&toml_str).unwrap();
         assert_eq!(back, acc);
 
-        let mut prefs = AppPreferences::default();
-        prefs.openpgp_wkd_lookup = true;
-        prefs.cloud_auto_upload_threshold_mb = 50;
-        prefs.translation_engine = "deepl".to_string();
-        prefs.mcp_enabled = true;
-        prefs.mcp_allow_draft = true;
+        let prefs = AppPreferences {
+            openpgp_wkd_lookup: true,
+            cloud_auto_upload_threshold_mb: 50,
+            translation_engine: "deepl".to_string(),
+            mcp_enabled: true,
+            mcp_allow_draft: true,
+            ..Default::default()
+        };
         let prefs_toml = toml::to_string(&prefs).unwrap();
         let prefs_back: AppPreferences = toml::from_str(&prefs_toml).unwrap();
         assert_eq!(prefs_back, prefs);
 
-        // 空 TOML 应能以默认值反序列化，不破坏旧版配置。
-        let legacy: AppPreferences = toml::from_str("").unwrap();
+        // 空 TOML 与含已移除冗余字段（encrypt_stored_mail）的旧版 TOML 均应兼容反序列化。
+        let legacy: AppPreferences = toml::from_str("encrypt_stored_mail = true\n").unwrap();
         assert_eq!(legacy.cloud_auto_upload_threshold_mb, 25);
         assert_eq!(legacy.mcp_socket_path, r"\\.\pipe\kitemail-mcp");
     }
@@ -4207,12 +4238,23 @@ smtp_separate_credentials = false
         assert!(!is_valid_single_dir_name("aux"));
         assert!(is_valid_single_dir_name("zjlkim@outlook.com"));
 
-        let mut a1 = AccountConfig::default();
-        a1.id = 1;
-        a1.email = "dup@example.com".to_string();
-        let mut a2 = AccountConfig::default();
-        a2.id = 2;
-        a2.email = "DUP@example.com".to_string();
+        assert_eq!(
+            sanitize_windows_filename("周报 Q3/四季度:评审?", "attachment"),
+            "周报 Q3_四季度_评审_"
+        );
+        assert_eq!(sanitize_windows_filename("CON", "attachment"), "_CON");
+        assert_eq!(sanitize_windows_filename(" . .. ", "fallback"), "fallback");
+
+        let a1 = AccountConfig {
+            id: 1,
+            email: "dup@example.com".to_string(),
+            ..Default::default()
+        };
+        let a2 = AccountConfig {
+            id: 2,
+            email: "DUP@example.com".to_string(),
+            ..Default::default()
+        };
         let all = vec![a1.clone(), a2.clone()];
         assert_eq!(resolve_account_storage_dir(&a1, &all), "dup@example.com");
         assert_eq!(resolve_account_storage_dir(&a2, &all), "dup@example.com_2");
@@ -4222,7 +4264,7 @@ smtp_separate_credentials = false
         fs::create_dir_all(&acc_dir).unwrap();
         fs::write(global_db_in(&base), [0u8; 400]).unwrap();
         fs::write(acc_dir.join("mail.db"), [0u8; 1024]).unwrap();
-        save_accounts_in(&base, &[a1.clone()]).unwrap();
+        save_accounts_in(&base, std::slice::from_ref(&a1)).unwrap();
 
         let summary = app_storage_summary_in(&base);
         assert!(!summary.is_custom_mail_dir);
@@ -4556,26 +4598,28 @@ smtp_separate_credentials = false
                 ..Default::default()
             },
         ];
-        let mut prefs = AppPreferences::default();
-        prefs.sidebar_hidden_folders = vec![
-            SidebarFolderRef {
-                account_id: 1,
-                path: "Work/2024".to_string(),
-            },
-            SidebarFolderRef {
-                account_id: 1,
-                path: "Work/2025".to_string(),
-            },
-            // 同一账号的重复旧记录。
-            SidebarFolderRef {
-                account_id: 1,
-                path: "Work/2025".to_string(),
-            },
-            SidebarFolderRef {
-                account_id: 2,
-                path: "Work/2025".to_string(),
-            },
-        ];
+        let prefs = AppPreferences {
+            sidebar_hidden_folders: vec![
+                SidebarFolderRef {
+                    account_id: 1,
+                    path: "Work/2024".to_string(),
+                },
+                SidebarFolderRef {
+                    account_id: 1,
+                    path: "Work/2025".to_string(),
+                },
+                // 同一账号的重复旧记录。
+                SidebarFolderRef {
+                    account_id: 1,
+                    path: "Work/2025".to_string(),
+                },
+                SidebarFolderRef {
+                    account_id: 2,
+                    path: "Work/2025".to_string(),
+                },
+            ],
+            ..Default::default()
+        };
 
         let outcome = migrate_sidebar_hidden_folders(&mut accounts, &prefs);
         assert_eq!(outcome.migrated, 3);
@@ -4597,11 +4641,13 @@ smtp_separate_credentials = false
             hidden_folders: vec!["Work/2024".to_string()],
             ..Default::default()
         }];
-        let mut prefs = AppPreferences::default();
-        prefs.sidebar_hidden_folders = vec![SidebarFolderRef {
-            account_id: 1,
-            path: "Work/2024".to_string(),
-        }];
+        let mut prefs = AppPreferences {
+            sidebar_hidden_folders: vec![SidebarFolderRef {
+                account_id: 1,
+                path: "Work/2024".to_string(),
+            }],
+            ..Default::default()
+        };
 
         let outcome = migrate_sidebar_hidden_folders(&mut accounts, &prefs);
         assert_eq!(outcome.migrated, 1);
@@ -4621,11 +4667,13 @@ smtp_separate_credentials = false
             email: "a@example.com".to_string(),
             ..Default::default()
         }];
-        let mut prefs = AppPreferences::default();
-        prefs.sidebar_hidden_folders = vec![SidebarFolderRef {
-            account_id: 1,
-            path: "Work/2024".to_string(),
-        }];
+        let mut prefs = AppPreferences {
+            sidebar_hidden_folders: vec![SidebarFolderRef {
+                account_id: 1,
+                path: "Work/2024".to_string(),
+            }],
+            ..Default::default()
+        };
 
         let outcome = migrate_sidebar_hidden_folders(&mut accounts, &prefs);
         assert_eq!(outcome.changed_account_ids, vec![1]);
@@ -4647,17 +4695,19 @@ smtp_separate_credentials = false
             email: "a@example.com".to_string(),
             ..Default::default()
         }];
-        let mut prefs = AppPreferences::default();
-        prefs.sidebar_hidden_folders = vec![
-            SidebarFolderRef {
-                account_id: 1,
-                path: "Work/2024".to_string(),
-            },
-            SidebarFolderRef {
-                account_id: 42,
-                path: "Old/2024".to_string(),
-            },
-        ];
+        let mut prefs = AppPreferences {
+            sidebar_hidden_folders: vec![
+                SidebarFolderRef {
+                    account_id: 1,
+                    path: "Work/2024".to_string(),
+                },
+                SidebarFolderRef {
+                    account_id: 42,
+                    path: "Old/2024".to_string(),
+                },
+            ],
+            ..Default::default()
+        };
 
         let outcome = migrate_sidebar_hidden_folders(&mut accounts, &prefs);
         assert_eq!(outcome.migrated, 1);
@@ -4796,11 +4846,13 @@ smtp_separate_credentials = false
         assert!(import_settings_bundle_in(&dir, &bad_bundle).is_err());
 
         // import_settings_bundle_in resets dangerous confirmation/MCP flags and sanitizes prefs.
-        let mut import_prefs = AppPreferences::default();
-        import_prefs.page_size = 50_000;
-        import_prefs.mcp_enabled = true;
-        import_prefs.filter_forward_delivery_confirmed = true;
-        import_prefs.auto_empty_confirmed = true;
+        let import_prefs = AppPreferences {
+            page_size: 50_000,
+            mcp_enabled: true,
+            filter_forward_delivery_confirmed: true,
+            auto_empty_confirmed: true,
+            ..Default::default()
+        };
         let bundle = SettingsBackupBundle {
             version: SETTINGS_BACKUP_VERSION,
             preferences: import_prefs,

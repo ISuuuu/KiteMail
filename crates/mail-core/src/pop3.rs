@@ -1,4 +1,12 @@
 //! Minimal async POP3 client (RFC 1939) over TCP / TLS (`async_native_tls`).
+//!
+//! # 模块接线状态与边界说明
+//! - **当前状态**：预留 / 未接入主流程（`worker` 与账号向导 UI 当前仅使用 IMAP 与 Microsoft Graph）。
+//! - **保留原因**：维持既有公共 API 与异步协议解析/脱敏测试可用，供后续 POP3 账号接入使用。
+//! - **使用前提与限制**：
+//!   - 仅支持标准 `USER`/`PASS` 明文认证（TCP 或隐式 TLS），暂不支持 StartTLS、APOP 或 OAuth2；
+//!   - 调用方应通过 [`crate::secrets`] 管理口令，切勿将 [`Pop3Config`] 含密字段落盘；
+//!   - 命令错误消息会自动对 `PASS` 口令脱敏（见 `redact_pop3_cmd`）。
 
 use std::time::Duration;
 
@@ -286,5 +294,90 @@ mod tests {
         srv.await.unwrap();
         assert!(!err.contains("my-secret-pw"), "password leaked: {err}");
         assert!(err.contains("PASS ***"), "{err}");
+    }
+
+    #[test]
+    fn parse_stat_line_handles_missing_bytes_and_errors() {
+        let stat = parse_stat_line("+OK 3").unwrap();
+        assert_eq!(stat.count, 3);
+        assert_eq!(stat.total_bytes, 0);
+        assert!(parse_stat_line("+OK").is_err());
+        assert!(parse_stat_line("+OK abc 10").is_err());
+    }
+
+    #[tokio::test]
+    async fn pop3_stat_uidl_retr_dele_quit_round_trip() {
+        let (mut server, client_io) = tokio::io::duplex(2048);
+        let mut client = Pop3Client {
+            reader: BufReader::new(Box::new(client_io)),
+        };
+        let srv = tokio::spawn(async move {
+            let mut reader = BufReader::new(&mut server);
+            let mut line = String::new();
+
+            reader.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "STAT\r\n");
+            reader.get_mut().write_all(b"+OK 2 350\r\n").await.unwrap();
+
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "UIDL\r\n");
+            reader
+                .get_mut()
+                .write_all(b"+OK\r\n1 uid-one\r\nbad-line\r\n2 uid-two\r\n.\r\n")
+                .await
+                .unwrap();
+
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "RETR 1\r\n");
+            reader
+                .get_mut()
+                .write_all(b"+OK 12 octets\r\nHello\r\n..world\r\n.\r\n")
+                .await
+                .unwrap();
+
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "DELE 1\r\n");
+            reader
+                .get_mut()
+                .write_all(b"+OK deleted\r\n")
+                .await
+                .unwrap();
+
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "QUIT\r\n");
+            reader.get_mut().write_all(b"+OK bye\r\n").await.unwrap();
+        });
+
+        let stat = client.stat().await.unwrap();
+        assert_eq!(
+            stat,
+            Pop3Stat {
+                count: 2,
+                total_bytes: 350
+            }
+        );
+        let uidls = client.uidl().await.unwrap();
+        assert_eq!(
+            uidls,
+            vec![
+                Pop3Uidl {
+                    seq: 1,
+                    uid: "uid-one".to_string()
+                },
+                Pop3Uidl {
+                    seq: 2,
+                    uid: "uid-two".to_string()
+                },
+            ]
+        );
+        let msg = client.retr(1).await.unwrap();
+        assert_eq!(msg, b"Hello\r\n.world\r\n");
+        client.dele(1).await.unwrap();
+        client.quit().await.unwrap();
+        srv.await.unwrap();
     }
 }

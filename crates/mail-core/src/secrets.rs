@@ -185,7 +185,7 @@ fn decode_credential_bytes(
     read_err_prefix: &str,
 ) -> Result<String, String> {
     // 旧版 `set_password` 写入 UTF-16LE 字节流（ASCII 含 0x00），先识别回退。
-    let looks_utf16le = bytes.contains(&0) && bytes.len() % 2 == 0;
+    let looks_utf16le = bytes.contains(&0) && bytes.len().is_multiple_of(2);
     if !looks_utf16le {
         match String::from_utf8(bytes) {
             Ok(val) => return Ok(val),
@@ -350,13 +350,16 @@ fn delete_entry(service_name: &str, key: &str) -> Result<(), String> {
 }
 
 /// Secrets associated with one mail account.
-// 注意：`crates/mail-core/src/worker.rs:7842` 目前直接按值移动 `secrets.imap_password`，
-// 在 `worker.rs` 改为 `.clone()`/`mem::take` 前无法直接实现 `Drop`（触发 E0509）；
-// 请在 B-1 调整 `worker.rs` 后启用 `Drop` 调用 `zeroize()`。
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct AccountSecrets {
     pub imap_password: String,
     pub smtp_password: Option<String>,
+}
+
+impl Drop for AccountSecrets {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
 }
 
 impl std::fmt::Debug for AccountSecrets {
@@ -398,12 +401,12 @@ pub fn save_account_secrets_for(
             "IMAP",
             "保存 IMAP 授权码失败",
         )?;
-        match secrets.smtp_password {
+        match secrets.smtp_password.as_deref() {
             Some(pwd) if !pwd.is_empty() => {
                 write_entry(
                     &service_name,
                     &smtp_key,
-                    &pwd,
+                    pwd,
                     "SMTP",
                     "保存 SMTP 授权码失败",
                 )?;
@@ -953,57 +956,69 @@ fn integration_endpoint_fingerprint(server_url: &str, username: &str) -> Result<
     Ok(format!("{:x}", Sha256::digest(encoded)))
 }
 
-fn write_service_bound(
-    service_name: &str,
-    bound_key: &str,
-    legacy_key: &str,
-    server_url: &str,
-    username: &str,
-    secret: &str,
-    kind: &str,
-    err_prefix: &str,
-) -> Result<(), String> {
+struct ServiceBinding<'a> {
+    service_name: &'a str,
+    bound_key: &'a str,
+    legacy_key: &'a str,
+    server_url: &'a str,
+    username: &'a str,
+    kind: &'a str,
+    err_prefix: &'a str,
+}
+
+fn write_service_bound(binding: &ServiceBinding<'_>, secret: &str) -> Result<(), String> {
     if secret.is_empty() {
-        delete_entry(service_name, bound_key)?;
-        delete_entry(service_name, legacy_key)?;
+        delete_entry(binding.service_name, binding.bound_key)?;
+        delete_entry(binding.service_name, binding.legacy_key)?;
         return Ok(());
     }
     let mut payload = serde_json::to_string(&BoundCredential {
-        endpoint: integration_endpoint_fingerprint(server_url, username)?,
+        endpoint: integration_endpoint_fingerprint(binding.server_url, binding.username)?,
         secret: secret.to_string(),
     })
-    .map_err(|e| format!("生成{kind}绑定凭据失败: {e}"))?;
-    let res = write_entry(service_name, bound_key, &payload, kind, err_prefix);
+    .map_err(|e| format!("生成{}绑定凭据失败: {e}", binding.kind))?;
+    let res = write_entry(
+        binding.service_name,
+        binding.bound_key,
+        &payload,
+        binding.kind,
+        binding.err_prefix,
+    );
     zeroize_string(&mut payload);
     res?;
-    delete_entry(service_name, legacy_key)
+    delete_entry(binding.service_name, binding.legacy_key)
 }
 
-fn read_service_bound(
-    service_name: &str,
-    bound_key: &str,
-    legacy_key: &str,
-    server_url: &str,
-    username: &str,
-    kind: &str,
-    err_prefix: &str,
-) -> Result<Option<String>, String> {
-    if let Some(mut raw) = read_entry_optional(service_name, bound_key, kind, err_prefix)? {
+fn read_service_bound(binding: &ServiceBinding<'_>) -> Result<Option<String>, String> {
+    if let Some(mut raw) = read_entry_optional(
+        binding.service_name,
+        binding.bound_key,
+        binding.kind,
+        binding.err_prefix,
+    )? {
         let parsed: Result<BoundCredential<String>, _> = serde_json::from_str(&raw);
         zeroize_string(&mut raw);
-        let bound = parsed.map_err(|_| format!("{kind}绑定凭据已损坏，请重新输入密码"))?;
-        let expected = integration_endpoint_fingerprint(server_url, username)?;
+        let bound =
+            parsed.map_err(|_| format!("{}绑定凭据已损坏，请重新输入密码", binding.kind))?;
+        let expected = integration_endpoint_fingerprint(binding.server_url, binding.username)?;
         if bound.endpoint != expected {
             return Err(format!(
-                "{kind}凭据与当前服务器地址或用户名不匹配，请重新输入密码"
+                "{}凭据与当前服务器地址或用户名不匹配，请重新输入密码",
+                binding.kind
             ));
         }
         return Ok(Some(bound.secret));
     }
-    if let Some(mut legacy) = read_entry_optional(service_name, legacy_key, kind, err_prefix)? {
+    if let Some(mut legacy) = read_entry_optional(
+        binding.service_name,
+        binding.legacy_key,
+        binding.kind,
+        binding.err_prefix,
+    )? {
         zeroize_string(&mut legacy);
         return Err(format!(
-            "{kind}旧版凭据未绑定当前服务器地址或用户名，请重新输入密码"
+            "{}旧版凭据未绑定当前服务器地址或用户名，请重新输入密码",
+            binding.kind
         ));
     }
     Ok(None)
@@ -1038,14 +1053,16 @@ pub fn save_cloud_secret_bound(
     let secret = secret.to_string();
     run_on_keyring_thread(move || {
         write_service_bound(
-            &service_name,
-            &bound_key,
-            &legacy_key,
-            &server_url,
-            &username,
+            &ServiceBinding {
+                service_name: &service_name,
+                bound_key: &bound_key,
+                legacy_key: &legacy_key,
+                server_url: &server_url,
+                username: &username,
+                kind: "云盘",
+                err_prefix: "保存云盘账号密码失败",
+            },
             &secret,
-            "云盘",
-            "保存云盘账号密码失败",
         )
     })
 }
@@ -1071,15 +1088,15 @@ pub fn load_cloud_secret_bound(
     let server_url = server_url.to_string();
     let username = username.to_string();
     run_on_keyring_thread(move || {
-        read_service_bound(
-            &service_name,
-            &bound_key,
-            &legacy_key,
-            &server_url,
-            &username,
-            "云盘",
-            "读取云盘账号密码失败",
-        )
+        read_service_bound(&ServiceBinding {
+            service_name: &service_name,
+            bound_key: &bound_key,
+            legacy_key: &legacy_key,
+            server_url: &server_url,
+            username: &username,
+            kind: "云盘",
+            err_prefix: "读取云盘账号密码失败",
+        })
     })
 }
 
@@ -1139,14 +1156,16 @@ pub fn save_carddav_secret_bound(
     let secret = secret.to_string();
     run_on_keyring_thread(move || {
         write_service_bound(
-            &service_name,
-            &bound_key,
-            &legacy_key,
-            &server_url,
-            &username,
+            &ServiceBinding {
+                service_name: &service_name,
+                bound_key: &bound_key,
+                legacy_key: &legacy_key,
+                server_url: &server_url,
+                username: &username,
+                kind: "CardDAV",
+                err_prefix: "保存 CardDAV 密码失败",
+            },
             &secret,
-            "CardDAV",
-            "保存 CardDAV 密码失败",
         )
     })
 }
@@ -1172,15 +1191,15 @@ pub fn load_carddav_secret_bound(
     let server_url = server_url.to_string();
     let username = username.to_string();
     run_on_keyring_thread(move || {
-        read_service_bound(
-            &service_name,
-            &bound_key,
-            &legacy_key,
-            &server_url,
-            &username,
-            "CardDAV",
-            "读取 CardDAV 密码失败",
-        )
+        read_service_bound(&ServiceBinding {
+            service_name: &service_name,
+            bound_key: &bound_key,
+            legacy_key: &legacy_key,
+            server_url: &server_url,
+            username: &username,
+            kind: "CardDAV",
+            err_prefix: "读取 CardDAV 密码失败",
+        })
     })
 }
 
@@ -1325,11 +1344,13 @@ mod tests {
         getrandom::getrandom(&mut random).unwrap();
         let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
         let service = format!("KiteMail.Test.Isolated.{suffix}");
-        let mut account = crate::config::AccountConfig::default();
-        account.id = 1;
-        account.email = format!("{suffix}@example.invalid");
-        account.imap_host = "imap.example.invalid".into();
-        account.smtp_host = "smtp.example.invalid".into();
+        let mut account = crate::config::AccountConfig {
+            id: 1,
+            email: format!("{suffix}@example.invalid"),
+            imap_host: "imap.example.invalid".into(),
+            smtp_host: "smtp.example.invalid".into(),
+            ..Default::default()
+        };
         struct Cleanup {
             service: String,
             keys: Vec<String>,
@@ -1523,11 +1544,13 @@ mod tests {
         );
         let _ = delete_entry(&service, &bound_key(&account.email, "oauth"));
         assert!(rotate_bound_oauth_in(&service, &legacy_oauth, "rotated-rt", "missing").is_err());
-        let mut padded_pwd = crate::config::AccountConfig::default();
-        padded_pwd.id = account.id;
-        padded_pwd.email = account.email.clone();
-        padded_pwd.imap_host = " imap.example.invalid ".into();
-        padded_pwd.smtp_host = " smtp.example.invalid ".into();
+        let padded_pwd = crate::config::AccountConfig {
+            id: account.id,
+            email: account.email.clone(),
+            imap_host: " imap.example.invalid ".into(),
+            smtp_host: " smtp.example.invalid ".into(),
+            ..Default::default()
+        };
         let legacy_pwd_fp = legacy_v1_endpoint_fingerprint(&padded_pwd).unwrap();
         let legacy_pwd_payload = serde_json::to_string(&BoundCredential {
             endpoint: legacy_pwd_fp.clone(),
@@ -1574,9 +1597,11 @@ mod tests {
 
     #[test]
     fn endpoint_binding_tracks_security_sensitive_fields() {
-        let mut a = crate::config::AccountConfig::default();
-        a.email = "Alice@example.com".into();
-        a.imap_host = "imap.example.com".into();
+        let mut a = crate::config::AccountConfig {
+            email: "Alice@example.com".into(),
+            imap_host: "imap.example.com".into(),
+            ..Default::default()
+        };
         let original = endpoint_fingerprint(&a).unwrap();
         a.email = " alice@EXAMPLE.COM ".into();
         a.imap_host = " IMAP.EXAMPLE.COM ".into();
@@ -1613,11 +1638,13 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("kitemail-validate-dir-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let mut acc = crate::config::AccountConfig::default();
-        acc.id = 42;
-        acc.email = "custom-dir@example.invalid".into();
-        acc.imap_host = "imap.example.invalid".into();
-        crate::config::save_accounts_in(&dir, &[acc.clone()]).unwrap();
+        let acc = crate::config::AccountConfig {
+            id: 42,
+            email: "custom-dir@example.invalid".into(),
+            imap_host: "imap.example.invalid".into(),
+            ..Default::default()
+        };
+        crate::config::save_accounts_in(&dir, std::slice::from_ref(&acc)).unwrap();
 
         assert!(validate_account_config_in(&dir, &acc).is_ok());
         let mut altered = acc.clone();
@@ -1771,28 +1798,30 @@ mod tests {
 
         // 旧版无绑定条目回退读取应失败关闭，强制重新输入绑定凭据。
         write_entry(&service, &cloud_l, "legacy-cloud", "云盘", "test").unwrap();
-        assert!(read_service_bound(
-            &service,
-            &cloud_b,
-            &cloud_l,
-            "https://cloud.example.com",
-            "alice",
-            "云盘",
-            "test"
-        )
+        assert!(read_service_bound(&ServiceBinding {
+            service_name: &service,
+            bound_key: &cloud_b,
+            legacy_key: &cloud_l,
+            server_url: "https://cloud.example.com",
+            username: "alice",
+            kind: "云盘",
+            err_prefix: "test",
+        })
         .is_err());
 
         // 写入绑定条目后，应立即删除旧 legacy_key；仅匹配 (server_url, username) 可读，改端点或改用户名均拒绝。
         write_entry(&service, &dav_l, "old-dav-secret", "CardDAV", "test").unwrap();
         write_service_bound(
-            &service,
-            &dav_b,
-            &dav_l,
-            "https://dav.example.com/",
-            "alice",
+            &ServiceBinding {
+                service_name: &service,
+                bound_key: &dav_b,
+                legacy_key: &dav_l,
+                server_url: "https://dav.example.com/",
+                username: "alice",
+                kind: "CardDAV",
+                err_prefix: "test",
+            },
             "dav-secret",
-            "CardDAV",
-            "test",
         )
         .unwrap();
         assert_eq!(
@@ -1800,38 +1829,38 @@ mod tests {
             None
         );
         assert_eq!(
-            read_service_bound(
-                &service,
-                &dav_b,
-                &dav_l,
-                "https://DAV.EXAMPLE.COM:443",
-                "alice",
-                "CardDAV",
-                "test"
-            )
+            read_service_bound(&ServiceBinding {
+                service_name: &service,
+                bound_key: &dav_b,
+                legacy_key: &dav_l,
+                server_url: "https://DAV.EXAMPLE.COM:443",
+                username: "alice",
+                kind: "CardDAV",
+                err_prefix: "test",
+            })
             .unwrap()
             .as_deref(),
             Some("dav-secret")
         );
-        assert!(read_service_bound(
-            &service,
-            &dav_b,
-            &dav_l,
-            "https://evil.example.com",
-            "alice",
-            "CardDAV",
-            "test"
-        )
+        assert!(read_service_bound(&ServiceBinding {
+            service_name: &service,
+            bound_key: &dav_b,
+            legacy_key: &dav_l,
+            server_url: "https://evil.example.com",
+            username: "alice",
+            kind: "CardDAV",
+            err_prefix: "test",
+        })
         .is_err());
-        assert!(read_service_bound(
-            &service,
-            &dav_b,
-            &dav_l,
-            "https://dav.example.com",
-            "bob",
-            "CardDAV",
-            "test"
-        )
+        assert!(read_service_bound(&ServiceBinding {
+            service_name: &service,
+            bound_key: &dav_b,
+            legacy_key: &dav_l,
+            server_url: "https://dav.example.com",
+            username: "bob",
+            kind: "CardDAV",
+            err_prefix: "test",
+        })
         .is_err());
 
         // delete_entry 对不存在条目忽略 NoEntry。

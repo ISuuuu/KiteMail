@@ -147,20 +147,20 @@ fn local_tag_name(tag: &str) -> &str {
 /// 跳过 XML 注释、CDATA、处理指令或 DOCTYPE，返回非普通标签块之后的索引。
 fn skip_xml_non_element(xml: &str, start: usize) -> Option<usize> {
     let rest = &xml[start..];
-    if rest.starts_with("<!--") {
-        let end = rest[4..].find("-->")?;
+    if let Some(after) = rest.strip_prefix("<!--") {
+        let end = after.find("-->")?;
         return Some(start + 4 + end + 3);
     }
-    if rest.starts_with("<![CDATA[") {
-        let end = rest[9..].find("]]>")?;
+    if let Some(after) = rest.strip_prefix("<![CDATA[") {
+        let end = after.find("]]>")?;
         return Some(start + 9 + end + 3);
     }
-    if rest.starts_with("<?") {
-        let end = rest[2..].find("?>")?;
+    if let Some(after) = rest.strip_prefix("<?") {
+        let end = after.find("?>")?;
         return Some(start + 2 + end + 2);
     }
-    if rest.starts_with("<!") {
-        let end = rest[2..].find('>')?;
+    if let Some(after) = rest.strip_prefix("<!") {
+        let end = after.find('>')?;
         return Some(start + 2 + end + 1);
     }
     None
@@ -309,76 +309,42 @@ pub struct ParsedVCard {
 /// 缺 FN 时用 N（`Last;First`）推导显示名；quoted-printable 编码的
 /// 属性值保守跳过。没有可用邮箱时返回 `None`（调用方丢弃该名片）。
 pub fn parse_vcard(text: &str) -> Option<ParsedVCard> {
-    let mut unfolded = String::new();
-    for line in text.lines() {
-        if line.starts_with(' ') || line.starts_with('\t') {
-            unfolded.push_str(line.trim_start_matches([' ', '\t']));
-        } else {
-            if !unfolded.is_empty() {
-                unfolded.push('\n');
-            }
-            unfolded.push_str(line);
-        }
-    }
+    let raw = crate::contacts_io::parse_raw_vcards(
+        text,
+        crate::contacts_io::VCardParseOptions {
+            decode_quoted_printable: false,
+            require_envelope: false,
+        },
+    )
+    .into_iter()
+    .next()?;
 
-    let mut display_name = String::new();
-    let mut structured_name = String::new();
-    let mut emails = Vec::new();
-    let mut phone = String::new();
-    for line in unfolded.lines() {
-        let line = line.trim_end_matches('\r');
-        let Some(colon) = line.find(':') else {
-            continue;
-        };
-        let (head, value): (&str, &str) = (line[..colon].trim(), line[colon + 1..].trim());
-        let mut head_parts = head.split(';');
-        let prop_full = head_parts.next().unwrap_or("").trim().to_ascii_uppercase();
-        let prop = prop_full
-            .rsplit_once('.')
-            .map(|(_, p)| p.to_string())
-            .unwrap_or(prop_full);
-        if head_parts.any(|param| {
-            let param = param.trim().to_ascii_uppercase();
-            param == "ENCODING=QUOTED-PRINTABLE" || param.starts_with("ENCODING=QUOTED")
-        }) {
-            continue;
-        }
-        let value = value.trim();
-        match prop.as_str() {
-            "FN" => display_name = value.to_string(),
-            "N" => structured_name = value.to_string(),
-            "EMAIL" => {
-                if value.contains('@') && !value.contains(' ') {
-                    emails.push(value.to_string());
-                }
-            }
-            "TEL" => {
-                if phone.is_empty() && !value.is_empty() {
-                    phone = value.to_string();
-                }
-            }
-            _ => {}
-        }
-    }
-
-    if display_name.is_empty() {
-        display_name = display_name_from_n(&structured_name);
-    }
+    let emails: Vec<String> = raw
+        .emails
+        .into_iter()
+        .filter(|value| value.contains('@') && !value.contains(' '))
+        .collect();
     if emails.is_empty() {
         return None;
     }
+
+    let mut display_name = raw.display_name;
+    if display_name.is_empty() {
+        display_name = display_name_from_n(&raw.n_raw);
+    }
+
     Some(ParsedVCard {
         display_name,
         emails,
-        phone,
+        phone: raw.phone,
     })
 }
 
 /// 从 `N` 结构化名（`Last;First;Middle;Prefix;Suffix`）推导显示名。
 pub fn display_name_from_n(n: &str) -> String {
-    let parts: Vec<&str> = n.split(';').map(str::trim).collect();
-    let last = parts.first().copied().unwrap_or("");
-    let first = parts.get(1).copied().unwrap_or("");
+    let parts = crate::contacts_io::split_unescaped_vcard(n, ';');
+    let last = parts.first().map(|s| s.trim()).unwrap_or("");
+    let first = parts.get(1).map(|s| s.trim()).unwrap_or("");
     match (first.is_empty(), last.is_empty()) {
         (false, false) => format!("{first} {last}"),
         (false, true) => first.to_string(),
@@ -1019,6 +985,22 @@ mod tests {
         let only_comment =
             r#"<!-- <card:addressbook/> --><note><![CDATA[<card:addressbook/>]]></note>"#;
         assert!(find_open_tag(only_comment, "addressbook").is_none());
+    }
+
+    #[test]
+    fn vcard_parse_supports_grouped_props_escapes_and_skips_photo() {
+        let text = concat!(
+            "BEGIN:VCARD\r\n",
+            "FN:Doe\\, Alice\\; PhD\r\n",
+            "item1.EMAIL;TYPE=INTERNET:alice@example.com\r\n",
+            "PHOTO;ENCODING=BASE64;TYPE=PNG:AAAA\r\n",
+            "TEL:+86\\,138\r\n",
+            "END:VCARD\r\n"
+        );
+        let card = parse_vcard(text).expect("has grouped email");
+        assert_eq!(card.display_name, "Doe, Alice; PhD");
+        assert_eq!(card.emails, vec!["alice@example.com"]);
+        assert_eq!(card.phone, "+86,138");
     }
 
     #[test]

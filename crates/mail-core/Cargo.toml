@@ -13,9 +13,11 @@ chrono = { workspace = true }
 dirs = { workspace = true }
 futures = { workspace = true }
 getrandom = { workspace = true }
+html5ever = "0.27"
 keyring = { workspace = true }
 lettre = { workspace = true }
 mail-parser = { workspace = true }
+markup5ever_rcdom = "0.3"
 native-tls = { workspace = true }
 rusqlite = { workspace = true }
 serde = { workspace = true }
