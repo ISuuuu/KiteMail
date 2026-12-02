@@ -8,6 +8,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use sha2::{Digest, Sha256};
+
 const HTTPS_ENV_KEYS: [&str; 6] = [
     "HTTPS_PROXY",
     "https_proxy",
@@ -153,7 +155,23 @@ pub(crate) fn validate_public_http_url(raw_url: &str, has_proxy: bool) -> Result
                     {
                         return Err("出于安全考虑，目标域名解析到了私网或本地回环 IP".to_string());
                     }
-                } else if !has_proxy {
+                } else if has_proxy {
+                    let is_internal_or_single_label = !lower.contains('.')
+                        || lower == "home.arpa"
+                        || [
+                            ".local",
+                            ".internal",
+                            ".lan",
+                            ".corp",
+                            ".home.arpa",
+                            ".localhost",
+                        ]
+                        .iter()
+                        .any(|suffix| lower.ends_with(suffix));
+                    if is_internal_or_single_label {
+                        return Err("出于安全考虑，代理模式下已拦截内部或单标签域名".to_string());
+                    }
+                } else {
                     // 无代理时若 DNS 解析失败，后续 ureq 会返回标准网络错误；此处不伪造 DNS 错误。
                 }
             }
@@ -308,10 +326,14 @@ fn parse(value: &str) -> Option<ResolvedProxy> {
         None => display.clone(),
     };
     let proxy = ureq::Proxy::new(&ureq_spec).ok()?;
+    let cache_key: String = Sha256::digest(ureq_spec.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
     Some(ResolvedProxy {
         proxy,
         display,
-        cache_key: ureq_spec,
+        cache_key,
     })
 }
 
@@ -351,18 +373,26 @@ fn strip_pac_directive(value: &str) -> Option<String> {
     }
 }
 
+enum ProxySelection {
+    Proxy(ResolvedProxy),
+    Direct,
+    Invalid,
+}
+
 /// 从分号或空白符分隔的代理列表（如 `http=host:port;https=host:port`、`http=a:1 https=b:2`
 /// 或 PAC 返回串）中按目标协议挑选可用代理；遇到 `DIRECT` 立即短路直连，不再回退后续候选。
-fn select_proxy(server_list: &str, target_scheme: &str) -> Option<ResolvedProxy> {
+fn select_proxy_outcome(server_list: &str, target_scheme: &str) -> ProxySelection {
     let mut https_bucket = Vec::new();
     let mut http_bucket = Vec::new();
     let mut plain_bucket = Vec::new();
     let mut socks_bucket = Vec::new();
+    let mut saw_direct = false;
 
     'outer: for chunk in server_list.split(';') {
         let mut tokens = chunk.split_whitespace().peekable();
         while let Some(tok) = tokens.next() {
             if tok.eq_ignore_ascii_case("DIRECT") {
+                saw_direct = true;
                 break 'outer;
             }
             if let Some((proto, addr)) = tok.split_once('=') {
@@ -413,10 +443,24 @@ fn select_proxy(server_list: &str, target_scheme: &str) -> Option<ResolvedProxy>
         [http_bucket, plain_bucket, https_bucket, socks_bucket]
     };
 
-    buckets
+    if let Some(proxy) = buckets
         .into_iter()
         .flatten()
         .find_map(|candidate| parse(&candidate))
+    {
+        ProxySelection::Proxy(proxy)
+    } else if saw_direct {
+        ProxySelection::Direct
+    } else {
+        ProxySelection::Invalid
+    }
+}
+
+fn select_proxy(server_list: &str, target_scheme: &str) -> Option<ResolvedProxy> {
+    match select_proxy_outcome(server_list, target_scheme) {
+        ProxySelection::Proxy(proxy) => Some(proxy),
+        ProxySelection::Direct | ProxySelection::Invalid => None,
+    }
 }
 
 fn with_default_scheme(addr: &str, scheme: &str) -> String {
@@ -614,8 +658,8 @@ mod winhttp {
     };
 
     use super::{
-        matches_bypass, parse_target, resolve_wpad_cached_with, select_proxy, wpad_negative_cache,
-        ResolvedProxy, WpadProbeStatus, WPAD_FAIL_TTL,
+        matches_bypass, parse_target, resolve_wpad_cached_with, select_proxy, select_proxy_outcome,
+        wpad_negative_cache, ProxySelection, ResolvedProxy, WpadProbeStatus, WPAD_FAIL_TTL,
     };
 
     enum AutoProxyOutcome {
@@ -803,9 +847,10 @@ mod winhttp {
                 let Some(list) = proxy_list.as_deref() else {
                     return AutoProxyOutcome::Unavailable;
                 };
-                match select_proxy(list, target_scheme) {
-                    Some(resolved) => AutoProxyOutcome::Proxy(resolved),
-                    None => AutoProxyOutcome::Unavailable,
+                match select_proxy_outcome(list, target_scheme) {
+                    ProxySelection::Proxy(resolved) => AutoProxyOutcome::Proxy(resolved),
+                    ProxySelection::Direct => AutoProxyOutcome::Direct,
+                    ProxySelection::Invalid => AutoProxyOutcome::Unavailable,
                 }
             }
             _ => AutoProxyOutcome::Unavailable,
@@ -910,6 +955,10 @@ mod tests {
         assert_eq!(authed.display, "http://127.0.0.1:7897");
         assert!(!authed.display.contains("user"));
         assert!(!authed.display.contains("secret"));
+        assert!(!authed.cache_key.contains("user"));
+        assert!(!authed.cache_key.contains("secret"));
+        assert_eq!(authed.cache_key.len(), 64);
+        assert!(authed.cache_key.bytes().all(|b| b.is_ascii_hexdigit()));
     }
 
     #[test]
@@ -1161,5 +1210,45 @@ mod tests {
         assert!(validate_public_http_url("file:///etc/passwd", false).is_err());
         assert!(ssrf_safe_resolver("127.0.0.1:80").is_err());
         assert!(ssrf_safe_resolver("localhost:443").is_err());
+
+        // 代理模式下本地 DNS 失败时，单标签与内部后缀必须被拦截。
+        for internal_url in [
+            "http://intranet/secret",
+            "https://metadata/computeMetadata",
+            "https://service.nonexistent-test.internal/api",
+            "https://printer.nonexistent-test.lan/status",
+            "https://hr.nonexistent-test.corp/login",
+            "https://router.nonexistent-test.home.arpa/",
+            "https://box.nonexistent-test.local/",
+        ] {
+            assert!(
+                validate_public_http_url(internal_url, true).is_err(),
+                "proxied internal URL should be rejected: {internal_url}"
+            );
+        }
+    }
+
+    #[test]
+    fn select_proxy_outcome_distinguishes_direct_proxy_and_invalid() {
+        assert!(matches!(
+            select_proxy_outcome("DIRECT", "https"),
+            ProxySelection::Direct
+        ));
+        assert!(matches!(
+            select_proxy_outcome("PROXY :0; DIRECT; PROXY 127.0.0.1:7897", "https"),
+            ProxySelection::Direct
+        ));
+        assert!(matches!(
+            select_proxy_outcome("PROXY :0", "https"),
+            ProxySelection::Invalid
+        ));
+        assert!(matches!(
+            select_proxy_outcome("", "https"),
+            ProxySelection::Invalid
+        ));
+        assert!(matches!(
+            select_proxy_outcome("PROXY 127.0.0.1:7897; DIRECT", "https"),
+            ProxySelection::Proxy(_)
+        ));
     }
 }

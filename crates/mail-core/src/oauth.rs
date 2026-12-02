@@ -469,6 +469,27 @@ pub fn refresh_custom_token(
     cfg: &OAuthProviderConfig,
     refresh_token: &str,
 ) -> Result<RefreshedTokens, String> {
+    let parsed_token_url = url::Url::parse(cfg.token_url.trim())
+        .map_err(|e| format!("无效的 OAuth2 token_url: {e}"))?;
+    match parsed_token_url.scheme() {
+        "https" => {}
+        "http" => {
+            let host = parsed_token_url
+                .host_str()
+                .ok_or_else(|| "OAuth2 token_url 缺少主机名".to_string())?;
+            if !crate::proxy::is_loopback_host(host) {
+                return Err(
+                    "出于安全考虑，OAuth2 token_url 必须使用 https://（仅允许本地回环地址使用 http://）"
+                        .to_string(),
+                );
+            }
+        }
+        _ => {
+            return Err("OAuth2 token_url 仅支持 https://（或本地回环 http://）".to_string());
+        }
+    }
+    let token_url = parsed_token_url.as_str();
+
     let mut form: Vec<(&str, &str)> = vec![
         ("client_id", cfg.client_id.trim()),
         ("grant_type", "refresh_token"),
@@ -481,8 +502,8 @@ pub fn refresh_custom_token(
     {
         form.push(("client_secret", secret.trim()));
     }
-    let resp = oauth_agent(&cfg.token_url)
-        .post(&cfg.token_url)
+    let resp = oauth_agent(token_url)
+        .post(token_url)
         .send_form(&form)
         .map_err(format_ureq_error)
         .and_then(require_oauth_success)?;
@@ -576,5 +597,25 @@ mod tests {
             wait_for_oauth_callback(&listener, "expected-state", Duration::from_secs(5)).unwrap();
         handle.join().unwrap();
         assert_eq!(code, "auth-code-123");
+    }
+
+    #[test]
+    fn refresh_custom_token_rejects_non_loopback_http_token_url() {
+        let cfg = OAuthProviderConfig {
+            auth_url: "https://auth.example.com/authorize".into(),
+            token_url: "http://auth.example.com/token".into(),
+            client_id: "cid".into(),
+            client_secret: Some("csec".into()),
+            scopes: "openid".into(),
+            userinfo_url: None,
+        };
+        let err = refresh_custom_token(&cfg, "rt-123").unwrap_err();
+        assert!(err.contains("https://"), "{err}");
+
+        let ftp_cfg = OAuthProviderConfig {
+            token_url: "ftp://auth.example.com/token".into(),
+            ..cfg.clone()
+        };
+        assert!(refresh_custom_token(&ftp_cfg, "rt-123").is_err());
     }
 }

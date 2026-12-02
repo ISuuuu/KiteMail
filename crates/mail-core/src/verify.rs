@@ -387,7 +387,7 @@ pub fn check_headers(headers: &SenderHeaders, trusted_receivers: &[String]) -> S
 
 fn split_display_and_email(raw: &str) -> (String, String) {
     let trimmed = raw.trim();
-    if let Some(a) = trimmed.rfind('<') {
+    for (a, _) in trimmed.rmatch_indices('<') {
         if let Some(rel_b) = trimmed[a + 1..].find('>') {
             let b = a + 1 + rel_b;
             return (
@@ -401,6 +401,38 @@ fn split_display_and_email(raw: &str) -> (String, String) {
     } else {
         (trimmed.to_string(), String::new())
     }
+}
+
+/// 展开 RFC 5322 折叠信头续行（`\r\n` 或 `\n` 后紧跟空格或制表符合并为单个空格）。
+fn unfold_header_lines(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\r'
+            && bytes.get(i + 1) == Some(&b'\n')
+            && matches!(bytes.get(i + 2), Some(b' ' | b'\t'))
+        {
+            out.push(' ');
+            i += 3;
+            while matches!(bytes.get(i), Some(b' ' | b'\t')) {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'\n' && matches!(bytes.get(i + 1), Some(b' ' | b'\t')) {
+            out.push(' ');
+            i += 2;
+            while matches!(bytes.get(i), Some(b' ' | b'\t')) {
+                i += 1;
+            }
+            continue;
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 /// 逐级抬升结论（只升不降），并只在真正抬升时改写摘要。
@@ -425,7 +457,8 @@ fn judge(ev: &Evidence, trusted_receivers: &[String]) -> SenderCheck {
 
     // 认证结论只采信可信接收服务的 authserv-id；扫描全部 Authentication-Results 头（fail 优先于 pass）。
     if let Some(auth_raw) = ev.auth_results.as_deref() {
-        for line in auth_raw.lines() {
+        let unfolded = unfold_header_lines(auth_raw);
+        for line in unfolded.lines() {
             let Some(ar) = parse_auth_results(line) else {
                 continue;
             };
@@ -611,12 +644,12 @@ pub fn registrable(domain: &str) -> String {
         "zendesk.com",
         "force.com",
         "salesforce.com",
+        "azurecontainer.io",
     ];
     const MULTI_TENANT_THREE_PART: &[&str] = &[
         "s3.amazonaws.com",
         "execute-api.amazonaws.com",
         "blob.core.windows.net",
-        "azurecontainer.io",
     ];
 
     let norm = domain.trim().trim_end_matches('.').to_ascii_lowercase();
@@ -975,5 +1008,41 @@ mod tests {
         assert_eq!(registrable("alice.github.io"), "alice.github.io");
         assert_eq!(registrable("sub.alice.github.io"), "alice.github.io");
         assert!(!same_site("alice.github.io", "phish.github.io"));
+    }
+
+    #[test]
+    fn folded_auth_results_trailing_angle_bracket_and_azurecontainer_two_part() {
+        // 1. 折叠续行的 Authentication-Results（如 via SenderHeaders::from_parts）不得丢失 fail 结论。
+        let headers = SenderHeaders::from_parts(
+            "Boss <boss@example.com>",
+            None,
+            None,
+            Some("mx.example.com;\r\n  dkim=pass header.d=example.com;\r\n\tdmarc=fail"),
+        );
+        let folded_res = check_headers(&headers, &trusted());
+        assert_eq!(folded_res.trust, SenderTrust::Fail);
+
+        // 2. 尾部存在未闭合 `<`（如 `(<1)`）不得吞掉真正 `<phish@evil.com>` 与显示名。
+        let trailing_headers = SenderHeaders::from_parts(
+            "\"support@apple.com\" <phish@evil.com> (<1)",
+            None,
+            None,
+            None,
+        );
+        let trailing_res = check_headers(&trailing_headers, &trusted());
+        assert_eq!(trailing_res.from_domain, "evil.com");
+        assert_eq!(trailing_res.trust, SenderTrust::Suspicious);
+        assert!(trailing_res.lookalike_warning.is_some());
+
+        // 3. azurecontainer.io 属于二段多租户公共后缀，不同子域不得互认同站。
+        assert_eq!(
+            registrable("foo.azurecontainer.io"),
+            "foo.azurecontainer.io"
+        );
+        assert_eq!(
+            registrable("bar.azurecontainer.io"),
+            "bar.azurecontainer.io"
+        );
+        assert!(!same_site("foo.azurecontainer.io", "bar.azurecontainer.io"));
     }
 }

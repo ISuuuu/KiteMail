@@ -240,8 +240,8 @@ mod win_acl {
         AddAccessAllowedAce, GetLengthSid, GetTokenInformation, InitializeAcl,
         InitializeSecurityDescriptor, SetFileSecurityW, SetSecurityDescriptorDacl,
         SetSecurityDescriptorOwner, TokenUser, ACCESS_ALLOWED_ACE, ACL, ACL_REVISION,
-        DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR,
-        TOKEN_USER,
+        DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, TOKEN_USER,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateDirectoryW, CreateFileW, CREATE_NEW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL,
@@ -344,7 +344,19 @@ mod win_acl {
             if err != ERROR_ALREADY_EXISTS {
                 return Err(format!("创建 gpg 私有临时目录失败 (win32={err})"));
             }
-            let _ = unsafe { SetFileSecurityW(wide.as_ptr(), DACL_SECURITY_INFORMATION, sd_ptr) };
+            let sec_ok = unsafe {
+                SetFileSecurityW(
+                    wide.as_ptr(),
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                    sd_ptr,
+                )
+            };
+            if sec_ok == 0 {
+                return Err(format!(
+                    "加固 gpg 私有临时目录权限失败 (win32={})",
+                    unsafe { GetLastError() }
+                ));
+            }
         }
         Ok(())
     }
@@ -414,7 +426,13 @@ fn cleanup_orphan_temp_files(dir: &std::path::Path) {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if name.starts_with("kitemail-gpg-") && path.is_file() {
+        if !name.starts_with("kitemail-gpg-") {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_file() {
             wipe_and_remove_file(&path);
         }
     }
@@ -538,8 +556,7 @@ fn run_gpg(
         }
     };
     let stdout = read_file_capped(&stdout_path, MAX_PGP_OUTPUT_BYTES, "gpg 标准输出")?;
-    let stderr_raw =
-        read_file_capped(&stderr_path, MAX_PGP_STDERR_BYTES, "gpg 状态输出").unwrap_or_default();
+    let stderr_raw = read_file_capped(&stderr_path, MAX_PGP_STDERR_BYTES, "gpg 状态输出")?;
     let stderr = String::from_utf8_lossy(&stderr_raw).into_owned();
     Ok(ProcOutput {
         status,
@@ -693,6 +710,15 @@ pub fn parse_colon_key_listing(output: &str) -> Vec<DiscoveredKey> {
             "uid" => {
                 expect_primary_fpr = false;
                 expect_subkey_fpr = false;
+                let uid_val = fields
+                    .get(1)
+                    .copied()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                if matches!(uid_val.as_str(), "r" | "e" | "d" | "i") {
+                    continue;
+                }
                 if let Some(k) = current.as_mut() {
                     if let Some(email) =
                         extract_email_from_uid(fields.get(9).copied().unwrap_or(""))
@@ -715,9 +741,9 @@ pub fn parse_colon_key_listing(output: &str) -> Vec<DiscoveredKey> {
 /// 从 `Name <a@b.c>` 形式的 uid 中提取邮箱（纯函数）。
 pub fn extract_email_from_uid(uid: &str) -> Option<String> {
     let trimmed = uid.trim();
-    if let (Some(start), Some(end)) = (trimmed.find('<'), trimmed.find('>')) {
-        if start < end {
-            let email = trimmed[start + 1..end].trim();
+    if let Some(start) = trimmed.rfind('<') {
+        if let Some(rel_end) = trimmed[start + 1..].find('>') {
+            let email = trimmed[start + 1..start + 1 + rel_end].trim();
             if email.contains('@') {
                 return Some(email.to_string());
             }
@@ -1006,19 +1032,18 @@ fn find_multipart_encrypted_payload<'a>(parsed: &'a mail_parser::Message<'a>) ->
         return None;
     }
     if let mail_parser::PartType::Multipart(children) = &part.body {
-        let has_version = children.iter().any(|&cid| {
-            parsed
-                .part(cid)
-                .is_some_and(|c| c.is_content_type("application", "pgp-encrypted"))
-        });
+        if children.len() != 2 {
+            return None;
+        }
+        let has_version = parsed
+            .part(children[0])
+            .is_some_and(|c| c.is_content_type("application", "pgp-encrypted"));
         if has_version {
-            for &cid in children {
-                if let Some(child) = parsed.part(cid) {
-                    if child.is_content_type("application", "octet-stream") {
-                        let contents = child.contents();
-                        if !contents.is_empty() {
-                            return Some(contents.to_vec());
-                        }
+            if let Some(child) = parsed.part(children[1]) {
+                if child.is_content_type("application", "octet-stream") {
+                    let contents = child.contents();
+                    if !contents.is_empty() {
+                        return Some(contents.to_vec());
                     }
                 }
             }
@@ -1124,7 +1149,7 @@ fn find_multipart_signed_payload(raw: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     let mail_parser::PartType::Multipart(children) = &root.body else {
         return None;
     };
-    if children.len() < 2 {
+    if children.len() != 2 {
         return None;
     }
     let sig_part = parsed.part(children[1])?;
@@ -1233,7 +1258,7 @@ pub fn extract_validsig_fingerprints(status_text: &str) -> Vec<String> {
     fps
 }
 
-/// 纯函数校验：`VALIDSIG` 指纹须命中本地可用密钥，若已知 `From:` 则 UID 邮箱须一致，且不得为 `TRUST_NEVER`。
+/// 纯函数校验：`VALIDSIG` 指纹须命中本地可用密钥，且已知的 `From:` 邮箱须与可用 UID 一致（缺省 `From:` 失败关闭），且不得为 `TRUST_NEVER`。
 pub fn verify_validsig_against_keys(
     status_text: &str,
     keys: &[DiscoveredKey],
@@ -1243,6 +1268,9 @@ pub fn verify_validsig_against_keys(
     if base != PgpSignatureState::Valid {
         return base;
     }
+    let Some(from) = from_email.map(str::trim).filter(|s| !s.is_empty()) else {
+        return PgpSignatureState::Unknown;
+    };
     let validsig_fps = extract_validsig_fingerprints(status_text);
     if validsig_fps.is_empty() {
         return PgpSignatureState::Unknown;
@@ -1253,10 +1281,8 @@ pub fn verify_validsig_against_keys(
     let Some(key) = matched_key else {
         return PgpSignatureState::Unknown;
     };
-    if let Some(from) = from_email.map(str::trim).filter(|s| !s.is_empty()) {
-        if !key.matches_email(from) {
-            return PgpSignatureState::Unknown;
-        }
+    if !key.matches_email(from) {
+        return PgpSignatureState::Unknown;
     }
     PgpSignatureState::Valid
 }
@@ -1325,6 +1351,23 @@ fn looks_like_mime_entity(bytes: &[u8]) -> bool {
     })
 }
 
+fn parse_mime_entity_body(bytes: &[u8]) -> Option<(Option<String>, Option<String>, bool)> {
+    let parsed = mail_parser::MessageParser::default().parse(bytes)?;
+    let html = parsed
+        .body_html(0)
+        .map(|h| crate::mime::resolve_cid_inline_images(&parsed, h.into_owned()));
+    let text = parsed.body_text(0).map(|t| t.into_owned()).or_else(|| {
+        html.as_deref()
+            .map(crate::imap_client::html_to_readable_text)
+    });
+    if text.is_some() || html.is_some() {
+        let clear_html = html.is_none();
+        Some((text, html, clear_html))
+    } else {
+        None
+    }
+}
+
 fn parse_decrypted_body_content(
     engine: &GnupgEngine,
     raw_decrypted: &[u8],
@@ -1359,18 +1402,8 @@ fn parse_decrypted_body_content(
         entity_bytes = signed_entity;
     }
 
-    if let Some(parsed) = mail_parser::MessageParser::default().parse(&entity_bytes) {
-        let html = parsed
-            .body_html(0)
-            .map(|h| crate::mime::resolve_cid_inline_images(&parsed, h.into_owned()));
-        let text = parsed.body_text(0).map(|t| t.into_owned()).or_else(|| {
-            html.as_deref()
-                .map(crate::imap_client::html_to_readable_text)
-        });
-        if text.is_some() || html.is_some() {
-            let clear_html = html.is_none();
-            return (text, html, clear_html, final_sig);
-        }
+    if let Some((text, html, clear_html)) = parse_mime_entity_body(&entity_bytes) {
+        return (text, html, clear_html, final_sig);
     }
 
     let fallback = String::from_utf8_lossy(raw_decrypted).into_owned();
@@ -1401,6 +1434,8 @@ fn process_inbound(
             Ok(state) => state,
             Err(e) => return InboundOutcome::undecryptable(false, e),
         };
+        let (plain_text, plain_html, clear_html) =
+            parse_mime_entity_body(signed_entity).unwrap_or((None, None, false));
         let summary = match sig_state {
             PgpSignatureState::Valid => "签名有效（OpenPGP）".to_string(),
             PgpSignatureState::Invalid => "签名无效（内容可能被篡改）".to_string(),
@@ -1409,9 +1444,9 @@ fn process_inbound(
             PgpSignatureState::Unknown => "签名密钥不受信任或与发件人不匹配".to_string(),
         };
         return InboundOutcome {
-            plain_text: None,
-            plain_html: None,
-            clear_html: false,
+            plain_text,
+            plain_html,
+            clear_html,
             status: PgpInboundStatus {
                 encrypted: false,
                 signature: sig_state,
@@ -1574,10 +1609,22 @@ pub async fn apply_inbound_async(
     raw_mime: Option<&[u8]>,
     decrypt_enabled: bool,
 ) {
+    apply_inbound_with_sender_async(body, raw_mime, None, decrypt_enabled).await;
+}
+
+/// 在正文抓取结果上应用 OpenPGP 处理，支持提供外部回退发件人地址（如纯内联 PGP 缺少原始 MIME 时）。
+pub async fn apply_inbound_with_sender_async(
+    body: &mut crate::FetchedMessageBody,
+    raw_mime: Option<&[u8]>,
+    fallback_from: Option<&str>,
+    decrypt_enabled: bool,
+) {
     let Some(payload) = detect_inbound_payload(&body.body_text, raw_mime) else {
         return;
     };
-    let from_email = raw_mime.and_then(extract_from_email_from_raw_mime);
+    let from_email = raw_mime
+        .and_then(extract_from_email_from_raw_mime)
+        .or_else(|| fallback_from.and_then(extract_email_address));
     let is_encrypted = !matches!(payload, PgpPayload::Signed { .. });
     let outcome = tokio::task::spawn_blocking(move || {
         process_inbound(&payload, from_email.as_deref(), decrypt_enabled)
@@ -1586,6 +1633,7 @@ pub async fn apply_inbound_async(
     .unwrap_or_else(|e| {
         InboundOutcome::undecryptable(is_encrypted, format!("OpenPGP 处理任务异常: {e}"))
     });
+    let replaced_body = outcome.plain_text.is_some() || outcome.plain_html.is_some();
     if let Some(text) = outcome.plain_text {
         body.body_text = text;
     }
@@ -1593,6 +1641,9 @@ pub async fn apply_inbound_async(
         body.body_html = outcome.plain_html;
     } else if outcome.clear_html {
         body.body_html = None;
+    }
+    if replaced_body {
+        body.attachments.clear();
     }
     body.pgp_status = Some(outcome.status);
 }
@@ -2787,5 +2838,95 @@ mod tests {
         assert!(sign_only_keys[0].can_sign);
         assert!(!sign_only_keys[0].can_encrypt);
         assert!(resolve_recipient_fingerprint("sign@example.com", &sign_only_keys).is_none());
+    }
+
+    #[test]
+    fn security_hardening_rejects_missing_from_revoked_uid_spoofed_uid_and_three_part_mime() {
+        let status = "[GNUPG:] GOODSIG ABC1 Alice <alice@example.com>\n\
+                      [GNUPG:] VALIDSIG AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA 2026-01-01 1700000000 0 4 0 1 8 00 BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB\n";
+        let keys = parse_colon_key_listing(
+            "pub:f:2048:1:BBBB:1600000000:::f:::scESC:\n\
+             fpr:::::::::BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB:\n\
+             uid:f::::::::Alice <alice@example.com>:\n\
+             uid:r::::::::Revoked <revoked@example.com>:\n\
+             uid:e::::::::Expired <expired@example.com>:\n\
+             uid:d::::::::Disabled <disabled@example.com>:\n\
+             uid:i::::::::Invalid <invalid@example.com>:\n\
+             uid:f::::::::\"Fake <victim@bank.com>\" <attacker@evil.com>:\n\
+             sub:f:2048:1:AAAA:1600000000:::::s:\n\
+             fpr:::::::::AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA:\n",
+        );
+        // 1. 缺省或空白 from_email 必须失败关闭为 Unknown。
+        assert_eq!(
+            verify_validsig_against_keys(status, &keys, None),
+            PgpSignatureState::Unknown
+        );
+        assert_eq!(
+            verify_validsig_against_keys(status, &keys, Some("   ")),
+            PgpSignatureState::Unknown
+        );
+
+        // 2. r/e/d/i 状态 UID 不得被收录，不可冒充这些邮箱通过验签。
+        for bad_uid_mail in [
+            "revoked@example.com",
+            "expired@example.com",
+            "disabled@example.com",
+            "invalid@example.com",
+        ] {
+            assert!(!keys[0].matches_email(bad_uid_mail));
+            assert_eq!(
+                verify_validsig_against_keys(status, &keys, Some(bad_uid_mail)),
+                PgpSignatureState::Unknown
+            );
+        }
+
+        // 3. 欺骗性 UID `"Fake <a@b>" <b@c>` 只取最右侧 <b@c>，不得匹配 victim@bank.com。
+        assert_eq!(
+            extract_email_from_uid("\"Fake <victim@bank.com>\" <attacker@evil.com>").as_deref(),
+            Some("attacker@evil.com")
+        );
+        assert!(!keys[0].matches_email("victim@bank.com"));
+        assert!(keys[0].matches_email("attacker@evil.com"));
+        assert_eq!(
+            verify_validsig_against_keys(status, &keys, Some("victim@bank.com")),
+            PgpSignatureState::Unknown
+        );
+
+        // 4. 超过 2 段的 multipart/signed 与 multipart/encrypted（违反 RFC 3156）必须拒绝。
+        let three_part_signed = concat!(
+            "From: a@example.com\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/signed; protocol=\"application/pgp-signature\"; boundary=\"sig3\"\r\n\r\n",
+            "--sig3\r\nContent-Type: text/plain\r\n\r\nSigned part\r\n",
+            "--sig3\r\nContent-Type: application/pgp-signature\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\nABC\r\n-----END PGP SIGNATURE-----\r\n",
+            "--sig3\r\nContent-Type: text/plain\r\n\r\nUnsigned spoofed 3rd part\r\n",
+            "--sig3--\r\n"
+        );
+        assert!(detect_inbound_payload("", Some(three_part_signed.as_bytes())).is_none());
+
+        let three_part_encrypted = concat!(
+            "From: a@example.com\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=\"enc3\"\r\n\r\n",
+            "--enc3\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n",
+            "--enc3\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\ncipher\r\n-----END PGP MESSAGE-----\r\n",
+            "--enc3\r\nContent-Type: text/plain\r\n\r\nUnsigned spoofed 3rd part\r\n",
+            "--enc3--\r\n"
+        );
+        assert!(detect_mime_pgp_payload(three_part_encrypted.as_bytes()).is_none());
+
+        // 5. parse_mime_entity_body 能从 signed_entity 正确提取纯文本/HTML 并设置 clear_html。
+        let signed_html = b"Content-Type: text/html; charset=utf-8\r\n\r\n<p>Verified</p>";
+        let (txt, html, clear_html) = parse_mime_entity_body(signed_html).expect("应解析 HTML");
+        assert_eq!(html.as_deref(), Some("<p>Verified</p>"));
+        assert_eq!(txt.as_deref().map(str::trim), Some("Verified"));
+        assert!(!clear_html);
+
+        let signed_plain = b"Content-Type: text/plain; charset=utf-8\r\n\r\nPlain signed";
+        let (txt2, html2, clear_html2) =
+            parse_mime_entity_body(signed_plain).expect("应解析纯文本");
+        assert_eq!(txt2.as_deref(), Some("Plain signed"));
+        assert!(!html2.as_deref().unwrap_or_default().contains("Spoofed"));
+        assert_eq!(clear_html2, html2.is_none());
     }
 }
