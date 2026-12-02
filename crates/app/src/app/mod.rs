@@ -40,8 +40,9 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     black, div, img, point, px, size, AnyWindowHandle, AppContext, Axis, Bounds, ClipboardItem,
     Context, DragMoveEvent, Entity, Focusable, Hsla, Image, InteractiveElement, IntoElement,
-    MouseButton, ObjectFit, ParentElement, Render, ScrollHandle, SharedString, Styled, StyledImage,
-    TitlebarOptions, Window, WindowAppearance, WindowBounds, WindowOptions,
+    MouseButton, ObjectFit, ParentElement, Render, SharedString, Styled, StyledImage,
+    TitlebarOptions, UniformListScrollHandle, Window, WindowAppearance, WindowBounds,
+    WindowOptions,
 };
 use kitemail_mail_core::app_lock::{
     self, AutoLockTickInput, AutoLockTracker, BackgroundLockPolicy,
@@ -129,31 +130,35 @@ impl HylkiApp {
             true
         });
 
-        // 轮询 Windows 系统托盘命令，并在 minimize_to_tray 开启时将最小化窗口自动隐藏到托盘。
+        // 事件驱动处理 Windows 系统托盘命令，并在 minimize_to_tray 开启时将最小化窗口自动隐藏到托盘。
         if let Some(ref tray_handle) = tray {
+            let mut wakeup_rx = tray_handle.subscribe_wakeup();
             let weak_tray = Arc::downgrade(tray_handle);
-            cx.spawn(async move |this, cx| loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(80))
-                    .await;
-                let Some(tray_handle) = weak_tray.upgrade() else {
-                    break;
-                };
-                let cmds = tray_handle.drain_commands();
-                let minimized = tray_handle.is_main_window_minimized();
-                if cmds.is_empty() && !minimized {
-                    continue;
-                }
-                let res = this.update(cx, |app, cx| {
-                    if minimized && app.prefs.minimize_to_tray {
-                        tray_handle.hide_main_window();
+            cx.spawn(async move |this, cx| {
+                use futures::StreamExt as _;
+                loop {
+                    let Some(tray_handle) = weak_tray.upgrade() else {
+                        break;
+                    };
+                    let cmds = tray_handle.drain_commands();
+                    let minimized = tray_handle.is_main_window_minimized();
+                    if !cmds.is_empty() || minimized {
+                        let res = this.update(cx, |app, cx| {
+                            if minimized && app.prefs.minimize_to_tray {
+                                tray_handle.hide_main_window();
+                            }
+                            for cmd in cmds {
+                                app.handle_tray_command(cmd, cx);
+                            }
+                        });
+                        if res.is_err() {
+                            break;
+                        }
                     }
-                    for cmd in cmds {
-                        app.handle_tray_command(cmd, cx);
+                    drop(tray_handle);
+                    if wakeup_rx.next().await.is_none() {
+                        break;
                     }
-                });
-                if res.is_err() {
-                    break;
                 }
             })
             .detach();
@@ -631,7 +636,8 @@ impl HylkiApp {
             folders_by_account,
             selected_folder_id,
             current_view,
-            list_scroll_handle: ScrollHandle::new(),
+            list_scroll_handle: UniformListScrollHandle::new(),
+            list_view_cache: Default::default(),
             loading_more_local: false,
             loading_more_remote: false,
             current_page,

@@ -9,7 +9,7 @@ use gpui_kit::component::input::{InputState, TextareaState};
 use gpui_kit::component::text::TextViewState;
 use gpui_kit::{
     actions, div, AnyWindowHandle, Context, Entity, FocusHandle, Image, IntoElement, Render,
-    ScrollHandle, SharedString, Subscription, Window,
+    SharedString, Subscription, UniformListScrollHandle, Window,
 };
 use kitemail_mail_core::app_lock::AutoLockTracker;
 use kitemail_mail_core::cache::{CachedAttachment, KnownContact};
@@ -1368,8 +1368,10 @@ pub(crate) struct HylkiApp {
     pub(crate) selected_folder_id: u32,
     /// 左栏统一导航当前视图（决定列表请求走统一视图还是具体文件夹）。
     pub(crate) current_view: CurrentView,
-    /// 中栏邮件列表滚动句柄（用于检测滚动到底部自动预加载下一批）。
-    pub(crate) list_scroll_handle: ScrollHandle,
+    /// 中栏邮件列表滚动句柄（用于 `uniform_list` 虚拟化与底部自动预加载）。
+    pub(crate) list_scroll_handle: UniformListScrollHandle,
+    /// 中栏邮件列表预计算视图模型缓存（按结构签名增量重建）。
+    pub(crate) list_view_cache: crate::ui::message_list::ListViewModelCache,
     /// 正在从本地缓存增量追加下一批邮件（防止重复触发）。
     pub(crate) loading_more_local: bool,
     /// 正在从远端服务器（IMAP / Graph）预加载更早历史邮件（防止重复触发）。

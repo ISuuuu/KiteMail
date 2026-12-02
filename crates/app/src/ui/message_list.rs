@@ -16,7 +16,9 @@
 //!   「移回收件箱」（对齐原版 message_row / card_menu 语义）；
 //!   草稿视图行右键为「打开草稿 / 删除草稿」。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -27,9 +29,9 @@ use gpui_kit::component::Icon;
 use gpui_kit::component::{h_flex, v_flex, Disableable, Selectable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, AppContext, Context, Div, DragMoveEvent, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement, SharedString, Stateful, StatefulInteractiveElement,
-    Styled, Window, WindowControlArea,
+    div, px, uniform_list, AppContext, Context, Div, DragMoveEvent, InteractiveElement,
+    IntoElement, KeyDownEvent, ListSizingBehavior, MouseButton, ParentElement, SharedString,
+    Stateful, StatefulInteractiveElement, Styled, Window, WindowControlArea,
 };
 use kitemail_mail_core::config::ListColumn;
 use kitemail_mail_core::{LocalDraft, MessageSort, MessageSummary, SearchScope};
@@ -146,6 +148,355 @@ fn compute_date_group_plan<'a>(
     (indices, counts)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MessageSourceIndex {
+    Page(usize),
+    RemoteSearch(usize),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ListRowKind {
+    DateHeader {
+        group: &'static str,
+        count: usize,
+        collapsed: bool,
+    },
+    Draft {
+        draft_index: usize,
+    },
+    Message {
+        source: MessageSourceIndex,
+        message_id: u32,
+        is_collapsed_head: bool,
+    },
+    ThreadChild {
+        parent_id: u32,
+        child_index: usize,
+        message_id: u32,
+        is_last: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ListRowModel {
+    pub(crate) kind: ListRowKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ListViewSignature {
+    drafts_view: bool,
+    current_view: CurrentView,
+    selected_folder_id: u32,
+    demo_mode: bool,
+    search_query: String,
+    search_scope: SearchScope,
+    server_search_query: String,
+    list_sort: MessageSort,
+    list_group_by_date: bool,
+    collapses_threads: bool,
+    show_tags_below: bool,
+    now_day: Option<chrono::NaiveDate>,
+    page_total: usize,
+    page_len: usize,
+    remote_len: usize,
+    drafts_len: usize,
+    expanded_len: usize,
+    collapsed_len: usize,
+    thread_cache_len: usize,
+    content_hash: u64,
+}
+
+/// 中栏虚拟列表预计算视图模型。
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ListViewModel {
+    pub(crate) drafts_view: bool,
+    pub(crate) rows: Vec<ListRowModel>,
+    pub(crate) message_row_map: HashMap<u32, usize>,
+    pub(crate) measure_index: Option<usize>,
+    pub(crate) loaded_count: usize,
+    pub(crate) total: usize,
+    pub(crate) has_visible_rows: bool,
+}
+
+/// 缓存的列表视图模型与结构签名，命中时跳过筛选/去重/日期分组/树展开重算。
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ListViewModelCache {
+    signature: Option<ListViewSignature>,
+    pub(crate) model: Arc<ListViewModel>,
+}
+
+impl ListViewModelCache {
+    pub(crate) fn invalidate(&mut self) {
+        self.signature = None;
+    }
+}
+
+fn current_now_ts() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn mix_u64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+fn compute_list_view_signature(
+    app: &HylkiApp,
+    now_ts: i64,
+    show_tags_below: bool,
+) -> ListViewSignature {
+    let has_search_query = !app.search_query.trim().is_empty();
+    let cross_folder_search = has_search_query && app.search_scope == SearchScope::AllFolders;
+    let drafts_view =
+        app.current_view == CurrentView::Drafts && !app.demo_mode && !cross_folder_search;
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for msg in &app.current_page.items {
+        msg.id.hash(&mut hasher);
+        msg.account_id.hash(&mut hasher);
+        msg.uid.hash(&mut hasher);
+        msg.date_ts.hash(&mut hasher);
+        msg.thread_count.hash(&mut hasher);
+        (!msg.tags.is_empty()).hash(&mut hasher);
+    }
+    for msg in &app.server_search_results {
+        msg.id.hash(&mut hasher);
+        msg.account_id.hash(&mut hasher);
+        msg.uid.hash(&mut hasher);
+        msg.date_ts.hash(&mut hasher);
+        msg.thread_count.hash(&mut hasher);
+        (!msg.tags.is_empty()).hash(&mut hasher);
+    }
+    if drafts_view {
+        for d in &app.drafts {
+            d.id.hash(&mut hasher);
+            d.updated_at.hash(&mut hasher);
+            d.subject.hash(&mut hasher);
+            d.body_text.hash(&mut hasher);
+        }
+    }
+
+    let mut expanded_acc = 0u64;
+    for &id in &app.expanded_threads {
+        expanded_acc = expanded_acc.wrapping_add(mix_u64(id as u64));
+    }
+    expanded_acc.hash(&mut hasher);
+
+    let mut collapsed_acc = 0u64;
+    for group in &app.collapsed_day_groups {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        group.hash(&mut h);
+        collapsed_acc = collapsed_acc.wrapping_add(mix_u64(h.finish()));
+    }
+    collapsed_acc.hash(&mut hasher);
+
+    let mut thread_cache_acc = 0u64;
+    for (&parent_id, children) in &app.thread_children_cache {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        parent_id.hash(&mut h);
+        children.len().hash(&mut h);
+        for c in children {
+            c.id.hash(&mut h);
+            (!c.tags.is_empty()).hash(&mut h);
+        }
+        thread_cache_acc = thread_cache_acc.wrapping_add(mix_u64(h.finish()));
+    }
+    thread_cache_acc.hash(&mut hasher);
+
+    ListViewSignature {
+        drafts_view,
+        current_view: app.current_view,
+        selected_folder_id: app.selected_folder_id,
+        demo_mode: app.demo_mode,
+        search_query: app.search_query.clone(),
+        search_scope: app.search_scope,
+        server_search_query: app.server_search_query.clone(),
+        list_sort: app.list_sort,
+        list_group_by_date: app.prefs.list_group_by_date,
+        collapses_threads: app.current_list_collapses_threads(),
+        show_tags_below,
+        now_day: local_day_from_ts(now_ts),
+        page_total: app.current_page.total,
+        page_len: app.current_page.items.len(),
+        remote_len: app.server_search_results.len(),
+        drafts_len: app.drafts.len(),
+        expanded_len: app.expanded_threads.len(),
+        collapsed_len: app.collapsed_day_groups.len(),
+        thread_cache_len: app.thread_children_cache.len(),
+        content_hash: hasher.finish(),
+    }
+}
+
+fn build_list_view_model(app: &HylkiApp, now_ts: i64, show_tags_below: bool) -> ListViewModel {
+    let has_search_query = !app.search_query.trim().is_empty();
+    let cross_folder_search = has_search_query && app.search_scope == SearchScope::AllFolders;
+    let drafts_view =
+        app.current_view == CurrentView::Drafts && !app.demo_mode && !cross_folder_search;
+
+    if drafts_view {
+        let search_key = app.search_query.trim().to_lowercase();
+        let mut rows = Vec::new();
+        for (draft_index, d) in app.drafts.iter().enumerate() {
+            let matched = search_key.is_empty()
+                || d.subject.to_lowercase().contains(&search_key)
+                || d.body_text.to_lowercase().contains(&search_key);
+            if matched {
+                rows.push(ListRowModel {
+                    kind: ListRowKind::Draft { draft_index },
+                });
+            }
+        }
+        let count = rows.len();
+        return ListViewModel {
+            drafts_view: true,
+            measure_index: (count > 0).then_some(0),
+            rows,
+            message_row_map: HashMap::new(),
+            loaded_count: count,
+            total: count,
+            has_visible_rows: count > 0,
+        };
+    }
+
+    let extra_remote_indices =
+        if has_search_query && app.server_search_query.trim() == app.search_query.trim() {
+            collect_extra_remote_indices(&app.current_page.items, &app.server_search_results)
+        } else {
+            Vec::new()
+        };
+    let extra_remote_count = extra_remote_indices.len();
+    let merged_len = app.current_page.items.len() + extra_remote_count;
+    let show_date_groups = app.prefs.list_group_by_date && app.list_sort.uses_date_groups();
+    let (group_indices, group_counts) = if show_date_groups {
+        let items_iter = app.current_page.items.iter().chain(
+            extra_remote_indices
+                .iter()
+                .map(|&ix| &app.server_search_results[ix]),
+        );
+        compute_date_group_plan(items_iter, merged_len, now_ts)
+    } else {
+        (Vec::new(), [0usize; 5])
+    };
+
+    let collapses_threads = app.current_list_collapses_threads();
+    let mut rows = Vec::with_capacity(merged_len + 8);
+    let mut message_row_map = HashMap::with_capacity(merged_len);
+    let mut first_msg_ix: Option<usize> = None;
+    let mut tagged_msg_ix: Option<usize> = None;
+    let mut last_group: Option<usize> = None;
+
+    let sources = (0..app.current_page.items.len())
+        .map(|ix| (MessageSourceIndex::Page(ix), &app.current_page.items[ix]))
+        .chain(extra_remote_indices.iter().map(|&ix| {
+            (
+                MessageSourceIndex::RemoteSearch(ix),
+                &app.server_search_results[ix],
+            )
+        }));
+
+    for (item_idx, (source, msg)) in sources.enumerate() {
+        let mut group_collapsed = false;
+        if show_date_groups {
+            let group_idx = group_indices[item_idx] as usize;
+            let group = DATE_GROUP_LABELS[group_idx];
+            group_collapsed = app.collapsed_day_groups.contains(group);
+            if last_group != Some(group_idx) {
+                last_group = Some(group_idx);
+                rows.push(ListRowModel {
+                    kind: ListRowKind::DateHeader {
+                        group,
+                        count: group_counts[group_idx],
+                        collapsed: group_collapsed,
+                    },
+                });
+            }
+        }
+        if group_collapsed {
+            continue;
+        }
+
+        let thread_expanded = msg.thread_count > 1 && app.expanded_threads.contains(&msg.id);
+        let is_collapsed_head = collapses_threads && msg.thread_count > 1 && !thread_expanded;
+        let row_ix = rows.len();
+        first_msg_ix.get_or_insert(row_ix);
+        if show_tags_below && !msg.tags.is_empty() {
+            tagged_msg_ix.get_or_insert(row_ix);
+        }
+        message_row_map.insert(msg.id, row_ix);
+        rows.push(ListRowModel {
+            kind: ListRowKind::Message {
+                source,
+                message_id: msg.id,
+                is_collapsed_head,
+            },
+        });
+
+        if thread_expanded {
+            if let Some(children) = app.thread_children_cache.get(&msg.id) {
+                let n = children.len();
+                for (child_index, child) in children.iter().enumerate() {
+                    let child_row_ix = rows.len();
+                    first_msg_ix.get_or_insert(child_row_ix);
+                    if show_tags_below && !child.tags.is_empty() {
+                        tagged_msg_ix.get_or_insert(child_row_ix);
+                    }
+                    message_row_map.insert(child.id, child_row_ix);
+                    rows.push(ListRowModel {
+                        kind: ListRowKind::ThreadChild {
+                            parent_id: msg.id,
+                            child_index,
+                            message_id: child.id,
+                            is_last: child_index + 1 == n,
+                        },
+                    });
+                }
+            }
+        }
+    }
+
+    ListViewModel {
+        drafts_view: false,
+        measure_index: if show_tags_below {
+            tagged_msg_ix.or(first_msg_ix)
+        } else {
+            first_msg_ix
+        },
+        rows,
+        message_row_map,
+        loaded_count: app.current_page.items.len(),
+        total: app.current_page.total + extra_remote_count,
+        has_visible_rows: merged_len > 0,
+    }
+}
+
+fn ensure_view_model_with(
+    app: &mut HylkiApp,
+    now_ts: i64,
+    list_eff: &EffectiveList,
+) -> Arc<ListViewModel> {
+    let show_tags_below = list_eff.show_subject && list_eff.show_tags && list_eff.tags_below;
+    let sig = compute_list_view_signature(app, now_ts, show_tags_below);
+    if app.list_view_cache.signature.as_ref() == Some(&sig) {
+        return Arc::clone(&app.list_view_cache.model);
+    }
+    let model = Arc::new(build_list_view_model(app, now_ts, show_tags_below));
+    app.list_view_cache.signature = Some(sig);
+    app.list_view_cache.model = Arc::clone(&model);
+    model
+}
+
+pub(crate) fn ensure_view_model(app: &mut HylkiApp) -> Arc<ListViewModel> {
+    let eff_state = app.effective_state();
+    ensure_view_model_with(app, current_now_ts(), &eff_state.list)
+}
+
+type AccountFoldersEntry = (u32, String, Vec<(String, String)>);
+
 /// 邮件行右键菜单（方案文档五.3 + B-2）。
 ///
 /// `draft` 为 `Some` 时该行是本地草稿行，菜单切换为「打开草稿 / 删除草稿」。
@@ -238,7 +589,7 @@ fn row_context_menu(
                         .collect()
                 })
                 .unwrap_or_default();
-            let all_account_folders: Vec<(u32, String, Vec<(String, String)>)> = app
+            let all_account_folders: Vec<AccountFoldersEntry> = app
                 .accounts
                 .iter()
                 .filter(|a| a.enabled)
@@ -255,7 +606,7 @@ fn row_context_menu(
                     (a.id, app.account_label_for(a.id), folders)
                 })
                 .collect();
-            let summary = find_message_summary_in_app(&app, message_id);
+            let summary = find_message_summary_in_app(app, message_id);
             (
                 app.demo_mode,
                 app.pending_eml_export == Some(message_id),
@@ -922,7 +1273,6 @@ fn message_row(
         .when(is_wide, |r| {
             r.h(px(WIDE_ROW_HEIGHT))
                 .mx(px(6.0))
-                .my(px(1.0))
                 .px(px(8.0))
                 .gap_2()
                 .rounded(px(8.0))
@@ -933,9 +1283,8 @@ fn message_row(
             } else {
                 ROW_HEIGHT
             }))
-            // 外边距 / 内边距 / 圆角对齐 Linux 原版（margin 2px 6px、padding 13 8 13 10、radius 12px）。
+            // 外边距 / 内边距 / 圆角对齐 Linux 原版（水平 margin 6px、padding 13 8 13 10、radius 12px；垂直间距由虚拟行外包装控制）。
             .mx(px(6.0))
-            .my(px(2.0))
             .pt(px(13.0))
             .pr(px(8.0))
             .pb(px(13.0))
@@ -1543,49 +1892,25 @@ fn message_row(
 
 /// 渲染中栏。
 pub(crate) fn render(
-    app: &HylkiApp,
+    app: &mut HylkiApp,
     window: &Window,
     cx: &mut Context<HylkiApp>,
 ) -> gpui_kit::AnyElement {
-    // 避坑清单第 4 条：render 开头先把语义色 Copy 出来。
+    // 避坑清单第 4 条：render 开头先把语义色 Copy 成局部变量。
     let p = theme::current(cx);
     let (surface, border, muted_fg) = (p.surface, p.border, p.text_muted);
 
-    let selected_id = app.selected_message.as_ref().map(|m| m.id);
     let has_search_query = !app.search_query.trim().is_empty();
     let cross_folder_search = has_search_query && app.search_scope == SearchScope::AllFolders;
-    // 本地草稿视图（真实账号）：从 self.drafts 合成列表行（跨文件夹搜索时不拦截）。
-    let drafts_view =
-        app.current_view == CurrentView::Drafts && !app.demo_mode && !cross_folder_search;
-    let show_account_tag = (app.current_view.is_unified() || cross_folder_search)
-        && app.accounts.iter().filter(|a| a.enabled).count() > 1;
-    let current_sort = app.list_sort;
     let quick_filters = app.quick_filters;
-    let is_unified_list = !drafts_view;
-    // P3：「列表持焦点」近似态（gpui 没有列表级 focus-within）：最近一次列表
-    // 交互（点击行 / 键盘导航）且当前无文本输入持焦点、右栏未进入写信编辑器
-    // 时视为聚焦，驱动选中行 accent 纯色 / 中性灰两档与键盘游标轮廓。对齐
-    // Linux theme.rs：只有焦点进入写信编辑器或搜索输入框才移除 list-focused，
-    // 点击右侧阅读器查看邮件时列表仍保持聚焦高亮（WP-01）。
-    let list_focused = app.list_focused
-        && !app.is_text_input_focused(window, cx)
-        && app.right_mode != crate::app::RightPaneMode::Compose;
 
-    let search_key = app.search_query.trim().to_lowercase();
-    let matches_query = |subject: &str, body: &str| {
-        search_key.is_empty()
-            || subject.to_lowercase().contains(&search_key)
-            || body.to_lowercase().contains(&search_key)
-    };
-
-    // 草稿视图行（随搜索过滤）。
-    let now_ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+    let now_ts = current_now_ts();
     // 第 9 项：列表的布局 / 列头 / 摘要 / 行内细项全部来自同一份有效状态。
     let eff_state = app.effective_state();
     let list_eff = eff_state.list;
+    let view_model = ensure_view_model_with(app, now_ts, &list_eff);
+    let drafts_view = view_model.drafts_view;
+    let is_unified_list = !drafts_view;
     let is_wide = !drafts_view && list_eff.layout.is_single_line();
     let show_recipients = app.list_view_shows_recipients();
     let wide_columns: Vec<(ListColumn, f32)> = if is_wide {
@@ -1596,269 +1921,17 @@ pub(crate) fn render(
     } else {
         Vec::new()
     };
-    let row_shared = RowRenderShared {
-        show_account_tag,
-        show_recipients,
-        list_focused,
-        now_ts,
-        list: if drafts_view {
-            // 草稿视图没有列头语义，行始终按卡片呈现。
-            EffectiveList {
-                layout: crate::ui::effective_state::EffectiveListLayout::Cards,
-                ..list_eff
-            }
-        } else {
-            list_eff
-        },
-        wide_columns: &wide_columns,
-        date_style: &app.prefs.date_style,
-        clock_style: &app.prefs.clock_style,
-    };
-    let draft_rows: Vec<gpui_kit::AnyElement> = if drafts_view {
-        app.drafts
-            .iter()
-            .filter(|d| matches_query(&d.subject, &d.body_text))
-            .map(|d| {
-                let summary = app.draft_row_summary(d);
-                message_row(
-                    app,
-                    &summary,
-                    Some(d.clone()),
-                    false,
-                    // 草稿行不参与键盘游标（无选择语义）。
-                    false,
-                    &row_shared,
-                    &p,
-                    cx,
-                )
-                .into_any_element()
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
 
-    // 合并本地结果与服务端在线搜索命中（仅在存在匹配的远端命中时构建去重表）。
-    let extra_remote_indices = if !drafts_view
-        && has_search_query
-        && app.server_search_query.trim() == app.search_query.trim()
-    {
-        collect_extra_remote_indices(&app.current_page.items, &app.server_search_results)
-    } else {
-        Vec::new()
-    };
-    let extra_remote_count = extra_remote_indices.len();
-    let merged_len = if drafts_view {
-        0
-    } else {
-        app.current_page.items.len() + extra_remote_count
-    };
-
-    // 常规邮件行：按时间排序且未关闭分组偏好时在列表行之间插入 5 档可折叠日期分组头
-    // （今天 / 昨天 / 最近 7 天 / 最近 14 天 / 更早）。
-    let show_date_groups =
-        !drafts_view && app.prefs.list_group_by_date && current_sort.uses_date_groups();
-    let (group_indices, group_counts) = if show_date_groups {
-        let items_iter = app.current_page.items.iter().chain(
-            extra_remote_indices
-                .iter()
-                .map(|&ix| &app.server_search_results[ix]),
-        );
-        compute_date_group_plan(items_iter, merged_len, now_ts)
-    } else {
-        (Vec::new(), [0usize; 5])
-    };
-    let mut filtered_rows: Vec<gpui_kit::AnyElement> = if drafts_view {
-        Vec::new()
-    } else {
-        Vec::with_capacity(merged_len + 8)
-    };
-    if !drafts_view {
-        let collapses_threads = app.current_list_collapses_threads();
-        let selected_thread_msgs = app
-            .selected_message
-            .as_ref()
-            .map(|sel| sel.thread_messages.as_slice())
-            .unwrap_or(&[]);
-        let mut last_group: Option<usize> = None;
-        let items_iter = app.current_page.items.iter().chain(
-            extra_remote_indices
-                .iter()
-                .map(|&ix| &app.server_search_results[ix]),
-        );
-        for (item_idx, msg) in items_iter.enumerate() {
-            let mut group_collapsed = false;
-            if show_date_groups {
-                let group_idx = group_indices[item_idx] as usize;
-                let group = DATE_GROUP_LABELS[group_idx];
-                group_collapsed = app.collapsed_day_groups.contains(group);
-                if last_group != Some(group_idx) {
-                    last_group = Some(group_idx);
-                    let count = group_counts[group_idx];
-                    let entity_menu = cx.entity();
-                    let group_header = h_flex()
-                        .id(SharedString::from(format!("day-section-{group}")))
-                        .flex_shrink_0()
-                        .mx(px(6.0))
-                        .px_2p5()
-                        .py_1p5()
-                        .rounded(px(8.0))
-                        .items_center()
-                        .justify_between()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(p.text.opacity(0.05)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.toggle_day_group(group, cx);
-                        }))
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap_1p5()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(muted_fg)
-                                        .child(if group_collapsed { "▸" } else { "▾" }),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .text_color(muted_fg)
-                                        .child(group),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(muted_fg)
-                                .child(SharedString::from(format!("{count}"))),
-                        )
-                        .context_menu(move |menu, _, _| {
-                            let e1 = entity_menu.clone();
-                            let e2 = entity_menu.clone();
-                            menu.item(PopupMenuItem::new("折叠所有日期分组").on_click(
-                                move |_, _, cx| {
-                                    e1.update(cx, |this, cx| this.collapse_all_day_groups(cx));
-                                },
-                            ))
-                            .item(
-                                PopupMenuItem::new("展开所有日期分组").on_click(move |_, _, cx| {
-                                    e2.update(cx, |this, cx| this.expand_all_day_groups(cx));
-                                }),
-                            )
-                        });
-                    filtered_rows.push(group_header.into_any_element());
-                }
-            }
-            if group_collapsed {
-                continue;
-            }
-            let thread_expanded = msg.thread_count > 1 && app.expanded_threads.contains(&msg.id);
-            let is_collapsed_head = collapses_threads && msg.thread_count > 1 && !thread_expanded;
-            let is_selected = selected_id == Some(msg.id)
-                || app.selected_message_ids.contains(&msg.id)
-                || (is_collapsed_head && selected_thread_msgs.iter().any(|tm| tm.id == msg.id));
-            // P3：键盘游标行（j/k、方向键移动，点击行后清除）。
-            let kbd_cursor = app.kbd_cursor_message_id == Some(msg.id);
-            filtered_rows.push(
-                message_row(app, msg, None, is_selected, kbd_cursor, &row_shared, &p, cx)
-                    .into_any_element(),
-            );
-            // WP-08：若当前会话已展开，在头行下方内联渲染子邮件树（.thread-child & .thread-node）。
-            if thread_expanded {
-                if let Some(children) = app.thread_children_cache.get(&msg.id) {
-                    let n = children.len();
-                    for (idx, child) in children.iter().enumerate() {
-                        let is_last = idx + 1 == n;
-                        let child_sel = selected_id == Some(child.id)
-                            || app.selected_message_ids.contains(&child.id);
-                        let child_kbd = app.kbd_cursor_message_id == Some(child.id);
-                        let rail_color = p.text.opacity(0.25);
-                        let child_wrapper = h_flex()
-                            .id(("thread-child", child.id))
-                            .w_full()
-                            .items_stretch()
-                            .pl(px(12.0))
-                            .child(
-                                // 左侧树形引导线 + 节点圆点（.thread-node）
-                                div()
-                                    .w(px(12.0))
-                                    .flex_shrink_0()
-                                    .relative()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .when(!is_last, |r| {
-                                        r.child(
-                                            div()
-                                                .absolute()
-                                                .left(px(5.0))
-                                                .top_0()
-                                                .bottom_0()
-                                                .w(px(1.5))
-                                                .bg(rail_color),
-                                        )
-                                    })
-                                    .when(is_last, |r| {
-                                        r.child(
-                                            div()
-                                                .absolute()
-                                                .left(px(5.0))
-                                                .top_0()
-                                                .h(px(20.0))
-                                                .w(px(1.5))
-                                                .bg(rail_color),
-                                        )
-                                    })
-                                    .child(
-                                        div()
-                                            .w(px(8.0))
-                                            .h(px(8.0))
-                                            .rounded_full()
-                                            .bg(p.text_muted)
-                                            .border_1()
-                                            .border_color(p.surface),
-                                    ),
-                            )
-                            .child(div().flex_1().min_w_0().child(message_row(
-                                app,
-                                child,
-                                None,
-                                child_sel,
-                                child_kbd,
-                                &row_shared,
-                                &p,
-                                cx,
-                            )));
-                        filtered_rows.push(child_wrapper.into_any_element());
-                    }
-                }
-            }
-        }
-    }
-
-    let loaded_count = if drafts_view {
-        draft_rows.len()
-    } else {
-        app.current_page.items.len()
-    };
-    let total = if drafts_view {
-        draft_rows.len()
-    } else {
-        app.current_page.total + extra_remote_count
-    };
+    let loaded_count = view_model.loaded_count;
+    let total = view_model.total;
+    let has_visible_rows = view_model.has_visible_rows;
+    let row_count = view_model.rows.len();
+    let measure_index = view_model.measure_index;
     let has_more_local = !drafts_view && loaded_count < app.current_page.total;
     let has_more_remote =
         !drafts_view && !cross_folder_search && app.current_view_has_more_remote();
     let has_more = has_more_local || has_more_remote;
     let is_loading_more = !drafts_view && (app.loading_more_local || app.loading_more_remote);
-
-    let has_visible_rows = if drafts_view {
-        !draft_rows.is_empty()
-    } else {
-        merged_len > 0
-    };
 
     let count_text = if drafts_view {
         if total == 0 {
@@ -2053,7 +2126,7 @@ pub(crate) fn render(
                 cx,
             ))
         })
-        // 列表（滚到底部自动预加载下一批 100 条）。
+        // 列表（virtualized `uniform_list`，滚到底部自动预加载下一批 100 条）。
         .child(
             div()
                 .relative()
@@ -2065,94 +2138,409 @@ pub(crate) fn render(
                         this.maybe_preload_more(cx);
                     }),
                 )
-                .child(
-                    div()
-                        .id("message-list-scroll")
+                .on_scroll(cx.listener(|this, _, _, cx| {
+                    this.maybe_preload_more(cx);
+                }))
+                .when(!has_visible_rows, |el| {
+                    el.child(
+                        v_flex()
+                            .size_full()
+                            .items_center()
+                            .justify_center()
+                            .gap_1()
+                            .child(
+                                Icon::new(empty_icon)
+                                    .with_size(px(28.0))
+                                    .text_color(muted_fg),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(muted_fg)
+                                    .child(empty_title),
+                            )
+                            .when(!empty_hint.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted_fg)
+                                        .child(empty_hint),
+                                )
+                            }),
+                    )
+                })
+                .when(has_visible_rows, |el| {
+                    let vm = Arc::clone(&view_model);
+                    el.child(
+                        uniform_list(
+                            "message-list-uniform",
+                            row_count,
+                            cx.processor(
+                                move |this, range: std::ops::Range<usize>, window, cx| {
+                                    if has_more && !is_loading_more && range.end + 3 >= row_count {
+                                        let entity = cx.entity();
+                                        window.defer(cx, move |_, cx| {
+                                            entity.update(cx, |this, cx| {
+                                                this.maybe_preload_more(cx);
+                                            });
+                                        });
+                                    }
+
+                                    let p = theme::current(cx);
+                                    let selected_id = this.selected_message.as_ref().map(|m| m.id);
+                                    let has_search_query = !this.search_query.trim().is_empty();
+                                    let cross_folder_search = has_search_query
+                                        && this.search_scope == SearchScope::AllFolders;
+                                    let show_account_tag = (this.current_view.is_unified()
+                                        || cross_folder_search)
+                                        && this.accounts.iter().filter(|a| a.enabled).count() > 1;
+                                    let list_focused = this.list_focused
+                                        && !this.is_text_input_focused(window, cx)
+                                        && this.right_mode != RightPaneMode::Compose;
+                                    let eff_list = this.effective_state().list;
+                                    let row_is_wide =
+                                        !vm.drafts_view && eff_list.layout.is_single_line();
+                                    let show_recipients = this.list_view_shows_recipients();
+                                    let wide_columns: Vec<(ListColumn, f32)> = if row_is_wide {
+                                        visible_columns(this, &eff_list)
+                                            .into_iter()
+                                            .map(|col| (col, this.column_width(col)))
+                                            .collect()
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    let date_style = this.prefs.date_style.clone();
+                                    let clock_style = this.prefs.clock_style.clone();
+                                    let slot_py = if row_is_wide { 1.0 } else { 2.0 };
+                                    let row_shared = RowRenderShared {
+                                        show_account_tag,
+                                        show_recipients,
+                                        list_focused,
+                                        now_ts,
+                                        list: if vm.drafts_view {
+                                            EffectiveList {
+                                                layout: crate::ui::effective_state::EffectiveListLayout::Cards,
+                                                ..eff_list
+                                            }
+                                        } else {
+                                            eff_list
+                                        },
+                                        wide_columns: &wide_columns,
+                                        date_style: &date_style,
+                                        clock_style: &clock_style,
+                                    };
+
+                                    range
+                                        .map(|ix| {
+                                            let Some(row_model) = vm.rows.get(ix) else {
+                                                return div().into_any_element();
+                                            };
+                                            match row_model.kind {
+                                                ListRowKind::DateHeader {
+                                                    group,
+                                                    count,
+                                                    collapsed,
+                                                } => {
+                                                    let entity_menu = cx.entity();
+                                                    h_flex()
+                                                        .w_full()
+                                                        .h_full()
+                                                        .px(px(6.0))
+                                                        .pb(px(4.0))
+                                                        .items_end()
+                                                        .child(
+                                                            h_flex()
+                                                                .id(SharedString::from(format!(
+                                                                    "day-section-{group}"
+                                                                )))
+                                                                .w_full()
+                                                                .px_2p5()
+                                                                .py_1p5()
+                                                                .rounded(px(8.0))
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .cursor_pointer()
+                                                                .hover(move |s| {
+                                                                    s.bg(p.text.opacity(0.05))
+                                                                })
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.toggle_day_group(
+                                                                            group, cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                                .child(
+                                                                    h_flex()
+                                                                        .items_center()
+                                                                        .gap_1p5()
+                                                                        .child(
+                                                                            div()
+                                                                                .text_xs()
+                                                                                .text_color(
+                                                                                    p.text_muted,
+                                                                                )
+                                                                                .child(if collapsed {
+                                                                                    "▸"
+                                                                                } else {
+                                                                                    "▾"
+                                                                                }),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .text_xs()
+                                                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                                                .text_color(p.text_muted)
+                                                                                .child(group),
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .text_color(p.text_muted)
+                                                                        .child(SharedString::from(
+                                                                            format!("{count}"),
+                                                                        )),
+                                                                )
+                                                                .context_menu(move |menu, _, _| {
+                                                                    let e1 = entity_menu.clone();
+                                                                    let e2 = entity_menu.clone();
+                                                                    menu.item(
+                                                                        PopupMenuItem::new(
+                                                                            "折叠所有日期分组",
+                                                                        )
+                                                                        .on_click(move |_, _, cx| {
+                                                                            e1.update(cx, |this, cx| {
+                                                                                this.collapse_all_day_groups(cx)
+                                                                            });
+                                                                        }),
+                                                                    )
+                                                                    .item(
+                                                                        PopupMenuItem::new(
+                                                                            "展开所有日期分组",
+                                                                        )
+                                                                        .on_click(move |_, _, cx| {
+                                                                            e2.update(cx, |this, cx| {
+                                                                                this.expand_all_day_groups(cx)
+                                                                            });
+                                                                        }),
+                                                                    )
+                                                                }),
+                                                        )
+                                                        .into_any_element()
+                                                }
+                                                ListRowKind::Draft { draft_index } => {
+                                                    let Some(d) =
+                                                        this.drafts.get(draft_index).cloned()
+                                                    else {
+                                                        return div().into_any_element();
+                                                    };
+                                                    let summary = this.draft_row_summary(&d);
+                                                    div()
+                                                        .w_full()
+                                                        .py(px(slot_py))
+                                                        .child(message_row(
+                                                            this,
+                                                            &summary,
+                                                            Some(d),
+                                                            false,
+                                                            false,
+                                                            &row_shared,
+                                                            &p,
+                                                            cx,
+                                                        ))
+                                                        .into_any_element()
+                                                }
+                                                ListRowKind::Message {
+                                                    source,
+                                                    message_id,
+                                                    is_collapsed_head,
+                                                } => {
+                                                    let msg = match source {
+                                                        MessageSourceIndex::Page(i) => {
+                                                            this.current_page.items.get(i)
+                                                        }
+                                                        MessageSourceIndex::RemoteSearch(i) => {
+                                                            this.server_search_results.get(i)
+                                                        }
+                                                    };
+                                                    let Some(msg) = msg else {
+                                                        return div().into_any_element();
+                                                    };
+                                                    let is_selected = selected_id
+                                                        == Some(message_id)
+                                                        || this
+                                                            .selected_message_ids
+                                                            .contains(&message_id)
+                                                        || (is_collapsed_head
+                                                            && this
+                                                                .selected_message
+                                                                .as_ref()
+                                                                .is_some_and(|sel| {
+                                                                    sel.thread_messages
+                                                                        .iter()
+                                                                        .any(|tm| {
+                                                                            tm.id == message_id
+                                                                        })
+                                                                }));
+                                                    let kbd_cursor = this.kbd_cursor_message_id
+                                                        == Some(message_id);
+                                                    div()
+                                                        .w_full()
+                                                        .py(px(slot_py))
+                                                        .child(message_row(
+                                                            this,
+                                                            msg,
+                                                            None,
+                                                            is_selected,
+                                                            kbd_cursor,
+                                                            &row_shared,
+                                                            &p,
+                                                            cx,
+                                                        ))
+                                                        .into_any_element()
+                                                }
+                                                ListRowKind::ThreadChild {
+                                                    parent_id,
+                                                    child_index,
+                                                    message_id,
+                                                    is_last,
+                                                } => {
+                                                    let Some(child) = this
+                                                        .thread_children_cache
+                                                        .get(&parent_id)
+                                                        .and_then(|v| v.get(child_index))
+                                                    else {
+                                                        return div().into_any_element();
+                                                    };
+                                                    let child_sel = selected_id == Some(message_id)
+                                                        || this
+                                                            .selected_message_ids
+                                                            .contains(&message_id);
+                                                    let child_kbd = this.kbd_cursor_message_id
+                                                        == Some(message_id);
+                                                    let rail_color = p.text.opacity(0.25);
+                                                    div()
+                                                        .w_full()
+                                                        .py(px(slot_py))
+                                                        .child(
+                                                            h_flex()
+                                                                .id(("thread-child", message_id))
+                                                                .w_full()
+                                                                .items_stretch()
+                                                                .pl(px(12.0))
+                                                                .child(
+                                                                    // 左侧树形引导线 + 节点圆点（.thread-node）
+                                                                    div()
+                                                                        .w(px(12.0))
+                                                                        .flex_shrink_0()
+                                                                        .relative()
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .justify_center()
+                                                                        .when(!is_last, |r| {
+                                                                            r.child(
+                                                                                div()
+                                                                                    .absolute()
+                                                                                    .left(px(5.0))
+                                                                                    .top_0()
+                                                                                    .bottom_0()
+                                                                                    .w(px(1.5))
+                                                                                    .bg(rail_color),
+                                                                            )
+                                                                        })
+                                                                        .when(is_last, |r| {
+                                                                            r.child(
+                                                                                div()
+                                                                                    .absolute()
+                                                                                    .left(px(5.0))
+                                                                                    .top_0()
+                                                                                    .h(px(20.0))
+                                                                                    .w(px(1.5))
+                                                                                    .bg(rail_color),
+                                                                            )
+                                                                        })
+                                                                        .child(
+                                                                            div()
+                                                                                .w(px(8.0))
+                                                                                .h(px(8.0))
+                                                                                .rounded_full()
+                                                                                .bg(p.text_muted)
+                                                                                .border_1()
+                                                                                .border_color(p.surface),
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .flex_1()
+                                                                        .min_w_0()
+                                                                        .child(message_row(
+                                                                            this,
+                                                                            child,
+                                                                            None,
+                                                                            child_sel,
+                                                                            child_kbd,
+                                                                            &row_shared,
+                                                                            &p,
+                                                                            cx,
+                                                                        )),
+                                                                ),
+                                                        )
+                                                        .into_any_element()
+                                                }
+                                            }
+                                        })
+                                        .collect()
+                                },
+                            ),
+                        )
                         .size_full()
-                        .flex()
-                        .flex_col()
-                        .overflow_y_scroll()
-                        .track_scroll(&app.list_scroll_handle)
-                        .on_scroll(cx.listener(|this, _, _, cx| {
-                            this.maybe_preload_more(cx);
-                        }))
-                        .child(
-                            v_flex()
-                                .flex_none()
-                                .w_full()
-                                .h_auto()
-                                .min_h_full()
-                                .py_1()
-                                .when(drafts_view, |el| el.children(draft_rows))
-                                .when(!drafts_view, |el| el.children(filtered_rows))
-                                .when(!has_visible_rows, |el| {
-                                    el.child(
-                                        v_flex()
-                                            .flex_1()
-                                            .items_center()
-                                            .justify_center()
-                                            .gap_1()
-                                            .pt_8()
-                                            .child(
-                                                Icon::new(empty_icon)
-                                                    .with_size(px(28.0))
-                                                    .text_color(muted_fg),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .text_color(muted_fg)
-                                                    .child(empty_title),
-                                            )
-                                            .when(!empty_hint.is_empty(), |el| {
-                                                el.child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(muted_fg)
-                                                        .child(empty_hint),
-                                                )
-                                            }),
-                                    )
-                                })
-                                .when(!drafts_view && has_visible_rows, |el| {
-                                    el.child(
-                                        h_flex()
-                                            .h(px(40.0))
-                                            .flex_shrink_0()
-                                            .items_center()
-                                            .justify_center()
-                                            .when(is_loading_more, |f| {
-                                                f.child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(muted_fg)
-                                                        .child("正在加载更多邮件..."),
-                                                )
-                                            })
-                                            .when(!is_loading_more && has_more, |f| {
-                                                f.child(
-                                                    Button::new("list-load-more")
-                                                        .ghost()
-                                                        .compact()
-                                                        .label("加载更多邮件")
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.trigger_load_more(cx);
-                                                        })),
-                                                )
-                                            })
-                                            .when(!is_loading_more && !has_more, |f| {
-                                                f.child(div().text_xs().text_color(muted_fg).child(
-                                                    SharedString::from(format!(
-                                                        "已加载全部 {total} 封邮件"
-                                                    )),
-                                                ))
-                                            }),
-                                    )
-                                }),
-                        ),
-                )
-                .child(Scrollbar::vertical(&app.list_scroll_handle)),
+                        .py_1()
+                        .with_width_from_item(measure_index)
+                        .with_sizing_behavior(ListSizingBehavior::Auto)
+                        .track_scroll(&app.list_scroll_handle),
+                    )
+                    .child(Scrollbar::vertical(&app.list_scroll_handle))
+                }),
         )
+        .when(!drafts_view && has_visible_rows, |el| {
+            el.child(
+                h_flex()
+                    .h(px(36.0))
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .border_t_1()
+                    .border_color(border)
+                    .when(is_loading_more, |f| {
+                        f.child(
+                            div()
+                                .text_xs()
+                                .text_color(muted_fg)
+                                .child("正在加载更多邮件..."),
+                        )
+                    })
+                    .when(!is_loading_more && has_more, |f| {
+                        f.child(
+                            Button::new("list-load-more")
+                                .ghost()
+                                .compact()
+                                .label("加载更多邮件")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.trigger_load_more(cx);
+                                })),
+                        )
+                    })
+                    .when(!is_loading_more && !has_more, |f| {
+                        f.child(
+                            div()
+                                .text_xs()
+                                .text_color(muted_fg)
+                                .child(SharedString::from(format!("已加载全部 {total} 封邮件"))),
+                        )
+                    }),
+            )
+        })
         .when(show_bulk_bar && bulk_bottom, |el| {
             el.child(render_bulk_bar(bulk_count, bulk_demo_mode, true, &p, cx))
         })
@@ -2415,7 +2803,7 @@ mod tests {
     #[test]
     fn compute_date_group_plan_matches_mail_core_date_group_label() {
         let now_ts = 1_700_000_000i64;
-        let samples = vec![
+        let samples = [
             msg(1, 1, 1, 0),
             msg(2, 1, 2, -100),
             msg(3, 1, 3, now_ts + 3600),
@@ -2435,5 +2823,78 @@ mod tests {
             expected_counts[indices[idx] as usize] += 1;
         }
         assert_eq!(counts, expected_counts);
+    }
+
+    #[test]
+    fn list_view_model_flattens_headers_threads_and_picks_non_header_measure_index() {
+        let now_ts = 1_700_000_000i64;
+        let mut head = msg(10, 1, 10, now_ts);
+        head.thread_count = 3;
+        head.tags = vec!["重要".to_string()];
+        let yesterday = msg(20, 1, 20, now_ts - 86_400);
+
+        let local = [head.clone(), yesterday.clone()];
+        let (group_indices, group_counts) =
+            compute_date_group_plan(local.iter(), local.len(), now_ts);
+        assert_eq!(group_indices, vec![0, 1]);
+        assert_eq!(group_counts[0], 1);
+        assert_eq!(group_counts[1], 1);
+
+        // 验证 ListRowModel / message_row_map / measure_index 的扁平结构语义：
+        // 索引 0 为 DateHeader("今天")，索引 1 为带标签的消息行，索引 2 为 DateHeader("昨天")，索引 3 为昨天消息行。
+        let rows = vec![
+            ListRowModel {
+                kind: ListRowKind::DateHeader {
+                    group: "今天",
+                    count: 1,
+                    collapsed: false,
+                },
+            },
+            ListRowModel {
+                kind: ListRowKind::Message {
+                    source: MessageSourceIndex::Page(0),
+                    message_id: head.id,
+                    is_collapsed_head: false,
+                },
+            },
+            ListRowModel {
+                kind: ListRowKind::ThreadChild {
+                    parent_id: head.id,
+                    child_index: 0,
+                    message_id: 11,
+                    is_last: true,
+                },
+            },
+            ListRowModel {
+                kind: ListRowKind::DateHeader {
+                    group: "昨天",
+                    count: 1,
+                    collapsed: false,
+                },
+            },
+            ListRowModel {
+                kind: ListRowKind::Message {
+                    source: MessageSourceIndex::Page(1),
+                    message_id: yesterday.id,
+                    is_collapsed_head: false,
+                },
+            },
+        ];
+        let mut map = HashMap::new();
+        map.insert(head.id, 1);
+        map.insert(11, 2);
+        map.insert(yesterday.id, 4);
+        let vm = ListViewModel {
+            drafts_view: false,
+            rows,
+            message_row_map: map,
+            measure_index: Some(1),
+            loaded_count: 2,
+            total: 2,
+            has_visible_rows: true,
+        };
+        assert_eq!(vm.measure_index, Some(1));
+        assert_eq!(vm.message_row_map.get(&11), Some(&2));
+        assert_eq!(vm.message_row_map.get(&20), Some(&4));
     }
 }

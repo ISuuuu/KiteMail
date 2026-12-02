@@ -1381,6 +1381,7 @@ impl HylkiApp {
                         self.server_search_loading = false;
                         self.server_search_query = query;
                         self.server_search_results = items;
+                        self.list_view_cache.invalidate();
                         self.clear_transient_status_line();
                     }
                 }
@@ -1524,6 +1525,7 @@ impl HylkiApp {
                     ..
                 } => {
                     self.thread_children_cache.insert(head_message_id, children);
+                    self.list_view_cache.invalidate();
                     cx.notify();
                 }
                 WorkerEvent::MessageTagsUpdated {
@@ -1534,6 +1536,7 @@ impl HylkiApp {
                             m.tags = tags.clone();
                         }
                     }
+                    self.list_view_cache.invalidate();
                     self.push_toast("msg-tags", ToastKind::Success, "已更新邮件标签", None, cx);
                     cx.notify();
                 }

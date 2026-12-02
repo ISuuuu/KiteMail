@@ -45,6 +45,7 @@ impl HylkiApp {
                 self.reload_current_page(cx);
             }
         }
+        self.list_view_cache.invalidate();
         if self.selected_message.is_none() {
             if let Some(first) = self.current_page.items.first().cloned() {
                 // L-6：阅读器关闭或设为仅手动标已读时，首屏自动选中不立即标已读。
@@ -112,7 +113,12 @@ impl HylkiApp {
         self.loading_more_local = false;
         self.loading_more_remote = false;
         self.selected_message_ids.clear();
-        self.list_scroll_handle.set_offset(point(px(0.0), px(0.0)));
+        self.list_view_cache.invalidate();
+        self.list_scroll_handle
+            .0
+            .borrow()
+            .base_handle
+            .set_offset(point(px(0.0), px(0.0)));
     }
 
     pub(super) fn is_default_unfiltered_list_params(&self) -> bool {
@@ -1610,8 +1616,13 @@ impl HylkiApp {
         if self.current_view == CurrentView::Drafts && !self.demo_mode {
             return;
         }
-        let max_y = self.list_scroll_handle.max_offset().y.abs();
-        let offset_y = (-self.list_scroll_handle.offset().y).max(px(0.0));
+        let (max_y, offset_y) = {
+            let state = self.list_scroll_handle.0.borrow();
+            (
+                state.base_handle.max_offset().y.abs(),
+                (-state.base_handle.offset().y).max(px(0.0)),
+            )
+        };
         if max_y > px(0.0) && offset_y + px(240.0) >= max_y {
             self.trigger_load_more(cx);
         }
@@ -2481,6 +2492,11 @@ impl HylkiApp {
         self.list_focused = true;
         self.kbd_cursor_message_id = Some(msg.id);
         self.selected_message_ids.clear();
+        let vm = crate::ui::message_list::ensure_view_model(self);
+        if let Some(&row_ix) = vm.message_row_map.get(&msg.id) {
+            self.list_scroll_handle
+                .scroll_to_item(row_ix, gpui_kit::ScrollStrategy::Nearest);
+        }
         self.select_message(
             msg.account_id,
             msg.id,
