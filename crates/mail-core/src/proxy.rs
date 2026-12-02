@@ -72,6 +72,7 @@ fn is_private_or_local_ipv4(v4: Ipv4Addr) -> bool {
     let octets = v4.octets();
     // 0.0.0.0/8 ("this network"), 127.0.0.0/8 (loopback), 10.0.0.0/8, 172.16.0.0/12,
     // 192.168.0.0/16, 169.254.0.0/16 (link-local), 100.64.0.0/10 (CGNAT),
+    // 192.0.0.0/24 (IETF Protocol Assignments), 198.18.0.0/15 (Benchmarking),
     // 224.0.0.0/4 (multicast) and 240.0.0.0/4 (reserved/broadcast).
     octets[0] == 0
         || v4.is_loopback()
@@ -80,6 +81,8 @@ fn is_private_or_local_ipv4(v4: Ipv4Addr) -> bool {
         || v4.is_multicast()
         || v4.is_broadcast()
         || (octets[0] == 100 && (octets[1] & 0xc0) == 64)
+        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+        || (octets[0] == 198 && (octets[1] & 0xfe) == 18)
         || octets[0] >= 240
 }
 
@@ -94,9 +97,16 @@ fn is_private_or_local_ipv6(v6: Ipv6Addr) -> bool {
         let compat = Ipv4Addr::new(octets[12], octets[13], octets[14], octets[15]);
         return is_private_or_local_ipv4(compat);
     }
+    // NAT64 Well-Known Prefix 64:ff9b::/96 (RFC 6052)：提取低 32 位 IPv4 复检。
+    if segs[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
+        let octets = v6.octets();
+        let embedded = Ipv4Addr::new(octets[12], octets[13], octets[14], octets[15]);
+        return is_private_or_local_ipv4(embedded);
+    }
     v6.is_unspecified()
         || v6.is_loopback()
         || v6.is_multicast()
+        || (segs[0] == 0x2001 && segs[1] == 0x0db8) // 2001:db8::/32 (IANA Documentation)
         || (segs[0] & 0xfe00) == 0xfc00 // fc00::/7 (Unique Local Address)
         || (segs[0] & 0xffc0) == 0xfe80 // fe80::/10 (Link-Local)
         || (segs[0] & 0xffc0) == 0xfec0 // fec0::/10 (Deprecated Site-Local)
@@ -1193,11 +1203,30 @@ mod tests {
             "::ffff:127.0.0.1",
             "::ffff:169.254.169.254",
             "::ffff:10.0.0.1",
+            "192.0.0.1",
+            "192.0.0.254",
+            "198.18.0.1",
+            "198.19.255.254",
+            "2001:db8::1",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b::192.168.1.1",
+            "64:ff9b::192.0.0.1",
+            "64:ff9b::198.18.0.1",
         ] {
             let ip: IpAddr = addr.parse().unwrap();
             assert!(is_private_or_local_ip(ip), "{addr} should be blocked");
         }
-        for public in ["8.8.8.8", "1.1.1.1", "172.32.0.1", "2606:4700:4700::1111"] {
+        for public in [
+            "8.8.8.8",
+            "1.1.1.1",
+            "172.32.0.1",
+            "192.0.1.1",
+            "198.20.0.1",
+            "2606:4700:4700::1111",
+            "64:ff9b::8.8.8.8",
+        ] {
             let ip: IpAddr = public.parse().unwrap();
             assert!(!is_private_or_local_ip(ip), "{public} should be allowed");
         }

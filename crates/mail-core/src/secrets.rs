@@ -191,23 +191,58 @@ fn starts_with_chunk_manifest_prefix(secret: &str) -> bool {
         || secret.starts_with(CHUNK_MANIFEST_V1_PREFIX)
 }
 
+fn decode_utf16le_bytes(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() || !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&pair| u16::from_le_bytes(pair))
+        .collect();
+    let decoded = String::from_utf16(&units).ok();
+    for u in &mut units {
+        // SAFETY: `u` points to a valid mutable `u16` in `units`; volatile write prevents dead-store removal.
+        unsafe { std::ptr::write_volatile(u, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    decoded
+}
+
+/// 纯函数探测并解码凭据字节：区分 UTF-8（现行 `set_secret`）与旧版 `set_password` 写入的 UTF-16LE。
+/// 返回 `Some(decoded)` 表示可直接从 `bytes` 解出，返回 `None` 时由调用方回退 `entry.get_password()`。
+fn try_decode_secret_bytes(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+    let is_even = bytes.len().is_multiple_of(2);
+    // 旧版 `set_password` 写入 UTF-16LE：
+    // 1) ASCII / U+00xx..U+07xx 含 0x00；
+    // 2) U+0080..=U+1FFF（如西里尔/希腊/阿拉伯）与低字节 < 0x20 的 CJK（如“丁/三/上/不”）含控制字节；
+    // 3) 其余纯非 ASCII UTF-16LE（如“测试”“密码”）通常不是合法 UTF-8。
+    let has_utf16_control = bytes.iter().any(|&b| b < 0x20 || b == 0x7F);
+    let invalid_utf8 = std::str::from_utf8(bytes).is_err();
+    if is_even && (bytes.contains(&0) || has_utf16_control || invalid_utf8) {
+        if let Some(decoded) = decode_utf16le_bytes(bytes) {
+            return Some(decoded);
+        }
+    }
+    if !invalid_utf8 {
+        return std::str::from_utf8(bytes).ok().map(str::to_string);
+    }
+    None
+}
+
 fn decode_credential_bytes(
     entry: &keyring::Entry,
     mut bytes: Vec<u8>,
     read_err_prefix: &str,
 ) -> Result<String, String> {
-    // 旧版 `set_password` 写入 UTF-16LE 字节流（ASCII 含 0x00），先识别回退。
-    let looks_utf16le = bytes.contains(&0) && bytes.len().is_multiple_of(2);
-    if !looks_utf16le {
-        match String::from_utf8(bytes) {
-            Ok(val) => return Ok(val),
-            Err(err) => {
-                let mut raw = err.into_bytes();
-                zeroize_bytes(&mut raw);
-            }
-        }
-    } else {
-        zeroize_bytes(&mut bytes);
+    let decoded = try_decode_secret_bytes(&bytes);
+    zeroize_bytes(&mut bytes);
+    if let Some(val) = decoded {
+        return Ok(val);
     }
     entry
         .get_password()
@@ -786,18 +821,25 @@ fn rotate_bound_oauth_in(
     token: &str,
 ) -> Result<(), String> {
     let key = bound_key(&account.email, "oauth");
-    let value = read_entry_optional(service, &key, "绑定凭据", "读取绑定凭据失败")?
+    let mut old_value = read_entry_optional(service, &key, "绑定凭据", "读取绑定凭据失败")?
         .ok_or_else(|| "凭据未绑定当前服务器，请重新输入凭据或重新授权".to_string())?;
-    let mut bound: BoundCredential<String> = serde_json::from_str(&value)
-        .map_err(|_| "绑定凭据损坏，请重新输入凭据或重新授权".to_string())?;
+    let parsed: Result<BoundCredential<String>, _> = serde_json::from_str(&old_value);
+    zeroize_string(&mut old_value);
+    let mut bound = parsed.map_err(|_| "绑定凭据损坏，请重新输入凭据或重新授权".to_string())?;
     if !accepted_endpoint_fingerprints(account)?.contains(&bound.endpoint)
         || bound.secret != previous
     {
+        zeroize_string(&mut bound.secret);
         return Err("凭据已更改或与当前连接端点不匹配，请重新授权".into());
     }
+    zeroize_string(&mut bound.secret);
     bound.secret = token.to_string();
-    let value = serde_json::to_string(&bound).map_err(|e| format!("生成绑定凭据失败: {e}"))?;
-    write_entry(service, &key, &value, "绑定凭据", "保存绑定凭据失败")
+    let serialized = serde_json::to_string(&bound).map_err(|e| format!("生成绑定凭据失败: {e}"));
+    zeroize_string(&mut bound.secret);
+    let mut value = serialized?;
+    let res = write_entry(service, &key, &value, "绑定凭据", "保存绑定凭据失败");
+    zeroize_string(&mut value);
+    res
 }
 
 pub fn rotate_bound_oauth_token_in(
@@ -817,9 +859,14 @@ pub fn rotate_bound_oauth_token_in(
     validate_account_config_in(dir, account)?;
     let service = current_service_name();
     let account = account.clone();
-    let previous = previous.to_string();
-    let token = token.to_string();
-    run_on_keyring_thread(move || rotate_bound_oauth_in(&service, &account, &previous, &token))
+    let mut previous = previous.to_string();
+    let mut token = token.to_string();
+    run_on_keyring_thread(move || {
+        let res = rotate_bound_oauth_in(&service, &account, &previous, &token);
+        zeroize_string(&mut previous);
+        zeroize_string(&mut token);
+        res
+    })
 }
 
 fn validate_account_config_in(
@@ -1215,7 +1262,7 @@ pub fn load_cloud_secret(cloud_account_id: u32) -> Result<Option<String>, String
     })
 }
 
-/// 按 `(server_url, username)` 校验绑定指纹读取云盘密码；不存在绑定条目时兼容回退旧版条目。
+/// 按 `(server_url, username)` 校验绑定指纹读取云盘密码；仅存在旧版未绑定条目时失败关闭要求重新输入。
 pub fn load_cloud_secret_bound(
     cloud_account_id: u32,
     server_url: &str,
@@ -1318,7 +1365,7 @@ pub fn load_carddav_secret(source_id: u32) -> Result<Option<String>, String> {
     })
 }
 
-/// 按 `(server_url, username)` 校验绑定指纹读取 CardDAV 密码；不存在绑定条目时兼容回退旧版条目。
+/// 按 `(server_url, username)` 校验绑定指纹读取 CardDAV 密码；仅存在旧版未绑定条目时失败关闭要求重新输入。
 pub fn load_carddav_secret_bound(
     source_id: u32,
     server_url: &str,
@@ -2202,5 +2249,78 @@ mod tests {
             Err("keyring err".into()),
             || Err("hash err".into())
         ));
+    }
+
+    #[test]
+    fn legacy_utf16le_detection_handles_pure_non_ascii_without_breaking_utf8() {
+        let to_utf16le = |s: &str| -> Vec<u8> {
+            s.encode_utf16()
+                .flat_map(|u| u.to_le_bytes())
+                .collect::<Vec<u8>>()
+        };
+
+        // 纯非 ASCII 旧版 UTF-16LE（无 0x00，包含无效 UTF-8、西里尔字符与低字节 < 0x20 的 CJK）。
+        for sample in ["密码", "测试密码", "日本語", "привет", "丁三上不", "αβγ"]
+        {
+            let utf16_bytes = to_utf16le(sample);
+            assert_eq!(
+                try_decode_secret_bytes(&utf16_bytes).as_deref(),
+                Some(sample),
+                "UTF-16LE pure non-ASCII sample should decode: {sample}"
+            );
+            // 现行 UTF-8 写入路径对同一样本不得误判为 UTF-16LE。
+            assert_eq!(
+                try_decode_secret_bytes(sample.as_bytes()).as_deref(),
+                Some(sample),
+                "UTF-8 sample must remain intact: {sample}"
+            );
+        }
+
+        // 合法偶数字节纯非 ASCII UTF-8（如 "éé"）不得被误判为 UTF-16LE。
+        assert_eq!(
+            try_decode_secret_bytes("éé".as_bytes()).as_deref(),
+            Some("éé")
+        );
+        // 非法 UTF-8 且非合法 UTF-16（奇数长度或孤立代理项）返回 None 交由 get_password 兜底或报错。
+        assert_eq!(try_decode_secret_bytes(&[0xff, 0xfe, 0x00]), None);
+        assert_eq!(try_decode_secret_bytes(&[0x00, 0xd8]), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_credential_manager_handles_pure_non_ascii_legacy_set_password() {
+        let mut random = [0u8; 8];
+        getrandom::getrandom(&mut random).unwrap();
+        let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
+        let service = format!("KiteMail.Test.LegacyNonAscii.{suffix}");
+        let keys = ["cjk-pure", "cyrillic-pure", "low-byte-cjk"];
+
+        struct Cleanup(String, [&'static str; 3]);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                for k in self.1 {
+                    let _ = delete_entry(&self.0, k);
+                }
+            }
+        }
+        let _cleanup = Cleanup(service.clone(), keys);
+
+        for (key, secret) in [
+            ("cjk-pure", "测试纯中文密码"),
+            ("cyrillic-pure", "привет"),
+            ("low-byte-cjk", "丁三上不"),
+        ] {
+            keyring::Entry::new(&service, key)
+                .unwrap()
+                .set_password(secret)
+                .unwrap();
+            assert_eq!(
+                read_entry_optional(&service, key, "密码", "读取失败")
+                    .unwrap()
+                    .as_deref(),
+                Some(secret),
+                "legacy set_password round-trip failed for {key}"
+            );
+        }
     }
 }
