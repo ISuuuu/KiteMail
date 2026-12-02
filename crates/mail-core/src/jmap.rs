@@ -1,4 +1,12 @@
 //! JMAP client (RFC 8620 / RFC 8621) over HTTPS (`ureq` + `serde_json`).
+//!
+//! # 模块接线状态与边界说明
+//! - **当前状态**：实验性 / 未接入主流程（`worker` 与账号 UI 尚未接入 JMAP 传输后端）。
+//! - **保留原因**：保留既有公共类型与会话/邮箱 JSON 解析单元测试，供后续 JMAP 支持复用。
+//! - **使用前提与限制**：
+//!   - 仅实现了 `.well-known/jmap` 会话发现、`Mailbox/get` 列表解析与关键词转换；
+//!   - 内部直接使用 `ureq::AgentBuilder`，尚未接入 [`crate::proxy::agent_builder`] 与同源校验；
+//!   - 调用方必须仅传入可信的 `https://` 基址，并从 [`crate::secrets`] 获取认证头。
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -206,5 +214,46 @@ mod tests {
         assert_eq!(boxes.len(), 1);
         assert_eq!(boxes[0].role.as_deref(), Some("inbox"));
         assert_eq!(boxes[0].unread_emails, 3);
+    }
+
+    #[test]
+    fn parse_session_fallbacks_errors_and_keywords() {
+        let fallback = json!({
+            "apiUrl": "https://mail.example/jmap/api/",
+            "accounts": {
+                "acc-1": { "name": "Main" }
+            }
+        });
+        let sess = parse_session(&fallback).unwrap();
+        assert_eq!(sess.account_id, "acc-1");
+        assert!(sess.download_url.is_empty());
+        assert!(sess.capabilities.is_empty());
+
+        assert!(parse_session(&json!({})).is_err());
+        assert!(parse_session(&json!({ "apiUrl": "https://mail.example/api" })).is_err());
+
+        let malformed_mbox = json!({
+            "methodResponses": [[
+                "Mailbox/get",
+                {
+                    "list": [
+                        { "id": "only-id" },
+                        { "id": "m1", "name": "Sent" }
+                    ]
+                },
+                "m0"
+            ]]
+        });
+        let parsed_boxes = parse_mailboxes(&malformed_mbox);
+        assert_eq!(parsed_boxes.len(), 1);
+        assert_eq!(parsed_boxes[0].id, "m1");
+        assert_eq!(parsed_boxes[0].role, None);
+        assert!(parse_mailboxes(&json!({})).is_empty());
+
+        let mut kw = HashMap::new();
+        assert_eq!(parse_keywords(&kw), (true, false));
+        kw.insert("$seen".to_string(), true);
+        kw.insert("$flagged".to_string(), true);
+        assert_eq!(parse_keywords(&kw), (false, true));
     }
 }
