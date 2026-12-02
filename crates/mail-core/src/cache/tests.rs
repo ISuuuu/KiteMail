@@ -6290,7 +6290,6 @@ fn storage_barrier_invalidates_stale_handle_after_switch_and_re_resolves_concurr
     let concurrent_open =
         std::thread::spawn(move || CacheStore::open_for_data_dir_read_only(&app_dir_cl));
 
-    let reopened = CacheStore::open_split(&app_dir, &new_mail_dir).unwrap();
     config::save_storage_config_in(
         &app_dir,
         &config::StorageConfig {
@@ -6298,7 +6297,9 @@ fn storage_barrier_invalidates_stale_handle_after_switch_and_re_resolves_concurr
         },
     )
     .unwrap();
+    StorageCoordinator::global().register_active_mail_dir(&app_dir, &new_mail_dir);
     migration.commit();
+    let reopened = CacheStore::open_split(&app_dir, &new_mail_dir).unwrap();
 
     // Stale handle pointing to old directory must detect directory switch and fail safely.
     assert!(
@@ -6641,4 +6642,47 @@ fn cached_attachment_populates_folder_path_and_role_and_serde_defaults() {
     assert_eq!(decoded.folder_path, "");
     assert_eq!(decoded.folder_role, None);
     assert!(decoded.downloaded);
+}
+
+#[test]
+fn exclusive_maintenance_waits_for_ancestor_lease_and_close_account_handle_drops_db() {
+    use std::sync::{Arc, Barrier};
+    use std::time::Duration;
+
+    let app_dir = temp_cache_dir("maint-ancestor");
+    let mail_dir = app_dir.join("mail");
+    std::fs::create_dir_all(&mail_dir).unwrap();
+
+    let coord = StorageCoordinator::global();
+    let app_lease = coord.acquire_read(&app_dir).unwrap();
+    let entered = Arc::new(Barrier::new(2));
+    let entered_cl = Arc::clone(&entered);
+    let mail_dir_cl = mail_dir.clone();
+    let maint_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let maint_done_cl = Arc::clone(&maint_done);
+
+    let handle = std::thread::spawn(move || {
+        entered_cl.wait();
+        let guard = coord.acquire_exclusive_maintenance(&mail_dir_cl).unwrap();
+        maint_done_cl.store(true, std::sync::atomic::Ordering::Release);
+        drop(guard);
+    });
+
+    entered.wait();
+    std::thread::sleep(Duration::from_millis(40));
+    assert!(
+        !maint_done.load(std::sync::atomic::Ordering::Acquire),
+        "祖先目录存在活动租约时，子目录独占维护必须等待"
+    );
+    drop(app_lease);
+    handle.join().unwrap();
+    assert!(maint_done.load(std::sync::atomic::Ordering::Acquire));
+
+    let mut store = CacheStore::open_for_data_dir(&app_dir).unwrap();
+    store.sync_folders(1, &[folder("收件箱", "INBOX")]).unwrap();
+    assert!(store.account_dir_for(1).is_some());
+    store.close_account_handle(1);
+    assert!(store.account_dir_for(1).is_none());
+    drop(store);
+    let _ = std::fs::remove_dir_all(&app_dir);
 }

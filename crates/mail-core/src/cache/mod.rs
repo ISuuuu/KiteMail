@@ -437,30 +437,7 @@ pub fn is_one_click_post(header_value: &str) -> bool {
 
 /// Compute a non-colliding file path in `dir` for `filename`, appending `(1)`, `(2)`, ...
 pub fn unique_attachment_path(dir: &Path, filename: &str) -> PathBuf {
-    let base = Path::new(filename)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("attachment.bin");
-    let safe_name: String = base
-        .chars()
-        .map(|c| match c {
-            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
-            c if c.is_control() => '_',
-            _ => c,
-        })
-        .collect();
-    let safe_name = safe_name
-        .trim_matches(|c: char| c == '.' || c.is_whitespace())
-        .to_string();
-    let safe_name = if safe_name.is_empty() {
-        "attachment.bin".to_string()
-    } else if crate::config::is_windows_reserved_name(&safe_name) {
-        format!("_{safe_name}")
-    } else {
-        safe_name
-    };
+    let safe_name = sanitize_attachment_filename(filename);
 
     let candidate = dir.join(&safe_name);
     if !candidate.exists() {
@@ -494,7 +471,7 @@ thread_local! {
     static THREAD_HELD_LEASES: RefCell<HashMap<String, usize>> = RefCell::new(HashMap::new());
 }
 
-fn dir_key(path: &Path) -> String {
+pub(crate) fn dir_key(path: &Path) -> String {
     let key = config::normalized_path_key(path);
     if key.is_empty() {
         path.to_string_lossy().into_owned()
@@ -528,9 +505,11 @@ fn thread_held_count(key: &str) -> usize {
 
 fn thread_holds_conflict_for_maintenance(maint_key: &str) -> bool {
     THREAD_HELD_LEASES.with(|map| {
-        map.borrow()
-            .iter()
-            .any(|(held_key, count)| *count > 0 && is_ancestor_or_same_key(maint_key, held_key))
+        map.borrow().iter().any(|(held_key, count)| {
+            *count > 0
+                && (is_ancestor_or_same_key(maint_key, held_key)
+                    || is_ancestor_or_same_key(held_key, maint_key))
+        })
     })
 }
 
@@ -805,6 +784,29 @@ impl StorageCoordinator {
         self.acquire_exclusive_maintenance_with_timeout(dir, DEFAULT_STORAGE_BARRIER_TIMEOUT)
     }
 
+    /// Acquire exclusive maintenance guards for `a` and `b` in canonical `dir_key` order
+    /// (acquiring once if both paths normalize to the same canonical key).
+    pub(crate) fn acquire_exclusive_maintenance_pair(
+        &'static self,
+        a: &Path,
+        b: &Path,
+    ) -> Result<(ExclusiveMaintenanceGuard, Option<ExclusiveMaintenanceGuard>), String> {
+        let key_a = dir_key(a);
+        let key_b = dir_key(b);
+        if key_a == key_b {
+            let guard = self.acquire_exclusive_maintenance(a)?;
+            Ok((guard, None))
+        } else if key_a < key_b {
+            let guard_a = self.acquire_exclusive_maintenance(a)?;
+            let guard_b = self.acquire_exclusive_maintenance(b)?;
+            Ok((guard_a, Some(guard_b)))
+        } else {
+            let guard_b = self.acquire_exclusive_maintenance(b)?;
+            let guard_a = self.acquire_exclusive_maintenance(a)?;
+            Ok((guard_a, Some(guard_b)))
+        }
+    }
+
     pub(crate) fn acquire_exclusive_maintenance_with_timeout(
         &'static self,
         dir: &Path,
@@ -856,13 +858,15 @@ impl StorageCoordinator {
         }
 
         loop {
-            let active_descendants: usize = inner
+            let active_conflicting: usize = inner
                 .dirs
                 .iter()
-                .filter(|(d_key, _)| is_ancestor_or_same_key(&key, d_key))
+                .filter(|(d_key, _)| {
+                    is_ancestor_or_same_key(&key, d_key) || is_ancestor_or_same_key(d_key, &key)
+                })
                 .map(|(_, state)| state.active_leases)
                 .sum();
-            if active_descendants == 0 {
+            if active_conflicting == 0 {
                 break;
             }
             let now = Instant::now();
@@ -931,7 +935,15 @@ impl StorageCoordinator {
         };
         let existing_mail_gen = inner.dirs.entry(mail_key.clone()).or_default().generation;
         match inner.active_mail_dirs.get(&app_key).cloned() {
-            Some((prev_mail, prev_gen)) if prev_mail == mail_key => prev_gen.max(existing_mail_gen),
+            Some((prev_mail, prev_gen)) if prev_mail == mail_key => {
+                let effective = prev_gen.max(existing_mail_gen);
+                if effective != prev_gen {
+                    inner
+                        .active_mail_dirs
+                        .insert(app_key, (mail_key, effective));
+                }
+                effective
+            }
             Some((_, prev_gen)) => {
                 let next_gen = existing_mail_gen.max(prev_gen).saturating_add(1);
                 if let Some(state) = inner.dirs.get_mut(&mail_key) {
@@ -1050,7 +1062,8 @@ impl CacheStore {
     /// Open or create the split cache storage rooted at `app_data_dir`, automatically resolving
     /// `mail_data_dir` via `storage.toml` and migrating any legacy `hylki-cache.db` if present.
     pub fn open_for_data_dir(app_data_dir: &Path) -> Result<Self, String> {
-        let (mail_data_dir, _lease) =
+        let _app_lease = StorageCoordinator::global().acquire_write(app_data_dir)?;
+        let (mail_data_dir, _mail_lease) =
             open_resolved_mail_dir(app_data_dir, StorageLeaseKind::ReadWrite)?;
         Self::open_split_internal(app_data_dir, &mail_data_dir, None)
     }
@@ -1110,7 +1123,8 @@ impl CacheStore {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let (mail_data_dir, _lease) =
+        let _app_lease = StorageCoordinator::global().acquire_write(app_data_dir)?;
+        let (mail_data_dir, _mail_lease) =
             open_resolved_mail_dir(app_data_dir, StorageLeaseKind::ReadWrite)?;
         let legacy_override = path.is_file().then_some(path);
         Self::open_split_internal(app_data_dir, &mail_data_dir, legacy_override)
@@ -1281,6 +1295,7 @@ impl CacheStore {
         if read_only || matches!(self.mode, StoreMode::InMemory) {
             return Ok(());
         }
+        let _lease = self.begin_global_op(StorageLeaseKind::ReadWrite)?;
         for acc in accounts {
             let preferred = config::resolve_account_storage_dir(acc, accounts);
             let (slot, actual_dir) = self.global.ensure_account_slot(acc.id, Some(&preferred))?;
@@ -1307,6 +1322,14 @@ impl CacheStore {
             drop(db);
         }
         self.global.checkpoint();
+    }
+
+    /// Checkpoint WAL logs and drop the cached SQLite connection for `account_id`.
+    pub fn close_account_handle(&mut self, account_id: u32) {
+        if let Some(db) = self.accounts.borrow_mut().remove(&account_id) {
+            let _ = db.checkpoint();
+            drop(db);
+        }
     }
 
     /// 在读写模式下打开已注册但尚未打开的账号索引库，确保立即运行幂等 schema 迁移，
@@ -1339,6 +1362,9 @@ impl CacheStore {
     }
 
     fn refresh_slots_cache(&self) {
+        let Ok(_lease) = self.begin_global_op(StorageLeaseKind::ReadOnly) else {
+            return;
+        };
         if let Ok(slots) = self.global.list_account_slots() {
             let mut s2a = self.slot_to_account.borrow_mut();
             let mut a2s = self.account_to_slot.borrow_mut();
@@ -1480,29 +1506,37 @@ impl CacheStore {
                 if !self.has_account(account_id) {
                     return Ok(None);
                 }
-                let Some((slot, dir_name)) =
+                let Some((mut slot, mut dir_name)) =
                     self.account_to_slot.borrow().get(&account_id).cloned()
                 else {
                     return Ok(None);
                 };
-                let dir = config::account_mail_dir_in(mail_data_dir, &dir_name)?;
+                let mut dir = config::account_mail_dir_in(mail_data_dir, &dir_name)?;
                 let kind = if *read_only {
                     StorageLeaseKind::ReadOnly
                 } else {
                     StorageLeaseKind::ReadWrite
                 };
-                let lease = StorageCoordinator::global().acquire_lease(&dir, kind)?;
+                let mut lease = StorageCoordinator::global().acquire_lease(&dir, kind)?;
                 let stale = self
                     .accounts
                     .borrow()
                     .get(&account_id)
                     .is_some_and(|db| db.dir_generation != lease.generation());
                 if stale {
+                    drop(lease);
                     self.accounts.borrow_mut().remove(&account_id);
                     self.refresh_slots_cache();
-                    if !self.account_to_slot.borrow().contains_key(&account_id) {
+                    let Some((new_slot, new_dir_name)) =
+                        self.account_to_slot.borrow().get(&account_id).cloned()
+                    else {
                         return Ok(None);
-                    }
+                    };
+                    slot = new_slot;
+                    dir_name = new_dir_name;
+                    let _ = &dir_name;
+                    dir = config::account_mail_dir_in(mail_data_dir, &dir_name)?;
+                    lease = StorageCoordinator::global().acquire_lease(&dir, kind)?;
                 }
                 if !self.accounts.borrow().contains_key(&account_id) {
                     if is_deleted_account_dir(&dir) || !AccountDb::mail_db_path_in(&dir).is_file() {
@@ -1679,6 +1713,7 @@ impl CacheStore {
 
     /// Return `(folder_id, account_id, path)` for all inbox folders that still have older remote mail.
     pub fn list_inbox_folders_with_more_remote(&self) -> Result<Vec<(u32, u32, String)>, String> {
+        let _global_lease = self.begin_global_op(StorageLeaseKind::ReadOnly)?;
         let _lease = self.begin_mail_op(StorageLeaseKind::ReadOnly)?;
         let mut all = Vec::new();
         for acc_id in self.all_known_account_ids() {
@@ -1691,6 +1726,7 @@ impl CacheStore {
 
     /// 后台索引候选：尚未同步、仍有远端历史或有待索引正文的文件夹。
     pub fn list_backfill_folders(&self) -> Result<Vec<(u32, u32, String, bool)>, String> {
+        let _global_lease = self.begin_global_op(StorageLeaseKind::ReadOnly)?;
         let _lease = self.begin_mail_op(StorageLeaseKind::ReadOnly)?;
         let mut all = Vec::new();
         for acc_id in self.all_known_account_ids() {
@@ -1919,6 +1955,12 @@ impl CacheStore {
                 items: Vec::new(),
             });
         };
+        let contact_emails = if quick_filters.from_contacts {
+            let _global_lease = self.begin_global_op(StorageLeaseKind::ReadOnly)?;
+            self.global.list_user_contact_emails_lower()
+        } else {
+            Vec::new()
+        };
         let Some(db) = self.open_existing_account_for_read(account_id)? else {
             return Ok(MailPage {
                 folder_id,
@@ -1926,11 +1968,6 @@ impl CacheStore {
                 total: 0,
                 items: Vec::new(),
             });
-        };
-        let contact_emails = if quick_filters.from_contacts {
-            self.global.list_user_contact_emails_lower()
-        } else {
-            Vec::new()
         };
         let page_req = account_db::FolderPageRequest {
             query,
@@ -2348,6 +2385,7 @@ impl CacheStore {
         limit: usize,
         collapse_threads: bool,
     ) -> Result<MailPage, String> {
+        let _global_lease = self.begin_global_op(StorageLeaseKind::ReadOnly)?;
         let _lease = self.begin_mail_op(StorageLeaseKind::ReadOnly)?;
         let target_ids = self.resolve_target_account_ids(allowed_account_ids);
         if target_ids.is_empty() {
@@ -2408,6 +2446,7 @@ impl CacheStore {
         offset: usize,
         limit: usize,
     ) -> Result<MailPage, String> {
+        let _global_lease = self.begin_global_op(StorageLeaseKind::ReadOnly)?;
         let _lease = self.begin_mail_op(StorageLeaseKind::ReadOnly)?;
         if allowed_account_ids.is_empty() {
             return Ok(MailPage {
@@ -2660,6 +2699,7 @@ impl CacheStore {
     }
 
     pub fn clear_message_bodies(&mut self) -> Result<usize, String> {
+        let _global_lease = self.begin_global_op(StorageLeaseKind::ReadOnly)?;
         let _lease = self.begin_mail_op(StorageLeaseKind::ReadWrite)?;
         let mut cleared = 0usize;
         for acc_id in self.all_known_account_ids() {
@@ -2676,6 +2716,7 @@ impl CacheStore {
         keep_days: u32,
         now_ts: i64,
     ) -> Result<usize, String> {
+        let _global_lease = self.begin_global_op(StorageLeaseKind::ReadOnly)?;
         let _lease = self.begin_mail_op(StorageLeaseKind::ReadWrite)?;
         if keep_days == 0 {
             return Ok(0);
@@ -2706,6 +2747,7 @@ impl CacheStore {
         offset: usize,
         limit: usize,
     ) -> Result<Vec<CachedAttachment>, String> {
+        let _global_lease = self.begin_global_op(StorageLeaseKind::ReadOnly)?;
         let _lease = self.begin_mail_op(StorageLeaseKind::ReadOnly)?;
         let fetch_limit = offset.saturating_add(limit);
         let mut combined = Vec::new();
@@ -2742,8 +2784,8 @@ impl CacheStore {
         allow_mail_derived: bool,
         enabled_remote_source_ids: &[u32],
     ) -> Result<Vec<KnownContact>, String> {
-        let _mail_lease = self.begin_mail_op(StorageLeaseKind::ReadOnly)?;
         let _global_lease = self.begin_global_op(StorageLeaseKind::ReadOnly)?;
+        let _mail_lease = self.begin_mail_op(StorageLeaseKind::ReadOnly)?;
         let mut counts: HashMap<String, usize> = HashMap::new();
         let mut sent_counts: HashMap<String, usize> = HashMap::new();
         let mut names: HashMap<String, String> = HashMap::new();
@@ -3012,6 +3054,7 @@ impl CacheStore {
         account_id: u32,
         folder_id: u32,
     ) -> Option<FilterFolderState> {
+        let _lease = self.begin_global_op(StorageLeaseKind::ReadOnly).ok()?;
         let key = format!("filter_state:{account_id}:{folder_id}");
         self.global
             .get_meta(&key)
@@ -3033,6 +3076,9 @@ impl CacheStore {
         folder_id: u32,
         state: &FilterFolderState,
     ) {
+        let Ok(_lease) = self.begin_global_op(StorageLeaseKind::ReadWrite) else {
+            return;
+        };
         let key = format!("filter_state:{account_id}:{folder_id}");
         if let Ok(raw) = serde_json::to_string(state) {
             let _ = self.global.set_meta(&key, &raw);
@@ -3041,6 +3087,9 @@ impl CacheStore {
 
     /// 读取规则转发的起算时间表（规则键 → Unix 秒）。
     pub fn filter_forward_starts(&self) -> HashMap<String, i64> {
+        let Ok(_lease) = self.begin_global_op(StorageLeaseKind::ReadOnly) else {
+            return HashMap::new();
+        };
         self.global
             .filter_forward_starts()
             .unwrap_or_default()
@@ -3053,6 +3102,9 @@ impl CacheStore {
     /// 已有记录不会被改写：规则起算时间只向前固定，避免每次同步把旧邮件
     /// 重新纳入转发范围。
     pub fn ensure_filter_forward_start(&mut self, rule_key: &str, now: i64) -> i64 {
+        let Ok(_lease) = self.begin_global_op(StorageLeaseKind::ReadWrite) else {
+            return now;
+        };
         self.global
             .ensure_filter_forward_start(rule_key, now)
             .unwrap_or(now)
@@ -3060,11 +3112,15 @@ impl CacheStore {
 
     /// 按去重键查询单条自动转发记录的 `(status, outbox_id)`。
     pub fn filter_forward_entry(&self, key: &str) -> Option<(String, u32)> {
+        let _lease = self.begin_global_op(StorageLeaseKind::ReadOnly).ok()?;
         self.global.filter_forward_entry(key).ok().flatten()
     }
 
     /// 已记录的转发去重键（含仍在发件箱及结果待确认的），用于跳过重复投递。
     pub fn filter_forward_taken(&self) -> HashSet<String> {
+        let Ok(_lease) = self.begin_global_op(StorageLeaseKind::ReadOnly) else {
+            return HashSet::new();
+        };
         self.global
             .filter_forwards()
             .unwrap_or_default()
@@ -3087,6 +3143,9 @@ impl CacheStore {
         outbox_id: u32,
         now: i64,
     ) {
+        let Ok(_lease) = self.begin_global_op(StorageLeaseKind::ReadWrite) else {
+            return;
+        };
         let _ = self.global.record_filter_forward(
             key,
             account_id,
@@ -3101,6 +3160,9 @@ impl CacheStore {
 
     /// 更新一条转发的状态（投递确认或失败重试）。
     pub fn update_filter_forward_status(&mut self, key: &str, status: &str, now: i64) {
+        let Ok(_lease) = self.begin_global_op(StorageLeaseKind::ReadWrite) else {
+            return;
+        };
         let _ = self.global.update_filter_forward_status(key, status, now);
     }
 
@@ -3591,6 +3653,7 @@ impl CacheStore {
     }
 
     pub fn wake_due_snoozed(&mut self, now_ts: i64) -> Result<Vec<(u32, u32, String)>, String> {
+        let _global_lease = self.begin_global_op(StorageLeaseKind::ReadOnly)?;
         let _lease = self.begin_mail_op(StorageLeaseKind::ReadWrite)?;
         let mut woken = Vec::new();
         for acc_id in self.all_known_account_ids() {
@@ -3726,24 +3789,10 @@ pub(crate) fn sanitize_attachment_filename(raw: &str) -> String {
     let base = Path::new(raw)
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or(raw)
-        .trim();
-    let cleaned: String = base
-        .chars()
-        .map(|c| match c {
-            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
-            c if c.is_control() => '_',
-            other => other,
-        })
-        .collect();
-    let cleaned = cleaned.trim_matches(|c| c == '.' || c == ' ');
-    if cleaned.is_empty() {
-        "attachment.bin".to_string()
-    } else if crate::config::is_windows_reserved_name(cleaned) {
-        format!("_{cleaned}")
-    } else {
-        cleaned.to_string()
-    }
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("attachment.bin");
+    config::sanitize_windows_filename(base, "attachment.bin")
 }
 
 pub(crate) const DELETED_ACCOUNT_MARKER: &str = ".deleted";

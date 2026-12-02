@@ -406,7 +406,7 @@ pub(crate) struct ListQuerySignature {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PendingPageRequest {
-    pub(crate) generation: u64,
+    pub(crate) request_id: u64,
     pub(crate) signature: ListQuerySignature,
     pub(crate) offset: usize,
 }
@@ -1032,18 +1032,34 @@ pub(crate) enum SettingsOpenTarget {
 pub(crate) struct UpdateState {
     pub(crate) checking: bool,
     pub(crate) downloading: bool,
-    pub(super) pending_install: Option<(kitemail_mail_core::update::UpdateInfo, Vec<u8>)>,
+    pub(super) pending_install:
+        Option<(kitemail_mail_core::update::UpdateInfo, std::path::PathBuf)>,
     pub(crate) info: Option<kitemail_mail_core::update::UpdateInfo>,
     pub(crate) error: Option<SharedString>,
     /// 最近一次检查的结论（已是最新 / 正在检查）。
     pub(crate) status: Option<SharedString>,
 }
 
+fn cleanup_pending_update_dir(package_path: &std::path::Path) {
+    if let Some(parent) = package_path.parent() {
+        let _ = std::fs::remove_dir_all(parent);
+    }
+}
+
 impl UpdateState {
     pub(super) fn cancel_install(&mut self) {
-        if self.pending_install.take().is_some() {
+        if let Some((_, package_path)) = self.pending_install.take() {
+            cleanup_pending_update_dir(&package_path);
             self.downloading = false;
             self.status = None;
+        }
+    }
+}
+
+impl Drop for UpdateState {
+    fn drop(&mut self) {
+        if let Some((_, package_path)) = self.pending_install.take() {
+            cleanup_pending_update_dir(&package_path);
         }
     }
 }
@@ -1349,9 +1365,10 @@ pub(crate) struct ListSession {
     pub(super) pending_undo: Option<PendingUndo>,
     /// F-3：最近一次可撤销的移动 / 删除 / 归档记录（状态栏撤销条）。
     pub(crate) last_move_undo: Option<UndoRecord>,
-    /// 列表请求单调世代号与在途请求快照（防止旧分页 / 搜索 / 统一视图回包乱序覆盖）。
+    /// 列表请求单调 ID、最新有效世代号与在途请求快照（按 `request_id` 精确匹配，防止乱序覆盖）。
+    pub(super) next_page_request_id: u64,
     pub(super) page_request_generation: u64,
-    pub(super) inflight_page_requests: VecDeque<PendingPageRequest>,
+    pub(super) inflight_page_requests: HashMap<u64, PendingPageRequest>,
     /// 各账号上一轮同步完成时刻，供按账号轮询周期判定到期（审计第 6 项；
     /// demo 模式不轮询）。停用 / 删除的账号不保留。
     pub(super) poll_last_sync: HashMap<u32, Instant>,
@@ -1563,10 +1580,11 @@ pub(crate) struct HylkiApp {
     pub(crate) prefs: AppPreferences,
     pub(crate) prefs_saver: PrefsSaver,
     pub(super) prefs_save_generation: u64,
-    /// 联系人请求单调世代号、150ms 输入防抖世代号与在途请求快照。
+    /// 联系人请求单调 ID、最新有效世代号、150ms 输入防抖世代号与在途请求快照。
+    pub(super) next_contacts_request_id: u64,
     pub(super) contacts_request_generation: u64,
     pub(super) contacts_search_debounce_gen: u64,
-    pub(super) inflight_contacts_requests: VecDeque<(u64, String)>,
+    pub(super) inflight_contacts_requests: HashMap<u64, String>,
     /// 主内容区当前视图（Mail 三栏 / Gallery / Contacts）。
     pub(crate) main_view: MainContentView,
     /// 主窗口 / 全局浮层。

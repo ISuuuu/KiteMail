@@ -727,28 +727,47 @@ pub fn sync_enabled_sources_auto(
     if enabled.is_empty() {
         return;
     }
+    let mut fetched = Vec::new();
+    for source in enabled {
+        let Some(in_flight) = try_claim_auto_sync(source.id, Instant::now()) else {
+            continue;
+        };
+        let src = CardDavSource::from_entry(source);
+        let result = (|| -> Result<Vec<RemoteContactRow>, String> {
+            let password =
+                crate::secrets::load_carddav_secret_bound(src.id, &src.server_url, &src.username)?
+                    .unwrap_or_default();
+            fetch_remote_rows(&src, &password)
+        })();
+        match result {
+            Ok(rows) => fetched.push((source, in_flight, rows)),
+            Err(e) => {
+                record_auto_attempt(source.id, false);
+                drop(in_flight);
+                notify(format!("通讯录「{}」同步失败：{e}", source.name));
+            }
+        }
+    }
+    if fetched.is_empty() {
+        return;
+    }
     let mut cache = match CacheStore::open_for_data_dir(data_dir) {
         Ok(c) => c,
         Err(e) => {
+            for (_, in_flight, _) in fetched {
+                record_auto_attempt(in_flight.source_id, false);
+                drop(in_flight);
+            }
             notify(format!("通讯录同步失败：{e}"));
             return;
         }
     };
-    for source in enabled {
-        let Some(_in_flight) = try_claim_auto_sync(source.id, Instant::now()) else {
-            continue;
-        };
-        let src = CardDavSource::from_entry(source);
-        let result = (|| -> Result<usize, String> {
-            let password =
-                crate::secrets::load_carddav_secret_bound(src.id, &src.server_url, &src.username)?
-                    .unwrap_or_default();
-            let rows = fetch_remote_rows(&src, &password)?;
-            cache.replace_remote_contacts(src.id, &rows)
-        })();
+    for (source, in_flight, rows) in fetched {
+        let result = cache.replace_remote_contacts(source.id, &rows);
         match result {
             Ok(stored) => {
                 record_auto_attempt(source.id, true);
+                drop(in_flight);
                 notify(format!(
                     "通讯录「{}」自动同步完成：更新 {} 条",
                     source.name, stored
@@ -756,10 +775,12 @@ pub fn sync_enabled_sources_auto(
             }
             Err(e) => {
                 record_auto_attempt(source.id, false);
+                drop(in_flight);
                 notify(format!("通讯录「{}」同步失败：{e}", source.name));
             }
         }
     }
+    drop(cache);
 }
 
 fn record_auto_attempt(source_id: u32, ok: bool) {

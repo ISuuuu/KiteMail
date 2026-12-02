@@ -777,6 +777,7 @@ pub enum MailRequest {
         view: Option<UnifiedView>,
     },
     LoadUnifiedInbox {
+        request_id: u64,
         query: String,
         filter: MessageFilter,
         quick_filters: QuickFilterSet,
@@ -785,6 +786,7 @@ pub enum MailRequest {
         limit: usize,
     },
     LoadMessagesPage {
+        request_id: u64,
         folder_id: u32,
         query: String,
         filter: MessageFilter,
@@ -798,6 +800,7 @@ pub enum MailRequest {
     /// `account_id` 为 `Some(id)` 时仅搜索该账号（智能文件夹绑定账号作用域），
     /// `None` 表示搜索全部已启用账号。
     SearchAllFolders {
+        request_id: u64,
         query: String,
         account_id: Option<u32>,
         quick_filters: QuickFilterSet,
@@ -923,6 +926,7 @@ pub enum MailRequest {
         token: u64,
     },
     LoadUnifiedView {
+        request_id: u64,
         view: UnifiedView,
         query: String,
         filter: MessageFilter,
@@ -937,6 +941,7 @@ pub enum MailRequest {
         limit: usize,
     },
     ListKnownContacts {
+        request_id: u64,
         query: String,
         offset: usize,
         limit: usize,
@@ -1119,7 +1124,10 @@ pub enum WorkerEvent {
         account_id: u32,
         folders: Vec<FolderSummary>,
     },
-    MessagesPageLoaded(MailPage),
+    MessagesPageLoaded {
+        request_id: u64,
+        page: MailPage,
+    },
     MessageBodyLoaded(MessageDetail),
     /// Complete raw MIME bytes fetched for one message (.eml export).
     RawMessageFetched {
@@ -1289,7 +1297,10 @@ pub enum WorkerEvent {
         rfc_message_id: String,
     },
     /// A page of cross-folder local search results was loaded.
-    AllFoldersSearchLoaded(MailPage),
+    AllFoldersSearchLoaded {
+        request_id: u64,
+        page: MailPage,
+    },
     /// Online server search results (IMAP / Graph) for `query`.
     ServerSearchResults {
         query: String,
@@ -1318,6 +1329,7 @@ pub enum WorkerEvent {
     },
     /// A page of one unified view (starred / sent / archive) was loaded.
     UnifiedViewLoaded {
+        request_id: u64,
         view: UnifiedView,
         page: MailPage,
     },
@@ -1327,6 +1339,7 @@ pub enum WorkerEvent {
     },
     /// Aggregated known contacts were loaded for the contacts view.
     KnownContactsLoaded {
+        request_id: u64,
         items: Vec<KnownContact>,
     },
     /// WP-08: Thread children summaries loaded for inline list expansion.
