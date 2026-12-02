@@ -26,6 +26,9 @@ use serde::{Deserialize, Serialize};
 
 use account_db::AccountDb;
 use global_db::GlobalDb;
+
+/// `(account_id, path, has_more_remote, remote_next_link, min_cached_uid, cached_count)`
+pub type FolderRemoteCursor = (u32, String, bool, String, Option<u32>, usize);
 pub use id_codec::{decode_scoped_id, encode_scoped_id};
 use merge::{
     compare_message_summaries, dedup_search_candidates, parallel_account_disk_query, ContactAgg,
@@ -314,16 +317,11 @@ pub fn normalize_thread_subject(subject: &str) -> String {
             Some(&s[4..])
         } else if lower.starts_with("fw:") {
             Some(&s[3..])
-        } else if let Some(rest) = s.strip_prefix("回复：") {
-            Some(rest)
-        } else if let Some(rest) = s.strip_prefix("回复:") {
-            Some(rest)
-        } else if let Some(rest) = s.strip_prefix("转发：") {
-            Some(rest)
-        } else if let Some(rest) = s.strip_prefix("转发:") {
-            Some(rest)
         } else {
-            None
+            s.strip_prefix("回复：")
+                .or_else(|| s.strip_prefix("回复:"))
+                .or_else(|| s.strip_prefix("转发："))
+                .or_else(|| s.strip_prefix("转发:"))
         };
         match stripped {
             Some(rest) => s = rest.trim_start(),
@@ -383,23 +381,7 @@ pub(crate) fn is_junk_folder(name: &str, path: &str) -> bool {
 /// Strip characters that Windows forbids in file names and trim surrounding whitespace / dots;
 /// fall back to `attachment` when nothing usable remains.
 pub fn sanitize_filename(name: &str) -> String {
-    let safe: String = name
-        .trim()
-        .chars()
-        .map(|c| match c {
-            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
-            c if c.is_control() => '_',
-            _ => c,
-        })
-        .collect();
-    let safe = safe.trim().trim_matches('.').trim().to_string();
-    if safe.is_empty() {
-        "attachment".to_string()
-    } else if crate::config::is_windows_reserved_name(&safe) {
-        format!("_{safe}")
-    } else {
-        safe
-    }
+    crate::config::sanitize_windows_filename(name, "attachment")
 }
 
 /// F-7：从 `List-Unsubscribe` 头的值中提取第一个可执行的退订地址。
@@ -1685,7 +1667,7 @@ impl CacheStore {
     pub fn folder_remote_cursor(
         &self,
         folder_id: u32,
-    ) -> Result<Option<(u32, String, bool, String, Option<u32>, usize)>, String> {
+    ) -> Result<Option<FolderRemoteCursor>, String> {
         let Some((account_id, local_fid)) = self.resolve_scoped_account(folder_id)? else {
             return Ok(None);
         };
@@ -1950,17 +1932,16 @@ impl CacheStore {
         } else {
             Vec::new()
         };
-        db.list_messages_page_with_options(
-            local_fid,
-            folder_id,
+        let page_req = account_db::FolderPageRequest {
             query,
             quick_filters,
             sort,
-            &self.own_emails,
-            &contact_emails,
+            own_emails: &self.own_emails,
+            contact_emails_lower: &contact_emails,
             offset,
             limit,
-        )
+        };
+        db.list_messages_page_with_options(local_fid, folder_id, &page_req)
     }
 
     pub fn list_unified_inbox(
@@ -2611,6 +2592,7 @@ impl CacheStore {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn store_message_body_with_html(
         &mut self,
         message_id: u32,
@@ -2627,17 +2609,14 @@ impl CacheStore {
             return Err("无法定位邮件所属账号".to_string());
         };
         let mut db = self.open_or_get_account_for_write(account_id)?;
-        db.store_message_body_with_html(
-            local_msg_id,
-            body_text,
-            body_html,
-            attachments,
+        let meta = account_db::MessageBodyMeta {
             unsubscribe_url,
             unsubscribe_one_click,
             auth_results,
             receipt,
             sender_check,
-        )
+        };
+        db.store_message_body_with_html(local_msg_id, body_text, body_html, attachments, &meta)
     }
 
     /// 记录一封邮件的 OpenPGP 收件处理状态（抓取路径检测/解密/验签结果）。
@@ -3096,6 +3075,7 @@ impl CacheStore {
     }
 
     /// 记下一条转发（入队时 `queued`，确认受理后 `sent`）。
+    #[allow(clippy::too_many_arguments)]
     pub fn record_filter_forward(
         &mut self,
         key: &str,

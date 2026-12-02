@@ -121,14 +121,14 @@ fn expand_provider_group(domain: &str, out: &mut Vec<String>) {
     if norm.is_empty() {
         return;
     }
-    if !out.iter().any(|o| *o == norm) {
+    if !out.contains(&norm) {
         out.push(norm.clone());
     }
     for group in PROVIDER_GROUPS {
         if group.iter().any(|p| norm == *p || same_site(&norm, p)) {
             for &member in *group {
                 let m = member.to_ascii_lowercase();
-                if !out.iter().any(|o| *o == m) {
+                if !out.contains(&m) {
                     out.push(m);
                 }
             }
@@ -785,7 +785,7 @@ mod tests {
 
     #[test]
     fn suspicious_banner_follows_the_preference_switch() {
-        let raw = concat!("From: \"support@apple.com\" <phish@evil.com>\r\n\r\nhi\r\n");
+        let raw = "From: \"support@apple.com\" <phish@evil.com>\r\n\r\nhi\r\n";
         let res = check_sender(raw.as_bytes(), &[]);
         assert_eq!(res.trust, SenderTrust::Suspicious);
         let off = spoof_warning(&res, false);
@@ -856,9 +856,11 @@ mod tests {
 
     #[test]
     fn account_receiver_domains_include_imap_host_and_only_matching_provider() {
-        let mut acc = AccountConfig::default();
-        acc.email = "alice@custom.example".into();
-        acc.imap_host = "imap.custom.example".into();
+        let acc = AccountConfig {
+            email: "alice@custom.example".into(),
+            imap_host: "imap.custom.example".into(),
+            ..Default::default()
+        };
         let domains = account_receiver_domains(&acc);
         assert!(domains.contains(&"custom.example".to_string()));
         assert!(domains.contains(&"imap.custom.example".to_string()));

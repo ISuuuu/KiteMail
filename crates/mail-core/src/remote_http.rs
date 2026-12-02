@@ -95,11 +95,12 @@ fn loop_redirects(current_url: &mut String) -> Result<ureq::Response, String> {
     Err("too many redirects".to_string())
 }
 
+pub type RemoteImageFuture =
+    Pin<Box<dyn Future<Output = Result<(u16, String, Vec<u8>), String>> + Send + 'static>>;
+
 /// Async wrapper around [`fetch_remote_image`] running on a background thread
 /// so GPUI's foreground event loop is never blocked.
-pub fn fetch_remote_image_async(
-    url: String,
-) -> Pin<Box<dyn Future<Output = Result<(u16, String, Vec<u8>), String>> + Send + 'static>> {
+pub fn fetch_remote_image_async(url: String) -> RemoteImageFuture {
     Box::pin(async move {
         let permit = FETCH_SLOTS.acquire().await.map_err(|e| e.to_string())?;
         let (tx, rx) = futures::channel::oneshot::channel();

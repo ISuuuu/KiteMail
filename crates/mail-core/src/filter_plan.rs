@@ -430,7 +430,7 @@ fn may_forward(m: &FilterCandidate, own: &[String], targets: &[String]) -> bool 
     if from.is_empty() {
         return false;
     }
-    !own.iter().any(|a| bare_address(a) == from) && !targets.iter().any(|t| *t == from)
+    !own.iter().any(|a| bare_address(a) == from) && !targets.contains(&from)
 }
 
 /// 规则在日志 / 反馈里的名字。
@@ -602,7 +602,7 @@ mod tests {
         let from = rule(1, FilterField::From, FilterMatch::Contains, "billing@");
         let to = rule(2, FilterField::To, FilterMatch::Contains, "me@x.org");
         assert!(matches!(
-            plan(&[from.clone()], &m, true),
+            plan(std::slice::from_ref(&from), &m, true),
             FilterOutcome::Matched(_)
         ));
         assert!(matches!(plan(&[to], &m, true), FilterOutcome::Matched(_)));

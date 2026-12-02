@@ -1,36 +1,24 @@
 //! Local Maildir & Mbox archive ("On This Computer") storage (#552).
+//!
+//! # 模块接线状态与边界说明
+//! - **当前状态**：预留 / 尚未接入主流程（`worker` 与本地邮件归档 UI 当前仅通过 SQLite `cache` 与 `.eml` 导入导出管理本地邮件）。
+//! - **保留原因**：维持既有 [`Maildir`]、[`MaildirEntry`]、[`parse_mbox`]、[`export_mbox`] 公共 API 与存储/往返单元测试，供后续「本机文件夹 / Maildir 与 Mbox 归档」接入使用。
+//! - **使用前提与边界**：
+//!   - [`Maildir::folder_dir`] 通过 [`crate::config::sanitize_windows_component`] 按路径段过滤 `.` / `..`、Windows 非法字符与保留设备名，阻止目录穿越；
+//!   - Windows 下文件标志分隔符采用 `;2,`（而非 Unix 惯例 `:2,`）以规避 NTFS/Windows 路径冒号限制；
+//!   - [`parse_mbox`] / [`export_mbox`] 按原始字节处理（`b"From "` 与 `b">From "`），不会破坏非 UTF-8 邮件载荷，调用方需自行限制输入大小。
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::config::is_windows_reserved_name;
+use crate::config::sanitize_windows_component;
 
 static DELIVER_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn sanitize_folder_segment(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
-        return None;
-    }
-    let cleaned: String = trimmed
-        .chars()
-        .map(|c| match c {
-            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
-            c if c.is_control() => '_',
-            other => other,
-        })
-        .collect();
-    let cleaned = cleaned.trim_matches(|c| c == '.' || c == ' ');
-    if cleaned.is_empty() {
-        return None;
-    }
-    if is_windows_reserved_name(cleaned) {
-        Some(format!("_{cleaned}"))
-    } else {
-        Some(cleaned.to_string())
-    }
+    sanitize_windows_component(raw, false, None)
 }
 
 #[derive(Debug, Clone)]

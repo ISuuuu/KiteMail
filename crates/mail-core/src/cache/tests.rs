@@ -3600,12 +3600,16 @@ fn split_per_account_directories_isolate_mail_and_lazy_content_db() {
     let app_dir = temp_cache_dir("split-app");
     let mail_dir = temp_cache_dir("split-mail");
 
-    let mut a1 = AccountConfig::default();
-    a1.id = 1;
-    a1.email = "Work@Example.com".to_string();
-    let mut a2 = AccountConfig::default();
-    a2.id = 2;
-    a2.email = "personal@qq.com".to_string();
+    let a1 = AccountConfig {
+        id: 1,
+        email: "Work@Example.com".to_string(),
+        ..Default::default()
+    };
+    let a2 = AccountConfig {
+        id: 2,
+        email: "personal@qq.com".to_string(),
+        ..Default::default()
+    };
     config::save_accounts_in(&app_dir, &[a1, a2]).unwrap();
     config::save_storage_config_in(
         &app_dir,
@@ -3709,9 +3713,11 @@ fn portable_instance_reuses_installed_mail_dir_across_different_account_ids() {
     let portable_app = temp_cache_dir("port-app");
     let shared_mail = temp_cache_dir("shared-mail");
 
-    let mut acc_inst = AccountConfig::default();
-    acc_inst.id = 1;
-    acc_inst.email = "Alice@Outlook.com".to_string();
+    let acc_inst = AccountConfig {
+        id: 1,
+        email: "Alice@Outlook.com".to_string(),
+        ..Default::default()
+    };
     config::save_accounts_in(&installed_app, &[acc_inst]).unwrap();
     config::save_storage_config_in(
         &installed_app,
@@ -3748,10 +3754,12 @@ fn portable_instance_reuses_installed_mail_dir_across_different_account_ids() {
     drop(inst_store);
 
     // 便携版使用完全不同的 account_id = 7，但指向同一邮件目录：应零重新下载直接挂载读取。
-    let mut acc_port = AccountConfig::default();
-    acc_port.id = 7;
-    acc_port.email = "alice@outlook.com".to_string();
-    config::save_accounts_in(&portable_app, &[acc_port.clone()]).unwrap();
+    let acc_port = AccountConfig {
+        id: 7,
+        email: "alice@outlook.com".to_string(),
+        ..Default::default()
+    };
+    config::save_accounts_in(&portable_app, std::slice::from_ref(&acc_port)).unwrap();
     config::save_storage_config_in(
         &portable_app,
         &config::StorageConfig {
@@ -3802,12 +3810,16 @@ fn full_legacy_single_db_migration_preserves_messages_bodies_attachments_and_fts
     let app_dir = temp_cache_dir("full-legacy-migrate");
     let mail_dir = app_dir.join("mail");
 
-    let mut acc1 = AccountConfig::default();
-    acc1.id = 1;
-    acc1.email = "u1@example.com".to_string();
-    let mut acc2 = AccountConfig::default();
-    acc2.id = 2;
-    acc2.email = "u2@example.com".to_string();
+    let acc1 = AccountConfig {
+        id: 1,
+        email: "u1@example.com".to_string(),
+        ..Default::default()
+    };
+    let acc2 = AccountConfig {
+        id: 2,
+        email: "u2@example.com".to_string(),
+        ..Default::default()
+    };
     config::save_accounts_in(&app_dir, &[acc1, acc2]).unwrap();
 
     let legacy_db = config::cache_db_in(&app_dir);
@@ -4309,12 +4321,16 @@ fn inspect_with_app_dir_discovers_external_accounts_and_current_mail_data() {
     let portable_app = base.join("portable");
     let portable_mail = portable_app.join("mail");
 
-    let mut acc1 = AccountConfig::default();
-    acc1.id = 1;
-    acc1.email = "alice@example.com".to_string();
-    let mut acc2 = AccountConfig::default();
-    acc2.id = 2;
-    acc2.email = "bob@example.com".to_string();
+    let acc1 = AccountConfig {
+        id: 1,
+        email: "alice@example.com".to_string(),
+        ..Default::default()
+    };
+    let acc2 = AccountConfig {
+        id: 2,
+        email: "bob@example.com".to_string(),
+        ..Default::default()
+    };
     config::save_accounts_in(&installed_app, &[acc1.clone(), acc2.clone()]).unwrap();
 
     // 在安装版邮件目录为 acc1 创建本地库，acc2 仅存在配置中尚未缓存。
@@ -4347,11 +4363,16 @@ fn inspect_with_app_dir_discovers_external_accounts_and_current_mail_data() {
     assert_eq!(insp.importable_accounts[1].storage_dir, None);
 
     // 若便携版已配置 alice@example.com（忽略大小写），仅剩余 bob@example.com 可导入。
-    let mut existing = AccountConfig::default();
-    existing.id = 5;
-    existing.email = "Alice@Example.COM".to_string();
-    let insp_partial =
-        inspect_mail_data_dir_with_app_dir(&portable_app, &installed_mail, &[existing.clone()]);
+    let existing = AccountConfig {
+        id: 5,
+        email: "Alice@Example.COM".to_string(),
+        ..Default::default()
+    };
+    let insp_partial = inspect_mail_data_dir_with_app_dir(
+        &portable_app,
+        &installed_mail,
+        std::slice::from_ref(&existing),
+    );
     assert_eq!(insp_partial.importable_accounts.len(), 1);
     assert_eq!(insp_partial.importable_accounts[0].email, "bob@example.com");
 
@@ -4897,8 +4918,10 @@ fn inbox_collapses_threads_and_aggregates_flags_across_single_and_unified_inbox(
         .any(|c| c.uid == 2 && c.folder_path == "Sent"));
 
     // 未读快捷筛选下同会话仍去重，且旧未读成员可命中会话
-    let mut unread_filter = crate::QuickFilterSet::default();
-    unread_filter.unread = true;
+    let unread_filter = crate::QuickFilterSet {
+        unread: true,
+        ..Default::default()
+    };
     let unread_inbox = cache
         .list_messages_page_with_options(
             inbox_1,
@@ -6566,8 +6589,7 @@ fn cached_attachment_populates_folder_path_and_role_and_serde_defaults() {
         )
         .unwrap();
 
-    let mut uid = 1u32;
-    for f in &folders {
+    for (uid, f) in (1u32..).zip(folders.iter()) {
         let mut h = sample_header(uid, &format!("Mail in {}", f.path));
         h.date_ts = 1_700_000_000 + uid as i64;
         cache.commit_folder_headers(1, f.id, 1, &[h], None).unwrap();
@@ -6583,7 +6605,6 @@ fn cached_attachment_populates_folder_path_and_role_and_serde_defaults() {
                 )],
             )
             .unwrap();
-        uid += 1;
     }
 
     let items = cache.list_cached_attachments("", 0, 20).unwrap();

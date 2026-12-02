@@ -279,9 +279,7 @@ fn add_image(mime: String, data: Vec<u8>, images: &mut Vec<InlineImage>) -> Stri
 /// `data:image/…;base64,…` 解出 MIME 与字节；不是图片 data URI 时返回 `None`。
 fn image_from_data_uri(value: &str) -> Option<(String, Vec<u8>)> {
     let v = value.trim();
-    let Some(scheme) = v.get(..5) else {
-        return None;
-    };
+    let scheme = v.get(..5)?;
     if !scheme.eq_ignore_ascii_case("data:") {
         return None;
     }

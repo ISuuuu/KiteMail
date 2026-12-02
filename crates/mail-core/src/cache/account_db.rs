@@ -94,6 +94,32 @@ impl Drop for ReadTxGuard<'_> {
     }
 }
 
+pub(crate) struct SearchFilterInput<'a> {
+    pub parsed: &'a SearchQuery,
+    pub quick_filters: QuickFilterSet,
+    pub today_start_ts: i64,
+    pub own_emails: &'a [String],
+    pub contact_emails_lower: &'a [String],
+}
+
+pub(crate) struct FolderPageRequest<'a> {
+    pub query: &'a str,
+    pub quick_filters: QuickFilterSet,
+    pub sort: MessageSort,
+    pub own_emails: &'a [String],
+    pub contact_emails_lower: &'a [String],
+    pub offset: usize,
+    pub limit: usize,
+}
+
+pub(crate) struct MessageBodyMeta<'a> {
+    pub unsubscribe_url: Option<&'a str>,
+    pub unsubscribe_one_click: bool,
+    pub auth_results: Option<&'a str>,
+    pub receipt: Option<&'a crate::receipt::ReceiptRequest>,
+    pub sender_check: Option<&'a crate::verify::SenderCheck>,
+}
+
 pub(crate) struct AccountDb {
     pub(crate) account_id: u32,
     pub(crate) slot: u8,
@@ -1124,7 +1150,7 @@ impl AccountDb {
     pub(crate) fn folder_remote_cursor(
         &self,
         local_folder_id: u32,
-    ) -> Result<Option<(u32, String, bool, String, Option<u32>, usize)>, String> {
+    ) -> Result<Option<super::FolderRemoteCursor>, String> {
         let row = self
             .mail_conn
             .query_row(
@@ -1672,14 +1698,17 @@ impl AccountDb {
 
     pub(crate) fn append_search_and_filter_clauses(
         &self,
-        parsed: &SearchQuery,
-        quick_filters: QuickFilterSet,
-        today_start_ts: i64,
-        own_emails: &[String],
-        contact_emails_lower: &[String],
+        input: &SearchFilterInput<'_>,
         clauses: &mut Vec<String>,
         args: &mut Vec<rusqlite::types::Value>,
     ) -> Result<(), String> {
+        let SearchFilterInput {
+            parsed,
+            quick_filters,
+            today_start_ts,
+            own_emails,
+            contact_emails_lower,
+        } = *input;
         if quick_filters.unread {
             clauses.push("m.unread = 1".to_string());
         }
@@ -2044,28 +2073,21 @@ impl AccountDb {
         &self,
         local_folder_id: u32,
         external_folder_id: u32,
-        query: &str,
-        quick_filters: QuickFilterSet,
-        sort: MessageSort,
-        own_emails: &[String],
-        contact_emails_lower: &[String],
-        offset: usize,
-        limit: usize,
+        req: &FolderPageRequest<'_>,
     ) -> Result<MailPage, String> {
-        let parsed = SearchQuery::parse(query);
+        let parsed = SearchQuery::parse(req.query);
         let mut clauses = vec!["m.folder_id = ?".to_string()];
         let mut args: Vec<rusqlite::types::Value> = vec![i64::from(local_folder_id).into()];
-        self.append_search_and_filter_clauses(
-            &parsed,
-            quick_filters,
-            start_of_today_ts(),
-            own_emails,
-            contact_emails_lower,
-            &mut clauses,
-            &mut args,
-        )?;
+        let filter_input = SearchFilterInput {
+            parsed: &parsed,
+            quick_filters: req.quick_filters,
+            today_start_ts: start_of_today_ts(),
+            own_emails: req.own_emails,
+            contact_emails_lower: req.contact_emails_lower,
+        };
+        self.append_search_and_filter_clauses(&filter_input, &mut clauses, &mut args)?;
         let where_sql = clauses.join(" AND ");
-        let order_sql = Self::sort_sql_prefixed(sort);
+        let order_sql = Self::sort_sql_prefixed(req.sort);
 
         if self.folder_is_inbox(local_folder_id)? {
             let (total, mut items) = self.query_collapsed_thread_page(
@@ -2073,13 +2095,13 @@ impl AccountDb {
                 &args,
                 order_sql,
                 "收件箱",
-                offset,
-                limit,
+                req.offset,
+                req.limit,
             )?;
             self.fill_thread_counts(&mut items);
             return Ok(MailPage {
                 folder_id: external_folder_id,
-                offset,
+                offset: req.offset,
                 total,
                 items,
             });
@@ -2102,8 +2124,8 @@ impl AccountDb {
             .map_err(|e| format!("统计邮件分页总数失败: {e}"))?;
 
         let mut page_args = args;
-        page_args.push((limit as i64).into());
-        page_args.push((offset as i64).into());
+        page_args.push((req.limit as i64).into());
+        page_args.push((req.offset as i64).into());
 
         let mut stmt = self
             .mail_conn
@@ -2132,7 +2154,7 @@ impl AccountDb {
 
         Ok(MailPage {
             folder_id: external_folder_id,
-            offset,
+            offset: req.offset,
             total: total.max(0) as usize,
             items,
         })
@@ -2154,15 +2176,14 @@ impl AccountDb {
         let parsed = SearchQuery::parse(query);
         let mut clauses = vec![predicate.to_string()];
         let mut args: Vec<rusqlite::types::Value> = Vec::new();
-        self.append_search_and_filter_clauses(
-            &parsed,
+        let filter_input = SearchFilterInput {
+            parsed: &parsed,
             quick_filters,
-            start_of_today_ts(),
+            today_start_ts: start_of_today_ts(),
             own_emails,
             contact_emails_lower,
-            &mut clauses,
-            &mut args,
-        )?;
+        };
+        self.append_search_and_filter_clauses(&filter_input, &mut clauses, &mut args)?;
         let where_sql = clauses.join(" AND ");
         let order_sql = Self::sort_sql_prefixed(sort);
 
@@ -2241,15 +2262,14 @@ impl AccountDb {
         if parsed.folder.is_empty() {
             clauses.push(format!("NOT ({TRASH_FOLDER_MATCH} OR {JUNK_FOLDER_MATCH})"));
         }
-        self.append_search_and_filter_clauses(
+        let filter_input = SearchFilterInput {
             parsed,
             quick_filters,
-            start_of_today_ts(),
+            today_start_ts: start_of_today_ts(),
             own_emails,
             contact_emails_lower,
-            &mut clauses,
-            &mut args,
-        )?;
+        };
+        self.append_search_and_filter_clauses(&filter_input, &mut clauses, &mut args)?;
         let where_sql = if clauses.is_empty() {
             "1 = 1".to_string()
         } else {
@@ -3521,12 +3541,15 @@ impl AccountDb {
         body_text: &str,
         body_html: Option<&str>,
         attachments: &[CachedAttachmentInput],
-        unsubscribe_url: Option<&str>,
-        unsubscribe_one_click: bool,
-        auth_results: Option<&str>,
-        receipt: Option<&crate::receipt::ReceiptRequest>,
-        sender_check: Option<&crate::verify::SenderCheck>,
+        meta: &MessageBodyMeta<'_>,
     ) -> Result<(), String> {
+        let MessageBodyMeta {
+            unsubscribe_url,
+            unsubscribe_one_click,
+            auth_results,
+            receipt,
+            sender_check,
+        } = *meta;
         // Step 1: commit body into lazy content.db first so mail.db never flags body_loaded=1 before body is durable.
         {
             let content_conn = self
@@ -5164,13 +5187,15 @@ pub(crate) fn resolve_attachment_disk_path(
     }
     let rel = Path::new(trimmed);
     let mut comps = rel.components();
-    let valid = match (comps.next(), comps.next(), comps.next()) {
-        (Some(std::path::Component::Normal(_)), None, None) => true,
-        (Some(std::path::Component::Normal(_)), Some(std::path::Component::Normal(_)), None) => {
-            true
-        }
-        _ => false,
-    };
+    let valid = matches!(
+        (comps.next(), comps.next(), comps.next()),
+        (Some(std::path::Component::Normal(_)), None, None)
+            | (
+                Some(std::path::Component::Normal(_)),
+                Some(std::path::Component::Normal(_)),
+                None
+            )
+    );
     valid.then(|| dir.join(rel))
 }
 

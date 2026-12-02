@@ -116,6 +116,7 @@ pub enum Decision {
 ///
 /// `has_api_key` 供未来强制密钥的引擎使用；LibreTranslate 不强制密钥，
 /// 因此当前调用方允许传「未知」。
+#[allow(clippy::too_many_arguments)]
 pub fn decide(
     engine_config: &str,
     endpoint: &str,
@@ -428,7 +429,7 @@ mod tests {
         assert_eq!(EngineKind::from_config("off"), None);
         assert_eq!(EngineKind::from_config("deepl"), None);
         assert_eq!(EngineKind::from_config(""), None);
-        assert!(EngineKind::LibreTranslate.requires_api_key() == false);
+        assert!(!EngineKind::LibreTranslate.requires_api_key());
     }
 
     /// 两端开关关闭、引擎关闭、无正文、无服务地址时都不发请求；
