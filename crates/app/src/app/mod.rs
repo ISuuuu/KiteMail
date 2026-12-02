@@ -38,11 +38,10 @@ use gpui_kit::component::text::TextViewState;
 use gpui_kit::component::{h_flex, v_flex, Disableable, Icon, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    black, div, img, point, px, size, AnyWindowHandle, AppContext, Axis, Bounds, ClipboardItem,
-    Context, DragMoveEvent, Entity, Focusable, Hsla, Image, InteractiveElement, IntoElement,
-    MouseButton, ObjectFit, ParentElement, Render, SharedString, Styled, StyledImage,
-    TitlebarOptions, UniformListScrollHandle, Window, WindowAppearance, WindowBounds,
-    WindowOptions,
+    black, div, img, px, size, AnyWindowHandle, AppContext, Axis, Bounds, ClipboardItem, Context,
+    DragMoveEvent, Entity, Focusable, Hsla, Image, InteractiveElement, IntoElement, ListAlignment,
+    ListState, MouseButton, ObjectFit, ParentElement, Render, SharedString, Styled, StyledImage,
+    TitlebarOptions, Window, WindowAppearance, WindowBounds, WindowOptions,
 };
 use kitemail_mail_core::app_lock::{
     self, AutoLockTickInput, AutoLockTracker, BackgroundLockPolicy,
@@ -636,7 +635,7 @@ impl HylkiApp {
             folders_by_account,
             selected_folder_id,
             current_view,
-            list_scroll_handle: UniformListScrollHandle::new(),
+            list_state: ListState::new(0, ListAlignment::Top, px(240.0)),
             list_view_cache: Default::default(),
             loading_more_local: false,
             loading_more_remote: false,

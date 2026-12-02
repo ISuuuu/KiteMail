@@ -114,11 +114,7 @@ impl HylkiApp {
         self.loading_more_remote = false;
         self.selected_message_ids.clear();
         self.list_view_cache.invalidate();
-        self.list_scroll_handle
-            .0
-            .borrow()
-            .base_handle
-            .set_offset(point(px(0.0), px(0.0)));
+        self.list_state.reset(0);
     }
 
     pub(super) fn is_default_unfiltered_list_params(&self) -> bool {
@@ -1616,13 +1612,8 @@ impl HylkiApp {
         if self.current_view == CurrentView::Drafts && !self.demo_mode {
             return;
         }
-        let (max_y, offset_y) = {
-            let state = self.list_scroll_handle.0.borrow();
-            (
-                state.base_handle.max_offset().y.abs(),
-                (-state.base_handle.offset().y).max(px(0.0)),
-            )
-        };
+        let max_y = self.list_state.max_offset_for_scrollbar().y.abs();
+        let offset_y = (-self.list_state.scroll_px_offset_for_scrollbar().y).max(px(0.0));
         if max_y > px(0.0) && offset_y + px(240.0) >= max_y {
             self.trigger_load_more(cx);
         }
@@ -2494,8 +2485,7 @@ impl HylkiApp {
         self.selected_message_ids.clear();
         let vm = crate::ui::message_list::ensure_view_model(self);
         if let Some(&row_ix) = vm.message_row_map.get(&msg.id) {
-            self.list_scroll_handle
-                .scroll_to_item(row_ix, gpui_kit::ScrollStrategy::Nearest);
+            self.list_state.scroll_to_reveal_item(row_ix);
         }
         self.select_message(
             msg.account_id,

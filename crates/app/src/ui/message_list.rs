@@ -8,7 +8,7 @@
 //!   第 1 行时间旁为会话计数胶囊（B-4，仅会话邮件数 > 1 时显示，对齐原版 .thread-chip）；
 //!   已发送 / 草稿视图第 1 行显示「致：收件人」（B-6）；
 //!   选中态整行半透明 accent 底（悬停加深），复刻 Linux 原版列表行样式。
-//! - 底部轻量分页条：仅当存在上一页 / 下一页时显示。
+//! - 列表滚动到底部时自动预加载下一批邮件（先本地分页，后远端历史邮件）。
 //! - 邮件行右键菜单（B-2）：回复 / 回复全部 / 转发、标记已读/未读、加星/取消星标、
 //!   归档、标记为垃圾邮件、移动到子菜单、删除、复制邮件正文、查看邮件原文、导出为 .eml
 //!   （演示模式保留本地的已读 / 星标 / 回复 / 复制 / 原文 / 导出项，服务端移动类隐藏）；
@@ -16,8 +16,10 @@
 //!   「移回收件箱」（对齐原版 message_row / card_menu 语义）；
 //!   草稿视图行右键为「打开草稿 / 删除草稿」。
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
@@ -29,8 +31,8 @@ use gpui_kit::component::Icon;
 use gpui_kit::component::{h_flex, v_flex, Disableable, Selectable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, uniform_list, AppContext, Context, Div, DragMoveEvent, InteractiveElement,
-    IntoElement, KeyDownEvent, ListSizingBehavior, MouseButton, ParentElement, SharedString,
+    div, list, px, AppContext, Context, Div, DragMoveEvent, InteractiveElement, IntoElement,
+    KeyDownEvent, ListSizingBehavior, ListState, MouseButton, ParentElement, Pixels, SharedString,
     Stateful, StatefulInteractiveElement, Styled, Window, WindowControlArea,
 };
 use kitemail_mail_core::config::ListColumn;
@@ -194,6 +196,10 @@ struct ListViewSignature {
     list_sort: MessageSort,
     list_group_by_date: bool,
     collapses_threads: bool,
+    is_wide: bool,
+    compact: bool,
+    preview_lines: u8,
+    show_subject: bool,
     show_tags_below: bool,
     now_day: Option<chrono::NaiveDate>,
     page_total: usize,
@@ -212,7 +218,6 @@ pub(crate) struct ListViewModel {
     pub(crate) drafts_view: bool,
     pub(crate) rows: Vec<ListRowModel>,
     pub(crate) message_row_map: HashMap<u32, usize>,
-    pub(crate) measure_index: Option<usize>,
     pub(crate) loaded_count: usize,
     pub(crate) total: usize,
     pub(crate) has_visible_rows: bool,
@@ -223,6 +228,8 @@ pub(crate) struct ListViewModel {
 pub(crate) struct ListViewModelCache {
     signature: Option<ListViewSignature>,
     pub(crate) model: Arc<ListViewModel>,
+    last_synced_width: Option<Pixels>,
+    initial_width_refresh_queued: bool,
 }
 
 impl ListViewModelCache {
@@ -248,12 +255,13 @@ fn mix_u64(mut x: u64) -> u64 {
 fn compute_list_view_signature(
     app: &HylkiApp,
     now_ts: i64,
-    show_tags_below: bool,
+    list_eff: &EffectiveList,
 ) -> ListViewSignature {
     let has_search_query = !app.search_query.trim().is_empty();
     let cross_folder_search = has_search_query && app.search_scope == SearchScope::AllFolders;
     let drafts_view =
         app.current_view == CurrentView::Drafts && !app.demo_mode && !cross_folder_search;
+    let show_tags_below = list_eff.show_subject && list_eff.show_tags && list_eff.tags_below;
 
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     for msg in &app.current_page.items {
@@ -319,6 +327,10 @@ fn compute_list_view_signature(
         list_sort: app.list_sort,
         list_group_by_date: app.prefs.list_group_by_date,
         collapses_threads: app.current_list_collapses_threads(),
+        is_wide: !drafts_view && list_eff.layout.is_single_line(),
+        compact: list_eff.compact,
+        preview_lines: list_eff.preview_lines,
+        show_subject: list_eff.show_subject,
         show_tags_below,
         now_day: local_day_from_ts(now_ts),
         page_total: app.current_page.total,
@@ -332,7 +344,7 @@ fn compute_list_view_signature(
     }
 }
 
-fn build_list_view_model(app: &HylkiApp, now_ts: i64, show_tags_below: bool) -> ListViewModel {
+fn build_list_view_model(app: &HylkiApp, now_ts: i64) -> ListViewModel {
     let has_search_query = !app.search_query.trim().is_empty();
     let cross_folder_search = has_search_query && app.search_scope == SearchScope::AllFolders;
     let drafts_view =
@@ -354,7 +366,6 @@ fn build_list_view_model(app: &HylkiApp, now_ts: i64, show_tags_below: bool) -> 
         let count = rows.len();
         return ListViewModel {
             drafts_view: true,
-            measure_index: (count > 0).then_some(0),
             rows,
             message_row_map: HashMap::new(),
             loaded_count: count,
@@ -386,8 +397,6 @@ fn build_list_view_model(app: &HylkiApp, now_ts: i64, show_tags_below: bool) -> 
     let collapses_threads = app.current_list_collapses_threads();
     let mut rows = Vec::with_capacity(merged_len + 8);
     let mut message_row_map = HashMap::with_capacity(merged_len);
-    let mut first_msg_ix: Option<usize> = None;
-    let mut tagged_msg_ix: Option<usize> = None;
     let mut last_group: Option<usize> = None;
 
     let sources = (0..app.current_page.items.len())
@@ -423,10 +432,6 @@ fn build_list_view_model(app: &HylkiApp, now_ts: i64, show_tags_below: bool) -> 
         let thread_expanded = msg.thread_count > 1 && app.expanded_threads.contains(&msg.id);
         let is_collapsed_head = collapses_threads && msg.thread_count > 1 && !thread_expanded;
         let row_ix = rows.len();
-        first_msg_ix.get_or_insert(row_ix);
-        if show_tags_below && !msg.tags.is_empty() {
-            tagged_msg_ix.get_or_insert(row_ix);
-        }
         message_row_map.insert(msg.id, row_ix);
         rows.push(ListRowModel {
             kind: ListRowKind::Message {
@@ -441,10 +446,6 @@ fn build_list_view_model(app: &HylkiApp, now_ts: i64, show_tags_below: bool) -> 
                 let n = children.len();
                 for (child_index, child) in children.iter().enumerate() {
                     let child_row_ix = rows.len();
-                    first_msg_ix.get_or_insert(child_row_ix);
-                    if show_tags_below && !child.tags.is_empty() {
-                        tagged_msg_ix.get_or_insert(child_row_ix);
-                    }
                     message_row_map.insert(child.id, child_row_ix);
                     rows.push(ListRowModel {
                         kind: ListRowKind::ThreadChild {
@@ -461,11 +462,6 @@ fn build_list_view_model(app: &HylkiApp, now_ts: i64, show_tags_below: bool) -> 
 
     ListViewModel {
         drafts_view: false,
-        measure_index: if show_tags_below {
-            tagged_msg_ix.or(first_msg_ix)
-        } else {
-            first_msg_ix
-        },
         rows,
         message_row_map,
         loaded_count: app.current_page.items.len(),
@@ -474,19 +470,60 @@ fn build_list_view_model(app: &HylkiApp, now_ts: i64, show_tags_below: bool) -> 
     }
 }
 
+fn estimated_row_height(drafts_view: bool, list_eff: &EffectiveList) -> Pixels {
+    if !drafts_view && list_eff.layout.is_single_line() {
+        px(WIDE_ROW_HEIGHT + 2.0)
+    } else if list_eff.compact {
+        px(COMPACT_ROW_HEIGHT + 4.0)
+    } else {
+        px(96.0)
+    }
+}
+
+fn sync_list_state(list_state: &ListState, row_count: usize, est_height: Pixels) {
+    let saved_top = list_state.logical_scroll_top();
+    list_state.reset_with_uniform_height(row_count, est_height);
+    if saved_top.item_ix > 0 || saved_top.offset_in_item > px(0.0) {
+        if saved_top.item_ix < row_count {
+            list_state.scroll_to(saved_top);
+        } else if row_count > 0 {
+            list_state.scroll_to_end();
+        }
+    }
+}
+
 fn ensure_view_model_with(
     app: &mut HylkiApp,
     now_ts: i64,
     list_eff: &EffectiveList,
 ) -> Arc<ListViewModel> {
-    let show_tags_below = list_eff.show_subject && list_eff.show_tags && list_eff.tags_below;
-    let sig = compute_list_view_signature(app, now_ts, show_tags_below);
-    if app.list_view_cache.signature.as_ref() == Some(&sig) {
+    let sig = compute_list_view_signature(app, now_ts, list_eff);
+    let sig_matched = app.list_view_cache.signature.as_ref() == Some(&sig);
+    let viewport_width = app.list_state.viewport_bounds().size.width;
+    let width_changed =
+        viewport_width > px(0.0) && app.list_view_cache.last_synced_width != Some(viewport_width);
+
+    if sig_matched
+        && app.list_state.item_count() == app.list_view_cache.model.rows.len()
+        && !width_changed
+    {
         return Arc::clone(&app.list_view_cache.model);
     }
-    let model = Arc::new(build_list_view_model(app, now_ts, show_tags_below));
-    app.list_view_cache.signature = Some(sig);
-    app.list_view_cache.model = Arc::clone(&model);
+
+    let model = if sig_matched {
+        Arc::clone(&app.list_view_cache.model)
+    } else {
+        let built = Arc::new(build_list_view_model(app, now_ts));
+        app.list_view_cache.signature = Some(sig);
+        app.list_view_cache.model = Arc::clone(&built);
+        built
+    };
+
+    let est_height = estimated_row_height(model.drafts_view, list_eff);
+    sync_list_state(&app.list_state, model.rows.len(), est_height);
+    if viewport_width > px(0.0) {
+        app.list_view_cache.last_synced_width = Some(viewport_width);
+    }
     model
 }
 
@@ -1926,12 +1963,32 @@ pub(crate) fn render(
     let total = view_model.total;
     let has_visible_rows = view_model.has_visible_rows;
     let row_count = view_model.rows.len();
-    let measure_index = view_model.measure_index;
     let has_more_local = !drafts_view && loaded_count < app.current_page.total;
     let has_more_remote =
         !drafts_view && !cross_folder_search && app.current_view_has_more_remote();
     let has_more = has_more_local || has_more_remote;
     let is_loading_more = !drafts_view && (app.loading_more_local || app.loading_more_remote);
+
+    if has_visible_rows
+        && app.list_view_cache.last_synced_width.is_none()
+        && !app.list_view_cache.initial_width_refresh_queued
+    {
+        app.list_view_cache.initial_width_refresh_queued = true;
+        let entity = cx.entity();
+        cx.defer(move |cx| {
+            let _ = entity.update(cx, |_, cx| cx.notify());
+        });
+    }
+
+    let selected_id = app.selected_message.as_ref().map(|m| m.id);
+    let show_account_tag = (app.current_view.is_unified() || cross_folder_search)
+        && app.accounts.iter().filter(|a| a.enabled).count() > 1;
+    let list_focused = app.list_focused
+        && !app.is_text_input_focused(window, cx)
+        && app.right_mode != RightPaneMode::Compose;
+    let date_style = app.prefs.date_style.clone();
+    let clock_style = app.prefs.clock_style.clone();
+    let slot_py = if is_wide { 1.0 } else { 2.0 };
 
     let count_text = if drafts_view {
         if total == 0 {
@@ -2126,7 +2183,7 @@ pub(crate) fn render(
                 cx,
             ))
         })
-        // 列表（virtualized `uniform_list`，滚到底部自动预加载下一批 100 条）。
+        // 列表（virtualized 可变行高 `list`，滚到底部自动预加载下一批 100 条）。
         .child(
             div()
                 .relative()
@@ -2153,394 +2210,286 @@ pub(crate) fn render(
                                     .with_size(px(28.0))
                                     .text_color(muted_fg),
                             )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(muted_fg)
-                                    .child(empty_title),
-                            )
+                            .child(div().text_sm().text_color(muted_fg).child(empty_title))
                             .when(!empty_hint.is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(muted_fg)
-                                        .child(empty_hint),
-                                )
+                                el.child(div().text_xs().text_color(muted_fg).child(empty_hint))
                             }),
                     )
                 })
                 .when(has_visible_rows, |el| {
                     let vm = Arc::clone(&view_model);
+                    let entity = cx.entity();
+                    let preload_scheduled = Rc::new(Cell::new(false));
                     el.child(
-                        uniform_list(
-                            "message-list-uniform",
-                            row_count,
-                            cx.processor(
-                                move |this, range: std::ops::Range<usize>, window, cx| {
-                                    if has_more && !is_loading_more && range.end + 3 >= row_count {
-                                        let entity = cx.entity();
-                                        window.defer(cx, move |_, cx| {
-                                            entity.update(cx, |this, cx| {
-                                                this.maybe_preload_more(cx);
-                                            });
-                                        });
+                        list(app.list_state.clone(), move |ix, window, cx| {
+                            if has_more
+                                && !is_loading_more
+                                && ix + 3 >= row_count
+                                && !preload_scheduled.get()
+                            {
+                                preload_scheduled.set(true);
+                                let entity_preload = entity.clone();
+                                window.defer(cx, move |_, cx| {
+                                    entity_preload.update(cx, |this, cx| {
+                                        this.maybe_preload_more(cx);
+                                    });
+                                });
+                            }
+
+                            let Some(row_model) = vm.rows.get(ix) else {
+                                return div().into_any_element();
+                            };
+
+                            let row_shared = RowRenderShared {
+                                show_account_tag,
+                                show_recipients,
+                                list_focused,
+                                now_ts,
+                                list: if vm.drafts_view {
+                                    EffectiveList {
+                                        layout:
+                                            crate::ui::effective_state::EffectiveListLayout::Cards,
+                                        ..list_eff
                                     }
+                                } else {
+                                    list_eff
+                                },
+                                wide_columns: &wide_columns,
+                                date_style: &date_style,
+                                clock_style: &clock_style,
+                            };
 
-                                    let p = theme::current(cx);
-                                    let selected_id = this.selected_message.as_ref().map(|m| m.id);
-                                    let has_search_query = !this.search_query.trim().is_empty();
-                                    let cross_folder_search = has_search_query
-                                        && this.search_scope == SearchScope::AllFolders;
-                                    let show_account_tag = (this.current_view.is_unified()
-                                        || cross_folder_search)
-                                        && this.accounts.iter().filter(|a| a.enabled).count() > 1;
-                                    let list_focused = this.list_focused
-                                        && !this.is_text_input_focused(window, cx)
-                                        && this.right_mode != RightPaneMode::Compose;
-                                    let eff_list = this.effective_state().list;
-                                    let row_is_wide =
-                                        !vm.drafts_view && eff_list.layout.is_single_line();
-                                    let show_recipients = this.list_view_shows_recipients();
-                                    let wide_columns: Vec<(ListColumn, f32)> = if row_is_wide {
-                                        visible_columns(this, &eff_list)
-                                            .into_iter()
-                                            .map(|col| (col, this.column_width(col)))
-                                            .collect()
-                                    } else {
-                                        Vec::new()
-                                    };
-                                    let date_style = this.prefs.date_style.clone();
-                                    let clock_style = this.prefs.clock_style.clone();
-                                    let slot_py = if row_is_wide { 1.0 } else { 2.0 };
-                                    let row_shared = RowRenderShared {
-                                        show_account_tag,
-                                        show_recipients,
-                                        list_focused,
-                                        now_ts,
-                                        list: if vm.drafts_view {
-                                            EffectiveList {
-                                                layout: crate::ui::effective_state::EffectiveListLayout::Cards,
-                                                ..eff_list
-                                            }
-                                        } else {
-                                            eff_list
-                                        },
-                                        wide_columns: &wide_columns,
-                                        date_style: &date_style,
-                                        clock_style: &clock_style,
-                                    };
-
-                                    range
-                                        .map(|ix| {
-                                            let Some(row_model) = vm.rows.get(ix) else {
-                                                return div().into_any_element();
-                                            };
-                                            match row_model.kind {
-                                                ListRowKind::DateHeader {
-                                                    group,
-                                                    count,
-                                                    collapsed,
-                                                } => {
-                                                    let entity_menu = cx.entity();
+                            entity.update(cx, |this, cx| match row_model.kind {
+                                ListRowKind::DateHeader {
+                                    group,
+                                    count,
+                                    collapsed,
+                                } => {
+                                    let entity_menu = cx.entity();
+                                    h_flex()
+                                        .w_full()
+                                        .px(px(6.0))
+                                        .pt(if ix == 0 { px(0.0) } else { px(4.0) })
+                                        .pb(px(2.0))
+                                        .child(
+                                            h_flex()
+                                                .id(SharedString::from(format!(
+                                                    "day-section-{group}"
+                                                )))
+                                                .w_full()
+                                                .px_2p5()
+                                                .py_1()
+                                                .rounded(px(8.0))
+                                                .items_center()
+                                                .justify_between()
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(p.text.opacity(0.05)))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.toggle_day_group(group, cx);
+                                                }))
+                                                .child(
                                                     h_flex()
-                                                        .w_full()
-                                                        .h_full()
-                                                        .px(px(6.0))
-                                                        .pb(px(4.0))
-                                                        .items_end()
+                                                        .items_center()
+                                                        .gap_1p5()
                                                         .child(
-                                                            h_flex()
-                                                                .id(SharedString::from(format!(
-                                                                    "day-section-{group}"
-                                                                )))
-                                                                .w_full()
-                                                                .px_2p5()
-                                                                .py_1p5()
-                                                                .rounded(px(8.0))
-                                                                .items_center()
-                                                                .justify_between()
-                                                                .cursor_pointer()
-                                                                .hover(move |s| {
-                                                                    s.bg(p.text.opacity(0.05))
-                                                                })
-                                                                .on_click(cx.listener(
-                                                                    move |this, _, _, cx| {
-                                                                        this.toggle_day_group(
-                                                                            group, cx,
-                                                                        );
-                                                                    },
-                                                                ))
-                                                                .child(
-                                                                    h_flex()
-                                                                        .items_center()
-                                                                        .gap_1p5()
-                                                                        .child(
-                                                                            div()
-                                                                                .text_xs()
-                                                                                .text_color(
-                                                                                    p.text_muted,
-                                                                                )
-                                                                                .child(if collapsed {
-                                                                                    "▸"
-                                                                                } else {
-                                                                                    "▾"
-                                                                                }),
-                                                                        )
-                                                                        .child(
-                                                                            div()
-                                                                                .text_xs()
-                                                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                                                .text_color(p.text_muted)
-                                                                                .child(group),
-                                                                        ),
-                                                                )
-                                                                .child(
-                                                                    div()
-                                                                        .text_xs()
-                                                                        .text_color(p.text_muted)
-                                                                        .child(SharedString::from(
-                                                                            format!("{count}"),
-                                                                        )),
-                                                                )
-                                                                .context_menu(move |menu, _, _| {
-                                                                    let e1 = entity_menu.clone();
-                                                                    let e2 = entity_menu.clone();
-                                                                    menu.item(
-                                                                        PopupMenuItem::new(
-                                                                            "折叠所有日期分组",
-                                                                        )
-                                                                        .on_click(move |_, _, cx| {
-                                                                            e1.update(cx, |this, cx| {
-                                                                                this.collapse_all_day_groups(cx)
-                                                                            });
-                                                                        }),
-                                                                    )
-                                                                    .item(
-                                                                        PopupMenuItem::new(
-                                                                            "展开所有日期分组",
-                                                                        )
-                                                                        .on_click(move |_, _, cx| {
-                                                                            e2.update(cx, |this, cx| {
-                                                                                this.expand_all_day_groups(cx)
-                                                                            });
-                                                                        }),
-                                                                    )
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(p.text_muted)
+                                                                .child(if collapsed {
+                                                                    "▸"
+                                                                } else {
+                                                                    "▾"
                                                                 }),
                                                         )
-                                                        .into_any_element()
-                                                }
-                                                ListRowKind::Draft { draft_index } => {
-                                                    let Some(d) =
-                                                        this.drafts.get(draft_index).cloned()
-                                                    else {
-                                                        return div().into_any_element();
-                                                    };
-                                                    let summary = this.draft_row_summary(&d);
-                                                    div()
-                                                        .w_full()
-                                                        .py(px(slot_py))
-                                                        .child(message_row(
-                                                            this,
-                                                            &summary,
-                                                            Some(d),
-                                                            false,
-                                                            false,
-                                                            &row_shared,
-                                                            &p,
-                                                            cx,
-                                                        ))
-                                                        .into_any_element()
-                                                }
-                                                ListRowKind::Message {
-                                                    source,
-                                                    message_id,
-                                                    is_collapsed_head,
-                                                } => {
-                                                    let msg = match source {
-                                                        MessageSourceIndex::Page(i) => {
-                                                            this.current_page.items.get(i)
-                                                        }
-                                                        MessageSourceIndex::RemoteSearch(i) => {
-                                                            this.server_search_results.get(i)
-                                                        }
-                                                    };
-                                                    let Some(msg) = msg else {
-                                                        return div().into_any_element();
-                                                    };
-                                                    let is_selected = selected_id
-                                                        == Some(message_id)
-                                                        || this
-                                                            .selected_message_ids
-                                                            .contains(&message_id)
-                                                        || (is_collapsed_head
-                                                            && this
-                                                                .selected_message
-                                                                .as_ref()
-                                                                .is_some_and(|sel| {
-                                                                    sel.thread_messages
-                                                                        .iter()
-                                                                        .any(|tm| {
-                                                                            tm.id == message_id
-                                                                        })
-                                                                }));
-                                                    let kbd_cursor = this.kbd_cursor_message_id
-                                                        == Some(message_id);
-                                                    div()
-                                                        .w_full()
-                                                        .py(px(slot_py))
-                                                        .child(message_row(
-                                                            this,
-                                                            msg,
-                                                            None,
-                                                            is_selected,
-                                                            kbd_cursor,
-                                                            &row_shared,
-                                                            &p,
-                                                            cx,
-                                                        ))
-                                                        .into_any_element()
-                                                }
-                                                ListRowKind::ThreadChild {
-                                                    parent_id,
-                                                    child_index,
-                                                    message_id,
-                                                    is_last,
-                                                } => {
-                                                    let Some(child) = this
-                                                        .thread_children_cache
-                                                        .get(&parent_id)
-                                                        .and_then(|v| v.get(child_index))
-                                                    else {
-                                                        return div().into_any_element();
-                                                    };
-                                                    let child_sel = selected_id == Some(message_id)
-                                                        || this
-                                                            .selected_message_ids
-                                                            .contains(&message_id);
-                                                    let child_kbd = this.kbd_cursor_message_id
-                                                        == Some(message_id);
-                                                    let rail_color = p.text.opacity(0.25);
-                                                    div()
-                                                        .w_full()
-                                                        .py(px(slot_py))
                                                         .child(
-                                                            h_flex()
-                                                                .id(("thread-child", message_id))
-                                                                .w_full()
-                                                                .items_stretch()
-                                                                .pl(px(12.0))
-                                                                .child(
-                                                                    // 左侧树形引导线 + 节点圆点（.thread-node）
-                                                                    div()
-                                                                        .w(px(12.0))
-                                                                        .flex_shrink_0()
-                                                                        .relative()
-                                                                        .flex()
-                                                                        .items_center()
-                                                                        .justify_center()
-                                                                        .when(!is_last, |r| {
-                                                                            r.child(
-                                                                                div()
-                                                                                    .absolute()
-                                                                                    .left(px(5.0))
-                                                                                    .top_0()
-                                                                                    .bottom_0()
-                                                                                    .w(px(1.5))
-                                                                                    .bg(rail_color),
-                                                                            )
-                                                                        })
-                                                                        .when(is_last, |r| {
-                                                                            r.child(
-                                                                                div()
-                                                                                    .absolute()
-                                                                                    .left(px(5.0))
-                                                                                    .top_0()
-                                                                                    .h(px(20.0))
-                                                                                    .w(px(1.5))
-                                                                                    .bg(rail_color),
-                                                                            )
-                                                                        })
-                                                                        .child(
-                                                                            div()
-                                                                                .w(px(8.0))
-                                                                                .h(px(8.0))
-                                                                                .rounded_full()
-                                                                                .bg(p.text_muted)
-                                                                                .border_1()
-                                                                                .border_color(p.surface),
-                                                                        ),
+                                                            div()
+                                                                .text_xs()
+                                                                .font_weight(
+                                                                    gpui_kit::FontWeight::SEMIBOLD,
                                                                 )
-                                                                .child(
-                                                                    div()
-                                                                        .flex_1()
-                                                                        .min_w_0()
-                                                                        .child(message_row(
-                                                                            this,
-                                                                            child,
-                                                                            None,
-                                                                            child_sel,
-                                                                            child_kbd,
-                                                                            &row_shared,
-                                                                            &p,
-                                                                            cx,
-                                                                        )),
-                                                                ),
-                                                        )
-                                                        .into_any_element()
-                                                }
-                                            }
-                                        })
-                                        .collect()
-                                },
-                            ),
-                        )
+                                                                .text_color(p.text_muted)
+                                                                .child(group),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div().text_xs().text_color(p.text_muted).child(
+                                                        SharedString::from(format!("{count}")),
+                                                    ),
+                                                )
+                                                .context_menu(move |menu, _, _| {
+                                                    let e1 = entity_menu.clone();
+                                                    let e2 = entity_menu.clone();
+                                                    menu.item(
+                                                        PopupMenuItem::new("折叠所有日期分组")
+                                                            .on_click(move |_, _, cx| {
+                                                                e1.update(cx, |this, cx| {
+                                                                    this.collapse_all_day_groups(cx)
+                                                                });
+                                                            }),
+                                                    )
+                                                    .item(
+                                                        PopupMenuItem::new("展开所有日期分组")
+                                                            .on_click(move |_, _, cx| {
+                                                                e2.update(cx, |this, cx| {
+                                                                    this.expand_all_day_groups(cx)
+                                                                });
+                                                            }),
+                                                    )
+                                                }),
+                                        )
+                                        .into_any_element()
+                                }
+                                ListRowKind::Draft { draft_index } => {
+                                    let Some(d) = this.drafts.get(draft_index).cloned() else {
+                                        return div().into_any_element();
+                                    };
+                                    let summary = this.draft_row_summary(&d);
+                                    div()
+                                        .w_full()
+                                        .py(px(slot_py))
+                                        .child(message_row(
+                                            this,
+                                            &summary,
+                                            Some(d),
+                                            false,
+                                            false,
+                                            &row_shared,
+                                            &p,
+                                            cx,
+                                        ))
+                                        .into_any_element()
+                                }
+                                ListRowKind::Message {
+                                    source,
+                                    message_id,
+                                    is_collapsed_head,
+                                } => {
+                                    let msg = match source {
+                                        MessageSourceIndex::Page(i) => {
+                                            this.current_page.items.get(i)
+                                        }
+                                        MessageSourceIndex::RemoteSearch(i) => {
+                                            this.server_search_results.get(i)
+                                        }
+                                    };
+                                    let Some(msg) = msg else {
+                                        return div().into_any_element();
+                                    };
+                                    let is_selected = selected_id == Some(message_id)
+                                        || this.selected_message_ids.contains(&message_id)
+                                        || (is_collapsed_head
+                                            && this.selected_message.as_ref().is_some_and(|sel| {
+                                                sel.thread_messages
+                                                    .iter()
+                                                    .any(|tm| tm.id == message_id)
+                                            }));
+                                    let kbd_cursor = this.kbd_cursor_message_id == Some(message_id);
+                                    div()
+                                        .w_full()
+                                        .py(px(slot_py))
+                                        .child(message_row(
+                                            this,
+                                            msg,
+                                            None,
+                                            is_selected,
+                                            kbd_cursor,
+                                            &row_shared,
+                                            &p,
+                                            cx,
+                                        ))
+                                        .into_any_element()
+                                }
+                                ListRowKind::ThreadChild {
+                                    parent_id,
+                                    child_index,
+                                    message_id,
+                                    is_last,
+                                } => {
+                                    let Some(child) = this
+                                        .thread_children_cache
+                                        .get(&parent_id)
+                                        .and_then(|v| v.get(child_index))
+                                    else {
+                                        return div().into_any_element();
+                                    };
+                                    let child_sel = selected_id == Some(message_id)
+                                        || this.selected_message_ids.contains(&message_id);
+                                    let child_kbd = this.kbd_cursor_message_id == Some(message_id);
+                                    let rail_color = p.text.opacity(0.25);
+                                    div()
+                                        .w_full()
+                                        .py(px(slot_py))
+                                        .child(
+                                            h_flex()
+                                                .id(("thread-child", message_id))
+                                                .w_full()
+                                                .items_stretch()
+                                                .pl(px(12.0))
+                                                .child(
+                                                    // 左侧树形引导线 + 节点圆点（.thread-node）
+                                                    div()
+                                                        .w(px(12.0))
+                                                        .flex_shrink_0()
+                                                        .relative()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .when(!is_last, |r| {
+                                                            r.child(
+                                                                div()
+                                                                    .absolute()
+                                                                    .left(px(5.0))
+                                                                    .top_0()
+                                                                    .bottom_0()
+                                                                    .w(px(1.5))
+                                                                    .bg(rail_color),
+                                                            )
+                                                        })
+                                                        .when(is_last, |r| {
+                                                            r.child(
+                                                                div()
+                                                                    .absolute()
+                                                                    .left(px(5.0))
+                                                                    .top_0()
+                                                                    .h(px(20.0))
+                                                                    .w(px(1.5))
+                                                                    .bg(rail_color),
+                                                            )
+                                                        })
+                                                        .child(
+                                                            div()
+                                                                .w(px(8.0))
+                                                                .h(px(8.0))
+                                                                .rounded_full()
+                                                                .bg(p.text_muted)
+                                                                .border_1()
+                                                                .border_color(p.surface),
+                                                        ),
+                                                )
+                                                .child(div().flex_1().min_w_0().child(
+                                                    message_row(
+                                                        this,
+                                                        child,
+                                                        None,
+                                                        child_sel,
+                                                        child_kbd,
+                                                        &row_shared,
+                                                        &p,
+                                                        cx,
+                                                    ),
+                                                )),
+                                        )
+                                        .into_any_element()
+                                }
+                            })
+                        })
                         .size_full()
                         .py_1()
-                        .with_width_from_item(measure_index)
-                        .with_sizing_behavior(ListSizingBehavior::Auto)
-                        .track_scroll(&app.list_scroll_handle),
+                        .with_sizing_behavior(ListSizingBehavior::Auto),
                     )
-                    .child(Scrollbar::vertical(&app.list_scroll_handle))
+                    .child(Scrollbar::vertical(&app.list_state))
                 }),
         )
-        .when(!drafts_view && has_visible_rows, |el| {
-            el.child(
-                h_flex()
-                    .h(px(36.0))
-                    .flex_shrink_0()
-                    .items_center()
-                    .justify_center()
-                    .border_t_1()
-                    .border_color(border)
-                    .when(is_loading_more, |f| {
-                        f.child(
-                            div()
-                                .text_xs()
-                                .text_color(muted_fg)
-                                .child("正在加载更多邮件..."),
-                        )
-                    })
-                    .when(!is_loading_more && has_more, |f| {
-                        f.child(
-                            Button::new("list-load-more")
-                                .ghost()
-                                .compact()
-                                .label("加载更多邮件")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.trigger_load_more(cx);
-                                })),
-                        )
-                    })
-                    .when(!is_loading_more && !has_more, |f| {
-                        f.child(
-                            div()
-                                .text_xs()
-                                .text_color(muted_fg)
-                                .child(SharedString::from(format!("已加载全部 {total} 封邮件"))),
-                        )
-                    }),
-            )
-        })
         .when(show_bulk_bar && bulk_bottom, |el| {
             el.child(render_bulk_bar(bulk_count, bulk_demo_mode, true, &p, cx))
         })
@@ -2826,7 +2775,7 @@ mod tests {
     }
 
     #[test]
-    fn list_view_model_flattens_headers_threads_and_picks_non_header_measure_index() {
+    fn list_view_model_flattens_headers_and_threads() {
         let now_ts = 1_700_000_000i64;
         let mut head = msg(10, 1, 10, now_ts);
         head.thread_count = 3;
@@ -2840,8 +2789,9 @@ mod tests {
         assert_eq!(group_counts[0], 1);
         assert_eq!(group_counts[1], 1);
 
-        // 验证 ListRowModel / message_row_map / measure_index 的扁平结构语义：
-        // 索引 0 为 DateHeader("今天")，索引 1 为带标签的消息行，索引 2 为 DateHeader("昨天")，索引 3 为昨天消息行。
+        // 验证 ListRowModel / message_row_map 的扁平结构语义：
+        // 索引 0 为 DateHeader("今天")，索引 1 为带标签的消息行，索引 2 为子邮件，
+        // 索引 3 为 DateHeader("昨天")，索引 4 为昨天消息行。
         let rows = vec![
             ListRowModel {
                 kind: ListRowKind::DateHeader {
@@ -2888,13 +2838,69 @@ mod tests {
             drafts_view: false,
             rows,
             message_row_map: map,
-            measure_index: Some(1),
             loaded_count: 2,
             total: 2,
             has_visible_rows: true,
         };
-        assert_eq!(vm.measure_index, Some(1));
+        assert_eq!(vm.rows.len(), 5);
         assert_eq!(vm.message_row_map.get(&11), Some(&2));
         assert_eq!(vm.message_row_map.get(&20), Some(&4));
+    }
+
+    #[test]
+    fn estimated_row_height_tracks_layout_and_density() {
+        let mut eff = crate::ui::effective_state::EffectiveList {
+            focused: false,
+            visible: true,
+            layout: crate::ui::effective_state::EffectiveListLayout::Cards,
+            show_headings: true,
+            header_collapsed: false,
+            show_avatars: true,
+            show_subject: true,
+            preview_lines: 1,
+            show_stars: true,
+            show_attachment_icons: true,
+            show_tags: true,
+            tags_below: false,
+            compact: false,
+        };
+        assert_eq!(estimated_row_height(false, &eff), px(96.0));
+
+        eff.compact = true;
+        assert_eq!(
+            estimated_row_height(false, &eff),
+            px(COMPACT_ROW_HEIGHT + 4.0)
+        );
+
+        eff.layout = crate::ui::effective_state::EffectiveListLayout::SingleLine;
+        assert_eq!(estimated_row_height(false, &eff), px(WIDE_ROW_HEIGHT + 2.0));
+        // 草稿视图始终走卡片布局，不按单行宽表估算。
+        assert_eq!(
+            estimated_row_height(true, &eff),
+            px(COMPACT_ROW_HEIGHT + 4.0)
+        );
+    }
+
+    #[test]
+    fn sync_list_state_preserves_scroll_position_and_clamps_when_shrunk() {
+        let state = ListState::new(0, gpui_kit::ListAlignment::Top, px(240.0));
+        sync_list_state(&state, 20, px(96.0));
+        assert_eq!(state.item_count(), 20);
+        assert_eq!(state.logical_scroll_top().item_ix, 0);
+
+        state.scroll_to(gpui_kit::ListOffset {
+            item_ix: 12,
+            offset_in_item: px(10.0),
+        });
+        sync_list_state(&state, 40, px(96.0));
+        assert_eq!(state.item_count(), 40);
+        assert_eq!(state.logical_scroll_top().item_ix, 12);
+        assert_eq!(state.logical_scroll_top().offset_in_item, px(10.0));
+
+        // 列表缩小时不再越界。
+        sync_list_state(&state, 5, px(96.0));
+        assert_eq!(state.item_count(), 5);
+        assert_eq!(state.logical_scroll_top().item_ix, 5);
+        assert_eq!(state.logical_scroll_top().offset_in_item, px(0.0));
     }
 }
