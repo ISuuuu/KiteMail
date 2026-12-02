@@ -834,7 +834,7 @@ fn launch_portable_updater(zip: &Path) -> Result<(), String> {
     }
     let pid = std::process::id();
     let script = portable_script();
-    let encoded = utf16le_base64(&script);
+    let encoded = utf16le_base64(script);
     std::process::Command::new(powershell_exe_path())
         .creation_flags(CREATE_NO_WINDOW)
         .env("KITEMAIL_UPDATE_PID", pid.to_string())

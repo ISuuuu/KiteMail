@@ -616,10 +616,12 @@ pub fn parse_colon_key_listing(output: &str) -> Vec<DiscoveredKey> {
                     keys.push(k);
                 }
                 let candidate = fields.get(9).map(|f| f.trim()).unwrap_or_default();
-                let fingerprint = (candidate.len() >= 32
-                    && candidate.chars().all(|c| c.is_ascii_hexdigit()))
-                .then(|| candidate.to_ascii_uppercase())
-                .unwrap_or_default();
+                let fingerprint =
+                    if candidate.len() >= 32 && candidate.chars().all(|c| c.is_ascii_hexdigit()) {
+                        candidate.to_ascii_uppercase()
+                    } else {
+                        String::new()
+                    };
                 expect_primary_fpr = true;
                 expect_subkey_fpr = false;
                 current_subkey_usable = false;
@@ -693,7 +695,7 @@ pub fn parse_colon_key_listing(output: &str) -> Vec<DiscoveredKey> {
                 expect_subkey_fpr = false;
                 if let Some(k) = current.as_mut() {
                     if let Some(email) =
-                        extract_email_from_uid(fields.get(9).map(|f| *f).unwrap_or(""))
+                        extract_email_from_uid(fields.get(9).copied().unwrap_or(""))
                     {
                         if !k.emails.contains(&email) {
                             k.emails.push(email);
@@ -789,7 +791,7 @@ pub fn list_keys(engine: &GnupgEngine) -> Result<Vec<DiscoveredKey>, String> {
         .filter(|fp| !fp.is_empty())
         .collect();
     for key in &mut keys {
-        if secret_fps.iter().any(|fp| *fp == key.fingerprint) {
+        if secret_fps.contains(&key.fingerprint) {
             key.has_secret = true;
         }
     }
@@ -1867,7 +1869,7 @@ pub fn plan_outbound(
     let has_plan = plan.is_some();
     Ok(OutboundPreparation {
         plan,
-        note: Some(decision.detail).filter(|_| has_plan),
+        note: has_plan.then_some(decision.detail),
     })
 }
 
@@ -2507,7 +2509,7 @@ mod tests {
         assert!(body.contains("application/pgp-encrypted"));
         assert!(body.contains("Version: 1"));
         let out = reassemble_mime(
-            &headers,
+            headers,
             &format!("Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=\"{boundary}\""),
             body.as_bytes(),
         );
@@ -2643,8 +2645,10 @@ mod tests {
 
     #[test]
     fn plan_outbound_filters_pgp_keys_by_sender_email() {
-        let mut prefs = crate::config::AppPreferences::default();
-        prefs.openpgp_outbound_policy = "auto".into();
+        let mut prefs = crate::config::AppPreferences {
+            openpgp_outbound_policy: "auto".into(),
+            ..Default::default()
+        };
         prefs.pgp_keys.push(crate::config::PgpKeyEntry {
             id: 1,
             name: "Other".into(),

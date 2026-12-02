@@ -95,27 +95,26 @@ fn inspect_mail_data_dir_inner(
             }
             has_any_entries = true;
             let path = entry.path();
-            if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-                if !super::is_deleted_account_dir(&path)
-                    && AccountDb::mail_db_path_in(&path).is_file()
-                {
-                    let stats = config::storage_stats_in(&path);
-                    total_bytes = total_bytes.saturating_add(stats.total_bytes);
-                    let matched_email = accounts
-                        .iter()
-                        .find(|acc| {
-                            config::resolve_account_storage_dir(acc, accounts)
+            if entry.file_type().is_ok_and(|ft| ft.is_dir())
+                && !super::is_deleted_account_dir(&path)
+                && AccountDb::mail_db_path_in(&path).is_file()
+            {
+                let stats = config::storage_stats_in(&path);
+                total_bytes = total_bytes.saturating_add(stats.total_bytes);
+                let matched_email = accounts
+                    .iter()
+                    .find(|acc| {
+                        config::resolve_account_storage_dir(acc, accounts)
+                            .eq_ignore_ascii_case(&dir_name)
+                            || config::normalize_email_storage_dir(&acc.email)
                                 .eq_ignore_ascii_case(&dir_name)
-                                || config::normalize_email_storage_dir(&acc.email)
-                                    .eq_ignore_ascii_case(&dir_name)
-                        })
-                        .map(|acc| acc.email.clone());
-                    existing_accounts.push(DiscoveredAccountDir {
-                        dir_name,
-                        total_bytes: stats.total_bytes,
-                        matched_email,
-                    });
-                }
+                    })
+                    .map(|acc| acc.email.clone());
+                existing_accounts.push(DiscoveredAccountDir {
+                    dir_name,
+                    total_bytes: stats.total_bytes,
+                    matched_email,
+                });
             }
         }
     }
@@ -629,6 +628,7 @@ fn table_exists(conn: &Connection, table: &str) -> bool {
     .is_some()
 }
 
+#[allow(clippy::let_and_return)]
 fn has_column(conn: &Connection, table: &str, col: &str) -> bool {
     let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info({table})")) else {
         return false;

@@ -374,6 +374,8 @@ impl OutboxStatus {
         }
     }
 
+    // 保持直接关联方法签名以兼容 `cache::global_db::OutboxStatus::from_str` 调用。
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(value: &str) -> Self {
         match value {
             "sending" => Self::Sending,
@@ -651,6 +653,8 @@ pub enum SendTiming {
 
 /// 撤销排队发件箱记录的事务结果。
 #[derive(Clone, Debug, PartialEq, Eq)]
+// 保留未装箱的 `LocalDraft` 字段以维持 `worker` 与 `app` 的公开模式匹配接口。
+#[allow(clippy::large_enum_variant)]
 pub enum UndoOutboxOutcome {
     Restored { draft_id: u32, draft: LocalDraft },
     AlreadySending,
@@ -1483,6 +1487,7 @@ fn format_clock_part(dt: &chrono::DateTime<chrono::Local>, clock_style: &str) ->
 
 /// 日期字段的排列顺序。「跟随系统」时由系统短日期探测得出。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[allow(clippy::enum_variant_names)]
 enum DateOrder {
     MonthFirst,
     DayFirst,

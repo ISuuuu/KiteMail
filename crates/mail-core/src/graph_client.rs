@@ -322,6 +322,8 @@ pub(crate) fn fetch_inbox_counts(access_token: &str) -> Result<(u32, usize), Str
 }
 
 /// Fetch recent message headers from a Graph folder.
+pub type GraphHeaderPage = (Vec<(CachedHeaderInput, String)>, Option<String>);
+
 /// Returns `(items, next_link)` where `next_link` is Graph's `@odata.nextLink` when more pages exist.
 ///
 /// `since` 是历史下载窗口（审计第 6 项）的 `receivedDateTime` 下限（RFC 3339）：
@@ -331,7 +333,7 @@ pub fn fetch_folder_headers(
     access_token: &str,
     folder_graph_id: &str,
     since: Option<&str>,
-) -> Result<(Vec<(CachedHeaderInput, String)>, Option<String>), String> {
+) -> Result<GraphHeaderPage, String> {
     let encoded_folder = urlencoding_segment(folder_graph_id);
     let filter = match since {
         Some(floor) => format!(
@@ -352,7 +354,7 @@ pub fn fetch_folder_headers(
 pub fn fetch_folder_headers_next(
     access_token: &str,
     next_link_url: &str,
-) -> Result<(Vec<(CachedHeaderInput, String)>, Option<String>), String> {
+) -> Result<GraphHeaderPage, String> {
     fetch_headers_from_url(access_token, next_link_url)
 }
 
@@ -374,7 +376,7 @@ pub fn fetch_folder_headers_before(
     folder_graph_id: &str,
     before: &str,
     limit: usize,
-) -> Result<(Vec<(CachedHeaderInput, String)>, Option<String>), String> {
+) -> Result<GraphHeaderPage, String> {
     let url = headers_before_url(folder_graph_id, before, limit);
     fetch_headers_from_url(access_token, &url)
 }
@@ -426,10 +428,7 @@ pub fn search_messages(
     Ok(parse_graph_search_json(&json))
 }
 
-fn fetch_headers_from_url(
-    access_token: &str,
-    url: &str,
-) -> Result<(Vec<(CachedHeaderInput, String)>, Option<String>), String> {
+fn fetch_headers_from_url(access_token: &str, url: &str) -> Result<GraphHeaderPage, String> {
     // 任务四：历史批次跑在后台，请求必须有限超时（对齐 search_messages 的 15 秒），
     // 避免一次卡住的响应占住单队列。
     validate_graph_url(url)?;
@@ -494,8 +493,7 @@ fn parse_graph_message_item(msg: &serde_json::Value) -> Option<GraphSearchHit> {
     let preview = msg["bodyPreview"]
         .as_str()
         .unwrap_or_default()
-        .replace('\r', " ")
-        .replace('\n', " ");
+        .replace(['\r', '\n'], " ");
 
     let received = msg["receivedDateTime"].as_str().unwrap_or_default();
     let (date_ts, date_display) = chrono::DateTime::parse_from_rfc3339(received)
@@ -1003,6 +1001,7 @@ pub fn move_message(
 }
 
 /// Send an email (with optional attachments) via Microsoft Graph `sendMail`.
+#[allow(clippy::too_many_arguments)]
 pub fn send_message(
     access_token: &str,
     to_addr: &str,
