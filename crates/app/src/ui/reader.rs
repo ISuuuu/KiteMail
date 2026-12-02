@@ -227,7 +227,7 @@ fn build_card_more_menu(
         })
         .on_open_change(move |open, _, cx| {
             popup_entity.update(cx, |app, cx| {
-                app.set_popup_occlusion(PopupOcclusionSource::ReaderCardMenu, *open);
+                app.set_popup_occlusion(PopupOcclusionSource::ReaderCardMenu(msg_id), *open);
                 cx.notify();
             });
         })
@@ -1660,9 +1660,14 @@ pub(crate) fn render_with_pane_top(
     };
     let tb_menu_open: ToolbarMenuOpenHandler = {
         let entity = cx.entity();
-        Rc::new(move |open, _, cx| {
+        Rc::new(move |item, open, _, cx| {
             entity.update(cx, |app, cx| {
-                app.set_popup_occlusion(PopupOcclusionSource::ReaderToolbarMenu, open);
+                app.set_popup_occlusion(
+                    PopupOcclusionSource::ReaderToolbarMenu(crate::app::reader_toolbar_menu_index(
+                        item,
+                    )),
+                    open,
+                );
                 cx.notify();
             });
         })

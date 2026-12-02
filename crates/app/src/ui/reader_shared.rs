@@ -31,7 +31,7 @@ use crate::ui::reader_toolbar;
 use crate::webview_host::BodyView;
 
 /// 工具栏子菜单开合回调类型别名（避免在调用点重复书写复杂的 `Rc<dyn Fn(...)>` 签名）。
-pub(crate) type ToolbarMenuOpenHandler = Rc<dyn Fn(bool, &mut Window, &mut App)>;
+pub(crate) type ToolbarMenuOpenHandler = reader_toolbar::ToolbarMenuOpen;
 
 /// 缓存已清洗/拆分后的阅读器正文，避免拖拽/重绘时每帧重复跑 html5ever 解析。
 #[derive(Clone)]

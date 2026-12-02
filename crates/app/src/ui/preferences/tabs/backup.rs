@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::{h_flex, v_flex, Disableable};
 use gpui_kit::{
     div, px, AnyElement, Context, Entity, IntoElement, ParentElement, SharedString, Styled, Window,
 };
@@ -21,6 +21,7 @@ use crate::ui::preferences::SettingsWindow;
 pub(crate) struct BackupTabState {
     pub(crate) pending_backup_import: Option<(PathBuf, SettingsBackupBundle)>,
     pub(crate) backup_feedback: Option<(bool, SharedString)>,
+    pub(crate) importing_backup: bool,
 }
 
 impl SettingsWindow {
@@ -134,28 +135,45 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.tabs.backup_mut().importing_backup {
+            return;
+        }
         let Some((_, bundle)) = self.tabs.backup_mut().pending_backup_import.take() else {
             return;
         };
-        let mut import_res = Ok(0usize);
-        app_entity.update(cx, |app, cx| {
-            import_res = app.apply_imported_backup(bundle, cx);
-        });
-        match import_res {
-            Ok(acc_count) => {
-                self.sync_compose_inputs_from_prefs(window, cx);
-                self.tabs.backup_mut().backup_feedback = Some((
-                    true,
-                    SharedString::from(format!(
-                        "备份导入成功：已恢复偏好设置及 {acc_count} 个账号服务器配置"
-                    )),
-                ));
-            }
-            Err(e) => {
-                self.tabs.backup_mut().backup_feedback = Some((false, SharedString::from(e)));
-            }
-        }
+        self.tabs.backup_mut().importing_backup = true;
+        self.tabs.backup_mut().backup_feedback = None;
         cx.notify();
+
+        let window_handle = window.window_handle();
+        let win_weak = cx.entity().downgrade();
+        app_entity.update(cx, |app, cx| {
+            app.apply_imported_backup(bundle, cx, move |import_res, cx| {
+                let _ = window_handle.update(cx, |_, window, cx| {
+                    let _ = win_weak.update(cx, |this, cx| {
+                        this.tabs.backup_mut().importing_backup = false;
+                        match import_res {
+                            Ok(acc_count) => {
+                                this.sync_compose_inputs_from_prefs(window, cx);
+                                this.sync_translation_inputs_from_prefs(window, cx);
+                                this.sync_mcp_inputs_from_prefs(window, cx);
+                                this.tabs.backup_mut().backup_feedback = Some((
+                                    true,
+                                    SharedString::from(format!(
+                                        "备份导入成功：已恢复偏好设置及 {acc_count} 个账号服务器配置"
+                                    )),
+                                ));
+                            }
+                            Err(e) => {
+                                this.tabs.backup_mut().backup_feedback =
+                                    Some((false, SharedString::from(e)));
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            });
+        });
     }
 }
 
@@ -267,6 +285,7 @@ pub(crate) fn render_backup(
                         Button::new("bk-cancel")
                             .outline()
                             .compact()
+                            .disabled(tab.importing_backup)
                             .label("取消")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.tabs.backup_mut().pending_backup_import = None;
@@ -277,7 +296,12 @@ pub(crate) fn render_backup(
                         Button::new("bk-confirm")
                             .primary()
                             .compact()
-                            .label("确认导入并生效")
+                            .disabled(tab.importing_backup)
+                            .label(if tab.importing_backup {
+                                "正在导入..."
+                            } else {
+                                "确认导入并生效"
+                            })
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.confirm_import_backup(&app_apply, window, cx);
                             })),

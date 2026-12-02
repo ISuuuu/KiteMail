@@ -1426,9 +1426,6 @@ impl Render for SettingsWindow {
                 }
             })
         } else {
-            if self.active_tab == PrefTab::Tags {
-                self.ensure_tags_loaded(cx);
-            }
             let app_entity = self.app.clone();
             pages::render_tab(self, app_entity, &p, window, cx)
         };

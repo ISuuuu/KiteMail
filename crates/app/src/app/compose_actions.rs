@@ -861,17 +861,25 @@ impl HylkiApp {
             return;
         }
         let paths = added_paths.to_vec();
+        let existing_paths = self.compose_cloud_prompt.clone().unwrap_or_default();
         let threshold_mb = self.prefs.cloud_auto_upload_threshold_mb;
         let generation = self.compose_session.compose_session_generation;
         cx.spawn(async move |this, cx| {
             let paths_bg = paths.clone();
-            let total_bytes: u64 = cx
+            let (added_total_bytes, size_by_path) = cx
                 .background_executor()
                 .spawn(async move {
-                    paths_bg
+                    let mut size_by_path = std::collections::HashMap::new();
+                    for p in existing_paths.iter().chain(paths_bg.iter()) {
+                        size_by_path
+                            .entry(p.clone())
+                            .or_insert_with(|| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0));
+                    }
+                    let added_total: u64 = paths_bg
                         .iter()
-                        .map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
-                        .sum()
+                        .map(|p| size_by_path.get(p).copied().unwrap_or(0))
+                        .fold(0u64, u64::saturating_add);
+                    (added_total, size_by_path)
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
@@ -882,16 +890,15 @@ impl HylkiApp {
                 if cloud_nextcloud::cloud_prompt_decision(
                     threshold_mb,
                     has_ready_account,
-                    total_bytes,
+                    added_total_bytes,
                 ) == CloudPromptDecision::Prompt
                 {
                     let prompt = app.compose_cloud_prompt.get_or_insert_with(Vec::new);
-                    for path in &paths {
-                        if !prompt.iter().any(|existing| existing == path) {
-                            prompt.push(path.clone());
-                        }
+                    if let Some(full_total) =
+                        merge_cloud_prompt_paths_and_total(prompt, &paths, &size_by_path)
+                    {
+                        compose::seed_cloud_prompt_size_cache(prompt, full_total);
                     }
-                    compose::seed_cloud_prompt_size_cache(prompt, total_bytes);
                     cx.notify();
                 }
             });
@@ -3498,4 +3505,24 @@ pub(crate) fn compose_demo_eml(detail: &MessageDetail) -> Vec<u8> {
         detail.body_text,
     );
     eml.into_bytes()
+}
+
+/// 合并待上传云盘的附件列表，并按已有大小映射计算全部已挂载文件的总字节数；
+/// 若存在未统计到的路径则返回 `None`（交由渲染缓存后台补算）。
+pub(super) fn merge_cloud_prompt_paths_and_total(
+    prompt: &mut Vec<String>,
+    new_paths: &[String],
+    size_by_path: &std::collections::HashMap<String, u64>,
+) -> Option<u64> {
+    for path in new_paths {
+        if !prompt.iter().any(|existing| existing == path) {
+            prompt.push(path.clone());
+        }
+    }
+    let mut total = 0u64;
+    for path in prompt.iter() {
+        let bytes = size_by_path.get(path).copied()?;
+        total = total.saturating_add(bytes);
+    }
+    Some(total)
 }

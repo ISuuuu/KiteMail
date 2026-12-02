@@ -20,6 +20,16 @@ impl HylkiApp {
         }
     }
 
+    /// 切换文件夹或主视图时收起已卸载面板持有的菜单 / 弹层并清理其遮挡源，防止 WebView2 持续卡死隐藏。
+    pub(crate) fn clear_unmounted_panel_occlusion(&mut self) {
+        self.main_menu_open = false;
+        self.list_filter_open = false;
+        self.webview.row_menu_entity_id = None;
+        self.webview.row_menu_sub = None;
+        clear_unmounted_mail_panel_occlusion_sources(&mut self.webview.popup_occlusion_sources);
+        self.sync_reader_popup_occlusion();
+    }
+
     /// 综合主菜单、筛选弹层、行右键菜单、各阅读器/写信下拉与居中确认弹窗，重算 WebView2 让位态。
     pub(crate) fn sync_reader_popup_occlusion(&mut self) {
         self.sync_occlusion_flag(PopupOcclusionSource::MainMenu, self.main_menu_open);
@@ -1365,6 +1375,11 @@ impl HylkiApp {
                 .spawn(async move {
                     let dir = std::env::temp_dir().join("kitemail-invite-replies");
                     std::fs::create_dir_all(&dir)?;
+                    cleanup_expired_invite_reply_files(
+                        &dir,
+                        std::time::Duration::from_secs(24 * 60 * 60),
+                        std::time::SystemTime::now(),
+                    );
                     let path = dir.join(format!("invite-reply-{message_id}-{token}.ics"));
                     std::fs::write(&path, ics_payload.as_bytes())?;
                     Ok::<String, std::io::Error>(path.to_string_lossy().to_string())
@@ -1440,7 +1455,7 @@ impl HylkiApp {
                 app.push_toast(
                     format!("ics-reply-{message_id}"),
                     ToastKind::Success,
-                    format!("已发送日程回复（{status_owned}）给 {organizer_email}"),
+                    format!("日程回复（{status_owned}）已加入发件队列，将发送给 {organizer_email}"),
                     None,
                     cx,
                 );
@@ -2938,4 +2953,40 @@ pub(super) fn compute_default_collapsed_cards(
         })
         .map(|m| m.id)
         .collect()
+}
+
+/// 清理 `%TEMP%\kitemail-invite-replies` 下超过 `max_age` 的历史 `.ics` 临时回复文件。
+pub(super) fn cleanup_expired_invite_reply_files(
+    dir: &std::path::Path,
+    max_age: std::time::Duration,
+    now: std::time::SystemTime,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_ics = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("ics"));
+        if !is_ics {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let ts = meta.modified().or_else(|_| meta.created()).ok();
+        let expired = ts.is_some_and(|t| {
+            now.duration_since(t)
+                .map(|age| age >= max_age)
+                .unwrap_or(false)
+        });
+        if expired {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
 }

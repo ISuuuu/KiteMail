@@ -345,10 +345,8 @@ impl HylkiApp {
     pub(crate) fn select_unified_view(&mut self, view: CurrentView, cx: &mut Context<Self>) {
         // P3：浮层侧栏里点选统一视图即导航完成，收起浮层。
         self.close_sidebar_peek();
-        // 路由切换时收起主菜单与排序筛选弹层并重算让位态，同时清除智能文件夹激活状态。
-        self.main_menu_open = false;
-        self.list_filter_open = false;
-        self.sync_reader_popup_occlusion();
+        // 路由切换时收起已卸载面板弹层并清理面板级遮挡源，同时清除智能文件夹激活状态。
+        self.clear_unmounted_panel_occlusion();
         self.active_smart_folder_id = None;
         self.search_account_id = None;
         self.current_view = view;
@@ -420,6 +418,7 @@ impl HylkiApp {
         cx: &mut Context<Self>,
     ) {
         self.close_sidebar_peek();
+        self.clear_unmounted_panel_occlusion();
         self.main_view = MainContentView::Mail;
         self.right_mode = RightPaneMode::Reader;
         self.current_view = CurrentView::UnifiedInbox;
@@ -671,10 +670,8 @@ impl HylkiApp {
     ) {
         // P3：浮层侧栏里点选文件夹即导航完成，收起浮层。
         self.close_sidebar_peek();
-        // 路由切换时收起主菜单与排序筛选弹层并重算让位态，同时清除智能文件夹激活状态。
-        self.main_menu_open = false;
-        self.list_filter_open = false;
-        self.sync_reader_popup_occlusion();
+        // 路由切换时收起已卸载面板弹层并清理面板级遮挡源，同时清除智能文件夹激活状态。
+        self.clear_unmounted_panel_occlusion();
         self.active_smart_folder_id = None;
         self.search_account_id = None;
         self.selected_folder_id = folder_id;

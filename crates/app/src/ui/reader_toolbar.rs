@@ -223,8 +223,8 @@ pub(crate) type ToolbarPress = Rc<dyn Fn(ToolbarItem, &mut Window, &mut App)>;
 pub(crate) type ToolbarMenuBuilder =
     Rc<dyn Fn(ToolbarItem, PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
 
-/// 子菜单开合回调类型（阅读器据此暂停快捷键处理）。
-pub(crate) type ToolbarMenuOpen = Rc<dyn Fn(bool, &mut Window, &mut App)>;
+/// 子菜单开合回调类型（透传工具栏项，阅读器据此区分相邻子菜单并暂停快捷键处理）。
+pub(crate) type ToolbarMenuOpen = Rc<dyn Fn(ToolbarItem, bool, &mut Window, &mut App)>;
 
 /// 一组按钮的渲染参数。
 pub(crate) struct ToolbarRender {
@@ -263,7 +263,7 @@ pub(crate) fn render_items(items: &[ToolbarItem], r: &ToolbarRender) -> Vec<AnyE
                     button.dropdown_menu(move |menu, window, cx| builder(it, menu, window, cx));
                 match open {
                     Some(open) => button
-                        .on_open_change(move |is_open, window, cx| open(*is_open, window, cx))
+                        .on_open_change(move |is_open, window, cx| open(it, *is_open, window, cx))
                         .into_any_element(),
                     None => button.into_any_element(),
                 }
