@@ -3,8 +3,10 @@
 //! 架构概览：
 //! - 监听：启用设置时在当前用户令牌下创建 Windows 命名管道
 //!   `\\.\pipe\<配置路径>`（默认 `\\.\pipe\kitemail-mcp`）。显式设置仅限当前用户的
-//!   DACL（`FILE_GENERIC_READ | FILE_GENERIC_WRITE`，移除多余权限），附加
-//!   Medium Integrity Level SACL（阻止低完整性进程写入）与 `PIPE_REJECT_REMOTE_CLIENTS`。
+//!   DACL（`(FILE_GENERIC_READ | FILE_GENERIC_WRITE) & !FILE_CREATE_PIPE_INSTANCE`，
+//!   移除 `FILE_APPEND_DATA`/`FILE_CREATE_PIPE_INSTANCE` 0x4 权限），附加
+//!   Medium Integrity Level SACL（`NO_READ_UP | NO_WRITE_UP` 阻止低完整性进程读写）
+//!   与 `PIPE_REJECT_REMOTE_CLIENTS`。
 //! - 协议：JSON Lines 子集（每连接逐请求-响应，一行一个 JSON 请求）：
 //!   请求 `{"id": 1, "method": "list_inbox", "params": {...}}`，
 //!   成功响应 `{"id": 1, "ok": true, "result": {...}}`，
@@ -696,23 +698,40 @@ const MAX_ACTIVE_CONNECTIONS: u32 = 16;
 /// 单连接生命周期：活跃连接计数守卫 + 逐行请求-响应。
 #[cfg(windows)]
 struct ConnGuard {
+    pipe: Option<win_pipe::PipeInstance>,
     shared: SharedArc,
     conn_done: std::sync::Arc<(Mutex<()>, Condvar)>,
 }
 
 #[cfg(windows)]
 impl ConnGuard {
-    fn new(shared: &SharedArc, conn_done: std::sync::Arc<(Mutex<()>, Condvar)>) -> Self {
+    fn new(
+        pipe: win_pipe::PipeInstance,
+        shared: &SharedArc,
+        conn_done: std::sync::Arc<(Mutex<()>, Condvar)>,
+    ) -> Self {
         Self {
+            pipe: Some(pipe),
             shared: std::sync::Arc::clone(shared),
             conn_done,
         }
+    }
+
+    fn pipe(&self) -> &win_pipe::PipeInstance {
+        self.pipe
+            .as_ref()
+            .expect("pipe instance active during serve_connection")
     }
 }
 
 #[cfg(windows)]
 impl Drop for ConnGuard {
     fn drop(&mut self) {
+        if let Some(pipe) = self.pipe.take() {
+            pipe.disconnect();
+            // 先释放内核管道句柄，再递减活跃连接数并唤醒等待关闭的线程（包括 panic unwind）。
+            drop(pipe);
+        }
         {
             let mut inner = lock_shared(&self.shared);
             inner.active_connections = inner.active_connections.saturating_sub(1);
@@ -736,9 +755,30 @@ fn serve_connection(
     shutdown_event: std::sync::Arc<win_pipe::EventHandle>,
     conn_done: std::sync::Arc<(Mutex<()>, Condvar)>,
 ) {
-    let _guard = ConnGuard::new(&shared, conn_done);
+    serve_connection_with_timeout(
+        pipe,
+        shared,
+        stop,
+        shutdown_event,
+        conn_done,
+        CONN_READ_TIMEOUT_MS,
+    );
+}
+
+#[cfg(windows)]
+fn serve_connection_with_timeout(
+    pipe: win_pipe::PipeInstance,
+    shared: SharedArc,
+    stop: StopArc,
+    shutdown_event: std::sync::Arc<win_pipe::EventHandle>,
+    conn_done: std::sync::Arc<(Mutex<()>, Condvar)>,
+    read_timeout_ms: u32,
+) {
+    let guard = ConnGuard::new(pipe, &shared, conn_done);
+    let pipe = guard.pipe();
     let mut pending = Vec::<u8>::new();
     let mut chunk = [0u8; 8192];
+    let mut line_deadline: Option<std::time::Instant> = None;
 
     'conn: loop {
         if stop.load(std::sync::atomic::Ordering::SeqCst) {
@@ -746,9 +786,13 @@ fn serve_connection(
         }
         // 处理缓冲区里已累积的完整行。
         while let Some(nl_pos) = pending.iter().position(|&b| b == b'\n') {
+            if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                break 'conn;
+            }
             let raw_line: Vec<u8> = pending.drain(..=nl_pos).collect();
+            line_deadline = None;
             if raw_line.len() > MAX_LINE_BYTES {
-                let _ = write_response_line(&pipe, &oversized_line_response(), &shutdown_event);
+                let _ = write_response_line(pipe, &oversized_line_response(), &shutdown_event);
                 break 'conn;
             }
             let line_str = String::from_utf8_lossy(&raw_line);
@@ -757,22 +801,35 @@ fn serve_connection(
                 continue;
             }
             let response = handle_line(line, &shared);
-            if write_response_line(&pipe, &response, &shutdown_event).is_err() {
+            if write_response_line(pipe, &response, &shutdown_event).is_err() {
                 break 'conn;
             }
         }
+        if pending.is_empty() {
+            line_deadline = None;
+        }
         if pending.len() >= MAX_LINE_BYTES {
-            let _ = write_response_line(&pipe, &oversized_line_response(), &shutdown_event);
+            let _ = write_response_line(pipe, &oversized_line_response(), &shutdown_event);
             break;
         }
-        match pipe.read_chunk(&mut chunk, &shutdown_event, CONN_READ_TIMEOUT_MS) {
+        let deadline = *line_deadline.get_or_insert_with(|| {
+            std::time::Instant::now() + std::time::Duration::from_millis(u64::from(read_timeout_ms))
+        });
+        let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        let timeout_ms = remaining.as_millis().clamp(1, u128::from(u32::MAX)) as u32;
+        match pipe.read_chunk(&mut chunk, &shutdown_event, timeout_ms) {
             Ok(0) => {
                 if !pending.is_empty() && !stop.load(std::sync::atomic::Ordering::SeqCst) {
                     let line_str = String::from_utf8_lossy(&pending);
                     let line = line_str.trim_end_matches(['\n', '\r']);
                     if !line.trim().is_empty() {
                         let response = handle_line(line, &shared);
-                        let _ = write_response_line(&pipe, &response, &shutdown_event);
+                        let _ = write_response_line(pipe, &response, &shutdown_event);
                     }
                 }
                 break;
@@ -780,17 +837,13 @@ fn serve_connection(
             Ok(n) => {
                 pending.extend_from_slice(&chunk[..n]);
                 if pending.len() > MAX_LINE_BYTES && !pending.contains(&b'\n') {
-                    let _ = write_response_line(&pipe, &oversized_line_response(), &shutdown_event);
+                    let _ = write_response_line(pipe, &oversized_line_response(), &shutdown_event);
                     break;
                 }
             }
             Err(_) => break,
         }
     }
-
-    pipe.disconnect();
-    // 先释放内核管道句柄，再让 `_guard` 递减活跃连接数并唤醒等待关闭的线程。
-    drop(pipe);
 }
 
 #[cfg(windows)]
@@ -1028,6 +1081,8 @@ mod win_pipe {
     const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
     const SECURITY_MANDATORY_MEDIUM_RID: u32 = 0x0000_2000;
     const SYSTEM_MANDATORY_LABEL_NO_WRITE_UP: u32 = 0x1;
+    const SYSTEM_MANDATORY_LABEL_NO_READ_UP: u32 = 0x2;
+    const FILE_CREATE_PIPE_INSTANCE: u32 = 0x4;
     const INFINITE: u32 = 0xFFFF_FFFF;
     /// Windows 8+ `GetCurrentProcessToken()` 伪句柄常量。
     const CURRENT_PROCESS_TOKEN: HANDLE = (-4isize) as HANDLE;
@@ -1097,8 +1152,9 @@ mod win_pipe {
     }
 
     impl PipeInstance {
-        /// 使用显式仅限当前用户读写（`FILE_GENERIC_READ | FILE_GENERIC_WRITE`）的 DACL 与
-        /// Medium Integrity Level SACL 创建命名管道实例，并拒绝远程客户端连接。
+        /// 使用显式仅限当前用户读写（`(FILE_GENERIC_READ | FILE_GENERIC_WRITE) & !FILE_CREATE_PIPE_INSTANCE`）
+        /// 的 DACL 与 Medium Integrity Level SACL（`NO_READ_UP | NO_WRITE_UP`）创建命名管道实例，
+        /// 并拒绝远程客户端连接。
         pub(super) fn create(path: &str, first_instance: bool) -> Result<Self, u32> {
             let Some(name) = path.strip_prefix(r"\\.\pipe\").or_else(|| {
                 path.to_ascii_lowercase()
@@ -1187,7 +1243,7 @@ mod win_pipe {
                     && AddAccessAllowedAce(
                         acl_ptr,
                         ACL_REVISION,
-                        FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+                        (FILE_GENERIC_READ | FILE_GENERIC_WRITE) & !FILE_CREATE_PIPE_INSTANCE,
                         user_sid,
                     ) != 0
                     && InitializeAcl(sacl_ptr, (sacl_buf.len() * 4) as u32, ACL_REVISION) != 0
@@ -1195,7 +1251,7 @@ mod win_pipe {
                         sacl_ptr,
                         ACL_REVISION,
                         0,
-                        SYSTEM_MANDATORY_LABEL_NO_WRITE_UP,
+                        SYSTEM_MANDATORY_LABEL_NO_READ_UP | SYSTEM_MANDATORY_LABEL_NO_WRITE_UP,
                         medium_sid_raw,
                     ) != 0
                     && InitializeSecurityDescriptor(sd_ptr, SECURITY_DESCRIPTOR_REVISION) != 0
@@ -1290,12 +1346,19 @@ mod win_pipe {
                     self.handle,
                     buf.as_mut_ptr(),
                     buf.len() as u32,
-                    &mut read_bytes,
+                    std::ptr::null_mut(),
                     &mut ov,
                 )
             };
             if ok != 0 {
-                return Ok(read_bytes as usize);
+                if unsafe { GetOverlappedResult(self.handle, &ov, &mut read_bytes, 0) } != 0 {
+                    return Ok(read_bytes as usize);
+                }
+                let res_err = unsafe { GetLastError() };
+                if res_err == ERROR_BROKEN_PIPE || res_err == ERROR_HANDLE_EOF {
+                    return Ok(0);
+                }
+                return Err(io::Error::from_raw_os_error(res_err as i32));
             }
             let err = unsafe { GetLastError() };
             if err == ERROR_BROKEN_PIPE || err == ERROR_HANDLE_EOF {
@@ -1348,11 +1411,18 @@ mod win_pipe {
                         self.handle,
                         slice.as_ptr(),
                         slice.len() as u32,
-                        &mut written,
+                        std::ptr::null_mut(),
                         &mut ov,
                     )
                 };
                 if ok != 0 {
+                    if unsafe { GetOverlappedResult(self.handle, &ov, &mut written, 0) } == 0 {
+                        let res_err = unsafe { GetLastError() };
+                        return Err(io::Error::from_raw_os_error(res_err as i32));
+                    }
+                    if written == 0 {
+                        return Err(io::Error::new(io::ErrorKind::WriteZero, "管道写入零字节"));
+                    }
                     offset += written as usize;
                     continue;
                 }
@@ -1364,6 +1434,9 @@ mod win_pipe {
                 let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, timeout_ms) };
                 if wait == WAIT_OBJECT_0 {
                     if unsafe { GetOverlappedResult(self.handle, &ov, &mut written, 0) } != 0 {
+                        if written == 0 {
+                            return Err(io::Error::new(io::ErrorKind::WriteZero, "管道写入零字节"));
+                        }
                         offset += written as usize;
                         continue;
                     }
@@ -1851,6 +1924,65 @@ mod tests {
         assert_eq!(srv2.status().active_connections, 0);
         drop(idle_client);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn slowloris_trickle_without_newline_hits_cumulative_line_deadline() {
+        use std::io::Write;
+
+        let dir =
+            std::env::temp_dir().join(format!("kitemail-mcp-slowloris-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = format!(r"\\.\pipe\kitemail-mcp-slowloris-{}", std::process::id());
+        let pipe = win_pipe::PipeInstance::create(&path, true).unwrap();
+        let shutdown_event = std::sync::Arc::new(win_pipe::EventHandle::new().unwrap());
+        let conn_done = std::sync::Arc::new((Mutex::new(()), Condvar::new()));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let shared = std::sync::Arc::new(Mutex::new(SharedInner {
+            enabled: true,
+            locked: false,
+            caps: caps(true, true),
+            path: path.clone(),
+            data_dir: dir.clone(),
+            listening: true,
+            active_connections: 1,
+            last_error: None,
+        }));
+
+        let srv_shared = std::sync::Arc::clone(&shared);
+        let srv_stop = std::sync::Arc::clone(&stop);
+        let srv_event = std::sync::Arc::clone(&shutdown_event);
+        let srv_done = std::sync::Arc::clone(&conn_done);
+        let jh = std::thread::spawn(move || {
+            pipe.connect(&srv_event).unwrap();
+            serve_connection_with_timeout(pipe, srv_shared, srv_stop, srv_event, srv_done, 180);
+        });
+
+        let mut client = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("connect");
+
+        let start = std::time::Instant::now();
+        let mut disconnected = false;
+        for _ in 0..20 {
+            if client.write_all(b"{\"id\":").is_err() {
+                disconnected = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+        assert!(
+            disconnected,
+            "慢速逐字节滴灌应在累计行超时后断开，而非无限续期"
+        );
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+
+        jh.join().unwrap();
+        assert_eq!(lock_shared(&shared).active_connections, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -12,7 +12,9 @@ use sha2::{Digest, Sha256};
 const DEFAULT_SERVICE_NAME: &str = "KiteMail.Windows";
 const MAX_CREDENTIAL_BLOB_BYTES: usize = 2560;
 const CHUNK_SIZE_BYTES: usize = 2400;
-const CHUNK_MANIFEST_PREFIX: &str = "__kitemail_chunks_v1__:";
+const CHUNK_MANIFEST_V1_LEGACY_PREFIX: &str = "__kitemail_chunks_v1__:";
+const CHUNK_MANIFEST_V1_PREFIX: &str = "kitemail-chunked-v1:";
+const CHUNK_MANIFEST_V2_PREFIX: &str = "kitemail-chunked-v2:";
 const MAX_CREDENTIAL_CHUNKS: usize = 32;
 
 pub(crate) fn zeroize_bytes(bytes: &mut [u8]) {
@@ -179,6 +181,16 @@ fn chunk_entry_key(key: &str, index: usize) -> String {
     format!("{key}#chunk-{index}")
 }
 
+fn chunk_v2_entry_key(key: &str, generation: u64, index: usize) -> String {
+    format!("{key}#g{generation}#chunk-{index}")
+}
+
+fn starts_with_chunk_manifest_prefix(secret: &str) -> bool {
+    secret.starts_with(CHUNK_MANIFEST_V2_PREFIX)
+        || secret.starts_with(CHUNK_MANIFEST_V1_LEGACY_PREFIX)
+        || secret.starts_with(CHUNK_MANIFEST_V1_PREFIX)
+}
+
 fn decode_credential_bytes(
     entry: &keyring::Entry,
     mut bytes: Vec<u8>,
@@ -217,14 +229,54 @@ fn read_single_entry_optional(
     }
 }
 
-fn parse_chunk_manifest(raw: &str) -> Option<(usize, &str)> {
-    let rest = raw.strip_prefix(CHUNK_MANIFEST_PREFIX)?;
-    let (count_str, expected_hex) = rest.split_once(':')?;
+enum ChunkManifest<'a> {
+    V1 {
+        count: usize,
+        expected_hex: &'a str,
+    },
+    V2 {
+        generation: u64,
+        count: usize,
+        expected_hex: &'a str,
+    },
+}
+
+fn is_valid_manifest_count_and_sha(count_str: &str, expected_hex: &str) -> Option<usize> {
     let count: usize = count_str.parse().ok()?;
-    if count == 0 || count > MAX_CREDENTIAL_CHUNKS || expected_hex.len() != 64 {
+    if count == 0
+        || count > MAX_CREDENTIAL_CHUNKS
+        || expected_hex.len() != 64
+        || !expected_hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
         return None;
     }
-    Some((count, expected_hex))
+    Some(count)
+}
+
+fn parse_chunk_manifest(raw: &str) -> Option<ChunkManifest<'_>> {
+    if let Some(rest) = raw.strip_prefix(CHUNK_MANIFEST_V2_PREFIX) {
+        let (gen_str, tail) = rest.split_once(':')?;
+        let generation: u64 = gen_str.parse().ok()?;
+        if generation == 0 {
+            return None;
+        }
+        let (count_str, expected_hex) = tail.split_once(':')?;
+        let count = is_valid_manifest_count_and_sha(count_str, expected_hex)?;
+        return Some(ChunkManifest::V2 {
+            generation,
+            count,
+            expected_hex,
+        });
+    }
+    let rest = raw
+        .strip_prefix(CHUNK_MANIFEST_V1_LEGACY_PREFIX)
+        .or_else(|| raw.strip_prefix(CHUNK_MANIFEST_V1_PREFIX))?;
+    let (count_str, expected_hex) = rest.split_once(':')?;
+    let count = is_valid_manifest_count_and_sha(count_str, expected_hex)?;
+    Some(ChunkManifest::V1 {
+        count,
+        expected_hex,
+    })
 }
 
 fn assemble_chunks<F>(count: usize, expected_hex: &str, mut read_chunk: F) -> Result<String, String>
@@ -264,9 +316,23 @@ pub(crate) fn read_entry_optional(
     let Some(raw) = read_single_entry_optional(service_name, key, kind, read_err_prefix)? else {
         return Ok(None);
     };
-    if let Some((count, expected_hex)) = parse_chunk_manifest(&raw) {
+    if let Some(manifest) = parse_chunk_manifest(&raw) {
+        let (count, expected_hex, generation) = match manifest {
+            ChunkManifest::V1 {
+                count,
+                expected_hex,
+            } => (count, expected_hex, None),
+            ChunkManifest::V2 {
+                generation,
+                count,
+                expected_hex,
+            } => (count, expected_hex, Some(generation)),
+        };
         let assembled = assemble_chunks(count, expected_hex, |idx| {
-            let ckey = chunk_entry_key(key, idx);
+            let ckey = match generation {
+                Some(gen_id) => chunk_v2_entry_key(key, gen_id, idx),
+                None => chunk_entry_key(key, idx),
+            };
             let centry = keyring::Entry::new(service_name, &ckey)
                 .map_err(|e| format!("初始化 {kind} 分片凭据项失败: {e}"))?;
             centry
@@ -278,18 +344,50 @@ pub(crate) fn read_entry_optional(
     Ok(Some(raw))
 }
 
-fn delete_chunk_entries_from(service_name: &str, key: &str, start: usize) -> Result<(), String> {
+fn delete_chunk_entries_with(
+    service_name: &str,
+    start: usize,
+    mut key_for: impl FnMut(usize) -> String,
+) -> Result<(), String> {
     for idx in start..MAX_CREDENTIAL_CHUNKS {
-        let ckey = chunk_entry_key(key, idx);
+        let ckey = key_for(idx);
         let entry = keyring::Entry::new(service_name, &ckey)
             .map_err(|e| format!("初始化分片凭据项失败: {e}"))?;
         match entry.delete_credential() {
-            Ok(()) => continue,
-            Err(keyring::Error::NoEntry) => break,
+            Ok(()) | Err(keyring::Error::NoEntry) => continue,
             Err(e) => return Err(format!("删除分片凭据失败: {e}")),
         }
     }
     Ok(())
+}
+
+fn delete_chunk_entries_from(service_name: &str, key: &str, start: usize) -> Result<(), String> {
+    delete_chunk_entries_with(service_name, start, |idx| chunk_entry_key(key, idx))
+}
+
+fn delete_v2_chunk_entries_from(
+    service_name: &str,
+    key: &str,
+    generation: u64,
+    start: usize,
+) -> Result<(), String> {
+    delete_chunk_entries_with(service_name, start, |idx| {
+        chunk_v2_entry_key(key, generation, idx)
+    })
+}
+
+fn next_chunk_generation(old_gen: Option<u64>) -> u64 {
+    let mut buf = [0u8; 8];
+    if getrandom::getrandom(&mut buf).is_ok() {
+        let candidate = u64::from_le_bytes(buf);
+        if candidate != 0 && Some(candidate) != old_gen {
+            return candidate;
+        }
+    }
+    match old_gen {
+        Some(u64::MAX) | None => 1,
+        Some(g) => g + 1,
+    }
 }
 
 pub(crate) fn write_entry(
@@ -299,14 +397,27 @@ pub(crate) fn write_entry(
     kind: &str,
     write_err_prefix: &str,
 ) -> Result<(), String> {
+    let old_chunk_gen = read_single_entry_optional(service_name, key, kind, write_err_prefix)
+        .ok()
+        .flatten()
+        .and_then(|raw| match parse_chunk_manifest(&raw) {
+            Some(ChunkManifest::V2 { generation, .. }) => Some(Some(generation)),
+            Some(ChunkManifest::V1 { .. }) => Some(None),
+            None => None,
+        });
+
     let bytes = secret.as_bytes();
     let entry = keyring::Entry::new(service_name, key)
         .map_err(|e| format!("初始化 {kind} 凭据项失败: {e}"))?;
-    if bytes.len() <= MAX_CREDENTIAL_BLOB_BYTES && !secret.starts_with(CHUNK_MANIFEST_PREFIX) {
+    if bytes.len() <= MAX_CREDENTIAL_BLOB_BYTES && !starts_with_chunk_manifest_prefix(secret) {
         entry
             .set_secret(bytes)
             .map_err(|e| format!("{write_err_prefix}: {e}"))?;
-        delete_chunk_entries_from(service_name, key, 0)?;
+        match old_chunk_gen {
+            Some(Some(old_gen)) => delete_v2_chunk_entries_from(service_name, key, old_gen, 0)?,
+            Some(None) => delete_chunk_entries_from(service_name, key, 0)?,
+            None => {}
+        }
         return Ok(());
     }
 
@@ -314,16 +425,25 @@ pub(crate) fn write_entry(
     if chunks.len() > MAX_CREDENTIAL_CHUNKS {
         return Err(format!("{write_err_prefix}: 凭据长度超出最大分片限制"));
     }
+    let old_v2_gen = old_chunk_gen.flatten();
+    let new_gen = next_chunk_generation(old_v2_gen);
+
+    let rollback_new_chunks = |written_count: usize| {
+        for rollback in 0..written_count {
+            if let Ok(re) =
+                keyring::Entry::new(service_name, &chunk_v2_entry_key(key, new_gen, rollback))
+            {
+                let _ = re.delete_credential();
+            }
+        }
+    };
+
     for (idx, chunk) in chunks.iter().enumerate() {
-        let ckey = chunk_entry_key(key, idx);
+        let ckey = chunk_v2_entry_key(key, new_gen, idx);
         let centry = keyring::Entry::new(service_name, &ckey)
             .map_err(|e| format!("初始化 {kind} 分片凭据项失败: {e}"))?;
         if let Err(e) = centry.set_secret(chunk) {
-            for rollback in 0..idx {
-                if let Ok(re) = keyring::Entry::new(service_name, &chunk_entry_key(key, rollback)) {
-                    let _ = re.delete_credential();
-                }
-            }
+            rollback_new_chunks(idx);
             return Err(format!("{write_err_prefix}: {e}"));
         }
     }
@@ -331,20 +451,39 @@ pub(crate) fn write_entry(
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    let manifest = format!("{CHUNK_MANIFEST_PREFIX}{}:{sha256_hex}", chunks.len());
-    entry
-        .set_secret(manifest.as_bytes())
-        .map_err(|e| format!("{write_err_prefix}: {e}"))?;
-    delete_chunk_entries_from(service_name, key, chunks.len())?;
+    let manifest = format!(
+        "{CHUNK_MANIFEST_V2_PREFIX}{new_gen}:{}:{sha256_hex}",
+        chunks.len()
+    );
+    if let Err(e) = entry.set_secret(manifest.as_bytes()) {
+        rollback_new_chunks(chunks.len());
+        return Err(format!("{write_err_prefix}: {e}"));
+    }
+
+    match old_chunk_gen {
+        Some(Some(old_gen)) => delete_v2_chunk_entries_from(service_name, key, old_gen, 0)?,
+        Some(None) => delete_chunk_entries_from(service_name, key, 0)?,
+        None => {}
+    }
     Ok(())
 }
 
 fn delete_entry(service_name: &str, key: &str) -> Result<(), String> {
+    let old_v2_gen = read_single_entry_optional(service_name, key, "凭据", "读取凭据失败")
+        .ok()
+        .flatten()
+        .and_then(|raw| match parse_chunk_manifest(&raw) {
+            Some(ChunkManifest::V2 { generation, .. }) => Some(generation),
+            _ => None,
+        });
     let entry =
         keyring::Entry::new(service_name, key).map_err(|e| format!("初始化凭据项失败: {e}"))?;
     match entry.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => {}
         Err(e) => return Err(format!("删除凭据失败: {e}")),
+    }
+    if let Some(old_gen) = old_v2_gen {
+        delete_v2_chunk_entries_from(service_name, key, old_gen, 0)?;
     }
     delete_chunk_entries_from(service_name, key, 0)
 }
@@ -1320,16 +1459,33 @@ pub(crate) fn save_app_lock_state_in(data_dir: &Path, locked: bool) -> Result<()
     })
 }
 
-/// 查询 Windows 凭据管理器中是否记录了「处于锁定状态」。
+fn is_app_lock_state_persisted_with(
+    state_res: Result<Option<String>, String>,
+    hash_res: impl FnOnce() -> Result<Option<String>, String>,
+) -> bool {
+    match state_res {
+        Ok(Some(v)) => v == "locked",
+        Ok(None) => false,
+        Err(_) => !matches!(hash_res(), Ok(None)),
+    }
+}
+
+/// 查询 Windows 凭据管理器中是否记录了「处于锁定状态」；读取失败时若存在锁屏密码（或密码查询同样失败）则失败关闭返回 `true`。
 pub(crate) fn is_app_lock_state_persisted_in(data_dir: &Path) -> bool {
     let service_name = current_service_name();
     let key = app_lock_state_key(data_dir);
     run_on_keyring_thread(move || {
-        read_entry_optional(&service_name, &key, "锁屏状态", "读取锁屏状态失败")
+        let state_res = read_entry_optional(&service_name, &key, "锁屏状态", "读取锁屏状态失败");
+        Ok(is_app_lock_state_persisted_with(state_res, || {
+            read_entry_optional(
+                &service_name,
+                APP_LOCK_PASSCODE_KEY,
+                "锁屏密码",
+                "读取锁屏密码失败",
+            )
+        }))
     })
-    .ok()
-    .flatten()
-    .is_some_and(|v| v == "locked")
+    .unwrap_or(true)
 }
 
 #[cfg(test)]
@@ -1950,5 +2106,101 @@ mod tests {
                 .as_deref(),
             Some("old-密码-123")
         );
+
+        // 4. 覆盖写入新的超长凭据使用不同 generation，且清理上一代旧分片。
+        let first_long = format!("first-{}", "a".repeat(3200));
+        write_entry(&service, long_key, &first_long, "OAuth", "保存失败").unwrap();
+        let m1 = read_single_entry_optional(&service, long_key, "OAuth", "读取失败")
+            .unwrap()
+            .unwrap();
+        let g1 = match parse_chunk_manifest(&m1) {
+            Some(ChunkManifest::V2 { generation, .. }) => generation,
+            _ => panic!("expected v2 manifest, got {m1}"),
+        };
+        let second_long = format!("second-{}", "b".repeat(5200));
+        write_entry(&service, long_key, &second_long, "OAuth", "保存失败").unwrap();
+        let m2 = read_single_entry_optional(&service, long_key, "OAuth", "读取失败")
+            .unwrap()
+            .unwrap();
+        let g2 = match parse_chunk_manifest(&m2) {
+            Some(ChunkManifest::V2 { generation, .. }) => generation,
+            _ => panic!("expected v2 manifest, got {m2}"),
+        };
+        assert_ne!(g1, g2);
+        assert_eq!(
+            read_entry_optional(&service, long_key, "OAuth", "读取失败")
+                .unwrap()
+                .as_deref(),
+            Some(second_long.as_str())
+        );
+        assert!(
+            keyring::Entry::new(&service, &chunk_v2_entry_key(long_key, g1, 0))
+                .unwrap()
+                .get_secret()
+                .is_err()
+        );
+
+        // 5. 兼容读取旧版 v1 分片清单格式（__kitemail_chunks_v1__: 与 kitemail-chunked-v1:），
+        //    并验证 delete_chunk_entries_from 遇到稀疏空洞不提前中止。
+        let v1_key = "legacy-v1-chunked";
+        let v1_payload = format!("v1-{}", "c".repeat(3000));
+        let v1_chunks: Vec<&[u8]> = v1_payload.as_bytes().chunks(CHUNK_SIZE_BYTES).collect();
+        for (idx, chunk) in v1_chunks.iter().enumerate() {
+            keyring::Entry::new(&service, &chunk_entry_key(v1_key, idx))
+                .unwrap()
+                .set_secret(chunk)
+                .unwrap();
+        }
+        let v1_sha: String = Sha256::digest(v1_payload.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let v1_manifest = format!("kitemail-chunked-v1:{}:{v1_sha}", v1_chunks.len());
+        keyring::Entry::new(&service, v1_key)
+            .unwrap()
+            .set_secret(v1_manifest.as_bytes())
+            .unwrap();
+        assert_eq!(
+            read_entry_optional(&service, v1_key, "OAuth", "读取失败")
+                .unwrap()
+                .as_deref(),
+            Some(v1_payload.as_str())
+        );
+        // 删除 chunk 0 制造空洞后，delete_entry 仍能清掉 chunk 1。
+        let _ = keyring::Entry::new(&service, &chunk_entry_key(v1_key, 0))
+            .unwrap()
+            .delete_credential();
+        delete_entry(&service, v1_key).unwrap();
+        assert!(keyring::Entry::new(&service, &chunk_entry_key(v1_key, 1))
+            .unwrap()
+            .get_secret()
+            .is_err());
+    }
+
+    #[test]
+    fn app_lock_state_persisted_fails_closed_on_keyring_error_when_passcode_exists() {
+        assert!(is_app_lock_state_persisted_with(
+            Ok(Some("locked".into())),
+            || Ok(None)
+        ));
+        assert!(!is_app_lock_state_persisted_with(
+            Ok(Some("unlocked".into())),
+            || Ok(Some("hash".into()))
+        ));
+        assert!(!is_app_lock_state_persisted_with(Ok(None), || {
+            Ok(Some("hash".into()))
+        }));
+        assert!(!is_app_lock_state_persisted_with(
+            Err("keyring err".into()),
+            || Ok(None)
+        ));
+        assert!(is_app_lock_state_persisted_with(
+            Err("keyring err".into()),
+            || Ok(Some("hash".into()))
+        ));
+        assert!(is_app_lock_state_persisted_with(
+            Err("keyring err".into()),
+            || Err("hash err".into())
+        ));
     }
 }

@@ -6,6 +6,7 @@ Unicode True
 
 !include "MUI2.nsh"
 !include "FileFunc.nsh"
+!include "WinMessages.nsh"
 
 !ifndef VERSION
   !define VERSION "0.1.0"
@@ -67,6 +68,7 @@ Var CallerPid
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW FinishPageShow
 !define MUI_FINISHPAGE_RUN
 !define MUI_FINISHPAGE_RUN_FUNCTION LaunchAppUnelevated
 !define MUI_FINISHPAGE_RUN_TEXT "运行 ${PRODUCT_NAME}"
@@ -118,6 +120,23 @@ Function .onInit
 
   ${If} ${Silent}
     StrCpy $PassiveMode 1
+  ${EndIf}
+
+  ReadRegStr $R3 HKLM "${REG_KEY}" ""
+  ReadRegStr $R4 HKCU "${REG_KEY}" ""
+  ${If} $Elevated == 1
+    ${If} $R3 != ""
+    ${AndIf} $INSTDIR == "$LOCALAPPDATA\KiteMail"
+      StrCpy $INSTDIR $R3
+    ${ElseIf} $INSTDIR == "$LOCALAPPDATA\KiteMail"
+      StrCpy $INSTDIR "$PROGRAMFILES64\KiteMail"
+    ${EndIf}
+  ${Else}
+    ${If} $R4 == ""
+    ${AndIf} $R3 != ""
+    ${AndIf} $INSTDIR == "$LOCALAPPDATA\KiteMail"
+      StrCpy $INSTDIR $R3
+    ${EndIf}
   ${EndIf}
 
 FunctionEnd
@@ -237,23 +256,37 @@ Section "MainSection" SecMain
 
   CreateShortCut "$SMPROGRAMS\${PRODUCT_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
   CreateShortCut "$DESKTOP\${PRODUCT_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
+
+  ${If} $Elevated == 1
+    DetailPrint "安装已完成。为避免以管理员权限运行，请从开始菜单或桌面正常启动 ${PRODUCT_NAME}。"
+  ${EndIf}
 SectionEnd
+
+Function FinishPageShow
+  ${If} $Elevated == 1
+    SendMessage $mui.FinishPage.Run ${BM_SETCHECK} ${BST_UNCHECKED} 0
+    ShowWindow $mui.FinishPage.Run ${SW_HIDE}
+  ${EndIf}
+FunctionEnd
 
 Function LaunchAppUnelevated
   ${If} $Elevated == 1
-    ; 提权模式下绝不以管理员令牌直接启动客户端/WebView2，经 explorer.exe 非提权桌面 Shell 启动。
-    Exec '"$WINDIR\explorer.exe" "$INSTDIR\${APP_EXE}"'
+    ; 提权模式下不自动拉起客户端（也不经 explorer.exe 代理启动），提示用户按普通权限手动启动。
+    ${If} $PassiveMode != 1
+      MessageBox MB_OK|MB_ICONINFORMATION "安装已完成。请从开始菜单或桌面正常启动 ${PRODUCT_NAME}。" /SD IDOK
+    ${EndIf}
   ${Else}
     Exec '"$INSTDIR\${APP_EXE}"'
   ${EndIf}
 FunctionEnd
 
 Function .onInstSuccess
-  ; 静默 / 被动更新（/S、/P、/UPDATE）由安装包自己拉起程序：
-  ; 调用方进程此时已被结束，不拉起用户就会以为程序没装好。
-  ${If} $PassiveMode == 1
-  ${OrIf} $Relaunch == 1
-    Call LaunchAppUnelevated
+  ; 提权模式下不自动启动客户端；仅非提权下的静默 / 被动更新（/S、/P、/UPDATE）或 /R 自动拉起。
+  ${If} $Elevated != 1
+    ${If} $PassiveMode == 1
+    ${OrIf} $Relaunch == 1
+      Call LaunchAppUnelevated
+    ${EndIf}
   ${EndIf}
 FunctionEnd
 
@@ -269,6 +302,15 @@ Function AbortWithOldApp
   ${EndIf}
   SetErrorLevel 2
   Quit
+FunctionEnd
+
+Function un.onInit
+  StrCpy $Elevated 0
+  UserInfo::GetAccountType
+  Pop $R2
+  ${If} $R2 == "Admin"
+    StrCpy $Elevated 1
+  ${EndIf}
 FunctionEnd
 
 Section "Uninstall"
@@ -291,9 +333,7 @@ Section "Uninstall"
   DeleteRegKey HKCU "${UNINST_KEY}"
   DeleteRegKey HKCU "${REG_KEY}"
 
-  UserInfo::GetAccountType
-  Pop $R2
-  ${If} $R2 == "Admin"
+  ${If} $Elevated == 1
     SetShellVarContext all
     Delete "$SMPROGRAMS\${PRODUCT_NAME}.lnk"
     Delete "$DESKTOP\${PRODUCT_NAME}.lnk"

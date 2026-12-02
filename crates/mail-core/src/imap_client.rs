@@ -1988,11 +1988,13 @@ where
         .await
     }
 
-    async fn move_uids_on_selected(
+    /// 执行移动第一阶段：支持 `MOVE` 时直接完成并返回 `Ok(true)`；否则仅执行 `UID COPY` 并返回
+    /// `Ok(false)`，交由上层在独立可重连阶段完成 `STORE \Deleted` + `UID EXPUNGE`。
+    async fn copy_or_move_uids_on_selected(
         &mut self,
         uid_set: &str,
         dest_folder: &str,
-    ) -> Result<(), SessionOpError> {
+    ) -> Result<bool, SessionOpError> {
         if dest_folder.trim().is_empty() {
             return Err(SessionOpError::Protocol(
                 "目标文件夹路径不能为空".to_string(),
@@ -2004,7 +2006,8 @@ where
                 &format!("移动邮件到 {dest_folder}"),
                 self.session.uid_mv(uid_set, dest_folder),
             )
-            .await
+            .await?;
+            Ok(true)
         } else {
             if !has_targeted_expunge {
                 return Err(SessionOpError::Protocol(
@@ -2017,7 +2020,7 @@ where
                 self.session.uid_copy(uid_set, &quoted_dest),
             )
             .await?;
-            expunge_selected_uid_set(&mut self.session, uid_set).await
+            Ok(false)
         }
     }
 
@@ -2180,6 +2183,36 @@ impl<C: ImapSessionConnector> ManagedImapSession<C> {
         Ok(())
     }
 
+    async fn move_uids(
+        &mut self,
+        src_folder: &str,
+        uid_set: &str,
+        dest_folder: &str,
+        expected_uid_validity: Option<u32>,
+    ) -> Result<(), String> {
+        let params = (src_folder, uid_set, dest_folder, expected_uid_validity);
+        let moved_directly = self
+            .execute_with_reconnect(&params, |state, &(src, set_ref, dest, validity)| {
+                Box::pin(async move {
+                    state.ensure_selected(src, validity).await?;
+                    state.copy_or_move_uids_on_selected(set_ref, dest).await
+                })
+            })
+            .await?;
+        if !moved_directly {
+            // `UID COPY` 已完成，后续 `STORE \Deleted` / `UID EXPUNGE` 断线重连时不得重复 `UID COPY`。
+            let expunge_params = (src_folder, uid_set, expected_uid_validity);
+            self.execute_with_reconnect(&expunge_params, |state, &(src, set_ref, validity)| {
+                Box::pin(async move {
+                    state.ensure_selected(src, validity).await?;
+                    state.delete_uids_on_selected(set_ref).await
+                })
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn move_message(
         &mut self,
         src_folder: &str,
@@ -2191,18 +2224,12 @@ impl<C: ImapSessionConnector> ManagedImapSession<C> {
             return Err("目标文件夹路径不能为空".to_string());
         }
         let uid_str = uid.to_string();
-        let params = (
+        self.move_uids(
             src_folder,
             uid_str.as_str(),
             dest_folder,
             expected_uid_validity,
-        );
-        self.execute_with_reconnect(&params, |state, &(src, uid_s, dest, validity)| {
-            Box::pin(async move {
-                state.ensure_selected(src, validity).await?;
-                state.move_uids_on_selected(uid_s, dest).await
-            })
-        })
+        )
         .await
     }
 
@@ -2222,14 +2249,8 @@ impl<C: ImapSessionConnector> ManagedImapSession<C> {
         }
         for chunk in valid_uids.chunks(200) {
             let set = uid_set(chunk);
-            let params = (src_folder, set.as_str(), dest_folder, expected_uid_validity);
-            self.execute_with_reconnect(&params, |state, &(src, set_ref, dest, validity)| {
-                Box::pin(async move {
-                    state.ensure_selected(src, validity).await?;
-                    state.move_uids_on_selected(set_ref, dest).await
-                })
-            })
-            .await?;
+            self.move_uids(src_folder, set.as_str(), dest_folder, expected_uid_validity)
+                .await?;
         }
         Ok(())
     }
@@ -4823,5 +4844,52 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn managed_session_copy_expunge_reconnect_does_not_duplicate_uid_copy() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let connect_count = Arc::new(AtomicUsize::new(0));
+        let transcript = Arc::new(Mutex::new(Vec::new()));
+        let mut session = super::ManagedImapSession::new(DuplexConnector {
+            connect_count: Arc::clone(&connect_count),
+            drop_after_first_store: true,
+            supports_move: false,
+            inbox_uid_validity: 55,
+            archive_uid_validity: 66,
+            transcript: Arc::clone(&transcript),
+        });
+
+        // 先执行一次 UID STORE（stores_seen = 1），随后的 move_message 在 UID COPY 成功后于 STORE \Deleted 阶段断线（stores_seen = 2）。
+        session
+            .set_flag("INBOX", 1, "\\Seen", true, Some(55))
+            .await
+            .unwrap();
+        session
+            .move_message("INBOX", 2, "Archive", Some(55))
+            .await
+            .unwrap();
+        session.close().await;
+
+        assert_eq!(connect_count.load(Ordering::SeqCst), 2);
+        let log = transcript.lock().unwrap();
+        assert_eq!(log.len(), 2);
+        let copy_count: usize = log
+            .iter()
+            .flatten()
+            .filter(|c| c.starts_with("UID COPY "))
+            .count();
+        assert_eq!(copy_count, 1, "EXPUNGE 阶段断线重连不得重复下发 UID COPY");
+        assert!(
+            !log[1].iter().any(|c| c.starts_with("UID COPY ")),
+            "重连会话只应补发 STORE \\Deleted 与 UID EXPUNGE: {:?}",
+            log[1]
+        );
+        assert!(log[1]
+            .iter()
+            .any(|c| c == "UID STORE 2 +FLAGS.SILENT (\\Deleted)"));
+        assert!(log[1].iter().any(|c| c == "UID EXPUNGE 2"));
     }
 }
