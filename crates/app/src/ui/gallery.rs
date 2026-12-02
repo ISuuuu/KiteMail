@@ -22,14 +22,15 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
-use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::Icon;
 use gpui_kit::component::{h_flex, v_flex, Selectable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    black, div, img, px, AppContext, Context, EventEmitter, ImageFormat, InteractiveElement,
-    IntoElement, MouseButton, ObjectFit, ParentElement, Render, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, StyledImage, WindowControlArea,
+    black, div, img, px, uniform_list, AppContext, Context, EventEmitter, ImageFormat,
+    InteractiveElement, IntoElement, ListSizingBehavior, MouseButton, ObjectFit, ParentElement,
+    Render, SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage,
+    UniformListScrollHandle, WindowControlArea,
 };
 use kitemail_mail_core::cache::CachedAttachment;
 
@@ -208,9 +209,26 @@ pub enum GalleryEvent {
     RequestThumbnail(u32),
 }
 
+/// 预计算的附件列表/网格项视图模型。
+#[derive(Clone, Debug)]
+struct GalleryItemViewModel {
+    attachment_id: u32,
+    message_id: u32,
+    filename: SharedString,
+    sender: SharedString,
+    subject: SharedString,
+    size_text: SharedString,
+    date_display: SharedString,
+    icon: IconName,
+    is_image: bool,
+    downloaded: bool,
+}
+
 /// 附件总览视图状态（独立 Entity，由 HylkiApp 挂载）。
 pub struct GalleryState {
     search_input: gpui_kit::Entity<InputState>,
+    list_scroll_handle: UniformListScrollHandle,
+    grid_scroll_handle: UniformListScrollHandle,
     /// 当前搜索词（客户端过滤 + 供集成者展示）。
     query: String,
     /// 当前账号筛选。
@@ -241,6 +259,11 @@ pub struct GalleryState {
     accounts: Vec<(u32, String)>,
     /// 集成者注入的附件列表。
     items: Vec<CachedAttachment>,
+    /// 预计算筛选/排序后的扁平视图模型（在数据/筛选/排序变化时重建）。
+    cached_items: Vec<GalleryItemViewModel>,
+    /// 网格模式当前分块列数与虚拟行索引（指向 `cached_items`）。
+    cached_grid_cols: usize,
+    cached_grid_rows: Vec<Vec<usize>>,
     demo_mode: bool,
     saving_ids: HashSet<u32>,
     item_errors: HashMap<u32, SharedString>,
@@ -256,6 +279,8 @@ impl GalleryState {
             if matches!(event, InputEvent::Change) {
                 let query = input.read(cx).value().to_string();
                 this.query = query.clone();
+                this.rebuild_view_model();
+                this.request_visible_thumbnails(cx);
                 cx.emit(GalleryEvent::QueryChanged(query));
                 cx.notify();
             }
@@ -263,6 +288,8 @@ impl GalleryState {
         .detach();
         Self {
             search_input,
+            list_scroll_handle: UniformListScrollHandle::new(),
+            grid_scroll_handle: UniformListScrollHandle::new(),
             query: String::new(),
             account_filter: None,
             type_filter: GalleryTypeFilter::All,
@@ -279,6 +306,9 @@ impl GalleryState {
             requested_thumbnails: HashSet::new(),
             accounts: Vec::new(),
             items: Vec::new(),
+            cached_items: Vec::new(),
+            cached_grid_cols: 4,
+            cached_grid_rows: Vec::new(),
             demo_mode: false,
             saving_ids: HashSet::new(),
             item_errors: HashMap::new(),
@@ -304,15 +334,13 @@ impl GalleryState {
     }
 
     pub fn dismiss_overlay(&mut self) -> bool {
-        if self.preview.take().is_some() || std::mem::take(&mut self.folders_popover_open) {
-            return true;
-        }
-        false
+        self.preview.take().is_some() || std::mem::take(&mut self.folders_popover_open)
     }
 
     /// 注入附件数据（集成者在收到缓存查询结果后调用）。
     pub fn set_items(&mut self, items: Vec<CachedAttachment>) {
         self.items = items;
+        self.rebuild_view_model();
     }
 
     /// 标记指定附件已完成按需下载，并更新展示大小。
@@ -323,6 +351,7 @@ impl GalleryState {
                 item.size_bytes = size_bytes;
             }
         }
+        self.rebuild_view_model();
     }
 
     /// 注入账号列表（`(account_id, 显示名)`，供筛选下拉展示）。
@@ -422,12 +451,10 @@ impl GalleryState {
             return;
         }
         let ids: Vec<u32> = self
-            .visible_items()
-            .into_iter()
-            .filter(|item| {
-                item.downloaded && item.mime_type.to_ascii_lowercase().starts_with("image/")
-            })
-            .map(|item| item.id)
+            .cached_items
+            .iter()
+            .filter(|item| item.downloaded && item.is_image)
+            .map(|item| item.attachment_id)
             .filter(|id| {
                 !self.thumbnails.contains_key(id) && !self.requested_thumbnails.contains(id)
             })
@@ -453,59 +480,377 @@ impl GalleryState {
             self.sort_column = Some(column);
             self.sort_asc = true;
         }
+        self.rebuild_view_model();
     }
 
-    /// 客户端过滤 + F-6 表头排序：搜索词匹配文件名 / 发件人 / 主题，
-    /// 命中账号筛选与 WP-10 7 种文件类型筛选；按所选列升 / 降序（默认服务端日期倒序）。
-    fn visible_items(&self) -> Vec<&CachedAttachment> {
-        let query = self.query.trim().to_lowercase();
-        let mut items: Vec<&CachedAttachment> = self
-            .items
-            .iter()
-            .filter(|item| {
-                self.account_filter.is_none_or(|id| item.account_id == id)
-                    && self.type_filter.matches(&item.mime_type, &item.filename)
-                    && (query.is_empty()
-                        || item.filename.to_lowercase().contains(&query)
-                        || item.sender.to_lowercase().contains(&query)
-                        || item.subject.to_lowercase().contains(&query))
-            })
-            .collect();
-        match self.sort_column {
-            Some(GallerySortColumn::Filename) => {
-                items.sort_by(|a, b| {
-                    let ord = a.filename.to_lowercase().cmp(&b.filename.to_lowercase());
-                    if self.sort_asc {
-                        ord
-                    } else {
-                        ord.reverse()
-                    }
-                });
-            }
-            Some(GallerySortColumn::Size) => {
-                items.sort_by(|a, b| {
-                    let ord = a.size_bytes.cmp(&b.size_bytes);
-                    if self.sort_asc {
-                        ord
-                    } else {
-                        ord.reverse()
-                    }
-                });
-            }
-            Some(GallerySortColumn::Date) => {
-                items.sort_by(|a, b| {
-                    let ord = a.date_ts.cmp(&b.date_ts).then_with(|| a.id.cmp(&b.id));
-                    if self.sort_asc {
-                        ord
-                    } else {
-                        ord.reverse()
-                    }
-                });
-            }
-            None => {}
-        }
-        items
+    /// 预计算筛选/排序后的扁平视图模型及网格行分块。
+    fn rebuild_view_model(&mut self) {
+        self.cached_items = build_gallery_view_models(
+            &self.items,
+            self.account_filter,
+            self.type_filter,
+            self.include_archive,
+            self.include_other,
+            &self.query,
+            self.sort_column,
+            self.sort_asc,
+        );
+        self.rebuild_grid_rows(self.cached_grid_cols.max(1));
     }
+
+    fn rebuild_grid_rows(&mut self, cols: usize) {
+        let cols = cols.max(1);
+        self.cached_grid_cols = cols;
+        self.cached_grid_rows = chunk_indices(self.cached_items.len(), cols);
+    }
+}
+
+/// 依据 `folder_role` 与 `folder_path` 判断附件是否命中当前文件夹范围。
+///
+/// 收件箱始终包含；归档文件夹由 `include_archive` 控制；其余文件夹（已发送、草稿、垃圾箱、自定义等）由 `include_other` 控制。
+fn attachment_matches_folder_scope(
+    folder_role: Option<&str>,
+    folder_path: &str,
+    include_archive: bool,
+    include_other: bool,
+) -> bool {
+    if let Some(role) = folder_role.map(str::trim).filter(|s| !s.is_empty()) {
+        if role.eq_ignore_ascii_case("inbox") {
+            return true;
+        }
+        if role.eq_ignore_ascii_case("archive") {
+            return include_archive;
+        }
+        return include_other;
+    }
+    let path = folder_path.trim();
+    if path.eq_ignore_ascii_case("INBOX") {
+        return true;
+    }
+    let lower = path.to_ascii_lowercase();
+    if lower == "archive" || lower.ends_with("/archive") || path.contains("归档") {
+        return include_archive;
+    }
+    include_other
+}
+
+fn compute_grid_columns(avail_width: f32, thumb_size: f32) -> usize {
+    let card_w = thumb_size.max(1.0);
+    let gap = 8.0;
+    let horizontal_padding = 16.0;
+    let usable = (avail_width - horizontal_padding).max(card_w);
+    ((usable + gap) / (card_w + gap)).floor().max(1.0) as usize
+}
+
+fn chunk_indices(len: usize, cols: usize) -> Vec<Vec<usize>> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let cols = cols.max(1);
+    (0..len)
+        .collect::<Vec<usize>>()
+        .chunks(cols)
+        .map(|chunk| chunk.to_vec())
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_gallery_view_models(
+    items: &[CachedAttachment],
+    account_filter: Option<u32>,
+    type_filter: GalleryTypeFilter,
+    include_archive: bool,
+    include_other: bool,
+    query: &str,
+    sort_column: Option<GallerySortColumn>,
+    sort_asc: bool,
+) -> Vec<GalleryItemViewModel> {
+    let query = query.trim().to_lowercase();
+    let mut filtered: Vec<&CachedAttachment> = items
+        .iter()
+        .filter(|item| {
+            account_filter.is_none_or(|id| item.account_id == id)
+                && attachment_matches_folder_scope(
+                    item.folder_role.as_deref(),
+                    &item.folder_path,
+                    include_archive,
+                    include_other,
+                )
+                && type_filter.matches(&item.mime_type, &item.filename)
+                && (query.is_empty()
+                    || item.filename.to_lowercase().contains(&query)
+                    || item.sender.to_lowercase().contains(&query)
+                    || item.subject.to_lowercase().contains(&query))
+        })
+        .collect();
+    match sort_column {
+        Some(GallerySortColumn::Filename) => {
+            filtered.sort_by(|a, b| {
+                let ord = a.filename.to_lowercase().cmp(&b.filename.to_lowercase());
+                if sort_asc {
+                    ord
+                } else {
+                    ord.reverse()
+                }
+            });
+        }
+        Some(GallerySortColumn::Size) => {
+            filtered.sort_by(|a, b| {
+                let ord = a.size_bytes.cmp(&b.size_bytes);
+                if sort_asc {
+                    ord
+                } else {
+                    ord.reverse()
+                }
+            });
+        }
+        Some(GallerySortColumn::Date) => {
+            filtered.sort_by(|a, b| {
+                let ord = a.date_ts.cmp(&b.date_ts).then_with(|| a.id.cmp(&b.id));
+                if sort_asc {
+                    ord
+                } else {
+                    ord.reverse()
+                }
+            });
+        }
+        None => {}
+    }
+    filtered
+        .into_iter()
+        .map(|item| {
+            let size_text = if item.downloaded {
+                format_size(item.size_bytes)
+            } else {
+                format!("约 {} · 未下载", format_size(item.size_bytes))
+            };
+            GalleryItemViewModel {
+                attachment_id: item.id,
+                message_id: item.message_id,
+                filename: SharedString::from(item.filename.clone()),
+                sender: SharedString::from(item.sender.clone()),
+                subject: SharedString::from(item.subject.clone()),
+                size_text: SharedString::from(size_text),
+                date_display: SharedString::from(item.date_display.clone()),
+                icon: icon_for_mime(&item.mime_type),
+                is_image: item.mime_type.to_ascii_lowercase().starts_with("image/"),
+                downloaded: item.downloaded,
+            }
+        })
+        .collect()
+}
+
+fn gallery_list_row(
+    item: &GalleryItemViewModel,
+    p: &crate::theme::HylkiPalette,
+    cx: &mut Context<GalleryState>,
+) -> Stateful<gpui_kit::Div> {
+    let (text, muted_fg, accent_soft) = (p.text, p.text_muted, p.accent_soft());
+    let attachment_id = item.attachment_id;
+    let message_id = item.message_id;
+    h_flex()
+        .id(("gallery-row", attachment_id))
+        .h(px(ROW_HEIGHT))
+        .mx_2()
+        .px_3()
+        .gap_2()
+        .items_center()
+        .rounded(px(8.0))
+        .cursor_pointer()
+        .hover(move |s| s.bg(accent_soft))
+        .on_click(cx.listener(move |_, _, _, cx| {
+            cx.emit(GalleryEvent::LocateMessage(message_id));
+            cx.notify();
+        }))
+        // 文件图标。
+        .child(
+            Icon::new(item.icon)
+                .with_size(px(18.0))
+                .text_color(muted_fg),
+        )
+        // 文件名（弹性列）。
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_sm()
+                .text_color(text)
+                .truncate()
+                .child(item.filename.clone()),
+        )
+        // 发件人。
+        .child(
+            div()
+                .w(px(COL_SENDER_W))
+                .flex_shrink_0()
+                .text_xs()
+                .text_color(muted_fg)
+                .truncate()
+                .child(item.sender.clone()),
+        )
+        // 所属邮件主题。
+        .child(
+            div()
+                .w(px(COL_SUBJECT_W))
+                .flex_shrink_0()
+                .text_xs()
+                .text_color(muted_fg)
+                .truncate()
+                .child(item.subject.clone()),
+        )
+        // 大小。
+        .child(
+            div()
+                .w(px(COL_SIZE_W))
+                .flex_shrink_0()
+                .text_xs()
+                .text_color(muted_fg)
+                .child(item.size_text.clone()),
+        )
+        // 日期。
+        .child(
+            div()
+                .w(px(COL_DATE_W))
+                .flex_shrink_0()
+                .text_xs()
+                .text_color(muted_fg)
+                .truncate()
+                .child(item.date_display.clone()),
+        )
+        // 操作按钮。
+        .child(
+            h_flex()
+                .w(px(COL_ACTIONS_W))
+                .flex_shrink_0()
+                .justify_end()
+                .gap_1()
+                .child(
+                    Button::new(("gallery-save", attachment_id))
+                        .ghost()
+                        .compact()
+                        .label("保存")
+                        .icon(IconName::Download)
+                        .tooltip(if item.downloaded {
+                            "保存附件"
+                        } else {
+                            "下载并保存附件"
+                        })
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(GalleryEvent::SaveAttachment(attachment_id));
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new(("gallery-locate", attachment_id))
+                        .ghost()
+                        .compact()
+                        .label("定位到原邮件")
+                        .icon(IconName::ExternalLink)
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(GalleryEvent::LocateMessage(message_id));
+                            cx.notify();
+                        })),
+                ),
+        )
+}
+
+fn gallery_grid_row(
+    row_ix: usize,
+    item_indices: &[usize],
+    state: &GalleryState,
+    p: &crate::theme::HylkiPalette,
+    cx: &mut Context<GalleryState>,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let (surface, border, text, muted_fg, accent_soft) =
+        (p.surface, p.border, p.text, p.text_muted, p.accent_soft());
+    let card_w = state.thumb_size;
+    let card_h = (state.thumb_size * 0.82).max(96.0);
+    let thumb_h = (card_h - 46.0).max(44.0);
+    h_flex()
+        .id(("gallery-grid-row", row_ix))
+        .gap_2()
+        .pb_2()
+        .items_start()
+        .children(item_indices.iter().filter_map(|&item_ix| {
+            let item = state.cached_items.get(item_ix)?;
+            let attachment_id = item.attachment_id;
+            let message_id = item.message_id;
+            let is_image = item.is_image;
+            let preview_filename = item.filename.to_string();
+            let thumb = state.thumbnails.get(&attachment_id).cloned();
+            Some(
+                h_flex()
+                    .id(("gallery-card", attachment_id))
+                    .flex_col()
+                    .w(px(card_w))
+                    .h(px(card_h))
+                    .p_2()
+                    .gap_1()
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_color(border)
+                    .bg(surface)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(accent_soft))
+                    .items_center()
+                    .justify_between()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if is_image {
+                            // F-6：先进入加载中，字节回传后显示大图或失败重试。
+                            this.preview = Some(GalleryPreview {
+                                attachment_id,
+                                filename: preview_filename.clone(),
+                                status: GalleryPreviewStatus::Loading,
+                            });
+                            cx.emit(GalleryEvent::PreviewImage(attachment_id));
+                        } else {
+                            cx.emit(GalleryEvent::LocateMessage(message_id));
+                        }
+                        cx.notify();
+                    }))
+                    .child(if let Some(img_arc) = thumb {
+                        div()
+                            .w_full()
+                            .h(px(thumb_h))
+                            .rounded(px(6.0))
+                            .overflow_hidden()
+                            .child(img(img_arc).size_full().object_fit(ObjectFit::Cover))
+                            .into_any_element()
+                    } else {
+                        h_flex()
+                            .w_full()
+                            .h(px(thumb_h))
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                Icon::new(item.icon)
+                                    .with_size(px((thumb_h * 0.55).clamp(24.0, 44.0)))
+                                    .text_color(muted_fg),
+                            )
+                            .into_any_element()
+                    })
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .items_center()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .text_xs()
+                                    .text_color(text)
+                                    .text_center()
+                                    .truncate()
+                                    .child(item.filename.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted_fg)
+                                    .child(item.size_text.clone()),
+                            ),
+                    ),
+            )
+        }))
 }
 
 /// F-6 MIME 类型 → gpui 可渲染的图片格式（仅常见位图；SVG 不支持预览）。
@@ -557,21 +902,39 @@ pub fn format_size(bytes: usize) -> String {
 impl Render for GalleryState {
     fn render(
         &mut self,
-        _window: &mut gpui_kit::Window,
+        window: &mut gpui_kit::Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         // 避坑清单第 4 条：render 开头先把语义色 Copy 成局部变量。
         let p = crate::theme::current(cx);
-        let (canvas, surface, border, text, muted_fg, accent_soft) = (
-            p.canvas,
-            p.surface,
-            p.border,
-            p.text,
-            p.text_muted,
-            p.accent_soft(),
-        );
+        let (canvas, surface, border, text, muted_fg) =
+            (p.canvas, p.surface, p.border, p.text, p.text_muted);
 
-        let visible = self.visible_items();
+        if self.view_grid {
+            let measured_w = f32::from(
+                self.grid_scroll_handle
+                    .0
+                    .borrow()
+                    .base_handle
+                    .bounds()
+                    .size
+                    .width,
+            );
+            let avail_w = if measured_w > 1.0 {
+                measured_w
+            } else {
+                (f32::from(window.viewport_size().width) - 240.0).max(320.0)
+            };
+            let cols = compute_grid_columns(avail_w, self.thumb_size);
+            if cols != self.cached_grid_cols
+                || (!self.cached_items.is_empty() && self.cached_grid_rows.is_empty())
+            {
+                self.rebuild_grid_rows(cols);
+            }
+        }
+
+        let visible_len = self.cached_items.len();
+        let grid_row_len = self.cached_grid_rows.len();
         let total = self.items.len();
         let account_filter = self.account_filter;
         let accounts = self.accounts.clone();
@@ -603,6 +966,8 @@ impl Render for GalleryState {
                             .on_click(move |_, _, cx| {
                                 entity_none.update(cx, |this, cx| {
                                     this.account_filter = None;
+                                    this.rebuild_view_model();
+                                    this.request_visible_thumbnails(cx);
                                     cx.emit(GalleryEvent::AccountFilterChanged(None));
                                     cx.notify();
                                 });
@@ -618,6 +983,8 @@ impl Render for GalleryState {
                                 .on_click(move |_, _, cx| {
                                     entity_acc.update(cx, |this, cx| {
                                         this.account_filter = Some(acc_id);
+                                        this.rebuild_view_model();
+                                        this.request_visible_thumbnails(cx);
                                         cx.emit(GalleryEvent::AccountFilterChanged(Some(acc_id)));
                                         cx.notify();
                                     });
@@ -697,130 +1064,6 @@ impl Render for GalleryState {
                         cx.notify();
                     });
                 })
-        };
-
-        let rows: Vec<Stateful<gpui_kit::Div>> = if self.view_grid {
-            Vec::new()
-        } else {
-            visible
-                .iter()
-                .map(|item| {
-                    let icon = icon_for_mime(&item.mime_type);
-                    let filename = item.filename.clone();
-                    let downloaded = item.downloaded;
-                    let size_text = if downloaded {
-                        format_size(item.size_bytes)
-                    } else {
-                        format!("约 {} · 未下载", format_size(item.size_bytes))
-                    };
-                    let sender = item.sender.clone();
-                    let subject = item.subject.clone();
-                    let date = item.date_display.clone();
-                    let attachment_id = item.id;
-                    let message_id = item.message_id;
-
-                    h_flex()
-                        .id(("gallery-row", attachment_id))
-                        .h(px(ROW_HEIGHT))
-                        .mx_2()
-                        .px_3()
-                        .gap_2()
-                        .items_center()
-                        .rounded(px(8.0))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(accent_soft))
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            cx.emit(GalleryEvent::LocateMessage(message_id));
-                            cx.notify();
-                        }))
-                        // 文件图标。
-                        .child(Icon::new(icon).with_size(px(18.0)).text_color(muted_fg))
-                        // 文件名（弹性列）。
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_sm()
-                                .text_color(text)
-                                .truncate()
-                                .child(SharedString::from(filename)),
-                        )
-                        // 发件人。
-                        .child(
-                            div()
-                                .w(px(COL_SENDER_W))
-                                .flex_shrink_0()
-                                .text_xs()
-                                .text_color(muted_fg)
-                                .truncate()
-                                .child(SharedString::from(sender)),
-                        )
-                        // 所属邮件主题。
-                        .child(
-                            div()
-                                .w(px(COL_SUBJECT_W))
-                                .flex_shrink_0()
-                                .text_xs()
-                                .text_color(muted_fg)
-                                .truncate()
-                                .child(SharedString::from(subject)),
-                        )
-                        // 大小。
-                        .child(
-                            div()
-                                .w(px(COL_SIZE_W))
-                                .flex_shrink_0()
-                                .text_xs()
-                                .text_color(muted_fg)
-                                .child(SharedString::from(size_text)),
-                        )
-                        // 日期。
-                        .child(
-                            div()
-                                .w(px(COL_DATE_W))
-                                .flex_shrink_0()
-                                .text_xs()
-                                .text_color(muted_fg)
-                                .truncate()
-                                .child(SharedString::from(date)),
-                        )
-                        // 操作按钮。
-                        .child(
-                            h_flex()
-                                .w(px(COL_ACTIONS_W))
-                                .flex_shrink_0()
-                                .justify_end()
-                                .gap_1()
-                                .child(
-                                    Button::new(("gallery-save", attachment_id))
-                                        .ghost()
-                                        .compact()
-                                        .label("保存")
-                                        .icon(IconName::Download)
-                                        .tooltip(if downloaded {
-                                            "保存附件"
-                                        } else {
-                                            "下载并保存附件"
-                                        })
-                                        .on_click(cx.listener(move |_, _, _, cx| {
-                                            cx.emit(GalleryEvent::SaveAttachment(attachment_id));
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Button::new(("gallery-locate", attachment_id))
-                                        .ghost()
-                                        .compact()
-                                        .label("定位到原邮件")
-                                        .icon(IconName::ExternalLink)
-                                        .on_click(cx.listener(move |_, _, _, cx| {
-                                            cx.emit(GalleryEvent::LocateMessage(message_id));
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
-                })
-                .collect()
         };
 
         // F-6：图片预览浮层（遮罩 + 居中卡片）。
@@ -1050,8 +1293,7 @@ impl Render for GalleryState {
                                     .text_xs()
                                     .text_color(muted_fg)
                                     .child(SharedString::from(format!(
-                                        "共 {total} 个附件，当前显示 {} 个",
-                                        visible.len()
+                                        "共 {total} 个附件，当前显示 {visible_len} 个"
                                     ))),
                             ),
                     ),
@@ -1079,19 +1321,17 @@ impl Render for GalleryState {
                         .child(div().w(px(COL_ACTIONS_W)).flex_shrink_0().child("操作")),
                 )
             })
-            // 附件行 / 卡片网格（可滚动）。列表行点击即「定位到原邮件」；
+            // 附件行 / 卡片网格（virtualized `uniform_list`）。列表行点击即「定位到原邮件」；
             // 网格卡片：图片附件点击预览，其余定位到原邮件。
             .child(
-                v_flex()
-                    .id("gallery-list")
+                div()
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scrollbar()
-                    .py_1()
-                    .when(visible.is_empty(), |el| {
+                    .when(visible_len == 0, |el| {
                         el.child(
                             v_flex()
-                                .flex_1()
+                                .size_full()
                                 .items_center()
                                 .justify_center()
                                 .gap_2()
@@ -1107,115 +1347,61 @@ impl Render for GalleryState {
                                 })),
                         )
                     })
-                    .when(self.view_grid, |el| {
-                        // F-6 + WP-10 网格视图：真实图片缩略图 + 尺寸滑块动态宽高。
-                        let card_w = self.thumb_size;
-                        let card_h = (self.thumb_size * 0.82).max(96.0);
-                        let thumb_h = (card_h - 46.0).max(44.0);
-                        let cards: Vec<gpui_kit::Stateful<gpui_kit::Div>> = visible
-                            .iter()
-                            .map(|item| {
-                                let icon = icon_for_mime(&item.mime_type);
-                                let is_image = item.mime_type.to_lowercase().starts_with("image/");
-                                let filename = item.filename.clone();
-                                let preview_filename = filename.clone();
-                                let size_text = if item.downloaded {
-                                    format_size(item.size_bytes)
-                                } else {
-                                    format!("约 {} · 未下载", format_size(item.size_bytes))
-                                };
-                                let attachment_id = item.id;
-                                let message_id = item.message_id;
-                                let thumb = self.thumbnails.get(&attachment_id).cloned();
-                                h_flex()
-                                    .id(("gallery-card", attachment_id))
-                                    .flex_col()
-                                    .w(px(card_w))
-                                    .h(px(card_h))
-                                    .p_2()
-                                    .gap_1()
-                                    .rounded(px(10.0))
-                                    .border_1()
-                                    .border_color(border)
-                                    .bg(surface)
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(accent_soft))
-                                    .items_center()
-                                    .justify_between()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if is_image {
-                                            // F-6：先进入加载中，字节回传后显示大图或失败重试。
-                                            this.preview = Some(GalleryPreview {
-                                                attachment_id,
-                                                filename: preview_filename.clone(),
-                                                status: GalleryPreviewStatus::Loading,
-                                            });
-                                            cx.emit(GalleryEvent::PreviewImage(attachment_id));
-                                        } else {
-                                            cx.emit(GalleryEvent::LocateMessage(message_id));
-                                        }
-                                        cx.notify();
-                                    }))
-                                    .child(if let Some(img_arc) = thumb {
-                                        div()
-                                            .w_full()
-                                            .h(px(thumb_h))
-                                            .rounded(px(6.0))
-                                            .overflow_hidden()
-                                            .child(
-                                                img(img_arc)
-                                                    .size_full()
-                                                    .object_fit(ObjectFit::Cover),
-                                            )
-                                            .into_any_element()
-                                    } else {
-                                        h_flex()
-                                            .w_full()
-                                            .h(px(thumb_h))
-                                            .items_center()
-                                            .justify_center()
-                                            .child(
-                                                Icon::new(icon)
-                                                    .with_size(px(
-                                                        (thumb_h * 0.55).clamp(24.0, 44.0)
-                                                    ))
-                                                    .text_color(muted_fg),
-                                            )
-                                            .into_any_element()
-                                    })
-                                    .child(
-                                        v_flex()
-                                            .w_full()
-                                            .items_center()
-                                            .child(
-                                                div()
-                                                    .w_full()
-                                                    .text_xs()
-                                                    .text_color(text)
-                                                    .text_center()
-                                                    .truncate()
-                                                    .child(SharedString::from(filename)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(muted_fg)
-                                                    .child(SharedString::from(size_text)),
-                                            ),
-                                    )
-                            })
-                            .collect();
+                    .when(visible_len > 0 && self.view_grid, |el| {
                         el.child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .p_2()
-                                .gap_2()
-                                .content_start()
-                                .children(cards),
+                            uniform_list(
+                                "gallery-grid-uniform",
+                                grid_row_len,
+                                cx.processor(
+                                    move |this, range: std::ops::Range<usize>, _window, cx| {
+                                        let p = crate::theme::current(cx);
+                                        range
+                                            .filter_map(|row_ix| {
+                                                let item_indices =
+                                                    this.cached_grid_rows.get(row_ix)?;
+                                                Some(gallery_grid_row(
+                                                    row_ix,
+                                                    item_indices,
+                                                    this,
+                                                    &p,
+                                                    cx,
+                                                ))
+                                            })
+                                            .collect()
+                                    },
+                                ),
+                            )
+                            .size_full()
+                            .p_2()
+                            .with_sizing_behavior(ListSizingBehavior::Auto)
+                            .track_scroll(&self.grid_scroll_handle),
                         )
+                        .child(Scrollbar::vertical(&self.grid_scroll_handle))
                     })
-                    .when(!self.view_grid, |el| el.children(rows)),
+                    .when(visible_len > 0 && !self.view_grid, |el| {
+                        el.child(
+                            uniform_list(
+                                "gallery-list-uniform",
+                                visible_len,
+                                cx.processor(
+                                    move |this, range: std::ops::Range<usize>, _window, cx| {
+                                        let p = crate::theme::current(cx);
+                                        range
+                                            .filter_map(|ix| {
+                                                let item = this.cached_items.get(ix)?;
+                                                Some(gallery_list_row(item, &p, cx))
+                                            })
+                                            .collect()
+                                    },
+                                ),
+                            )
+                            .size_full()
+                            .py_1()
+                            .with_sizing_behavior(ListSizingBehavior::Auto)
+                            .track_scroll(&self.list_scroll_handle),
+                        )
+                        .child(Scrollbar::vertical(&self.list_scroll_handle))
+                    }),
             )
             // WP-10：底部 ActionBar（对齐原版 `src/ui/attachments_gallery.rs:329-485`）：
             // 视图切换 + 账号筛选 + 文件夹范围 Popover + 7 种文件类型筛选 + 缩略图尺寸滑块 + 数量统计。
@@ -1259,12 +1445,11 @@ impl Render for GalleryState {
                             .outline()
                             .compact()
                             .icon(IconName::Folder)
-                            .label(if self.include_archive && self.include_other {
-                                "全部文件夹"
-                            } else if self.include_archive {
-                                "收件箱 + 归档"
-                            } else {
-                                "仅收件箱"
+                            .label(match (self.include_archive, self.include_other) {
+                                (true, true) => "全部文件夹",
+                                (true, false) => "收件箱 + 归档",
+                                (false, true) => "收件箱 + 其他",
+                                (false, false) => "仅收件箱",
                             })
                             .selected(self.folders_popover_open)
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1291,6 +1476,8 @@ impl Render for GalleryState {
                                             .on_click(move |_, _, cx| {
                                                 entity_item.update(cx, |this, cx| {
                                                     this.type_filter = kind;
+                                                    this.rebuild_view_model();
+                                                    this.request_visible_thumbnails(cx);
                                                     cx.notify();
                                                 });
                                             }),
@@ -1317,6 +1504,7 @@ impl Render for GalleryState {
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.thumb_size = (this.thumb_size - THUMB_SIZE_STEP)
                                                 .clamp(THUMB_SIZE_MIN, THUMB_SIZE_MAX);
+                                            this.cached_grid_cols = 0;
                                             cx.notify();
                                         })),
                                 )
@@ -1338,6 +1526,7 @@ impl Render for GalleryState {
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.thumb_size = (this.thumb_size + THUMB_SIZE_STEP)
                                                 .clamp(THUMB_SIZE_MIN, THUMB_SIZE_MAX);
+                                            this.cached_grid_cols = 0;
                                             cx.notify();
                                         })),
                                 )
@@ -1353,8 +1542,7 @@ impl Render for GalleryState {
                             .text_color(muted_fg)
                             .child(SharedString::from(format!(
                                 "显示 {} / 共 {} 个附件",
-                                visible.len(),
-                                total
+                                visible_len, total
                             ))),
                     ),
             )
@@ -1408,6 +1596,8 @@ impl Render for GalleryState {
                                 })
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.include_archive = !this.include_archive;
+                                    this.rebuild_view_model();
+                                    this.request_visible_thumbnails(cx);
                                     cx.notify();
                                 })),
                         )
@@ -1424,6 +1614,8 @@ impl Render for GalleryState {
                                 })
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.include_other = !this.include_other;
+                                    this.rebuild_view_model();
+                                    this.request_visible_thumbnails(cx);
                                     cx.notify();
                                 })),
                         ),
@@ -1486,5 +1678,132 @@ mod tests {
         assert!(GalleryTypeFilter::AudioVideo.matches("video/mp4", "clip.mp4"));
         assert!(GalleryTypeFilter::Other.matches("application/octet-stream", "data.bin"));
         assert!(!GalleryTypeFilter::Images.matches("application/pdf", "doc.pdf"));
+    }
+
+    fn sample_attachment(
+        id: u32,
+        folder_role: Option<&str>,
+        folder_path: &str,
+        filename: &str,
+        size_bytes: usize,
+    ) -> CachedAttachment {
+        CachedAttachment {
+            id,
+            message_id: id * 10,
+            account_id: 1,
+            folder_path: folder_path.to_string(),
+            folder_role: folder_role.map(str::to_string),
+            filename: filename.to_string(),
+            mime_type: "application/pdf".to_string(),
+            size_bytes,
+            downloaded: true,
+            sender: "alice@example.com".to_string(),
+            subject: "Subject".to_string(),
+            date_ts: id as i64,
+            date_display: "2026-12-01".to_string(),
+        }
+    }
+
+    #[test]
+    fn folder_scope_filters_inbox_archive_and_other_roles() {
+        // 收件箱始终保留（含仅收件箱模式）。
+        assert!(attachment_matches_folder_scope(
+            Some("inbox"),
+            "INBOX",
+            false,
+            false
+        ));
+        assert!(attachment_matches_folder_scope(None, "INBOX", false, false));
+
+        // 归档由 include_archive 控制。
+        assert!(attachment_matches_folder_scope(
+            Some("archive"),
+            "Archive",
+            true,
+            false
+        ));
+        assert!(!attachment_matches_folder_scope(
+            Some("archive"),
+            "Archive",
+            false,
+            true
+        ));
+        assert!(!attachment_matches_folder_scope(
+            None,
+            "已归档",
+            false,
+            true
+        ));
+
+        // 已发送 / 自定义文件夹等由 include_other 控制。
+        assert!(attachment_matches_folder_scope(
+            Some("sent"),
+            "Sent",
+            false,
+            true
+        ));
+        assert!(!attachment_matches_folder_scope(
+            Some("sent"),
+            "Sent",
+            true,
+            false
+        ));
+        assert!(!attachment_matches_folder_scope(
+            None,
+            "Work/Projects",
+            true,
+            false
+        ));
+        assert!(attachment_matches_folder_scope(
+            None,
+            "Work/Projects",
+            false,
+            true
+        ));
+    }
+
+    #[test]
+    fn build_gallery_view_models_applies_scope_and_sorting() {
+        let items = vec![
+            sample_attachment(1, Some("inbox"), "INBOX", "b.pdf", 200),
+            sample_attachment(2, Some("archive"), "Archive", "a.pdf", 100),
+            sample_attachment(3, None, "Work/Projects", "c.pdf", 300),
+        ];
+
+        // 仅收件箱：只留 inbox。
+        let inbox_only = build_gallery_view_models(
+            &items,
+            None,
+            GalleryTypeFilter::All,
+            false,
+            false,
+            "",
+            None,
+            true,
+        );
+        assert_eq!(inbox_only.len(), 1);
+        assert_eq!(inbox_only[0].attachment_id, 1);
+
+        // 收件箱 + 归档：按文件名升序排列。
+        let inbox_archive = build_gallery_view_models(
+            &items,
+            None,
+            GalleryTypeFilter::All,
+            true,
+            false,
+            "",
+            Some(GallerySortColumn::Filename),
+            true,
+        );
+        let ids: Vec<u32> = inbox_archive.iter().map(|i| i.attachment_id).collect();
+        assert_eq!(ids, vec![2, 1]);
+    }
+
+    #[test]
+    fn grid_chunking_groups_items_by_column_count() {
+        assert_eq!(compute_grid_columns(500.0, 140.0), 3);
+        assert_eq!(compute_grid_columns(100.0, 140.0), 1);
+        assert!(chunk_indices(0, 3).is_empty());
+        assert_eq!(chunk_indices(5, 2), vec![vec![0, 1], vec![2, 3], vec![4]]);
     }
 }

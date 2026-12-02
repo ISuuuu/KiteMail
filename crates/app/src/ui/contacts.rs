@@ -16,13 +16,15 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
-use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::Icon;
 use gpui_kit::component::{h_flex, v_flex, Disableable, Selectable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    black, div, px, AppContext, Context, Div, EventEmitter, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Render, SharedString, Stateful, StatefulInteractiveElement, Styled,
+    black, div, px, uniform_list, AppContext, Context, Div, EventEmitter, FocusHandle,
+    InteractiveElement, IntoElement, KeyDownEvent, ListSizingBehavior, MouseButton, ParentElement,
+    Render, ScrollStrategy, SharedString, Stateful, StatefulInteractiveElement, Styled,
+    UniformListScrollHandle,
 };
 use kitemail_mail_core::cache::KnownContact;
 
@@ -95,8 +97,20 @@ struct ContactsFeedback {
     message: SharedString,
 }
 
+/// 预计算的联系人列表虚拟行视图模型，避免滚动/重绘热路径重复构造字符串。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ContactRowViewModel {
+    contact_ix: usize,
+    name: SharedString,
+    email: SharedString,
+    custom: bool,
+    badge_text: SharedString,
+}
+
 /// 联系人视图状态（独立 Entity，由 HylkiApp 挂载）。
 pub struct ContactsState {
+    focus_handle: FocusHandle,
+    scroll_handle: UniformListScrollHandle,
     search_input: gpui_kit::Entity<InputState>,
     /// 当前搜索词。
     query: String,
@@ -108,6 +122,8 @@ pub struct ContactsState {
     cached_groups: Vec<String>,
     /// 缓存当前搜索/分组过滤后的联系人下标列表（指向 `contacts`）。
     cached_visible: Vec<usize>,
+    /// 预计算的虚拟列表行视图模型（与 `cached_visible` 同步重建）。
+    cached_rows: Vec<ContactRowViewModel>,
     /// 当前选中的联系人下标（指向过滤后的列表）。
     selected: usize,
     /// F-5 演示模式（CRUD 与导入按钮禁用）。
@@ -131,7 +147,7 @@ impl ContactsState {
                 let query = input.read(cx).value().to_string();
                 this.query = query.clone();
                 this.rebuild_visible_cache();
-                this.selected = 0;
+                this.select_index(0);
                 this.confirm_delete = None;
                 cx.emit(ContactsEvent::QueryChanged(query));
                 cx.notify();
@@ -139,12 +155,15 @@ impl ContactsState {
         })
         .detach();
         Self {
+            focus_handle: cx.focus_handle(),
+            scroll_handle: UniformListScrollHandle::new(),
             search_input,
             query: String::new(),
             selected_group: None,
             contacts: Vec::new(),
             cached_groups: Vec::new(),
             cached_visible: Vec::new(),
+            cached_rows: Vec::new(),
             selected: 0,
             demo_mode: false,
             editor: None,
@@ -164,8 +183,9 @@ impl ContactsState {
             }
         }
         self.rebuild_visible_cache();
-        self.selected =
+        let next =
             resolve_selected_index(&self.contacts, &self.cached_visible, prev_identity.as_ref());
+        self.select_index(next);
     }
 
     /// 注入演示模式标记（CRUD / 导入按钮禁用，与全局 demo 惯例一致）。
@@ -181,10 +201,7 @@ impl ContactsState {
     }
 
     pub fn dismiss_overlay(&mut self) -> bool {
-        if self.editor.take().is_some() || self.confirm_delete.take().is_some() {
-            return true;
-        }
-        false
+        self.editor.take().is_some() || self.confirm_delete.take().is_some()
     }
 
     fn init_editor(
@@ -363,6 +380,31 @@ impl ContactsState {
     fn rebuild_visible_cache(&mut self) {
         self.cached_visible =
             compute_visible_indices(&self.contacts, self.selected_group.as_deref(), &self.query);
+        self.cached_rows = build_row_view_models(&self.contacts, &self.cached_visible);
+    }
+
+    fn select_index(&mut self, ix: usize) {
+        if self.cached_rows.is_empty() {
+            self.selected = 0;
+            return;
+        }
+        let clamped = ix.min(self.cached_rows.len() - 1);
+        self.selected = clamped;
+        self.scroll_handle
+            .scroll_to_item(clamped, ScrollStrategy::Nearest);
+    }
+
+    fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.cached_rows.is_empty() {
+            return;
+        }
+        let max_ix = self.cached_rows.len() - 1;
+        let cur = self.selected.min(max_ix) as isize;
+        let next = (cur + delta).clamp(0, max_ix as isize) as usize;
+        if next != self.selected {
+            self.select_index(next);
+            cx.notify();
+        }
     }
 
     fn emit_export(&self, kind: ContactExportKind, cx: &mut Context<Self>) {
@@ -471,17 +513,41 @@ fn contact_matches(contact: &KnownContact, query: &str) -> bool {
     contact_matches_lower(contact, &query.trim().to_lowercase())
 }
 
+fn build_row_view_models(
+    contacts: &[KnownContact],
+    visible_indices: &[usize],
+) -> Vec<ContactRowViewModel> {
+    visible_indices
+        .iter()
+        .filter_map(|&contact_ix| {
+            let contact = contacts.get(contact_ix)?;
+            let badge_text = if contact.custom {
+                SharedString::from("自定义")
+            } else {
+                SharedString::from(contact.message_count.to_string())
+            };
+            Some(ContactRowViewModel {
+                contact_ix,
+                name: SharedString::from(contact.name.clone()),
+                email: SharedString::from(contact.email.clone()),
+                custom: contact.custom,
+                badge_text,
+            })
+        })
+        .collect()
+}
+
 /// 联系人行（头像 + 姓名/邮箱 + 邮件数胶囊）。
 fn contact_row(
-    contact: &KnownContact,
+    ix: usize,
+    row: &ContactRowViewModel,
     is_selected: bool,
     p: &crate::theme::HylkiPalette,
 ) -> Stateful<Div> {
     let (text, muted_fg, accent, accent_fg, accent_soft) =
         (p.text, p.text_muted, p.accent, p.accent_fg, p.accent_soft());
-    let count_text = contact.message_count.to_string();
     h_flex()
-        .id(SharedString::from(format!("contact-{}", contact.email)))
+        .id(("contact-row", ix))
         .h(px(ROW_HEIGHT))
         .mx_2()
         .px_2()
@@ -491,8 +557,8 @@ fn contact_row(
         .cursor_pointer()
         .hover(move |s| s.bg(accent_soft))
         // 选中联系人：实心 accent 底 + accent_fg 字，无常驻边框（复刻原版 row:selected）。
-        .when(is_selected, |row| row.bg(accent))
-        .child(avatar::avatar(&contact.name, &contact.email, 32.0))
+        .when(is_selected, |el| el.bg(accent))
+        .child(avatar::avatar(&row.name, &row.email, 32.0))
         .child(
             v_flex()
                 .flex_1()
@@ -509,14 +575,14 @@ fn contact_row(
                         // 选中行整体使用 accent_fg 字（原版选中行全部前景取 accent 前景）。
                         .text_color(if is_selected { accent_fg } else { text })
                         .truncate()
-                        .child(SharedString::from(contact.name.clone())),
+                        .child(row.name.clone()),
                 )
                 .child(
                     div()
                         .text_xs()
                         .text_color(if is_selected { accent_fg } else { muted_fg })
                         .truncate()
-                        .child(SharedString::from(contact.email.clone())),
+                        .child(row.email.clone()),
                 ),
         )
         .child(
@@ -534,13 +600,8 @@ fn contact_row(
                 .when(!is_selected, |pill| {
                     pill.bg(accent_soft).text_color(muted_fg)
                 })
-                .when(contact.custom, |pill| {
-                    // F-5：自定义联系人以「自定义」徽标标注来源（替代邮件数胶囊）。
-                    pill.child(SharedString::from("自定义"))
-                })
-                .when(!contact.custom, |pill| {
-                    pill.child(SharedString::from(count_text))
-                }),
+                // F-5：自定义联系人以「自定义」徽标标注来源（替代邮件数胶囊）。
+                .child(row.badge_text.clone()),
         )
 }
 
@@ -561,34 +622,16 @@ impl Render for ContactsState {
             p.accent_soft(),
         );
 
-        let visible_len = self.cached_visible.len();
+        let visible_len = self.cached_rows.len();
         let selected = if visible_len == 0 {
             0
         } else {
             self.selected.min(visible_len - 1)
         };
         let selected_contact = self
-            .cached_visible
+            .cached_rows
             .get(selected)
-            .and_then(|&ix| self.contacts.get(ix));
-
-        let rows: Vec<Stateful<Div>> = self
-            .cached_visible
-            .iter()
-            .enumerate()
-            .filter_map(|(ix, &contact_ix)| {
-                let contact = self.contacts.get(contact_ix)?;
-                Some(
-                    contact_row(contact, ix == selected, &p).on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            // 选中该联系人（下标指向当前过滤后的列表）。
-                            this.selected = ix;
-                            cx.notify();
-                        },
-                    )),
-                )
-            })
-            .collect();
+            .and_then(|row| self.contacts.get(row.contact_ix));
 
         // F-5：「导入 ▾」下拉（vCard / CSV 由集成者按文件特征识别）。
         let entity = cx.entity();
@@ -991,10 +1034,7 @@ impl Render for ContactsState {
                                             .child(Input::new(&editor.email_input))
                                             .when_some(error_text, |col, err| {
                                                 col.child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(p.danger)
-                                                        .child(SharedString::from(err)),
+                                                    div().text_xs().text_color(p.danger).child(err),
                                                 )
                                             }),
                                     )
@@ -1122,6 +1162,42 @@ impl Render for ContactsState {
             .relative()
             .size_full()
             .bg(canvas)
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.editor.is_some() || this.confirm_delete.is_some() {
+                    return;
+                }
+                let mods = &event.keystroke.modifiers;
+                if mods.control || mods.alt || mods.platform {
+                    return;
+                }
+                match event.keystroke.key.as_str() {
+                    "up" => {
+                        this.move_selection(-1, cx);
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                    "down" => {
+                        this.move_selection(1, cx);
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                    "home" if this.focus_handle.is_focused(window) => {
+                        this.select_index(0);
+                        cx.notify();
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                    "end" if this.focus_handle.is_focused(window) => {
+                        let last = this.cached_rows.len().saturating_sub(1);
+                        this.select_index(last);
+                        cx.notify();
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            }))
             .when_some(self.feedback.clone(), |root, fb| {
                 let color = if fb.ok { p.text } else { p.danger };
                 let bg = if fb.ok {
@@ -1237,7 +1313,7 @@ impl Render for ContactsState {
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.selected_group = None;
                                                     this.rebuild_visible_cache();
-                                                    this.selected = 0;
+                                                    this.select_index(0);
                                                     cx.notify();
                                                 })),
                                         )
@@ -1254,7 +1330,7 @@ impl Render for ContactsState {
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.selected_group = Some(g_click.clone());
                                                         this.rebuild_visible_cache();
-                                                        this.selected = 0;
+                                                        this.select_index(0);
                                                         cx.notify();
                                                     }))
                                             },
@@ -1262,14 +1338,12 @@ impl Render for ContactsState {
                                 )
                             })
                             .child(
-                                v_flex()
-                                    .id("contacts-list")
+                                div()
+                                    .relative()
                                     .flex_1()
                                     .min_h_0()
-                                    .overflow_y_scrollbar()
-                                    .py_1()
                                     .when(visible_len == 0, |el| {
-                                        el.child(
+                                        el.py_1().child(
                                             div()
                                                 .px_3()
                                                 .py_2()
@@ -1282,7 +1356,57 @@ impl Render for ContactsState {
                                                 }),
                                         )
                                     })
-                                    .children(rows),
+                                    .when(visible_len > 0, |el| {
+                                        el.child(
+                                            uniform_list(
+                                                "contacts-list",
+                                                visible_len,
+                                                cx.processor(
+                                                    move |this,
+                                                          range: std::ops::Range<usize>,
+                                                          _window,
+                                                          cx| {
+                                                        let p = crate::theme::current(cx);
+                                                        let selected = this.selected.min(
+                                                            this.cached_rows
+                                                                .len()
+                                                                .saturating_sub(1),
+                                                        );
+                                                        range
+                                                            .filter_map(|ix| {
+                                                                let row =
+                                                                    this.cached_rows.get(ix)?;
+                                                                Some(
+                                                                    contact_row(
+                                                                        ix,
+                                                                        row,
+                                                                        ix == selected,
+                                                                        &p,
+                                                                    )
+                                                                    .on_click(cx.listener(
+                                                                        move |this,
+                                                                              _,
+                                                                              window,
+                                                                              cx| {
+                                                                            this.select_index(ix);
+                                                                            this.focus_handle
+                                                                                .focus(window, cx);
+                                                                            cx.notify();
+                                                                        },
+                                                                    )),
+                                                                )
+                                                            })
+                                                            .collect()
+                                                    },
+                                                ),
+                                            )
+                                            .size_full()
+                                            .py_1()
+                                            .with_sizing_behavior(ListSizingBehavior::Auto)
+                                            .track_scroll(&self.scroll_handle),
+                                        )
+                                        .child(Scrollbar::vertical(&self.scroll_handle))
+                                    }),
                             ),
                     )
                     // 右栏：选中联系人卡片。
@@ -1420,5 +1544,22 @@ mod tests {
             email: "gone@example.com".to_string(),
         };
         assert_eq!(resolve_selected_index(&list, &visible, Some(&missing)), 0);
+    }
+
+    #[test]
+    fn build_row_view_models_precomputes_badges_and_indices() {
+        let mut custom = contact("Custom", "custom@example.com", 0);
+        custom.custom = true;
+        let regular = contact("Alice", "alice@example.com", 12);
+        let list = vec![custom, regular];
+        let rows = build_row_view_models(&list, &[1, 0]);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].contact_ix, 1);
+        assert_eq!(rows[0].name.as_ref(), "Alice");
+        assert_eq!(rows[0].badge_text.as_ref(), "12");
+        assert!(!rows[0].custom);
+        assert_eq!(rows[1].contact_ix, 0);
+        assert_eq!(rows[1].badge_text.as_ref(), "自定义");
+        assert!(rows[1].custom);
     }
 }
