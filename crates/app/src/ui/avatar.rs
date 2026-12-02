@@ -182,13 +182,57 @@ fn insert_fetch_seen_key(seen: &mut std::collections::HashSet<String>, key: Stri
     seen.insert(key)
 }
 
-type AvatarFetchJob = (kitemail_mail_core::avatar::AvatarSource, String, bool);
+type LocalAvatarJob = (PathBuf, ImageFormat);
+
+enum AvatarFetchJob {
+    Remote {
+        source: kitemail_mail_core::avatar::AvatarSource,
+        email: String,
+        allow_remote: bool,
+    },
+    Local(LocalAvatarJob),
+}
+
 type AvatarFetchSender = std::sync::mpsc::Sender<AvatarFetchJob>;
 
 /// 后台抓取线程的发送端（首次排队时创建，线程常驻并按需串行抓取）。
 fn avatar_fetch_sender() -> &'static Mutex<Option<AvatarFetchSender>> {
     static TX: OnceLock<Mutex<Option<AvatarFetchSender>>> = OnceLock::new();
     TX.get_or_init(|| Mutex::new(None))
+}
+
+fn wakeup_senders() -> &'static Mutex<Vec<futures::channel::mpsc::Sender<()>>> {
+    static SENDERS: OnceLock<Mutex<Vec<futures::channel::mpsc::Sender<()>>>> = OnceLock::new();
+    SENDERS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// 订阅头像后台加载/抓取完成信号（供 UI 窗口做防抖 `cx.notify()`）。
+pub(crate) fn subscribe_avatar_updates() -> futures::channel::mpsc::Receiver<()> {
+    let (tx, rx) = futures::channel::mpsc::channel(4);
+    if let Ok(mut list) = wakeup_senders().lock() {
+        list.retain(|s| !s.is_closed());
+        list.push(tx);
+    }
+    rx
+}
+
+fn notify_avatar_loaded() {
+    if let Ok(mut list) = wakeup_senders().lock() {
+        list.retain(|tx| match tx.clone().try_send(()) {
+            Ok(()) => true,
+            Err(e) if e.is_full() => true,
+            Err(_) => false,
+        });
+    }
+}
+
+/// 清理指定账号本地头像的缓存占位，便于导入新头像后立即重新加载。
+pub(crate) fn invalidate_local_avatar_cache(data_dir: &Path, filename: &str) {
+    if let Some(path) = config::avatar_path_in(data_dir, filename) {
+        if let Ok(mut cache) = avatar_image_cache().lock() {
+            cache.remove(&path);
+        }
+    }
 }
 
 fn should_skip_remote_fetch(data_dir: &Path) -> bool {
@@ -211,6 +255,55 @@ fn decode_sender_avatar_from_path(path: &Path) -> (Option<Arc<Image>>, Option<St
     (image, data_uri)
 }
 
+fn load_local_avatar_from_disk(path: &Path, format: ImageFormat, now: Instant) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        let mut changed = false;
+        if let Ok(mut cache) = avatar_image_cache().lock() {
+            changed = cache.get(path).is_some_and(|entry| entry.image.is_some());
+            cache.insert(
+                path.to_path_buf(),
+                CachedAvatarEntry {
+                    checked_at: now,
+                    stamp: 0,
+                    image: None,
+                },
+            );
+        }
+        return changed;
+    };
+    let modified_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let stamp = modified_nanos ^ meta.len().rotate_left(17);
+
+    if let Ok(mut cache) = avatar_image_cache().lock() {
+        if let Some(entry) = cache.get_mut(path) {
+            if entry.stamp == stamp && entry.image.is_some() {
+                entry.checked_at = now;
+                return false;
+            }
+        }
+    }
+
+    let bytes = std::fs::read(path).ok();
+    let image = bytes.map(|b| Arc::new(Image::from_bytes(format, b)));
+    let loaded = image.is_some();
+    if let Ok(mut cache) = avatar_image_cache().lock() {
+        cache.insert(
+            path.to_path_buf(),
+            CachedAvatarEntry {
+                checked_at: now,
+                stamp,
+                image,
+            },
+        );
+    }
+    loaded
+}
+
 fn spawn_avatar_fetch_worker() -> Option<AvatarFetchSender> {
     use kitemail_mail_core::avatar::AvatarSource;
 
@@ -219,63 +312,98 @@ fn spawn_avatar_fetch_worker() -> Option<AvatarFetchSender> {
         .name("kitemail-avatar-fetch".to_string())
         .spawn(move || {
             let mut metered_cache: Option<(Instant, bool)> = None;
-            while let Ok((source, email, allow_remote)) = rx.recv() {
-                let data_dir = config::data_dir();
-                let Some(key) = kitemail_mail_core::avatar::avatar_cache_key(source, &email) else {
-                    continue;
-                };
-                // 优先读取本地磁盘缓存（不联网），避免在 UI 线程同步读盘。
-                let mut disk_path =
-                    kitemail_mail_core::avatar::cached_source_path(&data_dir, &email, source);
-                if disk_path.is_none() && allow_remote {
-                    let now = Instant::now();
-                    let skip_metered = match metered_cache {
-                        Some((checked_at, skip))
-                            if now.duration_since(checked_at) < Duration::from_secs(3) =>
-                        {
-                            skip
+            while let Ok(job) = rx.recv() {
+                match job {
+                    AvatarFetchJob::Local((path, format)) => {
+                        if load_local_avatar_from_disk(&path, format, Instant::now()) {
+                            notify_avatar_loaded();
                         }
-                        _ => {
-                            let skip = should_skip_remote_fetch(&data_dir);
-                            metered_cache = Some((now, skip));
-                            skip
-                        }
-                    };
-                    if skip_metered {
-                        // 计费网络省流生效：跳过远程抓图，并移除去重键以便切回非计费网络后重试。
-                        if let Ok(mut seen) = avatar_fetch_seen().lock() {
-                            seen.remove(&key);
-                        }
-                        continue;
                     }
-                    // 失败不重排：去重集合仍含该键，本轮会话不再重复请求。
-                    disk_path = match source {
-                        AvatarSource::SenderLogo => {
-                            kitemail_mail_core::avatar::fetch_and_cache_logo(&data_dir, &email)
-                                .ok()
-                                .flatten()
+                    AvatarFetchJob::Remote {
+                        source,
+                        email,
+                        allow_remote,
+                    } => {
+                        let data_dir = config::data_dir();
+                        let Some(key) =
+                            kitemail_mail_core::avatar::avatar_cache_key(source, &email)
+                        else {
+                            continue;
+                        };
+                        // 优先读取本地磁盘缓存（不联网），避免在 UI 线程同步读盘。
+                        let mut disk_path = kitemail_mail_core::avatar::cached_source_path(
+                            &data_dir, &email, source,
+                        );
+                        if disk_path.is_none() && allow_remote {
+                            let now = Instant::now();
+                            let skip_metered = match metered_cache {
+                                Some((checked_at, skip))
+                                    if now.duration_since(checked_at) < Duration::from_secs(3) =>
+                                {
+                                    skip
+                                }
+                                _ => {
+                                    let skip = should_skip_remote_fetch(&data_dir);
+                                    metered_cache = Some((now, skip));
+                                    skip
+                                }
+                            };
+                            if skip_metered {
+                                // 计费网络省流生效：跳过远程抓图，并移除去重键以便切回非计费网络后重试。
+                                if let Ok(mut seen) = avatar_fetch_seen().lock() {
+                                    seen.remove(&key);
+                                }
+                                continue;
+                            }
+                            // 失败不重排：去重集合仍含该键，本轮会话不再重复请求。
+                            disk_path = match source {
+                                AvatarSource::SenderLogo => {
+                                    kitemail_mail_core::avatar::fetch_and_cache_logo(
+                                        &data_dir, &email,
+                                    )
+                                    .ok()
+                                    .flatten()
+                                }
+                                AvatarSource::Gravatar => {
+                                    kitemail_mail_core::avatar::fetch_and_cache_gravatar(
+                                        &data_dir, &email, 160,
+                                    )
+                                    .ok()
+                                    .flatten()
+                                }
+                                AvatarSource::ContactPhoto | AvatarSource::BuiltinBrand => None,
+                            };
                         }
-                        AvatarSource::Gravatar => {
-                            kitemail_mail_core::avatar::fetch_and_cache_gravatar(
-                                &data_dir, &email, 160,
-                            )
-                            .ok()
-                            .flatten()
+                        if let Some(path) = disk_path {
+                            let (image, data_uri) = decode_sender_avatar_from_path(&path);
+                            if image.is_some() || data_uri.is_some() {
+                                // 更新内存缓存并覆盖/失效之前的负缓存占位。
+                                store_sender_avatar(
+                                    (data_dir, key),
+                                    Instant::now(),
+                                    image,
+                                    data_uri,
+                                );
+                            }
                         }
-                        AvatarSource::ContactPhoto | AvatarSource::BuiltinBrand => None,
-                    };
-                }
-                if let Some(path) = disk_path {
-                    let (image, data_uri) = decode_sender_avatar_from_path(&path);
-                    if image.is_some() || data_uri.is_some() {
-                        // 更新内存缓存并覆盖/失效之前的负缓存占位。
-                        store_sender_avatar((data_dir, key), Instant::now(), image, data_uri);
                     }
                 }
             }
         })
         .ok()?;
     Some(tx)
+}
+
+fn enqueue_avatar_job(job: AvatarFetchJob) {
+    let Ok(mut slot) = avatar_fetch_sender().lock() else {
+        return;
+    };
+    if slot.is_none() {
+        *slot = spawn_avatar_fetch_worker();
+    }
+    if let Some(tx) = slot.as_ref() {
+        let _ = tx.send(job);
+    }
 }
 
 /// 把一次磁盘读取 / 远程头像抓取排进后台队列（调用前已由来源层级确认开关打开）。
@@ -287,15 +415,11 @@ fn enqueue_avatar_fetch(source: kitemail_mail_core::avatar::AvatarSource, email:
         Ok(mut seen) => insert_fetch_seen_key(&mut seen, key),
         Err(_) => return,
     };
-    let Ok(mut slot) = avatar_fetch_sender().lock() else {
-        return;
-    };
-    if slot.is_none() {
-        *slot = spawn_avatar_fetch_worker();
-    }
-    if let Some(tx) = slot.as_ref() {
-        let _ = tx.send((source, email.trim().to_string(), allow_remote));
-    }
+    enqueue_avatar_job(AvatarFetchJob::Remote {
+        source,
+        email: email.trim().to_string(),
+        allow_remote,
+    });
 }
 
 fn entry_ttl(entry: &CachedSenderAvatar) -> Duration {
@@ -312,6 +436,7 @@ fn store_sender_avatar(
     image: Option<Arc<Image>>,
     data_uri: Option<String>,
 ) {
+    let has_media = image.is_some() || data_uri.is_some();
     if let Ok(mut cache) = sender_avatar_cache().lock() {
         if cache.len() >= SENDER_AVATAR_CACHE_MAX_ENTRIES {
             cache.retain(|_, v| now.duration_since(v.checked_at) < entry_ttl(v));
@@ -327,6 +452,9 @@ fn store_sender_avatar(
                 data_uri,
             },
         );
+    }
+    if has_media {
+        notify_avatar_loaded();
     }
 }
 
@@ -405,24 +533,30 @@ fn image_format_for_path(path: &Path) -> Option<ImageFormat> {
     }
 }
 
-/// 从本地 `avatars/` 目录安全加载用户自定义账号头像图片并做内存缓存。
+/// 从本地 `avatars/` 目录安全加载用户自定义账号头像图片并做内存缓存；
+/// 渲染路径仅读内存缓存，未命中或缓存过期时排入后台线程异步 `stat/read` 并通过唤醒信号重绘。
 pub fn load_local_avatar_image(data_dir: &Path, filename: &str) -> Option<Arc<Image>> {
     let path = config::avatar_path_in(data_dir, filename)?;
     let format = image_format_for_path(&path)?;
     let now = std::time::Instant::now();
 
-    if let Ok(cache) = avatar_image_cache().lock() {
-        if let Some(entry) = cache.get(&path) {
+    let mut cached_image = None;
+    let mut should_enqueue = true;
+    if let Ok(mut cache) = avatar_image_cache().lock() {
+        if let Some(entry) = cache.get_mut(&path) {
+            cached_image = entry.image.as_ref().map(Arc::clone);
             if now.duration_since(entry.checked_at) < AVATAR_STAT_TTL {
-                return entry.image.as_ref().map(Arc::clone);
+                should_enqueue = false;
+            } else {
+                // 刷新检查时间戳防止每帧重复入队，同时保留旧图避免刷新期间闪烁。
+                entry.checked_at = now;
             }
-        }
-    }
-
-    let Ok(meta) = std::fs::metadata(&path) else {
-        if let Ok(mut cache) = avatar_image_cache().lock() {
+        } else {
+            if cache.len() >= 256 {
+                cache.clear();
+            }
             cache.insert(
-                path,
+                path.clone(),
                 CachedAvatarEntry {
                     checked_at: now,
                     stamp: 0,
@@ -430,38 +564,11 @@ pub fn load_local_avatar_image(data_dir: &Path, filename: &str) -> Option<Arc<Im
                 },
             );
         }
-        return None;
-    };
-    let modified_nanos = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    let stamp = modified_nanos ^ meta.len().rotate_left(17);
-
-    if let Ok(mut cache) = avatar_image_cache().lock() {
-        if let Some(entry) = cache.get_mut(&path) {
-            if entry.stamp == stamp && entry.image.is_some() {
-                entry.checked_at = now;
-                return entry.image.as_ref().map(Arc::clone);
-            }
-        }
     }
-
-    let bytes = std::fs::read(&path).ok();
-    let image = bytes.map(|b| Arc::new(Image::from_bytes(format, b)));
-    if let Ok(mut cache) = avatar_image_cache().lock() {
-        cache.insert(
-            path,
-            CachedAvatarEntry {
-                checked_at: now,
-                stamp,
-                image: image.as_ref().map(Arc::clone),
-            },
-        );
+    if should_enqueue {
+        enqueue_avatar_job(AvatarFetchJob::Local((path, format)));
     }
-    image
+    cached_image
 }
 
 /// 简化 sRGB → HSL 转换（预设色不透明、无色相丢失场景）。
@@ -920,6 +1027,34 @@ mod tests {
         let entry = guard.get(&cache_key).unwrap();
         assert_eq!(entry.data_uri.as_deref(), Some(uri.as_str()));
         drop(guard);
+        sender_avatar_cache().lock().unwrap().remove(&cache_key);
+    }
+
+    #[test]
+    fn avatar_wakeup_fires_only_when_media_stored() {
+        let mut rx = subscribe_avatar_updates();
+        let dir = std::env::temp_dir().join(format!("hylki-avatar-wake-{}", std::process::id()));
+        let key = kitemail_mail_core::avatar::avatar_cache_key(
+            kitemail_mail_core::avatar::AvatarSource::Gravatar,
+            "wake-test@example.com",
+        )
+        .unwrap();
+        let cache_key = (dir, key);
+        let now = Instant::now();
+
+        // 负缓存占位不触发唤醒。
+        store_sender_avatar(cache_key.clone(), now, None, None);
+        assert!(rx.try_recv().is_err());
+
+        // 写入有效头像后立即触发唤醒信号。
+        store_sender_avatar(
+            cache_key.clone(),
+            now,
+            None,
+            Some("data:image/png;base64,AAAA".to_string()),
+        );
+        assert!(rx.try_recv().is_ok());
+
         sender_avatar_cache().lock().unwrap().remove(&cache_key);
     }
 }

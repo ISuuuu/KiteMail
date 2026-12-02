@@ -30,7 +30,7 @@ use kitemail_mail_core::imap_client::{plain_text_to_html, sanitize_html_for_disp
 use kitemail_mail_core::mime::{split_quoted_html, split_quoted_plain};
 use kitemail_mail_core::{AttachmentMeta, MailRequest, MessageDetail, ThreadMessage};
 
-use crate::app::{split_sender, HylkiApp, ReceiptCardState};
+use crate::app::{split_sender, HylkiApp, PopupOcclusionSource, ReceiptCardState};
 use crate::theme;
 use crate::ui::attachment_drawer::{self, AttachmentDrawerDrag, DrawerAttachment};
 use crate::ui::message_window::LinkPreviewTooltip;
@@ -311,7 +311,7 @@ fn build_card_more_menu(
         })
         .on_open_change(move |open, _, cx| {
             popup_entity.update(cx, |app, cx| {
-                app.set_reader_popup_open(*open);
+                app.set_popup_occlusion(PopupOcclusionSource::ReaderCardMenu, *open);
                 cx.notify();
             });
         })
@@ -930,6 +930,16 @@ fn render_message_card(
                     }
                 })
                 .unwrap_or_default();
+            let can_reply = detected_invite.as_ref().is_some_and(|inv| {
+                inv.organizer
+                    .as_ref()
+                    .is_some_and(|o| !o.email.trim().is_empty())
+            });
+            let reply_disabled_reason = if detected_invite.is_none() {
+                "无法解析此日程邀请内容，请保存 .ics 附件后在日历应用中处理"
+            } else {
+                "此日程邀请缺少组织者邮箱，无法直接发送回复"
+            };
             let inv_for_accept = detected_invite.clone();
             let inv_for_tentative = detected_invite.clone();
             let inv_for_decline = detected_invite.clone();
@@ -961,45 +971,49 @@ fn render_message_card(
                                         Button::new(("ics-accept", msg_id))
                                             .outline()
                                             .compact()
+                                            .disabled(!can_reply)
+                                            .when(!can_reply, |b| b.tooltip(reply_disabled_reason))
                                             .label("接受")
-                                            .on_click(cx.listener(move |_this, _, _, cx| {
+                                            .on_click(cx.listener(move |this, _, _, cx| {
                                                 if let Some(ref inv) = inv_for_accept {
-                                                    let _ = kitemail_mail_core::invite::reply_ics(
-                                                        inv, "", "", "ACCEPTED",
+                                                    this.reply_to_calendar_invite(
+                                                        account_id, msg_id, inv, "ACCEPTED", cx,
                                                     );
                                                 }
-                                                cx.notify();
                                             })),
                                     )
                                     .child(
                                         Button::new(("ics-tentative", msg_id))
                                             .outline()
                                             .compact()
+                                            .disabled(!can_reply)
+                                            .when(!can_reply, |b| b.tooltip(reply_disabled_reason))
                                             .label("暂定")
-                                            .on_click(cx.listener(move |_this, _, _, cx| {
+                                            .on_click(cx.listener(move |this, _, _, cx| {
                                                 if let Some(ref inv) = inv_for_tentative {
-                                                    let _ = kitemail_mail_core::invite::reply_ics(
+                                                    this.reply_to_calendar_invite(
+                                                        account_id,
+                                                        msg_id,
                                                         inv,
-                                                        "",
-                                                        "",
                                                         "TENTATIVE",
+                                                        cx,
                                                     );
                                                 }
-                                                cx.notify();
                                             })),
                                     )
                                     .child(
                                         Button::new(("ics-decline", msg_id))
                                             .outline()
                                             .compact()
+                                            .disabled(!can_reply)
+                                            .when(!can_reply, |b| b.tooltip(reply_disabled_reason))
                                             .label("拒绝")
-                                            .on_click(cx.listener(move |_this, _, _, cx| {
+                                            .on_click(cx.listener(move |this, _, _, cx| {
                                                 if let Some(ref inv) = inv_for_decline {
-                                                    let _ = kitemail_mail_core::invite::reply_ics(
-                                                        inv, "", "", "DECLINED",
+                                                    this.reply_to_calendar_invite(
+                                                        account_id, msg_id, inv, "DECLINED", cx,
                                                     );
                                                 }
-                                                cx.notify();
                                             })),
                                     ),
                             ),
@@ -2048,7 +2062,7 @@ pub(crate) fn render_with_pane_top(
         let entity = cx.entity();
         Rc::new(move |open, _, cx| {
             entity.update(cx, |app, cx| {
-                app.set_reader_popup_open(open);
+                app.set_popup_occlusion(PopupOcclusionSource::ReaderToolbarMenu, open);
                 cx.notify();
             });
         })
@@ -2186,7 +2200,10 @@ pub(crate) fn render_with_pane_top(
                                     })
                                     .on_open_change(move |open, _, cx| {
                                         popup_entity.update(cx, |app, cx| {
-                                            app.set_reader_popup_open(*open);
+                                            app.set_popup_occlusion(
+                                                PopupOcclusionSource::ReaderOverflow,
+                                                *open,
+                                            );
                                             cx.notify();
                                         });
                                     }),
