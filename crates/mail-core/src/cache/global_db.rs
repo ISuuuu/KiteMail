@@ -6,7 +6,7 @@ use std::path::Path;
 use rusqlite::{params, Connection, OptionalExtension};
 
 use super::id_codec::MAX_SLOT;
-use super::TagItem;
+use super::{StorageCoordinator, TagItem};
 use crate::{LocalDraft, MailTemplate, OutboxItem, OutboxStatus, UserContact};
 
 const CURRENT_GLOBAL_SCHEMA_VERSION: i32 = 1;
@@ -50,6 +50,11 @@ pub(crate) struct GlobalDb {
 
 impl GlobalDb {
     pub(crate) fn open(path: &Path) -> Result<Self, String> {
+        let _lease = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| StorageCoordinator::global().acquire_write(p))
+            .transpose()?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("创建全局数据库目录失败 ({}): {e}", parent.display()))?;
@@ -65,6 +70,11 @@ impl GlobalDb {
     }
 
     pub(crate) fn open_existing(path: &Path) -> Result<Self, String> {
+        let _lease = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| StorageCoordinator::global().acquire_write(p))
+            .transpose()?;
         let flags =
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(path, flags)
@@ -82,6 +92,11 @@ impl GlobalDb {
     }
 
     pub(crate) fn open_read_only(path: &Path) -> Result<Self, String> {
+        let _lease = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| StorageCoordinator::global().acquire_read(p))
+            .transpose()?;
         let flags =
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(path, flags)
@@ -625,20 +640,19 @@ impl GlobalDb {
         &mut self,
         contacts: &[UserContact],
     ) -> Result<(usize, usize), String> {
+        if contacts.is_empty() {
+            return Ok((0, 0));
+        }
         let now = chrono::Utc::now().timestamp();
         let mut added = 0usize;
         let mut skipped = 0usize;
-        for contact in contacts {
-            let email = contact.email.trim();
-            if !email.contains('@') {
-                skipped += 1;
-                continue;
-            }
-            let groups_json =
-                serde_json::to_string(&contact.groups).unwrap_or_else(|_| "[]".to_string());
-            let affected = self
-                .conn
-                .execute(
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| format!("开启批量导入联系人事务失败: {e}"))?;
+        {
+            let mut stmt = tx
+                .prepare_cached(
                     "
                     INSERT OR IGNORE INTO user_contacts (
                         email, display_name, notes, phone, organization, job_title, birthday, groups_json,
@@ -646,7 +660,18 @@ impl GlobalDb {
                     )
                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)
                     ",
-                    params![
+                )
+                .map_err(|e| format!("准备批量导入联系人语句失败: {e}"))?;
+            for contact in contacts {
+                let email = contact.email.trim();
+                if !email.contains('@') {
+                    skipped += 1;
+                    continue;
+                }
+                let groups_json =
+                    serde_json::to_string(&contact.groups).unwrap_or_else(|_| "[]".to_string());
+                let affected = stmt
+                    .execute(params![
                         email,
                         contact.display_name.trim(),
                         contact.notes,
@@ -656,15 +681,17 @@ impl GlobalDb {
                         contact.birthday.trim(),
                         groups_json,
                         now
-                    ],
-                )
-                .map_err(|e| format!("导入联系人失败: {e}"))?;
-            if affected > 0 {
-                added += 1;
-            } else {
-                skipped += 1;
+                    ])
+                    .map_err(|e| format!("导入联系人失败: {e}"))?;
+                if affected > 0 {
+                    added += 1;
+                } else {
+                    skipped += 1;
+                }
             }
         }
+        tx.commit()
+            .map_err(|e| format!("提交批量导入联系人事务失败: {e}"))?;
         Ok((added, skipped))
     }
 

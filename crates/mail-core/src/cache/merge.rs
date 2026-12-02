@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use super::account_db::{AccountDb, MergedMessageCandidate};
-use super::split_address;
+use super::{split_address, StorageCoordinator};
 use crate::{MessageSort, MessageSummary};
 
 /// Total order matching SQLite's [`MessageSort`] ORDER BY clauses across accounts.
@@ -85,21 +85,29 @@ pub(crate) fn dedup_search_candidates(
     out.into_iter().map(|c| c.summary).collect()
 }
 
-/// Aggregate `(counts, sent_counts, names, emails)` from scanned `(sender, recipients, is_sent)` rows.
-pub(crate) fn fold_contact_rows(
-    rows_iter: impl IntoIterator<Item = (String, String, bool)>,
-    counts: &mut HashMap<String, usize>,
-    sent_counts: &mut HashMap<String, usize>,
-    names: &mut HashMap<String, String>,
-    emails: &mut HashMap<String, String>,
-) {
-    for (sender, recipients, is_sent) in rows_iter {
-        let mut seen_in_message: HashSet<String> = HashSet::new();
-        let mut pairs = vec![split_address(&sender)];
-        for part in recipients.split(',') {
-            pairs.push(split_address(part));
+/// Pre-aggregated per-account contact statistics (`counts`, `sent_counts`, `names`, `emails`).
+#[derive(Default)]
+pub(crate) struct ContactAgg {
+    pub(crate) counts: HashMap<String, usize>,
+    pub(crate) sent_counts: HashMap<String, usize>,
+    pub(crate) names: HashMap<String, String>,
+    pub(crate) emails: HashMap<String, String>,
+}
+
+impl ContactAgg {
+    pub(crate) fn add_message_group(
+        &mut self,
+        sender: &str,
+        recipients: &str,
+        is_sent: bool,
+        count: usize,
+    ) {
+        if count == 0 {
+            return;
         }
-        for (name, email) in pairs {
+        let mut seen_in_message: HashSet<String> = HashSet::new();
+        for part in std::iter::once(sender).chain(recipients.split(',')) {
+            let (name, email) = split_address(part);
             if !email.contains('@') {
                 continue;
             }
@@ -107,14 +115,40 @@ pub(crate) fn fold_contact_rows(
             if !seen_in_message.insert(key.clone()) {
                 continue;
             }
-            emails.entry(key.clone()).or_insert(email);
-            let name_slot = names.entry(key.clone()).or_default();
+            self.emails.entry(key.clone()).or_insert(email);
+            let name_slot = self.names.entry(key.clone()).or_default();
             if name_slot.is_empty() && !name.is_empty() {
                 *name_slot = name;
             }
-            *counts.entry(key.clone()).or_insert(0) += 1;
+            *self.counts.entry(key.clone()).or_insert(0) += count;
             if is_sent {
-                *sent_counts.entry(key).or_insert(0) += 1;
+                *self.sent_counts.entry(key).or_insert(0) += count;
+            }
+        }
+    }
+
+    pub(crate) fn merge_into(
+        &self,
+        counts: &mut HashMap<String, usize>,
+        sent_counts: &mut HashMap<String, usize>,
+        names: &mut HashMap<String, String>,
+        emails: &mut HashMap<String, String>,
+    ) {
+        for (key, &cnt) in &self.counts {
+            *counts.entry(key.clone()).or_insert(0) += cnt;
+        }
+        for (key, &cnt) in &self.sent_counts {
+            *sent_counts.entry(key.clone()).or_insert(0) += cnt;
+        }
+        for (key, email) in &self.emails {
+            emails.entry(key.clone()).or_insert_with(|| email.clone());
+        }
+        for (key, name) in &self.names {
+            if !name.is_empty() {
+                let slot = names.entry(key.clone()).or_default();
+                if slot.is_empty() {
+                    *slot = name.clone();
+                }
             }
         }
     }
@@ -130,6 +164,7 @@ pub(crate) fn parallel_account_disk_query<T: Send>(
         let mut handles = Vec::with_capacity(targets.len());
         for &(account_id, slot, dir) in targets {
             handles.push(scope.spawn(move || -> Result<(u32, T), String> {
+                let _lease = StorageCoordinator::global().acquire_nested_read(dir)?;
                 let Some(ro_db) = AccountDb::open_read_only_in_dir(account_id, slot, dir)? else {
                     // Caller ensures mail.db exists or handles missing gracefully via Option;
                     // fallback open in-memory empty schema would hide errors, so use Err only on real DB error.
