@@ -1044,6 +1044,34 @@ fn escape_html(text: &str) -> String {
     html_sanitize::escape_html_attr(text)
 }
 
+fn is_safe_embed_srcset(val: &str) -> bool {
+    let mut rest = val;
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ',');
+        if rest.is_empty() {
+            return true;
+        }
+        let is_data = rest.len() >= 5 && rest[..5].eq_ignore_ascii_case("data:");
+        let url_end = if is_data {
+            rest.find(|c: char| c.is_ascii_whitespace())
+                .unwrap_or(rest.len())
+        } else {
+            rest.find(|c: char| c.is_ascii_whitespace() || c == ',')
+                .unwrap_or(rest.len())
+        };
+        let url = &rest[..url_end];
+        if !html_sanitize::is_safe_embed_attr_uri("src", url) {
+            return false;
+        }
+        rest = &rest[url_end..];
+        if let Some(comma) = rest.find(',') {
+            rest = &rest[comma + 1..];
+        } else {
+            return true;
+        }
+    }
+}
+
 fn write_embeddable_attrs(out: &mut String, attrs: &[html5ever::Attribute]) {
     for attr in attrs {
         let name = html_sanitize::attr_name_str(attr);
@@ -1057,6 +1085,9 @@ fn write_embeddable_attrs(out: &mut String, attrs: &[html5ever::Attribute]) {
             "href" | "src" | "action" | "formaction" | "poster" | "background" | "xlink:href"
         ) && !html_sanitize::is_safe_embed_attr_uri(&name_lower, val)
         {
+            continue;
+        }
+        if name_lower == "srcset" && !is_safe_embed_srcset(val) {
             continue;
         }
         if name_lower == "style" {
@@ -1132,7 +1163,7 @@ fn serialize_embeddable_node(
                 let raw_css = html_sanitize::collect_text_content(node);
                 let (clean_css, _) =
                     html_sanitize::sanitize_css(&raw_css, CssSanitizeMode::EmbedSafe);
-                out.push_str(&clean_css);
+                out.push_str(&html_sanitize::escape_css_for_style_tag(&clean_css));
                 out.push_str("</style>");
                 return;
             }
@@ -1653,6 +1684,23 @@ mod tests {
         assert!(out.contains("position: static"), "{out}");
         assert!(out.contains("color:blue"), "{out}");
         assert!(out.contains("https://safe.example/a.png"), "{out}");
+    }
+
+    #[test]
+    fn sanitize_embeddable_html_prevents_style_tag_breakout_and_unsafe_srcset() {
+        let html = concat!(
+            "<style></st@import \"https://evil.example/x.css\";yle><script>alert(1)</script></style>",
+            "<style>.p{position/*c*/:fixed;color:red;}</style>",
+            "<img srcset=\"data:image/svg+xml;base64,PHN2Zz4= 1x\">",
+            "<img srcset=\"data:image/png;base64,AAAA 1x, https://safe.example/b.png 2x\">"
+        );
+        let out = sanitize_embeddable_html(html);
+        assert!(!out.contains("</style><script>"), "{out}");
+        assert!(!out.contains("<script>"), "{out}");
+        assert!(!out.contains("position/*c*/:fixed"), "{out}");
+        assert!(out.contains("position: static"), "{out}");
+        assert!(!out.contains("image/svg+xml"), "{out}");
+        assert!(out.contains("https://safe.example/b.png 2x"), "{out}");
     }
 
     #[test]

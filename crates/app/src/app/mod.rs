@@ -140,6 +140,7 @@ impl HylkiApp {
                         break;
                     };
                     let cmds = tray_handle.drain_commands();
+                    let minimize_pending = tray_handle.take_minimize_event_pending();
                     let minimized = tray_handle.is_main_window_minimized();
                     if !cmds.is_empty() || minimized {
                         let res = this.update(cx, |app, cx| {
@@ -153,6 +154,29 @@ impl HylkiApp {
                         if res.is_err() {
                             break;
                         }
+                    }
+                    if minimize_pending && !minimized {
+                        let weak_recheck = weak_tray.clone();
+                        let this_recheck = this.clone();
+                        cx.spawn(async move |cx| {
+                            for _ in 0..3 {
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(50))
+                                    .await;
+                                let Some(th) = weak_recheck.upgrade() else {
+                                    break;
+                                };
+                                if th.is_main_window_minimized() {
+                                    let _ = this_recheck.update(cx, |app, _| {
+                                        if app.prefs.minimize_to_tray {
+                                            th.hide_main_window();
+                                        }
+                                    });
+                                    break;
+                                }
+                            }
+                        })
+                        .detach();
                     }
                     drop(tray_handle);
                     if wakeup_rx.next().await.is_none() {
@@ -2681,6 +2705,7 @@ impl HylkiApp {
         bundle: SettingsBackupBundle,
         cx: &mut Context<Self>,
     ) -> Result<usize, String> {
+        self.prefs_saver.flush();
         let count = config::import_settings_bundle_in(&config::data_dir(), &bundle)?;
         let prev = self.prefs.clone();
         self.prefs = bundle.preferences;

@@ -25,6 +25,7 @@ pub const TARGET_PORTABLE: &str = "windows-x86_64-portable";
 const MAX_PACKAGE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_RETRIES_WITHOUT_PROGRESS: u32 = 4;
 const MAX_TOTAL_DOWNLOAD_ATTEMPTS: u32 = 12;
+const MAX_REDIRECTS: usize = 5;
 const DOWNLOAD_CHUNK_BYTES: usize = 64 * 1024;
 const STALE_UPDATE_DIR_MAX_AGE: Duration = Duration::from_secs(3600);
 const USER_AGENT: &str = concat!("KiteMail/", env!("CARGO_PKG_VERSION"));
@@ -103,6 +104,76 @@ pub fn check(current_version: &str) -> Result<Option<UpdateInfo>, String> {
     check_manifest(MANIFEST_URL, current_version, current_target())
 }
 
+fn is_redirect_status(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+fn resolve_redirect_url(current_url: &str, location: &str) -> Result<String, String> {
+    let base = url::Url::parse(current_url).map_err(|_| "当前请求地址格式无效".to_string())?;
+    let next = base
+        .join(location.trim())
+        .map_err(|_| "重定向目标地址格式无效".to_string())?;
+    Ok(next.to_string())
+}
+
+fn validate_manifest_redirect(initial_url: &str, next_url: &str) -> Result<(), String> {
+    let init = url::Url::parse(initial_url).map_err(|_| "更新清单地址无效".to_string())?;
+    let next = url::Url::parse(next_url).map_err(|_| "更新清单跳转地址无效".to_string())?;
+    if next.scheme() != "https"
+        || !next.username().is_empty()
+        || next.password().is_some()
+        || next.port().is_some_and(|p| p != 443)
+    {
+        return Err("更新清单跳转目标必须使用标准 HTTPS 且不得包含内嵌凭据".into());
+    }
+    let Some(next_host) = next.host_str().map(str::to_ascii_lowercase) else {
+        return Err("更新清单跳转目标缺少主机名".into());
+    };
+    let init_is_official = init
+        .host_str()
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|h| ALLOWED_RELEASE_HOSTS.contains(&h.as_str()));
+    if init_is_official {
+        if !ALLOWED_RELEASE_HOSTS.contains(&next_host.as_str()) {
+            return Err("更新清单重定向目标不在受信任的托管域名白名单内".into());
+        }
+        if next_host == "github.com"
+            && !next
+                .path()
+                .to_ascii_lowercase()
+                .starts_with(EXPECTED_RELEASE_PATH_PREFIX)
+        {
+            return Err("更新清单重定向路径不属于受信任的 KiteMail Release 仓库".into());
+        }
+    } else {
+        let same_origin = init
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case(&next_host))
+            && init.port_or_known_default() == next.port_or_known_default();
+        if !same_origin && !ALLOWED_RELEASE_HOSTS.contains(&next_host.as_str()) {
+            return Err("更新清单重定向目标不在同源或受信任域名白名单内".into());
+        }
+    }
+    Ok(())
+}
+
+fn validate_download_redirect(next_url: &str, https_only: bool) -> Result<(), String> {
+    if https_only {
+        return validate_release_artifact_url(next_url);
+    }
+    let parsed = url::Url::parse(next_url).map_err(|_| "更新包重定向地址格式无效".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("测试模式更新包重定向仅允许 http/https".into());
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err("更新包重定向地址缺少主机名".into());
+    };
+    if !proxy::is_loopback_host(host) {
+        return Err("更新包重定向目标不在本地测试回环白名单内".into());
+    }
+    Ok(())
+}
+
 /// 拉取指定清单地址（便于测试与私有镜像）。
 pub fn check_manifest(
     manifest_url: &str,
@@ -112,17 +183,42 @@ pub fn check_manifest(
     if !manifest_url.starts_with("https://") {
         return Err("更新清单地址必须使用 HTTPS".into());
     }
-    let (builder, proxy_label) = proxy::agent_builder(manifest_url);
-    let agent = builder
-        .https_only(true)
-        .timeout_connect(Duration::from_secs(15))
-        .timeout(Duration::from_secs(30))
-        .build();
-    let body = agent
-        .get(manifest_url)
-        .set("User-Agent", USER_AGENT)
-        .call()
-        .map_err(|e| format_proxy_error("无法获取更新清单", proxy_label.as_deref(), e))?
+    let mut current_url = manifest_url.to_string();
+    let mut final_resp = None;
+    for _ in 0..=MAX_REDIRECTS {
+        let (builder, proxy_label) = proxy::agent_builder(&current_url);
+        let agent = builder
+            .https_only(true)
+            .redirects(0)
+            .timeout_connect(Duration::from_secs(15))
+            .timeout(Duration::from_secs(30))
+            .build();
+        let resp = agent
+            .get(&current_url)
+            .set("User-Agent", USER_AGENT)
+            .call()
+            .map_err(|e| format_proxy_error("无法获取更新清单", proxy_label.as_deref(), e))?;
+        if is_redirect_status(resp.status()) {
+            let loc = resp
+                .header("Location")
+                .ok_or_else(|| "更新清单重定向响应缺少 Location 头".to_string())?;
+            let next_url = resolve_redirect_url(&current_url, loc)?;
+            validate_manifest_redirect(manifest_url, &next_url)?;
+            current_url = next_url;
+            continue;
+        }
+        if !(200..300).contains(&resp.status()) {
+            return Err(format_proxy_error(
+                "无法获取更新清单",
+                proxy_label.as_deref(),
+                format!("意外的 HTTP 状态码 {}", resp.status()),
+            ));
+        }
+        final_resp = Some((resp, proxy_label));
+        break;
+    }
+    let (resp, proxy_label) = final_resp.ok_or_else(|| "更新清单重定向次数过多".to_string())?;
+    let body = resp
         .into_string()
         .map_err(|e| format_proxy_error("读取更新清单失败", proxy_label.as_deref(), e))?;
     // 兼容带 UTF-8 BOM 的清单（某些 Windows 工具默认会写入）。
@@ -316,33 +412,66 @@ where
 
     loop {
         attempts += 1;
-        // 只限制连接与单次读写：安装包有几十 MB，整体超时会让慢网络在传输
-        // 中途被掐断，报成「连接方没有正确答复」的套接字超时。
-        // 每次尝试都重新构建 Agent，避免复用失效连接，并同步刷新代理与预签名重定向链接。
-        let (builder, proxy_label) = make_agent(url);
-        let agent = builder
-            .https_only(https_only)
-            .timeout_connect(Duration::from_secs(20))
-            .timeout_read(Duration::from_secs(60))
-            .timeout_write(Duration::from_secs(30))
-            .build();
-
-        let mut request = agent
-            .get(url)
-            .set("User-Agent", USER_AGENT)
-            // 显式要求未压缩原始字节，保证首轮下载与后续 Range 续传偏移一致。
-            .set("Accept-Encoding", "identity");
-        if downloaded > 0 {
-            request = request.set("Range", &format!("bytes={downloaded}-"));
-        }
-
         let can_retry = |failures: u32| {
             attempts < MAX_TOTAL_DOWNLOAD_ATTEMPTS && failures <= MAX_RETRIES_WITHOUT_PROGRESS
         };
 
-        let response = match request.call() {
-            Ok(resp) => resp,
-            Err(ureq::Error::Status(416, _)) if downloaded > 0 => {
+        let mut active_url = url.to_string();
+        let mut active_proxy_label = None;
+        let mut hop_result = None;
+        let mut hop_err: Option<(ureq::Error, Option<String>)> = None;
+
+        for _ in 0..=MAX_REDIRECTS {
+            let (builder, proxy_label) = make_agent(&active_url);
+            active_proxy_label = proxy_label.clone();
+            let agent = builder
+                .https_only(https_only)
+                .redirects(0)
+                .timeout_connect(Duration::from_secs(20))
+                .timeout_read(Duration::from_secs(60))
+                .timeout_write(Duration::from_secs(30))
+                .build();
+
+            let mut request = agent
+                .get(&active_url)
+                .set("User-Agent", USER_AGENT)
+                // 显式要求未压缩原始字节，保证首轮下载与后续 Range 续传偏移一致。
+                .set("Accept-Encoding", "identity");
+            if downloaded > 0 {
+                request = request.set("Range", &format!("bytes={downloaded}-"));
+            }
+
+            match request.call() {
+                Ok(resp) if is_redirect_status(resp.status()) => {
+                    let loc = resp
+                        .header("Location")
+                        .ok_or_else(|| "更新包重定向响应缺少 Location 头".to_string())?;
+                    let next_url = resolve_redirect_url(&active_url, loc)?;
+                    validate_download_redirect(&next_url, https_only)?;
+                    active_url = next_url;
+                }
+                Ok(resp) => {
+                    hop_result = Some(resp);
+                    break;
+                }
+                Err(err) => {
+                    hop_err = Some((err, proxy_label));
+                    break;
+                }
+            }
+        }
+
+        let proxy_label = active_proxy_label;
+        let response = match (hop_result, hop_err) {
+            (Some(resp), _) => resp,
+            (None, None) => {
+                return Err(format_proxy_error(
+                    "下载更新包失败",
+                    proxy_label.as_deref(),
+                    "重定向次数过多",
+                ));
+            }
+            (None, Some((ureq::Error::Status(416, _), pl))) if downloaded > 0 => {
                 if expected_total == Some(downloaded)
                     && sha256_hex_from_hasher(&hasher) == expected_lower
                 {
@@ -364,21 +493,17 @@ where
                 }
                 return Err(format_proxy_error(
                     "下载更新包失败",
-                    proxy_label.as_deref(),
+                    pl.as_deref(),
                     "服务器拒绝续传区间（HTTP 416）",
                 ));
             }
-            Err(err) => {
+            (None, Some((err, pl))) => {
                 consecutive_failures += 1;
                 if is_retryable_ureq_error(&err) && can_retry(consecutive_failures) {
                     sleep(retry_backoff(consecutive_failures));
                     continue;
                 }
-                return Err(format_proxy_error(
-                    "下载更新包失败",
-                    proxy_label.as_deref(),
-                    err,
-                ));
+                return Err(format_proxy_error("下载更新包失败", pl.as_deref(), err));
             }
         };
 
@@ -1304,5 +1429,74 @@ mod tests {
         assert!(err.contains("503"));
         assert!(err.contains("http://127.0.0.1:7897"));
         assert_eq!(server.join().unwrap().len(), expected_attempts);
+    }
+
+    #[test]
+    fn redirect_validation_blocks_untrusted_hosts_and_allows_trusted_mirrors() {
+        assert!(
+            validate_download_redirect("https://objects.githubusercontent.com/pkg.exe", true)
+                .is_ok()
+        );
+        assert!(validate_download_redirect("https://evil.example/pkg.exe", true).is_err());
+        assert!(
+            validate_download_redirect("https://github.com/other/repo/releases/x", true).is_err()
+        );
+        assert!(validate_manifest_redirect(
+            MANIFEST_URL,
+            "https://objects.githubusercontent.com/latest.json"
+        )
+        .is_ok());
+        assert!(
+            validate_manifest_redirect(MANIFEST_URL, "https://evil.example/latest.json").is_err()
+        );
+
+        use std::io::Write;
+        let payload = b"redirected-ok".to_vec();
+        let expected_hash = sha256_hex(&payload);
+        let payload_clone = payload.clone();
+        let (target_url, target_srv) = spawn_mock_server(1, move |_, _, stream| {
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload_clone.len()
+            );
+            stream.write_all(header.as_bytes()).unwrap();
+            stream.write_all(&payload_clone).unwrap();
+        });
+        let target_clone = target_url.clone();
+        let (redir_url, redir_srv) = spawn_mock_server(1, move |_, _, stream| {
+            let header = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {target_clone}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(header.as_bytes()).unwrap();
+        });
+        let got = download_with(
+            &redir_url,
+            &expected_hash,
+            false,
+            1024,
+            |_| (ureq::AgentBuilder::new(), None),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(got, payload);
+        redir_srv.join().unwrap();
+        target_srv.join().unwrap();
+
+        let (bad_redir_url, bad_srv) = spawn_mock_server(1, move |_, _, stream| {
+            stream
+                .write_all(b"HTTP/1.1 302 Found\r\nLocation: https://evil.example/pkg.exe\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+        });
+        let err = download_with(
+            &bad_redir_url,
+            &expected_hash,
+            false,
+            1024,
+            |_| (ureq::AgentBuilder::new(), None),
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.contains("白名单"), "{err}");
+        bad_srv.join().unwrap();
     }
 }

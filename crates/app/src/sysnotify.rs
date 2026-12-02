@@ -319,6 +319,7 @@ mod win {
     pub(crate) struct ToastManager {
         notifier: ToastNotifier,
         tx: Sender<TrayCommand>,
+        wakeup: crate::tray::TrayWakeupHub,
         fallback: BalloonFallback,
         /// 临时故障退避与降级状态：连续失败后短暂冷却，冷却期满可自动恢复重试。
         health: Arc<Mutex<ToastHealth>>,
@@ -326,7 +327,11 @@ mod win {
 
     impl ToastManager {
         /// 创建通知器（不注册系统级回调；`Activated` 逐条在 `show` 里先绑后发）。
-        pub(crate) fn new(tx: Sender<TrayCommand>, fallback: BalloonFallback) -> Option<Self> {
+        pub(crate) fn new(
+            tx: Sender<TrayCommand>,
+            wakeup: crate::tray::TrayWakeupHub,
+            fallback: BalloonFallback,
+        ) -> Option<Self> {
             let notifier = ToastNotificationManager::CreateToastNotifierWithId(
                 &windows::core::HSTRING::from(AUMID),
             )
@@ -334,6 +339,7 @@ mod win {
             Some(Self {
                 notifier,
                 tx,
+                wakeup,
                 fallback,
                 health: Arc::new(Mutex::new(ToastHealth::default())),
             })
@@ -370,6 +376,7 @@ mod win {
                 Err(_) => return false,
             };
             let tx = self.tx.clone();
+            let wakeup = self.wakeup.clone();
             let health_ok = Arc::clone(&self.health);
             // 语义要求：注册（Show）之前先绑定激活事件；事件回调把动作参数
             // 解码后经现有托盘命令通道送回 GPUI 主循环。
@@ -387,6 +394,7 @@ mod win {
                         .unwrap_or_default();
                     if let Some(activation) = decode_activation(&button_args) {
                         let _ = tx.send(TrayCommand::NotificationAction(activation));
+                        wakeup.notify();
                     }
                     Ok(())
                 },

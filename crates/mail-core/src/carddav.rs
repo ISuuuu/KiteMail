@@ -390,9 +390,16 @@ fn dav_request(
         .set("Content-Type", "application/xml; charset=utf-8")
         .send_string(body)
     {
-        Ok(resp) => resp
-            .into_string()
-            .map_err(|e| format!("无法读取服务端应答：{e}")),
+        Ok(resp) => {
+            if !(200..300).contains(&resp.status()) {
+                return Err(format!(
+                    "{method} 请求返回非成功状态码（HTTP {}）",
+                    resp.status()
+                ));
+            }
+            resp.into_string()
+                .map_err(|e| format!("无法读取服务端应答：{e}"))
+        }
         Err(ureq::Error::Status(401, _)) => Err("用户名或密码不正确".to_string()),
         Err(ureq::Error::Status(404, _)) => Err(format!("服务端未找到该地址（404）：{url}")),
         Err(ureq::Error::Status(code, _)) => Err(format!("{method} 请求失败（HTTP {code}）")),
@@ -597,34 +604,22 @@ fn fetch_remote_rows(
         return Err("服务器上未发现可用的地址簿".to_string());
     }
     let mut rows = Vec::new();
-    let mut any_ok = false;
-    let mut last_err = None;
     for (book_url, _) in &books {
         let book_url = ensure_same_origin(&base_url, book_url)?;
-        match fetch_vcards(&book_url, &source.username, password) {
-            Ok(vcards) => {
-                any_ok = true;
-                for (uid, text) in vcards {
-                    let Some(card) = parse_vcard(&text) else {
-                        continue;
-                    };
-                    for email in card.emails {
-                        rows.push(RemoteContactRow {
-                            remote_uid: uid.clone(),
-                            display_name: card.display_name.clone(),
-                            email,
-                            phone: card.phone.clone(),
-                        });
-                    }
-                }
-            }
-            Err(err) => {
-                last_err = Some(err);
+        let vcards = fetch_vcards(&book_url, &source.username, password)?;
+        for (uid, text) in vcards {
+            let Some(card) = parse_vcard(&text) else {
+                continue;
+            };
+            for email in card.emails {
+                rows.push(RemoteContactRow {
+                    remote_uid: uid.clone(),
+                    display_name: card.display_name.clone(),
+                    email,
+                    phone: card.phone.clone(),
+                });
             }
         }
-    }
-    if !any_ok {
-        return Err(last_err.unwrap_or_else(|| "无法拉取任何地址簿联系人".to_string()));
     }
     Ok(rows)
 }

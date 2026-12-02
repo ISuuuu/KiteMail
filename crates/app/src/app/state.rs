@@ -437,8 +437,9 @@ pub(super) enum PrefsSaveCmd {
 }
 
 /// 序列化异步偏好落盘通道：合并高频写入并保证落盘顺序不乱序，退出前可 `flush()`。
-pub(super) struct PrefsSaver {
-    tx: std::sync::mpsc::Sender<PrefsSaveCmd>,
+#[derive(Clone)]
+pub(crate) struct PrefsSaver {
+    pub(super) tx: std::sync::mpsc::Sender<PrefsSaveCmd>,
 }
 
 impl PrefsSaver {
@@ -452,53 +453,69 @@ impl PrefsSaver {
                     Box<AppPreferences>,
                     std::sync::mpsc::SyncSender<Result<(), String>>,
                 );
-                fn push_cmd(
-                    cmd: PrefsSaveCmd,
-                    latest_async: &mut Option<(u64, std::path::PathBuf, Box<AppPreferences>)>,
-                    sync_jobs: &mut Vec<SyncPrefJob>,
-                    flushes: &mut Vec<std::sync::mpsc::SyncSender<()>>,
-                ) {
+                enum BatchItem {
+                    Async(u64, std::path::PathBuf, Box<AppPreferences>),
+                    Sync(SyncPrefJob),
+                    Flush(std::sync::mpsc::SyncSender<()>),
+                }
+                fn push_cmd(cmd: PrefsSaveCmd, batch: &mut Vec<BatchItem>) {
                     match cmd {
                         PrefsSaveCmd::Save {
                             generation,
                             data_dir,
                             prefs,
                         } => {
-                            *latest_async = Some((generation, data_dir, prefs));
+                            if let Some(BatchItem::Async(prev_gen, prev_dir, prev_prefs)) =
+                                batch.last_mut()
+                            {
+                                if *prev_dir == data_dir {
+                                    *prev_gen = generation;
+                                    *prev_prefs = prefs;
+                                    return;
+                                }
+                            }
+                            batch.push(BatchItem::Async(generation, data_dir, prefs));
                         }
                         PrefsSaveCmd::SaveSync {
                             data_dir,
                             prefs,
                             reply,
                         } => {
-                            *latest_async = None;
-                            sync_jobs.push((data_dir, prefs, reply));
+                            if matches!(
+                                batch.last(),
+                                Some(BatchItem::Async(_, prev_dir, _)) if *prev_dir == data_dir
+                            ) {
+                                batch.pop();
+                            }
+                            batch.push(BatchItem::Sync((data_dir, prefs, reply)));
                         }
                         PrefsSaveCmd::Flush { reply } => {
-                            flushes.push(reply);
+                            batch.push(BatchItem::Flush(reply));
                         }
                     }
                 }
 
                 while let Ok(first) = rx.recv() {
-                    let mut latest_async = None;
-                    let mut sync_jobs = Vec::new();
-                    let mut flushes = Vec::new();
-                    push_cmd(first, &mut latest_async, &mut sync_jobs, &mut flushes);
+                    let mut batch = Vec::new();
+                    push_cmd(first, &mut batch);
                     while let Ok(next) = rx.try_recv() {
-                        push_cmd(next, &mut latest_async, &mut sync_jobs, &mut flushes);
+                        push_cmd(next, &mut batch);
                     }
-                    if let Some((gen, dir, prefs)) = latest_async {
-                        if let Err(err) = config::save_preferences_in(&dir, &prefs) {
-                            let _ = err_tx.clone().try_send((gen, err));
+                    for item in batch {
+                        match item {
+                            BatchItem::Async(gen, dir, prefs) => {
+                                if let Err(err) = config::save_preferences_in(&dir, &prefs) {
+                                    let _ = err_tx.clone().try_send((gen, err));
+                                }
+                            }
+                            BatchItem::Sync((dir, prefs, reply)) => {
+                                let res = config::save_preferences_in(&dir, &prefs);
+                                let _ = reply.send(res);
+                            }
+                            BatchItem::Flush(reply) => {
+                                let _ = reply.send(());
+                            }
                         }
-                    }
-                    for (dir, prefs, reply) in sync_jobs {
-                        let res = config::save_preferences_in(&dir, &prefs);
-                        let _ = reply.send(res);
-                    }
-                    for reply in flushes {
-                        let _ = reply.send(());
                     }
                 }
             });
@@ -540,7 +557,7 @@ impl PrefsSaver {
             .unwrap_or_else(|_| config::save_preferences_in(&data_dir, &prefs))
     }
 
-    pub(super) fn flush(&self) {
+    pub(crate) fn flush(&self) {
         let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
         if self
             .tx
@@ -1544,7 +1561,7 @@ pub(crate) struct HylkiApp {
     // ---- 阶段 3：全局路由 / 模态 / 偏好（方案文档五.1、五.2）----
     /// 持久化偏好副本（preferences.toml；last_view / last_folder 随切换落盘）。
     pub(crate) prefs: AppPreferences,
-    pub(super) prefs_saver: PrefsSaver,
+    pub(crate) prefs_saver: PrefsSaver,
     pub(super) prefs_save_generation: u64,
     /// 联系人请求单调世代号、150ms 输入防抖世代号与在途请求快照。
     pub(super) contacts_request_generation: u64,

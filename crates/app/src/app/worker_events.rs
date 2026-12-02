@@ -1178,6 +1178,12 @@ impl HylkiApp {
                     self.reader_session.pending_body_message_id = None;
                     self.reader_session.pending_mark_thread_seen = None;
                     self.reader_session.pending_popout_message_ids.clear();
+                    let failed_downloading_aid = self
+                        .reader_session
+                        .downloading_attachment_ids
+                        .iter()
+                        .next()
+                        .copied();
                     self.reader_session.downloading_attachment_ids.clear();
                     self.reader_session.saving_all_attachments = false;
                     if self.folder_action_busy {
@@ -1203,13 +1209,7 @@ impl HylkiApp {
                             });
                         }
                     }
-                    if let Some(aid) = self
-                        .reader_session
-                        .downloading_attachment_ids
-                        .iter()
-                        .next()
-                        .copied()
-                    {
+                    if let Some(aid) = failed_downloading_aid {
                         if let Some(ref g) = self.gallery {
                             let msg = message.clone();
                             g.update(cx, |state, cx| {

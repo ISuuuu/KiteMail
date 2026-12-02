@@ -80,13 +80,22 @@ pub fn normalize_base_url(url: &str) -> String {
     base.trim_end_matches('/').to_string()
 }
 
-/// 校验并规范化 Nextcloud 服务地址：仅允许合法 `http://` / `https://` URL 且须含有效主机名。
+/// 校验并规范化 Nextcloud 服务地址：仅允许合法 `http://` / `https://` URL 且须含有效主机名；
+/// 非本地回环主机默认拒绝明文 `http://` 传输凭据。
 pub fn validate_base_url(raw: &str) -> Result<String, String> {
     let base = normalize_base_url(raw);
     let parsed = url::Url::parse(&base)
         .map_err(|_| "请填写有效的 Nextcloud 服务器地址（需为 http:// 或 https://）".to_string())?;
-    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+    let Some(host) = parsed.host_str() else {
         return Err("Nextcloud 服务器地址仅支持 http:// 或 https:// 协议".to_string());
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("Nextcloud 服务器地址仅支持 http:// 或 https:// 协议".to_string());
+    }
+    if parsed.scheme().eq_ignore_ascii_case("http") && !crate::proxy::is_loopback_host(host) {
+        return Err(
+            "非本地回环主机禁止通过明文 http:// 传输 Nextcloud 凭据，请改用 https://".to_string(),
+        );
     }
     Ok(base)
 }
@@ -301,6 +310,14 @@ fn http_err(what: &str, err: ureq::Error) -> String {
     }
 }
 
+fn ensure_2xx(what: &str, resp: ureq::Response) -> Result<ureq::Response, String> {
+    if (200..300).contains(&resp.status()) {
+        Ok(resp)
+    } else {
+        Err(format!("{what}失败（HTTP {}）", resp.status()))
+    }
+}
+
 /// 探测 Nextcloud 账号：请求 OCS `cloud/user` 端点，成功返回显示名。
 pub fn verify_nextcloud(base: &str, username: &str, password: &str) -> Result<String, String> {
     if normalize_base_url(base).is_empty() || username.trim().is_empty() || password.is_empty() {
@@ -308,7 +325,7 @@ pub fn verify_nextcloud(base: &str, username: &str, password: &str) -> Result<St
     }
     let base = validate_base_url(base)?;
     let url = format!("{base}/ocs/v2.php/cloud/user?format=json");
-    let body = http_agent(&url, PROBE_TIMEOUT_SECS)
+    let resp = http_agent(&url, PROBE_TIMEOUT_SECS)
         .get(&url)
         .set("Authorization", &basic_auth_header(username, password))
         .set("OCS-APIRequest", "true")
@@ -316,7 +333,8 @@ pub fn verify_nextcloud(base: &str, username: &str, password: &str) -> Result<St
         .map_err(|e| match e {
             ureq::Error::Status(401, _) => "连接失败：用户名或密码（应用密码）不正确".to_string(),
             other => http_err("连接", other),
-        })?
+        })?;
+    let body = ensure_2xx("连接", resp)?
         .into_string()
         .map_err(|e| format!("无法读取服务端应答：{e}"))?;
     parse_ocs_user_displayname(&body)
@@ -389,7 +407,8 @@ pub fn upload_and_share(
             .set("Content-Type", "application/octet-stream")
             .send(&mut file)
         {
-            Ok(_) => {
+            Ok(resp) => {
+                ensure_2xx(&format!("上传 {name}"), resp)?;
                 uploaded = true;
                 break;
             }
@@ -403,7 +422,7 @@ pub fn upload_and_share(
 
     // OCS 公开链接：shareType=3 公开、permissions=1 只读；传未二次编码的规范路径。
     let share_path = ocs_share_path(remote_dir, &remote_name);
-    let share_body = probe_agent
+    let share_resp = probe_agent
         .post(&format!(
             "{base}/ocs/v2.php/apps/files_sharing/api/v1/shares?format=json"
         ))
@@ -414,7 +433,8 @@ pub fn upload_and_share(
             ("shareType", "3"),
             ("permissions", "1"),
         ])
-        .map_err(|e| http_err("已上传，但创建分享链接", e))?
+        .map_err(|e| http_err("已上传，但创建分享链接", e))?;
+    let share_body = ensure_2xx("已上传，但创建分享链接", share_resp)?
         .into_string()
         .map_err(|e| format!("已上传，但无法读取分享应答：{e}"))?;
     let url = extract_share_url_for_base(&base, &share_body)?;
@@ -436,7 +456,10 @@ fn make_folders(agent: &ureq::Agent, root: &str, dir: &str, authz: &str) -> Resu
             .set("Authorization", authz)
             .call()
         {
-            Ok(_) | Err(ureq::Error::Status(405, _)) => {}
+            Ok(resp) => {
+                ensure_2xx("创建云端目录", resp)?;
+            }
+            Err(ureq::Error::Status(405, _)) => {}
             Err(e) => return Err(http_err("创建云端目录", e)),
         }
     }

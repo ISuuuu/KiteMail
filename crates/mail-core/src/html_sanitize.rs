@@ -281,9 +281,15 @@ pub(crate) fn is_remote_url_token(url: &str) -> bool {
         .filter(|c| !matches!(c, '\t' | '\n' | '\r' | '\x00'..='\x1f' | '\x7f'))
         .collect();
     let b = cleaned.trim_start().as_bytes();
-    (b.len() >= 7 && b[..7].eq_ignore_ascii_case(b"http://"))
-        || (b.len() >= 8 && b[..8].eq_ignore_ascii_case(b"https://"))
-        || b.starts_with(b"//")
+    (b.len() >= 2 && matches!(b[0], b'/' | b'\\') && matches!(b[1], b'/' | b'\\'))
+        || (b.len() >= 7
+            && b[..5].eq_ignore_ascii_case(b"http:")
+            && matches!(b[5], b'/' | b'\\')
+            && matches!(b[6], b'/' | b'\\'))
+        || (b.len() >= 8
+            && b[..6].eq_ignore_ascii_case(b"https:")
+            && matches!(b[6], b'/' | b'\\')
+            && matches!(b[7], b'/' | b'\\'))
 }
 
 pub(crate) fn is_safe_http_mailto_uri(raw: &str, decode_entities_first: bool) -> bool {
@@ -387,11 +393,15 @@ pub(crate) fn decode_css_escapes(raw: &str) -> String {
                     for _ in 0..hex_len {
                         chars.next();
                     }
-                    if chars
-                        .peek()
-                        .is_some_and(|(_, next_ch)| next_ch.is_ascii_whitespace())
-                    {
-                        chars.next();
+                    if let Some((_, next_ch)) = chars.peek().copied() {
+                        if next_ch == '\r' {
+                            chars.next();
+                            if chars.peek().is_some_and(|(_, c)| *c == '\n') {
+                                chars.next();
+                            }
+                        } else if next_ch.is_ascii_whitespace() {
+                            chars.next();
+                        }
                     }
                     continue;
                 }
@@ -475,7 +485,12 @@ fn read_css_ident(css: &str, start: usize) -> Option<(String, usize)> {
                 let ch = char::from_u32(code).filter(|c| *c != '\0')?;
                 ident.push(ch.to_ascii_lowercase());
                 i += 1 + hex_len;
-                if i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                if i < bytes.len() && bytes[i] == b'\r' {
+                    i += 1;
+                    if i < bytes.len() && bytes[i] == b'\n' {
+                        i += 1;
+                    }
+                } else if i < bytes.len() && bytes[i].is_ascii_whitespace() {
                     i += 1;
                 }
             } else {
@@ -508,6 +523,12 @@ fn find_css_paren_end(css: &str, open_paren_pos: usize) -> Option<usize> {
                 j += 1;
             }
             Some(_) => j += 1,
+            None if j + 1 < bytes.len() && b == b'/' && bytes[j + 1] == b'*' => {
+                j = css[j + 2..]
+                    .find("*/")
+                    .map(|rel| j + 2 + rel + 2)
+                    .unwrap_or(bytes.len());
+            }
             None if b == b'"' || b == b'\'' => {
                 quote = Some(b);
                 j += 1;
@@ -600,24 +621,61 @@ fn match_css_url_call(css: &str, start: usize) -> Option<(usize, usize, usize, u
     Some((i, i + 1, call_end - 1, call_end))
 }
 
-fn skip_leading_css_ws_and_comments(mut s: &str) -> &str {
-    loop {
-        s = s.trim_start();
-        if let Some(after) = s.strip_prefix("/*") {
-            if let Some(end) = after.find("*/") {
-                s = &after[end + 2..];
-                continue;
+fn strip_css_comments_outside_quotes(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(_) if b == b'\\' && i + 1 < bytes.len() => {
+                let first = s[i..].chars().next().unwrap();
+                out.push(first);
+                i += first.len_utf8();
+                if i < bytes.len() {
+                    let second = s[i..].chars().next().unwrap();
+                    out.push(second);
+                    i += second.len_utf8();
+                }
             }
-            return "";
+            Some(q) if b == q => {
+                quote = None;
+                out.push(q as char);
+                i += 1;
+            }
+            Some(_) => {
+                let ch = s[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+            None if i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'*' => {
+                i = s[i + 2..]
+                    .find("*/")
+                    .map(|rel| i + 2 + rel + 2)
+                    .unwrap_or(bytes.len());
+            }
+            None if b == b'"' || b == b'\'' => {
+                quote = Some(b);
+                out.push(b as char);
+                i += 1;
+            }
+            None => {
+                let ch = s[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
         }
-        return s;
     }
+    out
 }
 
 fn css_import_has_remote_url(body: &str) -> bool {
-    let trimmed = skip_leading_css_ws_and_comments(body);
+    let stripped = strip_css_comments_outside_quotes(body);
+    let trimmed = stripped.trim();
     if let Some((_, inner_start, inner_end, _)) = match_css_url_call(trimmed, 0) {
-        let arg = strip_matching_css_quotes(trimmed[inner_start..inner_end].trim());
+        let inner_stripped = strip_css_comments_outside_quotes(&trimmed[inner_start..inner_end]);
+        let arg = strip_matching_css_quotes(inner_stripped.trim());
         return is_remote_url_token(&decode_css_escapes(arg));
     }
     if trimmed.starts_with('"') || trimmed.starts_with('\'') {
@@ -639,7 +697,8 @@ fn css_import_has_remote_url(body: &str) -> bool {
 }
 
 fn is_safe_css_embed_url_value(raw_arg: &str) -> bool {
-    let unquoted = strip_matching_css_quotes(raw_arg.trim());
+    let no_comments = strip_css_comments_outside_quotes(raw_arg);
+    let unquoted = strip_matching_css_quotes(no_comments.trim());
     let decoded = decode_css_escapes(unquoted);
     let compact: String = decoded
         .chars()
@@ -655,7 +714,8 @@ fn is_safe_css_embed_url_value(raw_arg: &str) -> bool {
 fn is_allowed_css_url(raw_arg: &str, mode: CssSanitizeMode) -> bool {
     match mode {
         CssSanitizeMode::RemoteUrlsOnly => {
-            let unquoted = strip_matching_css_quotes(raw_arg.trim());
+            let no_comments = strip_css_comments_outside_quotes(raw_arg);
+            let unquoted = strip_matching_css_quotes(no_comments.trim());
             !is_remote_url_token(&decode_css_escapes(unquoted))
         }
         CssSanitizeMode::EmbedSafe => is_safe_css_embed_url_value(raw_arg),
@@ -667,6 +727,13 @@ fn image_set_has_disallowed_string(inner: &str, mode: CssSanitizeMode) -> bool {
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i = inner[i + 2..]
+                .find("*/")
+                .map(|rel| i + 2 + rel + 2)
+                .unwrap_or(bytes.len());
+            continue;
+        }
         if b == b'"' || b == b'\'' {
             let before = inner[..i].trim_end();
             let in_type = before.to_ascii_lowercase().ends_with("type(");
@@ -691,6 +758,14 @@ fn image_set_has_disallowed_string(inner: &str, mode: CssSanitizeMode) -> bool {
         i += 1;
     }
     false
+}
+
+/// 阻断 `<style>` 内容中任何可能触发标签闭合逃逸的 `<`（如经净化拼接出的 `</style>`）。
+pub(crate) fn escape_css_for_style_tag(css: &str) -> String {
+    if !css.contains('<') {
+        return css.to_string();
+    }
+    css.replace('<', "\\3c ")
 }
 
 pub(crate) fn sanitize_css(css: &str, mode: CssSanitizeMode) -> (String, usize) {
@@ -763,8 +838,18 @@ pub(crate) fn sanitize_css(css: &str, mode: CssSanitizeMode) -> (String, usize) 
         if is_ident_boundary {
             if let Some((ident, after_ident)) = read_css_ident(css, i) {
                 let mut k = after_ident;
-                while k < len && bytes[k].is_ascii_whitespace() {
-                    k += 1;
+                loop {
+                    while k < len && bytes[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    if k + 1 < len && bytes[k] == b'/' && bytes[k + 1] == b'*' {
+                        k = css[k + 2..]
+                            .find("*/")
+                            .map(|rel| k + 2 + rel + 2)
+                            .unwrap_or(len);
+                        continue;
+                    }
+                    break;
                 }
 
                 // EmbedSafe 模式下拦截声明级的 position:fixed / behavior / -moz-binding。
@@ -1599,10 +1684,6 @@ pub fn sanitize_html_for_display(html: &str, block_remote_images: bool) -> (Stri
 // 4. WebView2 沙箱远程图片/CSS 剥离（基于 html5ever DOM）
 // ---------------------------------------------------------------------------
 
-/// Strip remote `<img>`, `<source srcset>`, `<svg><image>`, remote `background` attributes,
-/// remote CSS `url(...)` / `@import` inside `style`/`<style>`, and `<script>` blocks from HTML
-/// while preserving `<head>`, safe `<style>`, `<table>`, safe inline styles, and `data:`/`cid:`
-/// images for sandboxed WebView2 thread rendering.
 fn has_unclosed_trailing_comment(html: &str) -> bool {
     let Some(last_open) = html.rfind("<!--") else {
         return false;
@@ -1610,6 +1691,10 @@ fn has_unclosed_trailing_comment(html: &str) -> bool {
     !html[last_open + 4..].contains("-->")
 }
 
+/// Strip remote `<img>`, `<source srcset>`, `<svg><image>`, remote `background` attributes,
+/// remote CSS `url(...)` / `@import` inside `style`/`<style>`, and `<script>` blocks from HTML
+/// while preserving `<head>`, safe `<style>`, `<table>`, safe inline styles, and `data:`/`cid:`
+/// images for sandboxed WebView2 thread rendering.
 pub fn strip_remote_images_for_webview(html: &str) -> (String, usize) {
     struct WalkCfg<'a> {
         emit_doctype: bool,
@@ -1623,14 +1708,24 @@ pub fn strip_remote_images_for_webview(html: &str) -> (String, usize) {
         blocked: &mut usize,
         cfg: &WalkCfg<'_>,
         remaining_depth: usize,
+        is_tail: bool,
     ) {
         if remaining_depth == 0 {
             return;
         }
         match &node.data {
             NodeData::Document => {
-                for child in node.children.borrow().iter() {
-                    walk(child, out, blocked, cfg, remaining_depth - 1);
+                let children = node.children.borrow();
+                let len = children.len();
+                for (idx, child) in children.iter().enumerate() {
+                    walk(
+                        child,
+                        out,
+                        blocked,
+                        cfg,
+                        remaining_depth - 1,
+                        is_tail && idx + 1 == len,
+                    );
                 }
             }
             NodeData::Doctype { name, .. } => {
@@ -1643,7 +1738,7 @@ pub fn strip_remote_images_for_webview(html: &str) -> (String, usize) {
             }
             NodeData::Comment { contents } => {
                 let raw = contents.as_ref();
-                if cfg.unclosed_trailing_comment && !raw.contains("-->") {
+                if is_tail && cfg.unclosed_trailing_comment && !raw.contains("-->") {
                     let _ = write!(out, "<!--{raw}");
                 } else {
                     let safe_comment = raw.replace("-->", "--&gt;");
@@ -1657,6 +1752,12 @@ pub fn strip_remote_images_for_webview(html: &str) -> (String, usize) {
                 let attrs_ref = attrs.borrow();
 
                 if tag_lower == "script" {
+                    return;
+                }
+                if tag_lower == "meta"
+                    && find_attr(&attrs_ref, "http-equiv")
+                        .is_some_and(|v| v.trim().eq_ignore_ascii_case("refresh"))
+                {
                     return;
                 }
                 if tag_lower == "link" {
@@ -1678,6 +1779,10 @@ pub fn strip_remote_images_for_webview(html: &str) -> (String, usize) {
                 }
 
                 if tag_lower == "style" {
+                    // 非 HTML 命名空间（例如 <svg><style>）会触发实体解码并改变 rawtext 语义，直接剥离防止逃逸。
+                    if name.ns.as_ref() != HTML_NS {
+                        return;
+                    }
                     out.push_str("<style");
                     for attr in attrs_ref.iter() {
                         let attr_name = attr_name_str(attr);
@@ -1697,7 +1802,7 @@ pub fn strip_remote_images_for_webview(html: &str) -> (String, usize) {
                     let (clean_css, css_blocked) =
                         sanitize_css(&raw_css, CssSanitizeMode::RemoteUrlsOnly);
                     *blocked += css_blocked;
-                    out.push_str(&clean_css);
+                    out.push_str(&escape_css_for_style_tag(&clean_css));
                     out.push_str("</style>");
                     return;
                 }
@@ -1737,8 +1842,16 @@ pub fn strip_remote_images_for_webview(html: &str) -> (String, usize) {
                 }
                 out.push('>');
                 if !is_void_html_tag(&tag_lower) {
-                    for child in children.iter() {
-                        walk(child, out, blocked, cfg, remaining_depth - 1);
+                    let len = children.len();
+                    for (idx, child) in children.iter().enumerate() {
+                        walk(
+                            child,
+                            out,
+                            blocked,
+                            cfg,
+                            remaining_depth - 1,
+                            is_tail && idx + 1 == len,
+                        );
                     }
                     out.push_str("</");
                     out.push_str(tag_local);
@@ -1764,7 +1877,14 @@ pub fn strip_remote_images_for_webview(html: &str) -> (String, usize) {
             doctype_kw,
             unclosed_trailing_comment,
         };
-        walk(&dom.document, &mut out, &mut blocked, &cfg, MAX_DOM_DEPTH);
+        walk(
+            &dom.document,
+            &mut out,
+            &mut blocked,
+            &cfg,
+            MAX_DOM_DEPTH,
+            true,
+        );
     } else {
         let dom = parse_html_fragment(html);
         let cfg = WalkCfg {
@@ -1772,8 +1892,17 @@ pub fn strip_remote_images_for_webview(html: &str) -> (String, usize) {
             doctype_kw,
             unclosed_trailing_comment,
         };
-        for child in fragment_root_children(&dom) {
-            walk(&child, &mut out, &mut blocked, &cfg, MAX_DOM_DEPTH);
+        let children = fragment_root_children(&dom);
+        let len = children.len();
+        for (idx, child) in children.iter().enumerate() {
+            walk(
+                child,
+                &mut out,
+                &mut blocked,
+                &cfg,
+                MAX_DOM_DEPTH,
+                idx + 1 == len,
+            );
         }
     }
     (out, blocked)
@@ -2030,5 +2159,30 @@ mod tests {
         assert!(!clean.contains("<link"), "{clean}");
         assert!(clean.contains("data:image/png;base64,BBB"), "{clean}");
         assert!(clean.contains("<p>Body</p>"), "{clean}");
+    }
+
+    #[test]
+    fn strip_remote_images_blocks_style_breakout_css_bypasses_and_preserves_body_after_comment() {
+        let raw = concat!(
+            "<!-- normal comment --><p>Real body</p>",
+            "<style></st@import \"https://css.tracker.example/x.css\";yle><script>alert(1)</script></style>",
+            "<svg><style>&lt;/style&gt;&lt;img src=\"https://svg.tracker.example/x.png\"&gt;&lt;script&gt;alert(2)&lt;/script&gt;</style></svg>",
+            "<meta http-equiv=\"Refresh\" content=\"0;url=https://meta.tracker.example/\">",
+            "<style>",
+            ".c1{background:url(/*c*/\"https://c1.tracker.example/a.png\");}",
+            ".c2{background:url(/*)*/\"https://c2.tracker.example/b.png\");}",
+            ".c3{background:u\\72\r\nl(https://c3.tracker.example/c.png);}",
+            ".c4{background:image-set(/* \" */ \"https://c4.tracker.example/d.png\" 1x);}",
+            "</style>",
+            "<img src=\"https:\\\\bs.tracker.example\\p.png\"><!--"
+        );
+        let (stripped, blocked) = super::strip_remote_images_for_webview(raw);
+        assert!(stripped.contains("<p>Real body</p>"), "{stripped}");
+        assert!(!stripped.contains("</style><script>"), "{stripped}");
+        assert!(!stripped.contains("<script>"), "{stripped}");
+        assert!(!stripped.contains("alert(2)"), "{stripped}");
+        assert!(!stripped.contains("tracker.example"), "{stripped}");
+        assert!(!stripped.contains("http-equiv"), "{stripped}");
+        assert!(blocked >= 6, "blocked={blocked}, stripped={stripped}");
     }
 }

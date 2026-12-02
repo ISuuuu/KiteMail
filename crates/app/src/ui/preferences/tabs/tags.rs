@@ -38,7 +38,7 @@ impl TagsTabState {
         Self {
             name_input: cx
                 .new(|cx| InputState::new(window, cx).placeholder("标签名称（如：重要 / 待办）")),
-            color: ACCOUNT_ACCENT_COLORS[0].1.to_string(),
+            color: ACCOUNT_ACCENT_COLORS[0].0.to_string(),
             shortcut: None,
             editing_tag_id: None,
             cached_tags: Vec::new(),
@@ -74,7 +74,7 @@ impl SettingsWindow {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let store = CacheStore::open_for_data_dir(&config::data_dir())?;
+                    let store = CacheStore::open_for_data_dir_read_only(&config::data_dir())?;
                     store.list_tags()
                 })
                 .await;
@@ -304,7 +304,7 @@ pub(crate) fn render_tags(
     }
 
     let mut palette_row = h_flex().gap_1p5().flex_wrap().items_center();
-    for (idx, &(_label, hex)) in ACCOUNT_ACCENT_COLORS.iter().enumerate() {
+    for (idx, &(hex, _label)) in ACCOUNT_ACCENT_COLORS.iter().enumerate() {
         let col = avatar::parse_hex_color(hex).unwrap_or(p.accent);
         let selected = tab.color.eq_ignore_ascii_case(hex);
         palette_row = palette_row.child(

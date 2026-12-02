@@ -221,8 +221,10 @@ mod win {
     const MENU_QUIT: u32 = 1004;
     const MENU_LOCK: u32 = 1005;
 
+    type TrayEventTarget = (Arc<AtomicUsize>, Arc<AtomicBool>, TrayWakeupHub);
+
     thread_local! {
-        static TRAY_EVENT_TARGET: RefCell<Option<(Arc<AtomicUsize>, TrayWakeupHub)>> =
+        static TRAY_EVENT_TARGET: RefCell<Option<TrayEventTarget>> =
             const { RefCell::new(None) };
     }
 
@@ -240,11 +242,12 @@ mod win {
         }
         TRAY_EVENT_TARGET.with(|cell| {
             let borrowed = cell.borrow();
-            let Some((ref main_hwnd, ref wakeup)) = *borrowed else {
+            let Some((ref main_hwnd, ref minimize_pending, ref wakeup)) = *borrowed else {
                 return;
             };
             let target = main_hwnd.load(Ordering::Acquire);
             if target != 0 && target == hwnd.0 as usize {
+                minimize_pending.store(event == EVENT_SYSTEM_MINIMIZESTART, Ordering::Release);
                 wakeup.notify();
             }
         });
@@ -637,6 +640,7 @@ mod win {
         rx: Mutex<Receiver<TrayCommand>>,
         tray_hwnd: Arc<Mutex<TrayWindowSlot>>,
         main_hwnd: Arc<AtomicUsize>,
+        minimize_event_pending: Arc<AtomicBool>,
         pending_balloon: Arc<Mutex<VecDeque<Notice>>>,
         pending_tooltip: Arc<Mutex<Option<String>>>,
         lock_enabled: Arc<AtomicBool>,
@@ -651,6 +655,8 @@ mod win {
             let tray_hwnd_bg = Arc::clone(&tray_hwnd);
             let main_hwnd = Arc::new(AtomicUsize::new(0));
             let main_hwnd_bg = Arc::clone(&main_hwnd);
+            let minimize_event_pending = Arc::new(AtomicBool::new(false));
+            let minimize_event_pending_bg = Arc::clone(&minimize_event_pending);
             let pending_balloon = Arc::new(Mutex::new(VecDeque::new()));
             let pending_balloon_bg = Arc::clone(&pending_balloon);
             let pending_tooltip = Arc::new(Mutex::new(None));
@@ -722,7 +728,11 @@ mod win {
                         tray_hwnd: Arc::clone(&tray_hwnd_bg),
                         pending_balloon: Arc::clone(&pending_balloon_bg),
                     };
-                    let toast = crate::sysnotify::ToastManager::new(tx.clone(), fallback);
+                    let toast = crate::sysnotify::ToastManager::new(
+                        tx.clone(),
+                        wakeup_bg.clone(),
+                        fallback,
+                    );
 
                     let state = Rc::new(RefCell::new(TrayWindowState {
                         tx,
@@ -742,7 +752,8 @@ mod win {
                     add_tray_icon(hwnd, hicon, "KiteMail");
                     if publish_tray_window(&tray_hwnd_bg, hwnd.0 as isize) {
                         TRAY_EVENT_TARGET.with(|cell| {
-                            *cell.borrow_mut() = Some((main_hwnd_bg, wakeup_bg));
+                            *cell.borrow_mut() =
+                                Some((main_hwnd_bg, minimize_event_pending_bg, wakeup_bg));
                         });
                         let hook = SetWinEventHook(
                             EVENT_SYSTEM_MINIMIZESTART,
@@ -791,12 +802,18 @@ mod win {
                 rx: Mutex::new(rx),
                 tray_hwnd,
                 main_hwnd,
+                minimize_event_pending,
                 pending_balloon,
                 pending_tooltip,
                 lock_enabled,
                 wakeup,
                 thread: Mutex::new(Some(thread)),
             })
+        }
+
+        /// 读取并清除待确认的最小化事件标志（避免 `EVENT_SYSTEM_MINIMIZESTART` 早于 `IsIconic` 生效）。
+        pub(crate) fn take_minimize_event_pending(&self) -> bool {
+            self.minimize_event_pending.swap(false, Ordering::AcqRel)
         }
 
         /// 订阅托盘命令入队 / 主窗口最小化状态变更唤醒信号（供事件驱动消费）。
@@ -1053,6 +1070,9 @@ mod stub {
             false
         }
         pub(crate) fn is_main_window_minimized(&self) -> bool {
+            false
+        }
+        pub(crate) fn take_minimize_event_pending(&self) -> bool {
             false
         }
         pub(crate) fn show_notification(&self, _title: &str, _body: &str, _silent: bool) {}

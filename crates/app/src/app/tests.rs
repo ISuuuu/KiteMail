@@ -1885,6 +1885,26 @@ fn prefs_saver_serializes_async_and_sync_saves_in_order() {
     saver.save_sync(dir.clone(), p3).unwrap();
     let loaded_sync = config::load_preferences_in(&dir).unwrap();
     assert_eq!(loaded_sync.page_size, 200);
+
+    // 验证同一批内先 SaveSync(A) 后 Save(B) 不会出现旧的 SaveSync 覆盖新的异步 Save。
+    let p4 = AppPreferences {
+        page_size: 250,
+        ..Default::default()
+    };
+    let p5 = AppPreferences {
+        page_size: 300,
+        ..Default::default()
+    };
+    let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+    let _ = saver.tx.send(crate::app::state::PrefsSaveCmd::SaveSync {
+        data_dir: dir.clone(),
+        prefs: Box::new(p4),
+        reply: reply_tx,
+    });
+    saver.enqueue(3, dir.clone(), p5);
+    saver.flush();
+    reply_rx.recv().unwrap().unwrap();
+    assert_eq!(config::load_preferences_in(&dir).unwrap().page_size, 300);
     assert!(err_rx.try_recv().is_err());
 
     let _ = std::fs::remove_dir_all(&dir);

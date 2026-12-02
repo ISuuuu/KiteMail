@@ -1976,7 +1976,7 @@ pub(crate) fn render(
         app.list_view_cache.initial_width_refresh_queued = true;
         let entity = cx.entity();
         cx.defer(move |cx| {
-            let _ = entity.update(cx, |_, cx| cx.notify());
+            entity.update(cx, |_, cx| cx.notify());
         });
     }
 

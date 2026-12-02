@@ -30,6 +30,7 @@ impl SettingsWindow {
         }
         self.file_dialog_open = true;
         let data_dir = config::data_dir();
+        let prefs_saver = self.app.read(cx).prefs_saver.clone();
         cx.spawn(async move |this, cx| {
             enum ExportOutcome {
                 Cancelled,
@@ -39,6 +40,7 @@ impl SettingsWindow {
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
+                    prefs_saver.flush();
                     let exported = match config::export_settings_bundle_in(&data_dir) {
                         Ok(s) => s,
                         Err(e) => return ExportOutcome::BundleErr(e),
