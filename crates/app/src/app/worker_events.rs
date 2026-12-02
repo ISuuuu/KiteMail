@@ -222,7 +222,7 @@ impl HylkiApp {
                     // 后台历史索引探测；实际续排仍由下一个事件驱动点执行。
                     self.list_session.backfill.on_scope_refresh();
                 }
-                WorkerEvent::MessagesPageLoaded(page) => {
+                WorkerEvent::MessagesPageLoaded { request_id, page } => {
                     if latest_unread_preview.is_none() {
                         if let Some(msg) = page.items.iter().find(|m| m.unread) {
                             let (name, email) = split_sender(&msg.sender);
@@ -247,9 +247,19 @@ impl HylkiApp {
                             });
                         }
                     }
-                    let current_sig = self.active_list_signature();
-                    let matched_req = self.take_matching_page_request(
-                        |sig| match &sig.view {
+                    let cross_folder_search = !self.search_query.trim().is_empty()
+                        && self.search_scope == SearchScope::AllFolders;
+                    let unsolicited_matches = !cross_folder_search
+                        && match self.current_view {
+                            CurrentView::UnifiedInbox => {
+                                !self.demo_mode && page.folder_id == UNIFIED_INBOX_FOLDER_ID
+                            }
+                            CurrentView::AccountFolder => page.folder_id == self.selected_folder_id,
+                            _ => false,
+                        };
+                    let decision = self.resolve_page_response(
+                        request_id,
+                        |view| match view {
                             PageViewSignature::UnifiedInbox => {
                                 page.folder_id == UNIFIED_INBOX_FOLDER_ID
                             }
@@ -258,40 +268,11 @@ impl HylkiApp {
                             }
                             _ => false,
                         },
-                        page.offset,
+                        unsolicited_matches,
+                        true,
                     );
-
-                    if let Some(req) = matched_req {
-                        let is_fresh = req.generation == self.list_session.page_request_generation
-                            && current_sig.as_ref() == Some(&req.signature);
-                        if is_fresh {
-                            self.loading_more_local = false;
-                            self.merge_loaded_page(page, cx);
-                        } else if self.list_session.inflight_page_requests.is_empty() {
-                            self.loading_more_local = false;
-                        }
-                    } else if self.list_session.inflight_page_requests.is_empty() {
-                        // 后台同步（LoadAllCached / SyncAllAccounts / SyncFolder 等）主动推送的默认首页。
-                        self.loading_more_local = false;
-                        let page_matches = match self.current_view {
-                            CurrentView::UnifiedInbox => {
-                                !self.demo_mode && page.folder_id == UNIFIED_INBOX_FOLDER_ID
-                            }
-                            CurrentView::AccountFolder => page.folder_id == self.selected_folder_id,
-                            _ => false,
-                        };
-                        if page_matches {
-                            if self.is_default_unfiltered_list_params() {
-                                self.merge_loaded_page(page, cx);
-                            } else {
-                                self.reload_current_page(cx);
-                            }
-                        } else if matches!(
-                            self.current_view,
-                            CurrentView::UnifiedInbox | CurrentView::AccountFolder
-                        ) {
-                            self.reload_current_page(cx);
-                        }
+                    if decision == crate::app::list_actions::PageResponseDecision::Apply {
+                        self.merge_loaded_page(page, cx);
                     }
                     // 任务四：首屏页面就绪后启动后台历史索引；此后每次列表页
                     // 事件都会顺带检查是否需要续排（in-flight 保证最多一个批次）。
@@ -1174,6 +1155,7 @@ impl HylkiApp {
                     account_id,
                     message,
                 } => {
+                    self.loading_more_local = false;
                     self.pending_eml_export = None;
                     self.reader_session.pending_body_message_id = None;
                     self.reader_session.pending_mark_thread_seen = None;
@@ -1357,23 +1339,15 @@ impl HylkiApp {
                     }
                     self.after_message_moved(account_id, message_id, cx);
                 }
-                WorkerEvent::AllFoldersSearchLoaded(page) => {
-                    let current_sig = self.active_list_signature();
-                    let matched_req = self.take_matching_page_request(
-                        |sig| matches!(sig.view, PageViewSignature::AllFoldersSearch { .. }),
-                        page.offset,
+                WorkerEvent::AllFoldersSearchLoaded { request_id, page } => {
+                    let decision = self.resolve_page_response(
+                        request_id,
+                        |view| matches!(view, PageViewSignature::AllFoldersSearch { .. }),
+                        false,
+                        false,
                     );
-                    if let Some(req) = matched_req {
-                        let is_fresh = req.generation == self.list_session.page_request_generation
-                            && current_sig.as_ref() == Some(&req.signature);
-                        if is_fresh {
-                            self.loading_more_local = false;
-                            self.merge_loaded_page(page, cx);
-                        } else if self.list_session.inflight_page_requests.is_empty() {
-                            self.loading_more_local = false;
-                        }
-                    } else if self.list_session.inflight_page_requests.is_empty() {
-                        self.loading_more_local = false;
+                    if decision == crate::app::list_actions::PageResponseDecision::Apply {
+                        self.merge_loaded_page(page, cx);
                     }
                 }
                 WorkerEvent::ServerSearchResults { query, items } => {
@@ -1405,23 +1379,19 @@ impl HylkiApp {
                         }
                     }
                 }
-                WorkerEvent::UnifiedViewLoaded { view, page } => {
-                    let current_sig = self.active_list_signature();
-                    let matched_req = self.take_matching_page_request(
-                        |sig| matches!(sig.view, PageViewSignature::UnifiedView { view: v } if v == view),
-                        page.offset,
+                WorkerEvent::UnifiedViewLoaded {
+                    request_id,
+                    view,
+                    page,
+                } => {
+                    let decision = self.resolve_page_response(
+                        request_id,
+                        |v| matches!(v, PageViewSignature::UnifiedView { view: vv } if *vv == view),
+                        false,
+                        false,
                     );
-                    if let Some(req) = matched_req {
-                        let is_fresh = req.generation == self.list_session.page_request_generation
-                            && current_sig.as_ref() == Some(&req.signature);
-                        if is_fresh {
-                            self.loading_more_local = false;
-                            self.merge_loaded_page(page, cx);
-                        } else if self.list_session.inflight_page_requests.is_empty() {
-                            self.loading_more_local = false;
-                        }
-                    } else if self.list_session.inflight_page_requests.is_empty() {
-                        self.loading_more_local = false;
+                    if decision == crate::app::list_actions::PageResponseDecision::Apply {
+                        self.merge_loaded_page(page, cx);
                     }
                 }
                 WorkerEvent::TagsLoaded { tags } => {
@@ -1436,7 +1406,7 @@ impl HylkiApp {
                         });
                     }
                 }
-                WorkerEvent::KnownContactsLoaded { items } => {
+                WorkerEvent::KnownContactsLoaded { request_id, items } => {
                     // 审计第 20 项：写信补全缓存按自动收集开关过滤来源
                     //（联系人页仍用完整列表，往来统计口径不变）。开关关闭时
                     // 邮件派生的候选不再进入补全；手工 / 导入 / 已同步的
@@ -1456,12 +1426,15 @@ impl HylkiApp {
                             .cloned()
                             .collect()
                     };
-                    if let Some((req_gen, req_query)) = self.inflight_contacts_requests.pop_front()
-                    {
-                        let matches_latest = req_gen == self.contacts_request_generation
-                            && req_query == self.contacts_query;
-                        if matches_latest {
-                            if req_query.is_empty() || self.known_contacts.is_empty() {
+                    match crate::app::list_actions::classify_contacts_response(
+                        &mut self.inflight_contacts_requests,
+                        self.contacts_request_generation,
+                        &self.contacts_query,
+                        self.known_contacts.is_empty(),
+                        request_id,
+                    ) {
+                        crate::app::list_actions::ContactsResponseDecision::ApplyBoth => {
+                            if self.contacts_query.is_empty() || self.known_contacts.is_empty() {
                                 self.known_contacts = compose_items;
                             }
                             if let Some(ref c) = self.contacts {
@@ -1470,22 +1443,17 @@ impl HylkiApp {
                                     cx.notify();
                                 });
                             }
-                        } else if req_query.is_empty() && self.known_contacts.is_empty() {
+                        }
+                        crate::app::list_actions::ContactsResponseDecision::ApplyComposeOnly => {
                             self.known_contacts = compose_items;
                         }
-                    } else {
-                        // 联系人增删改 / 导入 / CardDAV 同步后的全量推送。
-                        self.known_contacts = compose_items;
-                        if self.contacts_query.trim().is_empty() {
-                            if let Some(ref c) = self.contacts {
-                                c.update(cx, |state, cx| {
-                                    state.set_contacts(items);
-                                    cx.notify();
-                                });
+                        crate::app::list_actions::ContactsResponseDecision::UnsolicitedRefreshSearch => {
+                            self.known_contacts = compose_items;
+                            if self.main_view == MainContentView::Contacts {
+                                self.request_known_contacts(cx);
                             }
-                        } else if self.main_view == MainContentView::Contacts {
-                            self.request_known_contacts(cx);
                         }
+                        crate::app::list_actions::ContactsResponseDecision::Drop => {}
                     }
                 }
                 // F-4：草稿落库回执——绑定新分配的本地草稿 ID，自动保存时显示提示。

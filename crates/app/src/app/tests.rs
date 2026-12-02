@@ -2068,3 +2068,276 @@ fn swap_signature_in_body_handles_new_reply_and_empty_transitions() {
         "\n\n-- \nBob\n\nOn Mon...\n> hi"
     );
 }
+
+#[test]
+fn page_request_id_drops_out_of_order_and_preserves_inflight_on_unsolicited_push() {
+    use crate::app::list_actions::{classify_page_response, PageResponseDecision};
+    use crate::app::{ListQuerySignature, PageViewSignature, PendingPageRequest};
+    use kitemail_mail_core::{MessageSort, QuickFilterSet};
+    use std::collections::HashMap;
+
+    let sig1 = ListQuerySignature {
+        view: PageViewSignature::AccountFolder { folder_id: 10 },
+        query: "a".to_string(),
+        quick_filters: QuickFilterSet::default(),
+        sort: MessageSort::DateNewest,
+    };
+    let sig2 = ListQuerySignature {
+        view: PageViewSignature::AccountFolder { folder_id: 10 },
+        query: "ab".to_string(),
+        quick_filters: QuickFilterSet::default(),
+        sort: MessageSort::DateNewest,
+    };
+
+    let mut inflight = HashMap::new();
+    inflight.insert(
+        1,
+        PendingPageRequest {
+            request_id: 1,
+            signature: sig1,
+            offset: 0,
+        },
+    );
+    inflight.insert(
+        2,
+        PendingPageRequest {
+            request_id: 2,
+            signature: sig2.clone(),
+            offset: 0,
+        },
+    );
+    let latest_id = 2;
+
+    // 1. Unsolicited push (request_id == 0) while active search overrides view must NOT drop/consume inflight requests.
+    let (dec0_filtered, clear0_filtered) = classify_page_response(
+        &mut inflight,
+        latest_id,
+        Some(&sig2),
+        0,
+        |v| matches!(v, PageViewSignature::AccountFolder { folder_id: 10 }),
+        true,
+        false,
+        true,
+    );
+    assert_eq!(dec0_filtered, PageResponseDecision::Drop);
+    assert!(!clear0_filtered);
+    assert_eq!(inflight.len(), 2);
+
+    // 2. request_id = 2 arrives BEFORE request_id = 1: accepted.
+    let (dec2, clear2) = classify_page_response(
+        &mut inflight,
+        latest_id,
+        Some(&sig2),
+        2,
+        |v| matches!(v, PageViewSignature::AccountFolder { folder_id: 10 }),
+        true,
+        false,
+        true,
+    );
+    assert_eq!(dec2, PageResponseDecision::Apply);
+    assert!(clear2);
+    assert_eq!(inflight.len(), 1);
+
+    // 3. Stale request_id = 1 arrives later: dropped.
+    let (dec1, _) = classify_page_response(
+        &mut inflight,
+        latest_id,
+        Some(&sig2),
+        1,
+        |v| matches!(v, PageViewSignature::AccountFolder { folder_id: 10 }),
+        true,
+        false,
+        true,
+    );
+    assert_eq!(dec1, PageResponseDecision::Drop);
+    assert!(inflight.is_empty());
+
+    // 4. Unsolicited push (request_id == 0) when view matches and no search/filter overrides it: applied.
+    let sig_unfiltered = ListQuerySignature {
+        view: PageViewSignature::UnifiedInbox,
+        query: String::new(),
+        quick_filters: QuickFilterSet::default(),
+        sort: MessageSort::DateNewest,
+    };
+    inflight.insert(
+        3,
+        PendingPageRequest {
+            request_id: 3,
+            signature: sig_unfiltered.clone(),
+            offset: 100,
+        },
+    );
+    let (dec0_ok, clear0_ok) = classify_page_response(
+        &mut inflight,
+        3,
+        Some(&sig_unfiltered),
+        0,
+        |v| matches!(v, PageViewSignature::UnifiedInbox),
+        true,
+        true,
+        true,
+    );
+    assert_eq!(dec0_ok, PageResponseDecision::Apply);
+    assert!(!clear0_ok);
+    // In-flight request 3 is NEVER consumed by request_id == 0.
+    assert!(inflight.contains_key(&3));
+}
+
+#[test]
+fn contacts_request_id_handles_out_of_order_and_unsolicited_push() {
+    use crate::app::list_actions::{classify_contacts_response, ContactsResponseDecision};
+    use std::collections::HashMap;
+
+    let mut inflight = HashMap::new();
+    inflight.insert(1, "al".to_string());
+    inflight.insert(2, "alice".to_string());
+
+    // Unsolicited push while searching must not consume inflight entries.
+    assert_eq!(
+        classify_contacts_response(&mut inflight, 2, "alice", true, 0),
+        ContactsResponseDecision::UnsolicitedRefreshSearch
+    );
+    assert_eq!(inflight.len(), 2);
+
+    // Out-of-order: 2 arrives first -> ApplyBoth; then 1 arrives -> Drop.
+    assert_eq!(
+        classify_contacts_response(&mut inflight, 2, "alice", true, 2),
+        ContactsResponseDecision::ApplyBoth
+    );
+    assert_eq!(
+        classify_contacts_response(&mut inflight, 2, "alice", false, 1),
+        ContactsResponseDecision::Drop
+    );
+    assert!(inflight.is_empty());
+
+    // Unsolicited push with empty search query applies immediately.
+    assert_eq!(
+        classify_contacts_response(&mut inflight, 2, "", false, 0),
+        ContactsResponseDecision::ApplyBoth
+    );
+}
+
+#[test]
+fn visible_message_rows_and_short_page_preload_behave_accurately() {
+    use crate::app::list_actions::{collect_visible_message_rows, should_preload_more};
+    use crate::ui::message_list::{ListRowKind, ListRowModel, MessageSourceIndex};
+    use kitemail_mail_core::MessageSummary;
+    use std::collections::HashMap;
+
+    let mk_summary = |id: u32, subject: &str| MessageSummary {
+        id,
+        account_id: 1,
+        folder_id: 1,
+        folder_path: "INBOX".to_string(),
+        uid: id,
+        sender: "alice@example.com".to_string(),
+        subject: subject.to_string(),
+        preview: String::new(),
+        date_ts: i64::from(id),
+        date_display: "10:00".to_string(),
+        unread: false,
+        flagged: false,
+        has_attachment: false,
+        recipients: String::new(),
+        thread_count: 1,
+        importance: 0,
+        tags: Vec::new(),
+        answered: false,
+        forwarded: false,
+        snoozed_until_ts: 0,
+    };
+
+    let page_items = vec![mk_summary(1, "首封本地"), mk_summary(2, "线程头")];
+    let remote_items = vec![mk_summary(99, "远端命中")];
+    let mut children = HashMap::new();
+    children.insert(2, vec![mk_summary(201, "展开子回复")]);
+
+    let rows = vec![
+        ListRowModel {
+            kind: ListRowKind::DateHeader {
+                group: "今天",
+                count: 2,
+                collapsed: false,
+            },
+        },
+        ListRowModel {
+            kind: ListRowKind::Message {
+                source: MessageSourceIndex::Page(0),
+                message_id: 1,
+                is_collapsed_head: false,
+            },
+        },
+        ListRowModel {
+            kind: ListRowKind::Message {
+                source: MessageSourceIndex::Page(1),
+                message_id: 2,
+                is_collapsed_head: false,
+            },
+        },
+        ListRowModel {
+            kind: ListRowKind::ThreadChild {
+                parent_id: 2,
+                child_index: 0,
+                message_id: 201,
+                is_last: true,
+            },
+        },
+        ListRowModel {
+            kind: ListRowKind::Message {
+                source: MessageSourceIndex::RemoteSearch(0),
+                message_id: 99,
+                is_collapsed_head: false,
+            },
+        },
+    ];
+    let visible = collect_visible_message_rows(&rows, &page_items, &remote_items, &children);
+    let ids: Vec<(usize, u32)> = visible.into_iter().map(|(ix, m)| (ix, m.id)).collect();
+    assert_eq!(ids, vec![(1, 1), (2, 2), (3, 201), (4, 99)]);
+
+    // 短页（fits_in_viewport = true, max_y <= 0）且 has_more = true 时允许预加载。
+    assert!(should_preload_more(true, true, false));
+    assert!(!should_preload_more(false, true, true));
+    assert!(!should_preload_more(true, false, false));
+    assert!(should_preload_more(true, false, true));
+}
+
+#[test]
+fn update_state_cancel_and_drop_remove_pending_temp_dir() {
+    use crate::app::state::UpdateState;
+    use kitemail_mail_core::update::UpdateInfo;
+
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir1 =
+        std::env::temp_dir().join(format!("hylki-upd-cancel-{}-{unique}", std::process::id()));
+    let dir2 = std::env::temp_dir().join(format!("hylki-upd-drop-{}-{unique}", std::process::id()));
+    std::fs::create_dir_all(&dir1).unwrap();
+    std::fs::create_dir_all(&dir2).unwrap();
+    let pkg1 = dir1.join("package.bin");
+    let pkg2 = dir2.join("package.bin");
+    std::fs::write(&pkg1, b"abc").unwrap();
+    std::fs::write(&pkg2, b"xyz").unwrap();
+
+    let info = UpdateInfo {
+        version: "1.0.0".into(),
+        current_version: "0.9.0".into(),
+        notes: String::new(),
+        pub_date: String::new(),
+        url: "https://example.com/app.exe".into(),
+        sha256: "0".repeat(64),
+        target: "windows-x86_64-installer".into(),
+    };
+
+    let mut st = UpdateState::default();
+    st.downloading = true;
+    st.pending_install = Some((info.clone(), pkg1));
+    st.cancel_install();
+    assert!(!dir1.exists());
+    assert!(!st.downloading);
+
+    st.pending_install = Some((info, pkg2));
+    drop(st);
+    assert!(!dir2.exists());
+}

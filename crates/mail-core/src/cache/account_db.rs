@@ -410,7 +410,16 @@ fn infer_folder_role(name: &str, path: &str, is_inbox: bool) -> Option<String> {
         return Some("junk".to_string());
     }
     let upper_path = path.to_ascii_uppercase();
-    if name == "归档" || upper_path.contains("ARCHIVE") {
+    let upper_name = name.to_ascii_uppercase();
+    if name.contains("归档")
+        || upper_name.contains("ARCHIVE")
+        || upper_path.contains("ARCHIVE")
+        || upper_path == "[GMAIL]/ALL MAIL"
+        || upper_path == "[GMAIL].ALL MAIL"
+        || path.eq_ignore_ascii_case("[Gmail]/所有邮件")
+        || path.eq_ignore_ascii_case("[Gmail].所有邮件")
+        || name == "所有邮件"
+    {
         return Some("archive".to_string());
     }
     if name == "已发送" || upper_path.contains("SENT") {
@@ -5809,4 +5818,34 @@ fn store_body_step2(
         return Err(SqliteOpError::from_sqlite("提交正文缓存事务失败", err));
     }
     Ok(old_paths)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::infer_folder_role;
+
+    #[test]
+    fn infer_folder_role_detects_archive_variants() {
+        assert_eq!(
+            infer_folder_role("本地归档", "Custom/Archive-CN", false).as_deref(),
+            Some("archive")
+        );
+        assert_eq!(
+            infer_folder_role("归档文件夹", "Folder123", false).as_deref(),
+            Some("archive")
+        );
+        assert_eq!(
+            infer_folder_role("Archive", "INBOX.Archive", false).as_deref(),
+            Some("archive")
+        );
+        assert_eq!(
+            infer_folder_role("All Mail", "[Gmail]/All Mail", false).as_deref(),
+            Some("archive")
+        );
+        assert_eq!(
+            infer_folder_role("所有邮件", "[Gmail]/所有邮件", false).as_deref(),
+            Some("archive")
+        );
+        assert_eq!(infer_folder_role("工作", "Work", false), None);
+    }
 }

@@ -11,7 +11,7 @@ use gpui_kit::{
     SharedString, Styled, Window,
 };
 use kitemail_mail_core::config::{self, ContactSourceEntry};
-use kitemail_mail_core::{secrets, MailRequest};
+use kitemail_mail_core::secrets;
 
 use crate::app::HylkiApp;
 use crate::theme::HylkiPalette;
@@ -192,14 +192,10 @@ impl SettingsWindow {
                 }
                 if ok {
                     this.app.update(cx, |app, _| {
-                        if let Some(ref w) = app.worker {
-                            w.send(MailRequest::ListKnownContacts {
-                                query: String::new(),
-                                offset: 0,
-                                limit: 500,
-                                auto_collect: app.prefs.contacts_auto_collect_senders,
-                            });
-                        }
+                        app.send_known_contacts_request(
+                            String::new(),
+                            app.prefs.contacts_auto_collect_senders,
+                        );
                     });
                 }
                 cx.notify();
@@ -244,14 +240,7 @@ pub(crate) fn render_contacts_sources(
                         app.mutate_preferences(cx, |prefs| {
                             prefs.contacts_auto_collect_senders = val;
                         });
-                        if let Some(ref w) = app.worker {
-                            w.send(MailRequest::ListKnownContacts {
-                                query: String::new(),
-                                offset: 0,
-                                limit: 500,
-                                auto_collect: val,
-                            });
-                        }
+                        app.send_known_contacts_request(String::new(), val);
                     });
                 },
             ),
@@ -426,16 +415,10 @@ pub(crate) fn render_contacts_sources(
                                                     });
                                                 }
                                                 app_after.update(cx, |app, _| {
-                                                    if let Some(ref w) = app.worker {
-                                                        w.send(MailRequest::ListKnownContacts {
-                                                            query: String::new(),
-                                                            offset: 0,
-                                                            limit: 500,
-                                                            auto_collect: app
-                                                                .prefs
-                                                                .contacts_auto_collect_senders,
-                                                        });
-                                                    }
+                                                    app.send_known_contacts_request(
+                                                        String::new(),
+                                                        app.prefs.contacts_auto_collect_senders,
+                                                    );
                                                 });
                                                 cx.notify();
                                             });

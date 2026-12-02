@@ -107,8 +107,14 @@ impl HylkiApp {
     }
 
     pub(crate) fn reset_list_pagination(&mut self) {
-        self.list_session.page_request_generation =
-            self.list_session.page_request_generation.wrapping_add(1);
+        let next = self
+            .list_session
+            .next_page_request_id
+            .wrapping_add(1)
+            .max(1);
+        self.list_session.next_page_request_id = next;
+        self.list_session.page_request_generation = next;
+        self.list_session.inflight_page_requests.clear();
         self.list_session.loaded_limit = self.prefs.page_size;
         self.loading_more_local = false;
         self.loading_more_remote = false;
@@ -153,21 +159,29 @@ impl HylkiApp {
         })
     }
 
-    pub(super) fn take_matching_page_request(
+    pub(super) fn resolve_page_response(
         &mut self,
-        matches_view: impl Fn(&ListQuerySignature) -> bool,
-        offset: usize,
-    ) -> Option<PendingPageRequest> {
-        let pos = self
-            .list_session
-            .inflight_page_requests
-            .iter()
-            .position(|req| req.offset == offset && matches_view(&req.signature))?;
-        let mut matched = None;
-        for _ in 0..=pos {
-            matched = self.list_session.inflight_page_requests.pop_front();
+        request_id: u64,
+        matches_req_view: impl Fn(&PageViewSignature) -> bool,
+        unsolicited_matches_current_view: bool,
+        allow_unsolicited: bool,
+    ) -> PageResponseDecision {
+        let current_sig = self.active_list_signature();
+        let default_unfiltered = self.is_default_unfiltered_list_params();
+        let (decision, clear_loading_more) = classify_page_response(
+            &mut self.list_session.inflight_page_requests,
+            self.list_session.page_request_generation,
+            current_sig.as_ref(),
+            request_id,
+            matches_req_view,
+            unsolicited_matches_current_view,
+            default_unfiltered,
+            allow_unsolicited,
+        );
+        if clear_loading_more {
+            self.loading_more_local = false;
         }
-        matched
+        decision
     }
 
     pub(crate) fn reload_current_page(&mut self, cx: &mut Context<Self>) {
@@ -245,20 +259,30 @@ impl HylkiApp {
         let cross_folder_search =
             !self.search_query.trim().is_empty() && self.search_scope == SearchScope::AllFolders;
         if let Some(ref w) = self.worker {
-            self.list_session.page_request_generation =
-                self.list_session.page_request_generation.wrapping_add(1);
+            let request_id = self
+                .list_session
+                .next_page_request_id
+                .wrapping_add(1)
+                .max(1);
+            self.list_session.next_page_request_id = request_id;
+            self.list_session.page_request_generation = request_id;
             if self.list_session.inflight_page_requests.len() >= 32 {
-                self.list_session.inflight_page_requests.pop_front();
+                let cutoff = request_id.saturating_sub(16);
+                self.list_session
+                    .inflight_page_requests
+                    .retain(|id, _| *id >= cutoff);
             }
-            self.list_session
-                .inflight_page_requests
-                .push_back(PendingPageRequest {
-                    generation: self.list_session.page_request_generation,
+            self.list_session.inflight_page_requests.insert(
+                request_id,
+                PendingPageRequest {
+                    request_id,
                     signature,
                     offset,
-                });
+                },
+            );
             if cross_folder_search {
                 w.send(MailRequest::SearchAllFolders {
+                    request_id,
                     query: self.search_query.clone(),
                     account_id: self.search_account_id,
                     quick_filters,
@@ -271,6 +295,7 @@ impl HylkiApp {
             match self.current_view {
                 CurrentView::UnifiedInbox => {
                     w.send(MailRequest::LoadUnifiedInbox {
+                        request_id,
                         query: self.search_query.clone(),
                         filter: MessageFilter::All,
                         quick_filters,
@@ -288,6 +313,7 @@ impl HylkiApp {
                 | CurrentView::Snoozed => {
                     if let Some(view) = self.current_view.unified() {
                         w.send(MailRequest::LoadUnifiedView {
+                            request_id,
                             view,
                             query: self.search_query.clone(),
                             filter: MessageFilter::All,
@@ -300,6 +326,7 @@ impl HylkiApp {
                 }
                 CurrentView::AccountFolder => {
                     w.send(MailRequest::LoadMessagesPage {
+                        request_id,
                         folder_id: self.selected_folder_id,
                         query: self.search_query.clone(),
                         filter: MessageFilter::All,
@@ -1607,14 +1634,16 @@ impl HylkiApp {
         }
     }
 
-    /// 滚动位置接近底部（距底不足约 3 行高度）时自动预加载下一批 100 条。
+    /// 滚动位置接近底部（距底不足约 3 行高度）或短页未占满视口且仍有更多数据时自动预加载下一批 100 条。
     pub(crate) fn maybe_preload_more(&mut self, cx: &mut Context<Self>) {
         if self.current_view == CurrentView::Drafts && !self.demo_mode {
             return;
         }
+        let has_more = self.current_page.items.len() < self.current_page.total
+            || self.current_view_has_more_remote();
         let max_y = self.list_state.max_offset_for_scrollbar().y.abs();
         let offset_y = (-self.list_state.scroll_px_offset_for_scrollbar().y).max(px(0.0));
-        if max_y > px(0.0) && offset_y + px(240.0) >= max_y {
+        if should_preload_more(has_more, max_y <= px(0.0), offset_y + px(240.0) >= max_y) {
             self.trigger_load_more(cx);
         }
     }
@@ -2470,23 +2499,35 @@ impl HylkiApp {
         if self.current_view == CurrentView::Drafts && !self.demo_mode {
             return;
         }
-        let items = &self.current_page.items;
+        let vm = crate::ui::message_list::ensure_view_model(self);
+        let visible = collect_visible_message_rows(
+            &vm.rows,
+            &self.current_page.items,
+            &self.server_search_results,
+            &self.thread_children_cache,
+        );
         let current_idx = self.selected_message.as_ref().and_then(|sel| {
-            resolve_selected_list_index(items, sel, |id| self.is_collapsed_thread_head(id))
+            visible
+                .iter()
+                .position(|(_, m)| m.id == sel.id)
+                .or_else(|| {
+                    visible.iter().position(|(_, m)| {
+                        self.is_collapsed_thread_head(m.id)
+                            && sel.thread_messages.iter().any(|tm| tm.id == m.id)
+                    })
+                })
         });
-        let Some(next_idx) = next_adjacent_index(current_idx, items.len(), delta) else {
+        let Some(next_idx) = next_adjacent_index(current_idx, visible.len(), delta) else {
             return;
         };
-        let msg = items[next_idx].clone();
+        let (row_ix, msg) = visible[next_idx].clone();
         // P3：键盘导航视为列表持焦点，并把键盘游标移到该行（对齐 Linux j/k 的
         // .kbd-cursor：点击行后由行点击处理器清除）。
         self.list_focused = true;
         self.kbd_cursor_message_id = Some(msg.id);
         self.selected_message_ids.clear();
-        let vm = crate::ui::message_list::ensure_view_model(self);
-        if let Some(&row_ix) = vm.message_row_map.get(&msg.id) {
-            self.list_state.scroll_to_reveal_item(row_ix);
-        }
+        let target_row_ix = vm.message_row_map.get(&msg.id).copied().unwrap_or(row_ix);
+        self.list_state.scroll_to_reveal_item(target_row_ix);
         self.select_message(
             msg.account_id,
             msg.id,
@@ -2496,6 +2537,95 @@ impl HylkiApp {
             cx,
         );
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PageResponseDecision {
+    Apply,
+    Drop,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn classify_page_response(
+    inflight: &mut HashMap<u64, PendingPageRequest>,
+    latest_request_id: u64,
+    current_sig: Option<&ListQuerySignature>,
+    request_id: u64,
+    matches_req_view: impl Fn(&PageViewSignature) -> bool,
+    unsolicited_matches_current_view: bool,
+    default_unfiltered: bool,
+    allow_unsolicited: bool,
+) -> (PageResponseDecision, bool) {
+    if request_id > 0 {
+        let Some(req) = inflight.remove(&request_id) else {
+            return (PageResponseDecision::Drop, inflight.is_empty());
+        };
+        let is_fresh = req.request_id == latest_request_id
+            && current_sig == Some(&req.signature)
+            && matches_req_view(&req.signature.view);
+        let clear_loading = is_fresh || inflight.is_empty();
+        let decision = if is_fresh {
+            PageResponseDecision::Apply
+        } else {
+            PageResponseDecision::Drop
+        };
+        (decision, clear_loading)
+    } else {
+        let decision =
+            if allow_unsolicited && unsolicited_matches_current_view && default_unfiltered {
+                PageResponseDecision::Apply
+            } else {
+                PageResponseDecision::Drop
+            };
+        (decision, false)
+    }
+}
+
+pub(crate) fn should_preload_more(
+    has_more: bool,
+    fits_in_viewport: bool,
+    near_bottom: bool,
+) -> bool {
+    has_more && (fits_in_viewport || near_bottom)
+}
+
+pub(crate) fn collect_visible_message_rows(
+    rows: &[crate::ui::message_list::ListRowModel],
+    page_items: &[MessageSummary],
+    remote_items: &[MessageSummary],
+    thread_children_cache: &HashMap<u32, Vec<MessageSummary>>,
+) -> Vec<(usize, MessageSummary)> {
+    let mut visible = Vec::with_capacity(rows.len());
+    for (row_ix, row) in rows.iter().enumerate() {
+        match row.kind {
+            crate::ui::message_list::ListRowKind::Message { source, .. } => {
+                let msg = match source {
+                    crate::ui::message_list::MessageSourceIndex::Page(ix) => page_items.get(ix),
+                    crate::ui::message_list::MessageSourceIndex::RemoteSearch(ix) => {
+                        remote_items.get(ix)
+                    }
+                };
+                if let Some(m) = msg {
+                    visible.push((row_ix, m.clone()));
+                }
+            }
+            crate::ui::message_list::ListRowKind::ThreadChild {
+                parent_id,
+                child_index,
+                ..
+            } => {
+                if let Some(m) = thread_children_cache
+                    .get(&parent_id)
+                    .and_then(|children| children.get(child_index))
+                {
+                    visible.push((row_ix, m.clone()));
+                }
+            }
+            crate::ui::message_list::ListRowKind::DateHeader { .. }
+            | crate::ui::message_list::ListRowKind::Draft { .. } => {}
+        }
+    }
+    visible
 }
 
 pub(crate) fn next_adjacent_index(
@@ -2651,6 +2781,41 @@ pub(super) fn collect_same_folder_unread_thread_targets(
 
 /// 在列表页中定位当前选中详情对应的行下标；若停留在折叠会话的旧卡片上，
 /// 则回退到所属折叠会话的代表行。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ContactsResponseDecision {
+    ApplyBoth,
+    ApplyComposeOnly,
+    UnsolicitedRefreshSearch,
+    Drop,
+}
+
+pub(crate) fn classify_contacts_response(
+    inflight: &mut HashMap<u64, String>,
+    latest_request_id: u64,
+    current_query: &str,
+    known_contacts_empty: bool,
+    request_id: u64,
+) -> ContactsResponseDecision {
+    if request_id > 0 {
+        let Some(req_query) = inflight.remove(&request_id) else {
+            return ContactsResponseDecision::Drop;
+        };
+        let is_latest = request_id == latest_request_id;
+        if is_latest && req_query == current_query {
+            ContactsResponseDecision::ApplyBoth
+        } else if is_latest && req_query.is_empty() && known_contacts_empty {
+            ContactsResponseDecision::ApplyComposeOnly
+        } else {
+            ContactsResponseDecision::Drop
+        }
+    } else if current_query.trim().is_empty() {
+        ContactsResponseDecision::ApplyBoth
+    } else {
+        ContactsResponseDecision::UnsolicitedRefreshSearch
+    }
+}
+
+#[cfg(test)]
 pub(super) fn resolve_selected_list_index(
     items: &[MessageSummary],
     selected: &MessageDetail,

@@ -285,12 +285,13 @@ pub(crate) struct MailDirMigration {
     stats: (usize, u64),
     committed: bool,
     _src_guard: Option<ExclusiveMaintenanceGuard>,
+    _dst_guard: Option<ExclusiveMaintenanceGuard>,
 }
 
 impl MailDirMigration {
     pub(crate) fn copy(src_dir: &Path, dst_dir: &Path) -> Result<Self, String> {
-        let src_guard = StorageCoordinator::global().acquire_exclusive_maintenance(src_dir)?;
-        let _dst_guard = StorageCoordinator::global().acquire_exclusive_maintenance(dst_dir)?;
+        let (first_guard, second_guard) =
+            StorageCoordinator::global().acquire_exclusive_maintenance_pair(src_dir, dst_dir)?;
         fs::create_dir_all(dst_dir)
             .map_err(|e| format!("创建目标邮件目录失败 ({}): {e}", dst_dir.display()))?;
         let dst_dir = fs::canonicalize(dst_dir)
@@ -303,7 +304,8 @@ impl MailDirMigration {
                     published: Vec::new(),
                     stats: (0, 0),
                     committed: false,
-                    _src_guard: Some(src_guard),
+                    _src_guard: Some(first_guard),
+                    _dst_guard: second_guard,
                 });
             }
             Err(e) => return Err(format!("读取源目录失败 ({}): {e}", src_dir.display())),
@@ -333,7 +335,8 @@ impl MailDirMigration {
             published: Vec::new(),
             stats: (0, 0),
             committed: false,
-            _src_guard: Some(src_guard),
+            _src_guard: Some(first_guard),
+            _dst_guard: second_guard,
         };
         for (source, name) in &accounts {
             checkpoint_source_account_dbs(source)?;
@@ -361,6 +364,30 @@ impl MailDirMigration {
     pub(crate) fn commit(&mut self) {
         self.committed = true;
         self._src_guard.take();
+        self._dst_guard.take();
+    }
+
+    pub(crate) fn rollback_published(&mut self) {
+        self.committed = false;
+        let _temp_guard = if self._dst_guard.is_none() {
+            self.published
+                .first()
+                .and_then(|p| p.parent())
+                .or_else(|| self.staging.parent())
+                .and_then(|dir| {
+                    StorageCoordinator::global()
+                        .acquire_exclusive_maintenance(dir)
+                        .ok()
+                })
+        } else {
+            None
+        };
+        for path in self.published.drain(..) {
+            let _ = fs::remove_dir_all(&path);
+        }
+        if !self.staging.as_os_str().is_empty() {
+            let _ = fs::remove_dir_all(&self.staging);
+        }
     }
 }
 
@@ -375,6 +402,7 @@ impl Drop for MailDirMigration {
             let _ = fs::remove_dir_all(&self.staging);
         }
         self._src_guard.take();
+        self._dst_guard.take();
     }
 }
 

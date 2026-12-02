@@ -26,8 +26,6 @@ type SharedAsyncCache = Arc<std::sync::Mutex<Option<CacheStore>>>;
 const EXTERNAL_REQ_CHANNEL_CAP: usize = 512;
 /// Bounded capacity for internal watcher / timer / maintenance wakeups.
 const INTERNAL_CMD_CHANNEL_CAP: usize = 256;
-/// Bounded capacity for serialized FIFO local SQLite/config writes.
-const LOCAL_WRITE_CHANNEL_CAP: usize = 512;
 /// Bounded capacity for the worker -> UI event channel.
 const WORKER_EVENT_CHANNEL_CAP: usize = 4096;
 
@@ -60,6 +58,7 @@ impl TaskRegistry {
             .next_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tasks_for_guard = Arc::clone(&self.tasks);
+        let mut guard = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
         let handle = tokio::spawn(async move {
             let _guard = TaskCleanupGuard {
                 id,
@@ -67,9 +66,7 @@ impl TaskRegistry {
             };
             fut.await;
         });
-        if let Ok(mut guard) = self.tasks.lock() {
-            guard.insert(id, handle.abort_handle());
-        }
+        guard.insert(id, handle.abort_handle());
     }
 
     fn abort_all(&self) {
@@ -457,15 +454,28 @@ impl CacheHandle {
         let generation = Arc::clone(&self.generation);
         let closed = Arc::clone(&self.closed);
         tokio::task::spawn_blocking(move || {
+            let mut guard = inner.lock().map_err(|_| "异步缓存锁已损坏".to_string())?;
             if closed.load(std::sync::atomic::Ordering::Acquire)
                 || generation.load(std::sync::atomic::Ordering::Acquire) != expected_gen
             {
                 return Err("缓存正在切换或已关闭".to_string());
             }
-            with_shared_cache(&inner, &data_dir, f)
+            with_shared_cache_locked(&mut guard, &data_dir, f)
         })
         .await
         .map_err(|e| format!("数据库工作任务异常: {e}"))?
+    }
+
+    async fn close_account(&self, account_id: u32) {
+        let inner = Arc::clone(&self.inner);
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(mut guard) = inner.lock() {
+                if let Some(ref mut c) = *guard {
+                    c.close_account_handle(account_id);
+                }
+            }
+        })
+        .await;
     }
 
     async fn checkpoint_and_close(&self, bump_gen: bool, mark_closed: bool) {
@@ -473,18 +483,17 @@ impl CacheHandle {
         let generation = Arc::clone(&self.generation);
         let closed = Arc::clone(&self.closed);
         let _ = tokio::task::spawn_blocking(move || {
+            let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
             if mark_closed {
                 closed.store(true, std::sync::atomic::Ordering::Release);
             }
             if bump_gen {
                 generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             }
-            if let Ok(mut guard) = inner.lock() {
-                if let Some(ref mut c) = *guard {
-                    c.checkpoint_and_close_all();
-                }
-                *guard = None;
+            if let Some(ref mut c) = *guard {
+                c.checkpoint_and_close_all();
             }
+            *guard = None;
         })
         .await;
     }
@@ -994,12 +1003,11 @@ fn is_sqlite_fatal_or_lock_error(err: &str) -> bool {
         || lower.contains("no such table")
 }
 
-fn with_shared_cache<T>(
-    shared: &SharedAsyncCache,
+fn with_shared_cache_locked<T>(
+    guard: &mut Option<CacheStore>,
     data_dir: &Path,
     f: impl FnOnce(&mut CacheStore) -> Result<T, String>,
 ) -> Result<T, String> {
-    let mut guard = shared.lock().map_err(|_| "异步缓存锁已损坏".to_string())?;
     if guard.is_none() {
         *guard = Some(open_existing_or_create_cache(data_dir)?);
     }
@@ -1013,6 +1021,16 @@ fn with_shared_cache<T>(
         }
     }
     res
+}
+
+#[cfg(test)]
+fn with_shared_cache<T>(
+    shared: &SharedAsyncCache,
+    data_dir: &Path,
+    f: impl FnOnce(&mut CacheStore) -> Result<T, String>,
+) -> Result<T, String> {
+    let mut guard = shared.lock().map_err(|_| "异步缓存锁已损坏".to_string())?;
+    with_shared_cache_locked(&mut guard, data_dir, f)
 }
 
 #[derive(Clone)]
@@ -1243,7 +1261,7 @@ struct WorkerContext {
     tasks: TaskRegistry,
     background: BackgroundTasks,
     internal_tx: tokio::sync::mpsc::Sender<InternalCmd>,
-    local_write_tx: tokio::sync::mpsc::Sender<LocalWriteCmd>,
+    local_write_tx: tokio::sync::mpsc::UnboundedSender<LocalWriteCmd>,
     evt_tx: EventSender,
 }
 
@@ -1293,8 +1311,7 @@ async fn worker_loop(
     let outbox_slots = SlotLocks::default();
     let (internal_tx, mut internal_rx) =
         tokio::sync::mpsc::channel::<InternalCmd>(INTERNAL_CMD_CHANNEL_CAP);
-    let (local_write_tx, local_write_rx) =
-        tokio::sync::mpsc::channel::<LocalWriteCmd>(LOCAL_WRITE_CHANNEL_CAP);
+    let (local_write_tx, local_write_rx) = tokio::sync::mpsc::unbounded_channel::<LocalWriteCmd>();
     let (internal_shutdown_tx, internal_shutdown_rx) = tokio::sync::watch::channel(false);
 
     let background = BackgroundTasks::new(
@@ -1425,7 +1442,7 @@ async fn worker_loop(
         match wake {
             LoopWake::Shutdown | LoopWake::External(None) => break,
             LoopWake::Timer => {
-                let _ = local_write_tx.try_send(LocalWriteCmd::DeliverDueOutboxTick);
+                let _ = local_write_tx.send(LocalWriteCmd::DeliverDueOutboxTick);
                 if last_snooze_check.elapsed() >= OUTBOX_TICK_MAX {
                     let cache_for_snooze = main_cache.clone();
                     let evt_for_snooze = evt_tx.clone();
@@ -1472,11 +1489,7 @@ async fn worker_loop(
                 let req = *req;
                 if matches!(req, MailRequest::PrepareQuit) {
                     let (fence_tx, fence_rx) = tokio::sync::oneshot::channel();
-                    if local_write_tx
-                        .send(LocalWriteCmd::Fence(fence_tx))
-                        .await
-                        .is_ok()
-                    {
+                    if local_write_tx.send(LocalWriteCmd::Fence(fence_tx)).is_ok() {
                         let _ = tokio::time::timeout(Duration::from_secs(2), fence_rx).await;
                     }
                     let _ = internal_shutdown_tx.send(true);
@@ -1608,7 +1621,6 @@ async fn handle_change_mail_data_dir(
     if ctx
         .local_write_tx
         .send(LocalWriteCmd::Fence(fence_tx))
-        .await
         .is_ok()
     {
         let _ = tokio::time::timeout(Duration::from_secs(5), fence_rx).await;
@@ -1629,31 +1641,51 @@ async fn handle_change_mail_data_dir(
     let new_dir_cl = new_dir.clone();
     let switch_result = tokio::task::spawn_blocking(move || {
         crate::cache::validate_target_mail_dir(&current_dir_cl, &new_dir_cl)?;
-        let mut migration = if matches!(mode, crate::cache::MailDirSwitchMode::MigrateCurrent) {
-            Some(crate::cache::migrate::MailDirMigration::copy(
-                &current_dir_cl,
-                &new_dir_cl,
-            )?)
-        } else {
-            None
-        };
-        let (copied_files, copied_bytes) = migration.as_ref().map_or((0, 0), |m| m.stats());
-        let reopened = CacheStore::open_split(&data_dir_cl, &new_dir_cl)
-            .map_err(|err| format!("打开新邮件存储目录失败，已回滚原目录: {err}"))?;
-        config::save_storage_config_in(
-            &data_dir_cl,
-            &config::StorageConfig {
-                mail_data_dir: if is_default_target {
-                    None
-                } else {
-                    Some(new_dir_cl.to_string_lossy().into_owned())
-                },
+        let prev_storage_cfg = config::load_storage_config_in(&data_dir_cl).unwrap_or_default();
+        let new_storage_cfg = config::StorageConfig {
+            mail_data_dir: if is_default_target {
+                None
+            } else {
+                Some(new_dir_cl.to_string_lossy().into_owned())
             },
-        )?;
-        if let Some(migration) = migration.as_mut() {
+        };
+        if matches!(mode, crate::cache::MailDirSwitchMode::MigrateCurrent) {
+            let mut migration =
+                crate::cache::migrate::MailDirMigration::copy(&current_dir_cl, &new_dir_cl)?;
+            let (copied_files, copied_bytes) = migration.stats();
+            config::save_storage_config_in(&data_dir_cl, &new_storage_cfg)?;
+            crate::cache::StorageCoordinator::global()
+                .register_active_mail_dir(&data_dir_cl, &new_dir_cl);
             migration.commit();
+            let reopened = match CacheStore::open_split(&data_dir_cl, &new_dir_cl) {
+                Ok(store) => store,
+                Err(err) => {
+                    let _ = config::save_storage_config_in(&data_dir_cl, &prev_storage_cfg);
+                    crate::cache::StorageCoordinator::global()
+                        .register_active_mail_dir(&data_dir_cl, &current_dir_cl);
+                    migration.rollback_published();
+                    return Err(format!("打开新邮件存储目录失败，已回滚原目录: {err}"));
+                }
+            };
+            Ok::<_, String>((copied_files, copied_bytes, reopened))
+        } else {
+            let reuse_guards = crate::cache::StorageCoordinator::global()
+                .acquire_exclusive_maintenance_pair(&current_dir_cl, &new_dir_cl)?;
+            config::save_storage_config_in(&data_dir_cl, &new_storage_cfg)?;
+            crate::cache::StorageCoordinator::global()
+                .register_active_mail_dir(&data_dir_cl, &new_dir_cl);
+            drop(reuse_guards);
+            let reopened = match CacheStore::open_split(&data_dir_cl, &new_dir_cl) {
+                Ok(store) => store,
+                Err(err) => {
+                    let _ = config::save_storage_config_in(&data_dir_cl, &prev_storage_cfg);
+                    crate::cache::StorageCoordinator::global()
+                        .register_active_mail_dir(&data_dir_cl, &current_dir_cl);
+                    return Err(format!("打开新邮件存储目录失败，已回滚原目录: {err}"));
+                }
+            };
+            Ok::<_, String>((0, 0, reopened))
         }
-        Ok::<_, String>((copied_files, copied_bytes, reopened))
     })
     .await
     .map_err(|e| format!("邮件目录切换线程异常: {e}"))
@@ -1834,7 +1866,10 @@ async fn handle_change_mail_data_dir(
                 page_size,
             ) {
                 Ok(page) => {
-                    let _ = evt_cl.send(WorkerEvent::MessagesPageLoaded(page));
+                    let _ = evt_cl.send(WorkerEvent::MessagesPageLoaded {
+                        request_id: 0,
+                        page,
+                    });
                 }
                 Err(err) => {
                     let _ = evt_cl.send(WorkerEvent::Error {
@@ -2253,7 +2288,10 @@ impl BackgroundJob {
                     })
                     .await
                 {
-                    let _ = evt_tx.send(WorkerEvent::MessagesPageLoaded(page));
+                    let _ = evt_tx.send(WorkerEvent::MessagesPageLoaded {
+                        request_id: 0,
+                        page,
+                    });
                 }
             }
             Self::SyncAccount {
@@ -2943,17 +2981,7 @@ async fn run_graph_fast_poll_fallback(
 }
 
 fn dispatch_local_write(ctx: &WorkerContext, cmd: LocalWriteCmd) {
-    if let Err(err) = ctx.local_write_tx.try_send(cmd) {
-        match err {
-            tokio::sync::mpsc::error::TrySendError::Full(cmd) => {
-                let tx = ctx.local_write_tx.clone();
-                ctx.tasks.spawn(async move {
-                    let _ = tx.send(cmd).await;
-                });
-            }
-            tokio::sync::mpsc::error::TrySendError::Closed(_) => {}
-        }
-    }
+    let _ = ctx.local_write_tx.send(cmd);
 }
 
 fn spawn_in_account_slot<F, Fut>(ctx: &WorkerContext, account_id: u32, f: F)
@@ -3032,6 +3060,7 @@ fn dispatch_request(ctx: &WorkerContext, req: MailRequest) {
         | MailRequest::SetMeteredNetwork { .. } => {}
 
         MailRequest::LoadUnifiedInbox {
+            request_id,
             query,
             filter,
             quick_filters,
@@ -3053,7 +3082,9 @@ fn dispatch_request(ctx: &WorkerContext, req: MailRequest) {
                     .await
                 {
                     Ok(page) => {
-                        let _ = ctx.evt_tx.send(WorkerEvent::MessagesPageLoaded(page));
+                        let _ = ctx
+                            .evt_tx
+                            .send(WorkerEvent::MessagesPageLoaded { request_id, page });
                     }
                     Err(e) => {
                         let _ = ctx.evt_tx.send(WorkerEvent::Error {
@@ -3066,6 +3097,7 @@ fn dispatch_request(ctx: &WorkerContext, req: MailRequest) {
         }
 
         MailRequest::LoadMessagesPage {
+            request_id,
             folder_id,
             query,
             filter,
@@ -3087,7 +3119,9 @@ fn dispatch_request(ctx: &WorkerContext, req: MailRequest) {
                     .await
                 {
                     Ok(page) => {
-                        let _ = ctx.evt_tx.send(WorkerEvent::MessagesPageLoaded(page));
+                        let _ = ctx
+                            .evt_tx
+                            .send(WorkerEvent::MessagesPageLoaded { request_id, page });
                     }
                     Err(e) => {
                         let _ = ctx.evt_tx.send(WorkerEvent::Error {
@@ -3100,6 +3134,7 @@ fn dispatch_request(ctx: &WorkerContext, req: MailRequest) {
         }
 
         MailRequest::SearchAllFolders {
+            request_id,
             query,
             account_id,
             quick_filters,
@@ -3132,7 +3167,9 @@ fn dispatch_request(ctx: &WorkerContext, req: MailRequest) {
                     .await
                 {
                     Ok(page) => {
-                        let _ = ctx.evt_tx.send(WorkerEvent::AllFoldersSearchLoaded(page));
+                        let _ = ctx
+                            .evt_tx
+                            .send(WorkerEvent::AllFoldersSearchLoaded { request_id, page });
                     }
                     Err(e) => {
                         let _ = ctx.evt_tx.send(WorkerEvent::Error {
@@ -3550,6 +3587,7 @@ fn dispatch_request(ctx: &WorkerContext, req: MailRequest) {
         }
 
         MailRequest::LoadUnifiedView {
+            request_id,
             view,
             query,
             filter,
@@ -3590,9 +3628,11 @@ fn dispatch_request(ctx: &WorkerContext, req: MailRequest) {
                     .await;
                 match result {
                     Ok(page) => {
-                        let _ = ctx
-                            .evt_tx
-                            .send(WorkerEvent::UnifiedViewLoaded { view, page });
+                        let _ = ctx.evt_tx.send(WorkerEvent::UnifiedViewLoaded {
+                            request_id,
+                            view,
+                            page,
+                        });
                     }
                     Err(e) => {
                         let _ = ctx.evt_tx.send(WorkerEvent::Error {
@@ -3632,6 +3672,7 @@ fn dispatch_request(ctx: &WorkerContext, req: MailRequest) {
         }
 
         MailRequest::ListKnownContacts {
+            request_id,
             query,
             offset,
             limit,
@@ -3654,7 +3695,9 @@ fn dispatch_request(ctx: &WorkerContext, req: MailRequest) {
                     .await
                 {
                     Ok(items) => {
-                        let _ = ctx.evt_tx.send(WorkerEvent::KnownContactsLoaded { items });
+                        let _ = ctx
+                            .evt_tx
+                            .send(WorkerEvent::KnownContactsLoaded { request_id, items });
                     }
                     Err(e) => {
                         let _ = ctx.evt_tx.send(WorkerEvent::Error {
@@ -3874,7 +3917,7 @@ fn dispatch_request(ctx: &WorkerContext, req: MailRequest) {
 
 async fn local_write_loop(
     ctx: WorkerContext,
-    mut rx: tokio::sync::mpsc::Receiver<LocalWriteCmd>,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<LocalWriteCmd>,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) {
     loop {
@@ -4229,7 +4272,7 @@ async fn handle_local_write_cmd(ctx: &WorkerContext, cmd: LocalWriteCmd) {
                     let tokens_cl = ctx.tokens.clone();
                     let imap_sessions_cl = ctx.imap_sessions.clone();
                     let evt_tx_cl = ctx.evt_tx.clone();
-                    ctx.tasks.spawn(async move {
+                    spawn_in_account_slot(ctx, account_id, move |_ctx| async move {
                         if let Err(e) = push_message_flag_to_server(
                             &data_dir_cl,
                             &tokens_cl,
@@ -4295,7 +4338,7 @@ async fn handle_local_write_cmd(ctx: &WorkerContext, cmd: LocalWriteCmd) {
                     let tokens_cl = ctx.tokens.clone();
                     let imap_sessions_cl = ctx.imap_sessions.clone();
                     let evt_tx_cl = ctx.evt_tx.clone();
-                    ctx.tasks.spawn(async move {
+                    spawn_in_account_slot(ctx, account_id, move |_ctx| async move {
                         if let Err(e) = push_message_flag_to_server(
                             &data_dir_cl,
                             &tokens_cl,
@@ -4432,7 +4475,10 @@ async fn handle_local_write_cmd(ctx: &WorkerContext, cmd: LocalWriteCmd) {
                 .await
             {
                 Ok(items) => {
-                    let _ = evt_tx.send(WorkerEvent::KnownContactsLoaded { items });
+                    let _ = evt_tx.send(WorkerEvent::KnownContactsLoaded {
+                        request_id: 0,
+                        items,
+                    });
                     let _ = evt_tx.send(WorkerEvent::Status {
                         account_id: None,
                         text: "联系人已保存".to_string(),
@@ -4459,7 +4505,10 @@ async fn handle_local_write_cmd(ctx: &WorkerContext, cmd: LocalWriteCmd) {
                 .await
             {
                 Ok(items) => {
-                    let _ = evt_tx.send(WorkerEvent::KnownContactsLoaded { items });
+                    let _ = evt_tx.send(WorkerEvent::KnownContactsLoaded {
+                        request_id: 0,
+                        items,
+                    });
                     let _ = evt_tx.send(WorkerEvent::Status {
                         account_id: None,
                         text: "联系人已删除".to_string(),
@@ -4487,7 +4536,10 @@ async fn handle_local_write_cmd(ctx: &WorkerContext, cmd: LocalWriteCmd) {
                 .await
             {
                 Ok((added, skipped, items)) => {
-                    let _ = evt_tx.send(WorkerEvent::KnownContactsLoaded { items });
+                    let _ = evt_tx.send(WorkerEvent::KnownContactsLoaded {
+                        request_id: 0,
+                        items,
+                    });
                     let _ = evt_tx.send(WorkerEvent::ContactsImported { added, skipped });
                 }
                 Err(e) => {
@@ -4792,7 +4844,10 @@ async fn handle_save_and_sync_account(
         })
         .await
     {
-        let _ = ctx.evt_tx.send(WorkerEvent::MessagesPageLoaded(page));
+        let _ = ctx.evt_tx.send(WorkerEvent::MessagesPageLoaded {
+            request_id: 0,
+            page,
+        });
     }
 }
 
@@ -5049,7 +5104,10 @@ async fn handle_start_microsoft_oauth(
         })
         .await
     {
-        let _ = evt_tx.send(WorkerEvent::MessagesPageLoaded(page));
+        let _ = evt_tx.send(WorkerEvent::MessagesPageLoaded {
+            request_id: 0,
+            page,
+        });
     }
 }
 
@@ -5077,12 +5135,13 @@ async fn handle_delete_account(ctx: &WorkerContext, account_id: u32) {
     })
     .await;
 
+    ctx.background.cache.close_account(account_id).await;
     let page_size = pref_page_size_async(&ctx.data_dir).await;
     let allowed = unified_account_ids_async(&ctx.data_dir).await;
     let res = ctx
         .main_cache
         .run(move |cache| {
-            let _ = cache.delete_account_data(account_id);
+            cache.delete_account_data(account_id)?;
             let drafts = cache.list_drafts().ok();
             let tags = cache.list_tags().ok();
             let page = cache
@@ -5098,16 +5157,27 @@ async fn handle_delete_account(ctx: &WorkerContext, account_id: u32) {
             Ok((drafts, tags, page))
         })
         .await;
-    let _ = ctx.evt_tx.send(WorkerEvent::AccountDeleted { account_id });
-    if let Ok((drafts, tags, page)) = res {
-        if let Some(drafts) = drafts {
-            let _ = ctx.evt_tx.send(WorkerEvent::DraftsUpdated { drafts });
+    match res {
+        Ok((drafts, tags, page)) => {
+            let _ = ctx.evt_tx.send(WorkerEvent::AccountDeleted { account_id });
+            if let Some(drafts) = drafts {
+                let _ = ctx.evt_tx.send(WorkerEvent::DraftsUpdated { drafts });
+            }
+            if let Some(tags) = tags {
+                let _ = ctx.evt_tx.send(WorkerEvent::TagsLoaded { tags });
+            }
+            if let Some(page) = page {
+                let _ = ctx.evt_tx.send(WorkerEvent::MessagesPageLoaded {
+                    request_id: 0,
+                    page,
+                });
+            }
         }
-        if let Some(tags) = tags {
-            let _ = ctx.evt_tx.send(WorkerEvent::TagsLoaded { tags });
-        }
-        if let Some(page) = page {
-            let _ = ctx.evt_tx.send(WorkerEvent::MessagesPageLoaded(page));
+        Err(message) => {
+            let _ = ctx.evt_tx.send(WorkerEvent::Error {
+                account_id: Some(account_id),
+                message,
+            });
         }
     }
 }
@@ -5154,7 +5224,10 @@ async fn handle_load_all_cached(ctx: &WorkerContext) {
                 0,
                 page_size,
             ) {
-                let _ = evt_tx.send(WorkerEvent::MessagesPageLoaded(page));
+                let _ = evt_tx.send(WorkerEvent::MessagesPageLoaded {
+                    request_id: 0,
+                    page,
+                });
             }
             Ok(())
         })
@@ -6147,7 +6220,10 @@ async fn handle_set_account_enabled(ctx: &WorkerContext, account_id: u32, enable
                 })
                 .await
             {
-                let _ = ctx.evt_tx.send(WorkerEvent::MessagesPageLoaded(page));
+                let _ = ctx.evt_tx.send(WorkerEvent::MessagesPageLoaded {
+                    request_id: 0,
+                    page,
+                });
             }
             if enabled {
                 let now = chrono::Utc::now().timestamp();
@@ -6198,7 +6274,10 @@ async fn handle_set_account_enabled(ctx: &WorkerContext, account_id: u32, enable
                     })
                     .await
                 {
-                    let _ = ctx.evt_tx.send(WorkerEvent::MessagesPageLoaded(page));
+                    let _ = ctx.evt_tx.send(WorkerEvent::MessagesPageLoaded {
+                        request_id: 0,
+                        page,
+                    });
                 }
             }
         }
@@ -8801,7 +8880,10 @@ async fn sync_folder_inner(
                 .await
             {
                 if let Some(page) = page {
-                    let _ = evt_tx.send(WorkerEvent::MessagesPageLoaded(page));
+                    let _ = evt_tx.send(WorkerEvent::MessagesPageLoaded {
+                        request_id: 0,
+                        page,
+                    });
                 }
                 if let Some(folders) = folders {
                     let _ = evt_tx.send(WorkerEvent::FoldersLoaded {
@@ -11243,7 +11325,10 @@ mod tests {
                         assert_eq!(folders[0].path, "INBOX");
                         got_folders = true;
                     }
-                    WorkerEvent::MessagesPageLoaded(page) => {
+                    WorkerEvent::MessagesPageLoaded {
+                        request_id: 0,
+                        page,
+                    } => {
                         assert_eq!(page.total, 1);
                         assert_eq!(page.items[0].subject, "目录切换验证邮件");
                         got_page = true;
@@ -11294,7 +11379,10 @@ mod tests {
                         assert!(folders.is_empty());
                         empty_folders = true;
                     }
-                    WorkerEvent::MessagesPageLoaded(page) => {
+                    WorkerEvent::MessagesPageLoaded {
+                        request_id: 0,
+                        page,
+                    } => {
                         assert_eq!(page.total, 0);
                         assert!(page.items.is_empty());
                         empty_page = true;
@@ -11434,7 +11522,10 @@ mod tests {
                         assert_eq!(folders[0].path, "INBOX");
                         got_folders = true;
                     }
-                    WorkerEvent::MessagesPageLoaded(page) => {
+                    WorkerEvent::MessagesPageLoaded {
+                        request_id: 0,
+                        page,
+                    } => {
                         assert_eq!(page.total, 1);
                         assert_eq!(page.items[0].subject, "关联导入的离线邮件");
                         got_page = true;
@@ -12896,5 +12987,114 @@ mod tests {
         pool.evict_account(acc.id).await;
         pool.close_all().await;
         tasks.abort_all();
+    }
+
+    #[tokio::test]
+    async fn task_registry_spawn_does_not_leak_fast_completing_tasks() {
+        let registry = TaskRegistry::default();
+        for _ in 0..200 {
+            registry.spawn(async {});
+        }
+        tokio::task::yield_now().await;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let len = registry.tasks.lock().unwrap().len();
+            if len == 0 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "TaskRegistry 残留未清理句柄: {len}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn cache_handle_run_if_gen_rejects_after_checkpoint_and_close() {
+        let dir = std::env::temp_dir().join(format!(
+            "hylki-cache-handle-gen-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let initial = CacheStore::open_for_data_dir(&dir).unwrap();
+        let handle = CacheHandle::new(dir.clone(), Some(initial));
+        let gen0 = handle.current_gen();
+
+        handle.checkpoint_and_close(true, true).await;
+        let stale = handle.run_if_gen(gen0, |_| Ok(())).await;
+        assert!(stale.is_err());
+        assert!(handle.inner.lock().unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worker_propagates_request_id_on_query_responses() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "hylki-worker-reqid-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let worker = MailWorkerHandle::spawn(dir.clone()).unwrap();
+        worker
+            .send_checked(MailRequest::LoadUnifiedInbox {
+                request_id: 42,
+                query: String::new(),
+                filter: MessageFilter::All,
+                quick_filters: QuickFilterSet::default(),
+                sort: MessageSort::DateNewest,
+                offset: 0,
+                limit: 10,
+            })
+            .unwrap();
+        worker
+            .send_checked(MailRequest::ListKnownContacts {
+                request_id: 77,
+                query: String::new(),
+                offset: 0,
+                limit: 50,
+                auto_collect: true,
+            })
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut got_page = false;
+        let mut got_contacts = false;
+        while !(got_page && got_contacts) {
+            assert!(Instant::now() < deadline, "等待 request_id 响应超时");
+            for evt in worker.drain_events() {
+                match evt {
+                    WorkerEvent::MessagesPageLoaded { request_id: 42, .. } => got_page = true,
+                    WorkerEvent::KnownContactsLoaded { request_id: 77, .. } => got_contacts = true,
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        worker.send_checked(MailRequest::PrepareQuit).unwrap();
+        let quit_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < quit_deadline {
+            if worker
+                .drain_events()
+                .into_iter()
+                .any(|e| matches!(e, WorkerEvent::QuitPrepared { .. }))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(worker);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

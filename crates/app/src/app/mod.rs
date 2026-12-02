@@ -514,7 +514,7 @@ impl HylkiApp {
                 None,
                 false,
                 0u64,
-                VecDeque::new(),
+                HashMap::new(),
             )
         } else {
             let (initial_app_lock_hash, initial_app_lock_error) =
@@ -542,15 +542,16 @@ impl HylkiApp {
             .ok()
             .map(Arc::new);
             let mut init_contacts_gen = 0u64;
-            let mut init_inflight_contacts = VecDeque::new();
+            let mut init_inflight_contacts = HashMap::new();
             if let Some(ref w) = worker {
                 if !existing_accounts.is_empty() {
                     w.send(MailRequest::LoadAllCached);
                     // WP-10-5：写信模板与缓存一起加载，首次打开写信就有模板可选。
                     w.send(MailRequest::LoadTemplates);
                     init_contacts_gen = 1;
-                    init_inflight_contacts.push_back((1, String::new()));
+                    init_inflight_contacts.insert(1, String::new());
                     w.send(MailRequest::ListKnownContacts {
+                        request_id: 1,
                         query: String::new(),
                         offset: 0,
                         limit: 500,
@@ -755,6 +756,7 @@ impl HylkiApp {
             prefs: prefs.clone(),
             prefs_saver,
             prefs_save_generation: 0,
+            next_contacts_request_id: initial_contacts_gen,
             contacts_request_generation: initial_contacts_gen,
             contacts_search_debounce_gen: 0,
             inflight_contacts_requests: initial_inflight_contacts,
@@ -897,8 +899,9 @@ impl HylkiApp {
                 pending_row_action: None,
                 pending_undo: None,
                 last_move_undo: None,
+                next_page_request_id: 0,
                 page_request_generation: 0,
-                inflight_page_requests: VecDeque::new(),
+                inflight_page_requests: HashMap::new(),
                 poll_last_sync: HashMap::new(),
                 last_unread_by_account: BTreeMap::new(),
                 list_width: initial_list_width,
@@ -1044,8 +1047,11 @@ impl HylkiApp {
                 }
             }
         }
-        if let Some((info, bytes)) = self.update.pending_install.take() {
-            if let Err(error) = kitemail_mail_core::update::install(&info, &bytes) {
+        if let Some((info, package_path)) = self.update.pending_install.take() {
+            if let Err(error) = kitemail_mail_core::update::install_package(&info, &package_path) {
+                if let Some(parent) = package_path.parent() {
+                    let _ = std::fs::remove_dir_all(parent);
+                }
                 self.quitting = false;
                 self.update.downloading = false;
                 self.update.status = None;
@@ -1444,13 +1450,14 @@ impl HylkiApp {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let bytes = kitemail_mail_core::update::download(&info)?;
-                    Ok::<_, String>((info, bytes))
+                    let package_path = kitemail_mail_core::update::download_package(&info)?;
+                    Ok::<_, String>((info, package_path))
                 })
                 .await;
             let _ = this.update(cx, |app, cx| match result {
-                Ok((info, bytes)) => {
-                    app.update.pending_install = Some((info, bytes));
+                Ok((info, package_path)) => {
+                    app.update.cancel_install();
+                    app.update.pending_install = Some((info, package_path));
                     app.toast_hub.status_line = SharedString::from("正在安装更新，程序即将重启…");
                     cx.notify();
                     app.quit_app(cx);
@@ -1519,7 +1526,7 @@ impl HylkiApp {
             w.send(MailRequest::ListCachedAttachments {
                 query: self.gallery_query.clone(),
                 offset: 0,
-                limit: 200,
+                limit: 1000,
             });
         }
     }
@@ -1665,6 +1672,36 @@ impl HylkiApp {
 
     // ---- 已读回执（RFC 8098）：三个阅读入口的统一处理 ----
 
+    pub(crate) fn send_known_contacts_request(&mut self, query: String, auto_collect: bool) {
+        let Some(ref w) = self.worker else {
+            return;
+        };
+        let request_id = self.next_contacts_request_id.wrapping_add(1).max(1);
+        self.next_contacts_request_id = request_id;
+        self.contacts_request_generation = request_id;
+        if self.inflight_contacts_requests.len() >= 32 {
+            let cutoff = request_id.saturating_sub(16);
+            self.inflight_contacts_requests
+                .retain(|id, _| *id >= cutoff);
+        }
+        self.inflight_contacts_requests
+            .insert(request_id, query.clone());
+        w.send(MailRequest::ListKnownContacts {
+            request_id,
+            query,
+            offset: 0,
+            limit: 500,
+            auto_collect,
+        });
+    }
+
+    pub(crate) fn invalidate_contacts_requests(&mut self) {
+        let next = self.next_contacts_request_id.wrapping_add(1).max(1);
+        self.next_contacts_request_id = next;
+        self.contacts_request_generation = next;
+        self.inflight_contacts_requests.clear();
+    }
+
     /// 账号的全部发信身份（主地址 + 别名）；判定与发信都按此比对。
     pub(super) fn request_known_contacts(&mut self, cx: &mut Context<Self>) {
         if self.demo_mode {
@@ -1679,22 +1716,7 @@ impl HylkiApp {
             }
             return;
         }
-        if let Some(ref w) = self.worker {
-            self.contacts_request_generation = self.contacts_request_generation.wrapping_add(1);
-            if self.inflight_contacts_requests.len() >= 32 {
-                self.inflight_contacts_requests.pop_front();
-            }
-            self.inflight_contacts_requests.push_back((
-                self.contacts_request_generation,
-                self.contacts_query.clone(),
-            ));
-            w.send(MailRequest::ListKnownContacts {
-                query: self.contacts_query.clone(),
-                offset: 0,
-                limit: 500,
-                auto_collect: true,
-            });
-        }
+        self.send_known_contacts_request(self.contacts_query.clone(), true);
     }
 
     /// 联系人搜索输入 150ms 防抖调度：输入变化先递增世代号，到期且仍是最新输入再发查询。
@@ -1728,8 +1750,7 @@ impl HylkiApp {
                 |this, _contacts, event: &ContactsEvent, window, cx| match event {
                     ContactsEvent::QueryChanged(query) => {
                         this.contacts_query = query.clone();
-                        this.contacts_request_generation =
-                            this.contacts_request_generation.wrapping_add(1);
+                        this.invalidate_contacts_requests();
                         this.schedule_contacts_search(cx);
                     }
                     ContactsEvent::ComposeTo(email) => {

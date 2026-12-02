@@ -746,21 +746,11 @@ impl HylkiApp {
     /// 确保写信自动补全有联系人缓存。
     pub(super) fn ensure_contacts_loaded(&mut self) {
         if !self.demo_mode && self.known_contacts.is_empty() {
-            if let Some(ref w) = self.worker {
-                self.contacts_request_generation = self.contacts_request_generation.wrapping_add(1);
-                if self.inflight_contacts_requests.len() >= 32 {
-                    self.inflight_contacts_requests.pop_front();
-                }
-                self.inflight_contacts_requests
-                    .push_back((self.contacts_request_generation, String::new()));
-                w.send(MailRequest::ListKnownContacts {
-                    query: String::new(),
-                    offset: 0,
-                    limit: 500,
-                    // 审计第 20 项：写信补全跟随自动收集开关。
-                    auto_collect: self.prefs.contacts_auto_collect_senders,
-                });
-            }
+            // 审计第 20 项：写信补全跟随自动收集开关。
+            self.send_known_contacts_request(
+                String::new(),
+                self.prefs.contacts_auto_collect_senders,
+            );
         }
     }
 
