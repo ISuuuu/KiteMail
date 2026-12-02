@@ -6175,3 +6175,449 @@ fn new_account_and_global_indexes_are_created() {
         assert_eq!(count, 1, "missing global index {idx}");
     }
 }
+
+#[test]
+fn storage_coordinator_leases_and_exclusive_maintenance_drain_and_bump_generation() {
+    use std::sync::{Arc, Barrier};
+    use std::time::Duration;
+
+    let dir = temp_cache_dir("gate-leases");
+    let coord = StorageCoordinator::global();
+    let gen0 = coord.current_generation(&dir);
+
+    // Multiple shared read/write leases on the same directory may coexist.
+    let r1 = coord.acquire_read(&dir).unwrap();
+    let w1 = coord.acquire_write(&dir).unwrap();
+    assert_eq!(r1.generation(), gen0);
+    assert_eq!(w1.generation(), gen0);
+    drop(w1);
+    drop(r1);
+
+    // Exclusive maintenance waits for active leases on another thread and blocks new opens.
+    let lease = coord.acquire_read(&dir).unwrap();
+    let dir_cl = dir.clone();
+    let started = Arc::new(Barrier::new(2));
+    let started_cl = Arc::clone(&started);
+    let maint_thread = std::thread::spawn(move || {
+        started_cl.wait();
+        let guard = coord.acquire_exclusive_maintenance(&dir_cl).unwrap();
+        assert!(coord.is_maintenance_active(&dir_cl));
+        std::thread::sleep(Duration::from_millis(80));
+        drop(guard);
+    });
+
+    started.wait();
+    std::thread::sleep(Duration::from_millis(30));
+    drop(lease);
+
+    // While maintenance is active on maint_thread, short-timeout lease on this thread times out.
+    let mut saw_blocked = false;
+    for _ in 0..10 {
+        if coord
+            .acquire_lease_with_timeout(&dir, StorageLeaseKind::ReadOnly, Duration::from_millis(20))
+            .is_err()
+        {
+            saw_blocked = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(saw_blocked, "维护窗口期间必须阻断冲突租约");
+
+    maint_thread.join().unwrap();
+    assert!(!coord.is_maintenance_active(&dir));
+    assert!(coord.current_generation(&dir) > gen0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn storage_barrier_invalidates_stale_handle_after_switch_and_re_resolves_concurrent_open() {
+    use std::time::Duration;
+
+    let app_dir = temp_cache_dir("gate-switch-app");
+    let new_mail_dir = temp_cache_dir("gate-switch-new-mail");
+    let old_mail_dir = config::resolve_mail_data_dir_in(&app_dir);
+
+    let mut store = CacheStore::open_for_data_dir(&app_dir).unwrap();
+    let folders = store.sync_folders(1, &[folder("收件箱", "INBOX")]).unwrap();
+    store
+        .commit_folder_headers(1, folders[0].id, 1, &[sample_header(1, "迁移前邮件")], None)
+        .unwrap();
+    let stale_ro = CacheStore::open_for_data_dir_read_only(&app_dir).unwrap();
+    assert_eq!(stale_ro.list_folders(1).unwrap().len(), 1);
+    store.checkpoint_and_close_all();
+    drop(store);
+
+    let mut migration =
+        crate::cache::migrate::MailDirMigration::copy(&old_mail_dir, &new_mail_dir).unwrap();
+    assert!(StorageCoordinator::global().is_maintenance_active(&old_mail_dir));
+    assert!(
+        StorageCoordinator::global()
+            .acquire_lease_with_timeout(
+                &old_mail_dir,
+                StorageLeaseKind::ReadOnly,
+                Duration::from_millis(30),
+            )
+            .is_err(),
+        "迁移持有维护屏障期间不得重开旧目录"
+    );
+
+    // Concurrent open_for_data_dir_read_only waits until migration commits and storage.toml updates.
+    let app_dir_cl = app_dir.clone();
+    let concurrent_open =
+        std::thread::spawn(move || CacheStore::open_for_data_dir_read_only(&app_dir_cl));
+
+    let reopened = CacheStore::open_split(&app_dir, &new_mail_dir).unwrap();
+    config::save_storage_config_in(
+        &app_dir,
+        &config::StorageConfig {
+            mail_data_dir: Some(new_mail_dir.to_string_lossy().into_owned()),
+        },
+    )
+    .unwrap();
+    migration.commit();
+
+    // Stale handle pointing to old directory must detect directory switch and fail safely.
+    assert!(
+        stale_ro.list_folders(1).is_err(),
+        "目录切换后旧缓存句柄应检测代际失效"
+    );
+    let fresh_ro = concurrent_open.join().unwrap().unwrap();
+    assert_eq!(
+        fresh_ro
+            .list_messages_page(folders[0].id, "", 0, 10)
+            .unwrap()
+            .total,
+        1
+    );
+
+    drop(fresh_ro);
+    drop(reopened);
+    drop(stale_ro);
+    let _ = std::fs::remove_dir_all(&app_dir);
+    let _ = std::fs::remove_dir_all(&new_mail_dir);
+}
+
+#[test]
+fn delete_account_data_bumps_generation_and_evicts_peer_handle() {
+    let app_dir = temp_cache_dir("gate-del-acc");
+    let mut store_a = CacheStore::open_for_data_dir(&app_dir).unwrap();
+    let folders = store_a
+        .sync_folders(1, &[folder("收件箱", "INBOX")])
+        .unwrap();
+    store_a
+        .commit_folder_headers(1, folders[0].id, 1, &[sample_header(1, "待删账号")], None)
+        .unwrap();
+
+    let store_b = CacheStore::open_for_data_dir_read_only(&app_dir).unwrap();
+    assert_eq!(store_b.list_folders(1).unwrap().len(), 1);
+
+    // Delete account 1 via store_a; store_b must notice generation bump and evict stale handle.
+    store_a.delete_account_data(1).unwrap();
+    assert!(store_b.list_folders(1).unwrap().is_empty());
+
+    drop(store_b);
+    drop(store_a);
+    let store_c = CacheStore::open_for_data_dir(&app_dir).unwrap();
+    assert!(!config::resolve_mail_data_dir_in(&app_dir)
+        .join("account_1")
+        .exists());
+    drop(store_c);
+    let _ = std::fs::remove_dir_all(&app_dir);
+}
+
+#[test]
+fn search_all_folders_applies_sql_limit_with_accurate_total() {
+    let dir = temp_cache_dir("search-sql-limit");
+    let mut cache = CacheStore::open_for_data_dir(&dir).unwrap();
+    let f1 = cache.sync_folders(1, &[folder("收件箱", "INBOX")]).unwrap()[0].id;
+    let f2 = cache.sync_folders(2, &[folder("收件箱", "INBOX")]).unwrap()[0].id;
+
+    let mut batch1 = Vec::new();
+    for uid in 1..=6u32 {
+        let mut h = sample_header(uid, &format!("项目周报 #{uid}"));
+        h.date_ts = 1_700_000_000 + uid as i64 * 10;
+        batch1.push(h);
+    }
+    cache
+        .commit_folder_headers(1, f1, 1, &batch1, None)
+        .unwrap();
+
+    let mut dup_in_acc2 = sample_header(1, "项目周报 #6");
+    dup_in_acc2.message_id = batch1[5].message_id.clone();
+    dup_in_acc2.date_ts = batch1[5].date_ts;
+    let mut uniq_in_acc2 = sample_header(2, "项目周报 #7");
+    uniq_in_acc2.date_ts = 1_700_000_070;
+    cache
+        .commit_folder_headers(2, f2, 1, &[dup_in_acc2, uniq_in_acc2], None)
+        .unwrap();
+
+    let page = cache
+        .search_all_folders(
+            &[1, 2],
+            "项目周报",
+            QuickFilterSet::default(),
+            MessageSort::DateNewest,
+            1,
+            2,
+        )
+        .unwrap();
+    assert_eq!(page.total, 7);
+    assert_eq!(page.items.len(), 2);
+    assert_eq!(page.items[0].subject, "项目周报 #6");
+    assert_eq!(page.items[1].subject, "项目周报 #5");
+
+    let zero_limit = cache
+        .search_all_folders(
+            &[1],
+            "项目周报",
+            QuickFilterSet::default(),
+            MessageSort::DateNewest,
+            0,
+            0,
+        )
+        .unwrap();
+    assert_eq!(zero_limit.total, 6);
+    assert!(zero_limit.items.is_empty());
+
+    drop(cache);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn collapsed_thread_lru_cache_retains_multiple_queries_and_invalidates_on_write() {
+    let mut cache = CacheStore::open_in_memory().unwrap();
+    let folders = cache.sync_folders(1, &[folder("收件箱", "INBOX")]).unwrap();
+    let inbox = folders[0].id;
+
+    let mut h1 = sample_header(1, "Re: 合同审批");
+    h1.unread = true;
+    h1.date_ts = 100;
+    let mut h2 = sample_header(2, "报销确认");
+    h2.unread = false;
+    h2.date_ts = 200;
+    cache
+        .commit_folder_headers(1, inbox, 1, &[h1, h2], None)
+        .unwrap();
+
+    // Alternate across 3 different filter/sort combinations so multi-slot LRU stays warm.
+    let all = cache
+        .list_messages_page_filtered(inbox, "", MessageFilter::All, 0, 10)
+        .unwrap();
+    let unread = cache
+        .list_messages_page_filtered(inbox, "", MessageFilter::Unread, 0, 10)
+        .unwrap();
+    let oldest = cache
+        .list_messages_page_with_options(
+            inbox,
+            "",
+            QuickFilterSet::default(),
+            MessageSort::DateOldest,
+            0,
+            10,
+        )
+        .unwrap();
+    assert_eq!(all.total, 2);
+    assert_eq!(unread.total, 1);
+    assert_eq!(oldest.items[0].uid, 1);
+
+    let all_again = cache
+        .list_messages_page_filtered(inbox, "", MessageFilter::All, 0, 10)
+        .unwrap();
+    assert_eq!(all_again.total, 2);
+
+    // Writing a new message must invalidate all LRU slots.
+    let mut h3 = sample_header(3, "新未读通知");
+    h3.unread = true;
+    h3.date_ts = 300;
+    cache
+        .commit_folder_headers(1, inbox, 1, &[h3], None)
+        .unwrap();
+    assert_eq!(
+        cache
+            .list_messages_page_filtered(inbox, "", MessageFilter::Unread, 0, 10)
+            .unwrap()
+            .total,
+        2
+    );
+}
+
+#[test]
+fn prune_expired_downloads_preserves_fts_when_body_unloaded_with_index_text() {
+    let mut cache = CacheStore::open_in_memory().unwrap();
+    let folders = cache.sync_folders(1, &[folder("收件箱", "INBOX")]).unwrap();
+    let inbox = folders[0].id;
+
+    let now_ts = 1_800_000_000i64;
+    let expired_ts = now_ts - 40 * 86_400;
+    let mut h1 = sample_header(1, "仅索引未载正文");
+    h1.date_ts = expired_ts;
+    let mut h2 = sample_header(2, "已载正文将过期");
+    h2.date_ts = expired_ts;
+    cache
+        .commit_folder_headers(1, inbox, 1, &[h1, h2], None)
+        .unwrap();
+
+    let page = cache.list_messages_page(inbox, "", 0, 10).unwrap();
+    let msg1_id = page.items.iter().find(|m| m.uid == 1).unwrap().id;
+    let msg2_id = page.items.iter().find(|m| m.uid == 2).unwrap().id;
+
+    // msg1: body_loaded = 0, has index_text AND a leftover attachment row.
+    cache
+        .store_index_text(msg1_id, "retain_unloaded_index_token")
+        .unwrap();
+    let (_, local_msg1) = decode_scoped_id(msg1_id).unwrap();
+    cache.with_account_mail_conn(1, |conn| {
+        conn.execute(
+            "INSERT INTO attachments (message_id, filename, mime_type, size_bytes, content, downloaded)
+             VALUES (?1, 'meta.pdf', 'application/pdf', 4, X'01020304', 1)",
+            rusqlite::params![local_msg1],
+        )
+        .unwrap();
+    });
+
+    // msg2: body_loaded = 1, should have its FTS row removed upon prune.
+    cache
+        .store_message_body(msg2_id, "expired_loaded_body_token", &[])
+        .unwrap();
+
+    let pruned = cache.prune_expired_downloads(30, now_ts).unwrap();
+    assert_eq!(pruned, 2);
+
+    // msg1's index_text & messages_index_fts row must still be searchable!
+    let hit1 = cache
+        .search_all_folders(
+            &[1],
+            "retain_unloaded_index_token",
+            QuickFilterSet::default(),
+            MessageSort::DateNewest,
+            0,
+            10,
+        )
+        .unwrap();
+    assert_eq!(hit1.total, 1);
+    assert_eq!(hit1.items[0].id, msg1_id);
+
+    // msg2's expired full body must no longer match in messages_index_fts.
+    let hit2 = cache
+        .search_all_folders(
+            &[1],
+            "expired_loaded_body_token",
+            QuickFilterSet::default(),
+            MessageSort::DateNewest,
+            0,
+            10,
+        )
+        .unwrap();
+    assert_eq!(hit2.total, 0);
+}
+
+#[test]
+fn clear_message_bodies_succeeds_alongside_read_only_handle_and_read_only_rejects_writes() {
+    let dir = temp_cache_dir("clear-with-ro");
+    let mut rw = CacheStore::open_for_data_dir(&dir).unwrap();
+    let folders = rw.sync_folders(1, &[folder("收件箱", "INBOX")]).unwrap();
+    let inbox = folders[0].id;
+    rw.commit_folder_headers(1, inbox, 1, &[sample_header(1, "正文测试")], None)
+        .unwrap();
+    let msg_id = rw.list_messages_page(inbox, "", 0, 10).unwrap().items[0].id;
+    rw.store_message_body(
+        msg_id,
+        "cached body",
+        &[CachedAttachmentInput::downloaded(
+            "a.txt",
+            "text/plain",
+            b"hello".to_vec(),
+        )],
+    )
+    .unwrap();
+
+    let mut ro = CacheStore::open_for_data_dir_read_only(&dir).unwrap();
+    let _ = ro.get_message_detail(msg_id).unwrap();
+
+    // Must not fail with SQLITE_BUSY even while ro connection is open.
+    assert_eq!(rw.clear_message_bodies().unwrap(), 1);
+    assert!(ro.store_index_text(msg_id, "nope").is_err());
+    assert!(ro.set_folder_remote_cursor(inbox, true, "").is_err());
+    assert!(ro
+        .delete_attachment_and_update_uid(msg_id, 0, None)
+        .is_err());
+
+    drop(ro);
+    drop(rw);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cached_attachment_populates_folder_path_and_role_and_serde_defaults() {
+    let mut cache = CacheStore::open_in_memory().unwrap();
+    let folders = cache
+        .sync_folders_with_flags(
+            1,
+            &[
+                (folder("收件箱", "INBOX"), true),
+                (folder("已发送", "Sent"), false),
+                (folder("归档", "Archive"), false),
+                (folder("已删除", "Trash"), false),
+                (folder("垃圾邮件", "Junk"), false),
+                (folder("草稿箱", "Drafts"), false),
+                (folder("工作项目", "Work/Projects"), false),
+            ],
+        )
+        .unwrap();
+
+    let mut uid = 1u32;
+    for f in &folders {
+        let mut h = sample_header(uid, &format!("Mail in {}", f.path));
+        h.date_ts = 1_700_000_000 + uid as i64;
+        cache.commit_folder_headers(1, f.id, 1, &[h], None).unwrap();
+        let msg_id = cache.list_messages_page(f.id, "", 0, 10).unwrap().items[0].id;
+        cache
+            .store_message_body(
+                msg_id,
+                "body",
+                &[CachedAttachmentInput::downloaded(
+                    format!("file_{uid}.txt"),
+                    "text/plain",
+                    b"data".to_vec(),
+                )],
+            )
+            .unwrap();
+        uid += 1;
+    }
+
+    let items = cache.list_cached_attachments("", 0, 20).unwrap();
+    assert_eq!(items.len(), 7);
+    let role_of = |path: &str| -> Option<String> {
+        items
+            .iter()
+            .find(|a| a.folder_path == path)
+            .unwrap()
+            .folder_role
+            .clone()
+    };
+    assert_eq!(role_of("INBOX").as_deref(), Some("inbox"));
+    assert_eq!(role_of("Sent").as_deref(), Some("sent"));
+    assert_eq!(role_of("Archive").as_deref(), Some("archive"));
+    assert_eq!(role_of("Trash").as_deref(), Some("trash"));
+    assert_eq!(role_of("Junk").as_deref(), Some("junk"));
+    assert_eq!(role_of("Drafts").as_deref(), Some("drafts"));
+    assert_eq!(role_of("Work/Projects"), None);
+
+    // Backward-compatible serde deserialization without folder_path / folder_role.
+    let legacy_json = r#"{
+        "id": 1,
+        "message_id": 2,
+        "account_id": 1,
+        "filename": "old.pdf",
+        "mime_type": "application/pdf",
+        "size_bytes": 128,
+        "sender": "a@b.com",
+        "subject": "old",
+        "date_display": "10:00"
+    }"#;
+    let decoded: CachedAttachment = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(decoded.folder_path, "");
+    assert_eq!(decoded.folder_role, None);
+    assert!(decoded.downloaded);
+}

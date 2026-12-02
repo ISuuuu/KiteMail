@@ -7,21 +7,23 @@
 //! allowing installed and portable Hylki instances to mount the exact same account folder seamlessly.
 
 use std::cell::{RefCell, RefMut};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use rusqlite::{params, Connection, OptionalExtension};
 
 use super::global_db::ensure_column;
 use super::id_codec::{decode_scoped_id, encode_scoped_id};
+use super::merge::ContactAgg;
 use super::{
     collect_attachment_paths, deduplicate_filename, extract_rfc_message_ids, is_junk_folder,
     is_trash_folder, normalize_thread_subject, sanitize_attachment_filename, sync_message_rfc_refs,
     AttachmentRecord, CachedAttachment, CachedAttachmentInput, CachedHeaderInput, RemoteFolder,
-    ARCHIVE_FOLDER_MATCH, JUNK_FOLDER_MATCH, SENT_FOLDER_MATCH, SPAM_FOLDER_MATCH,
-    TRASH_FOLDER_MATCH,
+    StorageCoordinator, ARCHIVE_FOLDER_MATCH, JUNK_FOLDER_MATCH, SENT_FOLDER_MATCH,
+    SPAM_FOLDER_MATCH, TRASH_FOLDER_MATCH,
 };
 use crate::search_query::SearchQuery;
 use crate::{
@@ -100,7 +102,9 @@ pub(crate) struct AccountDb {
     pub(crate) mail_conn: Connection,
     content_conn: RefCell<Option<Connection>>,
     read_only: bool,
-    collapsed_cache: RefCell<Option<CollapsedCache>>,
+    pub(crate) dir_generation: u64,
+    collapsed_cache: RefCell<CollapsedLruCache>,
+    contacts_cache: RefCell<Option<(i64, u64, Arc<ContactAgg>)>>,
 }
 
 /// Extracted local message row used both for direct single-account pages and cross-account merges.
@@ -289,13 +293,76 @@ struct CollapsedThreadEntry {
     tags: Vec<String>,
 }
 
-struct CollapsedCache {
+const COLLAPSED_CACHE_CAPACITY: usize = 8;
+
+struct CollapsedCacheEntry {
     where_sql: String,
     args: Vec<rusqlite::types::Value>,
     order_sql: String,
+    entries: Arc<Vec<CollapsedThreadEntry>>,
+}
+
+#[derive(Default)]
+struct CollapsedLruCache {
     version: i64,
     changes: u64,
-    entries: std::sync::Arc<Vec<CollapsedThreadEntry>>,
+    items: VecDeque<CollapsedCacheEntry>,
+}
+
+impl CollapsedLruCache {
+    fn sync_epoch(&mut self, version: i64, changes: u64) {
+        if self.version != version || self.changes != changes {
+            self.items.clear();
+            self.version = version;
+            self.changes = changes;
+        }
+    }
+
+    fn get(
+        &mut self,
+        version: i64,
+        changes: u64,
+        where_sql: &str,
+        args: &[rusqlite::types::Value],
+        order_sql: &str,
+    ) -> Option<Arc<Vec<CollapsedThreadEntry>>> {
+        self.sync_epoch(version, changes);
+        let pos = self
+            .items
+            .iter()
+            .position(|c| c.where_sql == where_sql && c.args == args && c.order_sql == order_sql)?;
+        let entry = self.items.remove(pos)?;
+        let result = entry.entries.clone();
+        self.items.push_back(entry);
+        Some(result)
+    }
+
+    fn insert(
+        &mut self,
+        version: i64,
+        changes: u64,
+        where_sql: &str,
+        args: &[rusqlite::types::Value],
+        order_sql: &str,
+        entries: Arc<Vec<CollapsedThreadEntry>>,
+    ) {
+        self.sync_epoch(version, changes);
+        if let Some(pos) = self
+            .items
+            .iter()
+            .position(|c| c.where_sql == where_sql && c.args == args && c.order_sql == order_sql)
+        {
+            self.items.remove(pos);
+        } else if self.items.len() >= COLLAPSED_CACHE_CAPACITY {
+            self.items.pop_front();
+        }
+        self.items.push_back(CollapsedCacheEntry {
+            where_sql: where_sql.to_string(),
+            args: args.to_vec(),
+            order_sql: order_sql.to_string(),
+            entries,
+        });
+    }
 }
 
 fn parse_tags_csv(tags_raw: &str) -> Vec<String> {
@@ -304,6 +371,29 @@ fn parse_tags_csv(tags_raw: &str) -> Vec<String> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect()
+}
+
+fn infer_folder_role(name: &str, path: &str, is_inbox: bool) -> Option<String> {
+    if is_inbox || path.eq_ignore_ascii_case("INBOX") {
+        return Some("inbox".to_string());
+    }
+    if is_trash_folder(name, path) {
+        return Some("trash".to_string());
+    }
+    if is_junk_folder(name, path) {
+        return Some("junk".to_string());
+    }
+    let upper_path = path.to_ascii_uppercase();
+    if name == "归档" || upper_path.contains("ARCHIVE") {
+        return Some("archive".to_string());
+    }
+    if name == "已发送" || upper_path.contains("SENT") {
+        return Some("sent".to_string());
+    }
+    if name == "草稿" || name == "草稿箱" || upper_path.contains("DRAFT") {
+        return Some("drafts".to_string());
+    }
+    None
 }
 
 impl AccountDb {
@@ -316,6 +406,8 @@ impl AccountDb {
     }
 
     pub(crate) fn open_in_dir(account_id: u32, slot: u8, dir: &Path) -> Result<Self, String> {
+        let _lease = StorageCoordinator::global().acquire_write(dir)?;
+        let dir_generation = _lease.generation();
         std::fs::create_dir_all(dir)
             .map_err(|e| format!("创建账号邮件目录失败 ({}): {e}", dir.display()))?;
         let mail_path = Self::mail_db_path_in(dir);
@@ -329,7 +421,9 @@ impl AccountDb {
             mail_conn,
             content_conn: RefCell::new(None),
             read_only: false,
-            collapsed_cache: RefCell::new(None),
+            dir_generation,
+            collapsed_cache: RefCell::new(CollapsedLruCache::default()),
+            contacts_cache: RefCell::new(None),
         };
         db.configure_and_migrate_mail(true)?;
         Ok(db)
@@ -340,6 +434,8 @@ impl AccountDb {
         slot: u8,
         dir: &Path,
     ) -> Result<Self, String> {
+        let _lease = StorageCoordinator::global().acquire_write(dir)?;
+        let dir_generation = _lease.generation();
         let mail_path = Self::mail_db_path_in(dir);
         if !mail_path.exists() {
             return Self::open_in_dir(account_id, slot, dir);
@@ -362,7 +458,9 @@ impl AccountDb {
             mail_conn,
             content_conn: RefCell::new(None),
             read_only: false,
-            collapsed_cache: RefCell::new(None),
+            dir_generation,
+            collapsed_cache: RefCell::new(CollapsedLruCache::default()),
+            contacts_cache: RefCell::new(None),
         })
     }
 
@@ -371,6 +469,8 @@ impl AccountDb {
         slot: u8,
         dir: &Path,
     ) -> Result<Option<Self>, String> {
+        let _lease = StorageCoordinator::global().acquire_read(dir)?;
+        let dir_generation = _lease.generation();
         let mail_path = Self::mail_db_path_in(dir);
         if !mail_path.exists() {
             return Ok(None);
@@ -394,7 +494,9 @@ impl AccountDb {
             mail_conn,
             content_conn: RefCell::new(None),
             read_only: true,
-            collapsed_cache: RefCell::new(None),
+            dir_generation,
+            collapsed_cache: RefCell::new(CollapsedLruCache::default()),
+            contacts_cache: RefCell::new(None),
         }))
     }
 
@@ -409,7 +511,9 @@ impl AccountDb {
             mail_conn,
             content_conn: RefCell::new(None),
             read_only: false,
-            collapsed_cache: RefCell::new(None),
+            dir_generation: 0,
+            collapsed_cache: RefCell::new(CollapsedLruCache::default()),
+            contacts_cache: RefCell::new(None),
         };
         db.configure_and_migrate_mail(false)?;
         Ok(db)
@@ -1168,6 +1272,9 @@ impl AccountDb {
     }
 
     pub(crate) fn store_index_text(&mut self, local_msg_id: u32, text: &str) -> Result<(), String> {
+        if self.read_only {
+            return Err("只读缓存连接不允许写入搜索正文".to_string());
+        }
         let err = match store_index_text_step(&mut self.mail_conn, local_msg_id, text) {
             Ok(()) => return Ok(()),
             Err(e) => e,
@@ -1189,11 +1296,14 @@ impl AccountDb {
     }
 
     pub(crate) fn set_folder_remote_cursor(
-        &self,
+        &mut self,
         local_folder_id: u32,
         has_more_remote: bool,
         remote_next_link: &str,
     ) -> Result<(), String> {
+        if self.read_only {
+            return Err("只读缓存连接不允许更新文件夹远程游标".to_string());
+        }
         self.mail_conn
             .execute(
                 "
@@ -1740,16 +1850,8 @@ impl AccountDb {
         let changes = self.mail_conn.total_changes();
         let cached = self
             .collapsed_cache
-            .borrow()
-            .as_ref()
-            .filter(|c| {
-                c.version == version
-                    && c.changes == changes
-                    && c.where_sql == where_sql
-                    && c.args == args
-                    && c.order_sql == order_sql
-            })
-            .map(|c| c.entries.clone());
+            .borrow_mut()
+            .get(version, changes, where_sql, args, order_sql);
         let entries = if let Some(entries) = cached {
             entries
         } else {
@@ -1867,14 +1969,14 @@ impl AccountDb {
                 .map_err(|e| format!("读取缓存版本失败: {e}"))?;
             let entries = std::sync::Arc::new(entries);
             if end_version == version && self.mail_conn.total_changes() == changes {
-                *self.collapsed_cache.borrow_mut() = Some(CollapsedCache {
-                    where_sql: where_sql.to_string(),
-                    args: args.to_vec(),
-                    order_sql: order_sql.to_string(),
+                self.collapsed_cache.borrow_mut().insert(
                     version,
                     changes,
-                    entries: entries.clone(),
-                });
+                    where_sql,
+                    args,
+                    order_sql,
+                    entries.clone(),
+                );
             }
             entries
         };
@@ -2132,7 +2234,8 @@ impl AccountDb {
         sort: MessageSort,
         own_emails: &[String],
         contact_emails_lower: &[String],
-    ) -> Result<Vec<MergedMessageCandidate>, String> {
+        fetch_limit: usize,
+    ) -> Result<(usize, Vec<MergedMessageCandidate>), String> {
         let mut clauses: Vec<String> = Vec::new();
         let mut args: Vec<rusqlite::types::Value> = Vec::new();
         if parsed.folder.is_empty() {
@@ -2152,7 +2255,32 @@ impl AccountDb {
         } else {
             clauses.join(" AND ")
         };
+        let count_sql = format!(
+            "
+            SELECT COUNT(DISTINCT CASE
+                WHEN m.message_id != '' THEN m.message_id
+                ELSE 'id:' || CAST(m.id AS TEXT)
+            END)
+            FROM messages m
+            JOIN folders f ON f.id = m.folder_id
+            WHERE {where_sql}
+            "
+        );
+        let acc_total: usize = self
+            .mail_conn
+            .query_row(&count_sql, rusqlite::params_from_iter(args.iter()), |row| {
+                row.get::<_, i64>(0)
+            })
+            .map(|n| n.max(0) as usize)
+            .map_err(|e| format!("统计跨文件夹搜索总数失败: {e}"))?;
+
+        if acc_total == 0 || fetch_limit == 0 {
+            return Ok((acc_total, Vec::new()));
+        }
+
         let order_sql = Self::sort_sql_bare(sort);
+        let sql_limit = i64::try_from(fetch_limit).unwrap_or(i64::MAX);
+        args.push(sql_limit.into());
         let sql = format!(
             "
             WITH ranked AS (
@@ -2189,6 +2317,7 @@ impl AccountDb {
             FROM ranked
             WHERE rn = 1
             ORDER BY {order_sql}
+            LIMIT ?
             "
         );
         let mut stmt = self
@@ -2210,7 +2339,7 @@ impl AccountDb {
             .map_err(|e| format!("执行跨文件夹搜索查询失败: {e}"))?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("解析跨文件夹搜索结果失败: {e}"))?;
-        Ok(rows)
+        Ok((acc_total, rows))
     }
 
     fn load_trash_or_junk_folders(&self) -> Result<HashMap<u32, bool>, String> {
@@ -3652,10 +3781,12 @@ impl AccountDb {
 
         if let Some(content_conn) = self.open_existing_content_conn()? {
             let _ = content_conn.execute("DELETE FROM message_bodies", []);
-            let _ = content_conn.execute_batch("VACUUM");
+            let _ = content_conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
         }
         delete_attachment_files(self.attachments_dir.as_deref(), &old_paths);
-        let _ = self.mail_conn.execute_batch("VACUUM");
+        let _ = self
+            .mail_conn
+            .execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
         Ok(cleared)
     }
 
@@ -3728,75 +3859,59 @@ impl AccountDb {
         fetch_limit: usize,
     ) -> Result<Vec<CachedAttachment>, String> {
         let trimmed = query.trim();
-        let raw_rows = if trimmed.is_empty() {
-            let mut stmt = self
-                .mail_conn
-                .prepare(
-                    "
-                    SELECT a.id, a.message_id, a.filename, a.mime_type, a.size_bytes,
-                           m.sender, m.subject, m.date_display, m.date_ts, a.downloaded
-                    FROM attachments a
-                    JOIN messages m ON m.id = a.message_id
-                    ORDER BY m.date_ts DESC, a.id ASC
-                    LIMIT ?1
-                    ",
-                )
-                .map_err(|e| format!("准备附件总览查询失败: {e}"))?;
-            let rows = stmt
-                .query_map(params![fetch_limit as i64], |row| {
-                    Ok((
-                        row.get::<_, u32>(0)?,
-                        row.get::<_, u32>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, i64>(4)?.max(0) as usize,
-                        row.get::<_, String>(5)?,
-                        row.get::<_, String>(6)?,
-                        row.get::<_, String>(7)?,
-                        row.get::<_, i64>(8)?,
-                        row.get::<_, i32>(9)? != 0,
-                    ))
-                })
-                .map_err(|e| format!("执行附件总览查询失败: {e}"))?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| format!("解析附件总览结果失败: {e}"))?;
-            rows
+        let (where_clause, pattern) = if trimmed.is_empty() {
+            ("", String::new())
         } else {
-            let pattern = format!("%{}%", escape_like(trimmed));
-            let mut stmt = self
-                .mail_conn
-                .prepare(
-                    "
-                    SELECT a.id, a.message_id, a.filename, a.mime_type, a.size_bytes,
-                           m.sender, m.subject, m.date_display, m.date_ts, a.downloaded
-                    FROM attachments a
-                    JOIN messages m ON m.id = a.message_id
-                    WHERE (a.filename LIKE ?1 ESCAPE '\\' OR m.sender LIKE ?1 ESCAPE '\\' OR m.subject LIKE ?1 ESCAPE '\\')
-                    ORDER BY m.date_ts DESC, a.id ASC
-                    LIMIT ?2
-                    ",
-                )
-                .map_err(|e| format!("准备附件总览搜索查询失败: {e}"))?;
-            let rows = stmt
-                .query_map(params![pattern, fetch_limit as i64], |row| {
-                    Ok((
-                        row.get::<_, u32>(0)?,
-                        row.get::<_, u32>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, i64>(4)?.max(0) as usize,
-                        row.get::<_, String>(5)?,
-                        row.get::<_, String>(6)?,
-                        row.get::<_, String>(7)?,
-                        row.get::<_, i64>(8)?,
-                        row.get::<_, i32>(9)? != 0,
-                    ))
-                })
-                .map_err(|e| format!("执行附件总览搜索查询失败: {e}"))?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| format!("解析附件总览搜索结果失败: {e}"))?;
-            rows
+            (
+                "WHERE (a.filename LIKE ?1 ESCAPE '\\' OR m.sender LIKE ?1 ESCAPE '\\' OR m.subject LIKE ?1 ESCAPE '\\')",
+                format!("%{}%", escape_like(trimmed)),
+            )
         };
+        let limit_param = if trimmed.is_empty() { "?1" } else { "?2" };
+        let sql = format!(
+            "
+            SELECT a.id, a.message_id, a.filename, a.mime_type, a.size_bytes,
+                   m.sender, m.subject, m.date_display, m.date_ts, a.downloaded,
+                   f.path, f.name, f.is_inbox
+            FROM attachments a
+            JOIN messages m ON m.id = a.message_id
+            JOIN folders f ON f.id = m.folder_id
+            {where_clause}
+            ORDER BY m.date_ts DESC, a.id ASC
+            LIMIT {limit_param}
+            "
+        );
+        let mut stmt = self
+            .mail_conn
+            .prepare(&sql)
+            .map_err(|e| format!("准备附件总览查询失败: {e}"))?;
+        let limit_val = fetch_limit as i64;
+        let query_params: Vec<rusqlite::types::Value> = if trimmed.is_empty() {
+            vec![limit_val.into()]
+        } else {
+            vec![pattern.into(), limit_val.into()]
+        };
+        let raw_rows = stmt
+            .query_map(rusqlite::params_from_iter(query_params.iter()), |row| {
+                Ok((
+                    row.get::<_, u32>(0)?,
+                    row.get::<_, u32>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?.max(0) as usize,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, i64>(8)?,
+                    row.get::<_, i32>(9)? != 0,
+                    row.get::<_, String>(10)?,
+                    row.get::<_, String>(11)?,
+                    row.get::<_, i32>(12)? != 0,
+                ))
+            })
+            .map_err(|e| format!("执行附件总览查询失败: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("解析附件总览结果失败: {e}"))?;
 
         let mut out = Vec::with_capacity(raw_rows.len());
         for (
@@ -3810,8 +3925,12 @@ impl AccountDb {
             date_display,
             date_ts,
             downloaded,
+            folder_path,
+            folder_name,
+            is_inbox,
         ) in raw_rows
         {
+            let folder_role = infer_folder_role(&folder_name, &folder_path, is_inbox);
             out.push(CachedAttachment {
                 id: self.encode(local_att_id)?,
                 message_id: self.encode(local_msg_id)?,
@@ -3824,34 +3943,78 @@ impl AccountDb {
                 date_display,
                 date_ts,
                 downloaded,
+                folder_path,
+                folder_role,
             });
         }
         Ok(out)
     }
 
-    pub(crate) fn scan_contact_rows(&self) -> Result<Vec<(String, String, bool)>, String> {
+    pub(crate) fn aggregate_contacts(&self) -> Result<Arc<ContactAgg>, String> {
+        let version: i64 = self
+            .mail_conn
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .map_err(|e| format!("读取联系人缓存版本失败: {e}"))?;
+        let changes = self.mail_conn.total_changes();
+        if let Some((cached_ver, cached_changes, ref cached_agg)) = *self.contacts_cache.borrow() {
+            if cached_ver == version && cached_changes == changes {
+                return Ok(Arc::clone(cached_agg));
+            }
+        }
+
         let mut stmt = self
             .mail_conn
             .prepare(&format!(
                 "
-                SELECT m.sender, m.recipients, CASE WHEN {SENT_FOLDER_MATCH} THEN 1 ELSE 0 END AS is_sent
+                SELECT m.sender, m.recipients,
+                       CASE WHEN {SENT_FOLDER_MATCH} THEN 1 ELSE 0 END AS is_sent,
+                       COUNT(*) AS msg_cnt
                 FROM messages m
                 LEFT JOIN folders f ON f.id = m.folder_id
+                GROUP BY m.sender, m.recipients, is_sent
                 "
             ))
             .map_err(|e| format!("查询联系人来源失败: {e}"))?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)? != 0,
-                ))
-            })
-            .map_err(|e| format!("读取联系人来源失败: {e}"))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| format!("解析联系人来源失败: {e}"))?;
-        Ok(rows)
+        let mut agg = ContactAgg::default();
+        let mut rows = stmt
+            .query([])
+            .map_err(|e| format!("读取联系人来源失败: {e}"))?;
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| format!("遍历联系人来源失败: {e}"))?
+        {
+            let sender = row
+                .get_ref(0)
+                .map_err(|e| format!("读取联系人发件人失败: {e}"))?
+                .as_str()
+                .map_err(|e| format!("解析联系人发件人失败: {e}"))?;
+            let recipients = row
+                .get_ref(1)
+                .map_err(|e| format!("读取联系人收件人失败: {e}"))?
+                .as_str()
+                .map_err(|e| format!("解析联系人收件人失败: {e}"))?;
+            let is_sent = row
+                .get::<_, i64>(2)
+                .map_err(|e| format!("解析联系人发件箱标记失败: {e}"))?
+                != 0;
+            let count = row
+                .get::<_, i64>(3)
+                .map_err(|e| format!("解析联系人计数失败: {e}"))?
+                .max(0) as usize;
+            agg.add_message_group(sender, recipients, is_sent, count);
+        }
+        drop(rows);
+        drop(stmt);
+
+        let arc = Arc::new(agg);
+        let end_version: i64 = self
+            .mail_conn
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .map_err(|e| format!("读取联系人缓存版本失败: {e}"))?;
+        if end_version == version && self.mail_conn.total_changes() == changes {
+            *self.contacts_cache.borrow_mut() = Some((version, changes, Arc::clone(&arc)));
+        }
+        Ok(arc)
     }
 
     pub(crate) fn remove_message(&mut self, local_msg_id: u32) -> Result<Option<u32>, String> {
@@ -4101,14 +4264,17 @@ impl AccountDb {
     }
 
     pub(crate) fn delete_attachment_and_update_uid(
-        &self,
+        &mut self,
         local_msg_id: u32,
         local_att_id: u32,
         new_uid: Option<u32>,
     ) -> Result<Vec<AttachmentMeta>, String> {
+        if self.read_only {
+            return Err("只读缓存连接不允许删除附件缓存".to_string());
+        }
         let tx = self
             .mail_conn
-            .unchecked_transaction()
+            .transaction()
             .map_err(|e| format!("开启删除本地附件事务失败: {e}"))?;
         let old_paths = collect_attachment_paths(
             &tx,
@@ -4152,31 +4318,93 @@ impl AccountDb {
         local_msg_id: u32,
         dest_dir: &Path,
     ) -> Result<Vec<PathBuf>, String> {
-        let ext_att_ids = self.list_message_attachment_ids(local_msg_id)?;
-        let mut rows = Vec::with_capacity(ext_att_ids.len());
-        for ext_att_id in ext_att_ids {
-            if let Some((_, local_att_id)) = decode_scoped_id(ext_att_id) {
-                if let Some((filename, _mime, bytes)) = self.get_attachment_bytes(local_att_id)? {
-                    rows.push((filename, bytes));
-                }
-            }
-        }
+        let meta_rows: Vec<(u32, String, String)> = {
+            let mut stmt = self
+                .mail_conn
+                .prepare(
+                    "SELECT id, filename, storage_path
+                     FROM attachments
+                     WHERE message_id = ?1 AND downloaded != 0
+                     ORDER BY id ASC",
+                )
+                .map_err(|e| format!("查询邮件附件列表失败: {e}"))?;
+            let collected = stmt
+                .query_map(params![local_msg_id], |row| {
+                    Ok((
+                        row.get::<_, u32>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(|e| format!("读取邮件附件列表失败: {e}"))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("解析邮件附件列表失败: {e}"))?;
+            collected
+        };
 
-        if rows.is_empty() {
+        if meta_rows.is_empty() {
             return Ok(Vec::new());
         }
-        std::fs::create_dir_all(dest_dir)
-            .map_err(|e| format!("创建转发附件临时目录失败 ({}): {e}", dest_dir.display()))?;
 
+        let mut dir_created = false;
         let mut used_names: HashSet<String> = HashSet::new();
-        let mut exported = Vec::with_capacity(rows.len());
-        for (raw_name, bytes) in rows {
-            let safe = sanitize_attachment_filename(&raw_name);
-            let unique = deduplicate_filename(&safe, &mut used_names);
-            let path = dest_dir.join(unique);
-            super::write_exported_attachment(&path, &bytes)
-                .map_err(|e| format!("写入转发附件失败 ({}): {e}", path.display()))?;
-            exported.push(path);
+        let mut exported = Vec::with_capacity(meta_rows.len());
+        let mut blob_stmt = self
+            .mail_conn
+            .prepare_cached("SELECT content FROM attachments WHERE id = ?1")
+            .map_err(|e| format!("准备读取内联附件语句失败: {e}"))?;
+
+        for (local_att_id, raw_name, storage_path) in meta_rows {
+            if !storage_path.is_empty() {
+                let Some(resolved) =
+                    resolve_attachment_disk_path(self.attachments_dir.as_deref(), &storage_path)
+                else {
+                    continue;
+                };
+                let mut src_file = match std::fs::File::open(&resolved) {
+                    Ok(f) => f,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => {
+                        return Err(format!(
+                            "读取缓存附件文件失败 ({}): {e}",
+                            resolved.display()
+                        ));
+                    }
+                };
+                if !dir_created {
+                    std::fs::create_dir_all(dest_dir).map_err(|e| {
+                        format!("创建转发附件临时目录失败 ({}): {e}", dest_dir.display())
+                    })?;
+                    dir_created = true;
+                }
+                let safe = sanitize_attachment_filename(&raw_name);
+                let unique = deduplicate_filename(&safe, &mut used_names);
+                let path = dest_dir.join(unique);
+                super::write_exported_attachment_from_reader(&path, &mut src_file)
+                    .map_err(|e| format!("写入转发附件失败 ({}): {e}", path.display()))?;
+                exported.push(path);
+            } else {
+                let bytes: Vec<u8> = match blob_stmt
+                    .query_row(params![local_att_id], |row| row.get(0))
+                    .optional()
+                    .map_err(|e| format!("读取内联附件数据失败: {e}"))?
+                {
+                    Some(b) => b,
+                    None => continue,
+                };
+                if !dir_created {
+                    std::fs::create_dir_all(dest_dir).map_err(|e| {
+                        format!("创建转发附件临时目录失败 ({}): {e}", dest_dir.display())
+                    })?;
+                    dir_created = true;
+                }
+                let safe = sanitize_attachment_filename(&raw_name);
+                let unique = deduplicate_filename(&safe, &mut used_names);
+                let path = dest_dir.join(unique);
+                super::write_exported_attachment(&path, &bytes)
+                    .map_err(|e| format!("写入转发附件失败 ({}): {e}", path.display()))?;
+                exported.push(path);
+            }
         }
         Ok(exported)
     }
@@ -5142,117 +5370,121 @@ fn commit_folder_headers_step(
         }
     }
 
-    for (item, remote_id) in headers {
-        let uid = if remote_id.is_empty() {
-            item.uid
-        } else {
-            let existing: Option<u32> = tx
-                .query_row(
-                    "SELECT uid FROM messages WHERE folder_id = ?1 AND remote_id = ?2 LIMIT 1",
-                    params![local_folder_id, remote_id],
-                    |row| row.get(0),
+    {
+        let mut select_remote_stmt = tx
+            .prepare_cached(
+                "SELECT uid FROM messages WHERE folder_id = ?1 AND remote_id = ?2 LIMIT 1",
+            )
+            .map_err(|e| SqliteOpError::from_sqlite("准备读取远程邮件标识语句失败", e))?;
+        let mut uid_exists_stmt = tx
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE folder_id = ?1 AND uid = ?2)",
+            )
+            .map_err(|e| SqliteOpError::from_sqlite("准备检查邮件 UID 语句失败", e))?;
+        let mut upsert_stmt = tx
+            .prepare_cached(
+                "
+                INSERT INTO messages (
+                    folder_id, uid, remote_id, message_id, in_reply_to, references_header,
+                    sender, recipients, cc, subject, thread_subject, preview, date_ts, date_display,
+                    unread, flagged, has_attachment, entered_folder_at
                 )
-                .optional()
-                .map_err(|e| SqliteOpError::from_sqlite("读取远程邮件标识失败", e))?;
-            if let Some(uid) = existing {
-                uid
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+                ON CONFLICT(folder_id, uid) DO UPDATE SET
+                    remote_id = CASE
+                        WHEN excluded.remote_id = '' THEN messages.remote_id
+                        ELSE excluded.remote_id
+                    END,
+                    message_id = excluded.message_id,
+                    in_reply_to = CASE
+                        WHEN excluded.in_reply_to = '' THEN messages.in_reply_to
+                        ELSE excluded.in_reply_to
+                    END,
+                    references_header = CASE
+                        WHEN excluded.references_header = '' THEN messages.references_header
+                        ELSE excluded.references_header
+                    END,
+                    sender = excluded.sender,
+                    recipients = excluded.recipients,
+                    cc = excluded.cc,
+                    subject = excluded.subject,
+                    thread_subject = excluded.thread_subject,
+                    preview = CASE
+                        WHEN messages.body_loaded = 0 THEN excluded.preview
+                        ELSE messages.preview
+                    END,
+                    date_ts = excluded.date_ts,
+                    date_display = excluded.date_display,
+                    unread = excluded.unread,
+                    flagged = excluded.flagged,
+                    has_attachment = excluded.has_attachment,
+                    entered_folder_at = CASE
+                        WHEN messages.entered_folder_at <= 0 THEN excluded.entered_folder_at
+                        ELSE messages.entered_folder_at
+                    END
+                RETURNING id, message_id, in_reply_to, references_header
+                ",
+            )
+            .map_err(|e| SqliteOpError::from_sqlite("准备写入邮件头语句失败", e))?;
+
+        for (item, remote_id) in headers {
+            let uid = if remote_id.is_empty() {
+                item.uid
             } else {
-                let mut candidate = item.uid.max(1);
-                loop {
-                    let occupied: bool = tx
-                        .query_row(
-                            "SELECT EXISTS(SELECT 1 FROM messages WHERE folder_id = ?1 AND uid = ?2)",
-                            params![local_folder_id, candidate],
-                            |row| row.get(0),
-                        )
-                        .map_err(|e| SqliteOpError::from_sqlite("检查邮件 UID 失败", e))?;
-                    if !occupied {
-                        break candidate;
-                    }
-                    candidate = candidate.wrapping_add(1).max(1);
-                    if candidate == item.uid.max(1) {
-                        return Err(SqliteOpError::msg("邮件 UID 空间已满".to_string()));
+                let existing: Option<u32> = select_remote_stmt
+                    .query_row(params![local_folder_id, remote_id], |row| row.get(0))
+                    .optional()
+                    .map_err(|e| SqliteOpError::from_sqlite("读取远程邮件标识失败", e))?;
+                if let Some(uid) = existing {
+                    uid
+                } else {
+                    let mut candidate = item.uid.max(1);
+                    loop {
+                        let occupied: bool = uid_exists_stmt
+                            .query_row(params![local_folder_id, candidate], |row| row.get(0))
+                            .map_err(|e| SqliteOpError::from_sqlite("检查邮件 UID 失败", e))?;
+                        if !occupied {
+                            break candidate;
+                        }
+                        candidate = candidate.wrapping_add(1).max(1);
+                        if candidate == item.uid.max(1) {
+                            return Err(SqliteOpError::msg("邮件 UID 空间已满".to_string()));
+                        }
                     }
                 }
-            }
-        };
-        let thread_subj = normalize_thread_subject(&item.subject);
-        tx.execute(
-            "
-            INSERT INTO messages (
-                folder_id, uid, remote_id, message_id, in_reply_to, references_header,
-                sender, recipients, cc, subject, thread_subject, preview, date_ts, date_display,
-                unread, flagged, has_attachment, entered_folder_at
-            )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
-            ON CONFLICT(folder_id, uid) DO UPDATE SET
-                remote_id = CASE
-                    WHEN excluded.remote_id = '' THEN messages.remote_id
-                    ELSE excluded.remote_id
-                END,
-                message_id = excluded.message_id,
-                in_reply_to = CASE
-                    WHEN excluded.in_reply_to = '' THEN messages.in_reply_to
-                    ELSE excluded.in_reply_to
-                END,
-                references_header = CASE
-                    WHEN excluded.references_header = '' THEN messages.references_header
-                    ELSE excluded.references_header
-                END,
-                sender = excluded.sender,
-                recipients = excluded.recipients,
-                cc = excluded.cc,
-                subject = excluded.subject,
-                thread_subject = excluded.thread_subject,
-                preview = CASE
-                    WHEN messages.body_loaded = 0 THEN excluded.preview
-                    ELSE messages.preview
-                END,
-                date_ts = excluded.date_ts,
-                date_display = excluded.date_display,
-                unread = excluded.unread,
-                flagged = excluded.flagged,
-                has_attachment = excluded.has_attachment,
-                entered_folder_at = CASE
-                    WHEN messages.entered_folder_at <= 0 THEN excluded.entered_folder_at
-                    ELSE messages.entered_folder_at
-                END
-            ",
-            params![
-                local_folder_id,
-                uid,
-                remote_id,
-                item.message_id,
-                item.in_reply_to,
-                item.references_header,
-                item.sender,
-                item.recipients,
-                item.cc,
-                item.subject,
-                thread_subj,
-                item.preview,
-                item.date_ts,
-                item.date_display,
-                item.unread as i32,
-                item.flagged as i32,
-                item.has_attachment as i32,
-                entered_at,
-            ],
-        )
-        .map_err(|e| {
-            SqliteOpError::from_sqlite(&format!("写入邮件头失败 (UID {})", item.uid), e)
-        })?;
-
-        let (msg_row_id, stored_mid, stored_irt, stored_refs): (u32, String, String, String) = tx
-            .query_row(
-                "SELECT id, message_id, in_reply_to, references_header
-                 FROM messages WHERE folder_id = ?1 AND uid = ?2",
-                params![local_folder_id, uid],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )
-            .map_err(|e| SqliteOpError::from_sqlite("读取写入后的邮件索引失败", e))?;
-        sync_message_rfc_refs(&tx, msg_row_id, &stored_mid, &stored_irt, &stored_refs)
-            .map_err(SqliteOpError::msg)?;
+            };
+            let thread_subj = normalize_thread_subject(&item.subject);
+            let (msg_row_id, stored_mid, stored_irt, stored_refs): (u32, String, String, String) =
+                upsert_stmt
+                    .query_row(
+                        params![
+                            local_folder_id,
+                            uid,
+                            remote_id,
+                            item.message_id,
+                            item.in_reply_to,
+                            item.references_header,
+                            item.sender,
+                            item.recipients,
+                            item.cc,
+                            item.subject,
+                            thread_subj,
+                            item.preview,
+                            item.date_ts,
+                            item.date_display,
+                            item.unread as i32,
+                            item.flagged as i32,
+                            item.has_attachment as i32,
+                            entered_at,
+                        ],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    )
+                    .map_err(|e| {
+                        SqliteOpError::from_sqlite(&format!("写入邮件头失败 (UID {})", item.uid), e)
+                    })?;
+            sync_message_rfc_refs(&tx, msg_row_id, &stored_mid, &stored_irt, &stored_refs)
+                .map_err(SqliteOpError::msg)?;
+        }
     }
 
     let unread_count: u32 = tx
@@ -5293,10 +5525,11 @@ fn prune_expired_downloads_step(
         .transaction()
         .map_err(|e| SqliteOpError::from_sqlite("开启过期缓存清理事务失败", e))?;
 
-    let target_ids: Vec<u32> = {
+    let target_rows: Vec<(u32, bool, bool)> = {
         let mut stmt = tx
             .prepare(
-                "SELECT id FROM messages
+                "SELECT id, body_loaded != 0, COALESCE(index_text, '') != ''
+                 FROM messages
                  WHERE date_ts > 0
                    AND date_ts < ?1
                    AND (
@@ -5306,12 +5539,19 @@ fn prune_expired_downloads_step(
             )
             .map_err(|e| SqliteOpError::from_sqlite("查询过期缓存邮件失败", e))?;
         let collected = stmt
-            .query_map(params![cutoff], |r| r.get::<_, u32>(0))
+            .query_map(params![cutoff], |r| {
+                Ok((
+                    r.get::<_, u32>(0)?,
+                    r.get::<_, i64>(1)? != 0,
+                    r.get::<_, i64>(2)? != 0,
+                ))
+            })
             .map_err(|e| SqliteOpError::from_sqlite("遍历过期缓存邮件失败", e))?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| SqliteOpError::from_sqlite("收集过期缓存邮件失败", e))?;
         collected
     };
+    let target_ids: Vec<u32> = target_rows.iter().map(|(id, _, _)| *id).collect();
 
     let old_paths = collect_attachment_paths(
         &tx,
@@ -5339,12 +5579,19 @@ fn prune_expired_downloads_step(
         )
         .map_err(|e| SqliteOpError::from_sqlite("清理过期正文缓存失败", e))?;
 
-    for msg_id in &target_ids {
-        tx.execute(
-            "DELETE FROM messages_index_fts WHERE rowid = ?1",
-            params![msg_id],
-        )
-        .map_err(|e| SqliteOpError::from_sqlite("清理过期正文 FTS 索引失败", e))?;
+    {
+        let mut fts_del = tx
+            .prepare_cached("DELETE FROM messages_index_fts WHERE rowid = ?1")
+            .map_err(|e| SqliteOpError::from_sqlite("准备清理过期正文 FTS 语句失败", e))?;
+        for (msg_id, body_loaded, has_index_text) in &target_rows {
+            // 当 body_loaded == 0 且保留了非空 index_text 时，messages_index_fts 行对应的是 index_text，不得误删。
+            if !*body_loaded && *has_index_text {
+                continue;
+            }
+            fts_del
+                .execute(params![msg_id])
+                .map_err(|e| SqliteOpError::from_sqlite("清理过期正文 FTS 索引失败", e))?;
+        }
     }
 
     tx.execute(

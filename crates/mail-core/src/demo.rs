@@ -775,6 +775,8 @@ impl DemoStore {
                         date_display: m.date_display.clone(),
                         date_ts: m.date_ts,
                         downloaded: true,
+                        folder_path: "INBOX".to_string(),
+                        folder_role: Some("inbox".to_string()),
                     },
                     CachedAttachment {
                         id: m.id * 10 + 2,
@@ -788,6 +790,8 @@ impl DemoStore {
                         date_display: m.date_display.clone(),
                         date_ts: m.date_ts,
                         downloaded: true,
+                        folder_path: "INBOX".to_string(),
+                        folder_role: Some("inbox".to_string()),
                     },
                 ]
             })

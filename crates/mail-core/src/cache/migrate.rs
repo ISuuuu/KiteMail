@@ -9,6 +9,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use super::account_db::{resolve_attachment_disk_path, write_attachment_file, AccountDb};
 use super::global_db::GlobalDb;
+use super::{ExclusiveMaintenanceGuard, StorageCoordinator};
 use crate::config::{self, AccountConfig};
 
 /// Mode chosen when changing `mail_data_dir`.
@@ -95,7 +96,9 @@ fn inspect_mail_data_dir_inner(
             has_any_entries = true;
             let path = entry.path();
             if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-                if AccountDb::mail_db_path_in(&path).is_file() {
+                if !super::is_deleted_account_dir(&path)
+                    && AccountDb::mail_db_path_in(&path).is_file()
+                {
                     let stats = config::storage_stats_in(&path);
                     total_bytes = total_bytes.saturating_add(stats.total_bytes);
                     let matched_email = accounts
@@ -282,10 +285,13 @@ pub(crate) struct MailDirMigration {
     published: Vec<PathBuf>,
     stats: (usize, u64),
     committed: bool,
+    _src_guard: Option<ExclusiveMaintenanceGuard>,
 }
 
 impl MailDirMigration {
     pub(crate) fn copy(src_dir: &Path, dst_dir: &Path) -> Result<Self, String> {
+        let src_guard = StorageCoordinator::global().acquire_exclusive_maintenance(src_dir)?;
+        let _dst_guard = StorageCoordinator::global().acquire_exclusive_maintenance(dst_dir)?;
         fs::create_dir_all(dst_dir)
             .map_err(|e| format!("创建目标邮件目录失败 ({}): {e}", dst_dir.display()))?;
         let dst_dir = fs::canonicalize(dst_dir)
@@ -298,6 +304,7 @@ impl MailDirMigration {
                     published: Vec::new(),
                     stats: (0, 0),
                     committed: false,
+                    _src_guard: Some(src_guard),
                 });
             }
             Err(e) => return Err(format!("读取源目录失败 ({}): {e}", src_dir.display())),
@@ -327,6 +334,7 @@ impl MailDirMigration {
             published: Vec::new(),
             stats: (0, 0),
             committed: false,
+            _src_guard: Some(src_guard),
         };
         for (source, name) in &accounts {
             checkpoint_source_account_dbs(source)?;
@@ -353,6 +361,7 @@ impl MailDirMigration {
 
     pub(crate) fn commit(&mut self) {
         self.committed = true;
+        self._src_guard.take();
     }
 }
 
@@ -366,6 +375,7 @@ impl Drop for MailDirMigration {
         if !self.staging.as_os_str().is_empty() {
             let _ = fs::remove_dir_all(&self.staging);
         }
+        self._src_guard.take();
     }
 }
 
@@ -442,7 +452,7 @@ fn account_entry_has_mail_data(entry: &fs::DirEntry) -> Result<bool, String> {
             path.display()
         ));
     }
-    if !meta.is_dir() {
+    if !meta.is_dir() || super::is_deleted_account_dir(&path) {
         return Ok(false);
     }
     let db_path = AccountDb::mail_db_path_in(&path);
