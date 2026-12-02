@@ -129,7 +129,7 @@ fn keyring_sender() -> Option<&'static mpsc::Sender<KeyringJob>> {
         .as_ref()
 }
 
-fn run_on_keyring_thread<T: Send + 'static>(
+pub(crate) fn run_on_keyring_thread<T: Send + 'static>(
     job: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     let Some(sender) = keyring_sender() else {

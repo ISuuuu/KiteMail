@@ -144,22 +144,31 @@ impl Default for WindowsKeyringStore {
 
 impl KeyStore for WindowsKeyringStore {
     fn read(&self) -> Result<Option<String>, String> {
-        crate::secrets::read_entry_optional(
-            &self.service,
-            &self.account,
-            "数据库加密密钥",
-            "读取凭据失败",
-        )
+        let service = self.service.clone();
+        let account = self.account.clone();
+        crate::secrets::run_on_keyring_thread(move || {
+            crate::secrets::read_entry_optional(
+                &service,
+                &account,
+                "数据库加密密钥",
+                "读取凭据失败",
+            )
+        })
     }
 
     fn store(&self, key: &Key) -> Result<(), String> {
-        crate::secrets::write_entry(
-            &self.service,
-            &self.account,
-            key.hex(),
-            "数据库加密密钥",
-            "保存凭据失败",
-        )
+        let service = self.service.clone();
+        let account = self.account.clone();
+        let key = key.clone();
+        crate::secrets::run_on_keyring_thread(move || {
+            crate::secrets::write_entry(
+                &service,
+                &account,
+                key.hex(),
+                "数据库加密密钥",
+                "保存凭据失败",
+            )
+        })
     }
 }
 
