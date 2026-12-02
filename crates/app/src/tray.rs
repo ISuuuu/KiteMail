@@ -184,6 +184,12 @@ mod win {
         FALSE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, TRUE, WPARAM,
     };
     use windows::Win32::Graphics::Gdi::HBRUSH;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::RemoteDesktop::{
+        WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
+    };
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
     use windows::Win32::UI::Shell::{
         Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND,
         NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW,
@@ -194,11 +200,12 @@ mod win {
         GetMessageW, GetWindowLongPtrW, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
         PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow,
         SetWindowLongPtrW, ShowWindow, TrackPopupMenuEx, TranslateMessage, UnregisterClassW,
-        GWLP_USERDATA, HCURSOR, HICON, LR_DEFAULTCOLOR, MF_SEPARATOR, MF_STRING, MSG,
-        PBT_APMSUSPEND, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
-        TPM_RIGHTALIGN, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND,
-        WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_POWERBROADCAST,
-        WM_RBUTTONUP, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WNDCLASS_STYLES, WTS_CONSOLE_DISCONNECT,
+        EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GWLP_USERDATA, HCURSOR, HICON,
+        LR_DEFAULTCOLOR, MF_SEPARATOR, MF_STRING, MSG, PBT_APMSUSPEND, SW_HIDE, SW_RESTORE,
+        SW_SHOW, TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTALIGN, WINDOW_EX_STYLE,
+        WINDOW_STYLE, WINEVENT_OUTOFCONTEXT, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
+        WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP,
+        WM_WTSSESSION_CHANGE, WNDCLASSEXW, WNDCLASS_STYLES, WTS_CONSOLE_DISCONNECT,
         WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK,
     };
 
@@ -214,61 +221,15 @@ mod win {
     const MENU_QUIT: u32 = 1004;
     const MENU_LOCK: u32 = 1005;
 
-    const NOTIFY_FOR_THIS_SESSION: u32 = 0;
-
-    const EVENT_SYSTEM_MINIMIZESTART: u32 = 0x0016;
-    const EVENT_SYSTEM_MINIMIZEEND: u32 = 0x0017;
-    const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        // 需要 windows feature: Win32_System_LibraryLoader
-        fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
-        // 需要 windows feature: Win32_System_Threading
-        fn GetCurrentThreadId() -> u32;
-    }
-
-    #[link(name = "user32")]
-    extern "system" {
-        // 需要 windows feature: Win32_UI_Accessibility
-        fn SetWinEventHook(
-            event_min: u32,
-            event_max: u32,
-            hmod_win_event_proc: *mut c_void,
-            pfn_win_event_proc: unsafe extern "system" fn(
-                *mut c_void,
-                u32,
-                *mut c_void,
-                i32,
-                i32,
-                u32,
-                u32,
-            ),
-            id_process: u32,
-            id_thread: u32,
-            dw_flags: u32,
-        ) -> *mut c_void;
-        // 需要 windows feature: Win32_UI_Accessibility
-        fn UnhookWinEvent(h_win_event_hook: *mut c_void) -> i32;
-    }
-
-    #[link(name = "wtsapi32")]
-    extern "system" {
-        // 需要 windows feature: Win32_System_RemoteDesktop
-        fn WTSRegisterSessionNotification(hwnd: *mut c_void, dw_flags: u32) -> i32;
-        // 需要 windows feature: Win32_System_RemoteDesktop
-        fn WTSUnRegisterSessionNotification(hwnd: *mut c_void) -> i32;
-    }
-
     thread_local! {
         static TRAY_EVENT_TARGET: RefCell<Option<(Arc<AtomicUsize>, TrayWakeupHub)>> =
             const { RefCell::new(None) };
     }
 
     unsafe extern "system" fn win_event_proc(
-        _hook: *mut c_void,
+        _hook: HWINEVENTHOOK,
         event: u32,
-        hwnd: *mut c_void,
+        hwnd: HWND,
         _id_object: i32,
         _id_child: i32,
         _event_thread: u32,
@@ -283,7 +244,7 @@ mod win {
                 return;
             };
             let target = main_hwnd.load(Ordering::Acquire);
-            if target != 0 && target == hwnd as usize {
+            if target != 0 && target == hwnd.0 as usize {
                 wakeup.notify();
             }
         });
@@ -491,7 +452,7 @@ mod win {
             return LRESULT(0);
         }
         if msg == WM_DESTROY {
-            WTSUnRegisterSessionNotification(hwnd.0);
+            let _ = WTSUnRegisterSessionNotification(hwnd);
             let raw = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *const RefCell<TrayWindowState>;
             if !raw.is_null() {
                 let state = Rc::from_raw(raw);
@@ -701,7 +662,9 @@ mod win {
             let thread = std::thread::Builder::new()
                 .name("kitemail-win-tray".to_string())
                 .spawn(move || unsafe {
-                    let hinstance = HINSTANCE(GetModuleHandleW(core::ptr::null()));
+                    let hinstance = GetModuleHandleW(PCWSTR::null())
+                        .map(|m| HINSTANCE(m.0))
+                        .unwrap_or_default();
                     let class_name = to_wide_null("KiteMailTrayWindowClass");
                     let wc = WNDCLASSEXW {
                         cbSize: core::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -775,7 +738,7 @@ mod win {
                     }));
                     let state_ptr = Rc::into_raw(state);
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
-                    WTSRegisterSessionNotification(hwnd.0, NOTIFY_FOR_THIS_SESSION);
+                    let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
                     add_tray_icon(hwnd, hicon, "KiteMail");
                     if publish_tray_window(&tray_hwnd_bg, hwnd.0 as isize) {
                         TRAY_EVENT_TARGET.with(|cell| {
@@ -784,8 +747,8 @@ mod win {
                         let hook = SetWinEventHook(
                             EVENT_SYSTEM_MINIMIZESTART,
                             EVENT_SYSTEM_MINIMIZEEND,
-                            core::ptr::null_mut(),
-                            win_event_proc,
+                            None,
+                            Some(win_event_proc),
                             std::process::id(),
                             0,
                             WINEVENT_OUTOFCONTEXT,
@@ -799,7 +762,7 @@ mod win {
                             let _ = TranslateMessage(&msg);
                             DispatchMessageW(&msg);
                         }
-                        if !hook.is_null() {
+                        if !hook.is_invalid() {
                             let _ = UnhookWinEvent(hook);
                         }
                         TRAY_EVENT_TARGET.with(|cell| {

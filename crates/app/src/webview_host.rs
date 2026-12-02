@@ -2662,10 +2662,12 @@ mod tests {
     #[test]
     fn dom_content_loaded_marks_ready_and_wakes_notifier_before_navigation_completed() {
         let (tx, mut rx) = futures_mpsc::channel::<()>(4);
-        let mut state = State::default();
-        state.version = 3;
-        state.navigation_id = Some(42);
-        state.notifier = Some(tx);
+        let mut state = State {
+            version: 3,
+            navigation_id: Some(42),
+            notifier: Some(tx),
+            ..Default::default()
+        };
 
         // Stale navigation ID is ignored.
         assert!(!apply_dom_content_loaded(&mut state, 7));

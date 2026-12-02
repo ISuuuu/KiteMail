@@ -195,16 +195,11 @@ impl AssetSource for HylkiAssets {
 pub(crate) fn apply_window_icon() {
     use windows::core::BOOL;
     use windows::Win32::Foundation::{HWND, LPARAM, TRUE, WPARAM};
+    use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateIconFromResourceEx, EnumThreadWindows, SendMessageW, HICON, ICON_BIG, ICON_SMALL,
         LR_DEFAULTCOLOR, WM_SETICON,
     };
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        // 需要 windows feature: Win32_System_Threading
-        fn GetCurrentThreadId() -> u32;
-    }
 
     struct Icons {
         big: HICON,

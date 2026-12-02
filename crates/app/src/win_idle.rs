@@ -5,16 +5,11 @@ mod win {
     use std::time::Duration;
 
     use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::SystemInformation::GetTickCount;
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
     use windows::Win32::UI::WindowsAndMessaging::{
         GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
     };
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        // 需要 windows feature: Win32_System_SystemInformation
-        fn GetTickCount() -> u32;
-    }
 
     /// 由前后两个 `GetTickCount()` 采样计算空闲时长，容忍 49.7 天回绕与微小逆序抖动。
     pub(super) fn elapsed_idle_duration(now_tick: u32, last_input_tick: u32) -> Duration {

@@ -225,7 +225,7 @@ fn cached_attachment_size_label(path: &str, cx: &mut Context<HylkiApp>) -> Strin
                 .spawn(async move {
                     std::fs::metadata(&path_bg)
                         .map(|m| m.len())
-                        .map(|bytes| format!("{} KB", (bytes + 1023) / 1024))
+                        .map(|bytes| format!("{} KB", bytes.div_ceil(1024)))
                         .unwrap_or_default()
                 })
                 .await;

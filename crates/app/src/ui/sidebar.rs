@@ -1244,7 +1244,6 @@ fn folder_context_menu(
             PopupMenuItem::new(if favorite { "移出收藏" } else { "收藏" }).on_click({
                 let e = app_entity.clone();
                 let path = folder_path.clone();
-                let favorite = favorite;
                 move |_, _, cx| {
                     e.update(cx, |this, cx| {
                         this.mutate_preferences(cx, |prefs| {
@@ -1670,6 +1669,7 @@ fn account_context_menu(
 }
 
 /// 账号折叠分组（头像 + 名称 + 邮箱 + 折叠箭头 + 文件夹列表；操作项在右键菜单）。
+#[allow(clippy::too_many_arguments)]
 fn account_section(
     app: &HylkiApp,
     acc: &AccountConfig,
@@ -2907,7 +2907,6 @@ fn menu_segmented<T: Copy + PartialEq + 'static>(
     for (idx, (label, value)) in options.iter().enumerate() {
         let active = *value == current;
         let entity = entity.clone();
-        let on_select = on_select;
         let value = *value;
         row = row.child(
             Button::new((id, idx))
@@ -2991,6 +2990,7 @@ fn menu_theme_grid(s: &MenuPanelState, entity: &Entity<HylkiApp>) -> Div {
 /// 弹层动作行：先收起弹层并执行动作，再统一重算正文 WebView2 让位态，
 /// 避免打开弹窗时先恢复 WebView 造成闪现、或与 `on_open_change` 重复修改计数。
 /// `enabled` 为 `None` 时行置灰不可点。
+#[allow(clippy::too_many_arguments)]
 fn menu_row(
     s: &MenuPanelState,
     entity: &Entity<HylkiApp>,

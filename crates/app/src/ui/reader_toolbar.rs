@@ -223,6 +223,9 @@ pub(crate) type ToolbarPress = Rc<dyn Fn(ToolbarItem, &mut Window, &mut App)>;
 pub(crate) type ToolbarMenuBuilder =
     Rc<dyn Fn(ToolbarItem, PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
 
+/// 子菜单开合回调类型（阅读器据此暂停快捷键处理）。
+pub(crate) type ToolbarMenuOpen = Rc<dyn Fn(bool, &mut Window, &mut App)>;
+
 /// 一组按钮的渲染参数。
 pub(crate) struct ToolbarRender {
     pub context: ToolbarContext,
@@ -230,7 +233,7 @@ pub(crate) struct ToolbarRender {
     pub press: ToolbarPress,
     pub menu: Option<ToolbarMenuBuilder>,
     /// 子菜单开合回调（阅读器据此暂停快捷键处理）。
-    pub on_menu_open: Option<Rc<dyn Fn(bool, &mut Window, &mut App)>>,
+    pub on_menu_open: Option<ToolbarMenuOpen>,
 }
 
 /// 按给定顺序渲染一组按钮；隐藏项与宿主不支持的项跳过。

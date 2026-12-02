@@ -119,9 +119,9 @@ pub(crate) fn render_reader_section(
                                 this.request_reader_translation(msg_id, &body, cx);
                             })),
                     )
-                    .child(dismiss_button(msg_id, cx)),
-            )
-            .map(IntoElement::into_any_element),
+                    .child(dismiss_button(msg_id, cx))
+                    .into_any_element(),
+            ),
         ),
         TranslateRunState::Done(text) => v_flex()
             .w_full()
