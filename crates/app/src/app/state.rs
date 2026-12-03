@@ -1432,6 +1432,18 @@ pub(crate) struct ListSession {
 
     // ---- WP-08：宽表列宽、内联会话展开、日期分组折叠 ----
     pub(crate) list_column_widths: HashMap<kitemail_mail_core::config::ListColumn, f32>,
+    /// 本次进程会话期间在「未读」视图中展示过的邮件 `(message_id -> account_id)`。
+    /// 已读后仍保留在「未读」列表中，直至程序退出、所属账号被删除或切换数据目录。
+    pub(crate) unread_session_retained_ids: HashMap<u32, u32>,
+}
+
+impl ListSession {
+    pub(crate) fn record_unread_retained(&mut self, items: &[MessageSummary]) {
+        for item in items {
+            self.unread_session_retained_ids
+                .insert(item.id, item.account_id);
+        }
+    }
 }
 
 pub(crate) struct HylkiApp {

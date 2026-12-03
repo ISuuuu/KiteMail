@@ -3758,6 +3758,7 @@ fn dispatch_request(ctx: &WorkerContext, req: MailRequest) {
             sort,
             offset,
             limit,
+            retained_ids,
         } => {
             let ctx = ctx.clone();
             ctx.tasks.spawn(async move {
@@ -3766,9 +3767,16 @@ fn dispatch_request(ctx: &WorkerContext, req: MailRequest) {
                 let result = ctx
                     .main_cache
                     .run(move |cache| match view {
-                        UnifiedView::Unread => cache.list_unread_messages_for_accounts(
-                            &allowed, &query, effective, sort, offset, limit,
-                        ),
+                        UnifiedView::Unread => cache
+                            .list_unread_messages_with_retained_for_accounts(
+                                &allowed,
+                                &query,
+                                effective,
+                                sort,
+                                offset,
+                                limit,
+                                &retained_ids,
+                            ),
                         UnifiedView::Starred => cache.list_starred_messages_for_accounts(
                             &allowed, &query, effective, sort, offset, limit,
                         ),

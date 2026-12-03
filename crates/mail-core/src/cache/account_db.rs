@@ -2173,6 +2173,7 @@ impl AccountDb {
     pub(crate) fn query_role_candidates(
         &self,
         predicate: &str,
+        predicate_args: &[rusqlite::types::Value],
         label: &str,
         query: &str,
         quick_filters: QuickFilterSet,
@@ -2184,7 +2185,7 @@ impl AccountDb {
     ) -> Result<(usize, Vec<MessageSummary>), String> {
         let parsed = SearchQuery::parse(query);
         let mut clauses = vec![predicate.to_string()];
-        let mut args: Vec<rusqlite::types::Value> = Vec::new();
+        let mut args: Vec<rusqlite::types::Value> = predicate_args.to_vec();
         let filter_input = SearchFilterInput {
             parsed: &parsed,
             quick_filters,

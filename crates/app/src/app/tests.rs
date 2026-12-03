@@ -2479,3 +2479,73 @@ fn cleanup_expired_invite_reply_files_removes_only_expired_ics_files() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn list_session_unread_retention_records_prunes_by_account_and_clears() {
+    use crate::app::state::{BackfillDriveState, ListSession};
+    use kitemail_mail_core::MessageSummary;
+    use std::collections::{BTreeMap, HashMap};
+
+    let mut session = ListSession {
+        loaded_limit: 50,
+        backfill: BackfillDriveState::default(),
+        network_cost: crate::network_cost::NetworkCostClass::Unknown,
+        metered_query_inflight: false,
+        pending_empty_folder: None,
+        pending_remove_account: None,
+        pending_row_action: None,
+        pending_undo: None,
+        last_move_undo: None,
+        next_page_request_id: 0,
+        page_request_generation: 0,
+        inflight_page_requests: HashMap::new(),
+        poll_last_sync: HashMap::new(),
+        last_unread_by_account: BTreeMap::new(),
+        list_width: 360.0,
+        layout_save_deadline: None,
+        layout_save_scheduled: false,
+        list_below_height: 300.0,
+        list_column_widths: HashMap::new(),
+        unread_session_retained_ids: HashMap::new(),
+    };
+
+    let mk = |id: u32, account_id: u32| MessageSummary {
+        id,
+        account_id,
+        folder_id: 1,
+        folder_path: "INBOX".to_string(),
+        uid: id,
+        sender: "a@example.com".to_string(),
+        subject: "未读".to_string(),
+        preview: String::new(),
+        date_ts: i64::from(id),
+        date_display: "10:00".to_string(),
+        unread: true,
+        flagged: false,
+        has_attachment: false,
+        recipients: String::new(),
+        thread_count: 1,
+        importance: 0,
+        tags: Vec::new(),
+        answered: false,
+        forwarded: false,
+        snoozed_until_ts: 0,
+    };
+
+    session.record_unread_retained(&[mk(101, 1), mk(201, 2), mk(101, 1)]);
+    assert_eq!(session.unread_session_retained_ids.len(), 2);
+    assert_eq!(session.unread_session_retained_ids.get(&101), Some(&1));
+    assert_eq!(session.unread_session_retained_ids.get(&201), Some(&2));
+
+    // 删除账号 1 时仅裁剪账号 1 的保留项。
+    session
+        .unread_session_retained_ids
+        .retain(|_, aid| *aid != 1);
+    assert_eq!(session.unread_session_retained_ids.len(), 1);
+    assert!(!session.unread_session_retained_ids.contains_key(&101));
+    assert!(session.unread_session_retained_ids.contains_key(&201));
+
+    // 切换邮件数据目录时清空全部保留项。
+    session.unread_session_retained_ids.clear();
+    assert!(session.unread_session_retained_ids.is_empty());
+}

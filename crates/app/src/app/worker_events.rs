@@ -65,6 +65,9 @@ impl HylkiApp {
                     self.folders_by_account.remove(&account_id);
                     self.outbox_by_account.remove(&account_id);
                     self.list_session.last_unread_by_account.remove(&account_id);
+                    self.list_session
+                        .unread_session_retained_ids
+                        .retain(|_, aid| *aid != account_id);
                     self.syncing_accounts.remove(&account_id);
                     self.account_sync_errors.remove(&account_id);
                     self.expanded_account_errors.remove(&account_id);
@@ -1391,6 +1394,9 @@ impl HylkiApp {
                         false,
                     );
                     if decision == crate::app::list_actions::PageResponseDecision::Apply {
+                        if view == kitemail_mail_core::UnifiedView::Unread {
+                            self.list_session.record_unread_retained(&page.items);
+                        }
                         self.merge_loaded_page(page, cx);
                     }
                 }
@@ -1723,6 +1729,7 @@ impl HylkiApp {
                         self.reader_session.receipt_inflight.clear();
                         self.reader_session.receipt_auto_attempted.clear();
                         self.list_session.backfill.on_scope_refresh();
+                        self.list_session.unread_session_retained_ids.clear();
                         #[cfg(windows)]
                         {
                             self.webview.reader_webview_key = None;

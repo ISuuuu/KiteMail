@@ -1,6 +1,6 @@
 //! Deterministic demo dataset for `--demo` mode and list pagination verification.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use crate::cache::{CachedAttachment, KnownContact};
 use crate::search_query::SearchQuery;
@@ -414,6 +414,26 @@ impl DemoStore {
         offset: usize,
         limit: usize,
     ) -> MailPage {
+        self.list_unread_page_with_options_with_retained(
+            query,
+            quick_filters,
+            sort,
+            offset,
+            limit,
+            &HashSet::new(),
+        )
+    }
+
+    /// Return a page of unread demo messages while retaining any session-seen IDs in `retained_ids`.
+    pub fn list_unread_page_with_options_with_retained(
+        &self,
+        query: &str,
+        quick_filters: QuickFilterSet,
+        sort: MessageSort,
+        offset: usize,
+        limit: usize,
+        retained_ids: &HashSet<u32>,
+    ) -> MailPage {
         let parsed = SearchQuery::parse(query);
         let today_start = start_of_today_ts();
         let mut filtered: Vec<MessageSummary> = self
@@ -421,7 +441,10 @@ impl DemoStore {
             .iter()
             .chain(self.sent_messages.iter())
             .chain(self.archive_messages.iter())
-            .filter(|m| m.unread && Self::matches_quick_filters(m, quick_filters, today_start))
+            .filter(|m| {
+                (m.unread || retained_ids.contains(&m.id))
+                    && Self::matches_quick_filters(m, quick_filters, today_start)
+            })
             .filter(|m| {
                 parsed.is_empty()
                     || parsed.matches_summary(
@@ -1118,5 +1141,69 @@ mod tests {
         if contacts[0].custom {
             assert!(contacts.iter().skip_while(|c| c.custom).all(|c| !c.custom));
         }
+    }
+
+    #[test]
+    fn demo_store_unread_view_retains_session_read_ids_until_quick_filter_unread() {
+        let mut store = DemoStore::new();
+        let baseline = store.list_unread_page_with_options(
+            "",
+            QuickFilterSet::default(),
+            MessageSort::DateNewest,
+            0,
+            50,
+        );
+        let target_id = baseline.items[0].id;
+        let baseline_total = baseline.total;
+
+        // 模拟在演示模式阅读了第一封未读邮件。
+        let msg = store
+            .inbox_messages
+            .iter_mut()
+            .find(|m| m.id == target_id)
+            .expect("target demo unread message should exist");
+        msg.unread = false;
+
+        let without_retained = store.list_unread_page_with_options_with_retained(
+            "",
+            QuickFilterSet::default(),
+            MessageSort::DateNewest,
+            0,
+            50,
+            &HashSet::new(),
+        );
+        assert_eq!(without_retained.total, baseline_total - 1);
+        assert!(without_retained.items.iter().all(|m| m.id != target_id));
+
+        let mut retained = HashSet::new();
+        retained.insert(target_id);
+        let with_retained = store.list_unread_page_with_options_with_retained(
+            "",
+            QuickFilterSet::default(),
+            MessageSort::DateNewest,
+            0,
+            50,
+            &retained,
+        );
+        assert_eq!(with_retained.total, baseline_total);
+        assert!(with_retained
+            .items
+            .iter()
+            .any(|m| m.id == target_id && !m.unread));
+
+        // 显式勾选「仅未读」快捷筛选时仍按当前真实未读状态过滤。
+        let strict_unread = store.list_unread_page_with_options_with_retained(
+            "",
+            QuickFilterSet {
+                unread: true,
+                ..QuickFilterSet::default()
+            },
+            MessageSort::DateNewest,
+            0,
+            50,
+            &retained,
+        );
+        assert_eq!(strict_unread.total, baseline_total - 1);
+        assert!(strict_unread.items.iter().all(|m| m.id != target_id));
     }
 }

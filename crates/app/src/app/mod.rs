@@ -909,6 +909,7 @@ impl HylkiApp {
                 layout_save_scheduled: false,
                 list_below_height: initial_list_below_height,
                 list_column_widths: HashMap::new(),
+                unread_session_retained_ids: HashMap::new(),
             },
         };
 

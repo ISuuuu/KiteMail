@@ -200,13 +200,24 @@ impl HylkiApp {
                 )
             } else {
                 match self.current_view {
-                    CurrentView::Unread => self.demo_store.list_unread_page_with_options(
-                        &self.search_query,
-                        self.quick_filters,
-                        self.list_sort,
-                        0,
-                        limit,
-                    ),
+                    CurrentView::Unread => {
+                        let retained: HashSet<u32> = self
+                            .list_session
+                            .unread_session_retained_ids
+                            .keys()
+                            .copied()
+                            .collect();
+                        let page = self.demo_store.list_unread_page_with_options_with_retained(
+                            &self.search_query,
+                            self.quick_filters,
+                            self.list_sort,
+                            0,
+                            limit,
+                            &retained,
+                        );
+                        self.list_session.record_unread_retained(&page.items);
+                        page
+                    }
                     CurrentView::Starred => self.demo_store.list_starred_page_with_options(
                         &self.search_query,
                         self.quick_filters,
@@ -312,6 +323,15 @@ impl HylkiApp {
                 | CurrentView::Trash
                 | CurrentView::Snoozed => {
                     if let Some(view) = self.current_view.unified() {
+                        let retained_ids = if view == kitemail_mail_core::UnifiedView::Unread {
+                            self.list_session
+                                .unread_session_retained_ids
+                                .keys()
+                                .copied()
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
                         w.send(MailRequest::LoadUnifiedView {
                             request_id,
                             view,
@@ -321,6 +341,7 @@ impl HylkiApp {
                             sort,
                             offset,
                             limit,
+                            retained_ids,
                         });
                     }
                 }

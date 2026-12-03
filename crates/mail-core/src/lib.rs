@@ -934,6 +934,9 @@ pub enum MailRequest {
         sort: MessageSort,
         offset: usize,
         limit: usize,
+        /// 会话内需继续保留显示的外部消息 ID（目前仅 `UnifiedView::Unread` 使用：
+        /// 曾在该视图出现过的邮件即使已读，只要程序未退出仍继续展示）。
+        retained_ids: Vec<u32>,
     },
     ListCachedAttachments {
         query: String,

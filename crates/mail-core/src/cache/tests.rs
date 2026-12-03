@@ -6686,3 +6686,188 @@ fn exclusive_maintenance_waits_for_ancestor_lease_and_close_account_handle_drops
     drop(store);
     let _ = std::fs::remove_dir_all(&app_dir);
 }
+
+#[test]
+fn unread_view_retains_session_read_messages_with_filters_trash_and_slot_isolation() {
+    let mut cache = CacheStore::open_in_memory().unwrap();
+    let f1 = cache
+        .sync_folders(
+            1,
+            &[
+                folder("收件箱", "INBOX"),
+                folder("已删除", "Trash"),
+                folder("垃圾邮件", "Junk"),
+            ],
+        )
+        .unwrap();
+    let f2 = cache.sync_folders(2, &[folder("收件箱", "INBOX")]).unwrap();
+    let inbox1 = f1[0].id;
+    let trash1 = f1[1].id;
+    let junk1 = f1[2].id;
+    let inbox2 = f2[0].id;
+
+    // 账号 1：A(uid=1)、B(uid=2) 初始未读，C(uid=3) 初始已读；Trash 与 Junk 各有一封邮件。
+    let a1 = header_with(1, "账号1-A未读转已读", "a1@x.com", "", false, true, 200);
+    let b1 = header_with(2, "账号1-B保持未读", "b1@x.com", "", false, true, 100);
+    let c1 = header_with(3, "账号1-C历史已读", "c1@x.com", "", false, false, 50);
+    cache
+        .commit_folder_headers(1, inbox1, 1, &[a1, b1, c1], None)
+        .unwrap();
+    cache
+        .commit_folder_headers(
+            1,
+            trash1,
+            1,
+            &[header_with(
+                4,
+                "废纸篓邮件",
+                "t@x.com",
+                "",
+                false,
+                false,
+                300,
+            )],
+            None,
+        )
+        .unwrap();
+    cache
+        .commit_folder_headers(
+            1,
+            junk1,
+            1,
+            &[header_with(
+                5,
+                "垃圾箱邮件",
+                "j@x.com",
+                "",
+                false,
+                false,
+                310,
+            )],
+            None,
+        )
+        .unwrap();
+
+    // 账号 2 第一封邮件同样拥有 local_id=1，用于校验多账号槽位隔离。
+    let a2 = header_with(1, "账号2-同local_id已读", "a2@x.com", "", false, true, 250);
+    cache
+        .commit_folder_headers(2, inbox2, 1, &[a2], None)
+        .unwrap();
+
+    let inbox1_items = cache.list_messages_page(inbox1, "", 0, 10).unwrap().items;
+    let a1_id = inbox1_items.iter().find(|m| m.uid == 1).unwrap().id;
+    let b1_id = inbox1_items.iter().find(|m| m.uid == 2).unwrap().id;
+    let trash_id = cache.list_messages_page(trash1, "", 0, 10).unwrap().items[0].id;
+    let junk_id = cache.list_messages_page(junk1, "", 0, 10).unwrap().items[0].id;
+    let a2_id = cache.list_messages_page(inbox2, "", 0, 10).unwrap().items[0].id;
+    assert_eq!(
+        decode_scoped_id(a1_id).unwrap().1,
+        decode_scoped_id(a2_id).unwrap().1
+    );
+    assert_ne!(a1_id, a2_id);
+
+    // 模拟在会话中阅读 A1 与 A2，使二者在数据库中变为已读。
+    cache.set_message_seen(a1_id, true).unwrap();
+    cache.set_message_seen(a2_id, true).unwrap();
+
+    // 不传 retained 时，只返回当前仍未读的 B1。
+    let plain = cache
+        .list_unread_messages_with_retained_for_accounts(
+            &[1, 2],
+            "",
+            QuickFilterSet::default(),
+            MessageSort::DateNewest,
+            0,
+            20,
+            &[],
+        )
+        .unwrap();
+    assert_eq!(plain.total, 1);
+    assert_eq!(plain.items[0].id, b1_id);
+
+    // 传入 [a1_id, trash_id, junk_id]：
+    // - A1 已读但因在保留集合中继续留在「未读」列表；
+    // - 账号 2 同 local_id 的 A2 不得被错误命中；
+    // - C1 不在保留集合且已读，不出现；
+    // - Trash / Junk 即使 ID 在保留集合中仍被严格排除。
+    let retained = cache
+        .list_unread_messages_with_retained_for_accounts(
+            &[1, 2],
+            "",
+            QuickFilterSet::default(),
+            MessageSort::DateNewest,
+            0,
+            20,
+            &[a1_id, trash_id, junk_id],
+        )
+        .unwrap();
+    assert_eq!(retained.total, 2);
+    let retained_ids: Vec<u32> = retained.items.iter().map(|m| m.id).collect();
+    assert_eq!(retained_ids, vec![a1_id, b1_id]);
+    assert!(!retained.items[0].unread);
+    assert!(retained.items[1].unread);
+
+    // 显式启用「仅看未读」快捷筛选时，仍只显示当前未读的 B1。
+    let strict_unread = cache
+        .list_unread_messages_with_retained_for_accounts(
+            &[1, 2],
+            "",
+            QuickFilterSet {
+                unread: true,
+                ..QuickFilterSet::default()
+            },
+            MessageSort::DateNewest,
+            0,
+            20,
+            &[a1_id],
+        )
+        .unwrap();
+    assert_eq!(strict_unread.total, 1);
+    assert_eq!(strict_unread.items[0].id, b1_id);
+}
+
+#[test]
+fn unread_view_retains_more_than_thousand_ids_via_json_each() {
+    let mut cache = CacheStore::open_in_memory().unwrap();
+    let inbox = cache.sync_folders(1, &[folder("收件箱", "INBOX")]).unwrap()[0].id;
+
+    let headers: Vec<CachedHeaderInput> = (1..=1_100u32)
+        .map(|uid| {
+            header_with(
+                uid,
+                &format!("保留邮件-{uid}"),
+                "s@x.com",
+                "",
+                false,
+                uid == 1_100,
+                1_700_000_000 + i64::from(uid),
+            )
+        })
+        .collect();
+    cache
+        .commit_folder_headers(1, inbox, 1, &headers, None)
+        .unwrap();
+
+    let all_ids: Vec<u32> = cache
+        .list_messages_page(inbox, "", 0, 1_200)
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+    assert_eq!(all_ids.len(), 1_100);
+
+    let page = cache
+        .list_unread_messages_with_retained_for_accounts(
+            &[1],
+            "",
+            QuickFilterSet::default(),
+            MessageSort::DateNewest,
+            0,
+            50,
+            &all_ids,
+        )
+        .unwrap();
+    assert_eq!(page.total, 1_100);
+    assert_eq!(page.items.len(), 50);
+}

@@ -2104,9 +2104,42 @@ impl CacheStore {
         offset: usize,
         limit: usize,
     ) -> Result<MailPage, String> {
+        self.list_unread_messages_with_retained_for_accounts(
+            allowed_account_ids,
+            query,
+            quick_filters,
+            sort,
+            offset,
+            limit,
+            &[],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_unread_messages_with_retained_for_accounts(
+        &self,
+        allowed_account_ids: &[u32],
+        query: &str,
+        quick_filters: QuickFilterSet,
+        sort: MessageSort,
+        offset: usize,
+        limit: usize,
+        retained_external_ids: &[u32],
+    ) -> Result<MailPage, String> {
         let predicate =
             format!("m.unread = 1 AND NOT ({TRASH_FOLDER_MATCH} OR {JUNK_FOLDER_MATCH})");
-        self.list_role_messages_with_options_for_accounts(
+        let mut retained_by_slot: HashMap<u8, Vec<u32>> = HashMap::new();
+        for &ext_id in retained_external_ids {
+            if let Some((slot, local_id)) = decode_scoped_id(ext_id) {
+                retained_by_slot.entry(slot).or_default().push(local_id);
+            }
+        }
+        for ids in retained_by_slot.values_mut() {
+            ids.sort_unstable();
+            ids.dedup();
+        }
+        let retained_opt = (!retained_by_slot.is_empty()).then_some(&retained_by_slot);
+        self.list_role_messages_with_options_and_retained_for_accounts(
             &predicate,
             "未读邮件",
             Some(allowed_account_ids),
@@ -2116,6 +2149,7 @@ impl CacheStore {
             offset,
             limit,
             false,
+            retained_opt,
         )
     }
 
@@ -2385,6 +2419,34 @@ impl CacheStore {
         limit: usize,
         collapse_threads: bool,
     ) -> Result<MailPage, String> {
+        self.list_role_messages_with_options_and_retained_for_accounts(
+            predicate,
+            label,
+            allowed_account_ids,
+            query,
+            quick_filters,
+            sort,
+            offset,
+            limit,
+            collapse_threads,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn list_role_messages_with_options_and_retained_for_accounts(
+        &self,
+        predicate: &str,
+        label: &str,
+        allowed_account_ids: Option<&[u32]>,
+        query: &str,
+        quick_filters: QuickFilterSet,
+        sort: MessageSort,
+        offset: usize,
+        limit: usize,
+        collapse_threads: bool,
+        unread_retained_by_slot: Option<&HashMap<u8, Vec<u32>>>,
+    ) -> Result<MailPage, String> {
         let _global_lease = self.begin_global_op(StorageLeaseKind::ReadOnly)?;
         let _lease = self.begin_mail_op(StorageLeaseKind::ReadOnly)?;
         let target_ids = self.resolve_target_account_ids(allowed_account_ids);
@@ -2407,8 +2469,30 @@ impl CacheStore {
         let mut candidates: Vec<MessageSummary> = Vec::new();
         for acc_id in &target_ids {
             if let Some(db) = self.open_existing_account_for_read(*acc_id)? {
+                let acc_predicate: String;
+                let acc_predicate_args: [rusqlite::types::Value; 1];
+                let (eff_predicate, eff_args): (&str, &[rusqlite::types::Value]) = if let Some(
+                    local_ids,
+                ) =
+                    unread_retained_by_slot.and_then(|map| map.get(&db.slot))
+                {
+                    if local_ids.is_empty() {
+                        (predicate, &[])
+                    } else {
+                        let json_ids = serde_json::to_string(local_ids)
+                            .map_err(|e| format!("序列化未读保留 ID 失败: {e}"))?;
+                        acc_predicate = format!(
+                                "(m.unread = 1 OR m.id IN (SELECT value FROM json_each(?))) AND NOT ({TRASH_FOLDER_MATCH} OR {JUNK_FOLDER_MATCH})"
+                            );
+                        acc_predicate_args = [rusqlite::types::Value::Text(json_ids)];
+                        (&acc_predicate, &acc_predicate_args)
+                    }
+                } else {
+                    (predicate, &[])
+                };
                 let (acc_total, acc_items) = db.query_role_candidates(
-                    predicate,
+                    eff_predicate,
+                    eff_args,
                     label,
                     query,
                     quick_filters,
