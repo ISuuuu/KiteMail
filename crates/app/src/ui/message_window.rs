@@ -30,6 +30,7 @@ use crate::app::{
     ReceiptCardState, ReplyAllCurrent, ReplyCurrent, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::theme;
+use crate::ui::preferences::PrefTab;
 use crate::ui::reader_shared::{
     self, apply_find_highlights, build_toolbar_menu, render_attachment_chip, render_find_bar,
     render_quote_section, render_receipt_card, render_remote_images_banner, render_spoof_banner,
@@ -685,28 +686,29 @@ impl Render for MessageWindow {
         // 本窗宽度判定，右组折叠后按原顺序进入「⋯」。
         let layout = self.prefs.reader_toolbar();
         let extra_actions = 1;
-        let (has_tags, tags, move_folders, demo_mode) = match self.app_entity.upgrade() {
-            Some(app) => {
-                let a = app.read(cx);
-                (
-                    !a.available_tags.is_empty(),
-                    a.available_tags
-                        .iter()
-                        .map(|t| t.name.clone())
-                        .collect::<Vec<String>>(),
-                    a.folders_by_account
-                        .get(&d.account_id)
-                        .map(|list| {
-                            list.iter()
-                                .map(|f| (f.name.clone(), f.path.clone()))
-                                .collect::<Vec<(String, String)>>()
-                        })
-                        .unwrap_or_default(),
-                    a.demo_mode,
-                )
-            }
-            None => (false, Vec::new(), Vec::new(), false),
-        };
+        let (has_tags, available_tags, msg_tags, move_folders, demo_mode) =
+            match self.app_entity.upgrade() {
+                Some(app) => {
+                    let a = app.read(cx);
+                    (
+                        !a.available_tags.is_empty(),
+                        a.available_tags.clone(),
+                        a.find_list_summary(d.id)
+                            .map(|m| m.tags.clone())
+                            .unwrap_or_default(),
+                        a.folders_by_account
+                            .get(&d.account_id)
+                            .map(|list| {
+                                list.iter()
+                                    .map(|f| (f.name.clone(), f.path.clone()))
+                                    .collect::<Vec<(String, String)>>()
+                            })
+                            .unwrap_or_default(),
+                        a.demo_mode,
+                    )
+                }
+                None => (false, Vec::new(), Vec::new(), Vec::new(), false),
+            };
         let tb_context = reader_toolbar::ToolbarContext {
             has_message: true,
             flagged: d.flagged,
@@ -730,6 +732,8 @@ impl Render for MessageWindow {
             // 子菜单动作落回主窗实体（移动 / 打标签都走主窗已有请求）。
             let e_move = self.app_entity.clone();
             let e_tag = self.app_entity.clone();
+            let e_clear = self.app_entity.clone();
+            let e_manage = self.app_entity.clone();
             let win_entity = cx.entity();
             let current_folder = d.folder_path.clone();
             let account_id = d.account_id;
@@ -737,7 +741,8 @@ impl Render for MessageWindow {
             build_toolbar_menu(
                 move_folders,
                 current_folder,
-                tags,
+                available_tags,
+                msg_tags,
                 Rc::new(move |path, _, cx| {
                     let mut moved = false;
                     let _ = e_move.update(cx, |app, cx| {
@@ -756,6 +761,16 @@ impl Render for MessageWindow {
                 Rc::new(move |tag, _, cx| {
                     let _ = e_tag.update(cx, |app, cx| {
                         app.toggle_message_tag(account_id, message_id, &tag, cx);
+                    });
+                }),
+                Rc::new(move |_, cx| {
+                    let _ = e_clear.update(cx, |app, cx| {
+                        app.clear_message_tags(account_id, message_id, cx);
+                    });
+                }),
+                Rc::new(move |_, cx| {
+                    let _ = e_manage.update(cx, |app, cx| {
+                        app.open_settings_on_tab(PrefTab::Tags, cx);
                     });
                 }),
             )

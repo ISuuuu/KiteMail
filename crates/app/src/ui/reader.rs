@@ -29,6 +29,7 @@ use kitemail_mail_core::{AttachmentMeta, MailRequest, MessageDetail, ThreadMessa
 use crate::app::{split_sender, HylkiApp, PopupOcclusionSource, ReceiptCardState};
 use crate::theme;
 use crate::ui::attachment_drawer::{self, AttachmentDrawerDrag, DrawerAttachment};
+use crate::ui::preferences::PrefTab;
 use crate::ui::reader_shared::{
     self, action_button, render_attachment_chip, render_find_bar, render_quote_section,
     render_receipt_card, render_remote_images_banner, render_spoof_banner, render_trust_badge,
@@ -1652,11 +1653,18 @@ pub(crate) fn render_with_pane_top(
     let tb_menu: reader_toolbar::ToolbarMenuBuilder = {
         let e_move = cx.entity();
         let e_tag = cx.entity();
-        let tags: Vec<String> = app.available_tags.iter().map(|t| t.name.clone()).collect();
+        let e_clear = cx.entity();
+        let e_manage = cx.entity();
+        let available_tags = app.available_tags.clone();
+        let msg_tags = app
+            .find_list_summary(move_message_id)
+            .map(|m| m.tags.clone())
+            .unwrap_or_default();
         reader_shared::build_toolbar_menu(
             account_folders,
             current_folder_path,
-            tags,
+            available_tags,
+            msg_tags,
             Rc::new(move |path, _, cx| {
                 e_move.update(cx, |app, cx| {
                     app.move_message(move_account_id, move_message_id, path, cx);
@@ -1665,6 +1673,16 @@ pub(crate) fn render_with_pane_top(
             Rc::new(move |tag, _, cx| {
                 e_tag.update(cx, |app, cx| {
                     app.toggle_message_tag(move_account_id, move_message_id, &tag, cx);
+                });
+            }),
+            Rc::new(move |_, cx| {
+                e_clear.update(cx, |app, cx| {
+                    app.clear_message_tags(move_account_id, move_message_id, cx);
+                });
+            }),
+            Rc::new(move |_, cx| {
+                e_manage.update(cx, |app, cx| {
+                    app.open_settings_on_tab(PrefTab::Tags, cx);
                 });
             }),
         )

@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use crate::cache::{CachedAttachment, KnownContact};
+use crate::cache::{CachedAttachment, KnownContact, TagItem};
 use crate::search_query::SearchQuery;
 use crate::{
     start_of_today_ts, AccountSummary, AttachmentMeta, FolderSummary, MailPage, MessageDetail,
@@ -16,6 +16,30 @@ pub const DEMO_ARCHIVE_ID: u32 = 4;
 
 /// Total number of generated messages in the demo inbox for scroll/pagination tests.
 pub const DEMO_INBOX_TOTAL: usize = 10_000;
+
+/// Built-in tags for demo mode so the sidebar, settings preview, and menus share one list.
+pub fn demo_tags() -> Vec<TagItem> {
+    vec![
+        TagItem {
+            id: 1,
+            name: "重要".to_string(),
+            color: "#e62d42".to_string(),
+            shortcut: Some(1),
+        },
+        TagItem {
+            id: 2,
+            name: "工作".to_string(),
+            color: "#337fdc".to_string(),
+            shortcut: Some(2),
+        },
+        TagItem {
+            id: 3,
+            name: "个人".to_string(),
+            color: "#29ae74".to_string(),
+            shortcut: Some(3),
+        },
+    ]
+}
 
 /// In-memory demo store serving accounts, folders, paginated headers, and bodies.
 #[derive(Clone, Debug)]
@@ -1205,5 +1229,34 @@ mod tests {
         );
         assert_eq!(strict_unread.total, baseline_total - 1);
         assert!(strict_unread.items.iter().all(|m| m.id != target_id));
+    }
+
+    #[test]
+    fn demo_tags_cover_initial_message_tag_and_store_persists_tag_updates() {
+        let tags = demo_tags();
+        assert_eq!(tags.len(), 3);
+        assert!(tags.iter().any(|t| t.name == "重要"));
+        assert!(tags
+            .iter()
+            .all(|t| t.color.starts_with('#') && t.color.len() == 7));
+
+        let mut store = DemoStore::new();
+        let first_id = store.inbox_messages[0].id;
+        assert_eq!(store.inbox_messages[0].tags, vec!["重要".to_string()]);
+
+        store.set_message_tags(first_id, vec!["工作".to_string(), "个人".to_string()]);
+        let filtered = store.search_all_folders(
+            "tag:工作",
+            QuickFilterSet::default(),
+            MessageSort::DateNewest,
+            0,
+            20,
+        );
+        assert_eq!(filtered.total, 1);
+        assert_eq!(filtered.items[0].id, first_id);
+        assert_eq!(
+            filtered.items[0].tags,
+            vec!["工作".to_string(), "个人".to_string()]
+        );
     }
 }

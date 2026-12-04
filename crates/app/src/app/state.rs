@@ -1641,6 +1641,8 @@ pub(crate) struct HylkiApp {
     /// 当前处于激活状态的智能文件夹 ID；侧栏选中态按文件夹 ID 比较，
     /// 搜索词被编辑后即清除，避免普通搜索沿用智能文件夹作用域。
     pub(crate) active_smart_folder_id: Option<u32>,
+    /// 当前在侧栏「标签」分区选中的标签名（单选切换，不写入列表搜索框）。
+    pub(crate) active_tag_filter: Option<String>,
     /// 服务端在线搜索状态与远端命中缓存。
     pub(crate) server_search_loading: bool,
     pub(crate) server_search_query: String,

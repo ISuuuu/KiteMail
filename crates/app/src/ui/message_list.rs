@@ -35,6 +35,7 @@ use gpui_kit::{
     KeyDownEvent, ListSizingBehavior, ListState, MouseButton, ParentElement, Pixels, SharedString,
     Stateful, StatefulInteractiveElement, Styled, Window, WindowControlArea,
 };
+use kitemail_mail_core::cache::TagItem;
 use kitemail_mail_core::config::ListColumn;
 use kitemail_mail_core::{LocalDraft, MessageSort, MessageSummary, SearchScope};
 
@@ -43,20 +44,8 @@ use crate::app::{
 };
 use crate::theme;
 use crate::ui::effective_state::EffectiveList;
-use crate::ui::{avatar, window_controls};
-
-/// WP-08：快捷标签槽位（1..9）。
-const QUICK_TAGS: [&str; 9] = [
-    "重要",
-    "工作",
-    "个人",
-    "待办",
-    "稍后",
-    "账单",
-    "旅行",
-    "项目",
-    "归档参考",
-];
+use crate::ui::preferences::PrefTab;
+use crate::ui::{avatar, reader_shared, window_controls};
 
 /// WP-08：宽表默认单行高度（36px）。
 const WIDE_ROW_HEIGHT: f32 = 36.0;
@@ -73,15 +62,6 @@ const ROW_HEIGHT: f32 = 82.0;
 const COMPACT_ROW_HEIGHT: f32 = 64.0;
 
 const DATE_GROUP_LABELS: [&str; 5] = ["今天", "昨天", "最近 7 天", "最近 14 天", "更早"];
-
-fn find_message_summary_in_app(app: &HylkiApp, msg_id: u32) -> Option<&MessageSummary> {
-    app.current_page
-        .items
-        .iter()
-        .chain(app.server_search_results.iter())
-        .chain(app.thread_children_cache.values().flatten())
-        .find(|m| m.id == msg_id)
-}
 
 /// 仅在存在服务端搜索结果时构造去重表，返回需要追加到列表尾部的远端结果下标。
 fn collect_extra_remote_indices(local: &[MessageSummary], remote: &[MessageSummary]) -> Vec<usize> {
@@ -258,8 +238,9 @@ fn compute_list_view_signature(
     now_ts: i64,
     list_eff: &EffectiveList,
 ) -> ListViewSignature {
-    let has_search_query = !app.search_query.trim().is_empty();
-    let cross_folder_search = has_search_query && app.search_scope == SearchScope::AllFolders;
+    let effective_query = app.effective_list_query();
+    let has_effective_query = !effective_query.trim().is_empty();
+    let cross_folder_search = has_effective_query && app.search_scope == SearchScope::AllFolders;
     let drafts_view =
         app.current_view == CurrentView::Drafts && !app.demo_mode && !cross_folder_search;
     let show_tags_below = list_eff.show_subject && list_eff.show_tags && list_eff.tags_below;
@@ -271,7 +252,7 @@ fn compute_list_view_signature(
         msg.uid.hash(&mut hasher);
         msg.date_ts.hash(&mut hasher);
         msg.thread_count.hash(&mut hasher);
-        (!msg.tags.is_empty()).hash(&mut hasher);
+        msg.tags.hash(&mut hasher);
     }
     for msg in &app.server_search_results {
         msg.id.hash(&mut hasher);
@@ -279,7 +260,11 @@ fn compute_list_view_signature(
         msg.uid.hash(&mut hasher);
         msg.date_ts.hash(&mut hasher);
         msg.thread_count.hash(&mut hasher);
-        (!msg.tags.is_empty()).hash(&mut hasher);
+        msg.tags.hash(&mut hasher);
+    }
+    for tag in &app.available_tags {
+        tag.name.hash(&mut hasher);
+        tag.color.hash(&mut hasher);
     }
     if drafts_view {
         for d in &app.drafts {
@@ -310,8 +295,8 @@ fn compute_list_view_signature(
         parent_id.hash(&mut h);
         children.len().hash(&mut h);
         for c in children {
-            c.id.hash(&mut h);
-            (!c.tags.is_empty()).hash(&mut h);
+            c.id.hash(&mut hasher);
+            c.tags.hash(&mut h);
         }
         thread_cache_acc = thread_cache_acc.wrapping_add(mix_u64(h.finish()));
     }
@@ -322,7 +307,7 @@ fn compute_list_view_signature(
         current_view: app.current_view,
         selected_folder_id: app.selected_folder_id,
         demo_mode: app.demo_mode,
-        search_query: app.search_query.clone(),
+        search_query: effective_query,
         search_scope: app.search_scope,
         server_search_query: app.server_search_query.clone(),
         list_sort: app.list_sort,
@@ -350,7 +335,8 @@ fn compute_list_view_signature(
 
 fn build_list_view_model(app: &HylkiApp, now_ts: i64) -> ListViewModel {
     let has_search_query = !app.search_query.trim().is_empty();
-    let cross_folder_search = has_search_query && app.search_scope == SearchScope::AllFolders;
+    let has_effective_query = !app.effective_list_query().trim().is_empty();
+    let cross_folder_search = has_effective_query && app.search_scope == SearchScope::AllFolders;
     let drafts_view =
         app.current_view == CurrentView::Drafts && !app.demo_mode && !cross_folder_search;
 
@@ -671,6 +657,7 @@ fn row_context_menu(
             inbox_path,
             folders_for_move,
             all_folders_for_copy,
+            available_tags_for_menu,
             folder_path,
             msg_tags,
             msg_sender,
@@ -703,7 +690,7 @@ fn row_context_menu(
                     (a.id, app.account_label_for(a.id), folders)
                 })
                 .collect();
-            let summary = find_message_summary_in_app(app, message_id);
+            let summary = app.find_list_summary(message_id);
             (
                 app.demo_mode,
                 app.pending_eml_export == Some(message_id),
@@ -711,6 +698,7 @@ fn row_context_menu(
                 app.inbox_folder_path(account_id),
                 account_folders,
                 all_account_folders,
+                app.available_tags.clone(),
                 summary.map(|m| m.folder_path.clone()).unwrap_or_default(),
                 summary.map(|m| m.tags.clone()).unwrap_or_default(),
                 summary.map(|m| m.sender.clone()).unwrap_or_default(),
@@ -835,30 +823,29 @@ fn row_context_menu(
                     },
                 ),
             )
-            .submenu("标签", window, cx, move |mut sub, _, _| {
-                for (idx, tag_name) in QUICK_TAGS.iter().enumerate() {
-                    let has_tag = tags_for_menu.iter().any(|t| t == tag_name);
-                    let e_tag = entity_for_tags.clone();
-                    let label = format!("{}. {tag_name}", idx + 1);
-                    sub = sub.item(
-                        PopupMenuItem::new(label)
-                            .when(has_tag, |item| item.icon(Icon::new(IconName::Check)))
-                            .on_click(move |_, _, cx| {
-                                e_tag.update(cx, |this, cx| {
-                                    this.toggle_message_tag(account_id, message_id, tag_name, cx);
-                                });
-                            }),
-                    );
-                }
-                let e_clear_tag = entity_for_tags.clone();
-                sub.separator().item(
-                    PopupMenuItem::new("清除所有标签")
-                        .disabled(tags_for_menu.is_empty())
-                        .on_click(move |_, _, cx| {
-                            e_clear_tag.update(cx, |this, cx| {
-                                this.clear_message_tags(account_id, message_id, cx);
-                            });
-                        }),
+            .submenu("标签", window, cx, move |sub, _, _| {
+                let e_toggle = entity_for_tags.clone();
+                let e_clear = entity_for_tags.clone();
+                let e_manage = entity_for_tags.clone();
+                reader_shared::append_tags_menu_items(
+                    sub,
+                    &available_tags_for_menu,
+                    &tags_for_menu,
+                    Rc::new(move |tag_name, _, cx| {
+                        e_toggle.update(cx, |this, cx| {
+                            this.toggle_message_tag(account_id, message_id, &tag_name, cx);
+                        });
+                    }),
+                    Some(Rc::new(move |_, cx| {
+                        e_clear.update(cx, |this, cx| {
+                            this.clear_message_tags(account_id, message_id, cx);
+                        });
+                    })),
+                    Some(Rc::new(move |_, cx| {
+                        e_manage.update(cx, |this, cx| {
+                            this.open_settings_on_tab(PrefTab::Tags, cx);
+                        });
+                    })),
                 )
             })
             .submenu("稍后提醒", window, cx, move |mut sub, _, _| {
@@ -1142,27 +1129,46 @@ fn column_resizable(col: ListColumn) -> bool {
     )
 }
 
-/// 卡片行内的标签胶囊（行内与文本下方两种位置共用同一套样式）。
+/// 解析列表行标签胶囊的底色与文字色：选中行用高对比度反白；
+/// 非选中行优先匹配设置中对应标签颜色，未匹配时回退主题 `accent`。
+pub(crate) fn resolve_tag_pill_colors(
+    tag_name: &str,
+    available_tags: &[TagItem],
+    active_sel: bool,
+    p: &theme::HylkiPalette,
+) -> (gpui_kit::Hsla, gpui_kit::Hsla) {
+    if active_sel {
+        return (p.accent_fg.opacity(0.20), p.accent_fg);
+    }
+    if let Some(color) = available_tags
+        .iter()
+        .find(|item| item.name.eq_ignore_ascii_case(tag_name))
+        .and_then(|item| avatar::parse_hex_color(&item.color))
+    {
+        return (color.opacity(0.15), color);
+    }
+    (p.accent_soft(), p.accent)
+}
+
+/// 卡片行与宽表共用的标签胶囊渲染（最多展示 2 个标签）。
 fn tag_pills(
     tags: &[String],
+    available_tags: &[TagItem],
     active_sel: bool,
     p: &theme::HylkiPalette,
 ) -> Vec<gpui_kit::AnyElement> {
     tags.iter()
         .take(2)
         .map(|t| {
+            let (bg, fg) = resolve_tag_pill_colors(t, available_tags, active_sel, p);
             div()
                 .flex_shrink_0()
                 .px_1p5()
                 .py_0p5()
                 .rounded_full()
                 .text_size(px(10.0))
-                .bg(if active_sel {
-                    p.accent_fg.opacity(0.20)
-                } else {
-                    p.accent_soft()
-                })
-                .text_color(if active_sel { p.accent_fg } else { p.accent })
+                .bg(bg)
+                .text_color(fg)
                 .child(SharedString::from(t.clone()))
                 .into_any_element()
         })
@@ -1455,7 +1461,8 @@ fn message_row(
                             this.toggle_message_selection(msg_id, cx);
                         } else {
                             this.selected_message_ids.clear();
-                            let folder_path = find_message_summary_in_app(this, msg_id)
+                            let folder_path = this
+                                .find_list_summary(msg_id)
                                 .map(|m| m.folder_path.clone())
                                 .unwrap_or_default();
                             if is_double_click {
@@ -1645,20 +1652,7 @@ fn message_row(
                     .flex_shrink_0()
                     .gap_1()
                     .overflow_hidden()
-                    .children(msg.tags.iter().take(2).map(|t| {
-                        div()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded_full()
-                            .text_size(px(10.0))
-                            .bg(if active_sel {
-                                p.accent_fg.opacity(0.20)
-                            } else {
-                                p.accent_soft()
-                            })
-                            .text_color(if active_sel { p.accent_fg } else { p.accent })
-                            .child(SharedString::from(t.clone()))
-                    })),
+                    .children(tag_pills(&msg.tags, &app.available_tags, active_sel, p)),
                 ListColumn::Date | ListColumn::Due => div()
                     .w(px(width))
                     .flex_shrink_0()
@@ -1721,9 +1715,7 @@ fn message_row(
                                 })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
-                                    if let Some(target) =
-                                        find_message_summary_in_app(this, msg_id).cloned()
-                                    {
+                                    if let Some(target) = this.find_list_summary(msg_id).cloned() {
                                         this.toggle_thread_expand(&target, cx);
                                     }
                                 }))
@@ -1865,8 +1857,7 @@ fn message_row(
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     cx.stop_propagation();
                                                     if let Some(target) =
-                                                        find_message_summary_in_app(this, msg_id)
-                                                            .cloned()
+                                                        this.find_list_summary(msg_id).cloned()
                                                     {
                                                         this.toggle_thread_expand(&target, cx);
                                                     }
@@ -1907,7 +1898,12 @@ fn message_row(
                         // 标签位置按普通 / 专注各自的标签布局规则：普通模式与专注
                         // 默认同行显示，只有专注「标签置于文本下方」才另起一行。
                         if list.show_tags && !list.tags_below {
-                            subject_row = subject_row.children(tag_pills(&msg.tags, active_sel, p));
+                            subject_row = subject_row.children(tag_pills(
+                                &msg.tags,
+                                &app.available_tags,
+                                active_sel,
+                                p,
+                            ));
                         }
                         col.child(subject_row)
                     })
@@ -1917,12 +1913,12 @@ fn message_row(
                             && list.tags_below
                             && !msg.tags.is_empty(),
                         |col| {
-                            col.child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .children(tag_pills(&msg.tags, active_sel, p)),
-                            )
+                            col.child(h_flex().items_center().gap_1().children(tag_pills(
+                                &msg.tags,
+                                &app.available_tags,
+                                active_sel,
+                                p,
+                            )))
                         },
                     )
                     // 第 3 行：摘要 + 多账号小胶囊标签；紧凑密度下隐藏，
@@ -1998,7 +1994,8 @@ pub(crate) fn render(
     let (surface, border, muted_fg) = (p.surface, p.border, p.text_muted);
 
     let has_search_query = !app.search_query.trim().is_empty();
-    let cross_folder_search = has_search_query && app.search_scope == SearchScope::AllFolders;
+    let has_effective_query = !app.effective_list_query().trim().is_empty();
+    let cross_folder_search = has_effective_query && app.search_scope == SearchScope::AllFolders;
     let quick_filters = app.quick_filters;
 
     let now_ts = current_now_ts();
@@ -2079,7 +2076,7 @@ pub(crate) fn render(
             "未找到匹配的邮件",
             "可尝试切换「全部文件夹」或按回车「搜服务器」",
         )
-    } else if !quick_filters.is_empty() {
+    } else if !quick_filters.is_empty() || app.active_tag_filter.is_some() {
         (IconName::ListFilter, "当前筛选条件下暂无邮件", "")
     } else {
         (IconName::Inbox, "暂无邮件", "")

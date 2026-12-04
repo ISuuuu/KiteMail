@@ -11,7 +11,7 @@ use std::rc::Rc;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::menu::PopupMenuItem;
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::text::{RangeHighlight, TextView, TextViewState};
 use gpui_kit::component::{h_flex, v_flex, Disableable, Icon, Sizable};
 use gpui_kit::prelude::FluentBuilder;
@@ -19,6 +19,7 @@ use gpui_kit::{
     black, div, hsla, px, AnyElement, App, AppContext, Context, ElementId, Entity, Hsla,
     IntoElement, ParentElement, Render, SharedString, Styled, WeakEntity, Window,
 };
+use kitemail_mail_core::cache::TagItem;
 use kitemail_mail_core::config;
 use kitemail_mail_core::imap_client::{plain_text_to_html, sanitize_html_for_display_with_options};
 use kitemail_mail_core::mime::{split_quoted_html, split_quoted_plain};
@@ -351,14 +352,101 @@ pub(crate) fn render_find_bar<V: 'static>(
 }
 
 pub(crate) type ToolbarMenuItemCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
+pub(crate) type ToolbarMenuActionCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// 格式化标签菜单条目文案（带 1..9 快捷键前缀时显示 `{n}. {name}`）。
+pub(crate) fn format_tag_menu_label(tag: &TagItem) -> String {
+    match tag.shortcut {
+        Some(sc) => format!("{sc}. {}", tag.name),
+        None => tag.name.clone(),
+    }
+}
+
+/// 填充「标签」子菜单条目（中栏右键、主阅读器工具栏与独立阅读窗共用）：
+/// - 展示 `available_tags`（含快捷键前缀与当前邮件勾选态）；
+/// - 无自定义标签时给出禁用提示，并提供跳转「设置 → 标签」入口；
+/// - 若提供了 `on_clear` 且有标签（或邮件带有历史标签），追加「清除所有标签」。
+pub(crate) fn append_tags_menu_items(
+    mut menu: PopupMenu,
+    available_tags: &[TagItem],
+    msg_tags: &[String],
+    on_toggle_tag: ToolbarMenuItemCallback,
+    on_clear: Option<ToolbarMenuActionCallback>,
+    on_manage: Option<ToolbarMenuActionCallback>,
+) -> PopupMenu {
+    if available_tags.is_empty() {
+        menu = menu.item(PopupMenuItem::new("尚未创建标签").disabled(true));
+        if !msg_tags.is_empty() {
+            if let Some(on_clear) = on_clear {
+                menu = menu
+                    .separator()
+                    .item(
+                        PopupMenuItem::new("清除所有标签").on_click(move |_, window, cx| {
+                            on_clear(window, cx);
+                        }),
+                    );
+            }
+        }
+        if let Some(on_manage) = on_manage {
+            menu = menu
+                .separator()
+                .item(PopupMenuItem::new("前往「设置 → 标签」添加…").on_click(
+                    move |_, window, cx| {
+                        on_manage(window, cx);
+                    },
+                ));
+        }
+        return menu;
+    }
+
+    for tag in available_tags {
+        let has_tag = msg_tags.iter().any(|t| t.eq_ignore_ascii_case(&tag.name));
+        let tag_name = tag.name.clone();
+        let on_toggle = on_toggle_tag.clone();
+        menu = menu.item(
+            PopupMenuItem::new(format_tag_menu_label(tag))
+                .when(has_tag, |item| item.icon(Icon::new(IconName::Check)))
+                .on_click(move |_, window, cx| {
+                    on_toggle(tag_name.clone(), window, cx);
+                }),
+        );
+    }
+
+    let mut need_sep = true;
+    if let Some(on_clear) = on_clear {
+        need_sep = false;
+        menu = menu.separator().item(
+            PopupMenuItem::new("清除所有标签")
+                .disabled(msg_tags.is_empty())
+                .on_click(move |_, window, cx| {
+                    on_clear(window, cx);
+                }),
+        );
+    }
+    if let Some(on_manage) = on_manage {
+        if need_sep {
+            menu = menu.separator();
+        }
+        menu = menu.item(
+            PopupMenuItem::new("管理标签…").on_click(move |_, window, cx| {
+                on_manage(window, cx);
+            }),
+        );
+    }
+    menu
+}
 
 /// 构建工具栏「移动到 / 标签」动态子菜单（主阅读器与独立阅读窗共用）。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_toolbar_menu(
     folders: Vec<(String, String)>,
     current_folder: String,
-    tags: Vec<String>,
+    available_tags: Vec<TagItem>,
+    msg_tags: Vec<String>,
     on_move: ToolbarMenuItemCallback,
     on_toggle_tag: ToolbarMenuItemCallback,
+    on_clear_tags: ToolbarMenuActionCallback,
+    on_manage_tags: ToolbarMenuActionCallback,
 ) -> reader_toolbar::ToolbarMenuBuilder {
     Rc::new(move |item, mut menu, _, _| match item {
         config::ToolbarItem::MoveTo => {
@@ -380,21 +468,14 @@ pub(crate) fn build_toolbar_menu(
             }
             menu
         }
-        config::ToolbarItem::Tags => {
-            if tags.is_empty() {
-                return menu.item(PopupMenuItem::new("暂无标签").disabled(true));
-            }
-            for name in &tags {
-                let tag = name.clone();
-                let on_toggle_tag = on_toggle_tag.clone();
-                menu = menu.item(PopupMenuItem::new(name.clone()).on_click(
-                    move |_, window, cx| {
-                        on_toggle_tag(tag.clone(), window, cx);
-                    },
-                ));
-            }
-            menu
-        }
+        config::ToolbarItem::Tags => append_tags_menu_items(
+            menu,
+            &available_tags,
+            &msg_tags,
+            on_toggle_tag.clone(),
+            Some(on_clear_tags.clone()),
+            Some(on_manage_tags.clone()),
+        ),
         _ => menu,
     })
 }

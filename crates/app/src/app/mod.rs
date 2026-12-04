@@ -701,7 +701,11 @@ impl HylkiApp {
             file_dialog_open: false,
             compose_autosaved_at: None,
             known_contacts,
-            available_tags: Vec::new(),
+            available_tags: if demo_mode {
+                kitemail_mail_core::demo::demo_tags()
+            } else {
+                Vec::new()
+            },
             folder_action: None,
             folder_action_input: cx
                 .new(|cx| InputState::new(window, cx).placeholder("输入文件夹名称…")),
@@ -741,6 +745,7 @@ impl HylkiApp {
             search_scope: SearchScope::ThisFolder,
             search_account_id: None,
             active_smart_folder_id: None,
+            active_tag_filter: None,
             server_search_loading: false,
             server_search_query: String::new(),
             server_search_results: Vec::new(),
@@ -1122,6 +1127,7 @@ impl HylkiApp {
         self.accounts = vec![demo_acc];
         self.selected_folder_id = DEMO_INBOX_ID;
         self.current_view = CurrentView::UnifiedInbox;
+        self.available_tags = kitemail_mail_core::demo::demo_tags();
         self.reset_list_pagination();
         self.compose_account_id = 1;
         self.right_mode = RightPaneMode::Reader;

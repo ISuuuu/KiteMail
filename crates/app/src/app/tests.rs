@@ -2619,3 +2619,103 @@ fn prune_unmounted_occlusion_sources_clears_stale_menus_without_touching_shell()
     assert!(sources.contains(&PopupOcclusionSource::ListFilter));
     assert!(sources.contains(&PopupOcclusionSource::Modal));
 }
+
+#[test]
+fn sidebar_tag_filter_single_select_toggles_and_switches() {
+    use crate::app::list_actions::next_active_tag_filter;
+
+    let selected = next_active_tag_filter(None, "工作");
+    assert_eq!(selected.as_deref(), Some("工作"));
+
+    // 再点同一标签应取消选中。
+    let cleared = next_active_tag_filter(selected.as_deref(), "工作");
+    assert_eq!(cleared, None);
+
+    // 大小写不敏感地命中同一标签时同样取消选中。
+    let ci_selected = next_active_tag_filter(None, "Work");
+    assert_eq!(next_active_tag_filter(ci_selected.as_deref(), "work"), None);
+
+    // 点选另一个标签时直接切换。
+    let switched = next_active_tag_filter(selected.as_deref(), "重要");
+    assert_eq!(switched.as_deref(), Some("重要"));
+}
+
+#[test]
+fn effective_list_query_combines_sidebar_tag_without_mutating_search_box() {
+    use crate::app::list_actions::compose_effective_list_query;
+    use kitemail_mail_core::SearchQuery;
+
+    assert_eq!(compose_effective_list_query("", None), "");
+    assert_eq!(compose_effective_list_query("发票", None), "发票");
+    assert_eq!(compose_effective_list_query("", Some("工作")), "tag:工作");
+    assert_eq!(
+        compose_effective_list_query("", Some("Project A")),
+        "tag:\"Project A\""
+    );
+    assert_eq!(
+        compose_effective_list_query("发票", Some("工作")),
+        "tag:工作 发票"
+    );
+    assert_eq!(compose_effective_list_query("", Some("   ")), "");
+
+    // 搜索框包含未闭合引号时，tag: 前置仍能被正确解析为标签条件。
+    let combined = compose_effective_list_query("\"unclosed", Some("工作"));
+    let parsed = SearchQuery::parse(&combined);
+    assert_eq!(parsed.tags, vec!["工作".to_string()]);
+}
+
+#[test]
+fn tag_menu_label_and_pill_colors_follow_configured_tags() {
+    use crate::theme;
+    use crate::ui::avatar;
+    use crate::ui::message_list::resolve_tag_pill_colors;
+    use crate::ui::reader_shared::format_tag_menu_label;
+    use kitemail_mail_core::cache::TagItem;
+
+    let with_shortcut = TagItem {
+        id: 1,
+        name: "重要".to_string(),
+        color: "#e62d42".to_string(),
+        shortcut: Some(1),
+    };
+    let without_shortcut = TagItem {
+        id: 2,
+        name: "Work".to_string(),
+        color: "#337fdc".to_string(),
+        shortcut: None,
+    };
+    let invalid_color = TagItem {
+        id: 3,
+        name: "Broken".to_string(),
+        color: "not-hex".to_string(),
+        shortcut: None,
+    };
+
+    assert_eq!(format_tag_menu_label(&with_shortcut), "1. 重要");
+    assert_eq!(format_tag_menu_label(&without_shortcut), "Work");
+
+    let available = vec![with_shortcut, without_shortcut, invalid_color];
+    let p = theme::palette_for("default", false);
+
+    // 非选中行：按名称大小写不敏感匹配设置颜色。
+    let expected_work = avatar::parse_hex_color("#337fdc").expect("valid hex");
+    let (bg, fg) = resolve_tag_pill_colors("work", &available, false, &p);
+    assert_eq!(fg, expected_work);
+    assert_eq!(bg, expected_work.opacity(0.15));
+
+    // 未在设置中注册的标签或非法色值：回退到主题 accent。
+    assert_eq!(
+        resolve_tag_pill_colors("未知标签", &available, false, &p),
+        (p.accent_soft(), p.accent)
+    );
+    assert_eq!(
+        resolve_tag_pill_colors("Broken", &available, false, &p),
+        (p.accent_soft(), p.accent)
+    );
+
+    // 焦点选中行：保持高对比度 accent_fg。
+    assert_eq!(
+        resolve_tag_pill_colors("重要", &available, true, &p),
+        (p.accent_fg.opacity(0.20), p.accent_fg)
+    );
+}

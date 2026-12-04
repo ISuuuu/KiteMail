@@ -250,7 +250,7 @@ impl HylkiApp {
                             });
                         }
                     }
-                    let cross_folder_search = !self.search_query.trim().is_empty()
+                    let cross_folder_search = !self.effective_list_query().trim().is_empty()
                         && self.search_scope == SearchScope::AllFolders;
                     let unsolicited_matches = !cross_folder_search
                         && match self.current_view {
@@ -970,7 +970,7 @@ impl HylkiApp {
                         ) {
                             let account_folder_needs_reapply = self.current_view
                                 == CurrentView::AccountFolder
-                                && (!self.search_query.trim().is_empty()
+                                && (!self.effective_list_query().trim().is_empty()
                                     || self.quick_filters != QuickFilterSet::default()
                                     || self.list_sort != MessageSort::DateNewest);
                             if self.current_view != CurrentView::AccountFolder
@@ -1402,6 +1402,20 @@ impl HylkiApp {
                 }
                 WorkerEvent::TagsLoaded { tags } => {
                     self.available_tags = tags;
+                    if let Some(active) = self.active_tag_filter.as_deref() {
+                        if !self
+                            .available_tags
+                            .iter()
+                            .any(|t| t.name.eq_ignore_ascii_case(active))
+                        {
+                            self.active_tag_filter = None;
+                            if self.search_query.trim().is_empty() {
+                                self.search_scope = SearchScope::ThisFolder;
+                            }
+                            self.reset_list_pagination();
+                            self.reload_current_page(cx);
+                        }
+                    }
                 }
                 WorkerEvent::CachedAttachmentsLoaded { items } => {
                     self.gallery_items = items.clone();
@@ -1505,12 +1519,7 @@ impl HylkiApp {
                 WorkerEvent::MessageTagsUpdated {
                     message_id, tags, ..
                 } => {
-                    for m in &mut self.current_page.items {
-                        if m.id == message_id {
-                            m.tags = tags.clone();
-                        }
-                    }
-                    self.list_view_cache.invalidate();
+                    self.apply_message_tags_locally(message_id, &tags);
                     self.push_toast("msg-tags", ToastKind::Success, "已更新邮件标签", None, cx);
                     cx.notify();
                 }
@@ -1757,7 +1766,7 @@ impl HylkiApp {
                             }
                             MainContentView::Mail => {}
                         }
-                        if !self.search_query.trim().is_empty()
+                        if !self.effective_list_query().trim().is_empty()
                             || self.quick_filters != QuickFilterSet::default()
                             || self.list_sort != MessageSort::DateNewest
                         {

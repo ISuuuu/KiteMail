@@ -975,7 +975,7 @@ fn smart_folders_section(
         })
 }
 
-/// 标签分区（WP-07 Tags）：彩色圆点 + 标签名，点击按 `tag:"..."` 过滤。
+/// 标签分区（WP-07 Tags）：彩色圆点 + 标签名，点一下选中过滤，再点一下取消选中。
 fn tags_section(
     app: &HylkiApp,
     p: &theme::HylkiPalette,
@@ -987,7 +987,7 @@ fn tags_section(
     let text = p.text;
     let muted = p.text_muted;
     let accent = p.accent;
-    let current_q = app.search_query.trim();
+    let active_tag = app.active_tag_filter.as_deref();
     v_flex()
         .pb_1()
         .gap_0p5()
@@ -1030,14 +1030,11 @@ fn tags_section(
         )
         .when(!collapsed, |col| {
             col.children(app.available_tags.iter().map(|tag| {
-                let query = if tag.name.contains(' ') {
-                    format!("tag:\"{}\"", tag.name)
-                } else {
-                    format!("tag:{}", tag.name)
-                };
-                let selected = current_q.eq_ignore_ascii_case(&query);
+                let selected =
+                    active_tag.is_some_and(|active| active.eq_ignore_ascii_case(&tag.name));
                 let dot = avatar::parse_hex_color(&tag.color).unwrap_or(accent);
                 let name = tag.name.clone();
+                let click_name = name.clone();
                 h_flex()
                     .id(("sidebar-tag", tag.id))
                     .h(px(NAV_ROW_HEIGHT))
@@ -1049,8 +1046,8 @@ fn tags_section(
                     .cursor_pointer()
                     .hover(move |s| s.bg(soft))
                     .when(selected, |r| r.bg(soft))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.apply_sidebar_query_shortcut(query.clone(), None, None, window, cx);
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_sidebar_tag_filter(click_name.clone(), cx);
                     }))
                     .child(div().rounded_full().size(px(8.0)).flex_shrink_0().bg(dot))
                     .child(

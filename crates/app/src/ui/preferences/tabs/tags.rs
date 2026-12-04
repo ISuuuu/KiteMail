@@ -117,14 +117,25 @@ pub(crate) fn render_tags(
     cx: &mut Context<SettingsWindow>,
 ) -> AnyElement {
     let _ = win.ensure_tags_state(window, cx);
-    win.ensure_tags_loaded(cx);
+    let demo_mode = app_entity.read(cx).demo_mode;
+    let demo_tags = if demo_mode {
+        Some(app_entity.read(cx).available_tags.clone())
+    } else {
+        None
+    };
+    if !demo_mode {
+        win.ensure_tags_loaded(cx);
+    }
     let Some(tab) = win.tabs.tags.as_ref() else {
         return div().into_any_element();
     };
-    let demo_mode = app_entity.read(cx).demo_mode;
+    let display_tags: &[TagItem] = match demo_tags.as_deref() {
+        Some(tags) => tags,
+        None => &tab.cached_tags,
+    };
 
     let mut rows: Vec<AnyElement> = Vec::new();
-    if let Some(err) = tab.load_error.as_ref() {
+    if let Some(err) = (!demo_mode).then_some(tab.load_error.as_ref()).flatten() {
         rows.push(
             h_flex()
                 .w_full()
@@ -155,12 +166,12 @@ pub(crate) fn render_tags(
                 )
                 .into_any_element(),
         );
-    } else if tab.loading && tab.cached_tags.is_empty() {
+    } else if !demo_mode && tab.loading && tab.cached_tags.is_empty() {
         rows.push(empty_row("正在加载自定义标签…", p));
-    } else if tab.cached_tags.is_empty() {
+    } else if display_tags.is_empty() {
         rows.push(empty_row("尚未创建自定义标签，可在下方添加。", p));
     } else {
-        for (idx, tag) in tab.cached_tags.iter().enumerate() {
+        for (idx, tag) in display_tags.iter().enumerate() {
             let dot_color = avatar::parse_hex_color(&tag.color).unwrap_or(p.accent);
             let tag_id = tag.id;
             let tag_clone = tag.clone();

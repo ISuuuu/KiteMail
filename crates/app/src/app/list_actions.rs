@@ -123,8 +123,12 @@ impl HylkiApp {
         self.list_state.reset(0);
     }
 
+    pub(crate) fn effective_list_query(&self) -> String {
+        compose_effective_list_query(&self.search_query, self.active_tag_filter.as_deref())
+    }
+
     pub(super) fn is_default_unfiltered_list_params(&self) -> bool {
-        self.search_query.trim().is_empty()
+        self.effective_list_query().trim().is_empty()
             && self.quick_filters == QuickFilterSet::default()
             && self.list_sort == MessageSort::DateNewest
     }
@@ -133,8 +137,9 @@ impl HylkiApp {
         if self.demo_mode {
             return None;
         }
+        let query = self.effective_list_query();
         let cross_folder_search =
-            !self.search_query.trim().is_empty() && self.search_scope == SearchScope::AllFolders;
+            !query.trim().is_empty() && self.search_scope == SearchScope::AllFolders;
         let view = if cross_folder_search {
             PageViewSignature::AllFoldersSearch {
                 account_id: self.search_account_id,
@@ -153,7 +158,7 @@ impl HylkiApp {
         };
         Some(ListQuerySignature {
             view,
-            query: self.search_query.clone(),
+            query,
             quick_filters: self.quick_filters,
             sort: self.list_sort,
         })
@@ -186,13 +191,14 @@ impl HylkiApp {
 
     pub(crate) fn reload_current_page(&mut self, cx: &mut Context<Self>) {
         let limit = self.list_session.loaded_limit.max(self.prefs.page_size);
+        let effective_query = self.effective_list_query();
         let cross_folder_search =
-            !self.search_query.trim().is_empty() && self.search_scope == SearchScope::AllFolders;
+            !effective_query.trim().is_empty() && self.search_scope == SearchScope::AllFolders;
         if self.demo_mode {
             // 演示模式：支持跨文件夹搜索、多条件快捷筛选与 6 种排序。
             self.current_page = if cross_folder_search {
                 self.demo_store.search_all_folders(
-                    &self.search_query,
+                    &effective_query,
                     self.quick_filters,
                     self.list_sort,
                     0,
@@ -208,7 +214,7 @@ impl HylkiApp {
                             .copied()
                             .collect();
                         let page = self.demo_store.list_unread_page_with_options_with_retained(
-                            &self.search_query,
+                            &effective_query,
                             self.quick_filters,
                             self.list_sort,
                             0,
@@ -219,7 +225,7 @@ impl HylkiApp {
                         page
                     }
                     CurrentView::Starred => self.demo_store.list_starred_page_with_options(
-                        &self.search_query,
+                        &effective_query,
                         self.quick_filters,
                         self.list_sort,
                         0,
@@ -241,7 +247,7 @@ impl HylkiApp {
                         };
                         self.demo_store.list_messages_page_with_options(
                             folder_id,
-                            &self.search_query,
+                            &effective_query,
                             self.quick_filters,
                             self.list_sort,
                             0,
@@ -267,8 +273,9 @@ impl HylkiApp {
         };
         let quick_filters = self.quick_filters;
         let sort = self.list_sort;
+        let effective_query = self.effective_list_query();
         let cross_folder_search =
-            !self.search_query.trim().is_empty() && self.search_scope == SearchScope::AllFolders;
+            !effective_query.trim().is_empty() && self.search_scope == SearchScope::AllFolders;
         if let Some(ref w) = self.worker {
             let request_id = self
                 .list_session
@@ -294,7 +301,7 @@ impl HylkiApp {
             if cross_folder_search {
                 w.send(MailRequest::SearchAllFolders {
                     request_id,
-                    query: self.search_query.clone(),
+                    query: effective_query,
                     account_id: self.search_account_id,
                     quick_filters,
                     sort,
@@ -307,7 +314,7 @@ impl HylkiApp {
                 CurrentView::UnifiedInbox => {
                     w.send(MailRequest::LoadUnifiedInbox {
                         request_id,
-                        query: self.search_query.clone(),
+                        query: effective_query,
                         filter: MessageFilter::All,
                         quick_filters,
                         sort,
@@ -335,7 +342,7 @@ impl HylkiApp {
                         w.send(MailRequest::LoadUnifiedView {
                             request_id,
                             view,
-                            query: self.search_query.clone(),
+                            query: effective_query,
                             filter: MessageFilter::All,
                             quick_filters,
                             sort,
@@ -349,7 +356,7 @@ impl HylkiApp {
                     w.send(MailRequest::LoadMessagesPage {
                         request_id,
                         folder_id: self.selected_folder_id,
-                        query: self.search_query.clone(),
+                        query: effective_query,
                         filter: MessageFilter::All,
                         quick_filters,
                         sort,
@@ -369,7 +376,11 @@ impl HylkiApp {
         // 路由切换时收起已卸载面板弹层并清理面板级遮挡源，同时清除智能文件夹激活状态。
         self.clear_unmounted_panel_occlusion();
         self.active_smart_folder_id = None;
+        self.active_tag_filter = None;
         self.search_account_id = None;
+        if self.search_query.trim().is_empty() {
+            self.search_scope = SearchScope::ThisFolder;
+        }
         self.current_view = view;
         // 视图切换后先解析该视图的有效排序（覆盖 → 默认），再重载列表。
         self.resolve_list_sort_for_current_view();
@@ -447,9 +458,40 @@ impl HylkiApp {
         self.search_scope = SearchScope::AllFolders;
         self.search_query = query.clone();
         self.active_smart_folder_id = smart_folder_id;
+        self.active_tag_filter = None;
         self.search_account_id = account_id;
         self.search_input
             .update(cx, |s, cx| s.set_value(query, window, cx));
+        self.reset_list_pagination();
+        self.clear_selected_message();
+        self.reader_session.pending_mark_thread_seen = None;
+        self.expanded_threads.clear();
+        self.thread_children_cache.clear();
+        self.reload_current_page(cx);
+        cx.notify();
+    }
+
+    /// 侧栏「标签」单选切换：点一下选中并跨文件夹按该标签过滤，再点一下取消选中。
+    /// 不改写列表顶部搜索框文本，搜索框保持留给手动输入关键词使用。
+    pub(crate) fn toggle_sidebar_tag_filter(&mut self, tag_name: String, cx: &mut Context<Self>) {
+        self.close_sidebar_peek();
+        self.clear_unmounted_panel_occlusion();
+        self.main_view = MainContentView::Mail;
+        self.right_mode = RightPaneMode::Reader;
+        self.current_view = CurrentView::UnifiedInbox;
+        if self.demo_mode {
+            self.selected_folder_id = DEMO_INBOX_ID;
+        }
+        self.resolve_list_sort_for_current_view();
+        self.active_smart_folder_id = None;
+        self.search_account_id = None;
+        self.active_tag_filter =
+            next_active_tag_filter(self.active_tag_filter.as_deref(), &tag_name);
+        if self.active_tag_filter.is_some() {
+            self.search_scope = SearchScope::AllFolders;
+        } else if self.search_query.trim().is_empty() {
+            self.search_scope = SearchScope::ThisFolder;
+        }
         self.reset_list_pagination();
         self.clear_selected_message();
         self.reader_session.pending_mark_thread_seen = None;
@@ -694,7 +736,11 @@ impl HylkiApp {
         // 路由切换时收起已卸载面板弹层并清理面板级遮挡源，同时清除智能文件夹激活状态。
         self.clear_unmounted_panel_occlusion();
         self.active_smart_folder_id = None;
+        self.active_tag_filter = None;
         self.search_account_id = None;
+        if self.search_query.trim().is_empty() {
+            self.search_scope = SearchScope::ThisFolder;
+        }
         self.selected_folder_id = folder_id;
         self.current_view = CurrentView::AccountFolder;
         // 视图切换后先解析该视图的有效排序（覆盖 → 默认），再重载列表。
@@ -748,7 +794,9 @@ impl HylkiApp {
         if self.demo_mode {
             return false;
         }
-        if !self.search_query.trim().is_empty() && self.search_scope == SearchScope::AllFolders {
+        if !self.effective_list_query().trim().is_empty()
+            && self.search_scope == SearchScope::AllFolders
+        {
             return false;
         }
         match self.current_view {
@@ -786,17 +834,13 @@ impl HylkiApp {
         }
     }
 
-    pub(super) fn find_list_summary(&self, message_id: u32) -> Option<&MessageSummary> {
+    pub(crate) fn find_list_summary(&self, message_id: u32) -> Option<&MessageSummary> {
         self.current_page
             .items
             .iter()
+            .chain(self.server_search_results.iter())
+            .chain(self.thread_children_cache.values().flatten())
             .find(|m| m.id == message_id)
-            .or_else(|| {
-                self.thread_children_cache
-                    .values()
-                    .flatten()
-                    .find(|m| m.id == message_id)
-            })
     }
 
     pub(super) fn sync_local_seen_state(&mut self, message_id: u32, seen: bool) {
@@ -1625,7 +1669,7 @@ impl HylkiApp {
 
     /// 把撤销缓冲的内容恢复到写信页（原草稿已随落盘交接删除，恢复后由自动保存重建）。
     pub(crate) fn current_view_has_more_remote(&self) -> bool {
-        if self.demo_mode || !self.search_query.trim().is_empty() {
+        if self.demo_mode || !self.effective_list_query().trim().is_empty() {
             return false;
         }
         match self.current_view {
@@ -2048,7 +2092,29 @@ impl HylkiApp {
         cx.notify();
     }
 
-    /// WP-08：快捷打标签（1..9）。
+    /// 将最新标签同步到当前已加载的所有消息摘要视图，并失效列表缓存。
+    pub(crate) fn apply_message_tags_locally(&mut self, message_id: u32, tags: &[String]) {
+        for m in &mut self.current_page.items {
+            if m.id == message_id {
+                m.tags = tags.to_vec();
+            }
+        }
+        for m in &mut self.server_search_results {
+            if m.id == message_id {
+                m.tags = tags.to_vec();
+            }
+        }
+        for children in self.thread_children_cache.values_mut() {
+            for m in children {
+                if m.id == message_id {
+                    m.tags = tags.to_vec();
+                }
+            }
+        }
+        self.list_view_cache.invalidate();
+    }
+
+    /// WP-08：切换邮件标签（右键菜单 / 阅读器工具栏共用）。
     pub(crate) fn toggle_message_tag(
         &mut self,
         account_id: u32,
@@ -2057,22 +2123,15 @@ impl HylkiApp {
         cx: &mut Context<Self>,
     ) {
         let mut next_tags = self
-            .current_page
-            .items
-            .iter()
-            .find(|m| m.id == message_id)
+            .find_list_summary(message_id)
             .map(|m| m.tags.clone())
             .unwrap_or_default();
-        if let Some(pos) = next_tags.iter().position(|t| t == tag) {
+        if let Some(pos) = next_tags.iter().position(|t| t.eq_ignore_ascii_case(tag)) {
             next_tags.remove(pos);
         } else {
             next_tags.push(tag.to_string());
         }
-        for m in &mut self.current_page.items {
-            if m.id == message_id {
-                m.tags = next_tags.clone();
-            }
-        }
+        self.apply_message_tags_locally(message_id, &next_tags);
         if !self.demo_mode {
             if let Some(ref w) = self.worker {
                 w.send(MailRequest::SetMessageTags {
@@ -2082,6 +2141,7 @@ impl HylkiApp {
                 });
             }
         } else {
+            Arc::make_mut(&mut self.demo_store).set_message_tags(message_id, next_tags);
             self.push_toast(
                 "tags-updated",
                 ToastKind::Success,
@@ -2099,11 +2159,7 @@ impl HylkiApp {
         message_id: u32,
         cx: &mut Context<Self>,
     ) {
-        for m in &mut self.current_page.items {
-            if m.id == message_id {
-                m.tags.clear();
-            }
-        }
+        self.apply_message_tags_locally(message_id, &[]);
         if !self.demo_mode {
             if let Some(ref w) = self.worker {
                 w.send(MailRequest::SetMessageTags {
@@ -2113,6 +2169,7 @@ impl HylkiApp {
                 });
             }
         } else {
+            Arc::make_mut(&mut self.demo_store).set_message_tags(message_id, Vec::new());
             self.push_toast(
                 "tags-cleared",
                 ToastKind::Success,
@@ -2888,5 +2945,38 @@ pub(crate) fn smart_folder_icon(key: &str) -> gpui_kit::assets::IconName {
         "tag" => IconName::Tag,
         "filter" => IconName::ListFilter,
         _ => IconName::FolderSearch,
+    }
+}
+
+/// 侧栏标签单选切换：命中当前已选中标签时取消选中（返回 `None`），否则切换为新标签。
+pub(crate) fn next_active_tag_filter(current: Option<&str>, clicked_tag: &str) -> Option<String> {
+    if current.is_some_and(|active| active.eq_ignore_ascii_case(clicked_tag)) {
+        None
+    } else {
+        Some(clicked_tag.to_string())
+    }
+}
+
+/// 将列表搜索框输入与侧栏选中标签组合成传给后端/演示库的查询串。
+///
+/// 侧栏标签过滤条件放在最前，避免搜索框中未闭合引号吞掉 `tag:` 操作符。
+pub(crate) fn compose_effective_list_query(search_query: &str, active_tag: Option<&str>) -> String {
+    let trimmed_search = search_query.trim();
+    let Some(tag) = active_tag.map(str::trim).filter(|t| !t.is_empty()) else {
+        return search_query.to_string();
+    };
+    let sanitized = tag.replace('"', "");
+    if sanitized.is_empty() {
+        return search_query.to_string();
+    }
+    let tag_token = if sanitized.chars().any(char::is_whitespace) {
+        format!("tag:\"{sanitized}\"")
+    } else {
+        format!("tag:{sanitized}")
+    };
+    if trimmed_search.is_empty() {
+        tag_token
+    } else {
+        format!("{tag_token} {trimmed_search}")
     }
 }
