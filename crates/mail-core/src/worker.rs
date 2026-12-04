@@ -8635,34 +8635,41 @@ async fn sync_account_inner(
     };
 
     let mut failed_folders = Vec::new();
+    let mut inbox_folders_emitted = false;
     if let Some(inbox) = folders
         .iter()
         .find(|f| f.path.eq_ignore_ascii_case("INBOX") || f.name == "收件箱")
         .or_else(|| folders.first())
     {
         let page_size = pref_page_size_async(data_dir).await;
-        match sync_folder_inner(
-            data_dir,
-            cache,
-            tokens,
-            &account,
-            inbox.id,
-            &inbox.path,
-            page_size,
-            user_initiated,
-            evt_tx,
-        )
-        .await
-        {
-            Ok(()) => {
-                if let Some(coord) = sync_coord {
-                    if let Ok(mut guard) = coord.lock() {
-                        guard.record_external_sync(inbox.id, Instant::now());
-                    }
-                }
+        let folder_guard = sync_coord
+            .and_then(|coord| FolderSyncGuard::try_acquire(coord, inbox.id, true, Instant::now()));
+        if sync_coord.is_some() && folder_guard.is_none() {
+            // 已有同文件夹的同步任务正在执行（例如 SyncFolder / SyncUnifiedView），避免重叠拉取
+            // 收件箱，由正在执行的同步负责提交最新邮件头并推送 FoldersLoaded。
+        } else {
+            let res = sync_folder_inner(
+                data_dir,
+                cache,
+                tokens,
+                &account,
+                inbox.id,
+                &inbox.path,
+                page_size,
+                user_initiated,
+                evt_tx,
+            )
+            .await;
+            if let Some(guard) = folder_guard {
+                guard.finish(res.is_ok());
             }
-            Err(err) => {
-                failed_folders.push((inbox.name.clone(), err));
+            match res {
+                Ok(()) => {
+                    inbox_folders_emitted = true;
+                }
+                Err(err) => {
+                    failed_folders.push((inbox.name.clone(), err));
+                }
             }
         }
     }
@@ -8679,11 +8686,15 @@ async fn sync_account_inner(
         spawn_carddav_auto_sync(data_dir, evt_tx);
     }
 
-    if let Ok(updated_folders) = cache.run(move |c| c.list_folders(account_id)).await {
-        let _ = evt_tx.send(WorkerEvent::FoldersLoaded {
-            account_id,
-            folders: updated_folders,
-        });
+    // `sync_folder_inner` 成功时已在末尾推送最新 `FoldersLoaded`，仅在未走成功分支
+    //（例如无收件箱、同文件夹同步已在途跳过或收件箱同步失败）时兜底同步文件夹结构变化。
+    if !inbox_folders_emitted {
+        if let Ok(updated_folders) = cache.run(move |c| c.list_folders(account_id)).await {
+            let _ = evt_tx.send(WorkerEvent::FoldersLoaded {
+                account_id,
+                folders: updated_folders,
+            });
+        }
     }
     let _ = evt_tx.send(WorkerEvent::AccountSyncFinished {
         account_id,

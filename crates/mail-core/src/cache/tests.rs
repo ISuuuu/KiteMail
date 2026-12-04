@@ -4783,6 +4783,110 @@ fn sync_folders_prunes_remotely_deleted_folders_and_cleans_bodies_and_attachment
 }
 
 #[test]
+fn sync_folders_preserves_existing_unread_and_total_counts_while_updating_metadata() {
+    let mut cache = CacheStore::open_in_memory().unwrap();
+    let initial = cache
+        .sync_folders_with_flags(
+            1,
+            &[
+                (folder("已发送", "Sent"), false),
+                (folder("收件箱", "AAMkInbox"), false),
+            ],
+        )
+        .unwrap();
+    assert_eq!(initial[0].path, "Sent");
+    let inbox_id = initial[1].id;
+
+    let mut unread_a = sample_header(1, "未读邮件 A");
+    unread_a.unread = true;
+    let mut unread_b = sample_header(2, "未读邮件 B");
+    unread_b.unread = true;
+    let mut read_c = sample_header(3, "已读邮件 C");
+    read_c.unread = false;
+    cache
+        .commit_folder_headers(1, inbox_id, 10, &[unread_a, unread_b, read_c], None)
+        .unwrap();
+
+    let before = cache.list_folders(1).unwrap();
+    assert_eq!(before[1].id, inbox_id);
+    assert_eq!(before[1].unread_count, 2);
+    assert_eq!(before[1].total_count, 3);
+
+    // 模拟 IMAP fetch_folders（unread_count=0, total_count=0）再次同步已有文件夹：
+    // 必须保留本地已统计的未读数与总数，只更新名称。
+    let after_imap = cache
+        .sync_folders(
+            1,
+            &[
+                RemoteFolder {
+                    name: "Sent".to_string(),
+                    path: "Sent".to_string(),
+                    unread_count: 0,
+                    total_count: 0,
+                },
+                RemoteFolder {
+                    name: "Inbox".to_string(),
+                    path: "AAMkInbox".to_string(),
+                    unread_count: 0,
+                    total_count: 0,
+                },
+            ],
+        )
+        .unwrap();
+    let inbox_after_imap = after_imap.iter().find(|f| f.id == inbox_id).unwrap();
+    assert_eq!(inbox_after_imap.name, "Inbox");
+    assert_eq!(inbox_after_imap.unread_count, 2);
+    assert_eq!(inbox_after_imap.total_count, 3);
+
+    // 模拟 Graph fetch_folders（服务端全量统计与本地窗口缓存不一致）+ 新建文件夹：
+    // 已有文件夹仍保留本地计数并更新名称与 is_inbox（置顶到列表首位），新建文件夹正常插入。
+    let after_graph = cache
+        .sync_folders_with_flags(
+            1,
+            &[
+                (
+                    RemoteFolder {
+                        name: "已发送".to_string(),
+                        path: "Sent".to_string(),
+                        unread_count: 7,
+                        total_count: 20,
+                    },
+                    false,
+                ),
+                (
+                    RemoteFolder {
+                        name: "收件箱".to_string(),
+                        path: "AAMkInbox".to_string(),
+                        unread_count: 99,
+                        total_count: 500,
+                    },
+                    true,
+                ),
+                (
+                    RemoteFolder {
+                        name: "归档".to_string(),
+                        path: "Archive".to_string(),
+                        unread_count: 1,
+                        total_count: 5,
+                    },
+                    false,
+                ),
+            ],
+        )
+        .unwrap();
+    assert_eq!(after_graph[0].id, inbox_id);
+    assert_eq!(after_graph[0].name, "收件箱");
+    assert_eq!(after_graph[0].unread_count, 2);
+    assert_eq!(after_graph[0].total_count, 3);
+    let sent = after_graph.iter().find(|f| f.path == "Sent").unwrap();
+    assert_eq!(sent.unread_count, 0);
+    assert_eq!(sent.total_count, 0);
+    let archive = after_graph.iter().find(|f| f.path == "Archive").unwrap();
+    assert_eq!(archive.unread_count, 1);
+    assert_eq!(archive.total_count, 5);
+}
+
+#[test]
 fn inbox_collapses_threads_and_aggregates_flags_across_single_and_unified_inbox() {
     let mut cache = CacheStore::open_in_memory().unwrap();
     let f1 = cache

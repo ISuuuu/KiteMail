@@ -952,14 +952,15 @@ impl AccountDb {
             .map_err(|e| format!("开启文件夹同步事务失败: {e}"))?;
 
         for (folder, is_inbox) in remote_folders {
+            // 已存在的文件夹本地 unread_count / total_count 由邮件头提交与已读/移动/删除等
+            // 本地写入实时维护；若在此处被远端列表覆盖（IMAP 为 0、Graph 为服务端全量），
+            // 在收件箱邮件头尚未提交或同步失败的窗口内会短暂暴露失真未读数，导致桌面通知重复触发。
             tx.execute(
                 "
                 INSERT INTO folders (name, path, unread_count, total_count, is_inbox)
                 VALUES (?1, ?2, ?3, ?4, ?5)
                 ON CONFLICT(path) DO UPDATE SET
                     name = excluded.name,
-                    unread_count = excluded.unread_count,
-                    total_count = excluded.total_count,
                     is_inbox = excluded.is_inbox
                 ",
                 params![
