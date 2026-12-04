@@ -964,6 +964,44 @@ pub(crate) fn render_with_pane_top(
     let show_view_switch = app.prefs.reader_show_view_switch;
     let show_theme_switch = app.prefs.reader_show_theme_switch;
 
+    let find_open = app.reader_session.reader_find_open;
+    let find_input = app.reader_session.reader_find_input.clone();
+    let find_query = app.reader_session.reader_find_query.clone();
+    let find_active = app.reader_session.reader_find_active_match;
+    let find_total = app.reader_session.reader_find_total_matches;
+
+    // 第 10 项：按 `prefs.reader_toolbar()` 生成左组 / 右组 / 溢出菜单，折叠按
+    // 阅读器窗格可用宽度（不是整个窗口宽度）判定；「始终折叠」与专注模式折叠走
+    // 同一个渲染条件。配置之外的固定工具（复制正文、新窗口）也参与折叠。
+    let layout = app.prefs.reader_toolbar();
+    let extra_actions = 2;
+    let move_account_id = detail.account_id;
+    let move_message_id = detail.id;
+    let current_folder_path = detail.folder_path.clone();
+    let account_folders: Vec<(String, String)> = app
+        .folders_by_account
+        .get(&move_account_id)
+        .map(|list| {
+            list.iter()
+                .map(|f| (f.name.clone(), f.path.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let tb_context = reader_toolbar::ToolbarContext {
+        has_message: true,
+        flagged,
+        unread: is_unread,
+        demo_mode: app.demo_mode,
+        find_open,
+        has_tags: !app.available_tags.is_empty(),
+        has_folders: !account_folders.is_empty(),
+    };
+    let folded = app.prefs.reader_toolbar_fold_right
+        || (app.focus_mode && app.prefs.focus_fold_toolbar)
+        || app.reader_pane_width(window)
+            < reader_toolbar::fold_threshold(&layout, &tb_context, extra_actions);
+    let tb_plan = reader_toolbar::plan(&layout, folded);
+
     #[cfg(windows)]
     let body_view = if thread_count <= 1 {
         app.webview.reader_webview_is_thread = false;
@@ -1323,6 +1361,16 @@ pub(crate) fn render_with_pane_top(
     } else {
         body_view
     };
+    let active_native_card_ids: Vec<u32> = if thread_count > 1 {
+        if body_view == BodyView::Native {
+            detail.thread_messages.iter().map(|tm| tm.id).collect()
+        } else {
+            Vec::new()
+        }
+    } else {
+        vec![detail.id]
+    };
+    app.prune_unmounted_occlusion(Some(folded), Some(&active_native_card_ids));
 
     // 汇总当前会话全部附件 ID（用于顶部「保存全部附件」入口）。
     let all_thread_attachment_ids: Vec<u32> = if thread_count > 1 {
@@ -1595,43 +1643,6 @@ pub(crate) fn render_with_pane_top(
         cx,
     );
 
-    let find_open = app.reader_session.reader_find_open;
-    let find_input = app.reader_session.reader_find_input.clone();
-    let find_query = app.reader_session.reader_find_query.clone();
-    let find_active = app.reader_session.reader_find_active_match;
-    let find_total = app.reader_session.reader_find_total_matches;
-
-    // 第 10 项：按 `prefs.reader_toolbar()` 生成左组 / 右组 / 溢出菜单，折叠按
-    // 阅读器窗格可用宽度（不是整个窗口宽度）判定；「始终折叠」与专注模式折叠走
-    // 同一个渲染条件。配置之外的固定工具（复制正文、新窗口）也参与折叠。
-    let layout = app.prefs.reader_toolbar();
-    let extra_actions = 2;
-    let move_account_id = detail.account_id;
-    let move_message_id = detail.id;
-    let current_folder_path = detail.folder_path.clone();
-    let account_folders: Vec<(String, String)> = app
-        .folders_by_account
-        .get(&move_account_id)
-        .map(|list| {
-            list.iter()
-                .map(|f| (f.name.clone(), f.path.clone()))
-                .collect()
-        })
-        .unwrap_or_default();
-    let tb_context = reader_toolbar::ToolbarContext {
-        has_message: true,
-        flagged,
-        unread: is_unread,
-        demo_mode: app.demo_mode,
-        find_open,
-        has_tags: !app.available_tags.is_empty(),
-        has_folders: !account_folders.is_empty(),
-    };
-    let folded = app.prefs.reader_toolbar_fold_right
-        || (app.focus_mode && app.prefs.focus_fold_toolbar)
-        || app.reader_pane_width(window)
-            < reader_toolbar::fold_threshold(&layout, &tb_context, extra_actions);
-    let tb_plan = reader_toolbar::plan(&layout, folded);
     let tb_press: reader_toolbar::ToolbarPress = {
         let entity = cx.entity();
         Rc::new(move |item, window, cx| {

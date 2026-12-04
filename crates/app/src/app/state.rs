@@ -428,6 +428,36 @@ pub(crate) fn clear_unmounted_mail_panel_occlusion_sources(
     sources.len() != before
 }
 
+/// 清理已不在当前界面树中的遮挡来源，防止触发按钮卸载后遗漏 `on_open_change(false)` 导致 WebView2 长期隐藏。
+pub(crate) fn prune_unmounted_occlusion_sources(
+    sources: &mut HashSet<PopupOcclusionSource>,
+    in_mail_view: bool,
+    reader_visible: bool,
+    compose_visible: bool,
+    sidebar_full_visible: bool,
+    reader_folded: Option<bool>,
+    active_native_card_ids: Option<&[u32]>,
+) -> bool {
+    let before = sources.len();
+    sources.retain(|source| match source {
+        PopupOcclusionSource::MainMenu
+        | PopupOcclusionSource::ListFilter
+        | PopupOcclusionSource::Modal => true,
+        PopupOcclusionSource::RowMenu => in_mail_view,
+        PopupOcclusionSource::SidebarTemplateMenu => sidebar_full_visible,
+        PopupOcclusionSource::ReaderCardMenu(id) => {
+            reader_visible && active_native_card_ids.is_none_or(|ids| ids.contains(id))
+        }
+        PopupOcclusionSource::ReaderOverflow => reader_visible && reader_folded != Some(false),
+        PopupOcclusionSource::ReaderToolbarMenu(_) => reader_visible && reader_folded != Some(true),
+        PopupOcclusionSource::ComposeFromMenu
+        | PopupOcclusionSource::ComposeFormatMenu
+        | PopupOcclusionSource::ComposeTemplateMenu
+        | PopupOcclusionSource::ComposeScheduleMenu => compose_visible,
+    });
+    sources.len() != before
+}
+
 /// 多来源 WebView2 让位判定纯函数：任一浮层来源处于开启状态即需让位。
 pub(crate) fn compute_reader_popup_occluded(sources: &HashSet<PopupOcclusionSource>) -> bool {
     !sources.is_empty()

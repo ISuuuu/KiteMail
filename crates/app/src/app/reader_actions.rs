@@ -30,6 +30,34 @@ impl HylkiApp {
         self.sync_reader_popup_occlusion();
     }
 
+    /// 按当前主窗口可见面板与阅读器工具栏/卡片状态清理已卸载的遮挡来源。
+    pub(crate) fn prune_unmounted_occlusion(
+        &mut self,
+        reader_folded: Option<bool>,
+        active_native_card_ids: Option<&[u32]>,
+    ) {
+        let in_mail_view = self.main_view == MainContentView::Mail;
+        let reader_visible = in_mail_view
+            && self.right_mode == RightPaneMode::Reader
+            && self.reader_position != ReaderPosition::Hidden
+            && self.selected_message.is_some();
+        let compose_visible = compose_session_active(self.right_mode, self.compose_detached)
+            || self.compose_session.compose_split;
+        let sidebar_eff = self.effective_state().sidebar;
+        let sidebar_full_visible = sidebar_eff.visible && !sidebar_eff.rail;
+        if prune_unmounted_occlusion_sources(
+            &mut self.webview.popup_occlusion_sources,
+            in_mail_view,
+            reader_visible,
+            compose_visible,
+            sidebar_full_visible,
+            reader_folded,
+            active_native_card_ids,
+        ) {
+            self.sync_reader_popup_occlusion();
+        }
+    }
+
     /// 综合主菜单、筛选弹层、行右键菜单、各阅读器/写信下拉与居中确认弹窗，重算 WebView2 让位态。
     pub(crate) fn sync_reader_popup_occlusion(&mut self) {
         self.sync_occlusion_flag(PopupOcclusionSource::MainMenu, self.main_menu_open);
@@ -259,12 +287,18 @@ impl HylkiApp {
         cx: &mut Context<Self>,
     ) -> Option<std::rc::Rc<crate::webview_host::WebViewHost>> {
         if let Some(host) = &self.webview.reader_webview {
-            return Some(host.clone());
+            if !host.retire_if_unhealthy() {
+                return Some(host.clone());
+            }
+            self.webview.reader_webview = None;
         }
         let host = crate::webview_host::WebViewHost::for_window(window, Some(window.to_async(cx)))?;
         let (tx, mut rx) = futures::channel::mpsc::channel::<()>(16);
         host.set_notifier(tx);
         host.set_svg_renderer(cx.svg_renderer());
+        if self.reader_popup_open {
+            host.set_popup_open(true, false);
+        }
         let host = std::rc::Rc::new(host);
         self.webview.reader_webview = Some(host.clone());
         cx.spawn(async move |this, cx| {
@@ -853,6 +887,18 @@ impl HylkiApp {
         if self.selected_message.take().is_some() {
             self.bump_selected_detail_rev();
         }
+        let before = self.webview.popup_occlusion_sources.len();
+        self.webview.popup_occlusion_sources.retain(|source| {
+            !matches!(
+                source,
+                PopupOcclusionSource::ReaderCardMenu(_)
+                    | PopupOcclusionSource::ReaderOverflow
+                    | PopupOcclusionSource::ReaderToolbarMenu(_)
+            )
+        });
+        if self.webview.popup_occlusion_sources.len() != before {
+            self.sync_reader_popup_occlusion();
+        }
     }
 
     /// 更新当前选中邮件详情并初始化会话卡片折叠态 / 原文态。
@@ -874,6 +920,13 @@ impl HylkiApp {
                 .collapsed_thread_cards
                 .remove(&detail.id);
         } else {
+            let before = self.webview.popup_occlusion_sources.len();
+            self.webview
+                .popup_occlusion_sources
+                .retain(|source| !matches!(source, PopupOcclusionSource::ReaderCardMenu(_)));
+            if self.webview.popup_occlusion_sources.len() != before {
+                self.sync_reader_popup_occlusion();
+            }
             self.reader_session.raw_source_message_ids.clear();
             #[cfg(windows)]
             {

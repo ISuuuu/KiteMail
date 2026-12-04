@@ -548,6 +548,11 @@ fn create_controller(
                 return Ok(());
             };
             let Some(controller) = controller.filter(|_| result.is_ok()) else {
+                crate::app_log::log(
+                    "WARN",
+                    "webview",
+                    &format!("创建 WebView2 控制器失败: {result:?}"),
+                );
                 let mut inner = state.borrow_mut();
                 inner.failed = true;
                 inner.notify_ui();
@@ -559,7 +564,12 @@ fn create_controller(
                 }
                 return Ok(());
             }
-            if unsafe { configure(&env, &controller, Rc::downgrade(&state)) }.is_err() {
+            if let Err(err) = unsafe { configure(&env, &controller, Rc::downgrade(&state)) } {
+                crate::app_log::log(
+                    "WARN",
+                    "webview",
+                    &format!("配置 WebView2 控制器失败: {err}"),
+                );
                 unsafe {
                     let _ = controller.Close();
                 }
@@ -571,23 +581,43 @@ fn create_controller(
             let mut inner = state.borrow_mut();
             let bounds = inner.bounds;
             let visible = inner.visible && inner.has_area;
+            let clip_window = inner.clip_window;
             let navigate = !inner.document.is_empty();
             let url = document_url(inner.version);
+            let version = inner.version;
+            let suspend_after_load = inner.suspend_after_load;
+            let scroll_window = inner.scroll_window.clone();
             inner.controller = Some(controller.clone());
             drop(inner);
-            unsafe {
-                let _ = controller.SetBounds(bounds);
-                let _ = controller.SetIsVisible(visible);
-            }
-            if navigate && unsafe { navigate_to(&controller, &url) }.is_err() {
-                let mut inner = state.borrow_mut();
-                inner.failed = true;
-                inner.notify_ui();
+            sync_controller_presentation(&controller, clip_window, bounds, visible);
+            if navigate {
+                if let Err(err) = unsafe { navigate_to(&controller, &url) } {
+                    crate::app_log::log(
+                        "WARN",
+                        "webview",
+                        &format!("WebView2 初始导航失败: {err}"),
+                    );
+                    let mut inner = state.borrow_mut();
+                    inner.failed = true;
+                    inner.notify_ui();
+                } else if !suspend_after_load {
+                    schedule_load_watchdog(
+                        &state,
+                        scroll_window,
+                        version,
+                        std::time::Duration::from_secs(10),
+                    );
+                }
             }
             Ok(())
         },
     ));
-    if unsafe { create_controller_with_inprivate(environment, parent, &handler) }.is_err() {
+    if let Err(err) = unsafe { create_controller_with_inprivate(environment, parent, &handler) } {
+        crate::app_log::log(
+            "WARN",
+            "webview",
+            &format!("请求创建 WebView2 控制器失败: {err}"),
+        );
         let mut inner = state.borrow_mut();
         inner.failed = true;
         inner.notify_ui();
@@ -647,13 +677,11 @@ impl BodyView {
 pub(crate) struct WebViewHost(Rc<RefCell<State>>);
 
 impl WebViewHost {
-    pub(crate) fn retire_for_remote_reload(&self, next_allowed: bool) -> bool {
+    fn close_and_retire(&self) {
         let mut state = self.0.borrow_mut();
-        if !needs_new_host(state.version != 0, state.allow_remote_images, next_allowed) {
-            return false;
-        }
         state.allow_remote_images = false;
         state.closed = true;
+        state.document.clear();
         let controller = state.controller.take();
         let clip_window = state.clip_window;
         drop(state);
@@ -666,6 +694,32 @@ impl WebViewHost {
                 let _ = controller.Close();
             }
         }
+    }
+
+    /// 宿主已进入失败或关闭态时将其淘汰，让上层重新创建健康实例。
+    pub(crate) fn retire_if_unhealthy(&self) -> bool {
+        let unhealthy = {
+            let state = self.0.borrow();
+            state.failed || state.closed
+        };
+        if !unhealthy {
+            return false;
+        }
+        self.close_and_retire();
+        true
+    }
+
+    pub(crate) fn retire_for_remote_reload(&self, next_allowed: bool) -> bool {
+        let should_retire = {
+            let state = self.0.borrow();
+            state.failed
+                || state.closed
+                || needs_new_host(state.version != 0, state.allow_remote_images, next_allowed)
+        };
+        if !should_retire {
+            return false;
+        }
+        self.close_and_retire();
         true
     }
     pub(crate) fn focus_host_window(window: &Window) {
@@ -738,6 +792,13 @@ impl WebViewHost {
         let callback = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
             move |result, environment| {
                 let environment = environment.filter(|_| result.is_ok());
+                if environment.is_none() {
+                    crate::app_log::log(
+                        "WARN",
+                        "webview",
+                        &format!("初始化 WebView2 环境失败: {result:?}"),
+                    );
+                }
                 let waiters = ENVIRONMENT.with(|shared| {
                     let mut shared = shared.borrow_mut();
                     shared.creating = false;
@@ -779,6 +840,11 @@ impl WebViewHost {
             )
         };
         if let Err(error) = result {
+            crate::app_log::log(
+                "WARN",
+                "webview",
+                &format!("启动 WebView2 环境创建失败: {error}"),
+            );
             let waiters = ENVIRONMENT.with(|shared| {
                 let mut shared = shared.borrow_mut();
                 shared.creating = false;
@@ -919,6 +985,9 @@ impl WebViewHost {
                 }
                 if visibility_changed {
                     let _ = controller.SetIsVisible(visible);
+                    if visible {
+                        let _ = controller.NotifyParentWindowPositionChanged();
+                    }
                 }
             }
         }
@@ -928,6 +997,7 @@ impl WebViewHost {
         state.visible = visible;
         let controller = state.controller.clone();
         let clip_window = state.clip_window;
+        let bounds = state.bounds;
         let visible = visible && state.has_area;
         let visibility_changed = state.window_shown != visible;
         state.window_shown = visible;
@@ -962,7 +1032,13 @@ impl WebViewHost {
         }
         if let Some(controller) = controller {
             unsafe {
+                if visible {
+                    let _ = controller.SetBounds(bounds);
+                }
                 let _ = controller.SetIsVisible(visible);
+                if visible {
+                    let _ = controller.NotifyParentWindowPositionChanged();
+                }
             }
         }
     }
@@ -1305,8 +1381,9 @@ impl WebViewHost {
     ) -> windows::core::Result<()> {
         {
             let mut state = self.0.borrow_mut();
-            if state.closed {
+            if state.closed || state.failed {
                 state.failed = true;
+                state.notify_ui();
                 return Ok(());
             }
         }
@@ -1323,14 +1400,16 @@ impl WebViewHost {
         state.snapshot = None;
         state.actions.clear();
         state.last_scroll_anchor = None;
-        let url = document_url(state.version);
+        let version = state.version;
+        let url = document_url(version);
         let controller = state.controller.clone();
-        if controller.is_some() {
-            state.failed = false;
-        }
+        let scroll_window = state.scroll_window.clone();
         drop(state);
         if let Some(controller) = &controller {
             self.resume_if_needed(controller);
+            if self.0.borrow().failed {
+                return Ok(());
+            }
             if let Ok(view) = unsafe { controller.CoreWebView2() } {
                 let _ = unsafe { view.Stop() };
             }
@@ -1341,15 +1420,90 @@ impl WebViewHost {
         self.0.borrow_mut().allow_remote_images = allow_remote_images;
         if let Some(controller) = controller {
             if let Err(error) = unsafe { navigate_to(&controller, &url) } {
+                crate::app_log::log(
+                    "WARN",
+                    "webview",
+                    &format!("WebView2 导航失败 (version={version}): {error}"),
+                );
                 let mut state = self.0.borrow_mut();
                 state.navigation_id = None;
                 state.suspend_after_load = false;
                 state.failed = true;
+                state.notify_ui();
                 return Err(error);
             }
+            if !suspend_after_load {
+                schedule_load_watchdog(
+                    &self.0,
+                    scroll_window,
+                    version,
+                    std::time::Duration::from_secs(5),
+                );
+            }
+        } else if !suspend_after_load {
+            schedule_load_watchdog(
+                &self.0,
+                scroll_window,
+                version,
+                std::time::Duration::from_secs(10),
+            );
         }
         Ok(())
     }
+}
+
+fn sync_controller_presentation(
+    controller: &ICoreWebView2Controller,
+    clip_window: HWND,
+    bounds: RECT,
+    visible: bool,
+) {
+    unsafe {
+        let _ = ShowWindow(
+            clip_window,
+            if visible { SW_SHOWNOACTIVATE } else { SW_HIDE },
+        );
+        let _ = controller.SetBounds(bounds);
+        let _ = controller.SetIsVisible(visible);
+        if visible {
+            let _ = controller.NotifyParentWindowPositionChanged();
+        }
+    }
+}
+
+fn schedule_load_watchdog(
+    state: &Rc<RefCell<State>>,
+    window: Option<AsyncWindowContext>,
+    version: u64,
+    timeout: std::time::Duration,
+) {
+    let Some(window) = window else {
+        return;
+    };
+    let weak = Rc::downgrade(state);
+    window
+        .spawn(async move |cx| {
+            cx.background_executor().timer(timeout).await;
+            let Some(state) = weak.upgrade() else {
+                return;
+            };
+            let mut inner = state.borrow_mut();
+            if inner.version == version
+                && !inner.loaded
+                && !inner.failed
+                && !inner.closed
+                && !inner.suspend_after_load
+            {
+                crate::app_log::log(
+                    "WARN",
+                    "webview",
+                    &format!("WebView2 正文加载超时 (version={version})，已降级为原生视图"),
+                );
+                inner.failed = true;
+                inner.notify_ui();
+            }
+        })
+        .detach();
 }
 
 fn needs_new_host(has_document: bool, old_allowed: bool, new_allowed: bool) -> bool {
@@ -1380,8 +1534,16 @@ fn resume_controller(state: &Rc<RefCell<State>>, controller: &ICoreWebView2Contr
         if let Ok(view3) = view.cast::<ICoreWebView2_3>() {
             let mut is_suspended = windows::core::BOOL::default();
             if unsafe { view3.IsSuspended(&mut is_suspended) }.is_ok() && is_suspended.as_bool() {
-                unsafe {
-                    let _ = view3.Resume();
+                if let Err(err) = unsafe { view3.Resume() } {
+                    crate::app_log::log(
+                        "WARN",
+                        "webview",
+                        &format!("WebView2 唤醒恢复失败: {err}"),
+                    );
+                    let mut inner = state.borrow_mut();
+                    inner.loaded = false;
+                    inner.failed = true;
+                    inner.notify_ui();
                 }
             }
         }
@@ -1412,6 +1574,13 @@ fn try_suspend_state(state: &Rc<RefCell<State>>) {
     let weak = Rc::downgrade(state);
     let handler = TrySuspendCompletedHandler::create(Box::new(move |result, succeeded| {
         if let Some(state) = weak.upgrade() {
+            if let Err(err) = &result {
+                crate::app_log::log(
+                    "WARN",
+                    "webview",
+                    &format!("WebView2 TrySuspend 返回错误: {err}"),
+                );
+            }
             let did_suspend = result.is_ok() && succeeded;
             let resume_ctrl = {
                 let mut inner = state.borrow_mut();
@@ -1428,11 +1597,27 @@ fn try_suspend_state(state: &Rc<RefCell<State>>) {
             };
             if let Some(ctrl) = resume_ctrl {
                 resume_controller(&state, &ctrl);
+                let (clip_window, bounds, should_show) = {
+                    let inner = state.borrow();
+                    (
+                        inner.clip_window,
+                        inner.bounds,
+                        !inner.closed && !inner.failed && inner.visible && inner.has_area,
+                    )
+                };
+                if should_show {
+                    sync_controller_presentation(&ctrl, clip_window, bounds, true);
+                }
             }
         }
         Ok(())
     }));
-    if unsafe { view3.TrySuspend(&handler) }.is_err() {
+    if let Err(err) = unsafe { view3.TrySuspend(&handler) } {
+        crate::app_log::log(
+            "WARN",
+            "webview",
+            &format!("调用 WebView2 TrySuspend 失败: {err}"),
+        );
         state.borrow_mut().suspending = false;
     }
 }
@@ -1613,6 +1798,18 @@ unsafe fn configure(
                 args.NavigationId(&mut id)?;
                 args.IsSuccess(&mut success)?;
             }
+            if !success.as_bool() {
+                let mut err_status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
+                let _ = unsafe { args.WebErrorStatus(&mut err_status) };
+                crate::app_log::log(
+                    "WARN",
+                    "webview",
+                    &format!(
+                        "WebView2 导航完成失败: nav_id={id}, status={}",
+                        err_status.0
+                    ),
+                );
+            }
             let matched =
                 apply_navigation_completed(&mut state.borrow_mut(), id, success.as_bool());
             if matched {
@@ -1655,31 +1852,57 @@ unsafe fn configure(
     view.add_WebMessageReceived(&web_message, &mut token)?;
     let failure_state = state.clone();
     let failure = ProcessFailedEventHandler::create(Box::new(move |_, args| {
+        let mut browser_exited = false;
+        let mut failed_kind: Option<i32> = None;
         if let Some(args) = args {
             let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
-            if unsafe { args.ProcessFailedKind(&mut kind) }.is_ok()
-                && kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED
-            {
-                let waiters = ENVIRONMENT.with(|shared| {
-                    let mut shared = shared.borrow_mut();
-                    shared.environment = None;
-                    shared.creating = false;
-                    std::mem::take(&mut shared.waiters)
-                });
-                for (_, weak) in waiters {
-                    if let Some(state) = weak.upgrade() {
-                        let mut inner = state.borrow_mut();
-                        inner.failed = true;
-                        inner.notify_ui();
+            if unsafe { args.ProcessFailedKind(&mut kind) }.is_ok() {
+                failed_kind = Some(kind.0);
+                if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED {
+                    browser_exited = true;
+                    let waiters = ENVIRONMENT.with(|shared| {
+                        let mut shared = shared.borrow_mut();
+                        shared.environment = None;
+                        shared.creating = false;
+                        std::mem::take(&mut shared.waiters)
+                    });
+                    for (_, weak) in waiters {
+                        if let Some(state) = weak.upgrade() {
+                            let mut inner = state.borrow_mut();
+                            inner.failed = true;
+                            inner.notify_ui();
+                        }
                     }
                 }
             }
         }
+        crate::app_log::log(
+            "WARN",
+            "webview",
+            &format!("WebView2 进程异常退出/无响应: kind={failed_kind:?}, browser_exited={browser_exited}"),
+        );
         if let Some(state) = failure_state.upgrade() {
-            let mut state = state.borrow_mut();
-            state.loaded = false;
-            state.failed = true;
-            state.notify_ui();
+            let (clip_window, controller_to_close) = {
+                let mut state = state.borrow_mut();
+                state.loaded = false;
+                state.failed = true;
+                state.window_shown = false;
+                let ctrl = if browser_exited {
+                    state.controller.take()
+                } else {
+                    None
+                };
+                state.notify_ui();
+                (state.clip_window, ctrl)
+            };
+            unsafe {
+                let _ = ShowWindow(clip_window, SW_HIDE);
+            }
+            if let Some(ctrl) = controller_to_close {
+                unsafe {
+                    let _ = ctrl.Close();
+                }
+            }
         }
         Ok(())
     }));
@@ -2764,5 +2987,32 @@ mod tests {
         let style_pos = doc.find("&lt;style&gt;:root{color-scheme:light").unwrap();
         let body_pos = doc.find("&lt;p&gt;Body").unwrap();
         assert!(style_pos < body_pos);
+    }
+
+    #[test]
+    fn failed_host_is_retired_and_cannot_be_reused_across_loads() {
+        let rc = Rc::new(RefCell::new(State {
+            version: 2,
+            loaded: true,
+            ..State::default()
+        }));
+        let host = std::mem::ManuallyDrop::new(WebViewHost(Rc::clone(&rc)));
+        assert!(!host.retire_if_unhealthy());
+        assert!(!host.retire_for_remote_reload(false));
+
+        rc.borrow_mut().failed = true;
+        rc.borrow_mut().loaded = false;
+        assert_eq!(host.load_status(), (2, BodyView::Native));
+
+        // 即使已有旧状态，进入失败态的宿主也不得在 load_document 中被直接复用。
+        let res = host.load_document(b"<p>next</p>".to_vec(), false, DocumentMode::SingleBody);
+        assert!(res.is_ok());
+        assert_eq!(host.load_status(), (2, BodyView::Native));
+        assert!(rc.borrow().failed);
+
+        // 无论远程图片权限是否变化，失败宿主都应被淘汰以便重新创建健康实例。
+        assert!(host.retire_for_remote_reload(false));
+        assert!(rc.borrow().closed);
+        assert!(host.retire_if_unhealthy());
     }
 }

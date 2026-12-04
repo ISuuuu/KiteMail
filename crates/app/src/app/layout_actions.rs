@@ -1586,6 +1586,20 @@ impl Render for HylkiApp {
             return lock_screen::render(self, window, cx);
         }
         self.retain_current_reader_text_states();
+        // P3：半屏自动窄轨断点（对齐 Linux adw::Breakpoint MaxWidth 1094px）。
+        // gpui 无断点组件，沿用现有 render 帧读取 viewport 的模式（与
+        // preferences/reader 相同）：窗口 resize 必然触发重渲染，此处仅在跨越
+        // 断点时翻转状态，不每帧改状态。自动折叠不覆盖手动偏好 `sidebar_hidden`。
+        let viewport_w = window.viewport_size().width.as_f32();
+        let auto_rail = auto_rail_next(viewport_w);
+        if auto_rail != self.auto_rail_active {
+            self.auto_rail_active = auto_rail;
+            // 扩回宽窗口时收起浮层并还原为分栏侧栏（对齐 Linux AutoRail(false)）。
+            if !auto_rail {
+                self.sidebar_peek_open = false;
+            }
+        }
+        self.prune_unmounted_occlusion(None, None);
         #[cfg(windows)]
         if !self.webview.reader_webview_warmup_scheduled && self.webview.reader_webview.is_none() {
             self.webview.reader_webview_warmup_scheduled = true;
@@ -1692,20 +1706,6 @@ impl Render for HylkiApp {
             .is_some_and(|r| r.at.elapsed() > Duration::from_secs(UNDO_TTL_SECS))
         {
             self.list_session.last_move_undo = None;
-        }
-
-        // P3：半屏自动窄轨断点（对齐 Linux adw::Breakpoint MaxWidth 1094px）。
-        // gpui 无断点组件，沿用现有 render 帧读取 viewport 的模式（与
-        // preferences/reader 相同）：窗口 resize 必然触发重渲染，此处仅在跨越
-        // 断点时翻转状态，不每帧改状态。自动折叠不覆盖手动偏好 `sidebar_hidden`。
-        let viewport_w = window.viewport_size().width.as_f32();
-        let auto_rail = auto_rail_next(viewport_w);
-        if auto_rail != self.auto_rail_active {
-            self.auto_rail_active = auto_rail;
-            // 扩回宽窗口时收起浮层并还原为分栏侧栏（对齐 Linux AutoRail(false)）。
-            if !auto_rail {
-                self.sidebar_peek_open = false;
-            }
         }
 
         // 审计第 9 项：整栏是否显示、连同窄轨形态都由有效状态决定

@@ -3253,6 +3253,14 @@ impl HylkiApp {
             background,
             foreground,
         };
+        if self
+            .compose_preview_webview
+            .as_ref()
+            .is_some_and(|(_, host)| host.retire_if_unhealthy())
+        {
+            self.compose_preview_webview = None;
+            self.webview.compose_preview_webview_key = None;
+        }
         let next_key = (rendered.clone(), appearance, allow_remote);
         if self.webview.compose_preview_webview_key.as_ref() == Some(&next_key)
             && self.compose_preview_webview.is_some()
@@ -3280,13 +3288,20 @@ impl HylkiApp {
                 {
                     return;
                 }
+                if this
+                    .compose_preview_webview
+                    .as_ref()
+                    .is_some_and(|(_, host)| host.retire_if_unhealthy())
+                {
+                    this.compose_preview_webview = None;
+                }
                 if let Some((existing_handle, ref existing_host)) = this.compose_preview_webview {
                     if existing_handle == target_handle {
                         let _ = existing_host.load_with_remote(document, allow_remote);
                         return;
                     }
                 }
-                if let Some(host) = WebViewHost::for_window(window, None) {
+                if let Some(host) = WebViewHost::for_window(window, Some(window.to_async(cx))) {
                     let (tx, mut rx) = futures::channel::mpsc::channel::<()>(16);
                     host.set_notifier(tx);
                     let _ = host.load_with_remote(document, allow_remote);

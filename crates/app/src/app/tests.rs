@@ -2549,3 +2549,73 @@ fn list_session_unread_retention_records_prunes_by_account_and_clears() {
     session.unread_session_retained_ids.clear();
     assert!(session.unread_session_retained_ids.is_empty());
 }
+
+#[test]
+fn prune_unmounted_occlusion_sources_clears_stale_menus_without_touching_shell() {
+    use crate::app::state::prune_unmounted_occlusion_sources;
+    use crate::app::PopupOcclusionSource;
+
+    let mut sources = HashSet::from([
+        PopupOcclusionSource::MainMenu,
+        PopupOcclusionSource::ListFilter,
+        PopupOcclusionSource::Modal,
+        PopupOcclusionSource::RowMenu,
+        PopupOcclusionSource::ReaderCardMenu(101),
+        PopupOcclusionSource::ReaderCardMenu(202),
+        PopupOcclusionSource::ReaderOverflow,
+        PopupOcclusionSource::ReaderToolbarMenu(9),
+        PopupOcclusionSource::ComposeFromMenu,
+        PopupOcclusionSource::SidebarTemplateMenu,
+    ]);
+
+    // 阅读器仍在、工具栏折叠且仅卡片 202 仍处于原生可挂载状态：
+    // 清理旧卡片菜单(101)与未折叠工具栏菜单(9)，保留折叠溢出菜单(ReaderOverflow)与 202。
+    assert!(prune_unmounted_occlusion_sources(
+        &mut sources,
+        true,
+        true,
+        false,
+        true,
+        Some(true),
+        Some(&[202]),
+    ));
+    assert!(!sources.contains(&PopupOcclusionSource::ReaderCardMenu(101)));
+    assert!(sources.contains(&PopupOcclusionSource::ReaderCardMenu(202)));
+    assert!(sources.contains(&PopupOcclusionSource::ReaderOverflow));
+    assert!(!sources.contains(&PopupOcclusionSource::ReaderToolbarMenu(9)));
+    assert!(!sources.contains(&PopupOcclusionSource::ComposeFromMenu));
+    assert!(sources.contains(&PopupOcclusionSource::MainMenu));
+    assert!(sources.contains(&PopupOcclusionSource::ListFilter));
+    assert!(sources.contains(&PopupOcclusionSource::Modal));
+    assert!(sources.contains(&PopupOcclusionSource::RowMenu));
+    assert!(sources.contains(&PopupOcclusionSource::SidebarTemplateMenu));
+
+    // 展开工具栏后，折叠溢出菜单失效；侧边栏缩成窄轨后，模板菜单失效。
+    assert!(prune_unmounted_occlusion_sources(
+        &mut sources,
+        true,
+        true,
+        false,
+        false,
+        Some(false),
+        Some(&[202]),
+    ));
+    assert!(!sources.contains(&PopupOcclusionSource::ReaderOverflow));
+    assert!(!sources.contains(&PopupOcclusionSource::SidebarTemplateMenu));
+
+    // 切离阅读器后清理剩余阅读器菜单，仍保留主菜单/筛选/弹窗等外壳来源。
+    assert!(prune_unmounted_occlusion_sources(
+        &mut sources,
+        false,
+        false,
+        false,
+        false,
+        None,
+        None,
+    ));
+    assert!(!sources.contains(&PopupOcclusionSource::ReaderCardMenu(202)));
+    assert!(!sources.contains(&PopupOcclusionSource::RowMenu));
+    assert!(sources.contains(&PopupOcclusionSource::MainMenu));
+    assert!(sources.contains(&PopupOcclusionSource::ListFilter));
+    assert!(sources.contains(&PopupOcclusionSource::Modal));
+}

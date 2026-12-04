@@ -625,8 +625,15 @@ impl Render for MessageWindow {
                         this.webview.host = None;
                     }
                     if let Some(host) = &this.webview.host {
+                        if host.retire_if_unhealthy() {
+                            this.webview.host = None;
+                        }
+                    }
+                    if let Some(host) = &this.webview.host {
                         let _ = host.load_with_remote(document, allow_remote);
-                    } else if let Some(host) = WebViewHost::for_window(window, None) {
+                    } else if let Some(host) =
+                        WebViewHost::for_window(window, Some(window.to_async(cx)))
+                    {
                         let _ = host.load_with_remote(document, allow_remote);
                         let host = Rc::new(host);
                         this.observe_webview(&host, cx);
