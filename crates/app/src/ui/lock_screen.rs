@@ -7,15 +7,40 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::{h_flex, v_flex, Disableable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, img, px, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    ObjectFit, ParentElement, SharedString, Styled, StyledImage, Window,
+    div, px, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, SharedString, Styled, Window,
 };
 
 use crate::app::{HylkiApp, QuitApp};
 use crate::theme;
 use crate::ui::window_controls;
 
-/// 渲染锁定后的唯一界面：顶部拖拽与窗口控制栏 + 居中密码解锁卡片。
+/// 根据验证与冷却状态生成解锁按钮文案。
+fn unlock_button_label(verifying: bool, cooldown_secs: Option<u64>) -> SharedString {
+    if verifying {
+        "正在验证...".into()
+    } else if let Some(secs) = cooldown_secs.filter(|&s| s > 0) {
+        SharedString::from(format!("请等待 {secs} 秒"))
+    } else {
+        "解锁".into()
+    }
+}
+
+/// 根据冷却状态与错误信息生成反馈提示文案。
+fn lock_feedback_text(
+    cooldown_secs: Option<u64>,
+    lock_error: Option<SharedString>,
+) -> Option<SharedString> {
+    if let Some(secs) = cooldown_secs.filter(|&s| s > 0) {
+        Some(SharedString::from(format!(
+            "密码错误次数过多，请 {secs} 秒后再试"
+        )))
+    } else {
+        lock_error
+    }
+}
+
+/// 渲染锁定后的唯一界面：顶部拖拽与窗口控制栏 + 居中极简密码解锁卡片。
 pub(crate) fn render(
     app: &mut HylkiApp,
     window: &mut Window,
@@ -28,11 +53,7 @@ pub(crate) fn render(
     }
 
     let p = theme::current(cx);
-    let wordmark_path = if app.dark_mode {
-        "welcome/kitemail-wordmark-white.png"
-    } else {
-        "welcome/kitemail-wordmark-black.png"
-    };
+    let backdrop = if app.dark_mode { p.canvas } else { p.sidebar };
 
     let cooldown_remaining = app
         .lock_cooldown_until
@@ -43,20 +64,8 @@ pub(crate) fn render(
         });
     let in_cooldown = cooldown_remaining.is_some_and(|s| s > 0);
 
-    let feedback_text: Option<SharedString> =
-        if let Some(secs) = cooldown_remaining.filter(|&s| s > 0) {
-            Some(SharedString::from(format!(
-                "密码错误次数过多，请 {secs} 秒后再试"
-            )))
-        } else {
-            app.lock_error.clone()
-        };
-
-    let unlock_label: &'static str = if app.lock_verifying {
-        "正在验证..."
-    } else {
-        "解锁"
-    };
+    let feedback_text = lock_feedback_text(cooldown_remaining, app.lock_error.clone());
+    let unlock_label = unlock_button_label(app.lock_verifying, cooldown_remaining);
     let unlock_disabled = app.lock_verifying || in_cooldown;
 
     let win_controls = window_controls::render_window_controls("lock-wc", window, cx);
@@ -64,7 +73,7 @@ pub(crate) fn render(
     v_flex()
         .id("app-lock-screen-root")
         .size_full()
-        .bg(p.canvas)
+        .bg(backdrop)
         .text_color(p.text)
         .on_action(cx.listener(|this, _: &QuitApp, _, cx| {
             this.quit_app(cx);
@@ -86,76 +95,114 @@ pub(crate) fn render(
                 .items_center()
                 .justify_center()
                 .px_6()
-                .pb_8()
+                .pb_12()
                 .child(
                     v_flex()
                         .w_full()
                         .max_w(px(380.0))
-                        .p_6()
-                        .gap_4()
+                        .px_8()
+                        .pt_8()
+                        .pb_6()
                         .rounded(px(14.0))
                         .bg(p.surface_raised)
                         .border_1()
                         .border_color(p.border)
-                        .shadow_lg()
+                        .shadow_md()
+                        .items_center()
+                        .gap_6()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                             cx.stop_propagation();
                         })
                         .child(
                             v_flex()
                                 .items_center()
-                                .gap_2()
-                                .child(
-                                    img(wordmark_path)
-                                        .h(px(30.0))
-                                        .object_fit(ObjectFit::Contain),
-                                )
+                                .gap_1p5()
                                 .child(
                                     div()
-                                        .pt_1()
-                                        .text_base()
-                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_size(px(28.0))
+                                        .font_weight(FontWeight::BOLD)
                                         .text_color(p.text)
-                                        .child("应用已锁定"),
+                                        .child("KiteMail"),
                                 )
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
                                         .text_color(p.text_muted)
-                                        .child("请输入锁屏密码以解锁 KiteMail"),
+                                        .child("应用已锁定"),
                                 ),
                         )
                         .child(
                             v_flex()
                                 .w_full()
-                                .gap_2()
+                                .gap_3()
                                 .child(Input::new(&app.lock_passcode_input).mask_toggle())
-                                .when_some(feedback_text, |el, msg| {
-                                    el.child(
-                                        div()
-                                            .px_2p5()
-                                            .py_1p5()
-                                            .rounded(px(6.0))
-                                            .bg(p.danger.opacity(0.12))
-                                            .text_xs()
-                                            .text_color(p.danger)
-                                            .child(msg),
-                                    )
-                                }),
-                        )
-                        .child(
-                            div().w_full().child(
-                                Button::new("app-lock-unlock-btn")
-                                    .primary()
-                                    .w_full()
-                                    .disabled(unlock_disabled)
-                                    .label(unlock_label)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.submit_unlock_passcode(cx);
-                                    })),
-                            ),
+                                .child(
+                                    div().w_full().child(
+                                        Button::new("app-lock-unlock-btn")
+                                            .primary()
+                                            .w_full()
+                                            .disabled(unlock_disabled)
+                                            .label(unlock_label)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.submit_unlock_passcode(cx);
+                                            })),
+                                    ),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_h(px(20.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .when_some(feedback_text, |el, msg| {
+                                            el.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(p.danger)
+                                                    .text_center()
+                                                    .child(msg),
+                                            )
+                                        }),
+                                ),
                         ),
                 ),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unlock_button_label_covers_normal_verifying_and_cooldown_states() {
+        assert_eq!(unlock_button_label(false, None), "解锁");
+        assert_eq!(unlock_button_label(false, Some(0)), "解锁");
+        assert_eq!(unlock_button_label(false, Some(5)), "请等待 5 秒");
+        assert_eq!(unlock_button_label(true, None), "正在验证...");
+        assert_eq!(unlock_button_label(true, Some(5)), "正在验证...");
+    }
+
+    #[test]
+    fn lock_feedback_text_prioritizes_active_cooldown_over_error() {
+        assert_eq!(lock_feedback_text(None, None), None);
+        assert_eq!(
+            lock_feedback_text(None, Some("密码错误".into())),
+            Some("密码错误".into())
+        );
+        assert_eq!(
+            lock_feedback_text(Some(0), Some("密码错误".into())),
+            Some("密码错误".into())
+        );
+        assert_eq!(
+            lock_feedback_text(Some(5), Some("密码错误".into())),
+            Some("密码错误次数过多，请 5 秒后再试".into())
+        );
+        assert_eq!(
+            lock_feedback_text(Some(12), None),
+            Some("密码错误次数过多，请 12 秒后再试".into())
+        );
+    }
 }
