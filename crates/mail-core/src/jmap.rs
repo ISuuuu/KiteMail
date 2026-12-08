@@ -1,6 +1,7 @@
 //! JMAP client (RFC 8620 / RFC 8621) over HTTPS (`ureq` + `serde_json`).
 //!
 //! # 模块接线状态与边界说明
+//! - **特性门控**：受 `kitemail-mail-core` 的 `experimental-protocols` Cargo 特性门控保护（默认发布构建不暴露；单元测试与开启 `--features experimental-protocols` 时编译可用）。
 //! - **当前状态**：实验性 / 未接入主流程（`worker` 与账号 UI 尚未接入 JMAP 传输后端）。
 //! - **保留原因**：保留既有公共类型与会话/邮箱 JSON 解析单元测试，供后续 JMAP 支持复用。
 //! - **使用前提与限制**：

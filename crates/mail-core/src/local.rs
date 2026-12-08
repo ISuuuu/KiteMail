@@ -1,6 +1,7 @@
 //! Local Maildir & Mbox archive ("On This Computer") storage (#552).
 //!
 //! # 模块接线状态与边界说明
+//! - **特性门控**：受 `kitemail-mail-core` 的 `experimental-protocols` Cargo 特性门控保护（默认发布构建不暴露；单元测试与开启 `--features experimental-protocols` 时编译可用）。
 //! - **当前状态**：预留 / 尚未接入主流程（`worker` 与本地邮件归档 UI 当前仅通过 SQLite `cache` 与 `.eml` 导入导出管理本地邮件）。
 //! - **保留原因**：维持既有 [`Maildir`]、[`MaildirEntry`]、[`parse_mbox`]、[`export_mbox`] 公共 API 与存储/往返单元测试，供后续「本机文件夹 / Maildir 与 Mbox 归档」接入使用。
 //! - **使用前提与边界**：

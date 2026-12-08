@@ -1,6 +1,7 @@
 //! Minimal async POP3 client (RFC 1939) over TCP / TLS (`async_native_tls`).
 //!
 //! # 模块接线状态与边界说明
+//! - **特性门控**：受 `kitemail-mail-core` 的 `experimental-protocols` Cargo 特性门控保护（默认发布构建不暴露；单元测试与开启 `--features experimental-protocols` 时编译可用）。
 //! - **当前状态**：预留 / 未接入主流程（`worker` 与账号向导 UI 当前仅使用 IMAP 与 Microsoft Graph）。
 //! - **保留原因**：维持既有公共 API 与异步协议解析/脱敏测试可用，供后续 POP3 账号接入使用。
 //! - **使用前提与限制**：
