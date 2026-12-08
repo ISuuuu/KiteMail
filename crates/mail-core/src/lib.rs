@@ -2,6 +2,8 @@
 //! Windows Credential Manager secrets, and IMAP/SMTP worker runtime.
 
 pub mod app_lock;
+/// 预留本地数据库静态加密边界（默认发布构建隐藏；需启用 `experimental-protocols` 特性或测试构建）。
+#[cfg(any(test, feature = "experimental-protocols"))]
 pub mod at_rest;
 pub mod auto_empty;
 pub mod avatar;
@@ -18,8 +20,12 @@ pub mod html_sanitize;
 pub mod imap_client;
 pub mod inline;
 pub mod invite;
+/// 实验性 JMAP 客户端（默认发布构建隐藏；需启用 `experimental-protocols` 特性或测试构建）。
+#[cfg(any(test, feature = "experimental-protocols"))]
 pub mod jmap;
 pub mod link_clean;
+/// 预留本机 Maildir / Mbox 归档存储（默认发布构建隐藏；需启用 `experimental-protocols` 特性或测试构建）。
+#[cfg(any(test, feature = "experimental-protocols"))]
 pub mod local;
 pub mod markup;
 pub mod mcp;
@@ -27,6 +33,8 @@ pub mod merge;
 pub mod mime;
 pub mod oauth;
 pub mod pgp;
+/// 预留 POP3 客户端（默认发布构建隐藏；需启用 `experimental-protocols` 特性或测试构建）。
+#[cfg(any(test, feature = "experimental-protocols"))]
 pub mod pop3;
 pub mod privacy;
 mod proxy;

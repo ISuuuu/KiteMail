@@ -5,6 +5,11 @@ edition.workspace = true
 license.workspace = true
 description = "Core mail models, worker protocol, and storage abstractions for KiteMail"
 
+[features]
+# 未接入主流程的实验性/预留协议与存储模块（pop3 / jmap / at_rest / local）默认不暴露，
+# 仅在单元测试或显式启用该特性时编入库表面。
+experimental-protocols = []
+
 [dependencies]
 async-imap = { workspace = true }
 async-native-tls = { workspace = true }

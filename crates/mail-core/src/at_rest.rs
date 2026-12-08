@@ -1,6 +1,7 @@
 //! Local database encryption-at-rest key management & SQLCipher boundary.
 //!
 //! # 模块接线状态与边界说明
+//! - **特性门控**：受 `kitemail-mail-core` 的 `experimental-protocols` Cargo 特性门控保护（默认发布构建不暴露；单元测试与开启 `--features experimental-protocols` 时编译可用）。
 //! - **当前状态**：预留模块，当前**未接入**主缓存（`cache/`）与设置 UI 读写流程。
 //! - **离线构建边界**：
 //!   `Cargo.lock` 中 `rusqlite` 仅绑定标准 `sqlite3`（`bundled`），未启用 `sqlcipher`，
