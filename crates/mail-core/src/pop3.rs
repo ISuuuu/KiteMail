@@ -99,7 +99,8 @@ impl Pop3Client {
             .map_err(|_| format!("POP3 连接超时 ({addr})"))?
             .map_err(|e| format!("POP3 连接失败 ({addr}): {e}"))?;
         let stream: Box<dyn AsyncReadWrite> = if cfg.tls {
-            let connector = async_native_tls::TlsConnector::new();
+            let connector = async_native_tls::TlsConnector::new()
+                .min_protocol_version(Some(async_native_tls::Protocol::Tlsv12));
             let tls = tokio::time::timeout(POP3_CONNECT_TIMEOUT, connector.connect(&cfg.host, tcp))
                 .await
                 .map_err(|_| "POP3 TLS 握手超时".to_string())?

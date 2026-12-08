@@ -204,7 +204,10 @@ fn ssrf_safe_resolver(netloc: &str) -> std::io::Result<Vec<SocketAddr>> {
 fn build_agent(resolved: Option<ResolvedProxy>) -> (ureq::AgentBuilder, Option<String>) {
     let mut builder = ureq::AgentBuilder::new();
     // 使用系统原生 TLS（Windows 上走 SChannel），自动信任系统根证书与受信任的企业/代理根证书。
-    if let Ok(tls) = native_tls::TlsConnector::new() {
+    if let Ok(tls) = native_tls::TlsConnector::builder()
+        .min_protocol_version(Some(native_tls::Protocol::Tlsv12))
+        .build()
+    {
         builder = builder.tls_connector(Arc::new(tls));
     }
     match resolved {

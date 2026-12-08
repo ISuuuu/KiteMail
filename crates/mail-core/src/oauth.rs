@@ -65,7 +65,7 @@ const SUCCESS_HTML: &str = r##"<!doctype html>
 </html>"##;
 
 /// Result of an interactive Microsoft OAuth2 sign-in.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct OAuthSignInResult {
     pub client_id: String,
     pub email: String,
@@ -75,12 +75,38 @@ pub struct OAuthSignInResult {
     pub expires_in_secs: u64,
 }
 
+impl std::fmt::Debug for OAuthSignInResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthSignInResult")
+            .field("client_id", &self.client_id)
+            .field("email", &self.email)
+            .field("display_name", &self.display_name)
+            .field("access_token", &"[REDACTED]")
+            .field("refresh_token", &"[REDACTED]")
+            .field("expires_in_secs", &self.expires_in_secs)
+            .finish()
+    }
+}
+
 /// Result of refreshing an access token.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct RefreshedTokens {
     pub access_token: String,
     pub refresh_token: Option<String>,
     pub expires_in_secs: u64,
+}
+
+impl std::fmt::Debug for RefreshedTokens {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RefreshedTokens")
+            .field("access_token", &"[REDACTED]")
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("expires_in_secs", &self.expires_in_secs)
+            .finish()
+    }
 }
 
 fn random_base64url(num_bytes: usize) -> Result<String, String> {
@@ -94,10 +120,27 @@ fn pkce_challenge(verifier: &str) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest)
 }
 
+#[cfg(target_os = "windows")]
+fn rundll32_exe_path() -> std::path::PathBuf {
+    for key in ["SystemRoot", "WINDIR"] {
+        if let Some(root) = std::env::var_os(key) {
+            if !root.is_empty() {
+                let candidate = std::path::PathBuf::from(root)
+                    .join("System32")
+                    .join("rundll32.exe");
+                if candidate.is_absolute() && candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+    }
+    std::path::PathBuf::from(r"C:\Windows\System32\rundll32.exe")
+}
+
 fn open_system_browser(url: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("rundll32")
+        std::process::Command::new(rundll32_exe_path())
             .args(["url.dll,FileProtocolHandler", url])
             .spawn()
             .map_err(|e| format!("打开系统浏览器失败: {e}"))?;
@@ -412,7 +455,7 @@ pub const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 pub const GOOGLE_MAIL_SCOPES: &str = "https://mail.google.com/ email profile";
 
 /// Generic OAuth2 PKCE provider configuration (supports Google & Custom OAuth2).
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OAuthProviderConfig {
     pub auth_url: String,
     pub token_url: String,
@@ -422,6 +465,22 @@ pub struct OAuthProviderConfig {
     pub scopes: String,
     #[serde(default)]
     pub userinfo_url: Option<String>,
+}
+
+impl std::fmt::Debug for OAuthProviderConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthProviderConfig")
+            .field("auth_url", &self.auth_url)
+            .field("token_url", &self.token_url)
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("scopes", &self.scopes)
+            .field("userinfo_url", &self.userinfo_url)
+            .finish()
+    }
 }
 
 impl OAuthProviderConfig {
@@ -617,5 +676,74 @@ mod tests {
             ..cfg.clone()
         };
         assert!(refresh_custom_token(&ftp_cfg, "rt-123").is_err());
+    }
+
+    #[test]
+    fn debug_redacts_oauth_tokens_and_client_secret() {
+        let sign_in = OAuthSignInResult {
+            client_id: "cid-public".into(),
+            email: "user@example.com".into(),
+            display_name: "Test User".into(),
+            access_token: "super-secret-access-token".into(),
+            refresh_token: "super-secret-refresh-token".into(),
+            expires_in_secs: 3600,
+        };
+        let sign_in_dbg = format!("{sign_in:?}");
+        assert!(sign_in_dbg.contains("[REDACTED]"));
+        assert!(!sign_in_dbg.contains("super-secret-access-token"));
+        assert!(!sign_in_dbg.contains("super-secret-refresh-token"));
+        assert!(sign_in_dbg.contains("user@example.com"));
+
+        let refreshed = RefreshedTokens {
+            access_token: "new-secret-access".into(),
+            refresh_token: Some("new-secret-refresh".into()),
+            expires_in_secs: 1800,
+        };
+        let refreshed_dbg = format!("{refreshed:?}");
+        assert!(refreshed_dbg.contains("[REDACTED]"));
+        assert!(!refreshed_dbg.contains("new-secret-access"));
+        assert!(!refreshed_dbg.contains("new-secret-refresh"));
+
+        let refreshed_none = RefreshedTokens {
+            access_token: "only-access-secret".into(),
+            refresh_token: None,
+            expires_in_secs: 900,
+        };
+        let refreshed_none_dbg = format!("{refreshed_none:?}");
+        assert!(refreshed_none_dbg.contains("[REDACTED]"));
+        assert!(!refreshed_none_dbg.contains("only-access-secret"));
+        assert!(refreshed_none_dbg.contains("None"));
+
+        let cfg = OAuthProviderConfig {
+            auth_url: "https://auth.example.com/authorize".into(),
+            token_url: "https://auth.example.com/token".into(),
+            client_id: "cid-public".into(),
+            client_secret: Some("top-secret-client-secret".into()),
+            scopes: "openid".into(),
+            userinfo_url: None,
+        };
+        let cfg_dbg = format!("{cfg:?}");
+        assert!(cfg_dbg.contains("[REDACTED]"));
+        assert!(!cfg_dbg.contains("top-secret-client-secret"));
+        assert!(cfg_dbg.contains("cid-public"));
+
+        let cfg_none = OAuthProviderConfig {
+            client_secret: None,
+            ..cfg
+        };
+        let cfg_none_dbg = format!("{cfg_none:?}");
+        assert!(!cfg_none_dbg.contains("[REDACTED]"));
+        assert!(cfg_none_dbg.contains("None"));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn rundll32_exe_path_returns_absolute_system32_path() {
+        let path = rundll32_exe_path();
+        assert!(path.is_absolute(), "{path:?}");
+        assert!(path
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .ends_with(r"\system32\rundll32.exe"));
     }
 }

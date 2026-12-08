@@ -28,7 +28,18 @@ const MAX_TOTAL_DOWNLOAD_ATTEMPTS: u32 = 12;
 const MAX_REDIRECTS: usize = 5;
 const DOWNLOAD_CHUNK_BYTES: usize = 64 * 1024;
 const STALE_UPDATE_DIR_MAX_AGE: Duration = Duration::from_secs(3600);
-const USER_AGENT: &str = concat!("KiteMail/", env!("CARGO_PKG_VERSION"));
+fn format_user_agent(version_override: Option<&str>) -> String {
+    let ver = version_override
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(env!("CARGO_PKG_VERSION"));
+    format!("KiteMail/{ver}")
+}
+
+fn user_agent() -> &'static str {
+    static UA: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    UA.get_or_init(|| format_user_agent(option_env!("KITEMAIL_VERSION")))
+}
 const EXPECTED_RELEASE_PATH_PREFIX: &str = "/isuuuu/kitemail/releases/";
 const ALLOWED_RELEASE_HOSTS: &[&str] = &[
     "github.com",
@@ -195,7 +206,7 @@ pub fn check_manifest(
             .build();
         let resp = agent
             .get(&current_url)
-            .set("User-Agent", USER_AGENT)
+            .set("User-Agent", user_agent())
             .call()
             .map_err(|e| format_proxy_error("无法获取更新清单", proxy_label.as_deref(), e))?;
         if is_redirect_status(resp.status()) {
@@ -434,7 +445,7 @@ where
 
             let mut request = agent
                 .get(&active_url)
-                .set("User-Agent", USER_AGENT)
+                .set("User-Agent", user_agent())
                 // 显式要求未压缩原始字节，保证首轮下载与后续 Range 续传偏移一致。
                 .set("Accept-Encoding", "identity");
             if downloaded > 0 {
@@ -1498,5 +1509,25 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("白名单"), "{err}");
         bad_srv.join().unwrap();
+    }
+
+    #[test]
+    fn user_agent_uses_trimmed_override_or_falls_back_to_pkg_version() {
+        assert_eq!(
+            format_user_agent(Some(" 0.3.4-beta.1 ")),
+            "KiteMail/0.3.4-beta.1"
+        );
+        assert_eq!(
+            format_user_agent(Some("   ")),
+            concat!("KiteMail/", env!("CARGO_PKG_VERSION"))
+        );
+        assert_eq!(
+            format_user_agent(None),
+            concat!("KiteMail/", env!("CARGO_PKG_VERSION"))
+        );
+
+        let ua = user_agent();
+        assert_eq!(ua, format_user_agent(option_env!("KITEMAIL_VERSION")));
+        assert!(ua.starts_with("KiteMail/"));
     }
 }
