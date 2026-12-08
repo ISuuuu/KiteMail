@@ -2631,7 +2631,8 @@ impl HylkiApp {
         let details: Vec<bool> = visible.iter().map(|t| t.detail.is_some()).collect();
         compute_overlay_webview_clearance(
             self.prefs.ui_text_scale_percent,
-            !self.prefs.status_bar_top && !self.toast_hub.status_line.is_empty(),
+            !self.prefs.status_bar_top
+                && (!self.toast_hub.status_line.is_empty() || self.update.downloading),
             has_send,
             &details,
         )

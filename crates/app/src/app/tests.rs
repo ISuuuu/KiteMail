@@ -2337,14 +2337,58 @@ fn update_state_cancel_and_drop_remove_pending_temp_dir() {
 
     let mut st = UpdateState::default();
     st.downloading = true;
+    st.download_progress = Some(kitemail_mail_core::update::DownloadProgress {
+        downloaded_bytes: 512,
+        total_bytes: Some(1024),
+    });
     st.pending_install = Some((info.clone(), pkg1));
     st.cancel_install();
     assert!(!dir1.exists());
     assert!(!st.downloading);
+    assert!(st.download_progress.is_none());
 
     st.pending_install = Some((info, pkg2));
     drop(st);
     assert!(!dir2.exists());
+}
+
+#[test]
+fn update_download_progress_formats_determinate_and_indeterminate_states() {
+    use crate::app::layout_actions::format_update_download_progress;
+    use kitemail_mail_core::update::DownloadProgress;
+
+    let (text, ratio) = format_update_download_progress(None);
+    assert_eq!(text.as_ref(), "正在准备下载…");
+    assert!(ratio.is_none());
+
+    let (text, ratio) = format_update_download_progress(Some(DownloadProgress {
+        downloaded_bytes: 0,
+        total_bytes: None,
+    }));
+    assert_eq!(text.as_ref(), "正在连接下载服务器…");
+    assert!(ratio.is_none());
+
+    let (text, ratio) = format_update_download_progress(Some(DownloadProgress {
+        downloaded_bytes: 2 * 1024 * 1024,
+        total_bytes: None,
+    }));
+    assert_eq!(text.as_ref(), "已下载 2.0 MB");
+    assert!(ratio.is_none());
+
+    let (text, ratio) = format_update_download_progress(Some(DownloadProgress {
+        downloaded_bytes: 5 * 1024 * 1024,
+        total_bytes: Some(10 * 1024 * 1024),
+    }));
+    assert_eq!(text.as_ref(), "5.0 MB / 10.0 MB（50%）");
+    assert_eq!(ratio, Some(0.5));
+
+    // 超出时钳制到 100%。
+    let (text, ratio) = format_update_download_progress(Some(DownloadProgress {
+        downloaded_bytes: 120,
+        total_bytes: Some(100),
+    }));
+    assert_eq!(text.as_ref(), "100 B / 100 B（100%）");
+    assert_eq!(ratio, Some(1.0));
 }
 
 #[test]

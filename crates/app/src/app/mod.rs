@@ -1059,8 +1059,10 @@ impl HylkiApp {
                 }
                 self.quitting = false;
                 self.update.downloading = false;
+                self.update.download_progress = None;
                 self.update.status = None;
                 self.update.error = Some(SharedString::from(error));
+                self.clear_transient_status_line();
                 cx.notify();
                 return;
             }
@@ -1442,6 +1444,9 @@ impl HylkiApp {
 
     /// 下载已发现的更新并安装；安装版静默运行安装包，便携版替换 exe 后重启。
     pub(crate) fn download_and_install_update(&mut self, cx: &mut Context<Self>) {
+        use kitemail_mail_core::update::DownloadProgress;
+        const PROGRESS_NOTIFY_INTERVAL: Duration = Duration::from_millis(66);
+
         let Some(info) = self.update.info.clone() else {
             return;
         };
@@ -1449,14 +1454,79 @@ impl HylkiApp {
             return;
         }
         self.update.downloading = true;
+        self.update.download_progress = Some(DownloadProgress {
+            downloaded_bytes: 0,
+            total_bytes: None,
+        });
         self.update.error = None;
         self.update.status = Some(SharedString::from(format!("正在下载 v{}…", info.version)));
+        if self.syncing_accounts.is_empty() && !self.mail_dir_switching {
+            self.toast_hub.status_line =
+                SharedString::from(format!("正在下载更新 v{}…", info.version));
+        }
         cx.notify();
+
+        let latest_progress = Arc::new(std::sync::Mutex::new(None::<DownloadProgress>));
+        let (mut progress_tx, mut progress_rx) = futures::channel::mpsc::channel::<()>(1);
+        let latest_for_ui = Arc::clone(&latest_progress);
+        let version_for_ui = info.version.clone();
+        cx.spawn(async move |this, cx| {
+            use futures::StreamExt as _;
+            while progress_rx.next().await.is_some() {
+                let progress = latest_for_ui.lock().ok().and_then(|mut g| g.take());
+                let Some(progress) = progress else {
+                    continue;
+                };
+                let ok = this
+                    .update(cx, |app, cx| {
+                        if !app.update.downloading {
+                            return;
+                        }
+                        app.update.download_progress = Some(progress);
+                        if app.syncing_accounts.is_empty() && !app.mail_dir_switching {
+                            let (summary, _) = format_update_download_progress(Some(progress));
+                            app.toast_hub.status_line = SharedString::from(format!(
+                                "正在下载更新 v{version_for_ui} · {summary}"
+                            ));
+                        }
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !ok {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let package_path = kitemail_mail_core::update::download_package(&info)?;
+                    let mut last_notify_at: Option<Instant> = None;
+                    let mut last_notified_total: Option<u64> = None;
+                    let package_path = kitemail_mail_core::update::download_package_with_progress(
+                        &info,
+                        |progress| {
+                            if let Ok(mut guard) = latest_progress.lock() {
+                                *guard = Some(progress);
+                            }
+                            let now = Instant::now();
+                            let completed = progress
+                                .total_bytes
+                                .is_some_and(|t| progress.downloaded_bytes >= t);
+                            let total_changed = progress.total_bytes != last_notified_total;
+                            let interval_elapsed = last_notify_at.is_none_or(|prev| {
+                                now.duration_since(prev) >= PROGRESS_NOTIFY_INTERVAL
+                            });
+                            if completed || total_changed || interval_elapsed {
+                                last_notify_at = Some(now);
+                                last_notified_total = progress.total_bytes;
+                                let _ = progress_tx.try_send(());
+                            }
+                        },
+                    )?;
+                    drop(progress_tx);
                     Ok::<_, String>((info, package_path))
                 })
                 .await;
@@ -1470,8 +1540,10 @@ impl HylkiApp {
                 }
                 Err(error) => {
                     app.update.downloading = false;
+                    app.update.download_progress = None;
                     app.update.status = None;
                     app.update.error = Some(SharedString::from(error));
+                    app.clear_transient_status_line();
                     cx.notify();
                 }
             });

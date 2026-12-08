@@ -458,9 +458,27 @@ fn is_newer(remote: &str, current: &str) -> Result<bool, String> {
     Ok((!current.pre.is_empty() || remote.pre.is_empty()) && remote > current)
 }
 
+/// 更新包流式下载进度（已下载字节数与可选的总字节数）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DownloadProgress {
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+}
+
 /// 流式下载更新包到临时文件并增量校验 SHA-256（避免 512 MB 整包内存缓冲）；
 /// 传输中断或遇临时网络错误时自动使用 HTTP Range 续传。
 pub fn download_package(info: &UpdateInfo) -> Result<PathBuf, String> {
+    download_package_with_progress(info, |_| {})
+}
+
+/// 流式下载更新包到临时文件并持续回调下载进度；其余语义同 [`download_package`]。
+pub fn download_package_with_progress<P>(
+    info: &UpdateInfo,
+    mut on_progress: P,
+) -> Result<PathBuf, String>
+where
+    P: FnMut(DownloadProgress),
+{
     validate_release_artifact_url(&info.url)?;
     cleanup_stale_update_dirs();
     let dir = unique_update_dir()?;
@@ -473,6 +491,7 @@ pub fn download_package(info: &UpdateInfo) -> Result<PathBuf, String> {
         &dest,
         proxy::agent_builder,
         std::thread::sleep,
+        &mut on_progress,
     ) {
         let _ = std::fs::remove_dir_all(&dir);
         return Err(err);
@@ -518,6 +537,7 @@ where
         &dest,
         make_agent,
         sleep,
+        &mut |_| {},
     );
     let out = match res {
         Ok(()) => std::fs::read(&dest).map_err(|e| format!("读取更新包失败: {e}")),
@@ -541,6 +561,7 @@ fn sha256_hex_from_hasher(hasher: &Sha256) -> String {
     encode_hex_lower(&digest)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn download_package_to_file_with<F, S>(
     url: &str,
     expected_sha256: &str,
@@ -549,6 +570,7 @@ fn download_package_to_file_with<F, S>(
     dest_path: &Path,
     mut make_agent: F,
     mut sleep: S,
+    on_progress: &mut dyn FnMut(DownloadProgress),
 ) -> Result<(), String>
 where
     F: FnMut(&str) -> (ureq::AgentBuilder, Option<String>),
@@ -661,6 +683,10 @@ where
                     &mut expected_total,
                     true,
                 )?;
+                on_progress(DownloadProgress {
+                    downloaded_bytes: downloaded,
+                    total_bytes: expected_total,
+                });
                 consecutive_failures += 1;
                 if can_retry(consecutive_failures) {
                     sleep(retry_backoff(consecutive_failures));
@@ -696,6 +722,10 @@ where
                         &mut expected_total,
                         true,
                     )?;
+                    on_progress(DownloadProgress {
+                        downloaded_bytes: downloaded,
+                        total_bytes: expected_total,
+                    });
                     consecutive_failures += 1;
                     if can_retry(consecutive_failures) {
                         sleep(retry_backoff(consecutive_failures));
@@ -720,6 +750,10 @@ where
                                 &mut expected_total,
                                 true,
                             )?;
+                            on_progress(DownloadProgress {
+                                downloaded_bytes: downloaded,
+                                total_bytes: expected_total,
+                            });
                             consecutive_failures += 1;
                             if can_retry(consecutive_failures) {
                                 sleep(retry_backoff(consecutive_failures));
@@ -737,6 +771,10 @@ where
                 } else if end.saturating_add(1) > max_bytes {
                     return Err("更新包超出大小限制".into());
                 }
+                on_progress(DownloadProgress {
+                    downloaded_bytes: downloaded,
+                    total_bytes: expected_total,
+                });
             }
             200 => {
                 reset_download(
@@ -755,6 +793,10 @@ where
                     }
                 }
                 expected_total = content_length;
+                on_progress(DownloadProgress {
+                    downloaded_bytes: downloaded,
+                    total_bytes: expected_total,
+                });
             }
             status => {
                 return Err(format_proxy_error(
@@ -771,7 +813,9 @@ where
             &mut file,
             &mut hasher,
             &mut downloaded,
+            expected_total,
             max_bytes,
+            on_progress,
         ) {
             Err(BodyReadError::TooLarge) => return Err("更新包超出大小限制".into()),
             Err(BodyReadError::Io(io_err)) => {
@@ -816,6 +860,10 @@ where
                         &mut expected_total,
                         true,
                     )?;
+                    on_progress(DownloadProgress {
+                        downloaded_bytes: downloaded,
+                        total_bytes: expected_total,
+                    });
                     consecutive_failures += 1;
                     if can_retry(consecutive_failures) {
                         sleep(retry_backoff(consecutive_failures));
@@ -845,7 +893,9 @@ fn read_body_to_file_bounded(
     file: &mut std::fs::File,
     hasher: &mut Sha256,
     downloaded: &mut u64,
+    expected_total: Option<u64>,
     max_bytes: u64,
+    on_progress: &mut dyn FnMut(DownloadProgress),
 ) -> Result<(), BodyReadError> {
     let mut buf = [0u8; DOWNLOAD_CHUNK_BYTES];
     loop {
@@ -858,6 +908,10 @@ fn read_body_to_file_bounded(
                 file.write_all(&buf[..n]).map_err(BodyReadError::Io)?;
                 hasher.update(&buf[..n]);
                 *downloaded = downloaded.saturating_add(n as u64);
+                on_progress(DownloadProgress {
+                    downloaded_bytes: *downloaded,
+                    total_bytes: expected_total,
+                });
             }
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(BodyReadError::Io(err)),
@@ -1987,5 +2041,80 @@ mod tests {
         let mut bad = manifest;
         bad.version = "0.3.5\nplatform:evil".into();
         assert!(canonical_manifest_payload(&bad).is_err());
+    }
+
+    #[test]
+    fn reports_download_progress_including_range_resume() {
+        use std::io::Write;
+        let payload: Vec<u8> = (0..(DOWNLOAD_CHUNK_BYTES * 2 + 123))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let total = payload.len() as u64;
+        let split_at = DOWNLOAD_CHUNK_BYTES + 17;
+        let expected_hash = sha256_hex(&payload);
+        let payload_clone = payload.clone();
+
+        let (url, server) = spawn_mock_server(2, move |attempt, req, stream| {
+            if attempt == 0 {
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload_clone.len()
+                );
+                stream.write_all(header.as_bytes()).unwrap();
+                stream.write_all(&payload_clone[..split_at]).unwrap();
+            } else {
+                assert!(req.contains(&format!("Range: bytes={split_at}-\r\n")));
+                let header = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    split_at,
+                    payload_clone.len() - 1,
+                    payload_clone.len(),
+                    payload_clone.len() - split_at
+                );
+                stream.write_all(header.as_bytes()).unwrap();
+                stream.write_all(&payload_clone[split_at..]).unwrap();
+            }
+        });
+
+        let dir = unique_update_dir().unwrap();
+        let dest = dir.join("package.bin");
+        let mut events = Vec::new();
+        download_package_to_file_with(
+            &url,
+            &expected_hash,
+            false,
+            MAX_PACKAGE_BYTES,
+            &dest,
+            |_| (ureq::AgentBuilder::new(), None),
+            |_| {},
+            &mut |p| events.push(p),
+        )
+        .unwrap();
+        let got = std::fs::read(&dest).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got, payload);
+        assert_eq!(server.join().unwrap().len(), 2);
+
+        assert!(!events.is_empty());
+        assert_eq!(
+            events.first().copied(),
+            Some(DownloadProgress {
+                downloaded_bytes: 0,
+                total_bytes: Some(total),
+            })
+        );
+        assert_eq!(
+            events.last().copied(),
+            Some(DownloadProgress {
+                downloaded_bytes: total,
+                total_bytes: Some(total),
+            })
+        );
+        // 确认进度单调递增且全部携带总大小。
+        for pair in events.windows(2) {
+            assert!(pair[0].downloaded_bytes <= pair[1].downloaded_bytes);
+            assert_eq!(pair[1].total_bytes, Some(total));
+        }
+        assert!(events.len() >= 4);
     }
 }

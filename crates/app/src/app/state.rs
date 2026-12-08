@@ -1109,6 +1109,7 @@ pub(crate) enum SettingsOpenTarget {
 pub(crate) struct UpdateState {
     pub(crate) checking: bool,
     pub(crate) downloading: bool,
+    pub(crate) download_progress: Option<kitemail_mail_core::update::DownloadProgress>,
     pub(super) pending_install:
         Option<(kitemail_mail_core::update::UpdateInfo, std::path::PathBuf)>,
     pub(crate) info: Option<kitemail_mail_core::update::UpdateInfo>,
@@ -1128,6 +1129,7 @@ impl UpdateState {
         if let Some((_, package_path)) = self.pending_install.take() {
             cleanup_pending_update_dir(&package_path);
             self.downloading = false;
+            self.download_progress = None;
             self.status = None;
         }
     }

@@ -272,7 +272,7 @@ impl HylkiApp {
     }
 
     pub(super) fn clear_transient_status_line(&mut self) {
-        if !self.syncing_accounts.is_empty() || self.mail_dir_switching {
+        if !self.syncing_accounts.is_empty() || self.mail_dir_switching || self.update.downloading {
             return;
         }
         self.toast_hub.status_line = SharedString::default();
@@ -1538,10 +1538,17 @@ impl HylkiApp {
     ) -> gpui_kit::AnyElement {
         let border = p.border;
         let muted_fg = p.text_muted;
+        let status_update_progress = self.update.downloading.then(|| {
+            let (_, ratio) = format_update_download_progress(self.update.download_progress);
+            let pct_label = ratio
+                .map(|r| SharedString::from(format!("{}%", ((r * 100.0).round() as u32).min(100))));
+            (ratio, pct_label)
+        });
         h_flex()
             .h(px(24.0))
             .flex_shrink_0()
             .px_3()
+            .gap_3()
             .items_center()
             .when(top, |el| el.border_b_1())
             .when(!top, |el| el.border_t_1())
@@ -1556,6 +1563,23 @@ impl HylkiApp {
                     .truncate()
                     .child(self.toast_hub.status_line.clone()),
             )
+            .when_some(status_update_progress, |bar, (ratio, pct_label)| {
+                bar.child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_1p5()
+                        .child(div().w(px(96.0)).child(render_update_progress_bar(
+                            ratio,
+                            px(4.0),
+                            p.accent,
+                            border,
+                        )))
+                        .when_some(pct_label, |row, pct| {
+                            row.child(div().text_xs().text_color(muted_fg).child(pct))
+                        }),
+                )
+            })
             .into_any_element()
     }
 }
@@ -1813,7 +1837,8 @@ impl Render for HylkiApp {
         } else {
             Vec::new()
         };
-        let overlay_bottom_offset = if !status_top && !self.toast_hub.status_line.is_empty() {
+        let has_status_bar = !self.toast_hub.status_line.is_empty() || self.update.downloading;
+        let overlay_bottom_offset = if !status_top && has_status_bar {
             36.0
         } else {
             14.0
@@ -1827,7 +1852,7 @@ impl Render for HylkiApp {
             .size_full()
             .bg(p.canvas)
             .text_color(p.text)
-            .when(status_top && !self.toast_hub.status_line.is_empty(), |el| {
+            .when(status_top && has_status_bar, |el| {
                 el.child(self.render_status_bar(true, &p, cx))
             })
             .child(body)
@@ -2042,7 +2067,7 @@ impl Render for HylkiApp {
             .on_drag_move(cx.listener(|this, event: &DragMoveEvent<BelowDrag>, _, cx| {
                 this.on_below_drag_move(event, cx);
             }))
-            .when(!status_top && !self.toast_hub.status_line.is_empty(), |el| {
+            .when(!status_top && has_status_bar, |el| {
                 el.child(self.render_status_bar(false, &p, cx))
             })
             .when(reserved_strip, |el| {
@@ -3042,6 +3067,66 @@ pub(super) fn parse_update_notes(raw: &str) -> Option<Vec<UpdateNoteBlock>> {
     }
 }
 
+/// 格式化软件更新包的下载进度文案与确定性比例（`None` 表示总大小未知）。
+pub(crate) fn format_update_download_progress(
+    progress: Option<kitemail_mail_core::update::DownloadProgress>,
+) -> (SharedString, Option<f32>) {
+    let Some(progress) = progress else {
+        return (SharedString::from("正在准备下载…"), None);
+    };
+    if let Some(total) = progress.total_bytes.filter(|&t| t > 0) {
+        let clamped = progress.downloaded_bytes.min(total);
+        let ratio = (clamped as f64 / total as f64).clamp(0.0, 1.0) as f32;
+        let percent = ((ratio * 100.0).round() as u32).min(100);
+        return (
+            SharedString::from(format!(
+                "{} / {}（{}%）",
+                config::format_bytes(clamped),
+                config::format_bytes(total),
+                percent
+            )),
+            Some(ratio),
+        );
+    }
+    if progress.downloaded_bytes > 0 {
+        (
+            SharedString::from(format!(
+                "已下载 {}",
+                config::format_bytes(progress.downloaded_bytes)
+            )),
+            None,
+        )
+    } else {
+        (SharedString::from("正在连接下载服务器…"), None)
+    }
+}
+
+fn render_update_progress_bar(
+    ratio: Option<f32>,
+    track_height: gpui_kit::Pixels,
+    accent: gpui_kit::Hsla,
+    border: gpui_kit::Hsla,
+) -> gpui_kit::AnyElement {
+    let (fill_ratio, fill_color) = match ratio {
+        Some(r) => (r.clamp(0.0, 1.0), accent),
+        None => (0.35, accent.opacity(0.6)),
+    };
+    div()
+        .w_full()
+        .h(track_height)
+        .rounded_full()
+        .bg(border.opacity(0.55))
+        .overflow_hidden()
+        .child(
+            div()
+                .h_full()
+                .rounded_full()
+                .w(gpui_kit::relative(fill_ratio))
+                .bg(fill_color),
+        )
+        .into_any_element()
+}
+
 /// 「关于 Hylki」弹窗内容（对齐原版 about.rs：版本、描述、协议、链接与致谢）。
 pub(super) fn about_modal(
     app: &HylkiApp,
@@ -3053,18 +3138,21 @@ pub(super) fn about_modal(
     let (text, muted_fg, accent, accent_soft) = (p.text, p.text_muted, p.accent, p.accent_soft());
     let has_update = app.update.info.is_some();
     let busy = app.update.checking || app.update.downloading;
+    let download_progress_display = app
+        .update
+        .downloading
+        .then(|| format_update_download_progress(app.update.download_progress));
     let (update_title, update_title_color, update_subtitle, update_subtitle_color): (
         SharedString,
         gpui_kit::Hsla,
         SharedString,
         gpui_kit::Hsla,
-    ) = if app.update.downloading {
-        (
-            "正在下载更新包…".into(),
-            text,
-            "下载完成后将提示安装".into(),
-            muted_fg,
-        )
+    ) = if let Some((ref progress_text, _)) = download_progress_display {
+        let title = match &app.update.info {
+            Some(info) => format!("正在下载 v{}…", info.version).into(),
+            None => "正在下载更新包…".into(),
+        };
+        (title, text, progress_text.clone(), muted_fg)
     } else if app.update.checking {
         (
             "正在检查更新…".into(),
@@ -3317,6 +3405,9 @@ pub(super) fn about_modal(
                                         })),
                                 ),
                         )
+                        .when_some(download_progress_display, |card, (_, ratio)| {
+                            card.child(render_update_progress_bar(ratio, px(6.0), accent, border))
+                        })
                         .when_some(notes, |el, blocks| {
                             el.child(
                                 v_flex()
