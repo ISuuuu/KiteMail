@@ -889,7 +889,6 @@ impl HylkiApp {
                 popout_message_windows: HashMap::new(),
                 popout_sync_patches: HashMap::new(),
                 read_mark_generation: 0,
-                pending_unsubscribe: None,
                 receipt_inflight: HashSet::new(),
                 receipt_auto_attempted: HashSet::new(),
                 message_bg_picks: HashMap::new(),

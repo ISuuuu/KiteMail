@@ -932,8 +932,6 @@ impl HylkiApp {
             {
                 self.webview.reader_thread_scroll_anchor = None;
             }
-            // F-7：切换会话时清除未确认的退订横幅。
-            self.reader_session.pending_unsubscribe = None;
             if self.focus_mode && self.prefs.focus_reader_view {
                 self.reader_session.reader_prefer_plain = true;
             } else {
@@ -2510,20 +2508,6 @@ impl HylkiApp {
         cx.notify();
     }
 
-    /// 退订横幅「退订」按钮：进入卡内二次确认（对齐原版 confirm 流程）。
-    #[allow(dead_code)]
-    pub(crate) fn request_unsubscribe(&mut self, message_id: u32, cx: &mut Context<Self>) {
-        self.reader_session.pending_unsubscribe = Some(message_id);
-        cx.notify();
-    }
-
-    /// 退订确认条「取消」。
-    #[allow(dead_code)]
-    pub(crate) fn cancel_unsubscribe(&mut self, cx: &mut Context<Self>) {
-        self.reader_session.pending_unsubscribe = None;
-        cx.notify();
-    }
-
     /// 执行退订：one-click 句柄直接 POST（原版行为）；https 打开浏览器；
     /// mailto 交给系统处理（gpui open_url 走系统 shell，可唤起默认邮件客户端）。
     pub(crate) fn trigger_unsubscribe(
@@ -2532,7 +2516,6 @@ impl HylkiApp {
         one_click: bool,
         cx: &mut Context<Self>,
     ) {
-        self.reader_session.pending_unsubscribe = None;
         let Some(parsed) = crate::webview_host::parse_external_url(url.trim()) else {
             self.push_toast(
                 "unsubscribe",
@@ -2592,18 +2575,6 @@ impl HylkiApp {
             cx.open_url(clean_url);
         }
         cx.notify();
-    }
-
-    /// 确认退订（保留兼容）。
-    #[allow(dead_code)]
-    pub(crate) fn confirm_unsubscribe(&mut self, _message_id: u32, cx: &mut Context<Self>) {
-        if let Some((url, one_click)) = self.selected_message.as_ref().and_then(|d| {
-            d.unsubscribe_url
-                .clone()
-                .map(|u| (u, d.unsubscribe_one_click))
-        }) {
-            self.trigger_unsubscribe(&url, one_click, cx);
-        }
     }
 
     /// F-1：会话内步进下一张 (`delta = 1`) / 上一张 (`delta = -1`) 卡片（单键 w / b）。

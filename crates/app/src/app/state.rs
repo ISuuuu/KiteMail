@@ -1453,8 +1453,6 @@ pub(crate) struct ReaderSession {
     pub(super) popout_sync_patches: HashMap<u32, PopoutSyncPatch>,
     /// 选中邮件已读标记代际（用于 2 秒延迟标已读防抖）。
     pub(super) read_mark_generation: u64,
-    /// F-7 退订横幅待确认的邮件 ID（横幅内二次确认；切换邮件时清除）。
-    pub(crate) pending_unsubscribe: Option<u32>,
     /// 已读回执正在投递的邮件（账号 + 消息 ID）：
     /// 界面重复渲染时不再重复派发，直到 worker 回执到达。
     pub(crate) receipt_inflight: HashSet<(u32, u32)>,
