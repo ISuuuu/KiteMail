@@ -606,6 +606,23 @@ impl HylkiApp {
         .detach();
     }
 
+    pub(crate) fn persist_app_lock_state_async(&self, locked: bool, cx: &mut Context<Self>) {
+        if self.demo_mode {
+            return;
+        }
+        let seq = super::state::app_lock_persist_coordinator().next_seq();
+        let data_dir = config::data_dir();
+        cx.background_executor()
+            .spawn(async move {
+                if let Err(err) = super::state::app_lock_persist_coordinator()
+                    .persist_if_latest(seq, || app_lock::set_lock_persisted_in(&data_dir, locked))
+                {
+                    crate::app_log::log("WARN", "app_lock", &err);
+                }
+            })
+            .detach();
+    }
+
     pub(crate) fn has_app_lock_passcode(&self) -> bool {
         self.app_lock.app_lock_hash.is_some()
     }
@@ -647,9 +664,7 @@ impl HylkiApp {
             self.sync_mcp_lock();
             self.lock_error = None;
             self.lock_verifying = false;
-            if !self.demo_mode {
-                let _ = app_lock::set_lock_persisted_in(&config::data_dir(), false);
-            }
+            self.persist_app_lock_state_async(false, cx);
         }
         cx.notify();
     }
@@ -751,11 +766,7 @@ impl HylkiApp {
         self.app_locked = true;
         self.sync_mcp_lock();
         crate::app_log::log("INFO", "app_lock", "应用已进入锁定状态");
-        if !self.demo_mode {
-            if let Err(err) = app_lock::set_lock_persisted_in(&config::data_dir(), true) {
-                crate::app_log::log("WARN", "app_lock", &err);
-            }
-        }
+        self.persist_app_lock_state_async(true, cx);
         self.lock_error = None;
         self.lock_verifying = false;
         self.lock_input_needs_focus = true;
@@ -859,13 +870,7 @@ impl HylkiApp {
                 if matched {
                     app.app_locked = false;
                     app.sync_mcp_lock();
-                    if !app.demo_mode {
-                        if let Err(err) =
-                            app_lock::set_lock_persisted_in(&config::data_dir(), false)
-                        {
-                            crate::app_log::log("WARN", "app_lock", &err);
-                        }
-                    }
+                    app.persist_app_lock_state_async(false, cx);
                     app.app_lock.lock_failed_attempts = 0;
                     app.lock_cooldown_until = None;
                     app.lock_error = None;

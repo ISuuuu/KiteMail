@@ -1284,6 +1284,50 @@ pub(crate) struct ToastHub {
     pub(super) toast_expiry_scheduled: bool,
 }
 
+/// 锁屏状态异步落盘保序协调器：
+/// 为每次状态切换分配单调递增序号，后台任务持锁落盘前校验自身是否仍为最新意图，
+/// 防止连续快速锁定/解锁时旧任务乱序把过期状态覆写回磁盘与凭据管理器。
+pub(crate) struct AppLockPersistCoordinator {
+    persist_seq: std::sync::atomic::AtomicU64,
+    persist_lock: std::sync::Mutex<()>,
+}
+
+impl AppLockPersistCoordinator {
+    pub(crate) const fn new() -> Self {
+        Self {
+            persist_seq: std::sync::atomic::AtomicU64::new(0),
+            persist_lock: std::sync::Mutex::new(()),
+        }
+    }
+
+    pub(crate) fn next_seq(&self) -> u64 {
+        self.persist_seq
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1
+    }
+
+    pub(crate) fn persist_if_latest<E>(
+        &self,
+        seq: u64,
+        persist_fn: impl FnOnce() -> Result<(), E>,
+    ) -> Result<bool, E> {
+        let _guard = self
+            .persist_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.persist_seq.load(std::sync::atomic::Ordering::Acquire) != seq {
+            return Ok(false);
+        }
+        persist_fn()?;
+        Ok(true)
+    }
+}
+
+pub(crate) fn app_lock_persist_coordinator() -> &'static AppLockPersistCoordinator {
+    static COORDINATOR: std::sync::OnceLock<AppLockPersistCoordinator> = std::sync::OnceLock::new();
+    COORDINATOR.get_or_init(AppLockPersistCoordinator::new)
+}
+
 /// 应用锁屏密码哈希、失败计数与空闲追踪状态。
 pub(crate) struct AppLockSession {
     // ---- 应用锁屏密码与自动锁定状态机 ----
