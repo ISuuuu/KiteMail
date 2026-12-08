@@ -3051,11 +3051,6 @@ pub(super) fn about_modal(
     cx: &mut Context<HylkiApp>,
 ) -> gpui_kit::AnyElement {
     let (text, muted_fg, accent, accent_soft) = (p.text, p.text_muted, p.accent, p.accent_soft());
-    let wordmark_path = if app.dark_mode {
-        "welcome/kitemail-wordmark-white.png"
-    } else {
-        "welcome/kitemail-wordmark-black.png"
-    };
     let has_update = app.update.info.is_some();
     let busy = app.update.checking || app.update.downloading;
     let (update_title, update_title_color, update_subtitle, update_subtitle_color): (
@@ -3185,9 +3180,11 @@ pub(super) fn about_modal(
         .items_center()
         .gap_2p5()
         .child(
-            img(wordmark_path)
-                .h(px(30.0))
-                .object_fit(ObjectFit::Contain),
+            div()
+                .text_size(px(28.0))
+                .font_weight(gpui_kit::FontWeight::BOLD)
+                .text_color(text)
+                .child("KiteMail"),
         )
         .child(
             div()
