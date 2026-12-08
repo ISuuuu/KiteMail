@@ -196,7 +196,7 @@ async fn connect_imap_client(
         .map_err(|e| format!("连接 IMAP 服务器失败: {e}"))?;
     configure_tcp_keepalive(&tcp);
 
-    let tls = TlsConnector::new();
+    let tls = TlsConnector::new().min_protocol_version(Some(async_native_tls::Protocol::Tlsv12));
     let client = match account.imap_security {
         SecurityMode::StartTls => {
             let mut plain = async_imap::Client::new(tcp);
