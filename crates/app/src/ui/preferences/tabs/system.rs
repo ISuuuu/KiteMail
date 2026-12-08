@@ -54,6 +54,118 @@ pub(crate) struct SystemTabState {
     pub(crate) system_feedback: Option<(bool, SharedString)>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DiagnosticsSnapshot {
+    pub(crate) app_version: &'static str,
+    pub(crate) demo_mode: bool,
+    pub(crate) account_count: usize,
+    pub(crate) domain_count: usize,
+    pub(crate) theme_id: String,
+    pub(crate) dark_mode: Option<bool>,
+    pub(crate) list_layout: String,
+    pub(crate) ui_text_scale_percent: u32,
+    pub(crate) auto_sync_minutes: u32,
+    pub(crate) push_enabled: bool,
+    pub(crate) metered_save_data: bool,
+    pub(crate) blocked_senders_count: usize,
+}
+
+impl DiagnosticsSnapshot {
+    fn from_app(app: &HylkiApp) -> Self {
+        let mut domain_count = 0usize;
+        for acc in &app.accounts {
+            if let Some((_, domain)) = acc.email.rsplit_once('@') {
+                if !domain.is_empty() {
+                    domain_count += 1;
+                }
+            }
+        }
+        Self {
+            app_version: crate::app::app_version(),
+            demo_mode: app.demo_mode,
+            account_count: app.accounts.len(),
+            domain_count,
+            theme_id: app.prefs.theme_id.clone(),
+            dark_mode: app.prefs.dark_mode,
+            list_layout: app.prefs.list_layout.clone(),
+            ui_text_scale_percent: app.prefs.ui_text_scale_percent,
+            auto_sync_minutes: app.prefs.auto_sync_minutes,
+            push_enabled: app.prefs.push_enabled,
+            metered_save_data: app.prefs.metered_save_data,
+            blocked_senders_count: app.prefs.blocked_senders.len(),
+        }
+    }
+}
+
+pub(crate) fn build_diagnostics_report(
+    snapshot: &DiagnosticsSnapshot,
+    summary: &config::AppStorageSummary,
+    exported_at: &str,
+) -> String {
+    let run_mode = if snapshot.demo_mode {
+        "演示模式（内存模拟）"
+    } else if summary.is_portable {
+        "便携版（EXE 同级 data 配置 + 分库存储）"
+    } else {
+        "安装版（LocalAppData 配置 + 分库存储）"
+    };
+    let mail_dir_kind = if summary.is_custom_mail_dir {
+        "自定义"
+    } else {
+        "默认"
+    };
+    format!(
+        "KiteMail Windows 诊断信息\n=======================\n\
+         版本: v{}\n\
+         运行模式: {}\n\
+         操作系统: {} {}\n\
+         程序配置目录: {}\n\
+         邮件存储目录 ({}): {}\n\
+         配置与全局索引占用: {}（{} 个文件）\n\
+         邮件与附件占用: {}（{} 个文件）\n\
+         已配置账号: {} 个（{} 个含邮箱域名）\n\
+         偏好设置: 主题={} 明暗={:?} 列表布局={} 字号缩放={}%\n\
+         自动同步: {} 分钟 推送={} 计费省流={}\n\
+         黑名单发件人: {} 条\n\
+         导出时间: {}\n",
+        snapshot.app_version,
+        run_mode,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        summary.app_data_dir.display(),
+        mail_dir_kind,
+        summary.mail_data_dir.display(),
+        config::format_bytes(summary.config_stats.total_bytes),
+        summary.config_stats.file_count,
+        config::format_bytes(summary.mail_stats.total_bytes),
+        summary.mail_stats.file_count,
+        snapshot.account_count,
+        snapshot.domain_count,
+        snapshot.theme_id,
+        snapshot.dark_mode,
+        snapshot.list_layout,
+        snapshot.ui_text_scale_percent,
+        snapshot.auto_sync_minutes,
+        snapshot.push_enabled,
+        snapshot.metered_save_data,
+        snapshot.blocked_senders_count,
+        exported_at,
+    )
+}
+
+#[cfg(windows)]
+pub(crate) fn explorer_exe_path() -> PathBuf {
+    for var in ["SystemRoot", "WINDIR"] {
+        if let Some(root) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+            let candidate = PathBuf::from(root).join("explorer.exe");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    PathBuf::from(r"C:\Windows\explorer.exe")
+}
+
 impl SettingsWindow {
     pub(crate) fn ensure_system_data_loaded(&mut self, cx: &mut Context<Self>) {
         let sys = self.tabs.system_mut();
@@ -109,69 +221,11 @@ impl SettingsWindow {
     }
 
     pub(crate) fn export_diagnostics_log(&mut self, cx: &mut Context<Self>) {
-        let app = self.app.read(cx);
-        let summary = config::app_storage_summary_in(&config::data_dir());
-        let mut domains = 0usize;
-        for acc in &app.accounts {
-            if let Some((_, domain)) = acc.email.rsplit_once('@') {
-                if !domain.is_empty() {
-                    domains += 1;
-                }
-            }
-        }
-        let run_mode = if app.demo_mode {
-            "演示模式（内存模拟）"
-        } else if summary.is_portable {
-            "便携版（EXE 同级 data 配置 + 分库存储）"
-        } else {
-            "安装版（LocalAppData 配置 + 分库存储）"
-        };
-        let mail_dir_kind = if summary.is_custom_mail_dir {
-            "自定义"
-        } else {
-            "默认"
-        };
-        let report = format!(
-            "KiteMail Windows 诊断信息\n=======================\n\
-             版本: v{}\n\
-             运行模式: {}\n\
-             操作系统: {} {}\n\
-             程序配置目录: {}\n\
-             邮件存储目录 ({}): {}\n\
-             配置与全局索引占用: {}（{} 个文件）\n\
-             邮件与附件占用: {}（{} 个文件）\n\
-             已配置账号: {} 个（{} 个含邮箱域名）\n\
-             偏好设置: 主题={} 明暗={:?} 列表布局={} 字号缩放={}%\n\
-             自动同步: {} 分钟 推送={} 计费省流={}\n\
-             黑名单发件人: {} 条\n\
-             导出时间: {}\n",
-            crate::app::app_version(),
-            run_mode,
-            std::env::consts::OS,
-            std::env::consts::ARCH,
-            summary.app_data_dir.display(),
-            mail_dir_kind,
-            summary.mail_data_dir.display(),
-            config::format_bytes(summary.config_stats.total_bytes),
-            summary.config_stats.file_count,
-            config::format_bytes(summary.mail_stats.total_bytes),
-            summary.mail_stats.file_count,
-            app.accounts.len(),
-            domains,
-            app.prefs.theme_id,
-            app.prefs.dark_mode,
-            app.prefs.list_layout,
-            app.prefs.ui_text_scale_percent,
-            app.prefs.auto_sync_minutes,
-            app.prefs.push_enabled,
-            app.prefs.metered_save_data,
-            app.prefs.blocked_senders.len(),
-            chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
-        );
         if self.file_dialog_open {
             return;
         }
         self.file_dialog_open = true;
+        let snapshot = DiagnosticsSnapshot::from_app(self.app.read(cx));
         cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_executor()
@@ -180,6 +234,10 @@ impl SettingsWindow {
                         .set_file_name("kitemail-diagnostics.txt")
                         .add_filter("诊断信息文本 (*.txt)", &["txt"])
                         .save_file()?;
+                    let app_dir = config::data_dir();
+                    let summary = config::app_storage_summary_in(&app_dir);
+                    let exported_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+                    let report = build_diagnostics_report(&snapshot, &summary, &exported_at);
                     let res = std::fs::write(&dest, report);
                     Some((dest, res))
                 })
@@ -216,7 +274,7 @@ impl SettingsWindow {
                         return Some(format!("无法访问或创建目录 ({}): {e}", path.display()));
                     }
                     #[cfg(windows)]
-                    let res = std::process::Command::new("explorer.exe")
+                    let res = std::process::Command::new(explorer_exe_path())
                         .arg(&path)
                         .spawn();
                     #[cfg(not(windows))]

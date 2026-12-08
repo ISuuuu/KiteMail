@@ -2719,3 +2719,141 @@ fn tag_menu_label_and_pill_colors_follow_configured_tags() {
         (p.accent_fg.opacity(0.20), p.accent_fg)
     );
 }
+
+#[test]
+fn app_lock_persist_coordinator_prevents_stale_out_of_order_overwrite() {
+    use std::sync::{mpsc, Arc, Mutex};
+
+    let coord = Arc::new(AppLockPersistCoordinator::new());
+    let persisted = Arc::new(Mutex::new(None::<bool>));
+
+    // 连续触发锁定(true) -> 解锁(false)，但解锁任务先执行、锁定任务后执行：
+    // 过期序号不得把最终状态覆写回 true。
+    let seq_lock = coord.next_seq();
+    let seq_unlock = coord.next_seq();
+
+    let (unlock_done_tx, unlock_done_rx) = mpsc::channel();
+    let coord_t1 = Arc::clone(&coord);
+    let persisted_t1 = Arc::clone(&persisted);
+    let t1 = std::thread::spawn(move || {
+        unlock_done_rx.recv().unwrap();
+        coord_t1.persist_if_latest(seq_lock, || {
+            *persisted_t1.lock().unwrap() = Some(true);
+            Ok::<(), String>(())
+        })
+    });
+
+    let coord_t2 = Arc::clone(&coord);
+    let persisted_t2 = Arc::clone(&persisted);
+    let t2 = std::thread::spawn(move || {
+        let res = coord_t2.persist_if_latest(seq_unlock, || {
+            *persisted_t2.lock().unwrap() = Some(false);
+            Ok::<(), String>(())
+        });
+        unlock_done_tx.send(()).unwrap();
+        res
+    });
+
+    assert_eq!(t2.join().unwrap(), Ok(true));
+    assert_eq!(t1.join().unwrap(), Ok(false));
+    assert_eq!(*persisted.lock().unwrap(), Some(false));
+
+    // 若旧任务已先进入互斥锁，新任务等待锁释放后仍会写入最新状态。
+    let seq_relock = coord.next_seq();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (proceed_tx, proceed_rx) = mpsc::channel();
+
+    let coord_a = Arc::clone(&coord);
+    let persisted_a = Arc::clone(&persisted);
+    let ta = std::thread::spawn(move || {
+        coord_a.persist_if_latest(seq_relock, || {
+            entered_tx.send(()).unwrap();
+            proceed_rx.recv().unwrap();
+            *persisted_a.lock().unwrap() = Some(true);
+            Ok::<(), String>(())
+        })
+    });
+
+    entered_rx.recv().unwrap();
+    let seq_final_unlock = coord.next_seq();
+    let coord_b = Arc::clone(&coord);
+    let persisted_b = Arc::clone(&persisted);
+    let tb = std::thread::spawn(move || {
+        coord_b.persist_if_latest(seq_final_unlock, || {
+            *persisted_b.lock().unwrap() = Some(false);
+            Ok::<(), String>(())
+        })
+    });
+    proceed_tx.send(()).unwrap();
+
+    assert_eq!(ta.join().unwrap(), Ok(true));
+    assert_eq!(tb.join().unwrap(), Ok(true));
+    assert_eq!(*persisted.lock().unwrap(), Some(false));
+}
+
+#[test]
+fn build_diagnostics_report_formats_snapshot_and_storage_summary() {
+    use crate::ui::preferences::tabs::system::{build_diagnostics_report, DiagnosticsSnapshot};
+    use kitemail_mail_core::config::{AppStorageSummary, StorageStats};
+    use std::path::PathBuf;
+
+    let snapshot = DiagnosticsSnapshot {
+        app_version: "0.3.4",
+        demo_mode: false,
+        account_count: 2,
+        domain_count: 1,
+        theme_id: "default".to_string(),
+        dark_mode: Some(true),
+        list_layout: "comfortable".to_string(),
+        ui_text_scale_percent: 110,
+        auto_sync_minutes: 15,
+        push_enabled: true,
+        metered_save_data: false,
+        blocked_senders_count: 3,
+    };
+    let summary = AppStorageSummary {
+        app_data_dir: PathBuf::from(r"C:\Users\demo\AppData\Local\KiteMail"),
+        mail_data_dir: PathBuf::from(r"D:\MailArchive"),
+        is_portable: false,
+        is_custom_mail_dir: true,
+        config_stats: StorageStats {
+            total_bytes: 2048,
+            file_count: 4,
+        },
+        mail_stats: StorageStats {
+            total_bytes: 1_048_576,
+            file_count: 12,
+        },
+        per_account: Vec::new(),
+    };
+
+    let report = build_diagnostics_report(&snapshot, &summary, "2026-12-08 10:00:00");
+    assert!(report.contains("版本: v0.3.4"));
+    assert!(report.contains("运行模式: 安装版（LocalAppData 配置 + 分库存储）"));
+    assert!(report.contains(r"程序配置目录: C:\Users\demo\AppData\Local\KiteMail"));
+    assert!(report.contains(r"邮件存储目录 (自定义): D:\MailArchive"));
+    assert!(report.contains("4 个文件"));
+    assert!(report.contains("12 个文件"));
+    assert!(report.contains("已配置账号: 2 个（1 个含邮箱域名）"));
+    assert!(report.contains("主题=default 明暗=Some(true) 列表布局=comfortable 字号缩放=110%"));
+    assert!(report.contains("自动同步: 15 分钟 推送=true 计费省流=false"));
+    assert!(report.contains("黑名单发件人: 3 条"));
+    assert!(report.contains("导出时间: 2026-12-08 10:00:00"));
+}
+
+#[cfg(windows)]
+#[test]
+fn explorer_exe_path_returns_absolute_executable_path() {
+    use crate::ui::preferences::tabs::system::explorer_exe_path;
+
+    let path = explorer_exe_path();
+    assert!(path.is_absolute(), "expected absolute path, got {path:?}");
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    assert!(
+        file_name.eq_ignore_ascii_case("explorer.exe"),
+        "expected explorer.exe, got {path:?}"
+    );
+}
