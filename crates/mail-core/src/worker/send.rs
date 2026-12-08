@@ -1,0 +1,936 @@
+use super::*;
+
+use super::sync::{resolve_account_role_folder, SERVER_SAVES_SENT_SYNC_DELAY};
+
+pub(super) fn prune_forward_copies(data_dir: &Path, cache: &CacheStore) -> Result<(), String> {
+    prune_forward_copies_at(data_dir, cache, std::time::SystemTime::now())
+}
+
+pub(super) fn is_plain_directory(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_forward_batch_name(name: &str) -> bool {
+    let parts: Vec<_> = name.split('-').collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
+pub(super) fn prune_forward_copies_at(
+    data_dir: &Path,
+    cache: &CacheStore,
+    now: std::time::SystemTime,
+) -> Result<(), String> {
+    let root = data_dir.join("forward-attachments");
+    if !root.exists() {
+        return Ok(());
+    }
+    if !is_plain_directory(&root) {
+        return Err("转发目录不是普通目录".into());
+    }
+    let referenced = cache.referenced_attachment_paths()?;
+    let mut referenced_files = HashSet::new();
+    for path in referenced {
+        // Canonicalize every reference so alternate spellings cannot bypass the
+        // comparison. Skip stale references whose files were already removed.
+        match std::fs::canonicalize(&path) {
+            Ok(canonical) => {
+                referenced_files.insert(canonical);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    let entries = match std::fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.to_string()),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if !is_forward_batch_name(&entry.file_name().to_string_lossy())
+            || !is_plain_directory(&entry.path())
+        {
+            continue;
+        }
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| now.duration_since(t).ok())
+            .is_some_and(|age| age > Duration::from_secs(30 * 24 * 60 * 60));
+        if !old {
+            continue;
+        }
+        for file in std::fs::read_dir(entry.path()).map_err(|e| e.to_string())? {
+            let file = file.map_err(|e| e.to_string())?;
+            if !file.file_type().map_err(|e| e.to_string())?.is_file() {
+                continue;
+            }
+            let canonical = std::fs::canonicalize(file.path()).map_err(|e| e.to_string())?;
+            if !referenced_files.contains(&canonical) {
+                std::fs::remove_file(file.path()).map_err(|e| e.to_string())?;
+            }
+        }
+        let _ = std::fs::remove_dir(entry.path());
+    }
+    Ok(())
+}
+
+pub(super) enum FilterForwardPrep {
+    AlreadyDone,
+    ReuseExisting(u32),
+    NewEnqueued(u32),
+}
+
+pub(super) fn prepare_filter_forward_outbox(
+    cache: &mut CacheStore,
+    account_id: u32,
+    m: &filter_plan::FilterCandidate,
+    job: &filter_plan::ForwardJob,
+    now: i64,
+) -> Result<FilterForwardPrep, String> {
+    if let Some((status, existing_outbox_id)) = cache.filter_forward_entry(&job.key) {
+        match status.as_str() {
+            "sent" | "queued" => return Ok(FilterForwardPrep::AlreadyDone),
+            "uncertain" => {
+                return Err("转发投递结果待确认，已禁止自动重试".to_string());
+            }
+            "failed" if existing_outbox_id > 0 => {
+                match cache.outbox_status(account_id, existing_outbox_id)? {
+                    Some(OutboxStatus::Uncertain) => {
+                        cache.update_filter_forward_status(&job.key, "uncertain", now);
+                        return Err("转发投递结果待确认，已禁止自动重试".to_string());
+                    }
+                    Some(OutboxStatus::Sending) => {
+                        return Err("转发正在投递中，暂不新建重复记录".to_string());
+                    }
+                    Some(OutboxStatus::Failed | OutboxStatus::Queued) => {
+                        cache.update_filter_forward_status(&job.key, "queued", now);
+                        return Ok(FilterForwardPrep::ReuseExisting(existing_outbox_id));
+                    }
+                    None => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let detail = cache.get_message_detail(m.message_id).ok().flatten();
+    let (date_display, body_text) = match detail {
+        Some((detail, _, _)) => (detail.date_display, detail.body_text),
+        None => (String::new(), String::new()),
+    };
+    let body = if body_text.trim().is_empty() {
+        m.preview.clone()
+    } else {
+        body_text
+    };
+    let subject = if m.subject.to_lowercase().starts_with("fwd:") {
+        m.subject.clone()
+    } else {
+        format!("Fwd: {}", m.subject)
+    };
+    let quoted = format!(
+        "\n\n------------------ 转发邮件 ------------------\n发件人：{}\n时间：{}\n主题：{}\n\n{}",
+        m.sender, date_display, m.subject, body
+    );
+    let to = job.targets.join(", ");
+    let outbox_id = cache
+        .enqueue_outbox(
+            account_id,
+            &to,
+            "",
+            "",
+            &subject,
+            &quoted,
+            "",
+            &[],
+            now,
+            None,
+        )
+        .map_err(|e| format!("写入发件箱失败: {e}"))?;
+    cache.record_filter_forward(
+        &job.key,
+        account_id,
+        &filter_plan::message_ref(m),
+        &job.rule_key,
+        &job.targets.join(","),
+        "queued",
+        outbox_id,
+        now,
+    );
+    Ok(FilterForwardPrep::NewEnqueued(outbox_id))
+}
+
+pub(super) fn finalize_filter_forward_from_outbox(
+    cache: &mut CacheStore,
+    account_id: u32,
+    outbox_id: u32,
+    job_key: &str,
+    now: i64,
+) -> Result<(), String> {
+    match cache.outbox_status(account_id, outbox_id) {
+        Ok(None) => {
+            cache.update_filter_forward_status(job_key, "sent", now);
+            Ok(())
+        }
+        Ok(Some(OutboxStatus::Uncertain)) => {
+            cache.update_filter_forward_status(job_key, "uncertain", now);
+            Err("转发投递结果待确认，已记录并禁止自动重试".to_string())
+        }
+        Ok(Some(_)) => {
+            cache.update_filter_forward_status(job_key, "failed", now);
+            Err("转发尚未被服务器受理，记录已保留以便重试".to_string())
+        }
+        Err(e) => {
+            cache.update_filter_forward_status(job_key, "failed", now);
+            Err(e)
+        }
+    }
+}
+
+/// 发起一次自动转发：写发件箱 → 投递 → 按发件箱的真实状态记入去重表。
+///
+/// 转发走独立发件箱，不阻塞收件同步的其它动作；去重键「账号 + 稳定邮件标识 +
+/// 规则 + 目标」在任何一次投递前都会查一次，重复同步不会二次投递。
+/// 若上次失败且既有发件箱记录仍为 `Failed`，则直接复用原记录重试，避免无限新建重复项；
+/// 若结果落为 `Uncertain`，则记录 `"uncertain"` 并禁止自动重试。
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn start_filter_forward(
+    data_dir: &Path,
+    cache: &CacheHandle,
+    tokens: &SharedTokenCache,
+    account: &AccountConfig,
+    m: &filter_plan::FilterCandidate,
+    job: &filter_plan::ForwardJob,
+    now: i64,
+    evt_tx: &EventSender,
+) -> Result<(), String> {
+    let account_id = account.id;
+    let m_cl = m.clone();
+    let job_cl = job.clone();
+    let prep = cache
+        .run(move |c| prepare_filter_forward_outbox(c, account_id, &m_cl, &job_cl, now))
+        .await?;
+    let outbox_id = match prep {
+        FilterForwardPrep::AlreadyDone => return Ok(()),
+        FilterForwardPrep::ReuseExisting(id) => {
+            retry_outbox_item(data_dir, cache, tokens, account_id, id, None, evt_tx).await;
+            id
+        }
+        FilterForwardPrep::NewEnqueued(id) => {
+            send_outbox_item(data_dir, cache, tokens, account_id, id, None, evt_tx).await;
+            id
+        }
+    };
+    let job_key = job.key.clone();
+    cache
+        .run(move |c| finalize_filter_forward_from_outbox(c, account_id, outbox_id, &job_key, now))
+        .await
+}
+
+/// 启动恢复（对齐 Linux 退出落盘语义）：扫描发件箱中已到期的 Queued 记录直接进入
+/// 投递；Sending / Uncertain / Failed 保持不动，避免重复投递或让用户误以为已投递。
+/// 停用账号的记录保持 Queued 排队，等重新启用后由 `SetAccountEnabled` 触发续发。
+/// 定时发送巡检的最长间隔：没有待发记录时，主循环仍每 30 秒醒一次。
+pub(super) const OUTBOX_TICK_MAX: Duration = Duration::from_secs(30);
+
+/// 巡检的最短间隔：到期却没能投递（账号停用等）的记录会把「下次到期时间」压在
+/// 过去，给个下限避免主循环空转。
+const OUTBOX_TICK_MIN: Duration = Duration::from_secs(1);
+
+/// WP-10-5：主循环本次该等多久——等到下一条定时记录到期，最多
+/// [`OUTBOX_TICK_MAX`]。
+pub(super) fn next_outbox_wait(cache: &CacheStore) -> Duration {
+    let now = chrono::Utc::now().timestamp();
+    let wait = match cache.next_queued_send_at(now) {
+        // 等到那一刻；已过期却没发出去的记录（例如账号被停用）不会出现在这里，
+        // 于是自然退回固定间隔，避免空转查库。
+        Ok(Some(at)) => Duration::from_secs((at - now).max(1) as u64),
+        _ => OUTBOX_TICK_MAX,
+    };
+    wait.clamp(OUTBOX_TICK_MIN, OUTBOX_TICK_MAX)
+}
+
+/// WP-10-5：主循环每次醒来做一次到期巡检。只有确实存在到期记录时才读账号配置
+/// 并异步派发投递，避免每 30 秒白读一次磁盘或阻塞写入通道。
+pub(super) async fn deliver_due_outbox_tick(
+    data_dir: &Path,
+    cache: &CacheHandle,
+    tokens: &SharedTokenCache,
+    outbox_slots: &SlotLocks,
+    tasks: &TaskRegistry,
+    background: Option<&BackgroundTasks>,
+    evt_tx: &EventSender,
+) {
+    let now = chrono::Utc::now().timestamp();
+    let has_due = cache
+        .run(move |c| {
+            Ok(c.list_due_queued_ids(None, now)
+                .map(|ids| !ids.is_empty())
+                .unwrap_or(false))
+        })
+        .await
+        .unwrap_or(false);
+    if !has_due {
+        return;
+    }
+    let accounts = load_accounts_async(data_dir).await.unwrap_or_default();
+    deliver_due_outbox(
+        data_dir,
+        cache,
+        tokens,
+        &accounts,
+        outbox_slots,
+        tasks,
+        background,
+        evt_tx,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn deliver_due_outbox(
+    data_dir: &Path,
+    cache: &CacheHandle,
+    tokens: &SharedTokenCache,
+    accounts: &[AccountConfig],
+    outbox_slots: &SlotLocks,
+    tasks: &TaskRegistry,
+    background: Option<&BackgroundTasks>,
+    evt_tx: &EventSender,
+) {
+    let now = chrono::Utc::now().timestamp();
+    let enabled: std::collections::HashSet<u32> = accounts
+        .iter()
+        .filter(|a| a.enabled)
+        .map(|a| a.id)
+        .collect();
+    let due = cache
+        .run(move |c| Ok(c.list_due_queued_ids(None, now).unwrap_or_default()))
+        .await
+        .unwrap_or_default();
+    for (account_id, outbox_id) in due {
+        if !enabled.contains(&account_id) {
+            continue;
+        }
+        let slot = outbox_slots.for_key(account_id);
+        let data_dir = data_dir.to_path_buf();
+        let cache = cache.clone();
+        let tokens = tokens.clone();
+        let bg = background.cloned();
+        let evt_tx = evt_tx.clone();
+        tasks.spawn(async move {
+            let _guard = slot.lock().await;
+            send_outbox_item(
+                &data_dir,
+                &cache,
+                &tokens,
+                account_id,
+                outbox_id,
+                bg.as_ref(),
+                &evt_tx,
+            )
+            .await;
+        });
+    }
+}
+
+/// 已读回执（RFC 8098）：记录答复，并在需要时构造 MDN 投递。
+///
+/// 状态机：`Pending`（已发起投递、未确认）→ `Sent`（服务端确认受理）/
+/// 保留 `Pending`（失败可重试）；拒绝直接写 `Refused`，此后不再询问。
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn answer_read_receipt(
+    data_dir: &Path,
+    cache: &CacheHandle,
+    tokens: &SharedTokenCache,
+    account_id: u32,
+    message_id: u32,
+    send: bool,
+    automatic: bool,
+    evt_tx: &EventSender,
+) {
+    let emit = |answer: Option<crate::receipt::ReceiptAnswer>, result: Result<(), String>| {
+        let _ = evt_tx.send(WorkerEvent::ReceiptAnswered {
+            account_id,
+            message_id,
+            answer,
+            result,
+        });
+    };
+
+    let newest_first = pref_thread_newest_first_async(data_dir).await;
+    // 每条退出路径都要回一个事件：界面靠它解除「在途」标记，否则卡片永久消失。
+    let detail = match cache
+        .run(move |c| c.get_message_detail_ordered(message_id, newest_first))
+        .await
+    {
+        Ok(Some((detail, _, _))) => detail,
+        Ok(None) => {
+            eprintln!("已读回执: 本地缓存找不到邮件 {message_id}，跳过");
+            emit(None, Ok(()));
+            return;
+        }
+        Err(e) => {
+            eprintln!("已读回执: 读取邮件详情失败: {e}");
+            emit(None, Ok(()));
+            return;
+        }
+    };
+    let Some(mut request) = detail.receipt.clone() else {
+        eprintln!("已读回执: 邮件 {message_id} 没有回执请求，跳过");
+        emit(None, Ok(()));
+        return;
+    };
+    // 回执里的 Original-Message-ID 以信头为准，缺失时退回本地缓存的 RFC Message-ID。
+    if request.message_id.trim().is_empty() {
+        request.message_id = detail
+            .rfc_message_id
+            .trim()
+            .trim_matches(|c| c == '<' || c == '>')
+            .to_string();
+    }
+    let key_mid = request.message_id.clone();
+
+    if !send {
+        let key_mid_cl = key_mid.clone();
+        match cache
+            .run(move |c| {
+                c.set_receipt_answer(
+                    message_id,
+                    &key_mid_cl,
+                    crate::receipt::ReceiptAnswer::Refused,
+                )
+            })
+            .await
+        {
+            Ok(_) => emit(Some(crate::receipt::ReceiptAnswer::Refused), Ok(())),
+            Err(e) => emit(None, Err(e)),
+        }
+        return;
+    }
+
+    // `never` 一律拦截发送；已发出或已拒绝的不再重复投递（幂等）。
+    let policy = load_preferences_async(data_dir)
+        .await
+        .map(|p| crate::receipt::ReceiptPolicy::parse(&p.read_receipt_policy))
+        .unwrap_or(crate::receipt::ReceiptPolicy::Ask);
+    if policy == crate::receipt::ReceiptPolicy::Never {
+        emit(None, Err("已读回执策略为 never，已拦截发送".to_string()));
+        return;
+    }
+    if matches!(
+        detail.receipt_answer,
+        Some(crate::receipt::ReceiptAnswer::Sent | crate::receipt::ReceiptAnswer::Refused)
+    ) {
+        // 已经处理过：回报现有状态，界面按它重绘即可。
+        emit(detail.receipt_answer, Ok(()));
+        return;
+    }
+
+    let Ok(account) = load_account_config_async(data_dir, account_id).await else {
+        emit(None, Err("缺少账号配置，无法发送已读回执".to_string()));
+        return;
+    };
+
+    // 先落「待投递」：重启后仍可重试，且不会被误当成已发。
+    let key_mid_pending = key_mid.clone();
+    if let Err(e) = cache
+        .run(move |c| {
+            c.set_receipt_answer(
+                message_id,
+                &key_mid_pending,
+                crate::receipt::ReceiptAnswer::Pending,
+            )
+        })
+        .await
+    {
+        emit(None, Err(e));
+        return;
+    }
+
+    // 回执从「来信实际投递到的本人身份」发出（To/Cc 中的账号地址或别名）。
+    let identities = crate::receipt::account_identities(&account);
+    let from = crate::receipt::address_list(&format!("{}, {}", detail.recipients, detail.cc))
+        .into_iter()
+        .find(|addr| identities.iter().any(|own| own.eq_ignore_ascii_case(addr)))
+        .unwrap_or_else(|| account.email.clone());
+    let subject = if detail.subject.trim().is_empty() {
+        "已读回执".to_string()
+    } else {
+        format!("已读: {}", detail.subject.trim())
+    };
+    let mdn = crate::receipt::build_mdn_raw(&from, &subject, &request, automatic);
+    let raw = mdn.into_bytes();
+
+    let outcome = match account.auth_backend {
+        AuthBackend::MicrosoftGraphOAuth2 => match ensure_graph_token(tokens, &account).await {
+            Ok(token) => {
+                let raw_cl = raw.clone();
+                tokio::task::spawn_blocking(move || graph_client::send_raw_mime(&token, &raw_cl))
+                    .await
+                    .unwrap_or_else(|e| {
+                        SendOutcome::Uncertain(format!("Graph 回执发送任务异常: {e}"))
+                    })
+            }
+            Err(e) => SendOutcome::Failed(e),
+        },
+        AuthBackend::Password => match load_account_secrets_async(data_dir, &account).await {
+            Ok(secrets) => {
+                let smtp_pwd = if account.smtp_separate_credentials {
+                    secrets
+                        .smtp_password
+                        .as_deref()
+                        .filter(|password| !password.is_empty())
+                        .unwrap_or("")
+                } else {
+                    secrets.imap_password.as_str()
+                };
+                smtp_client::send_raw_message(&account, smtp_pwd, &from, &request.to, &raw).await
+            }
+            Err(e) => SendOutcome::Failed(e),
+        },
+    };
+
+    match outcome {
+        SendOutcome::Accepted => {
+            let key_mid_sent = key_mid.clone();
+            match cache
+                .run(move |c| {
+                    c.set_receipt_answer(
+                        message_id,
+                        &key_mid_sent,
+                        crate::receipt::ReceiptAnswer::Sent,
+                    )
+                })
+                .await
+            {
+                Ok(_) => emit(Some(crate::receipt::ReceiptAnswer::Sent), Ok(())),
+                Err(e) => emit(Some(crate::receipt::ReceiptAnswer::Pending), Err(e)),
+            }
+        }
+        // 失败留在「待投递」：不标成功，用户可以再次发送。
+        SendOutcome::Failed(e) | SendOutcome::Uncertain(e) => {
+            emit(Some(crate::receipt::ReceiptAnswer::Pending), Err(e))
+        }
+    }
+}
+
+/// 自动投递路径（SendDraft 立即发送 / 启动恢复 / 重新启用账号续发）：
+/// 仅领取仍处于 Queued 且已到期的记录，已被领取或未到期则静默跳过。
+pub(super) async fn send_outbox_item(
+    data_dir: &Path,
+    cache: &CacheHandle,
+    tokens: &SharedTokenCache,
+    account_id: u32,
+    outbox_id: u32,
+    background: Option<&BackgroundTasks>,
+    evt_tx: &EventSender,
+) {
+    let now = chrono::Utc::now().timestamp();
+    let item = match cache
+        .run(move |c| c.claim_outbox_for_delivery(outbox_id, now))
+        .await
+    {
+        Ok(Some(item)) => item,
+        Ok(None) => return,
+        Err(e) => {
+            let _ = evt_tx.send(WorkerEvent::Error {
+                account_id: Some(account_id),
+                message: e,
+            });
+            return;
+        }
+    };
+    deliver_outbox_item(
+        data_dir, cache, tokens, account_id, outbox_id, item, background, evt_tx,
+    )
+    .await;
+}
+
+/// 用户显式触发路径（手动重发 / 撤销倒计时到期的立即发送）：
+/// Queued / Failed 均可领取，绕过到期检查。
+pub(super) async fn retry_outbox_item(
+    data_dir: &Path,
+    cache: &CacheHandle,
+    tokens: &SharedTokenCache,
+    account_id: u32,
+    outbox_id: u32,
+    background: Option<&BackgroundTasks>,
+    evt_tx: &EventSender,
+) {
+    match load_account_config_async(data_dir, account_id).await {
+        Ok(account) if account.enabled => {}
+        Ok(_) => {
+            let _ = evt_tx.send(WorkerEvent::Error {
+                account_id: Some(account_id),
+                message: "账号已停用，无法重试发送".to_string(),
+            });
+            return;
+        }
+        Err(e) => {
+            let _ = evt_tx.send(WorkerEvent::Error {
+                account_id: Some(account_id),
+                message: e,
+            });
+            return;
+        }
+    }
+    let item = match cache
+        .run(move |c| c.claim_outbox_for_retry(outbox_id))
+        .await
+    {
+        Ok(Some(item)) => item,
+        Ok(None) => return,
+        Err(e) => {
+            let _ = evt_tx.send(WorkerEvent::Error {
+                account_id: Some(account_id),
+                message: e,
+            });
+            return;
+        }
+    };
+    deliver_outbox_item(
+        data_dir, cache, tokens, account_id, outbox_id, item, background, evt_tx,
+    )
+    .await;
+}
+
+pub(super) fn resolve_send_due_ts(
+    now_dt: chrono::DateTime<chrono::Utc>,
+    timing: crate::SendTiming,
+) -> (Option<i64>, bool) {
+    match timing {
+        crate::SendTiming::Immediate | crate::SendTiming::DelaySecs(0) => (None, false),
+        crate::SendTiming::DelaySecs(secs) => {
+            // 正数缓冲按 ceil(当前 UTC + 缓冲) 取整秒，避免截断导致后台提前 1 秒领取。
+            let now = now_dt.timestamp();
+            let ceil_now = now + i64::from(now_dt.timestamp_subsec_nanos() > 0);
+            (Some(ceil_now + i64::from(secs)), false)
+        }
+        crate::SendTiming::ScheduledAt(ts) => (Some(ts), true),
+    }
+}
+
+pub(super) fn handle_undo_outbox_item(
+    cache: &mut CacheStore,
+    account_id: u32,
+    outbox_id: u32,
+    token: u64,
+    evt_tx: &EventSender,
+) {
+    let result = match cache.undo_queued_outbox(account_id, outbox_id) {
+        Ok(Some(draft_id)) => match cache.load_draft(draft_id) {
+            Ok(Some(draft)) => Ok(crate::UndoOutboxOutcome::Restored { draft_id, draft }),
+            Ok(None) => Err("已撤销发送，但读取恢复草稿失败".to_string()),
+            Err(e) => Err(e),
+        },
+        Ok(None) => match cache.outbox_status(account_id, outbox_id) {
+            Ok(Some(OutboxStatus::Sending)) => Ok(crate::UndoOutboxOutcome::AlreadySending),
+            Ok(_) => Ok(crate::UndoOutboxOutcome::NotFound),
+            Err(e) => Err(e),
+        },
+        Err(e) => Err(e),
+    };
+    let success = matches!(result, Ok(crate::UndoOutboxOutcome::Restored { .. }));
+    let _ = evt_tx.send(WorkerEvent::OutboxUndoResult {
+        token,
+        account_id,
+        outbox_id,
+        result,
+    });
+    if success {
+        if let Ok(drafts) = cache.list_drafts() {
+            let _ = evt_tx.send(WorkerEvent::DraftsUpdated { drafts });
+        }
+        if let Ok(items) = cache.list_outbox(account_id) {
+            let _ = evt_tx.send(WorkerEvent::OutboxUpdated { account_id, items });
+        }
+    }
+}
+
+/// Determine whether an SMTP-sent message needs an explicit IMAP `APPEND (\Seen)`
+/// to the Sent folder and resolve its target path.
+pub(super) fn resolve_imap_sent_append_target(
+    account: &AccountConfig,
+    discovered_sent: Option<String>,
+) -> Option<String> {
+    if account.auth_backend != AuthBackend::Password || account.special_folders.server_saves_sent {
+        return None;
+    }
+    let configured = account.special_folders.sent.trim();
+    if !configured.is_empty() {
+        return Some(configured.to_string());
+    }
+    discovered_sent.filter(|p| !p.trim().is_empty())
+}
+
+/// 投递一条已领取（Sending）的发件箱记录。
+#[allow(clippy::too_many_arguments)]
+async fn deliver_outbox_item(
+    data_dir: &Path,
+    cache: &CacheHandle,
+    tokens: &SharedTokenCache,
+    account_id: u32,
+    outbox_id: u32,
+    item: OutboxItem,
+    background: Option<&BackgroundTasks>,
+    evt_tx: &EventSender,
+) {
+    let Ok(account) = load_account_config_async(data_dir, account_id).await else {
+        let _ = cache
+            .run(move |c| c.update_outbox_status(outbox_id, OutboxStatus::Failed, "缺少账号配置"))
+            .await;
+        return;
+    };
+
+    // 停用账号：恢复 Queued 保持不动（不标 Failed），保留发件身份与正文，
+    // 等重新启用账号后自动续发。
+    if !account.enabled {
+        if let Ok(outbox) = cache
+            .run(move |c| {
+                let _ =
+                    c.update_outbox_status(outbox_id, OutboxStatus::Queued, "账号已停用，暂缓投递");
+                c.list_outbox(account_id)
+            })
+            .await
+        {
+            let _ = evt_tx.send(WorkerEvent::OutboxUpdated {
+                account_id,
+                items: outbox,
+            });
+        }
+        return;
+    }
+
+    if let Ok(outbox) = cache.run(move |c| c.list_outbox(account_id)).await {
+        let _ = evt_tx.send(WorkerEvent::OutboxUpdated {
+            account_id,
+            items: outbox,
+        });
+    }
+
+    // OpenPGP 发信前置准备（审计第 17 项）：按发件身份 + 全部收件人核对真实密钥，
+    // 生成加密/签名计划。Err 表示必须拦截发送（缺密钥 / 引擎失败），保留可编辑草稿。
+    let pgp_preparation = {
+        let data_dir_pgp = data_dir.to_path_buf();
+        let from_email = crate::pgp::extract_email_address(&item.from_addr)
+            .unwrap_or_else(|| account.email.trim().to_string());
+        let mut recipients: Vec<String> = Vec::new();
+        for raw in [&item.to_addr, &item.cc_addr, &item.bcc_addr] {
+            for part in raw.split([',', ';']) {
+                if let Some(addr) = crate::pgp::extract_email_address(part) {
+                    if !recipients.contains(&addr) {
+                        recipients.push(addr);
+                    }
+                }
+            }
+        }
+        tokio::task::spawn_blocking(move || {
+            let prefs = config::load_preferences_in(&data_dir_pgp).unwrap_or_default();
+            crate::pgp::plan_outbound(&prefs, &from_email, &recipients)
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("OpenPGP 准备任务异常: {e}")))
+    };
+
+    let (outcome, sent_raw_rfc822, imap_password_for_sent) = match account.auth_backend {
+        AuthBackend::MicrosoftGraphOAuth2 => {
+            // Graph 通道走 JSON 投递而非原始 MIME，暂不支持 OpenPGP 封装：
+            // 有加密/签名计划时明确报错，绝不把明文误发出去。
+            match pgp_preparation.as_ref() {
+                Err(e) => (SendOutcome::Failed(e.clone()), None, None),
+                Ok(prep) if prep.plan.is_some() => (
+                    SendOutcome::Failed(
+                        "Graph 发信通道暂不支持 OpenPGP 加密/签名，请改用 SMTP 账号或调整 OpenPGP 发件策略".to_string(),
+                    ),
+                    None,
+                    None,
+                ),
+                _ => match ensure_graph_token(tokens, &account).await {
+                    Ok(token) => {
+                        let to_addr = item.to_addr.clone();
+                        let cc_addrs = item.cc_addr.clone();
+                        let bcc_addrs = item.bcc_addr.clone();
+                        let reply_to = item.reply_to.clone();
+                        let subject = item.subject.clone();
+                        let body = item.body_text.clone();
+                        let body_html = item.body_html.clone();
+                        let atts = item.attachment_paths.clone();
+                        let out = tokio::task::spawn_blocking(move || {
+                            graph_client::send_message(
+                                &token,
+                                &to_addr,
+                                &cc_addrs,
+                                &bcc_addrs,
+                                (!reply_to.trim().is_empty()).then_some(reply_to.as_str()),
+                                &subject,
+                                &body,
+                                body_html.as_deref(),
+                                &atts,
+                            )
+                        })
+                        .await
+                        .unwrap_or_else(|e| SendOutcome::Uncertain(format!("Graph 发信任务异常: {e}")));
+                        (out, None, None)
+                    }
+                    Err(e) => (SendOutcome::Failed(e), None, None),
+                },
+            }
+        }
+        AuthBackend::Password => match pgp_preparation {
+            Err(e) => (SendOutcome::Failed(e), None, None),
+            Ok(prep) => match load_account_secrets_async(data_dir, &account).await {
+                Ok(secrets) => {
+                    let smtp_pwd = if account.smtp_separate_credentials {
+                        secrets
+                            .smtp_password
+                            .as_deref()
+                            .filter(|password| !password.is_empty())
+                            .unwrap_or("")
+                    } else {
+                        secrets.imap_password.as_str()
+                    };
+                    let (out, raw) = smtp_client::send_message_with_raw(
+                        &account,
+                        smtp_pwd,
+                        &item.to_addr,
+                        &item.cc_addr,
+                        &item.bcc_addr,
+                        &item.subject,
+                        &item.body_text,
+                        &item.in_reply_to,
+                        &item.from_addr,
+                        &item.reply_to,
+                        item.body_html.as_deref(),
+                        &item.attachment_paths,
+                        prep.plan,
+                    )
+                    .await;
+                    (out, raw, Some(secrets.imap_password.clone()))
+                }
+                Err(e) => (SendOutcome::Failed(e), None, None),
+            },
+        },
+    };
+
+    match outcome {
+        SendOutcome::Accepted => {
+            let (discovered_sent, folders) = cache
+                .run(move |c| {
+                    let _ = c.delete_outbox(outbox_id);
+                    let discovered_sent = c
+                        .find_sent_folder(account_id)
+                        .ok()
+                        .flatten()
+                        .map(|(_, path)| path);
+                    let folders = c.list_folders(account_id).ok();
+                    Ok((discovered_sent, folders))
+                })
+                .await
+                .unwrap_or((None, None));
+            let _ = evt_tx.send(WorkerEvent::DraftSent {
+                account_id,
+                outbox_id,
+                subject: item.subject.clone(),
+            });
+            // 移植方案阶段 2：服务器确认接收后，保存已发副本属于独立操作；
+            // 若 `server_saves_sent` 为 true（Gmail/Outlook/iCloud 等）则跳过 APPEND 避免重复；
+            // 若 APPEND 失败发独立的副本失败事件，绝不将已发邮件标记为失败或重发。
+            let mut appended_path: Option<String> = None;
+            let mut append_failed = false;
+            if let (Some(raw), Some(imap_pwd)) = (sent_raw_rfc822, imap_password_for_sent) {
+                if let Some(sent_path) = resolve_imap_sent_append_target(&account, discovered_sent)
+                {
+                    if let Err(e) =
+                        imap_client::append_sent_message(&account, &imap_pwd, &sent_path, &raw)
+                            .await
+                    {
+                        append_failed = true;
+                        let _ = evt_tx.send(WorkerEvent::SentCopySaveFailed {
+                            account_id,
+                            outbox_id,
+                            subject: item.subject,
+                            message: e,
+                        });
+                    } else {
+                        appended_path = Some(sent_path);
+                    }
+                }
+            }
+            if !append_failed {
+                if let (Some(bg), Some(folders)) = (background, folders) {
+                    let sent_target = appended_path
+                        .as_deref()
+                        .and_then(|p| {
+                            folders
+                                .iter()
+                                .find(|f| f.path.eq_ignore_ascii_case(p))
+                                .map(|f| (f.id, f.path.clone()))
+                        })
+                        .or_else(|| {
+                            resolve_account_role_folder(&account, &folders, Some(UnifiedView::Sent))
+                        });
+                    if let Some((sent_fid, sent_path)) = sent_target {
+                        let delay = if appended_path.is_some() {
+                            None
+                        } else {
+                            Some(SERVER_SAVES_SENT_SYNC_DELAY)
+                        };
+                        bg.schedule_sent_sync(account_id, sent_fid, sent_path, delay);
+                    }
+                }
+            }
+        }
+        SendOutcome::Failed(err) => {
+            let err_cl = err.clone();
+            let _ = cache
+                .run(move |c| c.update_outbox_status(outbox_id, OutboxStatus::Failed, &err_cl))
+                .await;
+            let _ = evt_tx.send(WorkerEvent::OutboxDeliveryFailed {
+                account_id,
+                outbox_id,
+                status: OutboxStatus::Failed,
+                subject: item.subject,
+                message: err,
+            });
+        }
+        SendOutcome::Uncertain(err) => {
+            let err_cl = err.clone();
+            let _ = cache
+                .run(move |c| c.update_outbox_status(outbox_id, OutboxStatus::Uncertain, &err_cl))
+                .await;
+            let _ = evt_tx.send(WorkerEvent::OutboxDeliveryFailed {
+                account_id,
+                outbox_id,
+                status: OutboxStatus::Uncertain,
+                subject: item.subject,
+                message: err,
+            });
+        }
+    }
+
+    if let Ok(outbox) = cache.run(move |c| c.list_outbox(account_id)).await {
+        let _ = evt_tx.send(WorkerEvent::OutboxUpdated {
+            account_id,
+            items: outbox,
+        });
+    }
+}

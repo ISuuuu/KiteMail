@@ -1,0 +1,3080 @@
+use super::*;
+
+use super::send::{is_plain_directory, send_outbox_item};
+use super::sync::{
+    refresh_account_watcher, resolve_move_dest_folder_id, sync_account_inner, sync_folder_inner,
+    BackfillIndexState,
+};
+
+pub(super) async fn handle_change_mail_data_dir(
+    ctx: &WorkerContext,
+    watchers: &mut IdleWatchers,
+    shutdown_rx: &tokio::sync::watch::Receiver<bool>,
+    target_dir: Option<PathBuf>,
+    mode: crate::cache::MailDirSwitchMode,
+    import_accounts: Vec<AccountConfig>,
+) {
+    let data_dir = &ctx.data_dir;
+    let evt_tx = &ctx.evt_tx;
+
+    let dir_cl = data_dir.clone();
+    let target_cl = target_dir.clone();
+    let import_cl = import_accounts.clone();
+    let preflight = tokio::task::spawn_blocking(move || {
+        let current_dir = config::resolve_mail_data_dir_in(&dir_cl);
+        let default_dir = config::default_mail_data_dir_in(&dir_cl);
+        let new_dir = target_cl
+            .as_ref()
+            .map(|path| {
+                if path.as_os_str().is_empty() || path.is_absolute() {
+                    path.clone()
+                } else {
+                    dir_cl.join(path)
+                }
+            })
+            .unwrap_or_else(|| default_dir.clone());
+        let existing_accounts =
+            config::load_accounts_in(&dir_cl).map_err(|m| (current_dir.clone(), m))?;
+        let (merged_accounts, added_accounts) =
+            crate::cache::merge_imported_accounts(&existing_accounts, &import_cl);
+        config::validate_discovered_account_import(
+            &dir_cl,
+            &existing_accounts,
+            &import_cl,
+            &merged_accounts,
+        )
+        .map_err(|m| (current_dir.clone(), m))?;
+        Ok::<_, (PathBuf, String)>((
+            current_dir,
+            default_dir,
+            new_dir,
+            existing_accounts,
+            merged_accounts,
+            added_accounts,
+        ))
+    })
+    .await;
+
+    let (current_dir, default_dir, new_dir, existing_accounts, merged_accounts, added_accounts) =
+        match preflight {
+            Ok(Ok(val)) => val,
+            Ok(Err((current_dir, message))) => {
+                let _ = evt_tx.send(WorkerEvent::MailDataDirChanged {
+                    ok: false,
+                    mail_data_dir: current_dir,
+                    message,
+                });
+                return;
+            }
+            Err(e) => {
+                let _ = evt_tx.send(WorkerEvent::Error {
+                    account_id: None,
+                    message: format!("校验邮件存储目录任务异常: {e}"),
+                });
+                return;
+            }
+        };
+
+    // 1. 排空本地写队列并停止推送监测、中止在途远端/后台任务，关闭全部 SQLite 句柄避免共享违例。
+    let (fence_tx, fence_rx) = tokio::sync::oneshot::channel();
+    if ctx
+        .local_write_tx
+        .send(LocalWriteCmd::Fence(fence_tx))
+        .is_ok()
+    {
+        let _ = tokio::time::timeout(Duration::from_secs(5), fence_rx).await;
+    }
+    for (_, handle) in watchers.drain() {
+        handle.abort();
+    }
+    ctx.tasks.abort_all();
+    ctx.imap_sessions.close_all().await;
+    let _bg_permit = ctx.background.drain_and_close_cache().await;
+    ctx.main_cache.checkpoint_and_close(true, true).await;
+
+    let is_default_target = target_dir.is_none()
+        || config::normalized_path_key(&new_dir) == config::normalized_path_key(&default_dir);
+
+    let data_dir_cl = data_dir.clone();
+    let current_dir_cl = current_dir.clone();
+    let new_dir_cl = new_dir.clone();
+    let switch_result = tokio::task::spawn_blocking(move || {
+        crate::cache::validate_target_mail_dir(&current_dir_cl, &new_dir_cl)?;
+        let prev_storage_cfg = config::load_storage_config_in(&data_dir_cl).unwrap_or_default();
+        let new_storage_cfg = config::StorageConfig {
+            mail_data_dir: if is_default_target {
+                None
+            } else {
+                Some(new_dir_cl.to_string_lossy().into_owned())
+            },
+        };
+        if matches!(mode, crate::cache::MailDirSwitchMode::MigrateCurrent) {
+            let mut migration =
+                crate::cache::migrate::MailDirMigration::copy(&current_dir_cl, &new_dir_cl)?;
+            let (copied_files, copied_bytes) = migration.stats();
+            config::save_storage_config_in(&data_dir_cl, &new_storage_cfg)?;
+            crate::cache::StorageCoordinator::global()
+                .register_active_mail_dir(&data_dir_cl, &new_dir_cl);
+            migration.commit();
+            let reopened = match CacheStore::open_split(&data_dir_cl, &new_dir_cl) {
+                Ok(store) => store,
+                Err(err) => {
+                    let _ = config::save_storage_config_in(&data_dir_cl, &prev_storage_cfg);
+                    crate::cache::StorageCoordinator::global()
+                        .register_active_mail_dir(&data_dir_cl, &current_dir_cl);
+                    migration.rollback_published();
+                    return Err(format!("打开新邮件存储目录失败，已回滚原目录: {err}"));
+                }
+            };
+            Ok::<_, String>((copied_files, copied_bytes, reopened))
+        } else {
+            let reuse_guards = crate::cache::StorageCoordinator::global()
+                .acquire_exclusive_maintenance_pair(&current_dir_cl, &new_dir_cl)?;
+            config::save_storage_config_in(&data_dir_cl, &new_storage_cfg)?;
+            crate::cache::StorageCoordinator::global()
+                .register_active_mail_dir(&data_dir_cl, &new_dir_cl);
+            drop(reuse_guards);
+            let reopened = match CacheStore::open_split(&data_dir_cl, &new_dir_cl) {
+                Ok(store) => store,
+                Err(err) => {
+                    let _ = config::save_storage_config_in(&data_dir_cl, &prev_storage_cfg);
+                    crate::cache::StorageCoordinator::global()
+                        .register_active_mail_dir(&data_dir_cl, &current_dir_cl);
+                    return Err(format!("打开新邮件存储目录失败，已回滚原目录: {err}"));
+                }
+            };
+            Ok::<_, String>((0, 0, reopened))
+        }
+    })
+    .await
+    .map_err(|e| format!("邮件目录切换线程异常: {e}"))
+    .and_then(|res| res);
+
+    let (copied_files, copied_bytes, reopened) = match switch_result {
+        Ok(result) => result,
+        Err(err) => {
+            let dir_cl = data_dir.clone();
+            let restored =
+                tokio::task::spawn_blocking(move || CacheStore::open_for_data_dir(&dir_cl).ok())
+                    .await
+                    .ok()
+                    .flatten();
+            ctx.main_cache.install_reopened(restored).await;
+            ctx.background.allow_reopen_cache().await;
+            if let Ok(accounts) = load_accounts_async(data_dir).await {
+                for acc in &accounts {
+                    refresh_account_watcher(
+                        watchers,
+                        data_dir,
+                        &ctx.tokens,
+                        acc,
+                        &ctx.internal_tx,
+                        shutdown_rx,
+                    )
+                    .await;
+                }
+            }
+            let _ = evt_tx.send(WorkerEvent::MailDataDirChanged {
+                ok: false,
+                mail_data_dir: current_dir,
+                message: err,
+            });
+            return;
+        }
+    };
+
+    ctx.main_cache.install_reopened(Some(reopened)).await;
+    ctx.background.allow_reopen_cache().await;
+    *ctx.background.backfill.lock().await = BackfillIndexState::default();
+    ctx.background.clear_sync_coord();
+    ctx.account_slots.clear();
+    ctx.outbox_slots.clear();
+
+    let mut imported_count = 0usize;
+    let mut imported_ids = HashSet::new();
+    if !import_accounts.is_empty() && added_accounts > 0 {
+        let prev_ids: HashSet<u32> = existing_accounts.iter().map(|a| a.id).collect();
+        let dir_cl = data_dir.clone();
+        let merged_cl = merged_accounts.clone();
+        let save_res = tokio::task::spawn_blocking(move || {
+            config::save_accounts_in(&dir_cl, &merged_cl)?;
+            config::register_known_data_dir(&dir_cl);
+            Ok::<_, String>(())
+        })
+        .await
+        .map_err(|e| format!("保存导入账号任务异常: {e}"))
+        .and_then(|r| r);
+        if let Err(err) = save_res {
+            let _ = evt_tx.send(WorkerEvent::Error {
+                account_id: None,
+                message: format!("保存导入的关联账号配置失败: {err}"),
+            });
+        } else {
+            imported_count = added_accounts;
+            for acc in &merged_accounts {
+                if !prev_ids.contains(&acc.id) {
+                    imported_ids.insert(acc.id);
+                }
+            }
+        }
+    }
+
+    // 先发送切换成功事件以清空前端旧目录视图，再推送新目录回填事件。
+    let mut msg = match mode {
+        crate::cache::MailDirSwitchMode::ReuseExisting => {
+            format!("已切换并挂载邮件存储目录：{}", new_dir.display())
+        }
+        crate::cache::MailDirSwitchMode::MigrateCurrent => {
+            if copied_files > 0 {
+                format!(
+                    "已将邮件数据迁移至：{}（复制 {} 个文件，共 {}）",
+                    new_dir.display(),
+                    copied_files,
+                    config::format_bytes(copied_bytes)
+                )
+            } else {
+                format!("已将邮件存储目录切换至：{}", new_dir.display())
+            }
+        }
+    };
+    if imported_count > 0 {
+        msg.push_str(&format!(
+            "（已同时导入 {imported_count} 个账号配置，并自动复用本机已保存的邮箱凭据）"
+        ));
+    }
+    let _ = evt_tx.send(WorkerEvent::MailDataDirChanged {
+        ok: true,
+        mail_data_dir: new_dir,
+        message: msg,
+    });
+
+    let accounts = load_accounts_async(data_dir).await.unwrap_or_default();
+    if imported_count > 0 && !accounts.is_empty() {
+        let _ = evt_tx.send(WorkerEvent::AccountsUpdated {
+            accounts: accounts.clone(),
+        });
+    }
+    for acc in &accounts {
+        refresh_account_watcher(
+            watchers,
+            data_dir,
+            &ctx.tokens,
+            acc,
+            &ctx.internal_tx,
+            shutdown_rx,
+        )
+        .await;
+    }
+
+    let page_size = pref_page_size_async(data_dir).await;
+    let allowed = unified_account_ids_async(data_dir).await;
+    let accounts_for_db = accounts.clone();
+    let imported_ids_cl = imported_ids.clone();
+    let evt_cl = evt_tx.clone();
+    let needs_sync = ctx
+        .main_cache
+        .run(move |cache| {
+            let mut needs_sync = false;
+            if !accounts_for_db.is_empty() {
+                let _ = cache.sync_account_registry(&accounts_for_db);
+                cache.set_own_emails(accounts_for_db.iter().map(|a| a.email.clone()).collect());
+                for acc in &accounts_for_db {
+                    match cache.list_folders(acc.id) {
+                        Ok(folders) => {
+                            if acc.enabled
+                                && !imported_ids_cl.contains(&acc.id)
+                                && folders.is_empty()
+                            {
+                                needs_sync = true;
+                            }
+                            let _ = evt_cl.send(WorkerEvent::FoldersLoaded {
+                                account_id: acc.id,
+                                folders,
+                            });
+                        }
+                        Err(err) => {
+                            if acc.enabled && !imported_ids_cl.contains(&acc.id) {
+                                needs_sync = true;
+                            }
+                            let _ = evt_cl.send(WorkerEvent::Error {
+                                account_id: Some(acc.id),
+                                message: err,
+                            });
+                        }
+                    }
+                    if let Ok(items) = cache.list_outbox(acc.id) {
+                        let _ = evt_cl.send(WorkerEvent::OutboxUpdated {
+                            account_id: acc.id,
+                            items,
+                        });
+                    }
+                }
+            }
+            if let Ok(drafts) = cache.list_drafts() {
+                let _ = evt_cl.send(WorkerEvent::DraftsUpdated { drafts });
+            }
+            if let Ok(tags) = cache.list_tags() {
+                let _ = evt_cl.send(WorkerEvent::TagsLoaded { tags });
+            }
+            match cache.list_unified_inbox_for_accounts(
+                &allowed,
+                "",
+                QuickFilterSet::default(),
+                MessageSort::DateNewest,
+                0,
+                page_size,
+            ) {
+                Ok(page) => {
+                    let _ = evt_cl.send(WorkerEvent::MessagesPageLoaded {
+                        request_id: 0,
+                        page,
+                    });
+                }
+                Err(err) => {
+                    let _ = evt_cl.send(WorkerEvent::Error {
+                        account_id: None,
+                        message: err,
+                    });
+                }
+            }
+            Ok(needs_sync)
+        })
+        .await
+        .unwrap_or(false);
+
+    drop(_bg_permit);
+    if needs_sync {
+        let _ = evt_tx.send(WorkerEvent::Status {
+            account_id: None,
+            text: "已切换存储目录，正在从服务器同步邮件...".to_string(),
+        });
+        let _ = ctx.internal_tx.try_send(InternalCmd::TriggerSyncAll {
+            user_initiated: true,
+        });
+    }
+}
+
+/// Microsoft OAuth 返回身份的归属判定结果（任务二：先用邮箱核对账号身份再换绑）。
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum OAuthAccountMatch {
+    /// 返回邮箱与账号身份一致：绑定到该账号 ID，更新令牌与配置。
+    Bind(u32),
+    /// 返回邮箱与正在编辑的原账号不一致：保留原账号、凭据与缓存完全不动。
+    Rejected,
+}
+
+/// 判定 OAuth 授权返回的邮箱应绑定到哪个账号：
+/// - 重新授权（`editing_account_id` 有值）：仅当返回邮箱与原账号一致（忽略大小写）
+///   时更新原账号，否则拒绝换绑（无论该邮箱是否命中其他已有账号）。
+/// - 添加账号流程（`editing_account_id` 为空）：返回邮箱命中已有账号时视为重复
+///   添加并报错（不静默覆盖已有账号），否则分配新账号 ID。
+pub(super) fn resolve_oauth_account_match(
+    editing_account_id: Option<u32>,
+    existing: &[AccountConfig],
+    returned_email: &str,
+) -> Result<OAuthAccountMatch, String> {
+    match editing_account_id {
+        Some(edit_id) => {
+            let same_as_editing = existing
+                .iter()
+                .find(|a| a.id == edit_id)
+                .is_some_and(|a| a.email.eq_ignore_ascii_case(returned_email));
+            if same_as_editing {
+                Ok(OAuthAccountMatch::Bind(edit_id))
+            } else {
+                Ok(OAuthAccountMatch::Rejected)
+            }
+        }
+        None => {
+            if existing
+                .iter()
+                .any(|a| a.email.eq_ignore_ascii_case(returned_email))
+            {
+                return Err(format!("Account {returned_email} already exists"));
+            }
+            Ok(OAuthAccountMatch::Bind(config::next_account_id(existing)))
+        }
+    }
+}
+
+pub(super) fn needs_target_credential_check(
+    account: &AccountConfig,
+    existing: &[AccountConfig],
+) -> bool {
+    existing
+        .iter()
+        .find(|old| old.id == account.id)
+        .is_none_or(|old| {
+            secrets::normalize_credential_email(&old.email)
+                != secrets::normalize_credential_email(&account.email)
+        })
+}
+
+fn check_new_account_credential_conflict(
+    account: &AccountConfig,
+    is_new: bool,
+) -> Result<(), String> {
+    if is_new && secrets::has_conflicting_bound_credentials(account)? {
+        return Err(
+            "该邮箱在本机存在已绑定其他服务器或客户端的凭据，请先清理冲突凭据后再添加".to_string(),
+        );
+    }
+    Ok(())
+}
+
+pub(super) async fn handle_verify_account(
+    ctx: &WorkerContext,
+    config: AccountConfig,
+    imap_password: String,
+    smtp_password: Option<String>,
+) {
+    let dir = ctx.data_dir.clone();
+    let cfg_cl = config.clone();
+    let prep = tokio::task::spawn_blocking(move || {
+        if let Err(message) = config::validate_shared_credential_endpoint(&dir, &cfg_cl) {
+            return Ok(Err((true, message)));
+        }
+        if cfg_cl.auth_backend != AuthBackend::Password {
+            return Ok(Err((
+                false,
+                "当前账号使用 OAuth2 浏览器授权，无需测试 IMAP/SMTP 密码".to_string(),
+            )));
+        }
+        let stored = if imap_password.is_empty()
+            || (cfg_cl.smtp_separate_credentials
+                && smtp_password.as_deref().is_none_or(str::is_empty))
+        {
+            load_account_config(&dir, cfg_cl.id)
+                .ok()
+                .filter(|old| config::same_credential_endpoint(old, &cfg_cl))
+                .and_then(|_| secrets::load_account_secrets_for_config_in(&dir, &cfg_cl).ok())
+        } else {
+            None
+        };
+        let effective_imap = if imap_password.is_empty() {
+            stored
+                .as_ref()
+                .map(|s| s.imap_password.clone())
+                .unwrap_or_default()
+        } else {
+            imap_password
+        };
+        if effective_imap.is_empty() {
+            return Ok(Err((true, "请输入密码或客户端授权码".to_string())));
+        }
+        let effective_smtp = if cfg_cl.smtp_separate_credentials {
+            let raw = smtp_password
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    stored
+                        .as_ref()
+                        .and_then(|s| s.smtp_password.clone())
+                        .filter(|s| !s.is_empty())
+                });
+            let Some(pwd) = raw else {
+                return Ok(Err((
+                    true,
+                    "启用独立 SMTP 凭据时请输入 SMTP 密码或授权码".to_string(),
+                )));
+            };
+            pwd
+        } else {
+            effective_imap.clone()
+        };
+        Ok::<_, String>(Ok((effective_imap, effective_smtp)))
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("账号校验准备任务异常: {e}")));
+
+    let (effective_imap, effective_smtp) = match prep {
+        Ok(Ok(pair)) => pair,
+        Ok(Err((is_err, message))) => {
+            let _ = ctx.evt_tx.send(WorkerEvent::AccountVerified {
+                ok: !is_err,
+                message,
+            });
+            return;
+        }
+        Err(message) => {
+            let _ = ctx
+                .evt_tx
+                .send(WorkerEvent::AccountVerified { ok: false, message });
+            return;
+        }
+    };
+
+    let (imap_res, smtp_res) = tokio::join!(
+        imap_client::verify_login(&config, &effective_imap),
+        smtp_client::verify_login(&config, &effective_smtp),
+    );
+    match (imap_res, smtp_res) {
+        (Ok(()), Ok(())) => {
+            let _ = ctx.evt_tx.send(WorkerEvent::AccountVerified {
+                ok: true,
+                message: "IMAP 与 SMTP 验证均通过".to_string(),
+            });
+        }
+        (Err(e), _) | (_, Err(e)) => {
+            let _ = ctx.evt_tx.send(WorkerEvent::AccountVerified {
+                ok: false,
+                message: e,
+            });
+        }
+    }
+}
+
+pub(super) async fn handle_save_and_sync_account(
+    ctx: &WorkerContext,
+    config: AccountConfig,
+    imap_password: String,
+    smtp_password: Option<String>,
+) {
+    let dir = ctx.data_dir.clone();
+    let cfg_cl = config.clone();
+    let save_res = tokio::task::spawn_blocking(move || {
+        config::validate_shared_credential_endpoint(&dir, &cfg_cl).map_err(|m| (false, m))?;
+        let existing_accounts = config::load_accounts_in(&dir).map_err(|m| (false, m))?;
+        let check_target = needs_target_credential_check(&cfg_cl, &existing_accounts);
+        check_new_account_credential_conflict(&cfg_cl, check_target).map_err(|m| (false, m))?;
+
+        if cfg_cl.auth_backend == AuthBackend::Password {
+            let stored = if imap_password.is_empty()
+                || (cfg_cl.smtp_separate_credentials
+                    && smtp_password.as_deref().is_none_or(str::is_empty))
+            {
+                load_account_config(&dir, cfg_cl.id)
+                    .ok()
+                    .filter(|old| config::same_credential_endpoint(old, &cfg_cl))
+                    .and_then(|_| secrets::load_account_secrets_for_config_in(&dir, &cfg_cl).ok())
+            } else {
+                None
+            };
+            let effective_imap = if imap_password.is_empty() {
+                stored
+                    .as_ref()
+                    .map(|s| s.imap_password.clone())
+                    .unwrap_or_default()
+            } else {
+                imap_password
+            };
+            if effective_imap.is_empty() {
+                return Err((true, "请输入密码或客户端授权码".to_string()));
+            }
+            let effective_smtp = if cfg_cl.smtp_separate_credentials {
+                let raw = smtp_password
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        stored
+                            .as_ref()
+                            .and_then(|s| s.smtp_password.clone())
+                            .filter(|s| !s.is_empty())
+                    });
+                let Some(pwd) = raw else {
+                    return Err((
+                        true,
+                        "启用独立 SMTP 凭据时请输入 SMTP 密码或授权码".to_string(),
+                    ));
+                };
+                Some(pwd)
+            } else {
+                None
+            };
+            secrets::save_bound_account_secrets(
+                &cfg_cl,
+                AccountSecrets {
+                    imap_password: effective_imap,
+                    smtp_password: effective_smtp,
+                },
+            )
+            .map_err(|e| (false, e))?;
+        }
+        config::upsert_account_in(&dir, cfg_cl.clone()).map_err(|e| (false, e))?;
+        config::register_known_data_dir(&dir);
+        let all_accounts = config::load_accounts_in(&dir).ok();
+        Ok::<_, (bool, String)>((cfg_cl, all_accounts))
+    })
+    .await;
+
+    let (saved_cfg, all_accounts) = match save_res {
+        Ok(Ok(tuple)) => tuple,
+        Ok(Err((emit_verified, message))) => {
+            if emit_verified {
+                let _ = ctx.evt_tx.send(WorkerEvent::AccountVerified {
+                    ok: false,
+                    message: message.clone(),
+                });
+            }
+            let _ = ctx.evt_tx.send(WorkerEvent::Error {
+                account_id: Some(config.id),
+                message,
+            });
+            return;
+        }
+        Err(e) => {
+            let _ = ctx.evt_tx.send(WorkerEvent::Error {
+                account_id: Some(config.id),
+                message: format!("保存账号配置任务异常: {e}"),
+            });
+            return;
+        }
+    };
+
+    if let Some(all_accounts) = all_accounts {
+        let _ = ctx
+            .main_cache
+            .run(move |cache| {
+                let _ = cache.sync_account_registry(&all_accounts);
+                cache.set_own_emails(all_accounts.iter().map(|a| a.email.clone()).collect());
+                Ok(())
+            })
+            .await;
+    }
+
+    let account_id = saved_cfg.id;
+    let account_enabled = saved_cfg.enabled;
+    ctx.imap_sessions.evict_account(account_id).await;
+    let _ = ctx
+        .internal_tx
+        .try_send(InternalCmd::RefreshWatcher(Box::new(saved_cfg.clone())));
+    let _ = ctx
+        .evt_tx
+        .send(WorkerEvent::AccountSaved { account: saved_cfg });
+    if account_enabled {
+        sync_account_inner(
+            &ctx.data_dir,
+            &ctx.main_cache,
+            &ctx.tokens,
+            account_id,
+            true,
+            Some(&ctx.background.sync_coord),
+            &ctx.evt_tx,
+        )
+        .await;
+    }
+    let page_size = pref_page_size_async(&ctx.data_dir).await;
+    let allowed = unified_account_ids_async(&ctx.data_dir).await;
+    if let Ok(page) = ctx
+        .main_cache
+        .run(move |cache| {
+            cache.list_unified_inbox_for_accounts(
+                &allowed,
+                "",
+                QuickFilterSet::default(),
+                MessageSort::DateNewest,
+                0,
+                page_size,
+            )
+        })
+        .await
+    {
+        let _ = ctx.evt_tx.send(WorkerEvent::MessagesPageLoaded {
+            request_id: 0,
+            page,
+        });
+    }
+}
+
+pub(super) async fn handle_start_microsoft_oauth(
+    ctx: &WorkerContext,
+    custom_client_id: String,
+    login_hint_email: Option<String>,
+    editing_account_id: Option<u32>,
+) {
+    let evt_tx = &ctx.evt_tx;
+    let _ = evt_tx.send(WorkerEvent::Status {
+        account_id: None,
+        text: "已打开浏览器，请在微软页面完成 Outlook 授权...".to_string(),
+    });
+
+    let sign_in = tokio::task::spawn_blocking(move || {
+        oauth::run_microsoft_oauth_login(&custom_client_id, login_hint_email.as_deref())
+    })
+    .await;
+
+    let result = match sign_in {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => {
+            let _ = evt_tx.send(WorkerEvent::AccountVerified {
+                ok: false,
+                message: e.clone(),
+            });
+            let _ = evt_tx.send(WorkerEvent::Error {
+                account_id: None,
+                message: e,
+            });
+            return;
+        }
+        Err(e) => {
+            let msg = format!("OAuth2 登录任务异常: {e}");
+            let _ = evt_tx.send(WorkerEvent::Error {
+                account_id: None,
+                message: msg,
+            });
+            return;
+        }
+    };
+
+    let existing = load_accounts_async(&ctx.data_dir).await.unwrap_or_default();
+    let account_id = match resolve_oauth_account_match(editing_account_id, &existing, &result.email)
+    {
+        Ok(OAuthAccountMatch::Bind(id)) => id,
+        Ok(OAuthAccountMatch::Rejected) => {
+            let _ = evt_tx.send(WorkerEvent::OAuthRebindRejected {
+                account_id: editing_account_id,
+                returned_email: result.email.clone(),
+            });
+            return;
+        }
+        Err(message) => {
+            let _ = evt_tx.send(WorkerEvent::AccountVerified {
+                ok: false,
+                message: message.clone(),
+            });
+            let _ = evt_tx.send(WorkerEvent::Error {
+                account_id: None,
+                message,
+            });
+            return;
+        }
+    };
+
+    // 编辑已有账号重新授权：只把新令牌写入 Keyring 与内存令牌缓存。
+    if editing_account_id.is_some() {
+        let dir = ctx.data_dir.clone();
+        let existing_cl = existing.clone();
+        let result_email = result.email.clone();
+        let result_client_id = result.client_id.clone();
+        let refresh_token = result.refresh_token.clone();
+        let reauth_res = tokio::task::spawn_blocking(move || {
+            if let Some(account) = existing_cl.iter().find(|a| a.id == account_id) {
+                config::validate_shared_credential_endpoint(&dir, account)?;
+            }
+            config::register_known_data_dir(&dir);
+            let Some(account) = existing_cl.iter().find(|a| a.id == account_id) else {
+                return Err("账号配置不存在，请重新授权".to_string());
+            };
+            if !account
+                .email
+                .trim()
+                .eq_ignore_ascii_case(result_email.trim())
+            {
+                return Err("授权邮箱与账号不匹配".to_string());
+            }
+            let configured_client = if account.oauth_client_id.trim().is_empty() {
+                oauth::DEFAULT_MICROSOFT_CLIENT_ID
+            } else {
+                account.oauth_client_id.trim()
+            };
+            if configured_client != result_client_id {
+                return Err("授权客户端与账号配置不匹配，请保存配置后重新授权".to_string());
+            }
+            secrets::save_bound_oauth_token(account, refresh_token)?;
+            Ok::<_, String>(account.clone())
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("保存 OAuth 重授权凭据任务异常: {e}")));
+
+        let account = match reauth_res {
+            Ok(acc) => acc,
+            Err(message) => {
+                let _ = evt_tx.send(WorkerEvent::Error {
+                    account_id: Some(account_id),
+                    message,
+                });
+                return;
+            }
+        };
+        let expires_at =
+            Instant::now() + Duration::from_secs(result.expires_in_secs.saturating_sub(120));
+        ctx.tokens
+            .insert(&account, result.access_token, expires_at)
+            .await;
+        let _ = evt_tx.send(WorkerEvent::OAuthReauthorized {
+            account_id,
+            email: result.email,
+        });
+        return;
+    }
+
+    let prev = existing.iter().find(|a| a.id == account_id);
+    let account = AccountConfig {
+        id: account_id,
+        auth_backend: AuthBackend::MicrosoftGraphOAuth2,
+        oauth_client_id: result.client_id,
+        display_name: prev
+            .map(|p| p.display_name.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(result.display_name),
+        email: result.email.clone(),
+        label: prev.and_then(|p| p.label.clone()),
+        enabled: prev.map(|p| p.enabled).unwrap_or(true),
+        color: prev.and_then(|p| p.color.clone()),
+        emoji: prev.and_then(|p| p.emoji.clone()),
+        avatar: prev.and_then(|p| p.avatar.clone()),
+        use_brand_avatar: prev.map(|p| p.use_brand_avatar).unwrap_or(true),
+        in_unified: prev.map(|p| p.in_unified).unwrap_or(true),
+        push_override: prev.and_then(|p| p.push_override),
+        imap_host: "outlook.office365.com".to_string(),
+        imap_port: 993,
+        imap_security: config::SecurityMode::Tls,
+        imap_username: result.email.clone(),
+        smtp_host: "smtp.office365.com".to_string(),
+        smtp_port: 587,
+        smtp_security: config::SecurityMode::StartTls,
+        smtp_username: result.email,
+        smtp_separate_credentials: false,
+        signature: prev.map(|p| p.signature.clone()).unwrap_or_default(),
+        quota_used_bytes: prev.and_then(|p| p.quota_used_bytes),
+        quota_total_bytes: prev.and_then(|p| p.quota_total_bytes),
+        aliases: prev.map(|p| p.aliases.clone()).unwrap_or_default(),
+        signatures: prev.map(|p| p.signatures.clone()).unwrap_or_default(),
+        default_new_signature: prev.and_then(|p| p.default_new_signature),
+        default_reply_signature: prev.and_then(|p| p.default_reply_signature),
+        special_folders: prev.map(|p| p.special_folders.clone()).unwrap_or_else(|| {
+            config::SpecialFoldersConfig {
+                server_saves_sent: true,
+                ..Default::default()
+            }
+        }),
+        sync_interval_minutes: prev.and_then(|p| p.sync_interval_minutes),
+        download_window_days: prev.map(|p| p.download_window_days).unwrap_or(0),
+        auto_empty_trash_days: prev.map(|p| p.auto_empty_trash_days).unwrap_or(0),
+        auto_empty_junk_days: prev.map(|p| p.auto_empty_junk_days).unwrap_or(0),
+        hidden_folders: prev.map(|p| p.hidden_folders.clone()).unwrap_or_default(),
+        storage_dir: prev.and_then(|p| p.storage_dir.clone()),
+    };
+    let is_new = prev.is_none();
+
+    let dir = ctx.data_dir.clone();
+    let acc_cl = account.clone();
+    let rt = result.refresh_token;
+    let save_res = tokio::task::spawn_blocking(move || {
+        config::validate_shared_credential_endpoint(&dir, &acc_cl)?;
+        check_new_account_credential_conflict(&acc_cl, is_new)?;
+        secrets::save_bound_oauth_token(&acc_cl, rt)?;
+        config::upsert_account_in(&dir, acc_cl)?;
+        config::register_known_data_dir(&dir);
+        Ok::<_, String>(config::load_accounts_in(&dir).ok())
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("保存 OAuth 账号任务异常: {e}")));
+
+    let all_accounts = match save_res {
+        Ok(list) => list,
+        Err(message) => {
+            let _ = evt_tx.send(WorkerEvent::Error {
+                account_id: Some(account_id),
+                message,
+            });
+            return;
+        }
+    };
+
+    if let Some(all_accounts) = all_accounts {
+        let _ = ctx
+            .main_cache
+            .run(move |cache| {
+                let _ = cache.sync_account_registry(&all_accounts);
+                cache.set_own_emails(all_accounts.iter().map(|a| a.email.clone()).collect());
+                Ok(())
+            })
+            .await;
+    }
+
+    let expires_at =
+        Instant::now() + Duration::from_secs(result.expires_in_secs.saturating_sub(120));
+    ctx.tokens
+        .insert(&account, result.access_token, expires_at)
+        .await;
+
+    let _ = evt_tx.send(WorkerEvent::AccountVerified {
+        ok: true,
+        message: "Outlook OAuth2 授权成功，正在同步邮件...".to_string(),
+    });
+    let account_enabled = account.enabled;
+    let _ = ctx
+        .internal_tx
+        .try_send(InternalCmd::RefreshWatcher(Box::new(account.clone())));
+    let _ = evt_tx.send(WorkerEvent::AccountSaved { account });
+
+    if account_enabled {
+        let slot = ctx.account_slots.for_key(account_id);
+        let _guard = slot.lock().await;
+        sync_account_inner(
+            &ctx.data_dir,
+            &ctx.main_cache,
+            &ctx.tokens,
+            account_id,
+            true,
+            Some(&ctx.background.sync_coord),
+            evt_tx,
+        )
+        .await;
+    }
+    let page_size = pref_page_size_async(&ctx.data_dir).await;
+    let allowed = unified_account_ids_async(&ctx.data_dir).await;
+    if let Ok(page) = ctx
+        .main_cache
+        .run(move |cache| {
+            cache.list_unified_inbox_for_accounts(
+                &allowed,
+                "",
+                QuickFilterSet::default(),
+                MessageSort::DateNewest,
+                0,
+                page_size,
+            )
+        })
+        .await
+    {
+        let _ = evt_tx.send(WorkerEvent::MessagesPageLoaded {
+            request_id: 0,
+            page,
+        });
+    }
+}
+
+pub(super) async fn handle_delete_account(ctx: &WorkerContext, account_id: u32) {
+    let _ = ctx
+        .internal_tx
+        .try_send(InternalCmd::StopWatcher { account_id });
+    ctx.tokens.remove(account_id).await;
+    ctx.imap_sessions.evict_account(account_id).await;
+    let dir = ctx.data_dir.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        let deleted_email = config::load_accounts_in(&dir)
+            .ok()
+            .and_then(|accounts| accounts.into_iter().find(|a| a.id == account_id))
+            .map(|a| a.email)
+            .unwrap_or_default();
+        let usage = config::collect_peer_secret_usage(&dir, account_id, &deleted_email);
+        let _ = secrets::delete_account_secrets_selective(
+            account_id,
+            &deleted_email,
+            !usage.email_in_use_elsewhere,
+            !usage.legacy_id_in_use_by_peer,
+        );
+        let _ = config::delete_account_in(&dir, account_id);
+    })
+    .await;
+
+    ctx.background.cache.close_account(account_id).await;
+    let page_size = pref_page_size_async(&ctx.data_dir).await;
+    let allowed = unified_account_ids_async(&ctx.data_dir).await;
+    let res = ctx
+        .main_cache
+        .run(move |cache| {
+            cache.delete_account_data(account_id)?;
+            let drafts = cache.list_drafts().ok();
+            let tags = cache.list_tags().ok();
+            let page = cache
+                .list_unified_inbox_for_accounts(
+                    &allowed,
+                    "",
+                    QuickFilterSet::default(),
+                    MessageSort::DateNewest,
+                    0,
+                    page_size,
+                )
+                .ok();
+            Ok((drafts, tags, page))
+        })
+        .await;
+    match res {
+        Ok((drafts, tags, page)) => {
+            let _ = ctx.evt_tx.send(WorkerEvent::AccountDeleted { account_id });
+            if let Some(drafts) = drafts {
+                let _ = ctx.evt_tx.send(WorkerEvent::DraftsUpdated { drafts });
+            }
+            if let Some(tags) = tags {
+                let _ = ctx.evt_tx.send(WorkerEvent::TagsLoaded { tags });
+            }
+            if let Some(page) = page {
+                let _ = ctx.evt_tx.send(WorkerEvent::MessagesPageLoaded {
+                    request_id: 0,
+                    page,
+                });
+            }
+        }
+        Err(message) => {
+            let _ = ctx.evt_tx.send(WorkerEvent::Error {
+                account_id: Some(account_id),
+                message,
+            });
+        }
+    }
+}
+
+pub(super) async fn handle_load_all_cached(ctx: &WorkerContext) {
+    let accounts = load_accounts_async(&ctx.data_dir).await.unwrap_or_default();
+    let page_size = pref_page_size_async(&ctx.data_dir).await;
+    let allowed: Vec<u32> = accounts
+        .iter()
+        .filter(|a| is_unified_scope_account(a))
+        .map(|a| a.id)
+        .collect();
+    let evt_tx = ctx.evt_tx.clone();
+    let _ = ctx
+        .main_cache
+        .run(move |cache| {
+            let _ = cache.sync_account_registry(&accounts);
+            cache.set_own_emails(accounts.iter().map(|a| a.email.clone()).collect());
+            for acc in &accounts {
+                if let Ok(folders) = cache.list_folders(acc.id) {
+                    let _ = evt_tx.send(WorkerEvent::FoldersLoaded {
+                        account_id: acc.id,
+                        folders,
+                    });
+                }
+                if let Ok(items) = cache.list_outbox(acc.id) {
+                    let _ = evt_tx.send(WorkerEvent::OutboxUpdated {
+                        account_id: acc.id,
+                        items,
+                    });
+                }
+            }
+            if let Ok(drafts) = cache.list_drafts() {
+                let _ = evt_tx.send(WorkerEvent::DraftsUpdated { drafts });
+            }
+            if let Ok(tags) = cache.list_tags() {
+                let _ = evt_tx.send(WorkerEvent::TagsLoaded { tags });
+            }
+            if let Ok(page) = cache.list_unified_inbox_for_accounts(
+                &allowed,
+                "",
+                QuickFilterSet::default(),
+                MessageSort::DateNewest,
+                0,
+                page_size,
+            ) {
+                let _ = evt_tx.send(WorkerEvent::MessagesPageLoaded {
+                    request_id: 0,
+                    page,
+                });
+            }
+            Ok(())
+        })
+        .await;
+}
+
+pub(super) async fn handle_load_message_body(
+    ctx: &WorkerContext,
+    account_id: u32,
+    message_id: u32,
+) {
+    let newest_first = pref_thread_newest_first_async(&ctx.data_dir).await;
+    let Ok(Some((detail, uid, body_loaded))) = ctx
+        .main_cache
+        .run(move |cache| cache.get_message_detail_ordered(message_id, newest_first))
+        .await
+    else {
+        return;
+    };
+    if body_loaded {
+        let _ = ctx.evt_tx.send(WorkerEvent::MessageBodyLoaded(detail));
+        return;
+    }
+    let Ok(account) = load_account_config_async(&ctx.data_dir, account_id).await else {
+        let _ = ctx.evt_tx.send(WorkerEvent::MessageBodyLoaded(detail));
+        return;
+    };
+
+    let meta_res = ctx
+        .main_cache
+        .run(move |cache| match account.auth_backend {
+            AuthBackend::MicrosoftGraphOAuth2 => Ok((
+                cache.get_message_remote_id(message_id).ok().flatten(),
+                None,
+                None,
+            )),
+            AuthBackend::Password => {
+                let Ok(Some((folder_path, uid_validity))) = cache.folder_meta(detail.folder_id)
+                else {
+                    return Err("未找到文件夹元数据".to_string());
+                };
+                Ok((
+                    None,
+                    Some(folder_path),
+                    (uid_validity != 0).then_some(uid_validity),
+                ))
+            }
+        })
+        .await;
+
+    let (remote_id_opt, folder_path_opt, expected_uid_validity) = match meta_res {
+        Ok((None, None, None)) if account.auth_backend == AuthBackend::MicrosoftGraphOAuth2 => {
+            let _ = ctx.evt_tx.send(WorkerEvent::MessageBodyLoaded(detail));
+            return;
+        }
+        Ok(tuple) => tuple,
+        Err(_) => return,
+    };
+
+    {
+        let Ok(mut set) = ctx.in_flight_bodies.lock() else {
+            return;
+        };
+        if !set.insert(message_id) {
+            return;
+        }
+    }
+    let _guard = InFlightBodyGuard {
+        message_id,
+        set: Arc::clone(&ctx.in_flight_bodies),
+    };
+
+    let _ = ctx.evt_tx.send(WorkerEvent::Status {
+        account_id: Some(account_id),
+        text: format!("[{}] 正在获取邮件正文...", account.email),
+    });
+
+    let trusted_receivers =
+        crate::verify::trusted_receiver_domains(&crate::verify::account_receiver_domains(&account));
+    let pgp_decrypt = load_preferences_async(&ctx.data_dir)
+        .await
+        .map(|prefs| prefs.openpgp_inbound_decrypt)
+        .unwrap_or(true);
+
+    let fetch_res = match account.auth_backend {
+        AuthBackend::MicrosoftGraphOAuth2 => {
+            let remote_id = remote_id_opt.unwrap_or_default();
+            let mut graph_res = match ctx.tokens.ensure_graph_token(&account).await {
+                Ok(token) => tokio::task::spawn_blocking(move || {
+                    graph_client::fetch_message_body(&token, &remote_id, &trusted_receivers)
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("Graph 任务异常: {e}"))),
+                Err(e) => Err(e),
+            };
+            if let Ok(ref mut fetched) = graph_res {
+                crate::pgp::apply_inbound_with_sender_async(
+                    fetched,
+                    None,
+                    Some(&detail.sender),
+                    pgp_decrypt,
+                )
+                .await;
+            }
+            graph_res
+        }
+        AuthBackend::Password => {
+            let folder_path = folder_path_opt.unwrap_or_default();
+            match load_account_secrets_async(&ctx.data_dir, &account).await {
+                Ok(sec) => {
+                    imap_client::fetch_message_body(
+                        &account,
+                        &sec.imap_password,
+                        &folder_path,
+                        uid,
+                        pgp_decrypt,
+                        expected_uid_validity,
+                    )
+                    .await
+                }
+                Err(e) => Err(e),
+            }
+        }
+    };
+
+    match fetch_res {
+        Ok(fetched) => {
+            let db_res = ctx
+                .main_cache
+                .run(move |c| {
+                    c.store_message_body_with_html(
+                        message_id,
+                        &fetched.body_text,
+                        fetched.body_html.as_deref(),
+                        &fetched.attachments,
+                        fetched.unsubscribe_url.as_deref(),
+                        fetched.unsubscribe_one_click,
+                        fetched.auth_results.as_deref(),
+                        fetched.receipt.as_ref(),
+                        fetched.sender_check.as_ref(),
+                    )?;
+                    if let Some(status) = fetched.pgp_status.as_ref() {
+                        c.store_message_pgp_status(message_id, status)?;
+                    }
+                    c.get_message_detail_ordered(message_id, newest_first)
+                })
+                .await;
+
+            match db_res {
+                Ok(Some((updated, _, _))) => {
+                    let _ = ctx.evt_tx.send(WorkerEvent::MessageBodyLoaded(updated));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = ctx.evt_tx.send(WorkerEvent::MessageBodyLoadFailed {
+                        account_id,
+                        message_id,
+                        message: e,
+                    });
+                }
+            }
+        }
+        Err(e) => {
+            let _ = ctx.evt_tx.send(WorkerEvent::MessageBodyLoadFailed {
+                account_id,
+                message_id,
+                message: format!("[{}] {e}", account.email),
+            });
+        }
+    }
+}
+
+pub(super) async fn handle_fetch_raw_message(
+    ctx: &WorkerContext,
+    account_id: u32,
+    message_id: u32,
+    uid: u32,
+    folder_path: String,
+) {
+    let Ok(account) = load_account_config_async(&ctx.data_dir, account_id).await else {
+        let _ = ctx.evt_tx.send(WorkerEvent::EmlExportFailed {
+            account_id,
+            message_id,
+            message: format!("账号 #{account_id} 未找到配置"),
+        });
+        return;
+    };
+    let _ = ctx.evt_tx.send(WorkerEvent::Status {
+        account_id: Some(account_id),
+        text: format!("[{}] 正在获取邮件原文...", account.email),
+    });
+    let res = match account.auth_backend {
+        AuthBackend::MicrosoftGraphOAuth2 => {
+            match ctx
+                .main_cache
+                .run(move |cache| cache.get_message_remote_id(message_id))
+                .await
+            {
+                Ok(Some(remote_id)) => match ensure_graph_token(&ctx.tokens, &account).await {
+                    Ok(token) => tokio::task::spawn_blocking(move || {
+                        graph_client::fetch_raw_message(&token, &remote_id)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("Graph 任务异常: {e}"))),
+                    Err(e) => Err(e),
+                },
+                Ok(None) => Err("本地缓存中缺少该邮件的远端 ID，无法导出原文".to_string()),
+                Err(e) => Err(e),
+            }
+        }
+        AuthBackend::Password => {
+            let fp_cl = folder_path.clone();
+            let expected_uid_validity = ctx
+                .main_cache
+                .run(move |cache| Ok(cached_folder_uid_validity(cache, account_id, &fp_cl)))
+                .await
+                .ok()
+                .flatten();
+            match load_account_secrets_async(&ctx.data_dir, &account).await {
+                Ok(sec) => {
+                    imap_client::fetch_raw_message(
+                        &account,
+                        &sec.imap_password,
+                        &folder_path,
+                        uid,
+                        expected_uid_validity,
+                    )
+                    .await
+                }
+                Err(e) => Err(e),
+            }
+        }
+    };
+    match res {
+        Ok(bytes) => {
+            let _ = ctx
+                .evt_tx
+                .send(WorkerEvent::RawMessageFetched { message_id, bytes });
+        }
+        Err(e) => {
+            let _ = ctx.evt_tx.send(WorkerEvent::EmlExportFailed {
+                account_id,
+                message_id,
+                message: format!("[{}] {e}", account.email),
+            });
+        }
+    }
+}
+
+pub(super) async fn handle_mark_folder_all_read(
+    ctx: &WorkerContext,
+    account_id: u32,
+    folder_id: u32,
+    folder_path: String,
+) {
+    let Ok(account) = load_account_config_async(&ctx.data_dir, account_id).await else {
+        let _ = ctx.evt_tx.send(WorkerEvent::Error {
+            account_id: Some(account_id),
+            message: format!("账号 #{account_id} 未找到配置"),
+        });
+        return;
+    };
+    let is_graph = account.auth_backend == AuthBackend::MicrosoftGraphOAuth2;
+    let local_res = ctx
+        .main_cache
+        .run(move |cache| {
+            let graph_unread = if is_graph {
+                Some(cache.folder_unread_remote_ids(folder_id)?)
+            } else {
+                None
+            };
+            let _ = cache.set_folder_all_seen(folder_id);
+            let folders = cache.list_folders(account_id).ok();
+            Ok((graph_unread, folders))
+        })
+        .await;
+    let (graph_unread, folders) = match local_res {
+        Ok(pair) => pair,
+        Err(e) => {
+            let _ = ctx.evt_tx.send(WorkerEvent::Error {
+                account_id: Some(account_id),
+                message: e,
+            });
+            return;
+        }
+    };
+    if let Some(folders) = folders {
+        let _ = ctx.evt_tx.send(WorkerEvent::FoldersLoaded {
+            account_id,
+            folders,
+        });
+    }
+    let res = match account.auth_backend {
+        AuthBackend::MicrosoftGraphOAuth2 => {
+            let unread = graph_unread.unwrap_or_default();
+            match ensure_graph_token(&ctx.tokens, &account).await {
+                Ok(token) => {
+                    let mut last = Ok(());
+                    for (_, remote_id) in unread {
+                        let token = token.clone();
+                        last = tokio::task::spawn_blocking(move || {
+                            graph_client::set_seen(&token, &remote_id, true)
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("Graph 任务异常: {e}")));
+                        if last.is_err() {
+                            break;
+                        }
+                    }
+                    last
+                }
+                Err(e) => Err(e),
+            }
+        }
+        AuthBackend::Password => match load_account_secrets_async(&ctx.data_dir, &account).await {
+            Ok(sec) => {
+                imap_client::mark_folder_all_read(&account, &sec.imap_password, &folder_path).await
+            }
+            Err(e) => Err(e),
+        },
+    };
+    match res {
+        Ok(()) => {
+            let _ = ctx.evt_tx.send(WorkerEvent::Status {
+                account_id: Some(account_id),
+                text: format!("[{}] 已将文件夹全部标为已读", account.email),
+            });
+        }
+        Err(e) => {
+            let _ = ctx.evt_tx.send(WorkerEvent::Error {
+                account_id: Some(account_id),
+                message: format!("[{}] {e}", account.email),
+            });
+        }
+    }
+}
+
+pub(super) async fn handle_empty_folder(
+    ctx: &WorkerContext,
+    account_id: u32,
+    folder_id: u32,
+    folder_path: String,
+) {
+    let Ok(account) = load_account_config_async(&ctx.data_dir, account_id).await else {
+        let _ = ctx.evt_tx.send(WorkerEvent::Error {
+            account_id: Some(account_id),
+            message: format!("账号 #{account_id} 未找到配置"),
+        });
+        return;
+    };
+    if account.auth_backend == AuthBackend::MicrosoftGraphOAuth2 {
+        let _ = ctx.evt_tx.send(WorkerEvent::Error {
+            account_id: Some(account_id),
+            message: format!(
+                "[{}] Graph (Outlook) 账号暂不支持清空文件夹，请在网页端操作",
+                account.email
+            ),
+        });
+        return;
+    }
+    let res = match load_account_secrets_async(&ctx.data_dir, &account).await {
+        Ok(sec) => imap_client::empty_folder(&account, &sec.imap_password, &folder_path).await,
+        Err(e) => Err(e),
+    };
+    match res {
+        Ok(()) => {
+            if let Ok(Some(folders)) = ctx
+                .main_cache
+                .run(move |cache| {
+                    let _ = cache.clear_folder(folder_id);
+                    Ok(cache.list_folders(account_id).ok())
+                })
+                .await
+            {
+                let _ = ctx.evt_tx.send(WorkerEvent::FoldersLoaded {
+                    account_id,
+                    folders,
+                });
+            }
+            let _ = ctx.evt_tx.send(WorkerEvent::Status {
+                account_id: Some(account_id),
+                text: format!("[{}] 文件夹已清空", account.email),
+            });
+        }
+        Err(e) => {
+            let _ = ctx.evt_tx.send(WorkerEvent::Error {
+                account_id: Some(account_id),
+                message: format!("[{}] {e}", account.email),
+            });
+        }
+    }
+}
+
+pub(super) async fn handle_fetch_attachment_bytes(ctx: &WorkerContext, attachment_id: u32) {
+    match ctx
+        .main_cache
+        .run(move |cache| cache.get_attachment_record(attachment_id))
+        .await
+    {
+        Ok(Some(AttachmentRecord::Local {
+            filename,
+            mime_type,
+            bytes,
+            ..
+        })) => {
+            let _ = ctx.evt_tx.send(WorkerEvent::AttachmentBytesFetched {
+                attachment_id,
+                filename,
+                mime_type,
+                bytes,
+            });
+        }
+        Ok(Some(pending @ AttachmentRecord::PendingRemote { .. })) => {
+            match download_and_cache_pending_attachment(
+                &ctx.data_dir,
+                &ctx.tokens,
+                &ctx.main_cache,
+                attachment_id,
+                pending,
+                &ctx.evt_tx,
+            )
+            .await
+            {
+                Ok((filename, mime_type, bytes)) => {
+                    let _ = ctx.evt_tx.send(WorkerEvent::AttachmentBytesFetched {
+                        attachment_id,
+                        filename,
+                        mime_type,
+                        bytes,
+                    });
+                }
+                Err(e) => {
+                    let _ = ctx.evt_tx.send(WorkerEvent::Error {
+                        account_id: None,
+                        message: e,
+                    });
+                }
+            }
+        }
+        Ok(None) => {
+            let _ = ctx.evt_tx.send(WorkerEvent::Error {
+                account_id: None,
+                message: "本地缓存中未找到该附件".to_string(),
+            });
+        }
+        Err(e) => {
+            let _ = ctx.evt_tx.send(WorkerEvent::Error {
+                account_id: None,
+                message: e,
+            });
+        }
+    }
+}
+
+pub(super) async fn handle_undo_message_move(
+    ctx: &WorkerContext,
+    account_id: u32,
+    rfc_message_id: String,
+    current_folder_path: String,
+    original_folder_path: String,
+) {
+    let Ok(account) = load_account_config_async(&ctx.data_dir, account_id).await else {
+        let _ = ctx.evt_tx.send(WorkerEvent::Error {
+            account_id: Some(account_id),
+            message: format!("账号 #{account_id} 未找到配置"),
+        });
+        return;
+    };
+    let _ = ctx.evt_tx.send(WorkerEvent::Status {
+        account_id: Some(account_id),
+        text: format!("[{}] 正在撤销移动，移回原文件夹...", account.email),
+    });
+    let res = match account.auth_backend {
+        AuthBackend::MicrosoftGraphOAuth2 => {
+            let cur = current_folder_path.clone();
+            let rfc = rfc_message_id.clone();
+            let orig = original_folder_path.clone();
+            match ensure_graph_token(&ctx.tokens, &account).await {
+                Ok(token) => tokio::task::spawn_blocking(move || {
+                    graph_client::undo_move_by_message_id(&token, &cur, &rfc, &orig)
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("Graph 任务异常: {e}"))),
+                Err(e) => Err(e),
+            }
+        }
+        AuthBackend::Password => match load_account_secrets_async(&ctx.data_dir, &account).await {
+            Ok(sec) => {
+                imap_client::undo_move_by_message_id(
+                    &account,
+                    &sec.imap_password,
+                    &current_folder_path,
+                    &rfc_message_id,
+                    &original_folder_path,
+                )
+                .await
+            }
+            Err(e) => Err(e),
+        },
+    };
+    match res {
+        Ok(()) => {
+            if let Ok(folders) = ctx
+                .main_cache
+                .run(move |cache| cache.list_folders(account_id))
+                .await
+            {
+                let _ = ctx.evt_tx.send(WorkerEvent::FoldersLoaded {
+                    account_id,
+                    folders: folders.clone(),
+                });
+                if let Some(folder) = folders.iter().find(|f| f.path == original_folder_path) {
+                    let page_size = pref_page_size_async(&ctx.data_dir).await;
+                    if sync_folder_inner(
+                        &ctx.data_dir,
+                        &ctx.main_cache,
+                        &ctx.tokens,
+                        &account,
+                        folder.id,
+                        &folder.path.clone(),
+                        page_size,
+                        false,
+                        &ctx.evt_tx,
+                    )
+                    .await
+                    .is_ok()
+                    {
+                        ctx.background.record_folder_synced(folder.id);
+                    }
+                }
+                if let Some(cur_folder_id) =
+                    resolve_move_dest_folder_id(&folders, &account, &current_folder_path, None)
+                {
+                    ctx.background.mark_folder_dirty(cur_folder_id);
+                }
+            }
+            let _ = ctx.evt_tx.send(WorkerEvent::Status {
+                account_id: Some(account_id),
+                text: format!("[{}] 已撤销：邮件已移回原文件夹", account.email),
+            });
+        }
+        Err(e) => {
+            let _ = ctx.evt_tx.send(WorkerEvent::Error {
+                account_id: Some(account_id),
+                message: format!("[{}] {e}", account.email),
+            });
+        }
+    }
+}
+
+pub(super) async fn handle_export_forward_attachments(ctx: &WorkerContext, message_id: u32) {
+    let dir = ctx.data_dir.clone();
+    let dest_dir_res = tokio::task::spawn_blocking(move || {
+        let root = dir.join("forward-attachments");
+        if std::fs::create_dir_all(&root).is_err() || !is_plain_directory(&root) {
+            return Err("无法创建安全的转发附件目录".to_string());
+        }
+        let dest_dir = root.join(format!(
+            "{}-{}-{}",
+            std::process::id(),
+            message_id,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        if std::fs::create_dir(&dest_dir).is_err() || !is_plain_directory(&dest_dir) {
+            return Err("无法创建安全的转发附件副本目录".to_string());
+        }
+        Ok(dest_dir)
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("创建转发目录任务异常: {e}")));
+
+    let dest_dir = match dest_dir_res {
+        Ok(d) => d,
+        Err(message) => {
+            let _ = ctx.evt_tx.send(WorkerEvent::Error {
+                account_id: None,
+                message,
+            });
+            return;
+        }
+    };
+
+    let dest_cl = dest_dir.clone();
+    let query_res = ctx
+        .main_cache
+        .run(move |cache| {
+            let att_ids = cache
+                .list_message_attachment_ids(message_id)
+                .map_err(|e| format!("查询转发附件失败: {e}"))?;
+            let mut pending: Vec<(u32, AttachmentRecord)> = Vec::new();
+            for att_id in att_ids {
+                if let Ok(Some(rec @ AttachmentRecord::PendingRemote { .. })) =
+                    cache.get_attachment_record(att_id)
+                {
+                    pending.push((att_id, rec));
+                }
+            }
+            if pending.is_empty() {
+                let paths = cache
+                    .export_message_attachments(message_id, &dest_cl)
+                    .map_err(|e| format!("导出转发附件失败: {e}"))?;
+                Ok(Ok(paths))
+            } else {
+                Ok(Err(pending))
+            }
+        })
+        .await;
+
+    match query_res {
+        Ok(Ok(paths)) => {
+            let paths = paths
+                .into_iter()
+                .map(|p| p.to_string_lossy().to_string())
+                .collect();
+            let _ = ctx
+                .evt_tx
+                .send(WorkerEvent::ForwardAttachmentsExported { message_id, paths });
+        }
+        Ok(Err(pending)) => {
+            for (att_id, rec) in pending {
+                if let Err(e) = download_and_cache_pending_attachment(
+                    &ctx.data_dir,
+                    &ctx.tokens,
+                    &ctx.main_cache,
+                    att_id,
+                    rec,
+                    &ctx.evt_tx,
+                )
+                .await
+                {
+                    let _ = ctx.evt_tx.send(WorkerEvent::Error {
+                        account_id: None,
+                        message: format!("下载转发附件失败: {e}"),
+                    });
+                    return;
+                }
+            }
+            let exported = ctx
+                .main_cache
+                .run(move |c| c.export_message_attachments(message_id, &dest_dir))
+                .await;
+            match exported {
+                Ok(paths) => {
+                    let paths = paths
+                        .into_iter()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .collect();
+                    let _ = ctx
+                        .evt_tx
+                        .send(WorkerEvent::ForwardAttachmentsExported { message_id, paths });
+                }
+                Err(e) => {
+                    let _ = ctx.evt_tx.send(WorkerEvent::Error {
+                        account_id: None,
+                        message: format!("导出转发附件失败: {e}"),
+                    });
+                }
+            }
+        }
+        Err(e) => {
+            let _ = ctx.evt_tx.send(WorkerEvent::Error {
+                account_id: None,
+                message: e,
+            });
+        }
+    }
+}
+
+pub(super) async fn handle_save_attachment(
+    ctx: &WorkerContext,
+    attachment_id: u32,
+    dest_path: PathBuf,
+) {
+    match ctx
+        .main_cache
+        .run(move |cache| cache.get_attachment_record(attachment_id))
+        .await
+    {
+        Ok(Some(AttachmentRecord::Local { bytes, .. })) => {
+            let dest_cl = dest_path.clone();
+            let write_res =
+                tokio::task::spawn_blocking(move || write_exported_attachment(&dest_cl, &bytes))
+                    .await
+                    .unwrap_or_else(|e| Err(std::io::Error::other(format!("写文件任务异常: {e}"))));
+            match write_res {
+                Ok(()) => {
+                    let _ = ctx
+                        .evt_tx
+                        .send(WorkerEvent::AttachmentSaved { path: dest_path });
+                }
+                Err(e) => {
+                    let _ = ctx.evt_tx.send(WorkerEvent::Error {
+                        account_id: None,
+                        message: format!("保存附件失败: {e}"),
+                    });
+                }
+            }
+        }
+        Ok(Some(pending @ AttachmentRecord::PendingRemote { .. })) => {
+            match download_and_cache_pending_attachment(
+                &ctx.data_dir,
+                &ctx.tokens,
+                &ctx.main_cache,
+                attachment_id,
+                pending,
+                &ctx.evt_tx,
+            )
+            .await
+            {
+                Ok((_name, _mime, bytes)) => {
+                    let dest_cl = dest_path.clone();
+                    let write_res = tokio::task::spawn_blocking(move || {
+                        write_exported_attachment(&dest_cl, &bytes)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(std::io::Error::other(format!("写文件任务异常: {e}"))));
+                    match write_res {
+                        Ok(()) => {
+                            let _ = ctx
+                                .evt_tx
+                                .send(WorkerEvent::AttachmentSaved { path: dest_path });
+                        }
+                        Err(e) => {
+                            let _ = ctx.evt_tx.send(WorkerEvent::Error {
+                                account_id: None,
+                                message: format!("保存附件失败: {e}"),
+                            });
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = ctx.evt_tx.send(WorkerEvent::Error {
+                        account_id: None,
+                        message: e,
+                    });
+                }
+            }
+        }
+        Ok(None) => {
+            let _ = ctx.evt_tx.send(WorkerEvent::Error {
+                account_id: None,
+                message: "本地缓存中未找到该附件".to_string(),
+            });
+        }
+        Err(e) => {
+            let _ = ctx.evt_tx.send(WorkerEvent::Error {
+                account_id: None,
+                message: e,
+            });
+        }
+    }
+}
+
+pub(super) async fn handle_save_all_attachments(
+    ctx: &WorkerContext,
+    attachment_ids: Vec<u32>,
+    dest_dir: PathBuf,
+) {
+    let dir_cl = dest_dir.clone();
+    if let Err(e) = tokio::task::spawn_blocking(move || std::fs::create_dir_all(&dir_cl))
+        .await
+        .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())))
+    {
+        let _ = ctx.evt_tx.send(WorkerEvent::Error {
+            account_id: None,
+            message: format!("创建附件导出目录失败: {e}"),
+        });
+        return;
+    }
+
+    let evt_cl = ctx.evt_tx.clone();
+    let Ok(records) = ctx
+        .main_cache
+        .run(move |cache| {
+            let mut records = Vec::with_capacity(attachment_ids.len());
+            for att_id in attachment_ids {
+                match cache.get_attachment_record(att_id) {
+                    Ok(Some(rec)) => records.push((att_id, rec)),
+                    Ok(None) => {}
+                    Err(e) => {
+                        let _ = evt_cl.send(WorkerEvent::Error {
+                            account_id: None,
+                            message: e,
+                        });
+                    }
+                }
+            }
+            Ok(records)
+        })
+        .await
+    else {
+        return;
+    };
+
+    let mut saved_count = 0usize;
+    for (att_id, rec) in records {
+        let resolved = match rec {
+            AttachmentRecord::Local {
+                filename, bytes, ..
+            } => Ok((filename, bytes)),
+            pending @ AttachmentRecord::PendingRemote { .. } => {
+                download_and_cache_pending_attachment(
+                    &ctx.data_dir,
+                    &ctx.tokens,
+                    &ctx.main_cache,
+                    att_id,
+                    pending,
+                    &ctx.evt_tx,
+                )
+                .await
+                .map(|(name, _mime, bytes)| (name, bytes))
+            }
+        };
+        match resolved {
+            Ok((name, bytes)) => {
+                let dir_cl = dest_dir.clone();
+                let name_cl = name.clone();
+                let write_res = tokio::task::spawn_blocking(move || {
+                    let dest_path = crate::cache::unique_attachment_path(&dir_cl, &name_cl);
+                    write_exported_attachment(&dest_path, &bytes)
+                })
+                .await
+                .unwrap_or_else(|e| Err(std::io::Error::other(format!("写附件任务异常: {e}"))));
+                match write_res {
+                    Ok(()) => saved_count += 1,
+                    Err(e) => {
+                        let _ = ctx.evt_tx.send(WorkerEvent::Error {
+                            account_id: None,
+                            message: format!("保存附件 {name} 失败: {e}"),
+                        });
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = ctx.evt_tx.send(WorkerEvent::Error {
+                    account_id: None,
+                    message: e,
+                });
+            }
+        }
+    }
+    let _ = ctx.evt_tx.send(WorkerEvent::AttachmentsSaved {
+        count: saved_count,
+        dest_dir,
+    });
+}
+
+pub(super) async fn handle_strip_attachment(
+    ctx: &WorkerContext,
+    account_id: u32,
+    message_id: u32,
+    attachment_id: u32,
+    attachment_name: String,
+    size_bytes: usize,
+) {
+    let Ok(account) = load_account_config_async(&ctx.data_dir, account_id).await else {
+        let _ = ctx.evt_tx.send(WorkerEvent::AttachmentStripFailed {
+            account_id,
+            message_id,
+            attachment_id,
+            message: format!("账号 #{account_id} 未找到配置"),
+        });
+        return;
+    };
+    if account.auth_backend == AuthBackend::MicrosoftGraphOAuth2 {
+        let _ = ctx.evt_tx.send(WorkerEvent::AttachmentStripFailed {
+            account_id,
+            message_id,
+            attachment_id,
+            message: "Microsoft Graph 账号暂不支持服务端剥离附件".to_string(),
+        });
+        return;
+    }
+    let loc_res = ctx
+        .main_cache
+        .run(move |cache| {
+            let loc = cache.get_message_location(message_id)?;
+            let Some((folder_path, uid)) = loc else {
+                return Ok(None);
+            };
+            let expected_uid_validity = cached_folder_uid_validity(cache, account_id, &folder_path);
+            Ok(Some((folder_path, uid, expected_uid_validity)))
+        })
+        .await;
+    let (folder_path, uid, expected_uid_validity) = match loc_res {
+        Ok(Some(t)) => t,
+        Ok(None) => {
+            let _ = ctx.evt_tx.send(WorkerEvent::AttachmentStripFailed {
+                account_id,
+                message_id,
+                attachment_id,
+                message: "本地缓存中未找到该邮件".to_string(),
+            });
+            return;
+        }
+        Err(message) => {
+            let _ = ctx.evt_tx.send(WorkerEvent::AttachmentStripFailed {
+                account_id,
+                message_id,
+                attachment_id,
+                message,
+            });
+            return;
+        }
+    };
+    let res = match load_account_secrets_async(&ctx.data_dir, &account).await {
+        Ok(sec) => {
+            imap_client::strip_imap_attachment(
+                &account,
+                &sec.imap_password,
+                &folder_path,
+                uid,
+                &attachment_name,
+                size_bytes as u64,
+                expected_uid_validity,
+            )
+            .await
+        }
+        Err(e) => Err(e),
+    };
+    match res {
+        Ok((new_uid, _stripped)) => {
+            match ctx
+                .main_cache
+                .run(move |cache| {
+                    cache.delete_attachment_and_update_uid(message_id, attachment_id, new_uid)
+                })
+                .await
+            {
+                Ok(attachments) => {
+                    let _ = ctx.evt_tx.send(WorkerEvent::AttachmentStripped {
+                        account_id,
+                        message_id,
+                        attachment_id,
+                        attachments,
+                    });
+                    let _ = ctx.evt_tx.send(WorkerEvent::Status {
+                        account_id: Some(account_id),
+                        text: format!("已从服务器剥离附件：{attachment_name}"),
+                    });
+                }
+                Err(e) => {
+                    let _ = ctx.evt_tx.send(WorkerEvent::AttachmentStripFailed {
+                        account_id,
+                        message_id,
+                        attachment_id,
+                        message: e,
+                    });
+                }
+            }
+        }
+        Err(e) => {
+            let _ = ctx.evt_tx.send(WorkerEvent::AttachmentStripFailed {
+                account_id,
+                message_id,
+                attachment_id,
+                message: e,
+            });
+        }
+    }
+}
+
+pub(super) async fn handle_set_account_enabled(
+    ctx: &WorkerContext,
+    account_id: u32,
+    enabled: bool,
+) {
+    let dir = ctx.data_dir.clone();
+    let toggle_res = tokio::task::spawn_blocking(move || {
+        let updated = config::set_account_enabled_in(&dir, account_id, enabled)?;
+        let accounts = if updated.is_some() {
+            config::load_accounts_in(&dir).ok()
+        } else {
+            None
+        };
+        Ok::<_, String>((updated, accounts))
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("切换账号启用状态任务异常: {e}")));
+
+    match toggle_res {
+        Ok((Some(updated), accounts)) => {
+            if !enabled {
+                ctx.imap_sessions.evict_account(account_id).await;
+            }
+            let _ = ctx
+                .internal_tx
+                .try_send(InternalCmd::RefreshWatcher(Box::new(updated)));
+            if let Some(accounts) = accounts {
+                let _ = ctx.evt_tx.send(WorkerEvent::AccountsUpdated { accounts });
+            }
+            let page_size = pref_page_size_async(&ctx.data_dir).await;
+            let allowed = unified_account_ids_async(&ctx.data_dir).await;
+            if let Ok(page) = ctx
+                .main_cache
+                .run(move |cache| {
+                    cache.list_unified_inbox_for_accounts(
+                        &allowed,
+                        "",
+                        QuickFilterSet::default(),
+                        MessageSort::DateNewest,
+                        0,
+                        page_size,
+                    )
+                })
+                .await
+            {
+                let _ = ctx.evt_tx.send(WorkerEvent::MessagesPageLoaded {
+                    request_id: 0,
+                    page,
+                });
+            }
+            if enabled {
+                let now = chrono::Utc::now().timestamp();
+                let due = ctx
+                    .main_cache
+                    .run(move |cache| cache.list_due_queued_ids(Some(account_id), now))
+                    .await
+                    .unwrap_or_default();
+                for (_, outbox_id) in due {
+                    let ctx_cl = ctx.clone();
+                    let slot = ctx.outbox_slots.for_key(account_id);
+                    ctx.tasks.spawn(async move {
+                        let _guard = slot.lock().await;
+                        send_outbox_item(
+                            &ctx_cl.data_dir,
+                            &ctx_cl.main_cache,
+                            &ctx_cl.tokens,
+                            account_id,
+                            outbox_id,
+                            Some(&ctx_cl.background),
+                            &ctx_cl.evt_tx,
+                        )
+                        .await;
+                    });
+                }
+                sync_account_inner(
+                    &ctx.data_dir,
+                    &ctx.main_cache,
+                    &ctx.tokens,
+                    account_id,
+                    true,
+                    Some(&ctx.background.sync_coord),
+                    &ctx.evt_tx,
+                )
+                .await;
+                let allowed = unified_account_ids_async(&ctx.data_dir).await;
+                if let Ok(page) = ctx
+                    .main_cache
+                    .run(move |cache| {
+                        cache.list_unified_inbox_for_accounts(
+                            &allowed,
+                            "",
+                            QuickFilterSet::default(),
+                            MessageSort::DateNewest,
+                            0,
+                            page_size,
+                        )
+                    })
+                    .await
+                {
+                    let _ = ctx.evt_tx.send(WorkerEvent::MessagesPageLoaded {
+                        request_id: 0,
+                        page,
+                    });
+                }
+            }
+        }
+        Ok((None, _)) => {}
+        Err(e) => {
+            let _ = ctx.evt_tx.send(WorkerEvent::Error {
+                account_id: Some(account_id),
+                message: e,
+            });
+        }
+    }
+}
+
+pub(super) async fn handle_create_folder(
+    ctx: &WorkerContext,
+    account_id: u32,
+    folder_path: String,
+) {
+    let trimmed = folder_path.trim().to_string();
+    if trimmed.is_empty() {
+        let _ = ctx.evt_tx.send(WorkerEvent::Error {
+            account_id: Some(account_id),
+            message: "文件夹名称不能为空".to_string(),
+        });
+        return;
+    }
+    let account = match load_account_config_async(&ctx.data_dir, account_id).await {
+        Ok(acc) => acc,
+        Err(e) => {
+            let _ = ctx.evt_tx.send(WorkerEvent::Error {
+                account_id: Some(account_id),
+                message: e,
+            });
+            return;
+        }
+    };
+    if account.auth_backend == AuthBackend::MicrosoftGraphOAuth2 {
+        let _ = ctx.evt_tx.send(WorkerEvent::Error {
+            account_id: Some(account_id),
+            message: "Microsoft Graph 账号暂不支持远端新建文件夹".to_string(),
+        });
+        return;
+    }
+    let res = match load_account_secrets_async(&ctx.data_dir, &account).await {
+        Ok(sec) => imap_client::create_folder(&account, &sec.imap_password, &trimmed).await,
+        Err(e) => Err(e),
+    };
+    match res {
+        Ok(()) => {
+            if let Ok(sec) = load_account_secrets_async(&ctx.data_dir, &account).await {
+                if let Ok(remote) = imap_client::fetch_folders(&account, &sec.imap_password).await {
+                    if let Ok(folders) = ctx
+                        .main_cache
+                        .run(move |cache| cache.sync_folders(account_id, &remote))
+                        .await
+                    {
+                        let _ = ctx.evt_tx.send(WorkerEvent::FoldersLoaded {
+                            account_id,
+                            folders,
+                        });
+                    }
+                }
+            }
+            let _ = ctx.evt_tx.send(WorkerEvent::Status {
+                account_id: Some(account_id),
+                text: format!("已创建文件夹「{trimmed}」"),
+            });
+        }
+        Err(e) => {
+            let _ = ctx.evt_tx.send(WorkerEvent::Error {
+                account_id: Some(account_id),
+                message: e,
+            });
+        }
+    }
+}
+
+pub(super) async fn handle_rename_folder(
+    ctx: &WorkerContext,
+    account_id: u32,
+    folder_id: u32,
+    old_path: String,
+    new_name: String,
+) {
+    let trimmed = new_name.trim().to_string();
+    if trimmed.is_empty() {
+        return;
+    }
+    let account = match load_account_config_async(&ctx.data_dir, account_id).await {
+        Ok(acc) => acc,
+        Err(e) => {
+            let _ = ctx.evt_tx.send(WorkerEvent::Error {
+                account_id: Some(account_id),
+                message: e,
+            });
+            return;
+        }
+    };
+    if account.auth_backend == AuthBackend::MicrosoftGraphOAuth2 {
+        let _ = ctx.evt_tx.send(WorkerEvent::Error {
+            account_id: Some(account_id),
+            message: "Microsoft Graph 账号暂不支持远端重命名文件夹".to_string(),
+        });
+        return;
+    }
+    let res = match load_account_secrets_async(&ctx.data_dir, &account).await {
+        Ok(sec) => {
+            imap_client::rename_folder(&account, &sec.imap_password, &old_path, &trimmed).await
+        }
+        Err(e) => Err(e),
+    };
+    match res {
+        Ok(None) => {}
+        Ok(Some((new_path, delimiter))) => {
+            let leaf_name = trimmed;
+            let leaf_cl = leaf_name.clone();
+            match ctx
+                .main_cache
+                .run(move |cache| {
+                    cache.rename_folder_entry(
+                        account_id,
+                        folder_id,
+                        &old_path,
+                        &new_path,
+                        &leaf_cl,
+                        delimiter.as_deref(),
+                    )
+                })
+                .await
+            {
+                Ok(folders) => {
+                    let _ = ctx.evt_tx.send(WorkerEvent::FoldersLoaded {
+                        account_id,
+                        folders,
+                    });
+                }
+                Err(e) => {
+                    let _ = ctx.evt_tx.send(WorkerEvent::Error {
+                        account_id: Some(account_id),
+                        message: format!("远端文件夹已重命名，但更新本地缓存失败: {e}"),
+                    });
+                    return;
+                }
+            }
+            let _ = ctx.evt_tx.send(WorkerEvent::Status {
+                account_id: Some(account_id),
+                text: format!("已将文件夹重命名为「{leaf_name}」"),
+            });
+        }
+        Err(e) => {
+            let _ = ctx.evt_tx.send(WorkerEvent::Error {
+                account_id: Some(account_id),
+                message: e,
+            });
+        }
+    }
+}
+
+pub(super) async fn handle_delete_folder(
+    ctx: &WorkerContext,
+    account_id: u32,
+    folder_id: u32,
+    folder_path: String,
+) {
+    let account = match load_account_config_async(&ctx.data_dir, account_id).await {
+        Ok(acc) => acc,
+        Err(e) => {
+            let _ = ctx.evt_tx.send(WorkerEvent::Error {
+                account_id: Some(account_id),
+                message: e,
+            });
+            return;
+        }
+    };
+    if account.auth_backend == AuthBackend::MicrosoftGraphOAuth2 {
+        let _ = ctx.evt_tx.send(WorkerEvent::Error {
+            account_id: Some(account_id),
+            message: "Microsoft Graph 账号暂不支持远端删除文件夹".to_string(),
+        });
+        return;
+    }
+    let res = match load_account_secrets_async(&ctx.data_dir, &account).await {
+        Ok(sec) => imap_client::delete_folder(&account, &sec.imap_password, &folder_path).await,
+        Err(e) => Err(e),
+    };
+    match res {
+        Ok(()) => {
+            if let Ok(folders) = ctx
+                .main_cache
+                .run(move |cache| cache.delete_folder_entry(account_id, folder_id))
+                .await
+            {
+                let _ = ctx.evt_tx.send(WorkerEvent::FoldersLoaded {
+                    account_id,
+                    folders,
+                });
+            }
+            let _ = ctx.evt_tx.send(WorkerEvent::Status {
+                account_id: Some(account_id),
+                text: format!("已删除文件夹「{folder_path}」"),
+            });
+        }
+        Err(e) => {
+            let _ = ctx.evt_tx.send(WorkerEvent::Error {
+                account_id: Some(account_id),
+                message: e,
+            });
+        }
+    }
+}
+
+/// Destination folder role or explicit path for server-side message moves.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum MoveTarget {
+    Archive,
+    Trash,
+    Spam,
+    Folder(String),
+}
+
+/// Move a message to the account's archive, trash, spam, or explicit target
+/// folder on the server, then drop it from the local cache and emit a
+/// completion event. Failures (missing account config, missing remote ID,
+/// no target folder, remote error) are reported through the regular error
+/// event channel.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn move_message_inner(
+    data_dir: &Path,
+    cache: &CacheHandle,
+    tokens: &SharedTokenCache,
+    account_id: u32,
+    message_id: u32,
+    target: MoveTarget,
+    background: Option<&BackgroundTasks>,
+    imap_target: Option<ImapSessionTarget<'_>>,
+    evt_tx: &EventSender,
+) {
+    let Some((detail, uid, _)) = cache
+        .run(move |c| Ok(c.get_message_detail(message_id).ok().flatten()))
+        .await
+        .ok()
+        .flatten()
+    else {
+        let _ = evt_tx.send(WorkerEvent::Error {
+            account_id: Some(account_id),
+            message: "本地缓存中未找到该邮件，无法移动或删除".to_string(),
+        });
+        return;
+    };
+    let Ok(account) = load_account_config_async(data_dir, account_id).await else {
+        let _ = evt_tx.send(WorkerEvent::Error {
+            account_id: Some(account_id),
+            message: format!("账号 #{account_id} 未找到配置"),
+        });
+        return;
+    };
+
+    if let MoveTarget::Folder(ref target_path) = target {
+        if target_path.trim().is_empty() {
+            let _ = evt_tx.send(WorkerEvent::Error {
+                account_id: Some(account_id),
+                message: "目标文件夹路径不能为空".to_string(),
+            });
+            return;
+        }
+        if detail.folder_path == *target_path {
+            let _ = evt_tx.send(WorkerEvent::Status {
+                account_id: Some(account_id),
+                text: "邮件已在目标文件夹中".to_string(),
+            });
+            return;
+        }
+    }
+
+    let op_name = match target {
+        MoveTarget::Archive => "归档",
+        MoveTarget::Trash => "删除",
+        MoveTarget::Spam => "标记为垃圾邮件",
+        MoveTarget::Folder(_) => "移动",
+    };
+
+    // F-3：记录移动目标（撤销时按 Message-ID 在该文件夹检索）；IMAP 无回收站的
+    // 永久删除（\Deleted + EXPUNGE）不可撤销，保持 None。
+    let mut dest_for_undo: Option<String> = None;
+    let res = match account.auth_backend {
+        AuthBackend::MicrosoftGraphOAuth2 => {
+            let target_cl = target.clone();
+            let prep = cache
+                .run(move |c| {
+                    let remote_id = c.get_message_remote_id(message_id)?;
+                    let Some(remote_id) = remote_id else {
+                        return Ok(Err(None));
+                    };
+                    let dest_folder = match &target_cl {
+                        // Graph accepts well-known folder names directly.
+                        MoveTarget::Trash => Ok("deleteditems".to_string()),
+                        MoveTarget::Spam => match c.find_spam_folder(account_id) {
+                            Ok(Some((_, path))) => Ok(path),
+                            Ok(None) => Ok("junkemail".to_string()),
+                            Err(e) => Err(e),
+                        },
+                        MoveTarget::Archive => match c.find_archive_folder(account_id) {
+                            Ok(Some((_, path))) => Ok(path),
+                            Ok(None) => Err("该账号没有归档文件夹，无法归档邮件".to_string()),
+                            Err(e) => Err(e),
+                        },
+                        MoveTarget::Folder(path) => Ok(path.clone()),
+                    };
+                    match dest_folder {
+                        Ok(dest) => Ok(Ok((remote_id, dest))),
+                        Err(e) => Ok(Err(Some(e))),
+                    }
+                })
+                .await;
+            match prep {
+                Ok(Ok((remote_id, dest))) => {
+                    dest_for_undo = Some(dest.clone());
+                    match ensure_graph_token(tokens, &account).await {
+                        Ok(token) => tokio::task::spawn_blocking(move || {
+                            graph_client::move_message(&token, &remote_id, &dest)
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("Graph 任务异常: {e}"))),
+                        Err(e) => Err(e),
+                    }
+                }
+                Ok(Err(None)) => {
+                    let _ = evt_tx.send(WorkerEvent::Error {
+                        account_id: Some(account_id),
+                        message: format!("[{}] 缺少远端 ID，无法{}该邮件", account.email, op_name),
+                    });
+                    return;
+                }
+                Ok(Err(Some(e))) | Err(e) => Err(e),
+            }
+        }
+        AuthBackend::Password => {
+            let folder_id = detail.folder_id;
+            let target_cl = target.clone();
+            let prep = cache
+                .run(move |c| {
+                    let expected_uid_validity = cached_uid_validity_for_folder_id(c, folder_id);
+                    let dest_folder = match &target_cl {
+                        MoveTarget::Archive => match c.find_archive_folder(account_id) {
+                            Ok(Some((_, path))) => Ok(Some(path)),
+                            Ok(None) => Err("该账号没有归档文件夹，无法归档邮件".to_string()),
+                            Err(e) => Err(e),
+                        },
+                        MoveTarget::Trash => c
+                            .find_trash_folder(account_id)
+                            .map(|folder| folder.map(|(_, path)| path)),
+                        MoveTarget::Spam => match c.find_spam_folder(account_id) {
+                            Ok(Some((_, path))) => Ok(Some(path)),
+                            Ok(None) => {
+                                Err("该账号没有垃圾邮件文件夹，无法标记为垃圾邮件".to_string())
+                            }
+                            Err(e) => Err(e),
+                        },
+                        MoveTarget::Folder(path) => Ok(Some(path.clone())),
+                    }?;
+                    Ok((expected_uid_validity, dest_folder))
+                })
+                .await;
+            match prep {
+                Ok((expected_uid_validity, Some(dest))) => {
+                    dest_for_undo = Some(dest.clone());
+                    match load_account_secrets_async(data_dir, &account).await {
+                        Ok(sec) => match imap_target {
+                            Some(mut target) => {
+                                target
+                                    .move_message(
+                                        &account,
+                                        &sec.imap_password,
+                                        &detail.folder_path,
+                                        uid,
+                                        &dest,
+                                        expected_uid_validity,
+                                    )
+                                    .await
+                            }
+                            None => {
+                                imap_client::move_message(
+                                    &account,
+                                    &sec.imap_password,
+                                    &detail.folder_path,
+                                    uid,
+                                    &dest,
+                                    expected_uid_validity,
+                                )
+                                .await
+                            }
+                        },
+                        Err(e) => Err(e),
+                    }
+                }
+                Ok((expected_uid_validity, None)) => {
+                    match load_account_secrets_async(data_dir, &account).await {
+                        Ok(sec) => match imap_target {
+                            Some(mut target) => {
+                                target
+                                    .delete_message(
+                                        &account,
+                                        &sec.imap_password,
+                                        &detail.folder_path,
+                                        uid,
+                                        expected_uid_validity,
+                                    )
+                                    .await
+                            }
+                            None => {
+                                imap_client::delete_message(
+                                    &account,
+                                    &sec.imap_password,
+                                    &detail.folder_path,
+                                    uid,
+                                    expected_uid_validity,
+                                )
+                                .await
+                            }
+                        },
+                        Err(e) => Err(e),
+                    }
+                }
+                Err(e) => Err(e),
+            }
+        }
+    };
+
+    match res {
+        Ok(()) => {
+            // Drop the message from the old folder's cache; the UI refreshes
+            // its lists when it receives the completion event.
+            if let Ok(folders) = cache
+                .run(move |c| {
+                    let _ = c.remove_message(message_id);
+                    c.list_folders(account_id)
+                })
+                .await
+            {
+                if let (Some(bg), Some(dest)) = (background, dest_for_undo.as_deref()) {
+                    let target_hint = match &target {
+                        MoveTarget::Trash => Some(UnifiedView::Trash),
+                        MoveTarget::Spam => Some(UnifiedView::Junk),
+                        MoveTarget::Archive => Some(UnifiedView::Archive),
+                        MoveTarget::Folder(_) => None,
+                    };
+                    if let Some(dest_folder_id) =
+                        resolve_move_dest_folder_id(&folders, &account, dest, target_hint)
+                    {
+                        bg.mark_folder_dirty(dest_folder_id);
+                    }
+                }
+                let _ = evt_tx.send(WorkerEvent::FoldersLoaded {
+                    account_id,
+                    folders,
+                });
+            }
+            let dest_folder_path = dest_for_undo.unwrap_or_default();
+            let rfc_message_id = detail.rfc_message_id.clone();
+            let _ = evt_tx.send(match target {
+                MoveTarget::Archive => WorkerEvent::MessageArchived {
+                    account_id,
+                    message_id,
+                    dest_folder_path,
+                    rfc_message_id,
+                },
+                MoveTarget::Trash => WorkerEvent::MessageDeleted {
+                    account_id,
+                    message_id,
+                    dest_folder_path,
+                    rfc_message_id,
+                },
+                MoveTarget::Spam => WorkerEvent::MessageMarkedSpam {
+                    account_id,
+                    message_id,
+                    dest_folder_path,
+                    rfc_message_id,
+                },
+                MoveTarget::Folder(target_folder_path) => WorkerEvent::MessageMoved {
+                    account_id,
+                    message_id,
+                    target_folder_path,
+                    rfc_message_id,
+                },
+            });
+            let _ = evt_tx.send(WorkerEvent::Status {
+                account_id: Some(account_id),
+                text: format!("[{}] 邮件{}完成", account.email, op_name),
+            });
+        }
+        Err(e) => {
+            let _ = evt_tx.send(WorkerEvent::Error {
+                account_id: Some(account_id),
+                message: format!("[{}] {e}", account.email),
+            });
+        }
+    }
+}
+
+async fn download_and_cache_pending_attachment(
+    data_dir: &Path,
+    tokens: &SharedTokenCache,
+    cache: &CacheHandle,
+    attachment_id: u32,
+    record: AttachmentRecord,
+    evt_tx: &EventSender,
+) -> Result<(String, String, Vec<u8>), String> {
+    let AttachmentRecord::PendingRemote {
+        message_id,
+        account_id,
+        folder_path,
+        uid,
+        remote_msg_id,
+        filename,
+        mime_type,
+        remote_part,
+        transfer_encoding,
+        ..
+    } = record
+    else {
+        return Err("附件状态异常".to_string());
+    };
+
+    let account = load_account_config_async(data_dir, account_id).await?;
+    let _ = evt_tx.send(WorkerEvent::Status {
+        account_id: Some(account_id),
+        text: format!("正在下载附件 {filename}..."),
+    });
+
+    let bytes = match account.auth_backend {
+        AuthBackend::MicrosoftGraphOAuth2 => {
+            if remote_msg_id.is_empty() || remote_part.is_empty() {
+                return Err(format!("缺少远端附件定位信息 ({filename})"));
+            }
+            let token = tokens.ensure_graph_token(&account).await?;
+            tokio::task::spawn_blocking(move || {
+                graph_client::fetch_attachment_content(&token, &remote_msg_id, &remote_part)
+            })
+            .await
+            .map_err(|e| format!("下载 Graph 附件任务异常: {e}"))??
+        }
+        AuthBackend::Password => {
+            let folder_path_cl = folder_path.clone();
+            let expected_uid_validity = cache
+                .run(move |c| Ok(cached_folder_uid_validity(c, account_id, &folder_path_cl)))
+                .await
+                .ok()
+                .flatten();
+            let sec = load_account_secrets_async(data_dir, &account).await?;
+            imap_client::fetch_attachment_section(
+                &account,
+                &sec.imap_password,
+                &folder_path,
+                uid,
+                &remote_part,
+                &transfer_encoding,
+                &filename,
+                expected_uid_validity,
+            )
+            .await?
+        }
+    };
+
+    let bytes_for_db = bytes.clone();
+    let stored_size = cache
+        .run(move |c| c.store_downloaded_attachment_bytes(attachment_id, &bytes_for_db))
+        .await?;
+
+    let _ = evt_tx.send(WorkerEvent::AttachmentDownloaded {
+        message_id,
+        attachment_id,
+        size_bytes: stored_size,
+    });
+    Ok((filename, mime_type, bytes))
+}
+
+/// 按智能文件夹绑定的账号收窄跨文件夹搜索的账号作用域。
+///
+/// - 绑定为 `None`（全部账号）时保持启用账号列表不变；
+/// - 绑定为 `Some(id)` 且该账号仍处于启用列表时，只保留该账号；
+/// - 绑定账号已被停用或不存在时返回空列表（调用方以空结果兜底，
+///   上层 UI 已通过 toast 提示用户重新绑定，不会回退为全部账号）。
+pub(super) fn scope_search_account_ids(enabled: Vec<u32>, account_id: Option<u32>) -> Vec<u32> {
+    match account_id {
+        None => enabled,
+        Some(id) => {
+            if enabled.contains(&id) {
+                vec![id]
+            } else {
+                Vec::new()
+            }
+        }
+    }
+}
+
+pub(super) fn merge_filter_options(
+    filter: MessageFilter,
+    mut quick_filters: QuickFilterSet,
+) -> QuickFilterSet {
+    match filter {
+        MessageFilter::All => quick_filters,
+        MessageFilter::Unread => {
+            quick_filters.unread = true;
+            quick_filters
+        }
+        MessageFilter::Starred => {
+            quick_filters.starred = true;
+            quick_filters
+        }
+    }
+}
+
+/// F-7 RFC 8058 一键退订 POST（阻塞，须在后台线程执行）：
+/// 以 `application/x-www-form-urlencoded` 提交 `List-Unsubscribe=One-Click`，
+/// 仅 2xx 视为退订成功（对齐原版 `unsubscribe::action::one_click_post`）。
+pub(super) fn unsubscribe_one_click_post(url: &str) -> Result<(), String> {
+    if !url
+        .trim_start()
+        .to_ascii_lowercase()
+        .starts_with("https://")
+    {
+        return Err("退订句柄不是 https 地址，无法执行一键退订".to_string());
+    }
+    let (builder, _) = crate::proxy::agent_builder(url);
+    let agent = builder.redirects(0).build();
+    let status = match agent
+        .post(url)
+        .set("User-Agent", "KiteMail/0.1")
+        .timeout(std::time::Duration::from_secs(20))
+        .send_form(&[("List-Unsubscribe", "One-Click")])
+    {
+        Ok(resp) => resp.status(),
+        Err(ureq::Error::Status(code, _)) => code,
+        Err(e) => return Err(e.to_string()),
+    };
+    if (200..300).contains(&status) {
+        Ok(())
+    } else {
+        Err(format!("退订服务器返回 HTTP {status}"))
+    }
+}
+
+/// 将 Graph 服务端搜索命中的批处理邮件头写入缓存并按实际落库 UID 取回摘要，
+/// 避免 32 位 UID 哈希碰撞触发线性探测后误返回碰撞的旧邮件。
+pub(super) fn commit_and_collect_remote_search_summaries(
+    cache: &mut CacheStore,
+    account_id: u32,
+    folder_id: u32,
+    batch: &[(crate::cache::CachedHeaderInput, String)],
+) -> Vec<MessageSummary> {
+    if batch.is_empty() {
+        return Vec::new();
+    }
+    let before_uids = cache.folder_cached_uids(folder_id).unwrap_or_default();
+    if cache
+        .commit_folder_headers_with_remote(account_id, folder_id, 1, batch, None)
+        .is_err()
+    {
+        return Vec::new();
+    }
+    let after_uids = cache.folder_cached_uids(folder_id).unwrap_or_default();
+
+    let mut plain_uids: HashSet<u32> = HashSet::new();
+    let mut wanted_remotes: HashSet<&str> = HashSet::new();
+    for (h, rid) in batch {
+        if rid.is_empty() {
+            plain_uids.insert(h.uid);
+        } else {
+            wanted_remotes.insert(rid.as_str());
+        }
+    }
+
+    let mut checked_uids: HashSet<u32> = HashSet::new();
+    let mut matched_by_id: HashMap<u32, MessageSummary> = HashMap::new();
+    let mut remaining_remotes: HashSet<&str> = wanted_remotes;
+
+    #[allow(clippy::too_many_arguments)]
+    fn inspect_uids(
+        cache: &CacheStore,
+        folder_id: u32,
+        after_uids: &HashSet<u32>,
+        plain_uids: &HashSet<u32>,
+        uids: &[u32],
+        checked_uids: &mut HashSet<u32>,
+        remaining_remotes: &mut HashSet<&str>,
+        matched_by_id: &mut HashMap<u32, MessageSummary>,
+    ) {
+        let query_uids: Vec<u32> = uids
+            .iter()
+            .copied()
+            .filter(|uid| after_uids.contains(uid) && checked_uids.insert(*uid))
+            .collect();
+        if query_uids.is_empty() {
+            return;
+        }
+        let Ok(summaries) = cache.list_summaries_by_uids(folder_id, &query_uids) else {
+            return;
+        };
+        for summary in summaries {
+            if plain_uids.contains(&summary.uid) {
+                matched_by_id.insert(summary.id, summary);
+            } else if !remaining_remotes.is_empty() {
+                if let Ok(Some(rid)) = cache.get_message_remote_id(summary.id) {
+                    if remaining_remotes.remove(rid.as_str()) {
+                        matched_by_id.insert(summary.id, summary);
+                    }
+                }
+            }
+        }
+    }
+
+    // 1. 先检查名义 UID 与本次新落库 UID（覆盖无碰撞与首次碰撞线性探测场景）。
+    let mut initial_candidates: Vec<u32> = batch
+        .iter()
+        .map(|(h, rid)| if rid.is_empty() { h.uid } else { h.uid.max(1) })
+        .collect();
+    initial_candidates.extend(after_uids.difference(&before_uids).copied());
+    inspect_uids(
+        cache,
+        folder_id,
+        &after_uids,
+        &plain_uids,
+        &initial_candidates,
+        &mut checked_uids,
+        &mut remaining_remotes,
+        &mut matched_by_id,
+    );
+
+    // 2. 若某条记录此前已因碰撞落库在其他探测 UID（在 before_uids 中），沿线性探测链查找。
+    if !remaining_remotes.is_empty() {
+        let mut probe_candidates: Vec<u32> = Vec::new();
+        for (h, rid) in batch {
+            if rid.is_empty() || !remaining_remotes.contains(rid.as_str()) {
+                continue;
+            }
+            let start = h.uid.max(1);
+            let mut candidate = start.wrapping_add(1).max(1);
+            let mut steps = 0usize;
+            while candidate != start && after_uids.contains(&candidate) && steps < 256 {
+                probe_candidates.push(candidate);
+                candidate = candidate.wrapping_add(1).max(1);
+                steps += 1;
+            }
+        }
+        inspect_uids(
+            cache,
+            folder_id,
+            &after_uids,
+            &plain_uids,
+            &probe_candidates,
+            &mut checked_uids,
+            &mut remaining_remotes,
+            &mut matched_by_id,
+        );
+    }
+
+    // 3. 极少数兜底：若探测链中间曾经删过邮件导致出现空洞，分片扫描其余 UID 直至全部匹配。
+    if !remaining_remotes.is_empty() {
+        let mut leftover: Vec<u32> = after_uids
+            .iter()
+            .copied()
+            .filter(|uid| !checked_uids.contains(uid))
+            .collect();
+        leftover.sort_unstable();
+        for chunk in leftover.chunks(200) {
+            inspect_uids(
+                cache,
+                folder_id,
+                &after_uids,
+                &plain_uids,
+                chunk,
+                &mut checked_uids,
+                &mut remaining_remotes,
+                &mut matched_by_id,
+            );
+            if remaining_remotes.is_empty() {
+                break;
+            }
+        }
+    }
+
+    let mut out: Vec<MessageSummary> = matched_by_id.into_values().collect();
+    out.sort_by(|a, b| b.date_ts.cmp(&a.date_ts).then_with(|| b.uid.cmp(&a.uid)));
+    out
+}
+
+/// Search remote IMAP / Graph servers for `query` concurrently across enabled accounts,
+/// committing matched headers to the local cache so the user can open any hit immediately.
+pub(super) async fn search_server_inner(
+    data_dir: &Path,
+    cache: &CacheHandle,
+    tokens: &SharedTokenCache,
+    raw_query: &str,
+    target_account_id: Option<u32>,
+    evt_tx: &EventSender,
+) {
+    let parsed = SearchQuery::parse(raw_query);
+    let search_text = {
+        let s = parsed.server_search_text();
+        if s.is_empty() {
+            raw_query.trim().to_string()
+        } else {
+            s
+        }
+    };
+    if search_text.chars().count() < 2 {
+        let _ = evt_tx.send(WorkerEvent::ServerSearchResults {
+            query: raw_query.to_string(),
+            items: Vec::new(),
+        });
+        return;
+    }
+
+    let accounts: Vec<AccountConfig> = load_accounts_async(data_dir)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|a| a.enabled && target_account_id.is_none_or(|id| a.id == id))
+        .collect();
+
+    if accounts.is_empty() {
+        let _ = evt_tx.send(WorkerEvent::ServerSearchResults {
+            query: raw_query.to_string(),
+            items: Vec::new(),
+        });
+        return;
+    }
+
+    let _ = evt_tx.send(WorkerEvent::Status {
+        account_id: target_account_id,
+        text: format!("正在服务端在线搜索「{search_text}」..."),
+    });
+
+    let futs = accounts.into_iter().map(|account| {
+        let search_text = search_text.clone();
+        async move {
+            let account_id = account.id;
+            let inbox = cache
+                .run(move |c| Ok(c.find_inbox_folder(account_id).ok().flatten()))
+                .await
+                .ok()
+                .flatten();
+            let Some((inbox_id, inbox_path)) = inbox else {
+                return Vec::new();
+            };
+
+            match account.auth_backend {
+                AuthBackend::MicrosoftGraphOAuth2 => {
+                    let Ok(token) = ensure_graph_token(tokens, &account).await else {
+                        return Vec::new();
+                    };
+                    let q = search_text;
+                    let res = tokio::task::spawn_blocking(move || {
+                        graph_client::search_messages(&token, &q, 50)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("Graph 搜索任务异常: {e}")));
+
+                    let Ok(hits) = res else {
+                        return Vec::new();
+                    };
+                    cache
+                        .run(move |c| {
+                            let folders = c.list_folders(account_id).unwrap_or_default();
+                            let folder_id_by_graph_id: HashMap<&str, u32> =
+                                folders.iter().map(|f| (f.path.as_str(), f.id)).collect();
+                            let mut by_folder: HashMap<
+                                u32,
+                                Vec<(crate::cache::CachedHeaderInput, String)>,
+                            > = HashMap::new();
+                            for hit in hits {
+                                if let Some(&local_fid) =
+                                    folder_id_by_graph_id.get(hit.parent_folder_id.as_str())
+                                {
+                                    by_folder
+                                        .entry(local_fid)
+                                        .or_default()
+                                        .push((hit.header, hit.remote_id));
+                                }
+                            }
+                            let mut out = Vec::new();
+                            for (local_fid, batch) in by_folder {
+                                out.extend(commit_and_collect_remote_search_summaries(
+                                    c, account_id, local_fid, &batch,
+                                ));
+                            }
+                            Ok(out)
+                        })
+                        .await
+                        .unwrap_or_default()
+                }
+                AuthBackend::Password => {
+                    let Ok(sec) = load_account_secrets_async(data_dir, &account).await else {
+                        return Vec::new();
+                    };
+                    let Ok(headers) = imap_client::search_folder_messages(
+                        &account,
+                        &sec.imap_password,
+                        &inbox_path,
+                        &search_text,
+                        50,
+                    )
+                    .await
+                    else {
+                        return Vec::new();
+                    };
+                    let uids: Vec<u32> = headers.iter().map(|h| h.uid).collect();
+                    cache
+                        .run(move |c| {
+                            let uid_validity = c
+                                .folder_meta(inbox_id)
+                                .ok()
+                                .flatten()
+                                .map(|(_, v)| v)
+                                .unwrap_or(1)
+                                .max(1);
+                            let _ = c.commit_folder_headers(
+                                account_id,
+                                inbox_id,
+                                uid_validity,
+                                &headers,
+                                None,
+                            );
+                            Ok(c.list_summaries_by_uids(inbox_id, &uids)
+                                .unwrap_or_default())
+                        })
+                        .await
+                        .unwrap_or_default()
+                }
+            }
+        }
+    });
+
+    let per_account_hits = futures::future::join_all(futs).await;
+    let mut all_hits: Vec<MessageSummary> = Vec::new();
+    let mut seen_keys: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
+    for hits in per_account_hits {
+        for item in hits {
+            if seen_keys.insert((item.account_id, item.uid)) {
+                all_hits.push(item);
+            }
+        }
+    }
+
+    all_hits.sort_by(|a, b| b.date_ts.cmp(&a.date_ts).then_with(|| b.uid.cmp(&a.uid)));
+    let count = all_hits.len();
+    let _ = evt_tx.send(WorkerEvent::ServerSearchResults {
+        query: raw_query.to_string(),
+        items: all_hits,
+    });
+    let _ = evt_tx.send(WorkerEvent::Status {
+        account_id: target_account_id,
+        text: format!("服务端搜索完成，命中 {count} 封邮件"),
+    });
+}
