@@ -89,13 +89,8 @@ pub fn normalize_openai_base(url: &str) -> String {
     base.trim_end_matches('/').to_string()
 }
 
-/// 构造 OpenAI 兼容 `/chat/completions` 完整地址。
-pub fn openai_chat_completions_url(base: &str) -> String {
-    format!("{}/chat/completions", normalize_openai_base(base))
-}
-
-/// 构造 OpenAI 兼容 `/models` 候选地址列表（基址若未含 `/vN` 版本段，404 时回退尝试 `/v1/models`）。
-pub fn openai_models_urls(base: &str) -> Vec<String> {
+/// 构造 OpenAI 兼容端点候选地址列表（基址若未含 `/vN` 版本段，404 时回退尝试 `/v1/<path>`）。
+fn openai_versioned_urls(base: &str, path: &str) -> Vec<String> {
     let clean = normalize_openai_base(base);
     if clean.is_empty() {
         return Vec::new();
@@ -104,12 +99,27 @@ pub fn openai_models_urls(base: &str) -> Vec<String> {
     let has_version_seg = last_seg.starts_with('v')
         && last_seg.len() >= 2
         && last_seg[1..].chars().all(|c| c.is_ascii_digit());
-    let primary = format!("{clean}/models");
+    let primary = format!("{clean}/{path}");
     if has_version_seg {
         vec![primary]
     } else {
-        vec![primary, format!("{clean}/v1/models")]
+        vec![primary, format!("{clean}/v1/{path}")]
     }
+}
+
+/// 构造 OpenAI 兼容 `/chat/completions` 完整地址。
+pub fn openai_chat_completions_url(base: &str) -> String {
+    format!("{}/chat/completions", normalize_openai_base(base))
+}
+
+/// 构造 OpenAI 兼容 `/chat/completions` 候选地址列表（基址若未含 `/vN` 版本段，404 时回退尝试 `/v1/chat/completions`）。
+pub fn openai_chat_completions_urls(base: &str) -> Vec<String> {
+    openai_versioned_urls(base, "chat/completions")
+}
+
+/// 构造 OpenAI 兼容 `/models` 候选地址列表（基址若未含 `/vN` 版本段，404 时回退尝试 `/v1/models`）。
+pub fn openai_models_urls(base: &str) -> Vec<String> {
+    openai_versioned_urls(base, "models")
 }
 
 /// LibreTranslate `/translate` 端点完整地址。
@@ -633,6 +643,31 @@ fn extract_openai_choice_content(v: &Value) -> Result<String, TranslateFailure> 
     Ok(clean)
 }
 
+fn send_openai_chat_request(
+    agent: &ureq::Agent,
+    url: &str,
+    api_key: Option<&str>,
+    body: Value,
+) -> Result<Value, (Option<u16>, TranslateFailure)> {
+    let mut req = agent.post(url).set("Content-Type", "application/json");
+    if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+        req = req.set("Authorization", &format!("Bearer {key}"));
+    }
+    let resp = req.send_json(body).map_err(|err| match err {
+        ureq::Error::Status(code, resp) => {
+            let text = resp.into_string().unwrap_or_default();
+            (Some(code), classify_status_with_body(code, &text))
+        }
+        ureq::Error::Transport(t) => (None, classify_transport(&t.to_string())),
+    })?;
+    resp.into_json::<Value>().map_err(|_| {
+        (
+            None,
+            TranslateFailure::BadResponse("无法解析翻译服务返回的 JSON 数据".into()),
+        )
+    })
+}
+
 fn translate_openai_compat(
     endpoint: &str,
     api_key: Option<&str>,
@@ -640,20 +675,18 @@ fn translate_openai_compat(
     system_prompt: &str,
     texts: &[String],
 ) -> Result<BatchAnswer, TranslateFailure> {
-    let url = openai_chat_completions_url(endpoint);
-    if !is_valid_http_endpoint(&url) {
+    let candidates = openai_chat_completions_urls(endpoint);
+    if candidates.is_empty() || !candidates.iter().all(|u| is_valid_http_endpoint(u)) {
         return Err(TranslateFailure::BadRequest(
             "OpenAI 兼容服务地址无效".into(),
         ));
     }
-    ensure_secure_api_key_transport(&url, api_key).map_err(TranslateFailure::BadResponse)?;
-    let agent = build_agent(&url, LLM_HTTP_TIMEOUT_SECS);
+    ensure_secure_api_key_transport(&candidates[0], api_key)
+        .map_err(TranslateFailure::BadResponse)?;
+    let agent = build_agent(&candidates[0], LLM_HTTP_TIMEOUT_SECS);
+    let mut active_url: Option<String> = None;
     let mut out = Vec::with_capacity(texts.len());
     for text in texts {
-        let mut req = agent.post(&url).set("Content-Type", "application/json");
-        if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
-            req = req.set("Authorization", &format!("Bearer {key}"));
-        }
         let body = json!({
             "model": model.trim(),
             "temperature": 0.2,
@@ -662,7 +695,33 @@ fn translate_openai_compat(
                 { "role": "user", "content": text }
             ]
         });
-        let v = send_json(req, body)?;
+        let v = if let Some(ref url) = active_url {
+            send_openai_chat_request(&agent, url, api_key, body).map_err(|(_, e)| e)?
+        } else {
+            let mut resolved = None;
+            let mut last_err = None;
+            for (idx, url) in candidates.iter().enumerate() {
+                match send_openai_chat_request(&agent, url, api_key, body.clone()) {
+                    Ok(v) => {
+                        active_url = Some(url.clone());
+                        resolved = Some(v);
+                        break;
+                    }
+                    Err((Some(404), err)) if idx + 1 < candidates.len() => {
+                        last_err = Some(err);
+                    }
+                    Err((_, err)) => return Err(err),
+                }
+            }
+            match resolved {
+                Some(v) => v,
+                None => {
+                    return Err(last_err.unwrap_or_else(|| {
+                        TranslateFailure::BadRequest("OpenAI 兼容服务地址返回 404".into())
+                    }));
+                }
+            }
+        };
         out.push(extract_openai_choice_content(&v)?);
     }
     Ok((out, None))
@@ -700,6 +759,21 @@ mod tests {
         assert_eq!(
             openai_models_urls("https://open.bigmodel.cn/api/paas/v4"),
             vec!["https://open.bigmodel.cn/api/paas/v4/models".to_string()]
+        );
+        assert_eq!(
+            openai_chat_completions_urls("https://proxy.example.com"),
+            vec![
+                "https://proxy.example.com/chat/completions".to_string(),
+                "https://proxy.example.com/v1/chat/completions".to_string()
+            ]
+        );
+        assert_eq!(
+            openai_chat_completions_urls("https://api.openai.com/v1"),
+            vec!["https://api.openai.com/v1/chat/completions".to_string()]
+        );
+        assert_eq!(
+            openai_chat_completions_urls("https://open.bigmodel.cn/api/paas/v4"),
+            vec!["https://open.bigmodel.cn/api/paas/v4/chat/completions".to_string()]
         );
     }
 

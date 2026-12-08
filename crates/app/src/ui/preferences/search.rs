@@ -733,8 +733,8 @@ pub(crate) const SEARCH_ITEMS: &[PrefSearchItem] = &[
         tab: PrefTab::Translation,
         row_id: "pref-translation-engine",
         title: "邮件翻译引擎与目标语言",
-        subtitle: "配置 OpenAI 兼容（DeepSeek 等）/ DeepL / Google / Microsoft / LibreTranslate、提示词及读写入口",
-        keywords: "translation translate openai deepseek deepl libretranslate google microsoft llm model prompt language 翻译 模型 提示词 语言",
+        subtitle: "配置多个可命名自定义接口、OpenAI 兼容（DeepSeek 等）/ DeepL / Google / Microsoft / LibreTranslate、提示词及读写入口",
+        keywords: "translation translate openai deepseek deepl libretranslate google microsoft llm model prompt language custom endpoint 多接口 自定义接口 命名 翻译 模型 提示词 语言",
     },
     PrefSearchItem {
         tab: PrefTab::Mcp,

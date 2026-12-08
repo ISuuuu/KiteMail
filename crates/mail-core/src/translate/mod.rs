@@ -11,7 +11,7 @@ use std::sync::Mutex;
 
 use sha2::{Digest, Sha256};
 
-use crate::config::AppPreferences;
+use crate::config::{AppPreferences, CustomTranslationEndpoint};
 use crate::html_sanitize::{escape_html_text, html_to_readable_text};
 use crate::secrets;
 
@@ -24,8 +24,8 @@ pub use engines::{
     build_llm_system_prompt, build_request_body, classify_status, classify_transport,
     ensure_secure_api_key_transport, fetch_openai_models, is_loopback_endpoint,
     is_valid_http_endpoint, libretranslate_url, normalize_endpoint, normalize_openai_base,
-    openai_chat_completions_url, openai_models_urls, parse_openai_models_response, parse_response,
-    strip_markdown_code_fence, TranslateFailure,
+    openai_chat_completions_url, openai_chat_completions_urls, openai_models_urls,
+    parse_openai_models_response, parse_response, strip_markdown_code_fence, TranslateFailure,
 };
 
 /// 单段送译最大字符数（控制配额损失并低于各服务单段上限）。
@@ -150,6 +150,35 @@ pub fn find_openai_preset(id: &str) -> Option<&'static OpenAiPreset> {
     OPENAI_PRESETS.iter().find(|p| p.id == norm)
 }
 
+/// 自定义命名接口在 `translation_openai_preset` 中的存储前缀。
+pub const CUSTOM_PRESET_PREFIX: &str = "custom:";
+
+/// 解析 `"custom:<id>"` 格式的预设标识，返回自定义接口 ID。
+pub fn custom_preset_id(preset: &str) -> Option<u32> {
+    preset
+        .trim()
+        .strip_prefix(CUSTOM_PRESET_PREFIX)
+        .and_then(|s| s.trim().parse::<u32>().ok())
+}
+
+/// 构造 `"custom:<id>"` 格式的预设标识。
+pub fn format_custom_preset_id(id: u32) -> String {
+    format!("{CUSTOM_PRESET_PREFIX}{id}")
+}
+
+/// 构造自定义命名接口在凭据管理器中使用的稳定端点指纹（按 ID 隔离，修改 URL 或名称不丢密钥）。
+pub fn custom_credential_endpoint(id: u32) -> String {
+    format!("custom-endpoint:{id}")
+}
+
+/// 按 ID 查找用户自定义命名接口。
+pub fn find_custom_endpoint(
+    endpoints: &[CustomTranslationEndpoint],
+    id: u32,
+) -> Option<&CustomTranslationEndpoint> {
+    endpoints.iter().find(|ep| ep.id == id)
+}
+
 /// 翻译引擎种类。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EngineKind {
@@ -265,6 +294,8 @@ pub struct TranslateConfig {
     pub openai_preset: String,
     pub model: String,
     pub prompt: String,
+    pub profile_name: String,
+    pub credential_endpoint_override: Option<String>,
     pub target_language: String,
     pub offer_reader: bool,
     pub offer_composer: bool,
@@ -272,13 +303,44 @@ pub struct TranslateConfig {
 
 impl TranslateConfig {
     pub fn from_prefs(prefs: &AppPreferences) -> Self {
+        let engine_kind = EngineKind::from_config(&prefs.translation_engine);
+        let mut api_url = prefs.translation_api_url.clone();
+        let mut model = prefs.translation_model.clone();
+        let mut prompt = prefs.translation_prompt.clone();
+        let mut profile_name = String::new();
+        let mut credential_endpoint_override = None;
+
+        match engine_kind {
+            Some(EngineKind::OpenAiCompat) => {
+                if let Some(ep) = custom_preset_id(&prefs.translation_openai_preset)
+                    .and_then(|id| find_custom_endpoint(&prefs.translation_custom_endpoints, id))
+                {
+                    api_url = ep.api_url.clone();
+                    model = ep.model.clone();
+                    prompt = ep.prompt.clone();
+                    profile_name = ep.name.clone();
+                    credential_endpoint_override = Some(custom_credential_endpoint(ep.id));
+                } else if let Some(preset) = find_openai_preset(&prefs.translation_openai_preset) {
+                    if preset.id != "custom" {
+                        profile_name = preset.label.to_string();
+                    }
+                }
+            }
+            Some(EngineKind::LibreTranslate) if !prefs.translation_libre_url.trim().is_empty() => {
+                api_url = prefs.translation_libre_url.clone();
+            }
+            _ => {}
+        }
+
         Self {
             engine: prefs.translation_engine.clone(),
-            api_url: prefs.translation_api_url.clone(),
+            api_url,
             region: prefs.translation_region.clone(),
             openai_preset: prefs.translation_openai_preset.clone(),
-            model: prefs.translation_model.clone(),
-            prompt: prefs.translation_prompt.clone(),
+            model,
+            prompt,
+            profile_name,
+            credential_endpoint_override,
             target_language: prefs.translation_target_language.clone(),
             offer_reader: prefs.translation_offer_reader,
             offer_composer: prefs.translation_offer_composer,
@@ -329,14 +391,24 @@ pub struct TranslatePlan {
     pub region: String,
     pub model: String,
     pub prompt: String,
+    pub profile_name: String,
     pub target: String,
 }
 
 impl TranslatePlan {
-    /// 供卡片/横幅展示的引擎简名（OpenAI 兼容时附带模型名）。
+    /// 供卡片/横幅展示的引擎简名（OpenAI 兼容时优先展示接口名称与模型名）。
     pub fn display_engine(&self) -> String {
-        if self.engine == EngineKind::OpenAiCompat && !self.model.is_empty() {
-            format!("{} ({})", self.engine.label(), self.model)
+        if self.engine == EngineKind::OpenAiCompat {
+            let base_name = if !self.profile_name.trim().is_empty() {
+                self.profile_name.trim()
+            } else {
+                self.engine.label()
+            };
+            if !self.model.is_empty() {
+                format!("{base_name} ({})", self.model)
+            } else {
+                base_name.to_string()
+            }
         } else {
             self.engine.label().to_string()
         }
@@ -404,7 +476,10 @@ pub fn decide_config(
     let target = target_override
         .map(resolve_target)
         .unwrap_or_else(|| resolve_target(&cfg.target_language));
-    let credential_endpoint = engine.credential_endpoint(&endpoint);
+    let credential_endpoint = cfg
+        .credential_endpoint_override
+        .clone()
+        .unwrap_or_else(|| engine.credential_endpoint(&endpoint));
     Decision::Plan(TranslatePlan {
         engine,
         endpoint,
@@ -412,6 +487,7 @@ pub fn decide_config(
         region: cfg.region.trim().to_string(),
         model,
         prompt: cfg.prompt.clone(),
+        profile_name: cfg.profile_name.trim().to_string(),
         target,
     })
 }
@@ -488,7 +564,7 @@ pub fn service_code(engine: EngineKind, code: &str) -> String {
         (EngineKind::DeepL, other) => other.to_uppercase(),
         (EngineKind::Google, "zh-Hans") => "zh-CN".into(),
         (EngineKind::Google, "zh-Hant") => "zh-TW".into(),
-        (EngineKind::Google, "pt-BR") => "pt".into(),
+        (EngineKind::Google, "pt-BR" | "pt-PT") => "pt".into(),
         (EngineKind::Google, "nb") => "no".into(),
         (EngineKind::Google, "he") => "iw".into(),
         (EngineKind::Microsoft, "pt-BR") => "pt".into(),
@@ -878,6 +954,7 @@ mod tests {
         assert_eq!(service_code(EngineKind::DeepL, "en"), "EN-US");
         assert_eq!(service_code(EngineKind::DeepL, "zh-Hans"), "ZH-HANS");
         assert_eq!(service_code(EngineKind::Google, "zh-Hans"), "zh-CN");
+        assert_eq!(service_code(EngineKind::Google, "pt-PT"), "pt");
         assert_eq!(service_code(EngineKind::Google, "he"), "iw");
         assert_eq!(service_code(EngineKind::Microsoft, "pt-PT"), "pt-pt");
         assert_eq!(service_code(EngineKind::Microsoft, "zh-Hans"), "zh-Hans");
@@ -904,6 +981,7 @@ mod tests {
             region: String::new(),
             model: "deepseek-chat".into(),
             prompt: "prompt-a".into(),
+            profile_name: String::new(),
             target: "zh-Hans".into(),
         };
         let mut other_prompt = base_plan.clone();
@@ -918,6 +996,77 @@ mod tests {
         assert_ne!(
             build_cache_key(&base_plan, "1:10"),
             build_cache_key(&other_model, "1:10")
+        );
+    }
+
+    #[test]
+    fn custom_named_endpoints_resolve_independently_and_isolate_credentials() {
+        let mut prefs = AppPreferences {
+            translation_engine: "openai_compat".into(),
+            translation_openai_preset: format_custom_preset_id(2),
+            translation_custom_endpoints: vec![
+                CustomTranslationEndpoint {
+                    id: 1,
+                    name: "公司网关".into(),
+                    api_url: "https://llm.example.com/v1".into(),
+                    model: "qwen-plus".into(),
+                    prompt: "Prompt A".into(),
+                },
+                CustomTranslationEndpoint {
+                    id: 2,
+                    name: "个人代理".into(),
+                    api_url: "https://llm.example.com/v1".into(),
+                    model: "gpt-4o-mini".into(),
+                    prompt: "Prompt B".into(),
+                },
+            ],
+            ..Default::default()
+        };
+
+        let cfg2 = TranslateConfig::from_prefs(&prefs);
+        let Decision::Plan(plan2) =
+            decide_config(&cfg2, Surface::Reader, true, None, false, Some(true), true)
+        else {
+            panic!("expected Plan for custom endpoint 2");
+        };
+        assert_eq!(plan2.endpoint, "https://llm.example.com/v1");
+        assert_eq!(plan2.model, "gpt-4o-mini");
+        assert_eq!(plan2.prompt, "Prompt B");
+        assert_eq!(plan2.profile_name, "个人代理");
+        assert_eq!(plan2.credential_endpoint, "custom-endpoint:2");
+        assert_eq!(plan2.display_engine(), "个人代理 (gpt-4o-mini)");
+
+        prefs.translation_openai_preset = format_custom_preset_id(1);
+        let cfg1 = TranslateConfig::from_prefs(&prefs);
+        let Decision::Plan(plan1) =
+            decide_config(&cfg1, Surface::Reader, true, None, false, Some(true), true)
+        else {
+            panic!("expected Plan for custom endpoint 1");
+        };
+        assert_eq!(plan1.profile_name, "公司网关");
+        assert_eq!(plan1.credential_endpoint, "custom-endpoint:1");
+        assert_ne!(plan1.credential_endpoint, plan2.credential_endpoint);
+    }
+
+    #[test]
+    fn libretranslate_uses_dedicated_url_with_legacy_fallback() {
+        let mut prefs = AppPreferences {
+            translation_engine: "libretranslate".into(),
+            translation_api_url: "http://127.0.0.1:5000".into(),
+            translation_libre_url: String::new(),
+            ..Default::default()
+        };
+        let legacy_cfg = TranslateConfig::from_prefs(&prefs);
+        assert_eq!(
+            legacy_cfg.effective_endpoint(EngineKind::LibreTranslate),
+            "http://127.0.0.1:5000"
+        );
+
+        prefs.translation_libre_url = "https://lt.example.com/".into();
+        let dedicated_cfg = TranslateConfig::from_prefs(&prefs);
+        assert_eq!(
+            dedicated_cfg.effective_endpoint(EngineKind::LibreTranslate),
+            "https://lt.example.com"
         );
     }
 }

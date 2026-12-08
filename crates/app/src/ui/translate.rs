@@ -69,8 +69,17 @@ pub(crate) fn annotation_for_target(app: &HylkiApp, target: &str) -> String {
     let engine_name = EngineKind::from_config(&cfg.engine)
         .map(|kind| {
             let model = cfg.effective_model(kind);
-            if kind == EngineKind::OpenAiCompat && !model.is_empty() {
-                format!("{} ({model})", kind.label())
+            if kind == EngineKind::OpenAiCompat {
+                let base_name = if !cfg.profile_name.trim().is_empty() {
+                    cfg.profile_name.trim()
+                } else {
+                    kind.label()
+                };
+                if !model.is_empty() {
+                    format!("{base_name} ({model})")
+                } else {
+                    base_name.to_string()
+                }
             } else {
                 kind.label().to_string()
             }

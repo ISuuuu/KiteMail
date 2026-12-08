@@ -401,6 +401,17 @@ pub struct SmartFolderConfig {
     pub account_email: String,
 }
 
+/// 翻译：用户自定义命名的 OpenAI 兼容接口配置。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomTranslationEndpoint {
+    pub id: u32,
+    pub name: String,
+    pub api_url: String,
+    pub model: String,
+    pub prompt: String,
+}
+
 /// User interface & sync preferences persisted in `preferences.toml`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -886,15 +897,21 @@ pub struct AppPreferences {
     /// WP-06 翻译：翻译引擎（`"off"` / `"openai_compat"` / `"deepl"` / `"google"` / `"microsoft"` / `"libretranslate"`，兼容历史值 `"local_llm"`）。
     #[serde(default = "default_translation_engine")]
     pub translation_engine: String,
-    /// WP-06 翻译：服务端 URL（OpenAI 兼容 / LibreTranslate）。
+    /// WP-06 翻译：服务端 URL（OpenAI 兼容内置预设/旧自定义配置）。
     #[serde(default)]
     pub translation_api_url: String,
+    /// 翻译：LibreTranslate 服务端 URL（与 OpenAI 兼容地址隔离，避免切引擎互相覆盖）。
+    #[serde(default)]
+    pub translation_libre_url: String,
     /// 翻译：Microsoft Translator 资源区域（空表示全球资源）。
     #[serde(default)]
     pub translation_region: String,
-    /// 翻译：OpenAI 兼容常用接口预设 ID（默认 `"deepseek"`）。
+    /// 翻译：OpenAI 兼容常用接口预设 ID（默认 `"deepseek"`，或 `"custom:<id>"` 指向自定义命名接口）。
     #[serde(default = "default_translation_openai_preset")]
     pub translation_openai_preset: String,
+    /// 翻译：用户自定义命名的 OpenAI 兼容接口列表。
+    #[serde(default)]
+    pub translation_custom_endpoints: Vec<CustomTranslationEndpoint>,
     /// 翻译：OpenAI 兼容模型名称（空表示跟随预设默认模型）。
     #[serde(default)]
     pub translation_model: String,
@@ -1440,8 +1457,10 @@ impl Default for AppPreferences {
             smart_folders: Vec::new(),
             translation_engine: default_translation_engine(),
             translation_api_url: String::new(),
+            translation_libre_url: String::new(),
             translation_region: String::new(),
             translation_openai_preset: default_translation_openai_preset(),
+            translation_custom_endpoints: Vec::new(),
             translation_model: String::new(),
             translation_prompt: String::new(),
             translation_target_language: default_system_key(),
@@ -4167,8 +4186,16 @@ smtp_separate_credentials = false
             openpgp_wkd_lookup: true,
             cloud_auto_upload_threshold_mb: 50,
             translation_engine: "deepl".to_string(),
+            translation_libre_url: "http://127.0.0.1:5000".to_string(),
             translation_region: "eastasia".to_string(),
-            translation_openai_preset: "openai".to_string(),
+            translation_openai_preset: "custom:1".to_string(),
+            translation_custom_endpoints: vec![CustomTranslationEndpoint {
+                id: 1,
+                name: "公司网关".to_string(),
+                api_url: "https://llm.example.com/v1".to_string(),
+                model: "qwen-max".to_string(),
+                prompt: "Translate to {{target}}.".to_string(),
+            }],
             translation_model: "gpt-4o-mini".to_string(),
             translation_prompt: "Translate into {{target}}.".to_string(),
             mcp_enabled: true,
@@ -4184,6 +4211,8 @@ smtp_separate_credentials = false
         assert_eq!(legacy.cloud_auto_upload_threshold_mb, 25);
         assert_eq!(legacy.mcp_socket_path, r"\\.\pipe\kitemail-mcp");
         assert_eq!(legacy.translation_openai_preset, "deepseek");
+        assert_eq!(legacy.translation_libre_url, "");
+        assert!(legacy.translation_custom_endpoints.is_empty());
         assert_eq!(legacy.translation_region, "");
         assert_eq!(legacy.translation_model, "");
         assert_eq!(legacy.translation_prompt, "");

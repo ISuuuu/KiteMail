@@ -224,9 +224,12 @@ impl MessageWindow {
                             != next_prefs.reader_toolbar_fold_right
                         || this.prefs.translation_engine != next_prefs.translation_engine
                         || this.prefs.translation_api_url != next_prefs.translation_api_url
+                        || this.prefs.translation_libre_url != next_prefs.translation_libre_url
                         || this.prefs.translation_region != next_prefs.translation_region
                         || this.prefs.translation_openai_preset
                             != next_prefs.translation_openai_preset
+                        || this.prefs.translation_custom_endpoints
+                            != next_prefs.translation_custom_endpoints
                         || this.prefs.translation_model != next_prefs.translation_model
                         || this.prefs.translation_prompt != next_prefs.translation_prompt
                         || this.prefs.translation_target_language
