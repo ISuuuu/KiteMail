@@ -1,7 +1,7 @@
-//! 偏好设置 — 翻译服务页（按需初始化 URL / 密钥输入框与测试状态）。
+//! 偏好设置 — 翻译服务页（支持 OpenAI 兼容 / DeepSeek、DeepL、Google、Microsoft、LibreTranslate）。
 
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::{h_flex, v_flex, Disableable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
@@ -9,36 +9,36 @@ use gpui_kit::{
     Window,
 };
 use kitemail_mail_core::config::AppPreferences;
+use kitemail_mail_core::translate::{
+    self, find_openai_preset, normalize_openai_base, EngineKind, TranslateConfig,
+    DEFAULT_TRANSLATION_PROMPT, LANGUAGES, OPENAI_PRESETS,
+};
 
 use crate::app::HylkiApp;
 use crate::theme::HylkiPalette;
 use crate::ui::preferences::widgets::{
-    combo_button, feedback_banner, pref_switch, setting_group, setting_row, CARD_MAX_WIDTH,
+    combo_button, combo_button_dynamic, feedback_banner, pref_switch, setting_group, setting_row,
+    CARD_MAX_WIDTH,
 };
 use crate::ui::preferences::SettingsWindow;
 
 const TRANSLATION_ENGINES: &[(&str, &str)] = &[
     ("关闭", "off"),
+    ("OpenAI 兼容（DeepSeek / 本地 LLM 等）", "openai_compat"),
+    ("DeepL", "deepl"),
+    ("Google Cloud Translation", "google"),
+    ("Microsoft Translator", "microsoft"),
     ("LibreTranslate（自建/开源）", "libretranslate"),
-    ("DeepL API", "deepl"),
-    ("Google Translate", "google"),
-    ("本地 LLM（复用本机推理服务）", "local_llm"),
-];
-
-const TRANSLATION_TARGETS: &[(&str, &str)] = &[
-    ("跟随应用界面语言", "system"),
-    ("简体中文 (zh-CN)", "zh-CN"),
-    ("English (en)", "en"),
-    ("日本語 (ja)", "ja"),
-    ("한국어 (ko)", "ko"),
-    ("Français (fr)", "fr"),
-    ("Deutsch (de)", "de"),
-    ("Español (es)", "es"),
 ];
 
 pub(crate) struct TranslationTabState {
     pub(crate) url_input: Entity<InputState>,
     pub(crate) key_input: Entity<InputState>,
+    pub(crate) region_input: Entity<InputState>,
+    pub(crate) model_input: Entity<InputState>,
+    pub(crate) prompt_input: Entity<TextareaState>,
+    pub(crate) fetched_models: Vec<String>,
+    pub(crate) fetching_models: bool,
     pub(crate) feedback: Option<(bool, SharedString)>,
     pub(crate) testing: bool,
 }
@@ -49,28 +49,83 @@ impl TranslationTabState {
         window: &mut Window,
         cx: &mut Context<SettingsWindow>,
     ) -> Self {
+        let initial_url = initial_url_value(prefs);
+        let initial_model = initial_model_value(prefs);
         Self {
             url_input: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("服务地址（如：http://127.0.0.1:5000）")
-                    .default_value(prefs.translation_api_url.clone())
+                    .placeholder("服务地址（如：https://api.deepseek.com 或 http://127.0.0.1:5000）")
+                    .default_value(initial_url)
             }),
             key_input: cx.new(|cx| {
                 InputState::new(window, cx)
                     .masked(true)
-                    .placeholder("API Key（如需鉴权）")
+                    .placeholder("API Key（本地回环或无鉴权部署可留空）")
             }),
+            region_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("资源区域（全球资源留空，如 eastasia / westeurope）")
+                    .default_value(prefs.translation_region.clone())
+            }),
+            model_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("模型名称（如 deepseek-chat / gpt-4o-mini / qwen2.5:7b）")
+                    .default_value(initial_model)
+            }),
+            prompt_input: cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .auto_grow(3, 6)
+                    .placeholder(format!(
+                        "留空则使用默认提示词（支持 {{{{target}}}} 代表目标语言）：\n{DEFAULT_TRANSLATION_PROMPT}"
+                    ))
+                    .default_value(prefs.translation_prompt.clone())
+            }),
+            fetched_models: Vec::new(),
+            fetching_models: false,
             feedback: None,
             testing: false,
         }
     }
 }
 
+fn initial_url_value(prefs: &AppPreferences) -> String {
+    if !prefs.translation_api_url.trim().is_empty() {
+        return prefs.translation_api_url.clone();
+    }
+    if EngineKind::from_config(&prefs.translation_engine) == Some(EngineKind::OpenAiCompat) {
+        return find_openai_preset(&prefs.translation_openai_preset)
+            .map(|p| p.base_url.to_string())
+            .unwrap_or_default();
+    }
+    String::new()
+}
+
+fn initial_model_value(prefs: &AppPreferences) -> String {
+    if !prefs.translation_model.trim().is_empty() {
+        return prefs.translation_model.clone();
+    }
+    if EngineKind::from_config(&prefs.translation_engine) == Some(EngineKind::OpenAiCompat) {
+        return find_openai_preset(&prefs.translation_openai_preset)
+            .map(|p| p.default_model.to_string())
+            .unwrap_or_default();
+    }
+    String::new()
+}
+
 /// 校验并规范化翻译服务端点 URL（仅允许合法的 `http://` 或 `https://` 地址）。
 pub(crate) fn validate_translation_endpoint_url(raw: &str) -> Result<String, String> {
-    let normalized = kitemail_mail_core::translate::normalize_endpoint(raw);
+    let normalized = translate::normalize_endpoint(raw);
+    validate_normalized_http_url(&normalized)
+}
+
+fn validate_openai_endpoint_url(raw: &str) -> Result<String, String> {
+    let normalized = normalize_openai_base(raw);
+    validate_normalized_http_url(&normalized)
+}
+
+fn validate_normalized_http_url(normalized: &str) -> Result<String, String> {
     if normalized.is_empty() {
-        return Err("请先填写翻译服务地址（如 http://127.0.0.1:5000）".to_string());
+        return Err("请先填写翻译服务地址（如 https://api.deepseek.com）".to_string());
     }
     let lower = normalized.to_ascii_lowercase();
     let rest = lower
@@ -96,7 +151,7 @@ pub(crate) fn validate_translation_endpoint_url(raw: &str) -> Result<String, Str
     if host.is_empty() {
         return Err("翻译服务地址缺少主机名".to_string());
     }
-    Ok(normalized)
+    Ok(normalized.to_string())
 }
 
 impl SettingsWindow {
@@ -123,58 +178,282 @@ impl SettingsWindow {
         let Some(tab) = self.tabs.translation.as_ref() else {
             return;
         };
-        let url = self.app.read(cx).prefs.translation_api_url.clone();
+        let prefs = self.app.read(cx).prefs.clone();
+        let url = initial_url_value(&prefs);
+        let region = prefs.translation_region.clone();
+        let model = initial_model_value(&prefs);
+        let prompt = prefs.translation_prompt.clone();
+
         let url_input = tab.url_input.clone();
         let key_input = tab.key_input.clone();
+        let region_input = tab.region_input.clone();
+        let model_input = tab.model_input.clone();
+        let prompt_input = tab.prompt_input.clone();
+
         url_input.update(cx, |s, cx| s.set_value(url, window, cx));
         key_input.update(cx, |s, cx| s.set_value(String::new(), window, cx));
+        region_input.update(cx, |s, cx| s.set_value(region, window, cx));
+        model_input.update(cx, |s, cx| s.set_value(model, window, cx));
+        prompt_input.update(cx, |s, cx| s.set_value(prompt, window, cx));
+
         if let Some(tab) = self.tabs.translation.as_mut() {
+            tab.fetched_models.clear();
+            tab.fetching_models = false;
             tab.feedback = None;
         }
     }
 
-    pub(crate) fn save_translation_config(&mut self, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.translation.as_mut() else {
+    fn current_translate_config(&self, cx: &Context<Self>) -> TranslateConfig {
+        let prefs = &self.app.read(cx).prefs;
+        let mut cfg = TranslateConfig::from_prefs(prefs);
+        if let Some(tab) = self.tabs.translation.as_ref() {
+            cfg.api_url = tab.url_input.read(cx).value().trim().to_string();
+            cfg.region = tab.region_input.read(cx).value().trim().to_string();
+            cfg.model = tab.model_input.read(cx).value().trim().to_string();
+            cfg.prompt = tab.prompt_input.read(cx).value().trim().to_string();
+        }
+        cfg
+    }
+
+    pub(crate) fn select_openai_preset(
+        &mut self,
+        preset_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(preset) = find_openai_preset(preset_id) else {
             return;
         };
-        if tab.testing {
-            return;
-        }
-        let engine = self.app.read(cx).prefs.translation_engine.clone();
-        if kitemail_mail_core::translate::EngineKind::from_config(&engine).is_none() {
-            tab.testing = false;
-            tab.feedback = Some((
-                false,
-                SharedString::from("请先选择已接入的翻译引擎（LibreTranslate）"),
-            ));
+        let preset_id_owned = preset.id.to_string();
+        let next_url = preset.base_url.to_string();
+        let next_model = preset.default_model.to_string();
+        let apply_defaults = preset.id != "custom";
+
+        self.app.update(cx, |app, cx| {
+            let preset_id_for_prefs = preset_id_owned.clone();
+            let url_for_prefs = next_url.clone();
+            let model_for_prefs = next_model.clone();
+            app.mutate_preferences(cx, move |prefs| {
+                prefs.translation_openai_preset = preset_id_for_prefs;
+                if apply_defaults {
+                    prefs.translation_api_url = url_for_prefs;
+                    prefs.translation_model = model_for_prefs;
+                }
+            });
             cx.notify();
+        });
+
+        if let Some(tab) = self.tabs.translation.as_mut() {
+            tab.fetched_models.clear();
+            tab.feedback = None;
+            if apply_defaults {
+                let url_input = tab.url_input.clone();
+                let model_input = tab.model_input.clone();
+                url_input.update(cx, |s, cx| s.set_value(next_url, window, cx));
+                model_input.update(cx, |s, cx| s.set_value(next_model, window, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn fetch_openai_models_action(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tabs.translation.as_ref() else {
+            return;
+        };
+        if tab.testing || tab.fetching_models {
             return;
         }
         let raw_url = tab.url_input.read(cx).value().trim().to_string();
-        let normalized_url = match validate_translation_endpoint_url(&raw_url) {
+        let key_input = tab.key_input.read(cx).value().trim().to_string();
+        let endpoint = match validate_openai_endpoint_url(&raw_url) {
             Ok(u) => u,
             Err(err) => {
-                tab.feedback = Some((false, SharedString::from(err)));
+                if let Some(tab) = self.tabs.translation.as_mut() {
+                    tab.feedback = Some((false, SharedString::from(err)));
+                }
                 cx.notify();
                 return;
             }
         };
+
+        if let Some(tab) = self.tabs.translation.as_mut() {
+            tab.fetching_models = true;
+            tab.feedback = None;
+        }
+        cx.notify();
+
+        let window_handle = window.window_handle();
+        let app_entity = self.app.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let key = if key_input.is_empty() {
+                        kitemail_mail_core::secrets::load_translation_api_key(
+                            EngineKind::OpenAiCompat.config_key(),
+                            &endpoint,
+                        )
+                        .map_err(|e| format!("读取翻译 API Key 失败：{e}"))?
+                    } else {
+                        Some(key_input)
+                    };
+                    translate::fetch_openai_models(&endpoint, key.as_deref())
+                        .map_err(|f| f.message())
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                let mut auto_fill_model: Option<String> = None;
+                if let Some(tab) = this.tabs.translation.as_mut() {
+                    tab.fetching_models = false;
+                    match result {
+                        Ok(models) => {
+                            let count = models.len();
+                            if tab.model_input.read(cx).value().trim().is_empty() {
+                                auto_fill_model = models.first().cloned();
+                            }
+                            tab.fetched_models = models;
+                            tab.feedback = Some(if count == 0 {
+                                (
+                                    false,
+                                    SharedString::from("接口连接正常，但未返回任何可用模型"),
+                                )
+                            } else {
+                                (
+                                    true,
+                                    SharedString::from(format!(
+                                        "已获取 {count} 个可用模型，可在下方下拉列表选择"
+                                    )),
+                                )
+                            });
+                        }
+                        Err(err) => {
+                            tab.feedback =
+                                Some((false, SharedString::from(format!("获取模型失败：{err}"))));
+                        }
+                    }
+                }
+                if let Some(model) = auto_fill_model {
+                    let model_for_prefs = model.clone();
+                    app_entity.update(cx, |app, cx| {
+                        app.mutate_preferences(cx, move |prefs| {
+                            prefs.translation_model = model_for_prefs;
+                        });
+                    });
+                    if let Some(tab) = this.tabs.translation.as_ref() {
+                        let model_input = tab.model_input.clone();
+                        let _ = window_handle.update(cx, |_, window, cx| {
+                            model_input.update(cx, |s, cx| s.set_value(model, window, cx));
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn save_translation_config(&mut self, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.translation.as_ref() else {
+            return;
+        };
+        if tab.testing || tab.fetching_models {
+            return;
+        }
+        let cfg = self.current_translate_config(cx);
+        let Some(engine) = EngineKind::from_config(&cfg.engine) else {
+            if let Some(tab) = self.tabs.translation.as_mut() {
+                tab.feedback = Some((false, SharedString::from("请先选择翻译服务")));
+            }
+            cx.notify();
+            return;
+        };
+
+        let normalized_url = match engine {
+            EngineKind::OpenAiCompat => match validate_openai_endpoint_url(&cfg.api_url) {
+                Ok(u) => u,
+                Err(err) => {
+                    if let Some(tab) = self.tabs.translation.as_mut() {
+                        tab.feedback = Some((false, SharedString::from(err)));
+                    }
+                    cx.notify();
+                    return;
+                }
+            },
+            EngineKind::LibreTranslate => match validate_translation_endpoint_url(&cfg.api_url) {
+                Ok(u) => u,
+                Err(err) => {
+                    if let Some(tab) = self.tabs.translation.as_mut() {
+                        tab.feedback = Some((false, SharedString::from(err)));
+                    }
+                    cx.notify();
+                    return;
+                }
+            },
+            EngineKind::DeepL | EngineKind::Google | EngineKind::Microsoft => String::new(),
+        };
+
+        let model_trimmed = cfg.model.trim().to_string();
+        if engine == EngineKind::OpenAiCompat && model_trimmed.is_empty() {
+            if let Some(tab) = self.tabs.translation.as_mut() {
+                tab.feedback = Some((false, SharedString::from("请填写或获取模型名称")));
+            }
+            cx.notify();
+            return;
+        }
+
         let key = tab.key_input.read(cx).value().trim().to_string();
+        let region = cfg.region.trim().to_string();
+        let prompt = cfg.prompt.trim().to_string();
+        let credential_endpoint = engine.credential_endpoint(&normalized_url);
+
+        if let Err(err) = translate::ensure_secure_api_key_transport(
+            if engine.uses_custom_endpoint() {
+                &normalized_url
+            } else {
+                &credential_endpoint
+            },
+            (!key.is_empty()).then_some(key.as_str()),
+        ) {
+            if let Some(tab) = self.tabs.translation.as_mut() {
+                tab.feedback = Some((false, SharedString::from(err)));
+            }
+            cx.notify();
+            return;
+        }
+
         let app = self.app.clone();
-        let next_url = normalized_url.clone();
+        let url_for_prefs = normalized_url.clone();
+        let region_for_prefs = region.clone();
+        let model_for_prefs = model_trimmed.clone();
+        let prompt_for_prefs = prompt.clone();
         app.update(cx, |app, cx| {
             app.mutate_preferences(cx, move |prefs| {
-                prefs.translation_api_url = next_url;
+                if engine.uses_custom_endpoint() {
+                    prefs.translation_api_url = url_for_prefs;
+                }
+                if engine == EngineKind::Microsoft {
+                    prefs.translation_region = region_for_prefs;
+                }
+                if engine == EngineKind::OpenAiCompat {
+                    prefs.translation_model = model_for_prefs;
+                    prefs.translation_prompt = prompt_for_prefs;
+                }
             });
             cx.notify();
         });
+
         let Some(tab) = self.tabs.translation.as_mut() else {
             return;
         };
         if key.is_empty() {
             tab.feedback = Some((
                 true,
-                SharedString::from("已保存翻译服务地址（原有 API Key 保持不变）"),
+                SharedString::from("已保存翻译配置（原有 API Key 保持不变）"),
             ));
             cx.notify();
             return;
@@ -182,13 +461,14 @@ impl SettingsWindow {
         tab.testing = true;
         tab.feedback = None;
         cx.notify();
+        let engine_key = engine.config_key().to_string();
         cx.spawn(async move |this, cx| {
             let key_result = cx
                 .background_executor()
                 .spawn(async move {
                     kitemail_mail_core::secrets::save_translation_api_key(
-                        &engine,
-                        &normalized_url,
+                        &engine_key,
+                        &credential_endpoint,
                         &key,
                     )
                 })
@@ -204,7 +484,7 @@ impl SettingsWindow {
                                 key_input.update(cx, |s, cx| s.set_value("", window, cx));
                             });
                             tab.feedback =
-                                Some((true, SharedString::from("已保存翻译服务地址与 API Key")));
+                                Some((true, SharedString::from("已保存翻译配置与 API Key")));
                         }
                         Err(err) => {
                             tab.feedback =
@@ -222,49 +502,67 @@ impl SettingsWindow {
         let Some(tab) = self.tabs.translation.as_ref() else {
             return;
         };
-        if tab.testing {
+        if tab.testing || tab.fetching_models {
             return;
         }
-        let input_url = tab.url_input.read(cx).value().trim().to_string();
-        let (engine, saved_url) = {
-            let app = self.app.read(cx);
-            (
-                app.prefs.translation_engine.clone(),
-                app.prefs.translation_api_url.clone(),
-            )
-        };
-        let Some(tab) = self.tabs.translation.as_mut() else {
-            return;
-        };
-        if kitemail_mail_core::translate::EngineKind::from_config(&engine).is_none() {
-            tab.feedback = Some((
-                false,
-                SharedString::from("请先选择已接入的翻译引擎（LibreTranslate）"),
-            ));
+        let cfg = self.current_translate_config(cx);
+        let Some(engine) = EngineKind::from_config(&cfg.engine) else {
+            if let Some(tab) = self.tabs.translation.as_mut() {
+                tab.feedback = Some((false, SharedString::from("请先选择翻译服务")));
+            }
             cx.notify();
             return;
-        }
-        let candidate_url = if input_url.is_empty() {
+        };
+
+        let saved_url = self.app.read(cx).prefs.translation_api_url.clone();
+        let candidate_url = if cfg.api_url.trim().is_empty() {
             saved_url
         } else {
-            input_url
+            cfg.api_url.clone()
         };
-        let endpoint = match validate_translation_endpoint_url(&candidate_url) {
-            Ok(u) => u,
-            Err(err) => {
-                tab.feedback = Some((false, SharedString::from(err)));
-                cx.notify();
-                return;
+
+        let credential_endpoint = match engine {
+            EngineKind::OpenAiCompat => match validate_openai_endpoint_url(&candidate_url) {
+                Ok(u) => engine.credential_endpoint(&u),
+                Err(err) => {
+                    if let Some(tab) = self.tabs.translation.as_mut() {
+                        tab.feedback = Some((false, SharedString::from(err)));
+                    }
+                    cx.notify();
+                    return;
+                }
+            },
+            EngineKind::LibreTranslate => match validate_translation_endpoint_url(&candidate_url) {
+                Ok(u) => engine.credential_endpoint(&u),
+                Err(err) => {
+                    if let Some(tab) = self.tabs.translation.as_mut() {
+                        tab.feedback = Some((false, SharedString::from(err)));
+                    }
+                    cx.notify();
+                    return;
+                }
+            },
+            EngineKind::DeepL | EngineKind::Google | EngineKind::Microsoft => {
+                engine.credential_endpoint("")
             }
         };
-        tab.testing = true;
-        tab.feedback = None;
+
+        if let Some(tab) = self.tabs.translation.as_mut() {
+            tab.testing = true;
+            tab.feedback = None;
+        }
         cx.notify();
+
+        let engine_key = engine.config_key().to_string();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    kitemail_mail_core::secrets::save_translation_api_key(&engine, &endpoint, "")
+                    kitemail_mail_core::secrets::save_translation_api_key(
+                        &engine_key,
+                        &credential_endpoint,
+                        "",
+                    )
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -276,7 +574,7 @@ impl SettingsWindow {
                         key_input.update(cx, |s, cx| s.set_value("", window, cx));
                     });
                     tab.feedback = Some(match res {
-                        Ok(()) => (true, SharedString::from("已清除当前服务地址对应的 API Key")),
+                        Ok(()) => (true, SharedString::from("已清除当前服务对应的 API Key")),
                         Err(err) => (false, SharedString::from(format!("清除失败：{err}"))),
                     });
                 }
@@ -290,64 +588,49 @@ impl SettingsWindow {
         let Some(tab) = self.tabs.translation.as_ref() else {
             return;
         };
-        if tab.testing {
+        if tab.testing || tab.fetching_models {
             return;
         }
-        let url = tab.url_input.read(cx).value().trim().to_string();
+        let cfg = self.current_translate_config(cx);
         let key_input = tab.key_input.read(cx).value().trim().to_string();
-        let prefs = self.app.read(cx).prefs.clone();
-        let Some(tab) = self.tabs.translation.as_mut() else {
-            return;
-        };
-        match kitemail_mail_core::translate::decide(
-            &prefs.translation_engine,
-            &url,
-            &prefs.translation_target_language,
+
+        match translate::decide_config(
+            &cfg,
+            translate::Surface::Reader,
             true,
+            None,
+            false,
+            None,
             true,
-            true,
-            kitemail_mail_core::translate::Surface::Reader,
-            kitemail_mail_core::translate::TEST_SENTENCE,
         ) {
-            kitemail_mail_core::translate::Decision::Blocked(reason) => {
-                tab.testing = false;
-                tab.feedback = Some((false, SharedString::from(reason.message())));
+            translate::Decision::Blocked(reason) => {
+                if let Some(tab) = self.tabs.translation.as_mut() {
+                    tab.testing = false;
+                    tab.feedback = Some((false, SharedString::from(reason.message())));
+                }
                 cx.notify();
             }
-            kitemail_mail_core::translate::Decision::Plan(plan) => {
-                tab.testing = true;
-                tab.feedback = None;
+            translate::Decision::Plan(plan) => {
+                if let Some(tab) = self.tabs.translation.as_mut() {
+                    tab.testing = true;
+                    tab.feedback = None;
+                }
                 cx.notify();
                 cx.spawn(async move |this, cx| {
                     let result = cx
                         .background_executor()
                         .spawn(async move {
-                            let key = if key_input.is_empty() {
-                                kitemail_mail_core::secrets::load_translation_api_key(
-                                    plan.engine.config_key(),
-                                    &plan.endpoint,
-                                )
-                                .map_err(|e| format!("读取翻译 API Key 失败：{e}"))?
-                            } else {
-                                Some(key_input)
-                            };
-                            kitemail_mail_core::translate::engine_for(plan.engine.config_key())
-                                .ok_or_else(|| "所选翻译引擎尚未接入".to_string())?
-                                .translate(
-                                    &plan,
-                                    kitemail_mail_core::translate::TEST_SENTENCE,
-                                    key.as_deref(),
-                                )
-                                .map_err(|failure| failure.message())
+                            let override_key = (!key_input.is_empty()).then_some(key_input);
+                            translate::test_connection(&plan, override_key.as_deref())
                         })
                         .await;
                     let _ = this.update(cx, |this, cx| {
                         if let Some(tab) = this.tabs.translation.as_mut() {
                             tab.testing = false;
                             tab.feedback = Some(match result {
-                                Ok(text) => (
+                                Ok((src, dst)) => (
                                     true,
-                                    SharedString::from(format!("测试成功，译文示例：{text}")),
+                                    SharedString::from(format!("测试成功：「{src}」→「{dst}」")),
                                 ),
                                 Err(err) => (false, SharedString::from(format!("测试失败：{err}"))),
                             });
@@ -377,56 +660,256 @@ pub(crate) fn render_translation(
         (app.prefs.clone(), app.demo_mode)
     };
     let hl = win.highlighted_row_id;
+    let selected_engine = EngineKind::from_config(&prefs.translation_engine);
 
+    let canonical_engine_val = selected_engine.map(EngineKind::config_key).unwrap_or("off");
     let (engine_lbl, engine_cur) = TRANSLATION_ENGINES
         .iter()
-        .find(|(_, v)| *v == prefs.translation_engine)
+        .find(|(_, v)| *v == canonical_engine_val)
         .copied()
         .unwrap_or(("关闭", "off"));
-    let (target_lbl, target_cur) = TRANSLATION_TARGETS
-        .iter()
-        .find(|(_, v)| *v == prefs.translation_target_language)
-        .copied()
-        .unwrap_or(("跟随应用界面语言", "system"));
 
+    let target_options: Vec<(SharedString, String)> =
+        std::iter::once((SharedString::from("跟随应用界面语言"), "system".to_string()))
+            .chain(LANGUAGES.iter().map(|(code, name)| {
+                (
+                    SharedString::from(format!("{name} ({code})")),
+                    (*code).to_string(),
+                )
+            }))
+            .collect();
+    let target_cur = if prefs.translation_target_language.trim().is_empty()
+        || prefs
+            .translation_target_language
+            .eq_ignore_ascii_case("system")
+    {
+        "system".to_string()
+    } else {
+        translate::resolve_target(&prefs.translation_target_language)
+    };
+    let target_lbl = target_options
+        .iter()
+        .find(|(_, v)| *v == target_cur)
+        .map(|(l, _)| l.clone())
+        .unwrap_or_else(|| SharedString::from("跟随应用界面语言"));
+
+    let win_entity = cx.entity();
     let app_eng = app_entity.clone();
     let app_tgt = app_entity.clone();
-    let engine_wired =
-        kitemail_mail_core::translate::EngineKind::from_config(&prefs.translation_engine).is_some();
+    let busy = tab.testing || tab.fetching_models;
 
-    let engine_group = setting_group(
-        "翻译引擎",
-        Some("仅在您点击翻译时发送邮件文本到所选引擎"),
-        CARD_MAX_WIDTH,
-        vec![
-            setting_row(
-                "pref-translation-engine",
-                "翻译服务",
-                Some("支持 LibreTranslate / DeepL / Google / 本地 LLM"),
-                combo_button(
-                    "cb-trans-engine",
-                    engine_lbl,
-                    TRANSLATION_ENGINES,
-                    engine_cur,
-                    demo_mode,
-                    move |val, _, cx| {
-                        app_eng.update(cx, |app, cx| {
-                            app.mutate_preferences(cx, |prefs| {
-                                prefs.translation_engine = val.to_string();
-                            });
+    let mut engine_rows = vec![setting_row(
+        "pref-translation-engine",
+        "翻译服务",
+        Some("支持 OpenAI 兼容（DeepSeek 等）/ DeepL / Google / Microsoft / LibreTranslate"),
+        combo_button(
+            "cb-trans-engine",
+            engine_lbl,
+            TRANSLATION_ENGINES,
+            engine_cur,
+            demo_mode,
+            move |val, window, cx| {
+                let mut preset_url = None;
+                let mut preset_model = None;
+                app_eng.update(cx, |app, cx| {
+                    app.mutate_preferences(cx, |prefs| {
+                        prefs.translation_engine = val.to_string();
+                        if val == "openai_compat" && prefs.translation_api_url.trim().is_empty() {
+                            if let Some(preset) =
+                                find_openai_preset(&prefs.translation_openai_preset)
+                            {
+                                if preset.id != "custom" {
+                                    prefs.translation_api_url = preset.base_url.to_string();
+                                    preset_url = Some(preset.base_url.to_string());
+                                    if prefs.translation_model.trim().is_empty() {
+                                        prefs.translation_model = preset.default_model.to_string();
+                                        preset_model = Some(preset.default_model.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    cx.notify();
+                });
+                win_entity.update(cx, |win, cx| {
+                    if let Some(tab) = win.tabs.translation.as_mut() {
+                        tab.feedback = None;
+                        tab.fetched_models.clear();
+                        if let Some(u) = preset_url {
+                            let url_input = tab.url_input.clone();
+                            url_input.update(cx, |s, cx| s.set_value(u, window, cx));
+                        }
+                        if let Some(m) = preset_model {
+                            let model_input = tab.model_input.clone();
+                            model_input.update(cx, |s, cx| s.set_value(m, window, cx));
+                        }
+                    }
+                    cx.notify();
+                });
+            },
+        ),
+        demo_mode,
+        hl == Some("pref-translation-engine"),
+        p,
+    )];
+
+    if let Some(engine) = selected_engine {
+        if engine == EngineKind::OpenAiCompat {
+            let preset_options: Vec<(SharedString, String)> = OPENAI_PRESETS
+                .iter()
+                .map(|p| (SharedString::from(p.label), p.id.to_string()))
+                .collect();
+            let active_preset = find_openai_preset(&prefs.translation_openai_preset)
+                .unwrap_or_else(|| &OPENAI_PRESETS[OPENAI_PRESETS.len() - 1]);
+            let win_for_preset = cx.entity();
+            engine_rows.push(setting_row(
+                "pref-translation-openai-preset",
+                "常用接口预设",
+                Some("选择常见服务商自动填充接口地址与默认模型，或选「自定义」"),
+                combo_button_dynamic(
+                    "cb-trans-openai-preset",
+                    SharedString::from(active_preset.label),
+                    preset_options,
+                    active_preset.id.to_string(),
+                    demo_mode || busy,
+                    move |val, window, cx| {
+                        win_for_preset.update(cx, |win, cx| {
+                            win.select_openai_preset(&val, window, cx);
                         });
                     },
                 ),
                 demo_mode,
-                hl == Some("pref-translation-engine"),
+                false,
                 p,
-            ),
-            v_flex()
-                .w_full()
-                .px_4()
-                .py_3()
-                .gap_2()
-                .child(
+            ));
+        }
+
+        let mut form = v_flex().w_full().px_4().py_3().gap_2p5();
+
+        // 地址 / 密钥 / Region 按引擎动态显示
+        match engine {
+            EngineKind::OpenAiCompat => {
+                form = form
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(Input::new(&tab.url_input).cleanable(true)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(Input::new(&tab.key_input).cleanable(true)),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(Input::new(&tab.model_input).cleanable(true)),
+                            )
+                            .child(
+                                Button::new("trans-fetch-models-btn")
+                                    .outline()
+                                    .compact()
+                                    .disabled(demo_mode || busy)
+                                    .label(if tab.fetching_models {
+                                        "获取中…"
+                                    } else {
+                                        "获取模型"
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.fetch_openai_models_action(window, cx);
+                                    })),
+                            )
+                            .when(!tab.fetched_models.is_empty(), |row| {
+                                let model_opts: Vec<(SharedString, String)> = tab
+                                    .fetched_models
+                                    .iter()
+                                    .map(|m| (SharedString::from(m.clone()), m.clone()))
+                                    .collect();
+                                let current_model =
+                                    tab.model_input.read(cx).value().trim().to_string();
+                                let win_for_model = cx.entity();
+                                let app_for_model = app_entity.clone();
+                                row.child(combo_button_dynamic(
+                                    "cb-trans-fetched-models",
+                                    SharedString::from(format!(
+                                        "选择模型 ({})",
+                                        tab.fetched_models.len()
+                                    )),
+                                    model_opts,
+                                    current_model,
+                                    demo_mode || busy,
+                                    move |chosen, window, cx| {
+                                        let m_prefs = chosen.clone();
+                                        app_for_model.update(cx, |app, cx| {
+                                            app.mutate_preferences(cx, move |prefs| {
+                                                prefs.translation_model = m_prefs;
+                                            });
+                                        });
+                                        win_for_model.update(cx, |win, cx| {
+                                            if let Some(t) = win.tabs.translation.as_ref() {
+                                                let input = t.model_input.clone();
+                                                input.update(cx, |s, cx| {
+                                                    s.set_value(chosen, window, cx)
+                                                });
+                                            }
+                                            cx.notify();
+                                        });
+                                    },
+                                ))
+                            }),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap_1()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.text_muted)
+                                            .child("翻译提示词（System Prompt，支持 {{target}}）"),
+                                    )
+                                    .child(
+                                        Button::new("trans-reset-prompt-btn")
+                                            .ghost()
+                                            .compact()
+                                            .disabled(demo_mode || busy)
+                                            .label("恢复默认")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                let app = this.app.clone();
+                                                app.update(cx, |app, cx| {
+                                                    app.mutate_preferences(cx, |prefs| {
+                                                        prefs.translation_prompt.clear();
+                                                    });
+                                                });
+                                                if let Some(tab) = this.tabs.translation.as_ref() {
+                                                    let input = tab.prompt_input.clone();
+                                                    input.update(cx, |s, cx| {
+                                                        s.set_value(String::new(), window, cx)
+                                                    });
+                                                }
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .child(Textarea::new(&tab.prompt_input)),
+                    );
+            }
+            EngineKind::LibreTranslate => {
+                form = form.child(
                     h_flex()
                         .w_full()
                         .gap_2()
@@ -440,64 +923,102 @@ pub(crate) fn render_translation(
                                 .flex_1()
                                 .child(Input::new(&tab.key_input).cleanable(true)),
                         ),
-                )
-                .child(
+                );
+            }
+            EngineKind::Microsoft => {
+                form = form.child(
                     h_flex()
                         .w_full()
-                        .justify_end()
-                        .gap_1p5()
+                        .gap_2()
                         .child(
-                            Button::new("trans-clear-key-btn")
-                                .ghost()
-                                .compact()
-                                .disabled(demo_mode || !engine_wired || tab.testing)
-                                .label("清除密钥")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.clear_translation_api_key(cx);
-                                })),
+                            div()
+                                .flex_1()
+                                .child(Input::new(&tab.key_input).cleanable(true)),
                         )
                         .child(
-                            Button::new("trans-test-btn")
-                                .outline()
-                                .compact()
-                                .disabled(demo_mode || !engine_wired || tab.testing)
-                                .label(if tab.testing {
-                                    "正在测试…"
-                                } else {
-                                    "测试服务"
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.test_translation_service(cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("trans-save-btn")
-                                .outline()
-                                .compact()
-                                .disabled(demo_mode || !engine_wired || tab.testing)
-                                .label("保存服务地址与密钥")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.save_translation_config(cx);
-                                })),
+                            div()
+                                .flex_1()
+                                .child(Input::new(&tab.region_input).cleanable(true)),
                         ),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(p.text_muted)
-                        .child(if engine_wired {
-                            SharedString::from(
-                                "LibreTranslate：服务地址如 http://127.0.0.1:5000；\
-                                 API Key 留空将保留已保存密钥，如需移除请点「清除密钥」。",
-                            )
-                        } else {
-                            SharedString::from(
-                                "请先在上方选择已接入的翻译引擎（LibreTranslate）后再保存或测试。",
-                            )
-                        }),
-                )
-                .into_any_element(),
-        ],
+                );
+            }
+            EngineKind::DeepL | EngineKind::Google => {
+                form = form.child(Input::new(&tab.key_input).cleanable(true));
+            }
+        }
+
+        let hint = match engine {
+            EngineKind::OpenAiCompat => {
+                "API Key 存入 Windows 凭据管理器，留空保存则保留已有密钥；非本机地址禁止明文 http:// 传输密钥。HTML 邮件翻译时底层会自动保留邮件原有排版标签。"
+            }
+            EngineKind::DeepL => {
+                "使用 DeepL v2 API；免费版密钥（以 :fx 结尾）会自动路由到 api-free.deepl.com。"
+            }
+            EngineKind::Google => "使用 Google Cloud Translation v2 Basic API。",
+            EngineKind::Microsoft => {
+                "使用 Microsoft Translator v3 API；若为全球资源，区域（Region）可留空。"
+            }
+            EngineKind::LibreTranslate => {
+                "填写自建或公共 LibreTranslate 地址（如 http://127.0.0.1:5000）；无鉴权服务可将 API Key 留空。"
+            }
+        };
+
+        form = form
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_end()
+                    .gap_1p5()
+                    .child(
+                        Button::new("trans-clear-key-btn")
+                            .ghost()
+                            .compact()
+                            .disabled(demo_mode || busy)
+                            .label("清除密钥")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.clear_translation_api_key(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("trans-test-btn")
+                            .outline()
+                            .compact()
+                            .disabled(demo_mode || busy)
+                            .label(if tab.testing {
+                                "正在测试…"
+                            } else {
+                                "测试连接"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.test_translation_service(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("trans-save-btn")
+                            .outline()
+                            .compact()
+                            .disabled(demo_mode || busy)
+                            .label("保存配置")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.save_translation_config(cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(p.text_muted)
+                    .child(SharedString::from(hint)),
+            );
+
+        engine_rows.push(form.into_any_element());
+    }
+
+    let engine_group = setting_group(
+        "翻译引擎",
+        Some("仅在您点击翻译时发送邮件文本到所选引擎；OpenPGP 加密邮件不会外发"),
+        CARD_MAX_WIDTH,
+        engine_rows,
         p,
     );
 
@@ -508,18 +1029,18 @@ pub(crate) fn render_translation(
         vec![
             setting_row(
                 "pref-translation-target",
-                "翻译目标语言",
-                None,
-                combo_button(
+                "阅读默认目标语言",
+                Some("写信端可在翻译菜单中按封自选目标语言"),
+                combo_button_dynamic(
                     "cb-trans-target",
                     target_lbl,
-                    TRANSLATION_TARGETS,
+                    target_options,
                     target_cur,
                     demo_mode,
                     move |val, _, cx| {
                         app_tgt.update(cx, |app, cx| {
                             app.mutate_preferences(cx, |prefs| {
-                                prefs.translation_target_language = val.to_string();
+                                prefs.translation_target_language = val;
                             });
                         });
                     },
@@ -530,8 +1051,8 @@ pub(crate) fn render_translation(
             ),
             setting_row(
                 "pref-translation-reader",
-                "阅读器提供一键翻译",
-                Some("检测到非目标语言邮件时展示翻译按钮"),
+                "阅读器自动检测外语并提示翻译",
+                Some("本地离线检测正文语种，与目标语言不同时在卡片顶部提示翻译；也可随时从卡片 ⋯ 菜单手动翻译"),
                 pref_switch(
                     "sw-trans-reader",
                     prefs.translation_offer_reader,
@@ -545,8 +1066,8 @@ pub(crate) fn render_translation(
             ),
             setting_row(
                 "pref-translation-composer",
-                "写信器提供一键翻译",
-                Some("在写信工具栏中提供正文翻译入口"),
+                "写信器提供正文翻译入口",
+                Some("在写信工具栏中提供多语言翻译与一键还原入口"),
                 pref_switch(
                     "sw-trans-composer",
                     prefs.translation_offer_composer,

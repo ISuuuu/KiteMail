@@ -381,6 +381,7 @@ pub(crate) enum PopupOcclusionSource {
     ComposeFormatMenu,
     ComposeTemplateMenu,
     ComposeScheduleMenu,
+    ComposeTranslateMenu,
     SidebarTemplateMenu,
 }
 
@@ -416,6 +417,7 @@ pub(crate) fn is_mail_panel_occlusion_source(source: &PopupOcclusionSource) -> b
             | PopupOcclusionSource::ComposeFormatMenu
             | PopupOcclusionSource::ComposeTemplateMenu
             | PopupOcclusionSource::ComposeScheduleMenu
+            | PopupOcclusionSource::ComposeTranslateMenu
     )
 }
 
@@ -453,7 +455,8 @@ pub(crate) fn prune_unmounted_occlusion_sources(
         PopupOcclusionSource::ComposeFromMenu
         | PopupOcclusionSource::ComposeFormatMenu
         | PopupOcclusionSource::ComposeTemplateMenu
-        | PopupOcclusionSource::ComposeScheduleMenu => compose_visible,
+        | PopupOcclusionSource::ComposeScheduleMenu
+        | PopupOcclusionSource::ComposeTranslateMenu => compose_visible,
     });
     sources.len() != before
 }
@@ -1219,13 +1222,6 @@ pub(crate) enum PendingRowAction {
     ViewSource,
 }
 
-/// 审计第 19 项：翻译任务落到哪一端（决定回包写入哪份状态）。
-#[derive(Clone, Copy, Debug)]
-pub(super) enum TranslateTarget {
-    Reader(u32),
-    Composer,
-}
-
 #[derive(PartialEq)]
 pub(crate) struct ComposeWindowSnapshot {
     pub(super) ui_text_scale_percent: u32,
@@ -1393,8 +1389,10 @@ pub(crate) struct ComposeSession {
     pub(crate) pending_sends: Vec<PendingSend>,
     pub(super) send_ticker_running: bool,
     pub(super) next_send_token: u64,
-    /// 审计第 19 项：写信端翻译请求代际（写信会话切换后过期回包丢弃）。
+    /// 写信端翻译请求代际（写信会话切换后过期回包丢弃）。
     pub(super) compose_translation_generation: u64,
+    /// 本次会话上次写信翻译选用的目标语言（供翻译菜单置顶推荐）。
+    pub(crate) last_compose_translate_target: Option<String>,
 }
 
 /// 阅读器详情缓存、页内查找、附件抽屉与回执追踪状态。
@@ -1623,9 +1621,11 @@ pub(crate) struct HylkiApp {
     pub(crate) compose_cloud_prompt: Option<Vec<String>>,
     /// 审计第 18 项：正在上传到云盘的附件数（用于写信页「正在上传」状态条）。
     pub(crate) compose_cloud_busy: usize,
-    /// 审计第 19 项：阅读端翻译状态（按邮件 ID 绑定的一张可折叠译文卡片）。
-    pub(crate) reader_translation: Option<crate::ui::translate::ReaderTranslationState>,
-    /// 审计第 19 项：写信端翻译预览状态（先预览译文再应用，可撤销恢复原文）。
+    /// 阅读端翻译状态（按卡片 msg_id 绑定，支持原位显示译文与回切原文）。
+    pub(crate) reader_translations: HashMap<u32, crate::ui::translate::ReaderTranslationState>,
+    /// 阅读端离线语种检测缓存（`msg_id -> (文本长度, 检出语言)`），切邮件时清空。
+    pub(crate) reader_detected_languages: HashMap<u32, (usize, Option<String>)>,
+    /// 写信端翻译预览状态（先预览译文再应用，可撤销恢复原文）。
     pub(crate) compose_translation: Option<crate::ui::translate::ComposeTranslationState>,
     /// 写信字段内联校验错误与模板保存内联错误。
     pub(crate) compose_field_errors: ComposeFieldErrors,

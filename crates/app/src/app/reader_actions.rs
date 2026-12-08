@@ -538,6 +538,28 @@ impl HylkiApp {
                     self.answer_read_receipt(account_id, msg_id, send, false, cx);
                 }
             }
+            WebViewAction::CardTranslate(msg_id) => {
+                if find_tm(msg_id).is_some() {
+                    let already_done = self.reader_translations.get(&msg_id).is_some_and(|s| {
+                        matches!(s.run, crate::ui::translate::TranslateRunState::Done(_))
+                    });
+                    if already_done {
+                        self.toggle_reader_translation_visibility(msg_id, cx);
+                    } else {
+                        self.request_reader_translation(msg_id, true, cx);
+                    }
+                }
+            }
+            WebViewAction::CardTranslateToggle(msg_id) => {
+                if find_tm(msg_id).is_some() {
+                    self.toggle_reader_translation_visibility(msg_id, cx);
+                }
+            }
+            WebViewAction::CardTranslateDismiss(msg_id) => {
+                if find_tm(msg_id).is_some() {
+                    self.dismiss_reader_translation(msg_id, cx);
+                }
+            }
             WebViewAction::ScrollAnchor { .. } => {}
         }
     }
@@ -887,6 +909,12 @@ impl HylkiApp {
         if self.selected_message.take().is_some() {
             self.bump_selected_detail_rev();
         }
+        self.reader_translations.clear();
+        self.reader_detected_languages.clear();
+        self.reader_session.reader_translation_generation = self
+            .reader_session
+            .reader_translation_generation
+            .wrapping_add(1);
         let before = self.webview.popup_occlusion_sources.len();
         self.webview.popup_occlusion_sources.retain(|source| {
             !matches!(
@@ -919,7 +947,14 @@ impl HylkiApp {
             self.reader_session
                 .collapsed_thread_cards
                 .remove(&detail.id);
+            self.reader_detected_languages.remove(&detail.id);
         } else {
+            self.reader_translations.clear();
+            self.reader_detected_languages.clear();
+            self.reader_session.reader_translation_generation = self
+                .reader_session
+                .reader_translation_generation
+                .wrapping_add(1);
             let before = self.webview.popup_occlusion_sources.len();
             self.webview
                 .popup_occlusion_sources
@@ -1149,51 +1184,87 @@ impl HylkiApp {
         .detach();
     }
 
-    /// 查找账号的收件箱文件夹路径（B-2 Trash/Junk 恢复目标）。
-    pub(super) fn spawn_translation_job(
+    /// 离线检测指定卡片正文语种并按正文长度做会话内缓存。
+    pub(crate) fn detect_message_language(
         &mut self,
-        plan: kitemail_mail_core::translate::TranslatePlan,
-        text: String,
-        target: TranslateTarget,
-        generation: u64,
-        cx: &mut Context<Self>,
-    ) {
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { kitemail_mail_core::translate::run_translation(&plan, &text) })
-                .await;
-            let _ = this.update(cx, |app, cx| match target {
-                TranslateTarget::Reader(msg_id) => {
-                    app.finish_reader_translation(msg_id, generation, result, cx);
-                }
-                TranslateTarget::Composer => {
-                    app.finish_compose_translation(generation, result, cx);
-                }
-            });
-        })
-        .detach();
+        msg_id: u32,
+        body_html: Option<&str>,
+        body_text: &str,
+    ) -> Option<String> {
+        let src = crate::ui::translate::detection_source(body_html, body_text);
+        let len = src.len();
+        if let Some((cached_len, cached_lang)) = self.reader_detected_languages.get(&msg_id) {
+            if *cached_len == len {
+                return cached_lang.clone();
+            }
+        }
+        let detected = kitemail_mail_core::translate::detect(src);
+        self.reader_detected_languages
+            .insert(msg_id, (len, detected.clone()));
+        detected
     }
 
-    /// 阅读端入口：点「翻译正文」后按偏好决策，放行则后台翻译整段正文
-    /// （不含历史引用；原生卡片暂无选中提取能力，回包卡片上会注明）。
+    /// 判断指定卡片是否受 OpenPGP 加密保护（加密邮件严禁外发给第三方翻译服务）。
+    pub(crate) fn is_message_encrypted(
+        &self,
+        detail: &kitemail_mail_core::MessageDetail,
+        msg_id: u32,
+    ) -> bool {
+        if detail.id == msg_id && detail.pgp_status.as_ref().is_some_and(|p| p.encrypted) {
+            return true;
+        }
+        if let Some(tm) = detail.thread_messages.iter().find(|m| m.id == msg_id) {
+            return tm.body_text.contains("-----BEGIN PGP MESSAGE-----");
+        }
+        detail.id == msg_id && detail.body_text.contains("-----BEGIN PGP MESSAGE-----")
+    }
+
+    /// 阅读器标题栏当前应展示的主题（锚点邮件显示译文时替换为译后主题）。
+    pub(crate) fn shown_subject_for_reader(
+        &self,
+        detail: &kitemail_mail_core::MessageDetail,
+    ) -> String {
+        if let Some(state) = self.reader_translations.get(&detail.id) {
+            if state.show_translation {
+                if let crate::ui::translate::TranslateRunState::Done(ref t) = state.run {
+                    if let Some(ref subj) = t.subject {
+                        if !subj.trim().is_empty() {
+                            return subj.clone();
+                        }
+                    }
+                }
+            }
+        }
+        detail.subject.clone()
+    }
+
+    /// 阅读端翻译入口：按 `msg_id` 取出邮件负载，通过配置与加密校验后在后台原位翻译。
     pub(crate) fn request_reader_translation(
         &mut self,
         msg_id: u32,
-        body_text: &str,
+        manual: bool,
         cx: &mut Context<Self>,
     ) {
-        let text = crate::ui::translate::translate_main_body(body_text);
-        let prefs = &self.prefs;
-        let decision = kitemail_mail_core::translate::decide(
-            &prefs.translation_engine,
-            &prefs.translation_api_url,
-            &prefs.translation_target_language,
-            true,
-            prefs.translation_offer_reader,
-            prefs.translation_offer_composer,
+        let Some(detail) = self.selected_message.as_ref().cloned() else {
+            return;
+        };
+        let Some((body_html, body_text, subject, rfc_id)) =
+            crate::ui::translate::message_payload_for_id(&detail, msg_id)
+        else {
+            return;
+        };
+        let encrypted = self.is_message_encrypted(&detail, msg_id);
+        let text_present = body_html.as_deref().is_some_and(|h| !h.trim().is_empty())
+            || !body_text.trim().is_empty();
+        let cfg = kitemail_mail_core::translate::TranslateConfig::from_prefs(&self.prefs);
+        let decision = kitemail_mail_core::translate::decide_config(
+            &cfg,
             kitemail_mail_core::translate::Surface::Reader,
-            &text,
+            manual,
+            None,
+            encrypted,
+            None,
+            text_present,
         );
         match decision {
             kitemail_mail_core::translate::Decision::Blocked(reason) => {
@@ -1206,58 +1277,84 @@ impl HylkiApp {
                 );
             }
             kitemail_mail_core::translate::Decision::Plan(plan) => {
-                self.reader_session.reader_translation_generation += 1;
+                self.reader_session.reader_translation_generation = self
+                    .reader_session
+                    .reader_translation_generation
+                    .wrapping_add(1);
                 let generation = self.reader_session.reader_translation_generation;
-                self.reader_translation = Some(crate::ui::translate::ReaderTranslationState {
+                self.reader_translations.insert(
                     msg_id,
-                    generation,
-                    run: crate::ui::translate::TranslateRunState::Loading,
-                    show_translation: true,
-                });
-                self.spawn_translation_job(
-                    plan,
-                    text,
-                    TranslateTarget::Reader(msg_id),
-                    generation,
-                    cx,
+                    crate::ui::translate::ReaderTranslationState {
+                        msg_id,
+                        generation,
+                        run: crate::ui::translate::TranslateRunState::Loading,
+                        show_translation: true,
+                    },
                 );
+                let cache_scope = if rfc_id.trim().is_empty() {
+                    format!("{}:{msg_id}", detail.account_id)
+                } else {
+                    format!("{}:{msg_id}:{rfc_id}", detail.account_id)
+                };
+                cx.spawn(async move |this, cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move {
+                            kitemail_mail_core::translate::translate_message_in_place(
+                                &plan,
+                                body_html.as_deref(),
+                                &body_text,
+                                &subject,
+                                Some(&cache_scope),
+                            )
+                        })
+                        .await;
+                    let _ = this.update(cx, |app, cx| {
+                        app.finish_reader_translation(msg_id, generation, result, cx);
+                    });
+                })
+                .detach();
                 cx.notify();
             }
         }
     }
 
-    /// 阅读端回包：邮件 ID 或代际任一变化（切走邮件 / 又发起新请求）即丢弃。
+    /// 阅读端回包：邮件已切走或卡片已发起更新请求则丢弃。
     pub(super) fn finish_reader_translation(
         &mut self,
         msg_id: u32,
         generation: u64,
-        result: Result<String, String>,
+        result: Result<kitemail_mail_core::translate::TranslatedMessage, String>,
         cx: &mut Context<Self>,
     ) {
-        let Some(state) = self.reader_translation.as_mut() else {
+        let Some(state) = self.reader_translations.get_mut(&msg_id) else {
             return;
         };
         if state.msg_id != msg_id || state.generation != generation {
             return;
         }
         state.run = match result {
-            Ok(text) => crate::ui::translate::TranslateRunState::Done(text),
+            Ok(msg) => crate::ui::translate::TranslateRunState::Done(msg),
             Err(err) => crate::ui::translate::TranslateRunState::Failed(err),
         };
         cx.notify();
     }
 
-    /// 译文 / 原文回切。
-    pub(crate) fn toggle_reader_translation_visibility(&mut self, cx: &mut Context<Self>) {
-        if let Some(state) = self.reader_translation.as_mut() {
+    /// 译文 / 原文回切（指定卡片）。
+    pub(crate) fn toggle_reader_translation_visibility(
+        &mut self,
+        msg_id: u32,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(state) = self.reader_translations.get_mut(&msg_id) {
             state.show_translation = !state.show_translation;
             cx.notify();
         }
     }
 
-    /// 收起阅读端译文卡片。
-    pub(crate) fn dismiss_reader_translation(&mut self, cx: &mut Context<Self>) {
-        if self.reader_translation.take().is_some() {
+    /// 关闭并移除指定卡片的译文状态。
+    pub(crate) fn dismiss_reader_translation(&mut self, msg_id: u32, cx: &mut Context<Self>) {
+        if self.reader_translations.remove(&msg_id).is_some() {
             cx.notify();
         }
     }

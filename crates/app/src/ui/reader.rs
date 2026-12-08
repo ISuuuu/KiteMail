@@ -48,6 +48,24 @@ const HEADER_HEIGHT: f32 = 48.0;
 /// 卡片头像尺寸。
 const CARD_AVATAR: f32 = 34.0;
 
+fn card_translation_menu_action(
+    app: &HylkiApp,
+    detail: &MessageDetail,
+    msg_id: u32,
+) -> Option<(&'static str, bool)> {
+    if app.is_message_encrypted(detail, msg_id) {
+        return None;
+    }
+    let wired = crate::ui::translate::engine_wired(app);
+    let state = app.reader_translations.get(&msg_id);
+    let label = crate::ui::translate::card_menu_translation_label(state, wired)?;
+    let is_toggle = matches!(
+        state,
+        Some(st) if matches!(st.run, crate::ui::translate::TranslateRunState::Done(_))
+    );
+    Some((label, is_toggle))
+}
+
 /// 为单张会话卡片构造独立的 `...` 更多操作菜单（B-2：回复 / 回复全部 / 转发 /
 /// 标为未读 / 星标切换 / 归档 / 删除 / 导出 .eml / 复制正文 / 查看原文）。
 fn build_card_more_menu(
@@ -55,6 +73,7 @@ fn build_card_more_menu(
     show_raw_source: bool,
     demo_mode: bool,
     eml_exporting: bool,
+    translation_action: Option<(&'static str, bool)>,
     cx: &mut Context<HylkiApp>,
 ) -> gpui_kit::AnyElement {
     let entity = cx.entity();
@@ -84,6 +103,7 @@ fn build_card_more_menu(
             let e_eml = entity.clone();
             let e_copy = entity.clone();
             let e_raw = entity.clone();
+            let e_tr = entity.clone();
             let e_unsub = entity.clone();
             let d_reply = std::sync::Arc::clone(&card_detail);
             let d_reply_all = std::sync::Arc::clone(&card_detail);
@@ -212,6 +232,23 @@ fn build_card_more_menu(
                         e_raw.update(cx, |this, cx| this.toggle_raw_source(msg_id, cx));
                     }),
                 );
+            if let Some((tr_label, is_toggle)) = translation_action {
+                let is_loading = tr_label == "正在翻译…";
+                menu = menu.item(
+                    PopupMenuItem::new(tr_label)
+                        .disabled(is_loading)
+                        .icon(Icon::new(IconName::Globe))
+                        .on_click(move |_, _, cx| {
+                            e_tr.update(cx, |this, cx| {
+                                if is_toggle {
+                                    this.toggle_reader_translation_visibility(msg_id, cx);
+                                } else {
+                                    this.request_reader_translation(msg_id, true, cx);
+                                }
+                            });
+                        }),
+                );
+            }
             if let Some(url) = unsub_url {
                 menu = menu.separator().item(
                     PopupMenuItem::new("退订")
@@ -380,6 +417,28 @@ fn render_message_card(
     // 决定原生富文本渲染内容：有 HTML 且未切纯文本模式时渲染净化后的 HTML，
     // 否则将纯文本安全转义后通过 TextView::new(&state) 渲染，
     // 并拆出历史引用块以支持默认折叠（`⋯ 显示引用内容 (N 行)`）。
+    let (eff_body_text, eff_body_html): (&str, Option<&str>) = if !show_raw_source {
+        if let Some(st) = app.reader_translations.get(&msg_id) {
+            if st.show_translation {
+                if let crate::ui::translate::TranslateRunState::Done(ref t) = st.run {
+                    (t.plain_text.as_str(), t.html.as_deref().or(body_html))
+                } else {
+                    (body_text, body_html)
+                }
+            } else {
+                (body_text, body_html)
+            }
+        } else {
+            (body_text, body_html)
+        }
+    } else {
+        (body_text, body_html)
+    };
+    let card_encrypted = app
+        .selected_message
+        .as_ref()
+        .is_some_and(|d| app.is_message_encrypted(d, msg_id));
+
     let body_view_is_native = body_view == BodyView::Native;
     let body_input = ReaderBodyInput {
         body_view_is_native,
@@ -395,8 +454,8 @@ fn render_message_card(
         cc,
         formatted_date: &formatted_date,
         subject,
-        body_text,
-        body_html,
+        body_text: eff_body_text,
+        body_html: eff_body_html,
     };
     let (main_html, quoted_part, blocked_images, new_cache_entry) = resolve_reader_body(
         app.reader_session.reader_body_cache.get(&msg_id),
@@ -557,9 +616,21 @@ fn render_message_card(
                     ),
             )
         })
-        // 审计第 19 项：翻译入口与可折叠译文卡片（偏好开关打开且引擎接入时出现）。
+        // 原位翻译提示/控制条（原文状态下不显示，避免干扰源码检查）。
         .when_some(
-            crate::ui::translate::render_reader_section(app, msg_id, body_text, p, cx),
+            if show_raw_source {
+                None
+            } else {
+                crate::ui::translate::render_reader_section(
+                    app,
+                    msg_id,
+                    body_html,
+                    body_text,
+                    card_encrypted,
+                    p,
+                    cx,
+                )
+            },
             |card, section| card.child(section),
         )
         .when_some(spoof_banner, |card, warning| {
@@ -1011,7 +1082,20 @@ pub(crate) fn render_with_pane_top(
         use crate::webview_host::{build_body_document, DocumentAppearance, DocumentMode};
         use std::hash::{Hash, Hasher};
 
-        let html = detail.body_html.as_deref();
+        let tr_state = app.reader_translations.get(&detail.id);
+        let tr_active_html = tr_state.and_then(|st| {
+            if st.show_translation {
+                if let crate::ui::translate::TranslateRunState::Done(ref t) = st.run {
+                    return t.html.as_deref();
+                }
+            }
+            None
+        });
+        let html = tr_active_html.or(detail.body_html.as_deref());
+        let tr_cache_sig = tr_state.map(|st| {
+            let done = matches!(st.run, crate::ui::translate::TranslateRunState::Done(_));
+            (st.generation, done, st.show_translation)
+        });
         let block_remote = !app.remote_images_allowed(detail.id);
         let eligible = webview_eligible(
             html,
@@ -1045,6 +1129,7 @@ pub(crate) fn render_with_pane_top(
             appearance.hash(&mut hasher);
             block_remote.hash(&mut hasher);
             false.hash(&mut hasher);
+            tr_cache_sig.hash(&mut hasher);
             hasher.finish()
         });
         if key.is_none() && app.webview.reader_webview_key.take().is_some() {
@@ -1140,6 +1225,9 @@ pub(crate) fn render_with_pane_top(
             // 头像来源开关影响卡片头像，纳入键以在切换后重建文档。
             app.prefs.use_gravatar.hash(&mut hasher);
             app.prefs.sender_logos.hash(&mut hasher);
+            app.prefs.translation_engine.hash(&mut hasher);
+            app.prefs.translation_target_language.hash(&mut hasher);
+            app.prefs.translation_offer_reader.hash(&mut hasher);
             body_pending.hash(&mut hasher);
             for tm in &detail.thread_messages {
                 tm.id.hash(&mut hasher);
@@ -1148,6 +1236,16 @@ pub(crate) fn render_with_pane_top(
                     .contains(&tm.id)
                     .hash(&mut hasher);
                 (!app.remote_images_allowed(tm.id)).hash(&mut hasher);
+                if let Some(tr) = app.reader_translations.get(&tm.id) {
+                    let tag: u8 = match &tr.run {
+                        crate::ui::translate::TranslateRunState::Loading => 1,
+                        crate::ui::translate::TranslateRunState::Done(_) => 2,
+                        crate::ui::translate::TranslateRunState::Failed(_) => 3,
+                    };
+                    (true, tr.generation, tag, tr.show_translation).hash(&mut hasher);
+                } else {
+                    false.hash(&mut hasher);
+                }
                 // 回执卡片随请求与处理状态（已发 / 已拒绝 / 待投递）重建文档。
                 tm.receipt.is_some().hash(&mut hasher);
                 tm.receipt_answer.map(|a| a.as_str()).hash(&mut hasher);
@@ -1183,67 +1281,101 @@ pub(crate) fn render_with_pane_top(
 
         let new_key = key.filter(|key| app.webview.reader_webview_key != Some(*key));
         if let Some(key) = new_key {
+            let tr_engine = kitemail_mail_core::translate::EngineKind::from_config(
+                &app.prefs.translation_engine,
+            );
+            let tr_offer = app.prefs.translation_offer_reader;
+            let mut card_meta: Vec<(
+                ReceiptCardState,
+                kitemail_mail_core::verify::SpoofWarning,
+                Option<String>,
+                bool,
+            )> = Vec::with_capacity(detail.thread_messages.len());
+            for tm in &detail.thread_messages {
+                let is_current = tm.id == detail.id;
+                let is_collapsed = app.reader_session.collapsed_thread_cards.contains(&tm.id);
+                let receipt_card = app.receipt_card(
+                    detail.account_id,
+                    tm.id,
+                    tm.receipt.as_ref(),
+                    tm.receipt_answer,
+                    if is_current {
+                        detail.folder_path.as_str()
+                    } else {
+                        tm.folder_path.as_str()
+                    },
+                    &tm.sender,
+                    &tm.recipients,
+                    &tm.cc,
+                    !is_collapsed,
+                );
+                let spoof = app.spoof_warning(
+                    detail.account_id,
+                    &tm.sender,
+                    if is_current {
+                        detail.sender_check.as_ref()
+                    } else {
+                        None
+                    },
+                    if is_current {
+                        detail.auth_results.as_deref()
+                    } else {
+                        None
+                    },
+                );
+                let encrypted = app.is_message_encrypted(&detail, tm.id);
+                let detected_language = if tr_offer
+                    && tr_engine.is_some()
+                    && !encrypted
+                    && !app.reader_translations.contains_key(&tm.id)
+                {
+                    app.detect_message_language(tm.id, tm.body_html.as_deref(), &tm.body_text)
+                } else {
+                    None
+                };
+                card_meta.push((receipt_card, spoof, detected_language, encrypted));
+            }
             let inputs: Vec<ThreadCardRenderInput<'_>> = detail
                 .thread_messages
                 .iter()
-                .map(|tm| {
-                    let is_current = tm.id == detail.id;
-                    let is_collapsed = app.reader_session.collapsed_thread_cards.contains(&tm.id);
-                    let card_dark = app
-                        .reader_session
-                        .message_bg_picks
-                        .get(&tm.id)
-                        .copied()
-                        .or(forced_theme_bg)
-                        .unwrap_or(app.dark_mode);
-                    let receipt_card = app.receipt_card(
-                        detail.account_id,
-                        tm.id,
-                        tm.receipt.as_ref(),
-                        tm.receipt_answer,
-                        if is_current {
-                            detail.folder_path.as_str()
-                        } else {
-                            tm.folder_path.as_str()
-                        },
-                        &tm.sender,
-                        &tm.recipients,
-                        &tm.cc,
-                        !is_collapsed,
-                    );
-                    // 发件人仿冒警告：三处阅读器共用同一判定与显示模型。
-                    let spoof = app.spoof_warning(
-                        detail.account_id,
-                        &tm.sender,
-                        if is_current {
-                            detail.sender_check.as_ref()
-                        } else {
-                            None
-                        },
-                        if is_current {
-                            detail.auth_results.as_deref()
-                        } else {
-                            None
-                        },
-                    );
-                    ThreadCardRenderInput {
-                        message: tm,
-                        is_current,
-                        is_collapsed,
-                        show_raw_source: app.reader_session.raw_source_message_ids.contains(&tm.id),
-                        block_remote: !app.remote_images_allowed(tm.id),
-                        card_dark,
-                        card_pending: is_current && body_pending,
-                        eml_exporting: app.pending_eml_export == Some(tm.id),
-                        spoof,
-                        unsubscribe_url: if is_current {
-                            detail.unsubscribe_url.as_deref()
-                        } else {
-                            None
-                        },
-                        receipt_card,
-                    }
-                })
+                .zip(card_meta)
+                .map(
+                    |(tm, (receipt_card, spoof, detected_language, encrypted))| {
+                        let is_current = tm.id == detail.id;
+                        let is_collapsed =
+                            app.reader_session.collapsed_thread_cards.contains(&tm.id);
+                        let card_dark = app
+                            .reader_session
+                            .message_bg_picks
+                            .get(&tm.id)
+                            .copied()
+                            .or(forced_theme_bg)
+                            .unwrap_or(app.dark_mode);
+                        ThreadCardRenderInput {
+                            message: tm,
+                            is_current,
+                            is_collapsed,
+                            show_raw_source: app
+                                .reader_session
+                                .raw_source_message_ids
+                                .contains(&tm.id),
+                            block_remote: !app.remote_images_allowed(tm.id),
+                            card_dark,
+                            card_pending: is_current && body_pending,
+                            eml_exporting: app.pending_eml_export == Some(tm.id),
+                            spoof,
+                            unsubscribe_url: if is_current {
+                                detail.unsubscribe_url.as_deref()
+                            } else {
+                                None
+                            },
+                            receipt_card,
+                            translation: app.reader_translations.get(&tm.id),
+                            detected_language,
+                            encrypted,
+                        }
+                    },
+                )
                 .collect();
             let initial_anchor = app
                 .webview
@@ -1264,6 +1396,9 @@ pub(crate) fn render_with_pane_top(
                 card_attachments,
                 demo_mode: app.demo_mode,
                 initial_anchor,
+                translation_engine: tr_engine,
+                translation_offer_reader: tr_offer,
+                translation_target: &app.prefs.translation_target_language,
             };
             let (document, any_remote_allowed) = build_thread_document(&ctx);
             app.webview.reader_webview_key = Some(key);
@@ -1421,11 +1556,13 @@ pub(crate) fn render_with_pane_top(
                     let card_detail =
                         std::sync::Arc::new(crate::app::build_thread_card_detail(&detail, tm));
                     let eml_exporting = app.pending_eml_export == Some(tm.id);
+                    let tr_menu_action = card_translation_menu_action(app, &detail, tm.id);
                     let menu = build_card_more_menu(
                         card_detail,
                         show_raw_source,
                         app.demo_mode,
                         eml_exporting,
+                        tr_menu_action,
                         cx,
                     );
                     let card_pending = is_current && body_pending;
@@ -1521,11 +1658,13 @@ pub(crate) fn render_with_pane_top(
             .contains(&detail.id);
         let block_remote = !app.remote_images_allowed(detail.id);
         let eml_exporting = app.pending_eml_export == Some(detail.id);
+        let tr_menu_action = card_translation_menu_action(app, &detail, detail.id);
         let menu = build_card_more_menu(
             std::sync::Arc::clone(&detail),
             show_raw_source,
             app.demo_mode,
             eml_exporting,
+            tr_menu_action,
             cx,
         );
         let receipt_card = app.receipt_card(
@@ -2016,7 +2155,7 @@ pub(crate) fn render_with_pane_top(
                         .text_size(px(20.0))
                         .font_weight(gpui_kit::FontWeight::BOLD)
                         .text_color(p.text)
-                        .child(SharedString::from(detail.subject.clone())),
+                        .child(SharedString::from(app.shown_subject_for_reader(&detail))),
                 ),
         )
         // 卡片式正文（外层滚动，内边距 12px 24px 24px；多封会话正常态由单 WebView2 容器接管）。

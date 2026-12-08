@@ -883,13 +883,25 @@ pub struct AppPreferences {
     /// WP-06 智能文件夹：基于搜索表达式的动态虚拟文件夹列表。
     #[serde(default)]
     pub smart_folders: Vec<SmartFolderConfig>,
-    /// WP-06 翻译：翻译引擎（`"off"` / `"libretranslate"` / `"deepl"` / `"google"` / `"local_llm"`）。
+    /// WP-06 翻译：翻译引擎（`"off"` / `"openai_compat"` / `"deepl"` / `"google"` / `"microsoft"` / `"libretranslate"`，兼容历史值 `"local_llm"`）。
     #[serde(default = "default_translation_engine")]
     pub translation_engine: String,
-    /// WP-06 翻译：服务端 URL（LibreTranslate / 本地 LLM）。
+    /// WP-06 翻译：服务端 URL（OpenAI 兼容 / LibreTranslate）。
     #[serde(default)]
     pub translation_api_url: String,
-    /// WP-06 翻译：目标语言代码（`"system"` / `"zh-CN"` / `"en"` / `"ja"` / `"ko"` / `"fr"` / `"de"` / `"es"`）。
+    /// 翻译：Microsoft Translator 资源区域（空表示全球资源）。
+    #[serde(default)]
+    pub translation_region: String,
+    /// 翻译：OpenAI 兼容常用接口预设 ID（默认 `"deepseek"`）。
+    #[serde(default = "default_translation_openai_preset")]
+    pub translation_openai_preset: String,
+    /// 翻译：OpenAI 兼容模型名称（空表示跟随预设默认模型）。
+    #[serde(default)]
+    pub translation_model: String,
+    /// 翻译：OpenAI 兼容自定义翻译提示词（支持 `{{target}}`，空表示使用默认提示词）。
+    #[serde(default)]
+    pub translation_prompt: String,
+    /// WP-06 翻译：目标语言代码（`"system"` / `"zh-Hans"` / `"en"` / `"ja"` 等）。
     #[serde(default = "default_system_key")]
     pub translation_target_language: String,
     /// WP-06 翻译：阅读器内提供一键翻译按钮。
@@ -1057,6 +1069,10 @@ fn default_cloud_threshold_mb() -> u32 {
 
 fn default_translation_engine() -> String {
     "off".to_string()
+}
+
+fn default_translation_openai_preset() -> String {
+    "deepseek".to_string()
 }
 
 fn default_mcp_socket_path() -> String {
@@ -1424,6 +1440,10 @@ impl Default for AppPreferences {
             smart_folders: Vec::new(),
             translation_engine: default_translation_engine(),
             translation_api_url: String::new(),
+            translation_region: String::new(),
+            translation_openai_preset: default_translation_openai_preset(),
+            translation_model: String::new(),
+            translation_prompt: String::new(),
             translation_target_language: default_system_key(),
             translation_offer_reader: true,
             translation_offer_composer: false,
@@ -4147,6 +4167,10 @@ smtp_separate_credentials = false
             openpgp_wkd_lookup: true,
             cloud_auto_upload_threshold_mb: 50,
             translation_engine: "deepl".to_string(),
+            translation_region: "eastasia".to_string(),
+            translation_openai_preset: "openai".to_string(),
+            translation_model: "gpt-4o-mini".to_string(),
+            translation_prompt: "Translate into {{target}}.".to_string(),
             mcp_enabled: true,
             mcp_allow_draft: true,
             ..Default::default()
@@ -4159,6 +4183,10 @@ smtp_separate_credentials = false
         let legacy: AppPreferences = toml::from_str("encrypt_stored_mail = true\n").unwrap();
         assert_eq!(legacy.cloud_auto_upload_threshold_mb, 25);
         assert_eq!(legacy.mcp_socket_path, r"\\.\pipe\kitemail-mcp");
+        assert_eq!(legacy.translation_openai_preset, "deepseek");
+        assert_eq!(legacy.translation_region, "");
+        assert_eq!(legacy.translation_model, "");
+        assert_eq!(legacy.translation_prompt, "");
     }
 
     #[test]

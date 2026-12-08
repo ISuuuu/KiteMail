@@ -219,6 +219,7 @@
         const isRaw = card.dataset.raw === "1";
         const isDemo = card.dataset.demo === "1";
         const hasUnsub = card.dataset.unsub === "1";
+        const trMenu = card.dataset.trMenu || "none";
 
         const items = [
             { label: "回复", msg: "card-reply:" + msgId },
@@ -241,6 +242,15 @@
             { label: "复制邮件正文", msg: "card-copy-body:" + msgId },
             { label: isRaw ? "返回正文" : "查看邮件原文", msg: "card-toggle-raw:" + msgId },
         );
+        if (trMenu === "translate") {
+            items.push({ label: "翻译此邮件", msg: "card-translate:" + msgId });
+        } else if (trMenu === "show-original") {
+            items.push({ label: "显示原文", msg: "card-translate-toggle:" + msgId });
+        } else if (trMenu === "show-translation") {
+            items.push({ label: "显示译文", msg: "card-translate-toggle:" + msgId });
+        } else if (trMenu === "loading") {
+            items.push({ label: "正在翻译…", msg: "card-translate:" + msgId, disabled: true });
+        }
         if (hasUnsub) {
             items.push(
                 { sep: true },
@@ -332,6 +342,12 @@
                 sendAction("card-mdn:" + msgId + ":" + actionBtn.dataset.decision);
             } else if (action === "toggle-raw" && msgId) {
                 sendAction("card-toggle-raw:" + msgId);
+            } else if (action === "translate" && msgId) {
+                sendAction("card-translate:" + msgId);
+            } else if (action === "translate-toggle" && msgId) {
+                sendAction("card-translate-toggle:" + msgId);
+            } else if (action === "translate-dismiss" && msgId) {
+                sendAction("card-translate-dismiss:" + msgId);
             }
             return;
         }

@@ -733,8 +733,8 @@ pub(crate) const SEARCH_ITEMS: &[PrefSearchItem] = &[
         tab: PrefTab::Translation,
         row_id: "pref-translation-engine",
         title: "邮件翻译引擎与目标语言",
-        subtitle: "配置 LibreTranslate 翻译引擎及阅读器/写信器开关（DeepL / Google / 本地 LLM 暂未开放）",
-        keywords: "translation translate deepl libretranslate google llm language 翻译 语言",
+        subtitle: "配置 OpenAI 兼容（DeepSeek 等）/ DeepL / Google / Microsoft / LibreTranslate、提示词及读写入口",
+        keywords: "translation translate openai deepseek deepl libretranslate google microsoft llm model prompt language 翻译 模型 提示词 语言",
     },
     PrefSearchItem {
         tab: PrefTab::Mcp,
@@ -854,6 +854,9 @@ mod tests {
             .iter()
             .find(|item| item.row_id == "pref-translation-engine")
             .unwrap();
-        assert!(trans.subtitle.contains("暂未开放"));
+        assert!(trans.subtitle.contains("OpenAI 兼容"));
+        assert!(trans.subtitle.contains("DeepL"));
+        assert!(trans.subtitle.contains("Microsoft"));
+        assert!(trans.subtitle.contains("LibreTranslate"));
     }
 }

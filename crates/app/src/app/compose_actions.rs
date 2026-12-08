@@ -1032,23 +1032,75 @@ impl HylkiApp {
         .detach();
     }
 
-    // ---- 审计第 19 项：翻译（LibreTranslate 最小闭环） ----
+    // ---- 写信端翻译（全引擎 + 选目标语言 + 主题同步 + PGP 拦截） ----
 
-    /// 共享后台任务：决策放行后在后台执行器跑一次真实翻译请求，
-    /// 回 UI 线程后按目标端写回状态；写信会话已切换的过期回包直接丢弃。
-    pub(crate) fn request_compose_translation(&mut self, cx: &mut Context<Self>) {
+    /// 判断当前写信是否将按 OpenPGP 策略加密发送（加密草稿严禁外发给第三方翻译服务）。
+    fn is_compose_outbound_encrypted(&self) -> bool {
+        let policy =
+            kitemail_mail_core::pgp::parse_outbound_policy(&self.prefs.openpgp_outbound_policy);
+        if policy == kitemail_mail_core::pgp::PgpOutboundPolicy::Never {
+            return false;
+        }
+        if policy == kitemail_mail_core::pgp::PgpOutboundPolicy::Require {
+            return true;
+        }
+        let sender_email = RecipientPill::parse(&self.compose_from_display())
+            .map(|p| p.address)
+            .unwrap_or_else(|| self.compose_from_display());
+        let sender_norm = sender_email.trim().to_ascii_lowercase();
+        !sender_norm.is_empty()
+            && self
+                .prefs
+                .pgp_keys
+                .iter()
+                .any(|k| k.encrypt_by_default && k.email.trim().to_ascii_lowercase() == sender_norm)
+    }
+
+    fn compose_is_fresh_message(&self, subject: &str) -> bool {
+        if !self.compose_session.compose_in_reply_to.trim().is_empty()
+            || self.compose_session.pending_forward_msg_id.is_some()
+            || self.compose_quoted_html.is_some()
+        {
+            return false;
+        }
+        let lower = subject.trim().to_ascii_lowercase();
+        ![
+            "re:",
+            "re：",
+            "fwd:",
+            "fw:",
+            "回复:",
+            "回复：",
+            "转发:",
+            "转发：",
+        ]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+    }
+
+    /// 写信端入口：拆出 `-- ` 签名块与引用分隔后的附言，按选定目标语言在后台翻译；
+    /// 新邮件同时翻译主题，先出预览、用户确认才应用。
+    pub(crate) fn request_compose_translation(
+        &mut self,
+        target_override: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let body = self.compose_body.read(cx).value().to_string();
-        let (main, _signature) = kitemail_mail_core::translate::split_signature(&body);
-        let prefs = &self.prefs;
-        let decision = kitemail_mail_core::translate::decide(
-            &prefs.translation_engine,
-            &prefs.translation_api_url,
-            &prefs.translation_target_language,
-            true,
-            prefs.translation_offer_reader,
-            prefs.translation_offer_composer,
+        let quote_sep = self
+            .compose_quoted_html
+            .as_ref()
+            .map(|q| q.separator.as_str());
+        let (main, _tail) = split_compose_body_for_translation(&body, quote_sep);
+        let encrypted = self.is_compose_outbound_encrypted();
+        let cfg = kitemail_mail_core::translate::TranslateConfig::from_prefs(&self.prefs);
+        let decision = kitemail_mail_core::translate::decide_config(
+            &cfg,
             kitemail_mail_core::translate::Surface::Composer,
-            &main,
+            true,
+            target_override.as_deref(),
+            encrypted,
+            None,
+            !main.trim().is_empty(),
         );
         match decision {
             kitemail_mail_core::translate::Decision::Blocked(reason) => {
@@ -1063,27 +1115,54 @@ impl HylkiApp {
             kitemail_mail_core::translate::Decision::Plan(plan) => {
                 self.compose_session.compose_translation_generation += 1;
                 let generation = self.compose_session.compose_translation_generation;
+                self.compose_session.last_compose_translate_target = Some(plan.target.clone());
+                let raw_subject = self.compose_subject.read(cx).value().trim().to_string();
+                let original_subject = (!raw_subject.is_empty()
+                    && self.compose_is_fresh_message(&raw_subject))
+                .then_some(raw_subject);
                 self.compose_translation = Some(crate::ui::translate::ComposeTranslationState {
                     generation,
-                    run: crate::ui::translate::TranslateRunState::Loading,
+                    target: plan.target.clone(),
+                    run: crate::ui::translate::ComposeRunState::Loading,
                     original_body: body,
                     translated_body: String::new(),
+                    original_subject: original_subject.clone(),
+                    translated_subject: None,
                     applied: false,
                 });
-                self.spawn_translation_job(plan, main, TranslateTarget::Composer, generation, cx);
+                cx.spawn(async move |this, cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move {
+                            kitemail_mail_core::translate::translate_compose_parts(
+                                &plan,
+                                &main,
+                                original_subject.as_deref(),
+                            )
+                        })
+                        .await;
+                    let _ = this.update(cx, |app, cx| {
+                        app.finish_compose_translation(generation, result, cx);
+                    });
+                })
+                .detach();
                 cx.notify();
             }
         }
     }
 
     /// 写信端回包：代际不匹配（写信会话已切换 / 又发起新请求）即丢弃；
-    /// 成功时把签名块原样接回译文末尾，进入「先预览再应用」状态。
+    /// 成功时把签名块与引用块原样接回译文末尾，进入「先预览再应用」状态。
     pub(super) fn finish_compose_translation(
         &mut self,
         generation: u64,
-        result: Result<String, String>,
+        result: Result<(String, Option<String>), String>,
         cx: &mut Context<Self>,
     ) {
+        let quote_sep = self
+            .compose_quoted_html
+            .as_ref()
+            .map(|q| q.separator.clone());
         let Some(state) = self.compose_translation.as_mut() else {
             return;
         };
@@ -1091,20 +1170,23 @@ impl HylkiApp {
             return;
         }
         state.run = match result {
-            Ok(text) => {
-                let signature =
-                    kitemail_mail_core::translate::split_signature(&state.original_body).1;
-                state.translated_body =
-                    kitemail_mail_core::translate::reattach_signature(&text, signature.as_deref());
-                crate::ui::translate::TranslateRunState::Done(state.translated_body.clone())
+            Ok((text, subj)) => {
+                let (_, tail) =
+                    split_compose_body_for_translation(&state.original_body, quote_sep.as_deref());
+                let full_body = reattach_compose_tail(&text, &tail);
+                state.translated_body = full_body.clone();
+                state.translated_subject = subj.clone();
+                crate::ui::translate::ComposeRunState::Done {
+                    body: full_body,
+                    subject: subj,
+                }
             }
-            Err(err) => crate::ui::translate::TranslateRunState::Failed(err),
+            Err(err) => crate::ui::translate::ComposeRunState::Failed(err),
         };
         cx.notify();
     }
 
-    /// 应用译文：替换写信正文；签名块在翻译前已拆出、此处原样接回，
-    /// 不受译文影响。原文保留在状态里供撤销。
+    /// 应用译文：替换写信正文及可选主题；签名与引用保留原样，原文保存在状态供撤销。
     pub(crate) fn apply_compose_translation(
         &mut self,
         window: &mut Window,
@@ -1116,7 +1198,11 @@ impl HylkiApp {
         if state.applied {
             return;
         }
-        let crate::ui::translate::TranslateRunState::Done(translated) = state.run.clone() else {
+        let crate::ui::translate::ComposeRunState::Done {
+            body: translated,
+            subject: translated_subject,
+        } = state.run.clone()
+        else {
             return;
         };
         if translated.is_empty() {
@@ -1126,11 +1212,15 @@ impl HylkiApp {
         self.compose_translation = Some(state);
         self.compose_body
             .update(cx, |s, cx| s.set_value(translated, window, cx));
+        if let Some(subj) = translated_subject.filter(|s| !s.trim().is_empty()) {
+            self.compose_subject
+                .update(cx, |s, cx| s.set_value(subj, window, cx));
+        }
         self.schedule_draft_autosave(cx);
         cx.notify();
     }
 
-    /// 撤销：把写信正文恢复为翻译前的原文（译文卡片保留，可再次应用）。
+    /// 撤销：把写信正文与主题恢复为翻译前的原文（译文卡片保留，可再次应用）。
     pub(crate) fn undo_compose_translation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(state) = self.compose_translation.as_ref() else {
             return;
@@ -1139,11 +1229,16 @@ impl HylkiApp {
             return;
         }
         let original = state.original_body.clone();
+        let original_subject = state.original_subject.clone();
         if let Some(state) = self.compose_translation.as_mut() {
             state.applied = false;
         }
         self.compose_body
             .update(cx, |s, cx| s.set_value(original, window, cx));
+        if let Some(subj) = original_subject {
+            self.compose_subject
+                .update(cx, |s, cx| s.set_value(subj, window, cx));
+        }
         self.schedule_draft_autosave(cx);
         cx.notify();
     }
@@ -1494,6 +1589,7 @@ impl HylkiApp {
             PopupOcclusionSource::ComposeFormatMenu,
             PopupOcclusionSource::ComposeTemplateMenu,
             PopupOcclusionSource::ComposeScheduleMenu,
+            PopupOcclusionSource::ComposeTranslateMenu,
         ] {
             occlusion_changed |= self.webview.popup_occlusion_sources.remove(&source);
         }
@@ -3534,4 +3630,60 @@ pub(super) fn merge_cloud_prompt_paths_and_total(
         total = total.saturating_add(bytes);
     }
     Some(total)
+}
+
+/// 拆分写信待翻译正文与应原样保留的尾巴（`-- ` 签名块及/或原邮件引用分隔符之后的内容）。
+pub(crate) fn split_compose_body_for_translation(
+    body: &str,
+    quote_separator: Option<&str>,
+) -> (String, String) {
+    let quote_idx = quote_separator
+        .filter(|sep| !sep.is_empty())
+        .and_then(|sep| body.find(sep));
+    let head_limit = quote_idx.unwrap_or(body.len());
+    let head = &body[..head_limit];
+    let (main, sig) = kitemail_mail_core::translate::split_signature(head);
+    let quote_tail = &body[head_limit..];
+    let mut tail = String::new();
+    if let Some(s) = sig {
+        tail.push_str(&s);
+    }
+    if !quote_tail.is_empty() {
+        if !tail.is_empty() && !tail.ends_with('\n') && !quote_tail.starts_with('\n') {
+            tail.push('\n');
+        }
+        tail.push_str(quote_tail);
+    }
+    (main, tail)
+}
+
+/// 将翻译后的正文与原样保留的签名/引用尾巴拼回完整写信正文。
+pub(crate) fn reattach_compose_tail(translated_main: &str, tail: &str) -> String {
+    let mut out = translated_main.trim_end().to_string();
+    let trimmed_tail = tail.trim_start_matches('\n');
+    if !trimmed_tail.is_empty() {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(trimmed_tail);
+    }
+    out
+}
+
+#[cfg(test)]
+mod compose_translate_tests {
+    use super::*;
+
+    #[test]
+    fn split_and_reattach_keep_signature_and_quote_intact() {
+        let sep = "\n--- 原始邮件 ---\n";
+        let body = "你好，请查看。 \n\n--\nAlice\n--- 原始邮件 ---\nOn Mon, Bob wrote:\n> Hi";
+        let (main, tail) = split_compose_body_for_translation(body, Some(sep));
+        assert_eq!(main, "你好，请查看。 ");
+        assert!(tail.contains("--\nAlice"));
+        assert!(tail.contains("--- 原始邮件 ---\nOn Mon, Bob wrote:\n> Hi"));
+        let rebuilt = reattach_compose_tail("Hello, please check.", &tail);
+        assert!(rebuilt.starts_with("Hello, please check.\n\n--\nAlice"));
+        assert!(rebuilt.contains("--- 原始邮件 ---\nOn Mon, Bob wrote:\n> Hi"));
+    }
 }

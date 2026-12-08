@@ -677,31 +677,139 @@ fn compose_format_bar(
                             })),
                     )
                 })
-                // 审计第 19 项：写信端一键翻译（偏好开关打开且引擎接入时出现；
-                // 应用译文后此按钮变为「还原原文」用于撤销）。
+                // 写信端按目标语言翻译（已应用时变为一键还原；未应用时弹出目标语言下拉菜单）。
                 .when(crate::ui::translate::composer_entry_enabled(app), |el| {
                     let is_loading = app.compose_translation.as_ref().is_some_and(|t| {
-                        matches!(t.run, crate::ui::translate::TranslateRunState::Loading)
+                        matches!(t.run, crate::ui::translate::ComposeRunState::Loading)
                     });
                     let is_applied = app.compose_translation.as_ref().is_some_and(|t| t.applied);
-                    el.child(
-                        Button::new("compose-translate-toggle")
-                            .ghost()
-                            .compact()
-                            .disabled(is_loading)
-                            .label(if is_applied {
-                                "还原原文"
-                            } else {
-                                "翻译正文"
-                            })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                if this.compose_translation.as_ref().is_some_and(|t| t.applied) {
+                    if is_applied {
+                        el.child(
+                            Button::new("compose-translate-undo-btn")
+                                .ghost()
+                                .compact()
+                                .icon(IconName::Globe)
+                                .label("还原原文")
+                                .on_click(cx.listener(|this, _, window, cx| {
                                     this.undo_compose_translation(window, cx);
-                                } else {
-                                    this.request_compose_translation(cx);
-                                }
-                            })),
-                    )
+                                })),
+                        )
+                    } else {
+                        let ent_tr = cx.entity();
+                        let ent_tr_popup = cx.entity();
+                        let quote_lang = app
+                            .compose_quoted_html
+                            .as_ref()
+                            .and_then(|q| kitemail_mail_core::translate::detect(&q.html))
+                            .or_else(|| {
+                                let body = app.compose_body.read(cx).value();
+                                kitemail_mail_core::mime::split_quoted_plain(&body)
+                                    .quoted
+                                    .and_then(|(quoted, _)| {
+                                        (!quoted.trim().is_empty())
+                                            .then(|| kitemail_mail_core::translate::detect(&quoted))
+                                            .flatten()
+                                    })
+                            });
+                        let last_target = app.compose_session.last_compose_translate_target.clone();
+                        el.child(
+                            Button::new("compose-translate-menu")
+                                .ghost()
+                                .compact()
+                                .icon(IconName::Globe)
+                                .disabled(is_loading)
+                                .label("翻译正文")
+                                .dropdown_menu_with_anchor(
+                                    Anchor::TopRight,
+                                    move |mut menu, _, _| {
+                                        let mut has_recommended = false;
+                                        if let Some(ref lang) = quote_lang {
+                                            has_recommended = true;
+                                            let code = lang.clone();
+                                            let label = format!(
+                                                "{}（引用邮件语种）",
+                                                kitemail_mail_core::translate::target_label(&code)
+                                            );
+                                            let e = ent_tr.clone();
+                                            menu = menu.item(
+                                                PopupMenuItem::new(label)
+                                                    .icon(Icon::new(IconName::Reply))
+                                                    .on_click(move |_, _, cx| {
+                                                        let c = code.clone();
+                                                        e.update(cx, |this, cx| {
+                                                            this.request_compose_translation(
+                                                                Some(c),
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }),
+                                            );
+                                        }
+                                        if let Some(ref last) = last_target {
+                                            let same_as_quote =
+                                                quote_lang.as_deref().is_some_and(|q| {
+                                                    kitemail_mail_core::translate::base(q)
+                                                        == kitemail_mail_core::translate::base(last)
+                                                });
+                                            if !same_as_quote {
+                                                has_recommended = true;
+                                                let code = last.clone();
+                                                let label = format!(
+                                                    "{}（上次使用）",
+                                                    kitemail_mail_core::translate::target_label(
+                                                        &code
+                                                    )
+                                                );
+                                                let e = ent_tr.clone();
+                                                menu = menu.item(
+                                                    PopupMenuItem::new(label)
+                                                        .icon(Icon::new(IconName::Globe))
+                                                        .on_click(move |_, _, cx| {
+                                                            let c = code.clone();
+                                                            e.update(cx, |this, cx| {
+                                                                this.request_compose_translation(
+                                                                    Some(c),
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        }),
+                                                );
+                                            }
+                                        }
+                                        if has_recommended {
+                                            menu = menu.separator();
+                                        }
+                                        for (code, name) in kitemail_mail_core::translate::LANGUAGES
+                                        {
+                                            let code_owned = (*code).to_string();
+                                            let e = ent_tr.clone();
+                                            menu = menu.item(
+                                                PopupMenuItem::new(format!("{name} ({code})"))
+                                                    .on_click(move |_, _, cx| {
+                                                        let c = code_owned.clone();
+                                                        e.update(cx, |this, cx| {
+                                                            this.request_compose_translation(
+                                                                Some(c),
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }),
+                                            );
+                                        }
+                                        menu
+                                    },
+                                )
+                                .on_open_change(move |open, _, cx| {
+                                    ent_tr_popup.update(cx, |app, cx| {
+                                        app.set_popup_occlusion(
+                                            PopupOcclusionSource::ComposeTranslateMenu,
+                                            *open,
+                                        );
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                    }
                 })
                 .child(menu_button),
         )
@@ -1106,11 +1214,12 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                     ),
             )
         })
-        // 审计第 19 项：写信端翻译预览 / 应用 / 撤销横幅（先预览译文再应用）。
+        // 写信端翻译预览 / 应用 / 撤销横幅（先预览译文再应用，支持主题同步与按封自选目标语种）。
         .when_some(app.compose_translation.clone(), |el, state| {
-            let label = crate::ui::translate::annotation(app);
+            let label = crate::ui::translate::annotation_for_target(app, &state.target);
+            let retry_target = state.target.clone();
             let banner = match &state.run {
-                crate::ui::translate::TranslateRunState::Loading => h_flex()
+                crate::ui::translate::ComposeRunState::Loading => h_flex()
                     .px_3()
                     .py_2()
                     .gap_2()
@@ -1124,10 +1233,10 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                             .text_xs()
                             .text_color(p.text_muted)
                             .child(SharedString::from(format!(
-                                "正在翻译正文…（{label}，签名保持原样）"
+                                "正在翻译正文…（{label}，签名与引用保持原样）"
                             ))),
                     ),
-                crate::ui::translate::TranslateRunState::Failed(err) => h_flex()
+                crate::ui::translate::ComposeRunState::Failed(err) => h_flex()
                     .px_3()
                     .py_2()
                     .gap_2()
@@ -1151,8 +1260,11 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                     .outline()
                                     .compact()
                                     .label("重试")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.request_compose_translation(cx);
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.request_compose_translation(
+                                            Some(retry_target.clone()),
+                                            cx,
+                                        );
                                     })),
                             )
                             .child(
@@ -1165,7 +1277,10 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                     })),
                             ),
                     ),
-                crate::ui::translate::TranslateRunState::Done(translated) => {
+                crate::ui::translate::ComposeRunState::Done {
+                    body: translated,
+                    subject: translated_subject,
+                } => {
                     if state.applied {
                         h_flex()
                             .px_3()
@@ -1182,7 +1297,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                     .text_xs()
                                     .text_color(p.accent)
                                     .child(SharedString::from(format!(
-                                        "已应用译文（{label}），签名保持原样"
+                                        "已应用译文（{label}），签名与引用保持原样"
                                     ))),
                             )
                             .child(
@@ -1231,10 +1346,19 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(p.accent)
                                             .child(SharedString::from(format!(
-                                                "译文预览（{label}）——确认无误后应用，签名不会翻译",
+                                                "译文预览（{label}）——确认无误后应用，签名与引用不会翻译",
                                             ))),
                                     ),
                             )
+                            .when_some(translated_subject.clone(), |el, subj| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text)
+                                        .child(SharedString::from(format!("主题：{subj}"))),
+                                )
+                            })
                             .child(
                                 div()
                                     .max_h(px(180.0))

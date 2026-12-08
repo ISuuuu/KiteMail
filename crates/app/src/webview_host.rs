@@ -223,6 +223,9 @@ pub(crate) enum WebViewAction {
     CardSaveAllAttachments(u32),
     CardIcsReply { msg_id: u32, status: &'static str },
     CardMdn { msg_id: u32, send: bool },
+    CardTranslate(u32),
+    CardTranslateToggle(u32),
+    CardTranslateDismiss(u32),
     ScrollAnchor { msg_id: u32, offset_px: i32 },
 }
 
@@ -1696,6 +1699,9 @@ pub(crate) fn parse_thread_action(message: &str) -> Option<WebViewAction> {
             msg_id: id,
             send: false,
         }),
+        ("card-translate", None) => Some(WebViewAction::CardTranslate(id)),
+        ("card-translate-toggle", None) => Some(WebViewAction::CardTranslateToggle(id)),
+        ("card-translate-dismiss", None) => Some(WebViewAction::CardTranslateDismiss(id)),
         ("scroll-anchor", Some(raw_offset)) => {
             let offset: i32 = raw_offset.parse().ok()?;
             (offset >= 0).then(|| WebViewAction::ScrollAnchor {
@@ -2438,6 +2444,18 @@ mod tests {
                 msg_id: 7,
                 status: "TENTATIVE"
             })
+        );
+        assert_eq!(
+            parse_thread_action("card-translate:7"),
+            Some(WebViewAction::CardTranslate(7))
+        );
+        assert_eq!(
+            parse_thread_action("card-translate-toggle:7"),
+            Some(WebViewAction::CardTranslateToggle(7))
+        );
+        assert_eq!(
+            parse_thread_action("card-translate-dismiss:7"),
+            Some(WebViewAction::CardTranslateDismiss(7))
         );
         assert_eq!(
             parse_thread_action("card-ics:7:DECLINED"),

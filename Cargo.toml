@@ -32,6 +32,7 @@ base64 = "0.22"
 getrandom = "0.2"
 ring = "0.17.14"
 url = "2"
+whatlang = "0.18"
 
 # Keep workspace incremental builds fast while optimizing heavy UI/layout/HTML
 # dependencies (gpui-kit, taffy, html5ever, etc.) so `cargo run` stays smooth.

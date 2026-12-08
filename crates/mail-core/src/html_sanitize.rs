@@ -1085,7 +1085,7 @@ fn css_zero_value(val: &str) -> bool {
     )
 }
 
-fn is_hidden_html_element(attrs: &[Attribute]) -> bool {
+pub(crate) fn is_hidden_html_element(attrs: &[Attribute]) -> bool {
     if attrs
         .iter()
         .any(|a| a.name.local.as_ref().eq_ignore_ascii_case("hidden"))

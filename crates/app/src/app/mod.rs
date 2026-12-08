@@ -716,7 +716,8 @@ impl HylkiApp {
             compose_attachment_reminder: None,
             compose_cloud_prompt: None,
             compose_cloud_busy: 0,
-            reader_translation: None,
+            reader_translations: HashMap::new(),
+            reader_detected_languages: HashMap::new(),
             compose_translation: None,
             compose_field_errors: ComposeFieldErrors::default(),
             compose_template_error: None,
@@ -851,6 +852,7 @@ impl HylkiApp {
                 send_ticker_running: false,
                 next_send_token: 1,
                 compose_translation_generation: 0,
+                last_compose_translate_target: None,
             },
             reader_session: ReaderSession {
                 selected_detail_rev: 0,

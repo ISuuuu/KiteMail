@@ -15,7 +15,7 @@ use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::text::{TextView, TextViewState};
 use gpui_kit::component::Icon;
-use gpui_kit::component::{h_flex, v_flex, Selectable};
+use gpui_kit::component::{h_flex, v_flex, Disableable, Selectable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, px, AnyWindowHandle, AppContext, Context, Entity, FocusHandle, Focusable,
@@ -38,10 +38,13 @@ use crate::ui::reader_shared::{
     LinkPreviewTooltip, ReaderBodyInput, ToolbarMenuOpenHandler, WebViewController,
 };
 use crate::ui::toast::{self, ToastAction, ToastActionKind, ToastKind, WindowToastQueue};
-use crate::ui::{avatar, print_preview, reader, reader_toolbar, window_controls};
+use crate::ui::{
+    avatar, print_preview, reader, reader_toolbar, translate as ui_translate, window_controls,
+};
 use crate::webview_host::{
     build_body_document, supports_document, BodyView, DocumentAppearance, WebViewHost,
 };
+use kitemail_mail_core::translate::{self, EngineKind, TranslateConfig};
 use kitemail_mail_core::verify::SpoofWarning;
 
 pub(crate) struct MessageWindow {
@@ -68,6 +71,10 @@ pub(crate) struct MessageWindow {
     spoof: SpoofWarning,
     toasts: WindowToastQueue,
     last_rem_scale: u32,
+    translation: Option<ui_translate::ReaderTranslationState>,
+    translation_generation: u64,
+    detected_language: Option<Option<String>>,
+    webview_translation_sig: Option<(u64, bool, bool)>,
 }
 
 impl MessageWindow {
@@ -214,7 +221,18 @@ impl MessageWindow {
                         || this.prefs.reader_toolbar_left != next_prefs.reader_toolbar_left
                         || this.prefs.reader_toolbar_right != next_prefs.reader_toolbar_right
                         || this.prefs.reader_toolbar_fold_right
-                            != next_prefs.reader_toolbar_fold_right;
+                            != next_prefs.reader_toolbar_fold_right
+                        || this.prefs.translation_engine != next_prefs.translation_engine
+                        || this.prefs.translation_api_url != next_prefs.translation_api_url
+                        || this.prefs.translation_region != next_prefs.translation_region
+                        || this.prefs.translation_openai_preset
+                            != next_prefs.translation_openai_preset
+                        || this.prefs.translation_model != next_prefs.translation_model
+                        || this.prefs.translation_prompt != next_prefs.translation_prompt
+                        || this.prefs.translation_target_language
+                            != next_prefs.translation_target_language
+                        || this.prefs.translation_offer_reader
+                            != next_prefs.translation_offer_reader;
                     let dark_changed = this.webview.appearance.is_some_and(|(appearance, _)| {
                         let forced_dark = match next_prefs.message_theme.as_str() {
                             "light" => Some(false),
@@ -345,6 +363,114 @@ impl MessageWindow {
             spoof,
             toasts: WindowToastQueue::default(),
             last_rem_scale: initial_scale,
+            translation: None,
+            translation_generation: 0,
+            detected_language: None,
+            webview_translation_sig: None,
+        }
+    }
+
+    fn is_encrypted(&self) -> bool {
+        self.detail.pgp_status.as_ref().is_some_and(|p| p.encrypted)
+            || self
+                .detail
+                .body_text
+                .contains("-----BEGIN PGP MESSAGE-----")
+    }
+
+    fn request_translation(&mut self, manual: bool, cx: &mut Context<Self>) {
+        let encrypted = self.is_encrypted();
+        let text_present = self
+            .detail
+            .body_html
+            .as_deref()
+            .is_some_and(|h| !h.trim().is_empty())
+            || !self.detail.body_text.trim().is_empty();
+        let cfg = TranslateConfig::from_prefs(&self.prefs);
+        match translate::decide_config(
+            &cfg,
+            translate::Surface::Reader,
+            manual,
+            None,
+            encrypted,
+            None,
+            text_present,
+        ) {
+            translate::Decision::Blocked(reason) => {
+                self.push_toast(
+                    "popout-translate-blocked",
+                    ToastKind::Warning,
+                    reason.message(),
+                    None,
+                    cx,
+                );
+            }
+            translate::Decision::Plan(plan) => {
+                self.translation_generation = self.translation_generation.wrapping_add(1);
+                let generation = self.translation_generation;
+                let msg_id = self.detail.id;
+                let body_html = self.detail.body_html.clone();
+                let body_text = self.detail.body_text.clone();
+                let subject = self.detail.subject.clone();
+                let rfc_id = self.detail.rfc_message_id.clone();
+                let cache_scope = if rfc_id.trim().is_empty() {
+                    format!("{}:{msg_id}", self.detail.account_id)
+                } else {
+                    format!("{}:{msg_id}:{rfc_id}", self.detail.account_id)
+                };
+                self.translation = Some(ui_translate::ReaderTranslationState {
+                    msg_id,
+                    generation,
+                    run: ui_translate::TranslateRunState::Loading,
+                    show_translation: true,
+                });
+                self.cached_body = None;
+                cx.spawn(async move |this, cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move {
+                            translate::translate_message_in_place(
+                                &plan,
+                                body_html.as_deref(),
+                                &body_text,
+                                &subject,
+                                Some(&cache_scope),
+                            )
+                        })
+                        .await;
+                    let _ = this.update(cx, |win, cx| {
+                        let Some(st) = win.translation.as_mut() else {
+                            return;
+                        };
+                        if st.generation != generation {
+                            return;
+                        }
+                        st.run = match result {
+                            Ok(msg) => ui_translate::TranslateRunState::Done(msg),
+                            Err(err) => ui_translate::TranslateRunState::Failed(err),
+                        };
+                        win.cached_body = None;
+                        cx.notify();
+                    });
+                })
+                .detach();
+                cx.notify();
+            }
+        }
+    }
+
+    fn toggle_translation_visibility(&mut self, cx: &mut Context<Self>) {
+        if let Some(st) = self.translation.as_mut() {
+            st.show_translation = !st.show_translation;
+            self.cached_body = None;
+            cx.notify();
+        }
+    }
+
+    fn dismiss_translation(&mut self, cx: &mut Context<Self>) {
+        if self.translation.take().is_some() {
+            self.cached_body = None;
+            cx.notify();
         }
     }
 
@@ -602,19 +728,85 @@ impl Render for MessageWindow {
             background,
             foreground,
         };
+        let encrypted = self.is_encrypted();
+        let tr_engine = EngineKind::from_config(&self.prefs.translation_engine);
+        if self.translation.is_none()
+            && self.detected_language.is_none()
+            && self.prefs.translation_offer_reader
+            && tr_engine.is_some()
+            && !encrypted
+        {
+            let src = ui_translate::detection_source(d.body_html.as_deref(), &d.body_text);
+            self.detected_language = Some(translate::detect(src));
+        }
+        let tr_detected = self.detected_language.as_ref().and_then(|o| o.as_deref());
+        let tr_banner_spec = ui_translate::reader_banner_spec(
+            self.translation.as_ref(),
+            tr_detected,
+            self.prefs.translation_offer_reader,
+            tr_engine,
+            &self.prefs.translation_target_language,
+            encrypted,
+        );
+        let tr_menu_label = if encrypted {
+            None
+        } else {
+            ui_translate::card_menu_translation_label(
+                self.translation.as_ref(),
+                tr_engine.is_some(),
+            )
+        };
+        let tr_is_toggle = matches!(
+            self.translation.as_ref(),
+            Some(st) if matches!(st.run, ui_translate::TranslateRunState::Done(_))
+        );
+        let (eff_body_text, eff_body_html): (&str, Option<&str>) = match self.translation.as_ref() {
+            Some(st) if st.show_translation => match &st.run {
+                ui_translate::TranslateRunState::Done(t) => (
+                    t.plain_text.as_str(),
+                    t.html.as_deref().or(d.body_html.as_deref()),
+                ),
+                _ => (&d.body_text, d.body_html.as_deref()),
+            },
+            _ => (&d.body_text, d.body_html.as_deref()),
+        };
+        let shown_subject = match self.translation.as_ref() {
+            Some(st) if st.show_translation => match &st.run {
+                ui_translate::TranslateRunState::Done(t) => t
+                    .subject
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&d.subject),
+                _ => &d.subject,
+            },
+            _ => &d.subject,
+        }
+        .to_string();
+        let tr_sig = self.translation.as_ref().map(|st| {
+            (
+                st.generation,
+                matches!(st.run, ui_translate::TranslateRunState::Done(_)),
+                st.show_translation,
+            )
+        });
+
         let settings = Some((appearance, allow_remote));
         let mut load_scheduled = false;
-        if self.webview.appearance != settings {
+        if self.webview.appearance != settings || self.webview_translation_sig != tr_sig {
             self.webview.appearance = settings;
-            if let Some(html) = d
-                .body_html
-                .as_deref()
-                .filter(|html| supports_document(html))
-            {
+            self.webview_translation_sig = tr_sig;
+            if let Some(html) = eff_body_html.filter(|html| supports_document(html)) {
                 let document = build_body_document(html, appearance);
                 load_scheduled = true;
                 cx.defer_in(window, move |this, window, cx| {
-                    if this.webview.appearance != settings {
+                    let current_tr_sig = this.translation.as_ref().map(|st| {
+                        (
+                            st.generation,
+                            matches!(st.run, ui_translate::TranslateRunState::Done(_)),
+                            st.show_translation,
+                        )
+                    });
+                    if this.webview.appearance != settings || current_tr_sig != tr_sig {
                         return;
                     }
                     if this
@@ -669,8 +861,8 @@ impl Render for MessageWindow {
             cc: &d.cc,
             formatted_date: &formatted_date,
             subject: &d.subject,
-            body_text: &d.body_text,
-            body_html: d.body_html.as_deref(),
+            body_text: eff_body_text,
+            body_html: eff_body_html,
         };
         let (main_html, quoted_opt, blocked_images, new_cache_entry) =
             resolve_reader_body(self.cached_body.as_ref(), &body_input);
@@ -685,7 +877,7 @@ impl Render for MessageWindow {
         // 第 10 项：与主阅读器共用 `prefs.reader_toolbar()` 的分组与排序；折叠按
         // 本窗宽度判定，右组折叠后按原顺序进入「⋯」。
         let layout = self.prefs.reader_toolbar();
-        let extra_actions = 1;
+        let extra_actions = if tr_menu_label.is_some() { 2 } else { 1 };
         let (has_tags, available_tags, msg_tags, move_folders, demo_mode) =
             match self.app_entity.upgrade() {
                 Some(app) => {
@@ -894,7 +1086,30 @@ impl Render for MessageWindow {
                         };
                         reader_toolbar::render_items(&tb_plan.right, &render)
                     })
-                    // 配置之外的固定工具：阅读视图开关（同样参与折叠）。
+                    // 配置之外的固定工具：翻译开关 + 阅读视图开关（同样参与折叠）。
+                    .when(!folded && tr_menu_label.is_some(), |el| {
+                        let lbl = tr_menu_label.unwrap_or("翻译此邮件");
+                        el.child(
+                            Button::new("popout-translate")
+                                .ghost()
+                                .compact()
+                                .icon(IconName::Globe)
+                                .disabled(lbl == "正在翻译…")
+                                .selected(
+                                    self.translation
+                                        .as_ref()
+                                        .is_some_and(|st| st.show_translation),
+                                )
+                                .tooltip(lbl)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if tr_is_toggle {
+                                        this.toggle_translation_visibility(cx);
+                                    } else {
+                                        this.request_translation(true, cx);
+                                    }
+                                })),
+                        )
+                    })
                     .when(!folded, |el| {
                         el.child(
                             Button::new("popout-plain")
@@ -915,6 +1130,7 @@ impl Render for MessageWindow {
                         let fold_press = tb_press.clone();
                         let fold_menu = tb_menu.clone();
                         let plain_entity = cx.entity();
+                        let tr_entity = cx.entity();
                         let popup_entity = cx.entity();
                         el.child(
                             Button::new("popout-overflow")
@@ -923,7 +1139,7 @@ impl Render for MessageWindow {
                                 .icon(IconName::Ellipsis)
                                 .tooltip("更多邮件操作")
                                 .dropdown_menu(move |menu, window, cx| {
-                                    let menu = reader_toolbar::append_overflow(
+                                    let mut menu = reader_toolbar::append_overflow(
                                         menu,
                                         &fold_plan,
                                         &fold_context,
@@ -932,6 +1148,23 @@ impl Render for MessageWindow {
                                         window,
                                         cx,
                                     );
+                                    if let Some(lbl) = tr_menu_label {
+                                        let tr_entity = tr_entity.clone();
+                                        menu = menu.separator().item(
+                                            PopupMenuItem::new(lbl)
+                                                .disabled(lbl == "正在翻译…")
+                                                .icon(Icon::new(IconName::Globe))
+                                                .on_click(move |_, _, cx| {
+                                                    tr_entity.update(cx, |this, cx| {
+                                                        if tr_is_toggle {
+                                                            this.toggle_translation_visibility(cx);
+                                                        } else {
+                                                            this.request_translation(true, cx);
+                                                        }
+                                                    });
+                                                }),
+                                        );
+                                    }
                                     let plain_entity = plain_entity.clone();
                                     menu.separator().item(
                                         PopupMenuItem::new("阅读视图")
@@ -1011,10 +1244,10 @@ impl Render for MessageWindow {
                             .text_size(px(20.0))
                             .font_weight(gpui_kit::FontWeight::BOLD)
                             .text_color(p.text)
-                            .child(SharedString::from(if d.subject.trim().is_empty() {
+                            .child(SharedString::from(if shown_subject.trim().is_empty() {
                                 "(无主题)".to_string()
                             } else {
-                                d.subject.clone()
+                                shown_subject.to_string()
                             })),
                     )
                     .child(
@@ -1085,6 +1318,23 @@ impl Render for MessageWindow {
                                     .child(SharedString::from(formatted_date)),
                             ),
                     )
+                    .when_some(tr_banner_spec, |el, spec| {
+                        el.child(ui_translate::render_reader_banner(
+                            ("popout", d.id),
+                            spec,
+                            &p,
+                            |this: &mut MessageWindow, _, cx| {
+                                this.request_translation(true, cx);
+                            },
+                            |this: &mut MessageWindow, _, cx| {
+                                this.toggle_translation_visibility(cx);
+                            },
+                            |this: &mut MessageWindow, _, cx| {
+                                this.dismiss_translation(cx);
+                            },
+                            cx,
+                        ))
+                    })
                     .when_some(spoof.banner, |el, banner| {
                         el.child(render_spoof_banner(banner, &p, false))
                     })

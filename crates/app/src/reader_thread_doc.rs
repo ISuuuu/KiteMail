@@ -14,6 +14,7 @@ use std::fmt::Write as _;
 
 use kitemail_mail_core::config;
 use kitemail_mail_core::imap_client::{plain_text_to_html, strip_remote_images_for_webview};
+use kitemail_mail_core::translate::EngineKind;
 use kitemail_mail_core::verify::{SenderTrust, SpoofWarning};
 use kitemail_mail_core::{MessageDetail, ThreadMessage};
 
@@ -21,6 +22,10 @@ use crate::app::{split_sender, ReceiptCardState};
 use crate::theme::{self, css_hex_color, HylkiPalette};
 use crate::ui::avatar::avatar_badge_spec;
 use crate::ui::reader::{first_snippet_line, format_raw_source, recipient_list};
+use crate::ui::translate::{
+    effective_thread_card_body, reader_banner_spec, thread_card_tr_menu_attr, ReaderBannerKind,
+    ReaderTranslationState,
+};
 use crate::webview_dark::{adapt_colors_for_dark, pin_color_scheme};
 
 pub(crate) struct ThreadCardRenderInput<'a> {
@@ -37,6 +42,12 @@ pub(crate) struct ThreadCardRenderInput<'a> {
     pub unsubscribe_url: Option<&'a str>,
     /// 已读回执卡片状态（与原生阅读器同一判定，见 `HylkiApp::receipt_card`）。
     pub receipt_card: ReceiptCardState,
+    /// 当前卡片的翻译任务/译文状态。
+    pub translation: Option<&'a ReaderTranslationState>,
+    /// 离线检测出的正文语种。
+    pub detected_language: Option<String>,
+    /// 是否为 OpenPGP 加密邮件（加密邮件不提供翻译入口）。
+    pub encrypted: bool,
 }
 
 pub(crate) struct ThreadDocContext<'a> {
@@ -53,6 +64,9 @@ pub(crate) struct ThreadDocContext<'a> {
     pub card_attachments: bool,
     pub demo_mode: bool,
     pub initial_anchor: Option<(u32, i32)>,
+    pub translation_engine: Option<EngineKind>,
+    pub translation_offer_reader: bool,
+    pub translation_target: &'a str,
 }
 
 fn escape_html(value: &str) -> String {
@@ -500,17 +514,13 @@ pub(crate) fn build_thread_document(ctx: &ThreadDocContext<'_>) -> (Vec<u8>, boo
                 0,
             )
         } else {
-            if !card.block_remote
-                && tm
-                    .body_html
-                    .as_deref()
-                    .is_some_and(|h| !h.trim().is_empty())
-            {
+            let (eff_text, eff_html) = effective_thread_card_body(tm, card.translation);
+            if !card.block_remote && eff_html.is_some_and(|h| !h.trim().is_empty()) {
                 any_remote_allowed = true;
             }
             let (frame_doc, blocked) = build_card_frame_html(
-                &tm.body_text,
-                tm.body_html.as_deref(),
+                eff_text,
+                eff_html,
                 card.block_remote,
                 card.card_dark,
                 ctx.zoom_percent,
@@ -550,9 +560,14 @@ pub(crate) fn build_thread_document(ctx: &ThreadDocContext<'_>) -> (Vec<u8>, boo
             classes.push_str(" km-folded");
         }
 
+        let tr_menu_attr = thread_card_tr_menu_attr(
+            card.translation,
+            ctx.translation_engine.is_some(),
+            card.encrypted,
+        );
         let _ = write!(
             cards_html,
-            "<section class=\"{classes}\" data-msg-id=\"{}\" data-flagged=\"{}\" data-exporting=\"{}\" data-raw=\"{}\" data-demo=\"{}\" data-unsub=\"{}\">",
+            "<section class=\"{classes}\" data-msg-id=\"{}\" data-flagged=\"{}\" data-exporting=\"{}\" data-raw=\"{}\" data-demo=\"{}\" data-unsub=\"{}\" data-tr-menu=\"{tr_menu_attr}\">",
             tm.id,
             u8::from(tm.flagged),
             u8::from(card.eml_exporting),
@@ -623,6 +638,63 @@ pub(crate) fn build_thread_document(ctx: &ThreadDocContext<'_>) -> (Vec<u8>, boo
                 "<div class=\"km-banner\"><span>邮件原文视图（原始信头与正文源码）</span><button type=\"button\" class=\"km-btn\" data-action=\"toggle-raw\" data-msg-id=\"{}\">返回正文</button></div>",
                 tm.id
             );
+        }
+
+        if !card.show_raw_source {
+            if let Some(tr_spec) = reader_banner_spec(
+                card.translation,
+                card.detected_language.as_deref(),
+                ctx.translation_offer_reader,
+                ctx.translation_engine,
+                ctx.translation_target,
+                card.encrypted,
+            ) {
+                match tr_spec {
+                    ReaderBannerKind::Offer { detected_lang_name } => {
+                        let _ = write!(
+                            cards_html,
+                            "<div class=\"km-banner km-banner-accent\"><span>检测到此邮件为 {}</span><div class=\"km-btn-group\"><button type=\"button\" class=\"km-btn\" data-action=\"translate\" data-msg-id=\"{}\">翻译</button></div></div>",
+                            escape_html(&detected_lang_name),
+                            tm.id
+                        );
+                    }
+                    ReaderBannerKind::Loading { engine_label } => {
+                        let _ = write!(
+                            cards_html,
+                            "<div class=\"km-banner km-banner-accent\"><span>正在通过 {} 原位翻译正文…</span><div class=\"km-btn-group\"><button type=\"button\" class=\"km-btn ghost\" data-action=\"translate-dismiss\" data-msg-id=\"{}\">取消</button></div></div>",
+                            escape_html(&engine_label),
+                            tm.id
+                        );
+                    }
+                    ReaderBannerKind::Failed { error } => {
+                        let _ = write!(
+                            cards_html,
+                            "<div class=\"km-banner km-banner-danger\"><span>翻译失败：{}</span><div class=\"km-btn-group\"><button type=\"button\" class=\"km-btn\" data-action=\"translate\" data-msg-id=\"{}\">重试</button><button type=\"button\" class=\"km-btn ghost\" data-action=\"translate-dismiss\" data-msg-id=\"{}\">关闭</button></div></div>",
+                            escape_html(&error),
+                            tm.id,
+                            tm.id
+                        );
+                    }
+                    ReaderBannerKind::ShowingTranslation { summary } => {
+                        let _ = write!(
+                            cards_html,
+                            "<div class=\"km-banner km-banner-accent\"><span>{}</span><div class=\"km-btn-group\"><button type=\"button\" class=\"km-btn\" data-action=\"translate-toggle\" data-msg-id=\"{}\">显示原文</button><button type=\"button\" class=\"km-btn ghost\" data-action=\"translate-dismiss\" data-msg-id=\"{}\">关闭</button></div></div>",
+                            escape_html(&summary),
+                            tm.id,
+                            tm.id
+                        );
+                    }
+                    ReaderBannerKind::ShowingOriginal { summary } => {
+                        let _ = write!(
+                            cards_html,
+                            "<div class=\"km-banner km-banner-accent\"><span>{}</span><div class=\"km-btn-group\"><button type=\"button\" class=\"km-btn\" data-action=\"translate-toggle\" data-msg-id=\"{}\">显示译文</button><button type=\"button\" class=\"km-btn ghost\" data-action=\"translate-dismiss\" data-msg-id=\"{}\">关闭</button></div></div>",
+                            escape_html(&summary),
+                            tm.id,
+                            tm.id
+                        );
+                    }
+                }
+            }
         }
 
         if let Some(warning) = spoof_banner {
@@ -849,6 +921,9 @@ mod tests {
                 spoof: SpoofWarning::unverified(),
                 unsubscribe_url: None,
                 receipt_card: ReceiptCardState::default(),
+                translation: None,
+                detected_language: None,
+                encrypted: false,
             },
             ThreadCardRenderInput {
                 message: &msgs[1],
@@ -862,6 +937,9 @@ mod tests {
                 spoof: SpoofWarning::unverified(),
                 unsubscribe_url: None,
                 receipt_card: ReceiptCardState::default(),
+                translation: None,
+                detected_language: None,
+                encrypted: false,
             },
         ];
         let ctx = ThreadDocContext {
@@ -878,6 +956,9 @@ mod tests {
             card_attachments: true,
             demo_mode: false,
             initial_anchor: None,
+            translation_engine: None,
+            translation_offer_reader: false,
+            translation_target: "zh-Hans",
         };
         let (bytes, any_remote) = build_thread_document(&ctx);
         let html = String::from_utf8(bytes).unwrap();
@@ -924,6 +1005,9 @@ mod tests {
                 spoof: SpoofWarning::unverified(),
                 unsubscribe_url: None,
                 receipt_card: ReceiptCardState::default(),
+                translation: None,
+                detected_language: None,
+                encrypted: false,
             },
             ThreadCardRenderInput {
                 message: &msgs[1],
@@ -937,6 +1021,9 @@ mod tests {
                 spoof: SpoofWarning::unverified(),
                 unsubscribe_url: None,
                 receipt_card: ReceiptCardState::default(),
+                translation: None,
+                detected_language: None,
+                encrypted: false,
             },
         ];
         let ctx = ThreadDocContext {
@@ -953,6 +1040,9 @@ mod tests {
             card_attachments: true,
             demo_mode: false,
             initial_anchor: Some((2, 40)),
+            translation_engine: None,
+            translation_offer_reader: false,
+            translation_target: "zh-Hans",
         };
         let (bytes, any_remote) = build_thread_document(&ctx);
         let html = String::from_utf8(bytes).unwrap();
@@ -995,6 +1085,9 @@ mod tests {
                 spoof: SpoofWarning::unverified(),
                 unsubscribe_url: None,
                 receipt_card: ReceiptCardState::default(),
+                translation: None,
+                detected_language: None,
+                encrypted: false,
             },
             ThreadCardRenderInput {
                 message: &msgs[1],
@@ -1008,6 +1101,9 @@ mod tests {
                 spoof: SpoofWarning::unverified(),
                 unsubscribe_url: None,
                 receipt_card: ReceiptCardState::default(),
+                translation: None,
+                detected_language: None,
+                encrypted: false,
             },
         ];
         let ctx = ThreadDocContext {
@@ -1024,6 +1120,9 @@ mod tests {
             card_attachments: true,
             demo_mode: false,
             initial_anchor: None,
+            translation_engine: None,
+            translation_offer_reader: false,
+            translation_target: "zh-Hans",
         };
         let (bytes, any_remote) = build_thread_document(&ctx);
         let html = String::from_utf8(bytes).unwrap();
@@ -1058,6 +1157,9 @@ mod tests {
             spoof: SpoofWarning::unverified(),
             unsubscribe_url: None,
             receipt_card: ReceiptCardState::default(),
+            translation: None,
+            detected_language: None,
+            encrypted: false,
         }];
         let palette = crate::theme::palette_for("system", false);
         let ctx = ThreadDocContext {
@@ -1074,6 +1176,9 @@ mod tests {
             card_attachments: true,
             demo_mode: false,
             initial_anchor: None,
+            translation_engine: None,
+            translation_offer_reader: false,
+            translation_target: "zh-Hans",
         };
         let (bytes, any_remote) = build_thread_document(&ctx);
         let doc = String::from_utf8(bytes).unwrap();
@@ -1101,6 +1206,9 @@ mod tests {
             spoof: SpoofWarning::unverified(),
             unsubscribe_url: None,
             receipt_card: card,
+            translation: None,
+            detected_language: None,
+            encrypted: false,
         }];
         let ctx = ThreadDocContext {
             detail: &detail,
@@ -1116,6 +1224,9 @@ mod tests {
             card_attachments: true,
             demo_mode: false,
             initial_anchor: None,
+            translation_engine: None,
+            translation_offer_reader: false,
+            translation_target: "zh-Hans",
         };
         let (bytes, _) = build_thread_document(&ctx);
         String::from_utf8(bytes).unwrap()
@@ -1221,6 +1332,9 @@ mod tests {
             spoof,
             unsubscribe_url: None,
             receipt_card: ReceiptCardState::default(),
+            translation: None,
+            detected_language: None,
+            encrypted: false,
         }];
         let ctx = ThreadDocContext {
             detail: &detail,
@@ -1236,6 +1350,9 @@ mod tests {
             card_attachments: true,
             demo_mode: false,
             initial_anchor: None,
+            translation_engine: None,
+            translation_offer_reader: false,
+            translation_target: "zh-Hans",
         };
         let (bytes, _) = build_thread_document(&ctx);
         String::from_utf8(bytes).unwrap()
@@ -1330,5 +1447,95 @@ mod tests {
             assert!(js.contains("docCreateElement.call(doc"));
             assert!(js.contains("elClosest.call("));
         }
+    }
+
+    #[test]
+    fn thread_card_translation_replaces_body_in_place_and_renders_banner() {
+        use crate::ui::translate::TranslateRunState;
+        use kitemail_mail_core::translate::TranslatedMessage;
+
+        let msgs = vec![
+            sample_thread_msg(1, Some("<p>Hello friend</p>"), "Hello friend"),
+            sample_thread_msg(2, Some("<p>See you tomorrow</p>"), "See you tomorrow"),
+        ];
+        let detail = sample_detail(msgs.clone());
+        let palette = crate::theme::palette_for("system", false);
+        let tr_state = ReaderTranslationState {
+            msg_id: 2,
+            generation: 3,
+            run: TranslateRunState::Done(TranslatedMessage {
+                html: Some("<p>明天见</p>".into()),
+                plain_text: "明天见".into(),
+                subject: Some("回复：测试会话".into()),
+                detected_source: Some("en".into()),
+                engine: EngineKind::OpenAiCompat,
+                engine_display: "OpenAI 兼容 (deepseek-chat)".into(),
+                target: "zh-Hans".into(),
+            }),
+            show_translation: true,
+        };
+        let inputs = vec![
+            ThreadCardRenderInput {
+                message: &msgs[0],
+                is_current: false,
+                is_collapsed: false,
+                show_raw_source: false,
+                block_remote: true,
+                card_dark: false,
+                card_pending: false,
+                eml_exporting: false,
+                spoof: SpoofWarning::unverified(),
+                unsubscribe_url: None,
+                receipt_card: ReceiptCardState::default(),
+                translation: None,
+                detected_language: Some("en".into()),
+                encrypted: false,
+            },
+            ThreadCardRenderInput {
+                message: &msgs[1],
+                is_current: true,
+                is_collapsed: false,
+                show_raw_source: false,
+                block_remote: true,
+                card_dark: false,
+                card_pending: false,
+                eml_exporting: false,
+                spoof: SpoofWarning::unverified(),
+                unsubscribe_url: None,
+                receipt_card: ReceiptCardState::default(),
+                translation: Some(&tr_state),
+                detected_language: Some("en".into()),
+                encrypted: false,
+            },
+        ];
+        let ctx = ThreadDocContext {
+            detail: &detail,
+            cards: &inputs,
+            palette: &palette,
+            app_dark_mode: false,
+            zoom_percent: 100,
+            ui_text_scale_percent: 100,
+            date_style: "relative",
+            clock_style: "24h",
+            show_remote_banner: true,
+            always_show_recipients: false,
+            card_attachments: true,
+            demo_mode: false,
+            initial_anchor: None,
+            translation_engine: Some(EngineKind::OpenAiCompat),
+            translation_offer_reader: true,
+            translation_target: "zh-Hans",
+        };
+        let (bytes, _) = build_thread_document(&ctx);
+        let html = String::from_utf8(bytes).unwrap();
+        assert!(html.contains("data-tr-menu=\"translate\""));
+        assert!(html.contains("data-tr-menu=\"show-original\""));
+        assert!(html.contains("检测到此邮件为 English"));
+        assert!(html.contains("data-action=\"translate\" data-msg-id=\"1\""));
+        assert!(html.contains("data-action=\"translate-toggle\" data-msg-id=\"2\""));
+        let pan_start = html.rfind("<div class=\"km-pan\"").unwrap();
+        let card2_body = &html[pan_start..];
+        assert!(card2_body.contains("明天见"));
+        assert!(!card2_body.contains("See you tomorrow"));
     }
 }
