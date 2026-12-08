@@ -2494,7 +2494,6 @@ impl HylkiApp {
         self.cancel_draft_autosave();
         self.compose_session.compose_autosaved_new = false;
         self.compose_autosaved_at = None;
-        self.reader_session.pending_unsubscribe = None;
         // WP-10-4：发出后分屏 / 独立写信窗口一并收起，回到阅读器。
         self.finish_compose_session(cx);
         self.right_mode = RightPaneMode::Reader;
