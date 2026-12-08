@@ -3051,6 +3051,19 @@ impl CacheStore {
         self.global.list_tags()
     }
 
+    fn cascade_tag_to_accounts<F>(&mut self, mut op: F) -> Result<(), String>
+    where
+        F: FnMut(&mut AccountDb) -> Result<usize, String>,
+    {
+        for acc_id in self.all_known_account_ids() {
+            if self.open_existing_account_for_read(acc_id)?.is_some() {
+                let mut db = self.open_or_get_account_for_write(acc_id)?;
+                op(&mut db)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn upsert_tag(
         &mut self,
         id: Option<u32>,
@@ -3058,13 +3071,23 @@ impl CacheStore {
         color: &str,
         shortcut: Option<u8>,
     ) -> Result<TagItem, String> {
-        let _lease = self.begin_global_op(StorageLeaseKind::ReadWrite)?;
-        self.global.upsert_tag(id, name, color, shortcut)
+        let _global_lease = self.begin_global_op(StorageLeaseKind::ReadWrite)?;
+        let _mail_lease = self.begin_mail_op(StorageLeaseKind::ReadWrite)?;
+        let (item, renamed_from) = self.global.upsert_tag(id, name, color, shortcut)?;
+        if let Some(old_name) = renamed_from {
+            self.cascade_tag_to_accounts(|db| db.rename_message_tag(&old_name, &item.name))?;
+        }
+        Ok(item)
     }
 
     pub fn delete_tag(&mut self, tag_id: u32) -> Result<bool, String> {
-        let _lease = self.begin_global_op(StorageLeaseKind::ReadWrite)?;
-        self.global.delete_tag(tag_id)
+        let _global_lease = self.begin_global_op(StorageLeaseKind::ReadWrite)?;
+        let _mail_lease = self.begin_mail_op(StorageLeaseKind::ReadWrite)?;
+        let Some(old_name) = self.global.delete_tag(tag_id)? else {
+            return Ok(false);
+        };
+        self.cascade_tag_to_accounts(|db| db.remove_message_tag(&old_name))?;
+        Ok(true)
     }
 
     /// 自动清空候选邮件（按移入文件夹时间升序，供超期永久删除决策使用）。

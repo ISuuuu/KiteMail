@@ -735,10 +735,13 @@ impl GlobalDb {
         name: &str,
         color: &str,
         shortcut: Option<u8>,
-    ) -> Result<TagItem, String> {
+    ) -> Result<(TagItem, Option<String>), String> {
         let clean_name = name.trim();
         if clean_name.is_empty() {
             return Err("标签名称不能为空".to_string());
+        }
+        if clean_name.contains(',') || clean_name.contains('"') {
+            return Err("标签名称不能包含英文逗号或双引号".to_string());
         }
         let clean_color = if color.trim().starts_with('#') && color.trim().len() == 7 {
             color.trim().to_ascii_lowercase()
@@ -757,29 +760,35 @@ impl GlobalDb {
             )
             .map_err(|e| format!("更新标签快捷键失败: {e}"))?;
         }
-        let tag_id = match id {
+        let (tag_id, renamed_from) = match id {
             Some(existing_id) => {
-                let affected = tx
-                    .execute(
-                        "UPDATE tags SET name = ?1, color = ?2, shortcut = ?3 WHERE id = ?4",
-                        params![
-                            clean_name,
-                            clean_color,
-                            clean_shortcut.map(i64::from),
-                            existing_id
-                        ],
+                let old_name: String = tx
+                    .query_row(
+                        "SELECT name FROM tags WHERE id = ?1",
+                        params![existing_id],
+                        |row| row.get(0),
                     )
-                    .map_err(|e| {
-                        if format!("{e}").contains("UNIQUE") {
-                            format!("已存在名为「{clean_name}」的标签")
-                        } else {
-                            format!("更新标签失败: {e}")
-                        }
-                    })?;
-                if affected == 0 {
-                    return Err("未找到要更新的标签".to_string());
-                }
-                existing_id
+                    .optional()
+                    .map_err(|e| format!("查询原标签失败: {e}"))?
+                    .ok_or_else(|| "未找到要更新的标签".to_string())?;
+                tx.execute(
+                    "UPDATE tags SET name = ?1, color = ?2, shortcut = ?3 WHERE id = ?4",
+                    params![
+                        clean_name,
+                        clean_color,
+                        clean_shortcut.map(i64::from),
+                        existing_id
+                    ],
+                )
+                .map_err(|e| {
+                    if format!("{e}").contains("UNIQUE") {
+                        format!("已存在名为「{clean_name}」的标签")
+                    } else {
+                        format!("更新标签失败: {e}")
+                    }
+                })?;
+                let renamed_from = (old_name != clean_name).then_some(old_name);
+                (existing_id, renamed_from)
             }
             None => {
                 tx.execute(
@@ -793,25 +802,43 @@ impl GlobalDb {
                         format!("创建标签失败: {e}")
                     }
                 })?;
-                tx.last_insert_rowid().max(0) as u32
+                (tx.last_insert_rowid().max(0) as u32, None)
             }
         };
         tx.commit()
             .map_err(|e| format!("提交更新标签事务失败: {e}"))?;
-        Ok(TagItem {
-            id: tag_id,
-            name: clean_name.to_string(),
-            color: clean_color,
-            shortcut: clean_shortcut,
-        })
+        Ok((
+            TagItem {
+                id: tag_id,
+                name: clean_name.to_string(),
+                color: clean_color,
+                shortcut: clean_shortcut,
+            },
+            renamed_from,
+        ))
     }
 
-    pub(crate) fn delete_tag(&mut self, tag_id: u32) -> Result<bool, String> {
-        let affected = self
+    pub(crate) fn delete_tag(&mut self, tag_id: u32) -> Result<Option<String>, String> {
+        let tx = self
             .conn
-            .execute("DELETE FROM tags WHERE id = ?1", params![tag_id])
+            .transaction()
+            .map_err(|e| format!("开启删除标签事务失败: {e}"))?;
+        let old_name: Option<String> = tx
+            .query_row(
+                "SELECT name FROM tags WHERE id = ?1",
+                params![tag_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("查询待删除标签失败: {e}"))?;
+        let Some(old_name) = old_name else {
+            return Ok(None);
+        };
+        tx.execute("DELETE FROM tags WHERE id = ?1", params![tag_id])
             .map_err(|e| format!("删除标签失败: {e}"))?;
-        Ok(affected > 0)
+        tx.commit()
+            .map_err(|e| format!("提交删除标签事务失败: {e}"))?;
+        Ok(Some(old_name))
     }
 
     #[allow(clippy::too_many_arguments)]

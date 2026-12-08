@@ -6975,3 +6975,202 @@ fn unread_view_retains_more_than_thousand_ids_via_json_each() {
     assert_eq!(page.total, 1_100);
     assert_eq!(page.items.len(), 50);
 }
+
+#[test]
+fn upsert_tag_rejects_empty_comma_and_quote_on_create_and_rename() {
+    let mut store = CacheStore::open_in_memory().unwrap();
+
+    for invalid in ["", "   ", "工作,重要", "工作\"重要", "a,b\"c"] {
+        assert!(
+            store.upsert_tag(None, invalid, "#3584e4", None).is_err(),
+            "新建标签应拒绝非法名称: {invalid:?}"
+        );
+    }
+
+    let created = store.upsert_tag(None, "重要", "#e01b24", Some(1)).unwrap();
+    for invalid in ["", "   ", "重要,紧急", "重要\"紧急"] {
+        assert!(
+            store
+                .upsert_tag(Some(created.id), invalid, "#e01b24", Some(1))
+                .is_err(),
+            "重命名标签应拒绝非法名称: {invalid:?}"
+        );
+    }
+    let tags = store.list_tags().unwrap();
+    assert_eq!(tags.len(), 1);
+    assert_eq!(tags[0].name, "重要");
+
+    let missing_err = store
+        .upsert_tag(Some(99_999), "不存在", "#3584e4", None)
+        .unwrap_err();
+    assert!(missing_err.contains("未找到要更新的标签"));
+}
+
+#[test]
+fn upsert_tag_rename_cascades_across_accounts_and_deduplicates() {
+    let dir = temp_cache_dir("tag-rename-cascade");
+    let mut store = CacheStore::open_for_data_dir(&dir).unwrap();
+
+    let old_tag = store
+        .upsert_tag(None, "OldTag", "#e01b24", Some(1))
+        .unwrap();
+    let work_tag = store.upsert_tag(None, "Work", "#3584e4", None).unwrap();
+
+    let f1 = store.sync_folders(1, &[folder("收件箱", "INBOX")]).unwrap()[0].id;
+    let f2 = store.sync_folders(2, &[folder("收件箱", "INBOX")]).unwrap()[0].id;
+    store
+        .commit_folder_headers(
+            1,
+            f1,
+            1,
+            &[
+                sample_header(1, "账号1同时含旧名与新名"),
+                sample_header(2, "账号1仅含大小写测试标签"),
+            ],
+            None,
+        )
+        .unwrap();
+    store
+        .commit_folder_headers(
+            2,
+            f2,
+            1,
+            &[sample_header(1, "账号2小写旧名与其他标签")],
+            None,
+        )
+        .unwrap();
+
+    let a1_msgs = store.list_messages_page(f1, "", 0, 10).unwrap().items;
+    let a1_m1 = a1_msgs.iter().find(|m| m.uid == 1).unwrap().id;
+    let a1_m2 = a1_msgs.iter().find(|m| m.uid == 2).unwrap().id;
+    let a2_m1 = store.list_messages_page(f2, "", 0, 10).unwrap().items[0].id;
+
+    store
+        .set_message_tags(
+            a1_m1,
+            &[
+                "OldTag".to_string(),
+                "其他".to_string(),
+                "NewTag".to_string(),
+            ],
+        )
+        .unwrap();
+    store
+        .set_message_tags(a1_m2, &["Work".to_string(), "重要".to_string()])
+        .unwrap();
+    store
+        .set_message_tags(a2_m1, &["oldtag".to_string(), "账单".to_string()])
+        .unwrap();
+
+    // 重命名 OldTag -> NewTag（覆盖多账号级联与旧名+新名合并去重，保持首次出现顺序）
+    let renamed = store
+        .upsert_tag(Some(old_tag.id), "NewTag", "#2ec27e", Some(2))
+        .unwrap();
+    assert_eq!(renamed.name, "NewTag");
+
+    // 仅修改大小写 Work -> work 也应触发级联
+    store
+        .upsert_tag(Some(work_tag.id), "work", "#3584e4", None)
+        .unwrap();
+
+    let a1_after = store.list_messages_page(f1, "", 0, 10).unwrap().items;
+    let a1_after1 = a1_after.iter().find(|m| m.id == a1_m1).unwrap();
+    assert_eq!(a1_after1.tags, vec!["NewTag", "其他"]);
+
+    let a1_after2 = a1_after.iter().find(|m| m.id == a1_m2).unwrap();
+    assert_eq!(a1_after2.tags, vec!["work", "重要"]);
+
+    let a2_after = store.list_messages_page(f2, "", 0, 10).unwrap().items;
+    let a2_after1 = a2_after.iter().find(|m| m.id == a2_m1).unwrap();
+    assert_eq!(a2_after1.tags, vec!["NewTag", "账单"]);
+}
+
+#[test]
+fn delete_tag_cascades_across_accounts_and_preserves_other_tags() {
+    let dir = temp_cache_dir("tag-delete-cascade");
+    let mut store = CacheStore::open_for_data_dir(&dir).unwrap();
+
+    let doomed = store
+        .upsert_tag(None, "待删标签", "#e01b24", Some(1))
+        .unwrap();
+
+    let f1 = store.sync_folders(1, &[folder("收件箱", "INBOX")]).unwrap()[0].id;
+    let f2 = store.sync_folders(2, &[folder("收件箱", "INBOX")]).unwrap()[0].id;
+    store
+        .commit_folder_headers(
+            1,
+            f1,
+            1,
+            &[
+                sample_header(1, "账号1多标签邮件"),
+                sample_header(2, "账号1仅含待删标签"),
+            ],
+            None,
+        )
+        .unwrap();
+    store
+        .commit_folder_headers(
+            2,
+            f2,
+            1,
+            &[
+                sample_header(1, "账号2含待删与其他"),
+                sample_header(2, "账号2不含待删标签"),
+            ],
+            None,
+        )
+        .unwrap();
+
+    let a1_msgs = store.list_messages_page(f1, "", 0, 10).unwrap().items;
+    let a1_m1 = a1_msgs.iter().find(|m| m.uid == 1).unwrap().id;
+    let a1_m2 = a1_msgs.iter().find(|m| m.uid == 2).unwrap().id;
+    let a2_msgs = store.list_messages_page(f2, "", 0, 10).unwrap().items;
+    let a2_m1 = a2_msgs.iter().find(|m| m.uid == 1).unwrap().id;
+    let a2_m2 = a2_msgs.iter().find(|m| m.uid == 2).unwrap().id;
+
+    store
+        .set_message_tags(
+            a1_m1,
+            &[
+                "重要".to_string(),
+                "待删标签".to_string(),
+                "账单".to_string(),
+            ],
+        )
+        .unwrap();
+    store
+        .set_message_tags(a1_m2, &["待删标签".to_string()])
+        .unwrap();
+    store
+        .set_message_tags(a2_m1, &["待删标签".to_string(), "归档".to_string()])
+        .unwrap();
+    store
+        .set_message_tags(a2_m2, &["保留A".to_string(), "保留B".to_string()])
+        .unwrap();
+
+    assert!(store.delete_tag(doomed.id).unwrap());
+    assert!(!store.delete_tag(doomed.id).unwrap());
+    assert!(store.list_tags().unwrap().is_empty());
+
+    let a1_after = store.list_messages_page(f1, "", 0, 10).unwrap().items;
+    assert_eq!(
+        a1_after.iter().find(|m| m.id == a1_m1).unwrap().tags,
+        vec!["重要", "账单"]
+    );
+    assert!(a1_after
+        .iter()
+        .find(|m| m.id == a1_m2)
+        .unwrap()
+        .tags
+        .is_empty());
+
+    let a2_after = store.list_messages_page(f2, "", 0, 10).unwrap().items;
+    assert_eq!(
+        a2_after.iter().find(|m| m.id == a2_m1).unwrap().tags,
+        vec!["归档"]
+    );
+    assert_eq!(
+        a2_after.iter().find(|m| m.id == a2_m2).unwrap().tags,
+        vec!["保留A", "保留B"]
+    );
+}

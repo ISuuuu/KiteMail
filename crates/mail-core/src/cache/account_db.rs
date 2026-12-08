@@ -399,6 +399,27 @@ fn parse_tags_csv(tags_raw: &str) -> Vec<String> {
         .collect()
 }
 
+fn rewrite_tags_csv(tags_raw: &str, target_name: &str, replacement: Option<&str>) -> String {
+    let mut deduped: Vec<String> = Vec::new();
+    for tag in parse_tags_csv(tags_raw) {
+        let mapped = if tag.eq_ignore_ascii_case(target_name) {
+            let Some(rep) = replacement else {
+                continue;
+            };
+            rep.to_string()
+        } else {
+            tag
+        };
+        if !deduped
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&mapped))
+        {
+            deduped.push(mapped);
+        }
+    }
+    deduped.join(",")
+}
+
 fn infer_folder_role(name: &str, path: &str, is_inbox: bool) -> Option<String> {
     if is_inbox || path.eq_ignore_ascii_case("INBOX") {
         return Some("inbox".to_string());
@@ -4650,6 +4671,73 @@ impl AccountDb {
             )
             .map_err(|e| format!("更新邮件标签失败: {e}"))?;
         Ok(())
+    }
+
+    pub(crate) fn rename_message_tag(
+        &mut self,
+        old_name: &str,
+        new_name: &str,
+    ) -> Result<usize, String> {
+        let old_clean = old_name.trim();
+        let new_clean = new_name.trim();
+        if old_clean.is_empty() || new_clean.is_empty() {
+            return Ok(0);
+        }
+        self.rewrite_message_tags_in_tx(old_clean, Some(new_clean), "重命名邮件标签")
+    }
+
+    pub(crate) fn remove_message_tag(&mut self, tag_name: &str) -> Result<usize, String> {
+        let clean_name = tag_name.trim();
+        if clean_name.is_empty() {
+            return Ok(0);
+        }
+        self.rewrite_message_tags_in_tx(clean_name, None, "清理已删除邮件标签")
+    }
+
+    fn rewrite_message_tags_in_tx(
+        &mut self,
+        target_name: &str,
+        replacement: Option<&str>,
+        op_label: &str,
+    ) -> Result<usize, String> {
+        let tx = self
+            .mail_conn
+            .transaction()
+            .map_err(|e| format!("开启{op_label}事务失败: {e}"))?;
+        let updates: Vec<(i64, String)> = {
+            let mut stmt = tx
+                .prepare("SELECT id, tags FROM messages WHERE tags != ''")
+                .map_err(|e| format!("准备{op_label}查询失败: {e}"))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|e| format!("执行{op_label}查询失败: {e}"))?;
+            let mut pending = Vec::new();
+            for row in rows {
+                let (id, raw_tags) = row.map_err(|e| format!("读取{op_label}行失败: {e}"))?;
+                let next_tags = rewrite_tags_csv(&raw_tags, target_name, replacement);
+                if next_tags != raw_tags {
+                    pending.push((id, next_tags));
+                }
+            }
+            pending
+        };
+        let mut updated = 0usize;
+        if !updates.is_empty() {
+            let mut update_stmt = tx
+                .prepare("UPDATE messages SET tags = ?1 WHERE id = ?2")
+                .map_err(|e| format!("准备{op_label}更新失败: {e}"))?;
+            for (id, next_tags) in updates {
+                update_stmt
+                    .execute(params![next_tags, id])
+                    .map_err(|e| format!("执行{op_label}更新失败: {e}"))?;
+                updated += 1;
+            }
+        }
+        tx.commit()
+            .map_err(|e| format!("提交{op_label}事务失败: {e}"))?;
+        Ok(updated)
     }
 
     pub(crate) fn snooze_message(
