@@ -184,16 +184,12 @@ async fn connect_imap_client(
     if account.imap_host.trim().is_empty() {
         return Err("IMAP 主机地址不能为空".to_string());
     }
-    let addr = (account.imap_host.as_str(), account.imap_port);
-    let tcp = tokio::time::timeout(IO_TIMEOUT, TcpStream::connect(addr))
-        .await
-        .map_err(|_| {
-            format!(
-                "连接 IMAP 服务器 {}:{} 超时",
-                account.imap_host, account.imap_port
-            )
-        })?
-        .map_err(|e| format!("连接 IMAP 服务器失败: {e}"))?;
+    let tcp = crate::proxy::connect_tcp_with_proxy(
+        account.imap_host.as_str(),
+        account.imap_port,
+        IO_TIMEOUT,
+    )
+    .await?;
     configure_tcp_keepalive(&tcp);
 
     let tls = TlsConnector::new().min_protocol_version(Some(async_native_tls::Protocol::Tlsv12));
