@@ -1401,7 +1401,13 @@ impl HylkiApp {
                     }
                 }
                 WorkerEvent::TagsLoaded { tags } => {
+                    let had_prev_tags = !self.available_tags.is_empty();
+                    let changed = crate::ui::preferences::tabs::tags::tags_visual_changed(
+                        &self.available_tags,
+                        &tags,
+                    );
                     self.available_tags = tags;
+                    let mut reloaded = false;
                     if let Some(active) = self.active_tag_filter.as_deref() {
                         if !self
                             .available_tags
@@ -1414,6 +1420,20 @@ impl HylkiApp {
                             }
                             self.reset_list_pagination();
                             self.reload_current_page(cx);
+                            reloaded = true;
+                        }
+                    }
+                    if had_prev_tags && changed {
+                        if !reloaded {
+                            self.reload_current_page(cx);
+                        }
+                        if let (Some(detail), Some(w)) =
+                            (self.selected_message.as_ref(), self.worker.as_ref())
+                        {
+                            w.send(MailRequest::LoadMessageBody {
+                                account_id: detail.account_id,
+                                message_id: detail.id,
+                            });
                         }
                     }
                 }

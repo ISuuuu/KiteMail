@@ -99,9 +99,52 @@ impl SettingsWindow {
     }
 }
 
+/// 校验并规范化自定义标签名称：去除首尾空白后禁止空串、英文逗号 `,` 及双引号 `"`。
+pub(crate) fn validate_tag_name(raw: &str) -> Result<String, &'static str> {
+    let clean = raw.trim();
+    if clean.is_empty() {
+        return Err("标签名称不能为空");
+    }
+    if clean.contains(',') || clean.contains('"') {
+        return Err("标签名称不能包含英文逗号或双引号");
+    }
+    Ok(clean.to_string())
+}
+
+fn normalize_tags_visual(items: &[TagItem]) -> Vec<(u32, &str, String)> {
+    let mut v: Vec<(u32, &str, String)> = items
+        .iter()
+        .map(|t| (t.id, t.name.as_str(), t.color.to_ascii_lowercase()))
+        .collect();
+    v.sort_unstable_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    v
+}
+
+/// 判断两组标签在视觉属性 `(id, name, color)` 上是否发生变化（忽略排序与快捷键变化）。
+pub(crate) fn tags_visual_changed(prev: &[TagItem], next: &[TagItem]) -> bool {
+    if prev.len() != next.len() {
+        return true;
+    }
+    normalize_tags_visual(prev) != normalize_tags_visual(next)
+}
+
 fn sync_app_tags(app_entity: &Entity<HylkiApp>, tags: Vec<TagItem>, cx: &mut gpui_kit::AsyncApp) {
     app_entity.update(cx, |app, cx| {
+        let changed = tags_visual_changed(&app.available_tags, &tags);
         app.available_tags = tags;
+        if changed {
+            app.reload_current_page(cx);
+            if let (Some(detail), Some(w)) = (app.selected_message.as_ref(), app.worker.as_ref()) {
+                w.send(MailRequest::LoadMessageBody {
+                    account_id: detail.account_id,
+                    message_id: detail.id,
+                });
+            }
+        }
         if let Some(ref w) = app.worker {
             w.send(MailRequest::ListTags);
         }
@@ -433,8 +476,17 @@ pub(crate) fn render_tags(
                                         if tab.saving {
                                             return;
                                         }
-                                        let name =
-                                            tab.name_input.read(cx).value().trim().to_string();
+                                        let name = match validate_tag_name(
+                                            &tab.name_input.read(cx).value(),
+                                        ) {
+                                            Ok(name) => name,
+                                            Err(msg) => {
+                                                tab.feedback =
+                                                    Some((false, SharedString::from(msg)));
+                                                cx.notify();
+                                                return;
+                                            }
+                                        };
                                         let editing_id = tab.editing_tag_id;
                                         let color = tab.color.clone();
                                         let shortcut = tab.shortcut;
