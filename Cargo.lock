@@ -3527,6 +3527,7 @@ dependencies = [
  "mail-parser",
  "markup5ever_rcdom",
  "native-tls",
+ "ring",
  "rusqlite",
  "semver",
  "serde",

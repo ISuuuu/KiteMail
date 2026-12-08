@@ -9,6 +9,8 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use base64::Engine;
+use ring::signature::{UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -48,9 +50,80 @@ const ALLOWED_RELEASE_HOSTS: &[&str] = &[
     "github-releases.githubusercontent.com",
 ];
 
-/// 离线 Ed25519 清单验签接口预留（供后续注入发布公钥验签）。
+/// 离线 Ed25519 清单验签接口。
 pub trait ManifestVerifier {
     fn verify_manifest(&self, raw_payload: &[u8], signature_b64: &str) -> Result<(), String>;
+}
+
+const ED25519_PUBLIC_KEY_LEN: usize = 32;
+const ED25519_SIGNATURE_LEN: usize = 64;
+const CANONICAL_PAYLOAD_HEADER: &str = "kitemail-update-v1";
+
+/// 基于 `ring` 的离线 Ed25519 更新清单验签器。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ed25519ManifestVerifier {
+    public_key: [u8; ED25519_PUBLIC_KEY_LEN],
+}
+
+impl Ed25519ManifestVerifier {
+    /// 由 32 字节原始公钥构造验签器。
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let public_key: [u8; ED25519_PUBLIC_KEY_LEN] = bytes.try_into().map_err(|_| {
+            format!(
+                "Ed25519 公钥长度无效（期望 {ED25519_PUBLIC_KEY_LEN} 字节，实际 {} 字节）",
+                bytes.len()
+            )
+        })?;
+        Ok(Self { public_key })
+    }
+
+    /// 由 Base64 编码的 32 字节公钥构造验签器。
+    pub fn from_base64(pubkey_b64: &str) -> Result<Self, String> {
+        let trimmed = pubkey_b64.trim();
+        if trimmed.is_empty() {
+            return Err("Ed25519 公钥不能为空".into());
+        }
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(trimmed)
+            .map_err(|_| "Ed25519 公钥 Base64 格式无效".to_string())?;
+        Self::from_bytes(&decoded)
+    }
+}
+
+impl ManifestVerifier for Ed25519ManifestVerifier {
+    fn verify_manifest(&self, raw_payload: &[u8], signature_b64: &str) -> Result<(), String> {
+        let trimmed = signature_b64.trim();
+        if trimmed.is_empty() {
+            return Err("更新清单缺少 Ed25519 签名".into());
+        }
+        let sig_bytes = base64::engine::general_purpose::STANDARD
+            .decode(trimmed)
+            .map_err(|_| "更新清单签名 Base64 格式无效".to_string())?;
+        if sig_bytes.len() != ED25519_SIGNATURE_LEN {
+            return Err(format!(
+                "更新清单签名长度无效（期望 {ED25519_SIGNATURE_LEN} 字节，实际 {} 字节）",
+                sig_bytes.len()
+            ));
+        }
+        UnparsedPublicKey::new(&ED25519, &self.public_key)
+            .verify(raw_payload, &sig_bytes)
+            .map_err(|_| "更新清单 Ed25519 验签失败".to_string())
+    }
+}
+
+fn manifest_verifier_from_env(
+    pubkey_opt: Option<&str>,
+) -> Result<Option<Ed25519ManifestVerifier>, String> {
+    match pubkey_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(pubkey_b64) => Ed25519ManifestVerifier::from_base64(pubkey_b64).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// 若编译期环境变量 `KITEMAIL_UPDATE_PUBKEY` 非空，返回默认 Ed25519 验签器；
+/// 未配置或为空时返回 `Ok(None)`，保持 SHA-256 + GitHub Release 域白名单兼容模式。
+pub fn default_manifest_verifier() -> Result<Option<Ed25519ManifestVerifier>, String> {
+    manifest_verifier_from_env(option_env!("KITEMAIL_UPDATE_PUBKEY"))
 }
 
 /// 清单里比当前版本更新的一次发布。
@@ -80,7 +153,6 @@ struct Manifest {
     #[serde(default)]
     pub_date: String,
     #[serde(default)]
-    #[allow(dead_code)]
     signature: Option<String>,
     #[serde(default)]
     platforms: BTreeMap<String, Artifact>,
@@ -186,10 +258,27 @@ fn validate_download_redirect(next_url: &str, https_only: bool) -> Result<(), St
 }
 
 /// 拉取指定清单地址（便于测试与私有镜像）。
+/// 若编译期注入了非空 `KITEMAIL_UPDATE_PUBKEY`，会强制使用 Ed25519 校验清单签名。
 pub fn check_manifest(
     manifest_url: &str,
     current_version: &str,
     target: &str,
+) -> Result<Option<UpdateInfo>, String> {
+    let verifier = default_manifest_verifier()?;
+    check_manifest_with_verifier(
+        manifest_url,
+        current_version,
+        target,
+        verifier.as_ref().map(|v| v as &dyn ManifestVerifier),
+    )
+}
+
+/// 拉取指定清单地址并使用可选 `ManifestVerifier` 校验清单签名。
+pub fn check_manifest_with_verifier(
+    manifest_url: &str,
+    current_version: &str,
+    target: &str,
+    verifier: Option<&dyn ManifestVerifier>,
 ) -> Result<Option<UpdateInfo>, String> {
     if !manifest_url.starts_with("https://") {
         return Err("更新清单地址必须使用 HTTPS".into());
@@ -232,10 +321,19 @@ pub fn check_manifest(
     let body = resp
         .into_string()
         .map_err(|e| format_proxy_error("读取更新清单失败", proxy_label.as_deref(), e))?;
+    parse_and_select_update_with_verifier(&body, current_version, target, verifier)
+}
+
+fn parse_and_select_update_with_verifier(
+    body: &str,
+    current_version: &str,
+    target: &str,
+    verifier: Option<&dyn ManifestVerifier>,
+) -> Result<Option<UpdateInfo>, String> {
     // 兼容带 UTF-8 BOM 的清单（某些 Windows 工具默认会写入）。
     let manifest: Manifest = serde_json::from_str(body.trim_start_matches('\u{feff}'))
         .map_err(|e| format!("更新清单无效: {e}"))?;
-    select_update(manifest, current_version, target)
+    select_update_with_verifier(manifest, current_version, target, verifier)
 }
 
 /// 校验更新包下载地址必须为预期的 GitHub Release 托管源（HTTPS、无内嵌凭据、白名单主机）。
@@ -265,11 +363,68 @@ pub fn validate_release_artifact_url(raw_url: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn ensure_no_control_delimiters(field: &str, value: &str) -> Result<(), String> {
+    if value.contains(['\n', '\r', '\t', '\0']) {
+        return Err(format!("更新清单字段 {field} 包含非法控制字符"));
+    }
+    Ok(())
+}
+
+/// 构造用于 Ed25519 签名与验签的确定性规范载荷（UTF-8，与 `.github/workflows/windows.yml` 保持字节级一致）。
+///
+/// 格式如下（每行以 `\n` 结尾，`platforms` 按平台键字典序排列）：
+/// ```text
+/// kitemail-update-v1
+/// version:{version}
+/// pub_date:{pub_date}
+/// notes_sha256:{sha256_hex(notes_utf8)}
+/// platform:{target}\t{sha256}\t{url}
+/// ```
+fn canonical_manifest_payload(manifest: &Manifest) -> Result<Vec<u8>, String> {
+    ensure_no_control_delimiters("version", &manifest.version)?;
+    ensure_no_control_delimiters("pub_date", &manifest.pub_date)?;
+    let notes_sha256 = sha256_hex_bytes(manifest.notes.as_bytes());
+    let mut payload = format!(
+        "{CANONICAL_PAYLOAD_HEADER}\nversion:{}\npub_date:{}\nnotes_sha256:{notes_sha256}\n",
+        manifest.version, manifest.pub_date
+    );
+    for (target, artifact) in &manifest.platforms {
+        ensure_no_control_delimiters("platform.target", target)?;
+        ensure_no_control_delimiters("platform.sha256", &artifact.sha256)?;
+        ensure_no_control_delimiters("platform.url", &artifact.url)?;
+        payload.push_str(&format!(
+            "platform:{target}\t{}\t{}\n",
+            artifact.sha256, artifact.url
+        ));
+    }
+    Ok(payload.into_bytes())
+}
+
+#[cfg(test)]
 fn select_update(
     manifest: Manifest,
     current_version: &str,
     target: &str,
 ) -> Result<Option<UpdateInfo>, String> {
+    select_update_with_verifier(manifest, current_version, target, None)
+}
+
+fn select_update_with_verifier(
+    manifest: Manifest,
+    current_version: &str,
+    target: &str,
+    verifier: Option<&dyn ManifestVerifier>,
+) -> Result<Option<UpdateInfo>, String> {
+    if let Some(verifier) = verifier {
+        let signature = manifest
+            .signature
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "更新清单缺少 Ed25519 签名".to_string())?;
+        let payload = canonical_manifest_payload(&manifest)?;
+        verifier.verify_manifest(&payload, signature)?;
+    }
     if !is_newer(&manifest.version, current_version)? {
         return Ok(None);
     }
@@ -372,9 +527,18 @@ where
     out
 }
 
+fn encode_hex_lower(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn sha256_hex_bytes(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    encode_hex_lower(&digest)
+}
+
 fn sha256_hex_from_hasher(hasher: &Sha256) -> String {
     let digest = hasher.clone().finalize();
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    encode_hex_lower(&digest)
 }
 
 fn download_package_to_file_with<F, S>(
@@ -760,9 +924,7 @@ fn format_proxy_error(
 
 #[cfg(test)]
 fn verify_sha256(expected: &str, bytes: &[u8]) -> Result<(), String> {
-    let digest = Sha256::digest(bytes);
-    let actual: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-    if actual != expected.trim().to_ascii_lowercase() {
+    if sha256_hex_bytes(bytes) != expected.trim().to_ascii_lowercase() {
         return Err("更新包校验失败（SHA-256 不匹配）".into());
     }
     Ok(())
@@ -1529,5 +1691,301 @@ mod tests {
         let ua = user_agent();
         assert_eq!(ua, format_user_agent(option_env!("KITEMAIL_VERSION")));
         assert!(ua.starts_with("KiteMail/"));
+    }
+
+    fn test_ed25519_keypair(seed_byte: u8) -> (ring::signature::Ed25519KeyPair, String) {
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let seed = [seed_byte; 32];
+        let pair = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
+        let pubkey_b64 =
+            base64::engine::general_purpose::STANDARD.encode(pair.public_key().as_ref());
+        (pair, pubkey_b64)
+    }
+
+    fn sign_manifest_json(
+        pair: &ring::signature::Ed25519KeyPair,
+        version: &str,
+        notes: &str,
+        pub_date: &str,
+        installer: (&str, &str),
+        portable: (&str, &str),
+    ) -> String {
+        let mut platforms = BTreeMap::new();
+        platforms.insert(
+            TARGET_INSTALLER.to_string(),
+            Artifact {
+                url: installer.0.to_string(),
+                sha256: installer.1.to_string(),
+            },
+        );
+        platforms.insert(
+            TARGET_PORTABLE.to_string(),
+            Artifact {
+                url: portable.0.to_string(),
+                sha256: portable.1.to_string(),
+            },
+        );
+        let manifest = Manifest {
+            version: version.to_string(),
+            notes: notes.to_string(),
+            pub_date: pub_date.to_string(),
+            signature: None,
+            platforms,
+        };
+        let payload = canonical_manifest_payload(&manifest).unwrap();
+        let sig = pair.sign(&payload);
+        let sig_b64 = base64::engine::general_purpose::STANDARD.encode(sig.as_ref());
+        serde_json::json!({
+            "version": version,
+            "notes": notes,
+            "pub_date": pub_date,
+            "signature": sig_b64,
+            "platforms": {
+                TARGET_INSTALLER: {
+                    "url": installer.0,
+                    "sha256": installer.1,
+                },
+                TARGET_PORTABLE: {
+                    "url": portable.0,
+                    "sha256": portable.1,
+                }
+            }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn ed25519_verifier_matches_rfc8032_test_vector() {
+        // RFC 8032 Section 7.1 TEST 1（同时与 CI 纯 Python 签名器交叉校验）
+        let pk_hex = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+        let sig_hex = "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b";
+        let decode_hex = |s: &str| -> Vec<u8> {
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+                .collect()
+        };
+        let pk_bytes = decode_hex(pk_hex);
+        let sig_b64 = base64::engine::general_purpose::STANDARD.encode(decode_hex(sig_hex));
+        let verifier = Ed25519ManifestVerifier::from_bytes(&pk_bytes).unwrap();
+        assert!(verifier.verify_manifest(b"", &sig_b64).is_ok());
+        assert!(verifier.verify_manifest(b"tampered", &sig_b64).is_err());
+    }
+
+    #[test]
+    fn ed25519_verifier_rejects_invalid_keys_and_signatures() {
+        assert!(Ed25519ManifestVerifier::from_base64("").is_err());
+        assert!(Ed25519ManifestVerifier::from_base64("not-valid-b64!").is_err());
+        assert!(Ed25519ManifestVerifier::from_base64(
+            &base64::engine::general_purpose::STANDARD.encode([1u8; 31])
+        )
+        .is_err());
+        assert!(Ed25519ManifestVerifier::from_base64(
+            &base64::engine::general_purpose::STANDARD.encode([1u8; 33])
+        )
+        .is_err());
+        assert!(Ed25519ManifestVerifier::from_bytes(&[0u8; 16]).is_err());
+
+        let (pair, pubkey_b64) = test_ed25519_keypair(7);
+        let verifier = Ed25519ManifestVerifier::from_base64(&format!(" {pubkey_b64} ")).unwrap();
+        assert!(verifier.verify_manifest(b"hello", "").is_err());
+        assert!(verifier.verify_manifest(b"hello", "   ").is_err());
+        assert!(verifier.verify_manifest(b"hello", "not-b64!").is_err());
+        assert!(verifier
+            .verify_manifest(
+                b"hello",
+                &base64::engine::general_purpose::STANDARD.encode([2u8; 63])
+            )
+            .is_err());
+        assert!(verifier
+            .verify_manifest(
+                b"hello",
+                &base64::engine::general_purpose::STANDARD.encode([2u8; 65])
+            )
+            .is_err());
+
+        let (other_pair, _) = test_ed25519_keypair(9);
+        let wrong_sig =
+            base64::engine::general_purpose::STANDARD.encode(other_pair.sign(b"hello").as_ref());
+        assert!(verifier.verify_manifest(b"hello", &wrong_sig).is_err());
+
+        let good_sig =
+            base64::engine::general_purpose::STANDARD.encode(pair.sign(b"hello").as_ref());
+        assert!(verifier.verify_manifest(b"hello", &good_sig).is_ok());
+    }
+
+    #[test]
+    fn ed25519_signed_manifest_verifies_and_rejects_tampering() {
+        let (pair, pubkey_b64) = test_ed25519_keypair(42);
+        let verifier = Ed25519ManifestVerifier::from_base64(&pubkey_b64).unwrap();
+        let installer_url =
+            "https://github.com/ISuuuu/KiteMail/releases/download/v1.50.0/KiteMail_1.50.0_x64-setup.exe";
+        let portable_url =
+            "https://github.com/ISuuuu/KiteMail/releases/download/v1.50.0/KiteMail_v1.50.0_portable.zip";
+        let installer_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let portable_sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let notes = "第一行说明\n第二行说明";
+        let pub_date = "2026-12-08T03:00:00Z";
+
+        let signed_json = sign_manifest_json(
+            &pair,
+            "1.50.0",
+            notes,
+            pub_date,
+            (installer_url, installer_sha),
+            (portable_url, portable_sha),
+        );
+        let with_bom = format!("\u{feff}{signed_json}");
+        let update = parse_and_select_update_with_verifier(
+            &with_bom,
+            "1.49.0",
+            TARGET_INSTALLER,
+            Some(&verifier),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(update.version, "1.50.0");
+        assert_eq!(update.url, installer_url);
+        assert_eq!(update.sha256, installer_sha);
+        assert_eq!(update.notes, notes);
+
+        let portable = parse_and_select_update_with_verifier(
+            &signed_json,
+            "1.49.0",
+            TARGET_PORTABLE,
+            Some(&verifier),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(portable.url, portable_url);
+        assert_eq!(portable.sha256, portable_sha);
+
+        // 已签名但非更新版本时返回 Ok(None)。
+        assert!(parse_and_select_update_with_verifier(
+            &signed_json,
+            "1.50.0",
+            TARGET_INSTALLER,
+            Some(&verifier),
+        )
+        .unwrap()
+        .is_none());
+
+        // 篡改任一关键字段均必须验签失败。
+        for tampered in [
+            signed_json.replace("1.50.0", "1.50.1"),
+            signed_json.replace("KiteMail_1.50.0_x64-setup.exe", "evil.exe"),
+            signed_json.replace(installer_sha, &"c".repeat(64)),
+            signed_json.replace(portable_sha, &"d".repeat(64)),
+            signed_json.replace("第二行说明", "被篡改说明"),
+            signed_json.replace(pub_date, "2026-12-08T04:00:00Z"),
+        ] {
+            let err = parse_and_select_update_with_verifier(
+                &tampered,
+                "1.49.0",
+                TARGET_INSTALLER,
+                Some(&verifier),
+            )
+            .unwrap_err();
+            assert!(err.contains("验签失败"), "{err}");
+        }
+
+        // 缺失或空签名必须拒绝。
+        let mut parsed: serde_json::Value = serde_json::from_str(&signed_json).unwrap();
+        parsed["signature"] = serde_json::Value::String(String::new());
+        assert!(parse_and_select_update_with_verifier(
+            &parsed.to_string(),
+            "1.49.0",
+            TARGET_INSTALLER,
+            Some(&verifier),
+        )
+        .is_err());
+
+        parsed.as_object_mut().unwrap().remove("signature");
+        assert!(parse_and_select_update_with_verifier(
+            &parsed.to_string(),
+            "1.49.0",
+            TARGET_INSTALLER,
+            Some(&verifier),
+        )
+        .is_err());
+
+        // 损坏签名必须拒绝。
+        parsed["signature"] = serde_json::Value::String("AAAA".into());
+        assert!(parse_and_select_update_with_verifier(
+            &parsed.to_string(),
+            "1.49.0",
+            TARGET_INSTALLER,
+            Some(&verifier),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn unconfigured_pubkey_keeps_legacy_compatibility_and_invalid_pubkey_errors() {
+        assert!(manifest_verifier_from_env(None).unwrap().is_none());
+        assert!(manifest_verifier_from_env(Some("")).unwrap().is_none());
+        assert!(manifest_verifier_from_env(Some("   ")).unwrap().is_none());
+
+        // 非空但格式非法或长度错误的公钥不得静默回退，必须明确报错。
+        assert!(manifest_verifier_from_env(Some("invalid-b64!")).is_err());
+        let short_key = base64::engine::general_purpose::STANDARD.encode([3u8; 16]);
+        assert!(manifest_verifier_from_env(Some(&short_key)).is_err());
+
+        // 未配置公钥时（verifier = None），无签名清单保持兼容旧校验模式。
+        let unsigned_json = serde_json::json!({
+            "version": "1.50.0",
+            "notes": "legacy unsigned",
+            "pub_date": "2026-12-08T03:00:00Z",
+            "platforms": {
+                TARGET_INSTALLER: {
+                    "url": "https://github.com/ISuuuu/KiteMail/releases/download/v1.50.0/setup.exe",
+                    "sha256": "aa"
+                }
+            }
+        })
+        .to_string();
+        let update =
+            parse_and_select_update_with_verifier(&unsigned_json, "1.49.0", TARGET_INSTALLER, None)
+                .unwrap()
+                .unwrap();
+        assert_eq!(update.version, "1.50.0");
+    }
+
+    #[test]
+    fn canonical_manifest_payload_is_deterministic_and_rejects_control_delimiters() {
+        let mut platforms = BTreeMap::new();
+        platforms.insert(
+            TARGET_PORTABLE.to_string(),
+            Artifact {
+                url: "https://example.com/portable.zip".into(),
+                sha256: "2222".into(),
+            },
+        );
+        platforms.insert(
+            TARGET_INSTALLER.to_string(),
+            Artifact {
+                url: "https://example.com/setup.exe".into(),
+                sha256: "1111".into(),
+            },
+        );
+        let manifest = Manifest {
+            version: "0.3.5".into(),
+            notes: "line1\nline2".into(),
+            pub_date: "2026-12-08T00:00:00Z".into(),
+            signature: None,
+            platforms,
+        };
+        let payload = String::from_utf8(canonical_manifest_payload(&manifest).unwrap()).unwrap();
+        let notes_hash = sha256_hex_bytes("line1\nline2".as_bytes());
+        assert_eq!(
+            payload,
+            format!(
+                "kitemail-update-v1\nversion:0.3.5\npub_date:2026-12-08T00:00:00Z\nnotes_sha256:{notes_hash}\nplatform:windows-x86_64\t1111\thttps://example.com/setup.exe\nplatform:windows-x86_64-portable\t2222\thttps://example.com/portable.zip\n"
+            )
+        );
+
+        let mut bad = manifest;
+        bad.version = "0.3.5\nplatform:evil".into();
+        assert!(canonical_manifest_payload(&bad).is_err());
     }
 }

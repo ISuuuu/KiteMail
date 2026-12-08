@@ -124,6 +124,7 @@ jobs:
         env:
           CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: '-C target-feature=+crt-static'
           KITEMAIL_VERSION: ${{ steps.version.outputs.version }}
+          KITEMAIL_UPDATE_PUBKEY: ${{ vars.KITEMAIL_UPDATE_PUBKEY || secrets.KITEMAIL_UPDATE_PUBKEY }}
         run: |
           $exe = 'target/x86_64-pc-windows-msvc/release/kitemail.exe'
           Remove-Item -Force -ErrorAction SilentlyContinue $exe
@@ -157,6 +158,8 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          KITEMAIL_UPDATE_SIGNING_KEY: ${{ secrets.KITEMAIL_UPDATE_SIGNING_KEY }}
+          KITEMAIL_UPDATE_PUBKEY: ${{ vars.KITEMAIL_UPDATE_PUBKEY || secrets.KITEMAIL_UPDATE_PUBKEY }}
         run: |
           $version = "${{ steps.version.outputs.version }}"
           $tag = "${{ steps.version.outputs.tag }}"
@@ -171,6 +174,7 @@ jobs:
             version = $version
             notes = $notes
             pub_date = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+            signature = ''
             platforms = [ordered]@{
               'windows-x86_64' = [ordered]@{
                 url = "$base/$setup"
@@ -183,6 +187,121 @@ jobs:
             }
           }
           $manifest | ConvertTo-Json -Depth 5 | Set-Content -Encoding UTF8 'dist/latest.json'
+          if (-not [string]::IsNullOrWhiteSpace($env:KITEMAIL_UPDATE_SIGNING_KEY)) {
+            @'
+          import base64
+          import hashlib
+          import json
+          import os
+
+          Q = 2**255 - 19
+          L = 2**252 + 27742317777372353535851937790883648493
+          D = (-121665 * pow(121666, Q - 2, Q)) % Q
+          I = pow(2, (Q - 1) // 4, Q)
+
+          def xrecover(y):
+              xx = (y * y - 1) * pow(D * y * y + 1, Q - 2, Q)
+              x = pow(xx, (Q + 3) // 8, Q)
+              if (x * x - xx) % Q != 0:
+                  x = (x * I) % Q
+              if x % 2 != 0:
+                  x = Q - x
+              return x
+
+          BY = (4 * pow(5, Q - 2, Q)) % Q
+          BX = xrecover(BY)
+          B = (BX % Q, BY % Q, 1, (BX * BY) % Q)
+
+          def ed_add(p, q):
+              x1, y1, z1, t1 = p
+              x2, y2, z2, t2 = q
+              a = ((y1 - x1) * (y2 - x2)) % Q
+              b = ((y1 + x1) * (y2 + x2)) % Q
+              c = (t1 * 2 * D * t2) % Q
+              d = (z1 * 2 * z2) % Q
+              e = b - a
+              f = d - c
+              g = d + c
+              h = b + a
+              return ((e * f) % Q, (g * h) % Q, (f * g) % Q, (e * h) % Q)
+
+          def scalarmult(p, e):
+              res = (0, 1, 1, 0)
+              cur = p
+              while e > 0:
+                  if e & 1:
+                      res = ed_add(res, cur)
+                  cur = ed_add(cur, cur)
+                  e >>= 1
+              return res
+
+          def encodepoint(p):
+              x, y, z, _ = p
+              zi = pow(z, Q - 2, Q)
+              x = (x * zi) % Q
+              y = (y * zi) % Q
+              b = bytearray(y.to_bytes(32, "little"))
+              b[31] |= (x & 1) << 7
+              return bytes(b)
+
+          def parse_seed(raw_key: str) -> bytes:
+              raw_key = raw_key.strip()
+              if "BEGIN" in raw_key:
+                  lines = [ln.strip() for ln in raw_key.splitlines() if not ln.strip().startswith("-----")]
+                  der = base64.b64decode("".join(lines), validate=True)
+              else:
+                  der = base64.b64decode(raw_key, validate=True)
+              if len(der) == 32:
+                  return der
+              if len(der) == 64:
+                  return der[:32]
+              pkcs8_prefix = b"\x06\x03\x2b\x65\x70\x04\x22\x04\x20"
+              idx = der.find(pkcs8_prefix)
+              if idx != -1 and idx + len(pkcs8_prefix) + 32 <= len(der):
+                  return der[idx + len(pkcs8_prefix) : idx + len(pkcs8_prefix) + 32]
+              raise ValueError("Unsupported KITEMAIL_UPDATE_SIGNING_KEY format")
+
+          def ed25519_sign(seed: bytes, message: bytes):
+              h = hashlib.sha512(seed).digest()
+              a = int.from_bytes(h[:32], "little")
+              a &= (1 << 254) - 8
+              a |= 1 << 254
+              pk = encodepoint(scalarmult(B, a))
+              r = int.from_bytes(hashlib.sha512(h[32:] + message).digest(), "little") % L
+              R = encodepoint(scalarmult(B, r))
+              k = int.from_bytes(hashlib.sha512(R + pk + message).digest(), "little") % L
+              S = (r + k * a) % L
+              return pk, R + S.to_bytes(32, "little")
+
+          with open("dist/latest.json", "r", encoding="utf-8-sig") as f:
+              manifest = json.load(f)
+
+          notes_sha256 = hashlib.sha256(manifest.get("notes", "").encode("utf-8")).hexdigest()
+          lines = [
+              "kitemail-update-v1",
+              f"version:{manifest['version']}",
+              f"pub_date:{manifest.get('pub_date', '')}",
+              f"notes_sha256:{notes_sha256}",
+          ]
+          for target in sorted(manifest.get("platforms", {}).keys()):
+              art = manifest["platforms"][target]
+              lines.append(f"platform:{target}\t{art.get('sha256', '')}\t{art['url']}")
+          payload = ("\n".join(lines) + "\n").encode("utf-8")
+
+          seed = parse_seed(os.environ["KITEMAIL_UPDATE_SIGNING_KEY"])
+          pk, sig = ed25519_sign(seed, payload)
+          pk_b64 = base64.b64encode(pk).decode("ascii")
+          expected_pk = os.environ.get("KITEMAIL_UPDATE_PUBKEY", "").strip()
+          if expected_pk and pk_b64 != expected_pk:
+              raise RuntimeError("KITEMAIL_UPDATE_SIGNING_KEY does not match KITEMAIL_UPDATE_PUBKEY")
+
+          manifest["signature"] = base64.b64encode(sig).decode("ascii")
+          with open("dist/latest.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, ensure_ascii=False, indent=2)
+              f.write("\n")
+          '@ | python -
+            if ($LASTEXITCODE -ne 0) { throw "Failed to sign update manifest (exit $LASTEXITCODE)" }
+          }
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
