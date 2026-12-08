@@ -5,11 +5,11 @@ use std::time::Duration;
 
 use lettre::message::{Attachment, Mailbox, MultiPart, SinglePart};
 use lettre::transport::smtp::authentication::{Credentials, DEFAULT_MECHANISMS};
-use lettre::transport::smtp::client::{AsyncSmtpConnection, TlsParameters};
+use lettre::transport::smtp::client::{AsyncSmtpConnection, AsyncTokioStream, TlsParameters};
 use lettre::transport::smtp::commands::{Data, Mail, Rcpt};
 use lettre::transport::smtp::extension::{ClientId, Extension, MailBodyParameter, MailParameter};
 use lettre::transport::smtp::response::Severity;
-use lettre::{AsyncSmtpTransport, Message, Tokio1Executor};
+use lettre::Message;
 
 use crate::config::{AccountConfig, SecurityMode};
 
@@ -49,38 +49,133 @@ fn resolve_smtp_credentials(
     Ok((username, creds))
 }
 
-fn build_transport(
+#[derive(Debug)]
+struct TlsSmtpStream(async_native_tls::TlsStream<tokio::net::TcpStream>);
+
+impl tokio::io::AsyncRead for TlsSmtpStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for TlsSmtpStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+impl AsyncTokioStream for TlsSmtpStream {
+    fn peer_addr(&self) -> std::io::Result<std::net::SocketAddr> {
+        self.0.get_ref().peer_addr()
+    }
+}
+
+async fn connect_and_auth_smtp(
     account: &AccountConfig,
     password: &str,
-) -> Result<AsyncSmtpTransport<Tokio1Executor>, String> {
+) -> Result<AsyncSmtpConnection, String> {
     let (_, creds) = resolve_smtp_credentials(account, password)?;
-    let builder = match account.smtp_security {
-        SecurityMode::Tls => AsyncSmtpTransport::<Tokio1Executor>::relay(&account.smtp_host)
-            .map_err(|e| format!("初始化 SMTP TLS 传输失败: {e}"))?
-            .port(account.smtp_port),
+    let tcp = crate::proxy::connect_tcp_with_proxy(
+        account.smtp_host.as_str(),
+        account.smtp_port,
+        SMTP_TIMEOUT,
+    )
+    .await
+    .map_err(|e| format!("SMTP 连接失败: {e}"))?;
+    let _ = tcp.set_nodelay(true);
+
+    let hello = ClientId::default();
+    let mut conn = match account.smtp_security {
+        SecurityMode::Tls => {
+            let tls = async_native_tls::TlsConnector::new()
+                .min_protocol_version(Some(async_native_tls::Protocol::Tlsv12));
+            let tls_stream =
+                tokio::time::timeout(SMTP_TIMEOUT, tls.connect(account.smtp_host.as_str(), tcp))
+                    .await
+                    .map_err(|_| "SMTP TLS 握手超时".to_string())?
+                    .map_err(|e| format!("SMTP TLS 握手失败: {e}"))?;
+            tokio::time::timeout(
+                SMTP_TIMEOUT,
+                AsyncSmtpConnection::connect_with_transport(
+                    Box::new(TlsSmtpStream(tls_stream)),
+                    &hello,
+                ),
+            )
+            .await
+            .map_err(|_| "SMTP 欢迎握手超时".to_string())?
+            .map_err(|e| format!("SMTP 连接失败: {e}"))?
+        }
         SecurityMode::StartTls => {
-            AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&account.smtp_host)
-                .map_err(|e| format!("初始化 SMTP STARTTLS 传输失败: {e}"))?
-                .port(account.smtp_port)
+            let tls_params = TlsParameters::new(account.smtp_host.clone())
+                .map_err(|e| format!("初始化 SMTP TLS 参数失败: {e}"))?;
+            let mut c = tokio::time::timeout(
+                SMTP_TIMEOUT,
+                AsyncSmtpConnection::connect_with_transport(Box::new(tcp), &hello),
+            )
+            .await
+            .map_err(|_| "SMTP 欢迎握手超时".to_string())?
+            .map_err(|e| format!("SMTP 连接失败: {e}"))?;
+            match tokio::time::timeout(SMTP_TIMEOUT, c.starttls(tls_params, &hello)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    c.abort().await;
+                    return Err(format!("SMTP STARTTLS 失败: {e}"));
+                }
+                Err(_) => {
+                    c.abort().await;
+                    return Err("SMTP STARTTLS 超时".to_string());
+                }
+            }
+            c
         }
     };
 
-    Ok(builder
-        .credentials(creds)
-        .timeout(Some(SMTP_TIMEOUT))
-        .build())
+    match tokio::time::timeout(SMTP_TIMEOUT, conn.auth(DEFAULT_MECHANISMS, &creds)).await {
+        Ok(Ok(_)) => Ok(conn),
+        Ok(Err(e)) => {
+            conn.abort().await;
+            Err(format!("SMTP 认证失败: {e}"))
+        }
+        Err(_) => {
+            conn.abort().await;
+            Err("SMTP 认证超时".to_string())
+        }
+    }
 }
 
 /// Verify SMTP connectivity and authentication.
 pub async fn verify_login(account: &AccountConfig, password: &str) -> Result<(), String> {
-    let transport = build_transport(account, password)?;
-    let ok = transport
-        .test_connection()
+    let mut conn = connect_and_auth_smtp(account, password).await?;
+    let ok = tokio::time::timeout(SMTP_TIMEOUT, conn.test_connected())
         .await
-        .map_err(|e| format!("SMTP 连接或认证失败: {e}"))?;
+        .map_err(|_| "SMTP 连接探测超时".to_string())?;
     if !ok {
+        conn.abort().await;
         return Err("SMTP 服务器拒绝了连接测试".to_string());
     }
+    let _ = tokio::time::timeout(SMTP_TIMEOUT, conn.quit()).await;
     Ok(())
 }
 
@@ -419,52 +514,10 @@ async fn connect_and_send_via_smtp(
     raw_bytes: &[u8],
     action_label: &str,
 ) -> SendOutcome {
-    let (_, creds) = match resolve_smtp_credentials(account, password) {
-        Ok(v) => v,
+    let mut conn = match connect_and_auth_smtp(account, password).await {
+        Ok(c) => c,
         Err(e) => return SendOutcome::Failed(e),
     };
-    let tls_params = match TlsParameters::new(account.smtp_host.clone()) {
-        Ok(p) => p,
-        Err(e) => return SendOutcome::Failed(format!("初始化 SMTP TLS 参数失败: {e}")),
-    };
-    let hello = ClientId::default();
-    let mut conn = match account.smtp_security {
-        SecurityMode::Tls => match AsyncSmtpConnection::connect_tokio1(
-            (account.smtp_host.as_str(), account.smtp_port),
-            Some(SMTP_TIMEOUT),
-            &hello,
-            Some(tls_params),
-            None,
-        )
-        .await
-        {
-            Ok(c) => c,
-            Err(e) => return SendOutcome::Failed(format!("SMTP 连接失败: {e}")),
-        },
-        SecurityMode::StartTls => {
-            let mut c = match AsyncSmtpConnection::connect_tokio1(
-                (account.smtp_host.as_str(), account.smtp_port),
-                Some(SMTP_TIMEOUT),
-                &hello,
-                None,
-                None,
-            )
-            .await
-            {
-                Ok(c) => c,
-                Err(e) => return SendOutcome::Failed(format!("SMTP 连接失败: {e}")),
-            };
-            if let Err(e) = c.starttls(tls_params, &hello).await {
-                c.abort().await;
-                return SendOutcome::Failed(format!("SMTP STARTTLS 失败: {e}"));
-            }
-            c
-        }
-    };
-    if let Err(e) = conn.auth(DEFAULT_MECHANISMS, &creds).await {
-        conn.abort().await;
-        return SendOutcome::Failed(format!("SMTP 认证失败: {e}"));
-    }
     send_envelope_on_connection(&mut conn, envelope, raw_bytes, action_label).await
 }
 
@@ -578,15 +631,18 @@ pub async fn send_raw_message(
 mod tests {
     use super::*;
 
-    #[test]
-    fn separate_smtp_password_is_required() {
+    #[tokio::test]
+    async fn separate_smtp_password_is_required() {
         let account = AccountConfig {
             smtp_host: "smtp.example.invalid".into(),
             smtp_separate_credentials: true,
             ..AccountConfig::default()
         };
         assert!(
-            matches!(build_transport(&account, ""), Err(message) if message.contains("独立 SMTP 凭据"))
+            matches!(resolve_smtp_credentials(&account, ""), Err(message) if message.contains("独立 SMTP 凭据"))
+        );
+        assert!(
+            matches!(verify_login(&account, "").await, Err(message) if message.contains("独立 SMTP 凭据"))
         );
     }
 
