@@ -2857,3 +2857,74 @@ fn explorer_exe_path_returns_absolute_executable_path() {
         "expected explorer.exe, got {path:?}"
     );
 }
+
+#[test]
+fn validate_tag_name_trims_and_rejects_empty_comma_or_quote() {
+    use crate::ui::preferences::tabs::tags::validate_tag_name;
+
+    assert_eq!(validate_tag_name(""), Err("标签名称不能为空"));
+    assert_eq!(validate_tag_name("   \t\n "), Err("标签名称不能为空"));
+    assert_eq!(
+        validate_tag_name("重要,紧急"),
+        Err("标签名称不能包含英文逗号或双引号")
+    );
+    assert_eq!(
+        validate_tag_name("重要\"紧急"),
+        Err("标签名称不能包含英文逗号或双引号")
+    );
+    assert_eq!(
+        validate_tag_name("  待办事项  "),
+        Ok("待办事项".to_string())
+    );
+}
+
+#[test]
+fn tags_visual_changed_detects_rename_recolor_delete_and_skips_initial_empty() {
+    use crate::ui::preferences::tabs::tags::tags_visual_changed;
+    use kitemail_mail_core::cache::TagItem;
+
+    let tag = |id: u32, name: &str, color: &str, shortcut: Option<u8>| TagItem {
+        id,
+        name: name.to_string(),
+        color: color.to_string(),
+        shortcut,
+    };
+
+    let t1 = tag(1, "重要", "#3584e4", Some(1));
+    let t2 = tag(2, "待办", "#26a269", None);
+
+    // 首次启动从空列表变为非空时，had_prev_tags 门控保证不触发列表重载。
+    let initial_prev: Vec<TagItem> = Vec::new();
+    let initial_next = vec![t1.clone(), t2.clone()];
+    let should_reload_initial =
+        !initial_prev.is_empty() && tags_visual_changed(&initial_prev, &initial_next);
+    assert!(!should_reload_initial);
+
+    // 相同内容（包括仅改快捷键或仅改颜色大小写/顺序）不触发视觉变更。
+    assert!(!tags_visual_changed(
+        &[t1.clone(), t2.clone()],
+        &[t1.clone(), t2.clone()]
+    ));
+    assert!(!tags_visual_changed(
+        &[t1.clone(), t2.clone()],
+        &[
+            tag(2, "待办", "#26A269", Some(2)),
+            tag(1, "重要", "#3584e4", None)
+        ]
+    ));
+
+    // 改名触发。
+    assert!(tags_visual_changed(
+        &[t1.clone(), t2.clone()],
+        &[tag(1, "高优", "#3584e4", Some(1)), t2.clone()]
+    ));
+
+    // 改色触发。
+    assert!(tags_visual_changed(
+        &[t1.clone(), t2.clone()],
+        &[tag(1, "重要", "#e01b24", Some(1)), t2.clone()]
+    ));
+
+    // 删除触发。
+    assert!(tags_visual_changed(&[t1.clone(), t2], &[t1]));
+}
