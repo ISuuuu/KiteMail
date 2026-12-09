@@ -3,7 +3,7 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{h_flex, v_flex, Icon, Sizable};
+use gpui_kit::component::{h_flex, v_flex, Disableable, Icon, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, px, AnyElement, AppContext, Context, Entity, InteractiveElement, IntoElement,
@@ -14,7 +14,7 @@ use kitemail_mail_core::MailRequest;
 use crate::app::HylkiApp;
 use crate::theme::HylkiPalette;
 use crate::ui::preferences::widgets::{is_hit, setting_group, setting_row, CARDS_WIDE_MAX_WIDTH};
-use crate::ui::preferences::{PrefTab, SettingsWindow};
+use crate::ui::preferences::SettingsWindow;
 
 pub(crate) struct SendersTabState {
     pub(crate) filter: String,
@@ -65,6 +65,9 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if app_entity.read(cx).demo_mode {
+            return;
+        }
         let raw = self
             .ensure_senders_state(window, cx)
             .blocked_input
@@ -122,6 +125,7 @@ pub(crate) fn render_senders(
         return div().into_any_element();
     };
 
+    let demo_mode = app_entity.read(cx).demo_mode;
     let prefs = &app_entity.read(cx).prefs;
     let filter = tab.filter.trim().to_ascii_lowercase();
     let total_blocked = prefs.blocked_senders.len();
@@ -130,7 +134,6 @@ pub(crate) fn render_senders(
     if !filter.is_empty() {
         sorted_blocked.retain(|s| s.to_ascii_lowercase().contains(&filter));
     }
-    let block_images = prefs.block_remote_images;
 
     let app_for_block_add = app_entity.clone();
     let mut blocked_rows: Vec<AnyElement> = Vec::new();
@@ -154,6 +157,7 @@ pub(crate) fn render_senders(
                 Button::new("blocked-add-btn")
                     .primary()
                     .compact()
+                    .disabled(demo_mode)
                     .label("添加到黑名单")
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.add_blocked_sender(&app_for_block_add, window, cx);
@@ -186,9 +190,13 @@ pub(crate) fn render_senders(
             let remove_btn = Button::new(("blocked-remove", idx))
                 .ghost()
                 .compact()
+                .disabled(demo_mode)
                 .icon(IconName::Trash)
                 .label("移除")
                 .on_click(move |_, _, cx| {
+                    if app_for_remove.read(cx).demo_mode {
+                        return;
+                    }
                     app_for_remove.update(cx, |app, cx| {
                         app.mutate_preferences(cx, |prefs| {
                             prefs.unblock_sender(&entry_for_remove);
@@ -201,7 +209,7 @@ pub(crate) fn render_senders(
                 entry,
                 None,
                 remove_btn,
-                false,
+                demo_mode,
                 false,
                 p,
             ));
@@ -239,36 +247,6 @@ pub(crate) fn render_senders(
                 )
             }),
     );
-
-    if !block_images {
-        let app_for_jump = cx.entity().clone();
-        stack = stack.child(
-            h_flex()
-                .px_4()
-                .py_2p5()
-                .rounded(px(10.0))
-                .bg(p.accent.opacity(0.10))
-                .border_1()
-                .border_color(p.accent.opacity(0.35))
-                .justify_between()
-                .items_center()
-                .gap_3()
-                .child(div().text_xs().text_color(p.text).child(
-                    "提示：当前已关闭「默认屏蔽远程图像」，所有发件人的外链图片均会直接加载。",
-                ))
-                .child(
-                    Button::new("senders-goto-privacy")
-                        .outline()
-                        .compact()
-                        .label("前往隐私设置")
-                        .on_click(move |_, window, cx| {
-                            app_for_jump.update(cx, |win, cx| {
-                                win.select_tab(PrefTab::Privacy, window, cx);
-                            });
-                        }),
-                ),
-        );
-    }
 
     if let Some((ok, ref msg)) = tab.feedback {
         stack = stack.child(
