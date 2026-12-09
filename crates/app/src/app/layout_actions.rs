@@ -1583,6 +1583,36 @@ impl HylkiApp {
             })
             .into_any_element()
     }
+
+    pub(crate) fn handle_tag_shortcut(
+        &mut self,
+        shortcut_num: u8,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !single_key_guard_allows(
+            self.active_modal,
+            self.main_view,
+            self.right_mode,
+            self.is_text_input_focused(window, cx),
+            self.prefs.single_key_shortcuts && !self.demo_mode,
+        ) {
+            return;
+        }
+        let Some(tag_name) = self
+            .available_tags
+            .iter()
+            .find(|t| t.shortcut == Some(shortcut_num))
+            .map(|t| t.name.clone())
+        else {
+            return;
+        };
+        if let Some(detail) = self.selected_message.as_ref() {
+            let account_id = detail.account_id;
+            let message_id = detail.id;
+            self.toggle_message_tag(account_id, message_id, &tag_name, cx);
+        }
+    }
 }
 
 impl Render for HylkiApp {
@@ -2491,6 +2521,33 @@ impl Render for HylkiApp {
                 ) {
                     this.step_thread_card(-1, cx);
                 }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleTagShortcut1, window, cx| {
+                this.handle_tag_shortcut(1, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleTagShortcut2, window, cx| {
+                this.handle_tag_shortcut(2, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleTagShortcut3, window, cx| {
+                this.handle_tag_shortcut(3, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleTagShortcut4, window, cx| {
+                this.handle_tag_shortcut(4, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleTagShortcut5, window, cx| {
+                this.handle_tag_shortcut(5, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleTagShortcut6, window, cx| {
+                this.handle_tag_shortcut(6, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleTagShortcut7, window, cx| {
+                this.handle_tag_shortcut(7, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleTagShortcut8, window, cx| {
+                this.handle_tag_shortcut(8, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleTagShortcut9, window, cx| {
+                this.handle_tag_shortcut(9, window, cx);
             }))
             .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
                 if this.print_preview.is_some() {

@@ -43,7 +43,10 @@ use crate::app::{
     SingleKeyCompose, SingleKeyDelete, SingleKeyForward, SingleKeyMarkSpam, SingleKeyNextCard,
     SingleKeyNextMessage, SingleKeyPrevCard, SingleKeyPrevMessage, SingleKeyReply,
     SingleKeyReplyAll, SingleKeyToggleRead, SingleKeyToggleStar, ToggleAccountsList,
-    ToggleFocusMode, ToggleFullscreen, UndoLastMove, ViewMessageSource, ZoomIn, ZoomOut, ZoomReset,
+    ToggleFocusMode, ToggleFullscreen, ToggleTagShortcut1, ToggleTagShortcut2, ToggleTagShortcut3,
+    ToggleTagShortcut4, ToggleTagShortcut5, ToggleTagShortcut6, ToggleTagShortcut7,
+    ToggleTagShortcut8, ToggleTagShortcut9, UndoLastMove, ViewMessageSource, ZoomIn, ZoomOut,
+    ZoomReset,
 };
 
 const KITEMAIL_WORDMARK_BLACK: &[u8] =
@@ -396,6 +399,16 @@ fn main() {
                 KeyBinding::new("u", SingleKeyBackToList, OUTSIDE_TEXT_INPUT),
                 KeyBinding::new("w", SingleKeyNextCard, OUTSIDE_TEXT_INPUT),
                 KeyBinding::new("b", SingleKeyPrevCard, OUTSIDE_TEXT_INPUT),
+                // S-05：数字快捷键 1..9（输入框聚焦时不拦截）。
+                KeyBinding::new("1", ToggleTagShortcut1, OUTSIDE_TEXT_INPUT),
+                KeyBinding::new("2", ToggleTagShortcut2, OUTSIDE_TEXT_INPUT),
+                KeyBinding::new("3", ToggleTagShortcut3, OUTSIDE_TEXT_INPUT),
+                KeyBinding::new("4", ToggleTagShortcut4, OUTSIDE_TEXT_INPUT),
+                KeyBinding::new("5", ToggleTagShortcut5, OUTSIDE_TEXT_INPUT),
+                KeyBinding::new("6", ToggleTagShortcut6, OUTSIDE_TEXT_INPUT),
+                KeyBinding::new("7", ToggleTagShortcut7, OUTSIDE_TEXT_INPUT),
+                KeyBinding::new("8", ToggleTagShortcut8, OUTSIDE_TEXT_INPUT),
+                KeyBinding::new("9", ToggleTagShortcut9, OUTSIDE_TEXT_INPUT),
             ]);
 
             let (win_w, win_h) = resolve_window_size(&prefs);
@@ -439,7 +452,7 @@ mod tests {
 
     use super::{
         FocusSearch, HylkiAssets, SingleKeyArchive, SingleKeyDelete, SingleKeyForward,
-        SingleKeyToggleStar, OUTSIDE_TEXT_INPUT,
+        SingleKeyToggleStar, ToggleTagShortcut1, OUTSIDE_TEXT_INPUT,
     };
 
     #[test]
@@ -450,10 +463,11 @@ mod tests {
             KeyBinding::new("d", SingleKeyDelete, OUTSIDE_TEXT_INPUT),
             KeyBinding::new("f", SingleKeyForward, OUTSIDE_TEXT_INPUT),
             KeyBinding::new("/", FocusSearch, OUTSIDE_TEXT_INPUT),
+            KeyBinding::new("1", ToggleTagShortcut1, OUTSIDE_TEXT_INPUT),
         ]);
         let root = KeyContext::parse("Root").unwrap();
         let input = KeyContext::parse("Input").unwrap();
-        for key in ["a", "s", "d", "f", "/"] {
+        for key in ["a", "s", "d", "f", "/", "1"] {
             let stroke = [Keystroke::parse(key).unwrap()];
             assert_eq!(
                 keymap
