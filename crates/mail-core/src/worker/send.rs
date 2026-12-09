@@ -472,12 +472,7 @@ pub(super) async fn answer_read_receipt(
         .into_iter()
         .find(|addr| identities.iter().any(|own| own.eq_ignore_ascii_case(addr)))
         .unwrap_or_else(|| account.email.clone());
-    let subject = if detail.subject.trim().is_empty() {
-        "已读回执".to_string()
-    } else {
-        format!("已读: {}", detail.subject.trim())
-    };
-    let mdn = crate::receipt::build_mdn_raw(&from, &subject, &request, automatic);
+    let mdn = build_receipt_mdn_raw(&from, &detail.subject, &request, automatic);
     let raw = mdn.into_bytes();
 
     let outcome = match account.auth_backend {
@@ -932,5 +927,49 @@ async fn deliver_outbox_item(
             account_id,
             items: outbox,
         });
+    }
+}
+
+fn build_receipt_mdn_raw(
+    from: &str,
+    original_subject: &str,
+    request: &crate::receipt::ReceiptRequest,
+    automatic: bool,
+) -> String {
+    let trimmed = original_subject.trim();
+    let subject = if trimmed.is_empty() {
+        "已读回执"
+    } else {
+        trimmed
+    };
+    crate::receipt::build_mdn_raw(from, subject, request, automatic)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_receipt_mdn_raw;
+    use crate::receipt::ReceiptRequest;
+    use mail_parser::MessageParser;
+
+    #[test]
+    fn receipt_mdn_subject_has_single_read_prefix() {
+        let req = ReceiptRequest {
+            to: "ann@example.org".to_string(),
+            matches_return_path: true,
+            original_recipient: String::new(),
+            message_id: "msg-1@example.org".to_string(),
+        };
+
+        let mdn = build_receipt_mdn_raw("bob@example.com", "测试主题", &req, false);
+        let parsed = MessageParser::default()
+            .parse(mdn.as_bytes())
+            .expect("mdn parses");
+        assert_eq!(parsed.subject(), Some("Read: 测试主题"));
+
+        let empty_mdn = build_receipt_mdn_raw("bob@example.com", "   ", &req, true);
+        let empty_parsed = MessageParser::default()
+            .parse(empty_mdn.as_bytes())
+            .expect("empty subject mdn parses");
+        assert_eq!(empty_parsed.subject(), Some("Read: 已读回执"));
     }
 }

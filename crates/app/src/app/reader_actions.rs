@@ -2511,7 +2511,6 @@ impl HylkiApp {
         let policy = receipt::ReceiptPolicy::parse(&self.prefs.read_receipt_policy);
         let identities = self.account_identities(account_id);
         let (outgoing, junk) = receipt::folder_flags(folder_path);
-        let (sender_addr, _) = split_sender(sender);
         let key_pair = (account_id, message_id);
         let inflight = self.reader_session.receipt_inflight.contains(&key_pair);
         let auto_attempted = self
@@ -2523,9 +2522,7 @@ impl HylkiApp {
             answered: answer.is_some(),
             outgoing,
             junk,
-            from_self: identities
-                .iter()
-                .any(|own| own.eq_ignore_ascii_case(sender_addr.trim())),
+            from_self: resolve_receipt_from_self(&identities, sender),
             card_visible,
             self_addressed: receipt::contains_identity(&format!("{to}, {cc}"), &identities),
             keyless: request.is_some_and(|r| r.message_id.trim().is_empty()),
@@ -3080,6 +3077,17 @@ pub(super) fn compute_default_collapsed_cards(
         .collect()
 }
 
+/// 判断邮件发件人是否为本账号任一身份（兼容 `显示名 <邮箱>` 与裸邮箱）。
+pub(super) fn resolve_receipt_from_self(identities: &[String], sender: &str) -> bool {
+    let (name, email) = split_sender(sender);
+    let sender_addr = if email.is_empty() { name } else { email };
+    let sender_addr = sender_addr.trim();
+    !sender_addr.is_empty()
+        && identities
+            .iter()
+            .any(|own| own.eq_ignore_ascii_case(sender_addr))
+}
+
 /// 清理 `%TEMP%\kitemail-invite-replies` 下超过 `max_age` 的历史 `.ics` 临时回复文件。
 pub(super) fn cleanup_expired_invite_reply_files(
     dir: &std::path::Path,
@@ -3113,5 +3121,37 @@ pub(super) fn cleanup_expired_invite_reply_files(
         if expired {
             let _ = std::fs::remove_file(&path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_receipt_from_self;
+
+    #[test]
+    fn resolve_receipt_from_self_matches_display_name_and_bare_address() {
+        let identities = vec![
+            "me@example.com".to_string(),
+            "alias@example.com".to_string(),
+        ];
+        assert!(resolve_receipt_from_self(
+            &identities,
+            "Me <me@example.com>"
+        ));
+        assert!(resolve_receipt_from_self(&identities, "ME@EXAMPLE.COM"));
+        assert!(resolve_receipt_from_self(&identities, "me@example.com"));
+        assert!(resolve_receipt_from_self(
+            &identities,
+            "My Alias <alias@example.com>"
+        ));
+        assert!(!resolve_receipt_from_self(
+            &identities,
+            "Other <other@example.com>"
+        ));
+        assert!(!resolve_receipt_from_self(
+            &identities,
+            "me@example.com <other@example.com>"
+        ));
+        assert!(!resolve_receipt_from_self(&identities, ""));
     }
 }
