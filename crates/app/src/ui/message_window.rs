@@ -200,42 +200,22 @@ impl MessageWindow {
         if let Some(app) = app_entity.upgrade() {
             cx.observe(&app, |this, app, cx| {
                 let message_id = this.detail.id;
-                let (remote_changed, prefs_changed, dark_changed, answer_changed, sync_patch) = {
+                let (
+                    remote_changed,
+                    prefs_changed,
+                    receipt_policy_changed,
+                    dark_changed,
+                    answer_changed,
+                    sync_patch,
+                ) = {
                     let app_ref = app.read(cx);
                     let remote_changed = this.webview.appearance.is_some_and(|(_, allowed)| {
                         app_ref.remote_images_allowed(this.detail.id) != allowed
                     });
                     let next_prefs = &app_ref.prefs;
-                    let prefs_changed = this.prefs.reader_zoom_percent
-                        != next_prefs.reader_zoom_percent
-                        || this.prefs.message_theme != next_prefs.message_theme
-                        || this.prefs.date_style != next_prefs.date_style
-                        || this.prefs.clock_style != next_prefs.clock_style
-                        || this.prefs.show_remote_banner != next_prefs.show_remote_banner
-                        || this.prefs.clean_links != next_prefs.clean_links
-                        || this.prefs.block_remote_images != next_prefs.block_remote_images
-                        || this.prefs.ui_text_scale_percent != next_prefs.ui_text_scale_percent
-                        // 仿冒警告横幅受开关控制（Suspicious 级别），切换要立刻生效。
-                        || this.prefs.show_spoof_banner != next_prefs.show_spoof_banner
-                        // 第 10 项：工具栏布局变化要立刻反映到独立阅读窗。
-                        || this.prefs.reader_toolbar_left != next_prefs.reader_toolbar_left
-                        || this.prefs.reader_toolbar_right != next_prefs.reader_toolbar_right
-                        || this.prefs.reader_toolbar_fold_right
-                            != next_prefs.reader_toolbar_fold_right
-                        || this.prefs.translation_engine != next_prefs.translation_engine
-                        || this.prefs.translation_api_url != next_prefs.translation_api_url
-                        || this.prefs.translation_libre_url != next_prefs.translation_libre_url
-                        || this.prefs.translation_region != next_prefs.translation_region
-                        || this.prefs.translation_openai_preset
-                            != next_prefs.translation_openai_preset
-                        || this.prefs.translation_custom_endpoints
-                            != next_prefs.translation_custom_endpoints
-                        || this.prefs.translation_model != next_prefs.translation_model
-                        || this.prefs.translation_prompt != next_prefs.translation_prompt
-                        || this.prefs.translation_target_language
-                            != next_prefs.translation_target_language
-                        || this.prefs.translation_offer_reader
-                            != next_prefs.translation_offer_reader;
+                    let receipt_policy_changed =
+                        this.prefs.read_receipt_policy != next_prefs.read_receipt_policy;
+                    let prefs_changed = popout_prefs_changed(&this.prefs, next_prefs);
                     let dark_changed = this.webview.appearance.is_some_and(|(appearance, _)| {
                         let forced_dark = match next_prefs.message_theme.as_str() {
                             "light" => Some(false),
@@ -255,6 +235,7 @@ impl MessageWindow {
                     (
                         remote_changed,
                         prefs_changed,
+                        receipt_policy_changed,
                         dark_changed,
                         answer_changed,
                         sync_patch,
@@ -289,6 +270,7 @@ impl MessageWindow {
                         state_synced = true;
                     }
                 }
+                let mut receipt_card_refreshed = false;
                 if answer_changed {
                     // 先读回最新的处理状态，再按它重算卡片（失败时出现「重试」）。
                     let answer = this
@@ -298,28 +280,32 @@ impl MessageWindow {
                         .flatten();
                     if let Some(answer) = answer {
                         Arc::make_mut(&mut this.detail).receipt_answer = answer;
-                        let account_id = this.detail.account_id;
-                        let request = this.detail.receipt.clone();
-                        let folder_path = this.detail.folder_path.clone();
-                        let sender = this.detail.sender.clone();
-                        let to = this.detail.recipients.clone();
-                        let cc = this.detail.cc.clone();
-                        let state = this.app_entity.update(cx, |app, _| {
-                            app.receipt_card(
-                                account_id,
-                                message_id,
-                                request.as_ref(),
-                                answer,
-                                &folder_path,
-                                &sender,
-                                &to,
-                                &cc,
-                                true,
-                            )
-                        });
-                        this.receipt_card = state.unwrap_or_default();
-                        cx.notify();
+                        receipt_card_refreshed = true;
                     }
+                }
+                if receipt_card_refreshed || receipt_policy_changed {
+                    let account_id = this.detail.account_id;
+                    let request = this.detail.receipt.clone();
+                    let answer = this.detail.receipt_answer;
+                    let folder_path = this.detail.folder_path.clone();
+                    let sender = this.detail.sender.clone();
+                    let to = this.detail.recipients.clone();
+                    let cc = this.detail.cc.clone();
+                    let state = this.app_entity.update(cx, |app, _| {
+                        app.receipt_card(
+                            account_id,
+                            message_id,
+                            request.as_ref(),
+                            answer,
+                            &folder_path,
+                            &sender,
+                            &to,
+                            &cc,
+                            true,
+                        )
+                    });
+                    this.receipt_card = state.unwrap_or_default();
+                    cx.notify();
                 }
                 if prefs_changed {
                     // 开关 / 判定输入变化时按新偏好重算仿冒警告显示模型。
@@ -1547,5 +1533,52 @@ impl Render for MessageWindow {
                         )
                     })
             })
+    }
+}
+
+fn popout_prefs_changed(current: &AppPreferences, next: &AppPreferences) -> bool {
+    current.reader_zoom_percent != next.reader_zoom_percent
+        || current.message_theme != next.message_theme
+        || current.date_style != next.date_style
+        || current.clock_style != next.clock_style
+        || current.show_remote_banner != next.show_remote_banner
+        || current.clean_links != next.clean_links
+        || current.block_remote_images != next.block_remote_images
+        || current.ui_text_scale_percent != next.ui_text_scale_percent
+        // 仿冒警告横幅受开关控制（Suspicious 级别），切换要立刻生效。
+        || current.show_spoof_banner != next.show_spoof_banner
+        // 已读回执策略变更要立刻同步独立阅读窗的回执卡片。
+        || current.read_receipt_policy != next.read_receipt_policy
+        // 第 10 项：工具栏布局变化要立刻反映到独立阅读窗。
+        || current.reader_toolbar_left != next.reader_toolbar_left
+        || current.reader_toolbar_right != next.reader_toolbar_right
+        || current.reader_toolbar_fold_right != next.reader_toolbar_fold_right
+        || current.translation_engine != next.translation_engine
+        || current.translation_api_url != next.translation_api_url
+        || current.translation_libre_url != next.translation_libre_url
+        || current.translation_region != next.translation_region
+        || current.translation_openai_preset != next.translation_openai_preset
+        || current.translation_custom_endpoints != next.translation_custom_endpoints
+        || current.translation_model != next.translation_model
+        || current.translation_prompt != next.translation_prompt
+        || current.translation_target_language != next.translation_target_language
+        || current.translation_offer_reader != next.translation_offer_reader
+}
+
+#[cfg(test)]
+mod tests {
+    use super::popout_prefs_changed;
+    use kitemail_mail_core::config::AppPreferences;
+
+    #[test]
+    fn popout_prefs_changed_detects_read_receipt_policy_change() {
+        let current = AppPreferences::default();
+        assert!(!popout_prefs_changed(&current, &current));
+
+        let next = AppPreferences {
+            read_receipt_policy: "never".to_string(),
+            ..current.clone()
+        };
+        assert!(popout_prefs_changed(&current, &next));
     }
 }
