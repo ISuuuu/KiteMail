@@ -409,10 +409,7 @@ impl DemoStore {
         let mut filtered: Vec<MessageSummary> = all
             .iter()
             .filter(|m| Self::matches_quick_filters(m, quick_filters, today_start))
-            .filter(|m| {
-                parsed.is_empty()
-                    || parsed.matches_summary(m, folder_name, "demo@hylki.example", None)
-            })
+            .filter(|m| Self::matches_search_query(&parsed, m, folder_name))
             .cloned()
             .collect();
 
@@ -469,15 +466,7 @@ impl DemoStore {
                 (m.unread || retained_ids.contains(&m.id))
                     && Self::matches_quick_filters(m, quick_filters, today_start)
             })
-            .filter(|m| {
-                parsed.is_empty()
-                    || parsed.matches_summary(
-                        m,
-                        self.folder_name_for(m.folder_id),
-                        "demo@hylki.example",
-                        None,
-                    )
-            })
+            .filter(|m| Self::matches_search_query(&parsed, m, self.folder_name_for(m.folder_id)))
             .cloned()
             .collect();
 
@@ -528,15 +517,7 @@ impl DemoStore {
             .chain(self.sent_messages.iter())
             .chain(self.archive_messages.iter())
             .filter(|m| m.flagged && Self::matches_quick_filters(m, quick_filters, today_start))
-            .filter(|m| {
-                parsed.is_empty()
-                    || parsed.matches_summary(
-                        m,
-                        self.folder_name_for(m.folder_id),
-                        "demo@hylki.example",
-                        None,
-                    )
-            })
+            .filter(|m| Self::matches_search_query(&parsed, m, self.folder_name_for(m.folder_id)))
             .cloned()
             .collect();
 
@@ -570,15 +551,7 @@ impl DemoStore {
             .chain(self.sent_messages.iter())
             .chain(self.archive_messages.iter())
             .filter(|m| Self::matches_quick_filters(m, quick_filters, today_start))
-            .filter(|m| {
-                parsed.is_empty()
-                    || parsed.matches_summary(
-                        m,
-                        self.folder_name_for(m.folder_id),
-                        "demo@hylki.example",
-                        None,
-                    )
-            })
+            .filter(|m| Self::matches_search_query(&parsed, m, self.folder_name_for(m.folder_id)))
             .cloned()
             .collect();
 
@@ -593,6 +566,30 @@ impl DemoStore {
             total,
             items: filtered[start..end].to_vec(),
         }
+    }
+
+    fn demo_body_text(summary: &MessageSummary) -> String {
+        format!(
+            "你好，\n\n这是演示邮件「{}」的正文内容（编号 #{}）。\n\n\
+            当前页面用于验证 Hylki Windows 移植的核心能力：\n\
+            1. 左栏账号与文件夹切换，中栏分页列表（收件箱共 {} 封模拟邮件），右栏正文阅读；\n\
+            2. 多行中文输入、IME 候选框定位与剪贴板粘贴；\n\
+            3. 支持切换至真实邮箱账号，完成 IMAP 收信、SMTP 发信与本地缓存离线阅读。\n\n\
+            摘要：{}\n",
+            summary.subject, summary.id, DEMO_INBOX_TOTAL, summary.preview
+        )
+    }
+
+    fn matches_search_query(
+        parsed: &SearchQuery,
+        summary: &MessageSummary,
+        folder_name: &str,
+    ) -> bool {
+        if parsed.is_empty() {
+            return true;
+        }
+        let body = (!parsed.terms.is_empty()).then(|| Self::demo_body_text(summary));
+        parsed.matches_summary(summary, folder_name, &summary.recipients, body.as_deref())
     }
 
     fn folder_name_for(&self, folder_id: u32) -> &str {
@@ -986,15 +983,7 @@ impl DemoStore {
             Vec::new()
         };
 
-        let body_text = format!(
-            "你好，\n\n这是演示邮件「{}」的正文内容（编号 #{}）。\n\n\
-            当前页面用于验证 Hylki Windows 移植的核心能力：\n\
-            1. 左栏账号与文件夹切换，中栏分页列表（收件箱共 {} 封模拟邮件），右栏正文阅读；\n\
-            2. 多行中文输入、IME 候选框定位与剪贴板粘贴；\n\
-            3. 支持切换至真实邮箱账号，完成 IMAP 收信、SMTP 发信与本地缓存离线阅读。\n\n\
-            摘要：{}\n",
-            summary.subject, summary.id, DEMO_INBOX_TOTAL, summary.preview
-        );
+        let body_text = Self::demo_body_text(summary);
 
         let folder_path = match summary.folder_id {
             DEMO_INBOX_ID => "INBOX",
@@ -1339,5 +1328,30 @@ mod tests {
             ids_sorted(MessageSort::RepliedFirst),
             vec![items[1].id, items[2].id, items[0].id]
         );
+    }
+
+    #[test]
+    fn search_all_folders_uses_actual_recipients_and_body_text() {
+        let store = DemoStore::new();
+        let by_recipient = store.search_all_folders(
+            "to:to01@example.com",
+            QuickFilterSet::default(),
+            MessageSort::DateNewest,
+            0,
+            20,
+        );
+        assert_eq!(by_recipient.total, 1);
+        assert!(by_recipient.items[0]
+            .recipients
+            .contains("to01@example.com"));
+
+        let by_body = store.search_all_folders(
+            "离线阅读",
+            QuickFilterSet::default(),
+            MessageSort::DateNewest,
+            0,
+            20,
+        );
+        assert!(by_body.total > 0);
     }
 }

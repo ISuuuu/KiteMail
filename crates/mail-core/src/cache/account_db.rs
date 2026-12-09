@@ -1930,8 +1930,13 @@ impl AccountDb {
             args.push(format!("%{}%", escape_like(val)).into());
         }
         for val in &parsed.to {
-            clauses.push("LOWER(m.recipients) LIKE ? ESCAPE '\\'".to_string());
-            args.push(format!("%{}%", escape_like(val)).into());
+            clauses.push(
+                "(LOWER(m.recipients) LIKE ? ESCAPE '\\' OR LOWER(m.cc) LIKE ? ESCAPE '\\')"
+                    .to_string(),
+            );
+            let pat = format!("%{}%", escape_like(val));
+            args.push(pat.clone().into());
+            args.push(pat.into());
         }
         for val in &parsed.subject {
             clauses.push("LOWER(m.subject) LIKE ? ESCAPE '\\'".to_string());
@@ -6667,5 +6672,59 @@ mod tests {
         assert_eq!(uids_for(crate::MessageSort::RecipientsAsc), vec![2, 3, 1]);
         assert_eq!(uids_for(crate::MessageSort::RecipientsDesc), vec![1, 3, 2]);
         assert_eq!(uids_for(crate::MessageSort::RepliedFirst), vec![2, 3, 1]);
+    }
+
+    #[test]
+    fn search_cc_and_bcc_match_cc_column() {
+        let mut db = AccountDb::open_in_memory(1, 1).unwrap();
+        let folders = db
+            .sync_folders_with_flags(&[(
+                RemoteFolder {
+                    name: "收件箱".to_string(),
+                    path: "INBOX".to_string(),
+                    unread_count: 0,
+                    total_count: 0,
+                },
+                false,
+            )])
+            .unwrap();
+        let inbox_ext_id = folders[0].id;
+        let (_, inbox_local_id) = decode_scoped_id(inbox_ext_id).unwrap();
+
+        let mut h1 = mk_header(1, "<cc1@x.com>", "CC Test");
+        h1.recipients = "a@x.com".to_string();
+        h1.cc = "boss@x.com".to_string();
+        let mut h2 = mk_header(2, "<cc2@x.com>", "Other");
+        h2.recipients = "a@x.com".to_string();
+        h2.cc = "other@x.com".to_string();
+        db.commit_folder_headers_with_remote_at(
+            inbox_local_id,
+            1,
+            &[(h1, String::new()), (h2, String::new())],
+            None,
+            1_700_000_100,
+        )
+        .unwrap();
+
+        for query in [
+            "cc:boss@x.com",
+            "bcc:boss@x.com",
+            "to:a@x.com cc:boss@x.com",
+        ] {
+            let req = super::FolderPageRequest {
+                query,
+                quick_filters: crate::QuickFilterSet::default(),
+                sort: crate::MessageSort::DateNewest,
+                own_emails: &[],
+                contact_emails_lower: &[],
+                offset: 0,
+                limit: 10,
+            };
+            let page = db
+                .list_messages_page_with_options(inbox_local_id, inbox_ext_id, &req)
+                .unwrap();
+            assert_eq!(page.total, 1, "query={query}");
+            assert_eq!(page.items[0].uid, 1, "query={query}");
+        }
     }
 }
