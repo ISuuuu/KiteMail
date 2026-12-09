@@ -877,23 +877,33 @@ impl HylkiApp {
     }
 
     /// 附件统一入口的超阈值判断：本次新增附件合计体积超过自动上传阈值，
-    /// 且配置了可用的 Nextcloud 账号时，只挂出确认横幅（中文说明将上传并
-    /// 替换为分享链接），用户确认前不改动任何附件。
+    /// 且配置了可用的 Nextcloud 账号（含本地绑定密码）时，只挂出确认横幅
+    /// （中文说明将上传并替换为分享链接），用户确认前不改动任何附件；
+    /// 若账号缺少本地密码，则提示前往云存储设置补全密码，不弹确认横幅。
     pub(crate) fn maybe_prompt_cloud_upload(
         &mut self,
         added_paths: &[String],
         cx: &mut Context<Self>,
     ) {
-        if added_paths.is_empty() || self.ready_cloud_account().is_none() {
+        if added_paths.is_empty() {
+            return;
+        }
+        let Some(account) = self.ready_cloud_account() else {
+            return;
+        };
+        let threshold_mb = self.prefs.cloud_auto_upload_threshold_mb;
+        if threshold_mb == 0 {
             return;
         }
         let paths = added_paths.to_vec();
         let existing_paths = self.compose_cloud_prompt.clone().unwrap_or_default();
-        let threshold_mb = self.prefs.cloud_auto_upload_threshold_mb;
         let generation = self.compose_session.compose_session_generation;
         cx.spawn(async move |this, cx| {
             let paths_bg = paths.clone();
-            let (added_total_bytes, size_by_path) = cx
+            let account_id = account.id;
+            let account_url = account.server_url.clone();
+            let account_user = account.username.clone();
+            let (added_total_bytes, size_by_path, secret_res) = cx
                 .background_executor()
                 .spawn(async move {
                     let mut size_by_path = std::collections::HashMap::new();
@@ -906,27 +916,59 @@ impl HylkiApp {
                         .iter()
                         .map(|p| size_by_path.get(p).copied().unwrap_or(0))
                         .fold(0u64, u64::saturating_add);
-                    (added_total, size_by_path)
+                    let secret_res = secrets::load_cloud_secret_bound(
+                        account_id,
+                        &account_url,
+                        &account_user,
+                    );
+                    (added_total, size_by_path, secret_res)
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 if app.compose_session.compose_session_generation != generation {
                     return;
                 }
-                let has_ready_account = app.ready_cloud_account().is_some();
+                let has_ready_account = app
+                    .ready_cloud_account()
+                    .is_some_and(|cur| cur.id == account.id);
                 if cloud_nextcloud::cloud_prompt_decision(
                     threshold_mb,
                     has_ready_account,
                     added_total_bytes,
                 ) == CloudPromptDecision::Prompt
                 {
-                    let prompt = app.compose_cloud_prompt.get_or_insert_with(Vec::new);
-                    if let Some(full_total) =
-                        merge_cloud_prompt_paths_and_total(prompt, &paths, &size_by_path)
-                    {
-                        compose::seed_cloud_prompt_size_cache(prompt, full_total);
+                    match secret_res {
+                        Ok(Some(_)) => {
+                            let prompt = app.compose_cloud_prompt.get_or_insert_with(Vec::new);
+                            if let Some(full_total) =
+                                merge_cloud_prompt_paths_and_total(prompt, &paths, &size_by_path)
+                            {
+                                compose::seed_cloud_prompt_size_cache(prompt, full_total);
+                            }
+                            cx.notify();
+                        }
+                        Ok(None) => {
+                            app.push_compose_or_main_toast(
+                                "compose-cloud-missing-secret",
+                                ToastKind::Warning,
+                                format!(
+                                    "云盘「{}」尚未配置密码，请前往「设置 → 云存储」补全密码后再上传",
+                                    account.name
+                                ),
+                                None,
+                                cx,
+                            );
+                        }
+                        Err(err) => {
+                            app.push_compose_or_main_toast(
+                                "compose-cloud-secret-error",
+                                ToastKind::Warning,
+                                format!("读取云盘「{}」凭据失败：{err}", account.name),
+                                None,
+                                cx,
+                            );
+                        }
                     }
-                    cx.notify();
                 }
             });
         })

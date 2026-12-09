@@ -232,7 +232,7 @@ impl PrefTab {
             Self::Senders => "管理发件人黑名单",
             Self::OpenPgp => "管理本地 OpenPGP 密钥信息与按邮箱绑定的签名/加密策略",
             Self::CloudStorage => {
-                "配置超大附件云盘账号（Nextcloud / WebDAV / S3 / Dropbox）与自动上传阈值"
+                "配置超大附件自动转存网盘（当前支持 Nextcloud，其余协议暂未开放）"
             }
             Self::Translation => "配置阅读器与写信器一键翻译引擎及目标语言",
             Self::ContactsSources => "管理 CardDAV 远程通讯录同步源与自动收集发件人开关",

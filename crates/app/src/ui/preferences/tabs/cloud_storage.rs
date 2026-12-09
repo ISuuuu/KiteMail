@@ -37,6 +37,56 @@ const CLOUD_THRESHOLD_OPTIONS: &[(&str, u32)] = &[
     ("超过 100 MB", 100),
 ];
 
+pub(crate) fn validate_add_cloud_account(
+    provider: &str,
+    name: &str,
+    url: &str,
+    user: &str,
+    bucket: &str,
+    password: &str,
+) -> Result<(String, String, String, String, String), &'static str> {
+    if provider != "Nextcloud" {
+        return Err("该提供商暂未开放，当前仅支持 Nextcloud");
+    }
+    let name = name.trim().to_string();
+    let url = url.trim().to_string();
+    let user = user.trim().to_string();
+    let bucket = bucket.trim().to_string();
+    let password = password.trim().to_string();
+    if name.is_empty() || url.is_empty() {
+        return Err("请填写账号名称与服务器地址");
+    }
+    if user.is_empty() {
+        return Err("请填写用户名 / Access Key");
+    }
+    if password.is_empty() {
+        return Err("请填写密码（应用密码）");
+    }
+    Ok((name, url, user, bucket, password))
+}
+
+pub(crate) fn validate_edit_cloud_account(
+    name: &str,
+    url: &str,
+    user: &str,
+    bucket: &str,
+    password: &str,
+) -> Result<(String, String, String, String, Option<String>), &'static str> {
+    let name = name.trim().to_string();
+    let url = url.trim().to_string();
+    let user = user.trim().to_string();
+    let bucket = bucket.trim().to_string();
+    let password = password.trim().to_string();
+    if name.is_empty() || url.is_empty() {
+        return Err("请填写账号名称与服务器地址");
+    }
+    if user.is_empty() {
+        return Err("请填写用户名 / Access Key");
+    }
+    let secret = (!password.is_empty()).then_some(password);
+    Ok((name, url, user, bucket, secret))
+}
+
 pub(crate) struct CloudStorageTabState {
     pub(crate) provider: String,
     pub(crate) name_input: Entity<InputState>,
@@ -44,6 +94,12 @@ pub(crate) struct CloudStorageTabState {
     pub(crate) user_input: Entity<InputState>,
     pub(crate) bucket_input: Entity<InputState>,
     pub(crate) password_input: Entity<InputState>,
+    pub(crate) editing_id: Option<u32>,
+    pub(crate) edit_name_input: Entity<InputState>,
+    pub(crate) edit_url_input: Entity<InputState>,
+    pub(crate) edit_user_input: Entity<InputState>,
+    pub(crate) edit_bucket_input: Entity<InputState>,
+    pub(crate) edit_password_input: Entity<InputState>,
     pub(crate) status: BTreeMap<u32, (bool, SharedString)>,
     pub(crate) testing: bool,
     pub(crate) feedback: Option<(bool, SharedString)>,
@@ -67,6 +123,19 @@ impl CloudStorageTabState {
                 InputState::new(window, cx)
                     .masked(true)
                     .placeholder("密码 / 应用密码（仅存入系统凭据管理器）")
+            }),
+            editing_id: None,
+            edit_name_input: cx.new(|cx| InputState::new(window, cx).placeholder("账号名称")),
+            edit_url_input: cx
+                .new(|cx| InputState::new(window, cx).placeholder("服务器或 Endpoint URL")),
+            edit_user_input: cx
+                .new(|cx| InputState::new(window, cx).placeholder("用户名 / Access Key")),
+            edit_bucket_input: cx
+                .new(|cx| InputState::new(window, cx).placeholder("目录路径或 Bucket（可选）")),
+            edit_password_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .masked(true)
+                    .placeholder("留空则保留原密码")
             }),
             status: BTreeMap::new(),
             testing: false,
@@ -150,7 +219,7 @@ impl SettingsWindow {
         .detach();
     }
 
-    /// 新建云账号时先把密码写入系统凭据管理器（与并发测试锁解耦，绝不丢弃密码），
+    /// 新建云账号时先把密码写入系统凭据管理器（进入异步前先加并发锁），
     /// 写入成功后再触发连接测试。
     pub(crate) fn save_cloud_account_secret_and_test(
         &mut self,
@@ -158,19 +227,21 @@ impl SettingsWindow {
         password: String,
         cx: &mut Context<Self>,
     ) {
-        if account.provider != "Nextcloud" {
+        let Some(tab) = self.tabs.cloud_storage.as_mut() else {
+            return;
+        };
+        if tab.testing || account.provider != "Nextcloud" {
             return;
         }
         let account_id = account.id;
         let account_name = account.name.clone();
         let save_url = account.server_url.clone();
         let save_user = account.username.clone();
-        if let Some(tab) = self.tabs.cloud_storage.as_mut() {
-            tab.status.insert(
-                account_id,
-                (true, SharedString::from("正在保存凭据并测试连接…")),
-            );
-        }
+        tab.testing = true;
+        tab.status.insert(
+            account_id,
+            (true, SharedString::from("正在保存凭据并测试连接…")),
+        );
         cx.notify();
         cx.spawn(async move |this, cx| {
             let save_res = cx
@@ -181,10 +252,14 @@ impl SettingsWindow {
                 .await;
             let _ = this.update(cx, |this, cx| match save_res {
                 Ok(()) => {
+                    if let Some(tab) = this.tabs.cloud_storage.as_mut() {
+                        tab.testing = false;
+                    }
                     this.run_cloud_connection_test(account, cx);
                 }
                 Err(err) => {
                     if let Some(tab) = this.tabs.cloud_storage.as_mut() {
+                        tab.testing = false;
                         tab.status
                             .insert(account_id, (false, SharedString::from(err.clone())));
                         tab.feedback = Some((
@@ -270,6 +345,192 @@ impl SettingsWindow {
         })
         .detach();
     }
+
+    pub(crate) fn start_edit_cloud_account(
+        &mut self,
+        account: &CloudStorageAccount,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab = self.ensure_cloud_storage_state(window, cx);
+        if tab.testing {
+            return;
+        }
+        tab.editing_id = Some(account.id);
+        let name_in = tab.edit_name_input.clone();
+        let url_in = tab.edit_url_input.clone();
+        let user_in = tab.edit_user_input.clone();
+        let bucket_in = tab.edit_bucket_input.clone();
+        let pwd_in = tab.edit_password_input.clone();
+        name_in.update(cx, |s, cx| s.set_value(account.name.clone(), window, cx));
+        url_in.update(cx, |s, cx| {
+            s.set_value(account.server_url.clone(), window, cx)
+        });
+        user_in.update(cx, |s, cx| {
+            s.set_value(account.username.clone(), window, cx)
+        });
+        bucket_in.update(cx, |s, cx| {
+            s.set_value(account.bucket_or_path.clone(), window, cx)
+        });
+        pwd_in.update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_edit_cloud_account(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab = self.ensure_cloud_storage_state(window, cx);
+        if tab.testing {
+            return;
+        }
+        tab.editing_id = None;
+        let pwd_in = tab.edit_password_input.clone();
+        pwd_in.update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn save_edit_cloud_account(
+        &mut self,
+        old_account: CloudStorageAccount,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab = self.ensure_cloud_storage_state(window, cx);
+        if tab.testing {
+            return;
+        }
+        let raw_name = tab.edit_name_input.read(cx).value().to_string();
+        let raw_url = tab.edit_url_input.read(cx).value().to_string();
+        let raw_user = tab.edit_user_input.read(cx).value().to_string();
+        let raw_bucket = tab.edit_bucket_input.read(cx).value().to_string();
+        let raw_pwd = tab.edit_password_input.read(cx).value().to_string();
+        let (new_name, new_url, new_user, new_bucket, new_secret) =
+            match validate_edit_cloud_account(&raw_name, &raw_url, &raw_user, &raw_bucket, &raw_pwd)
+            {
+                Ok(v) => v,
+                Err(msg) => {
+                    tab.feedback = Some((false, SharedString::from(msg)));
+                    cx.notify();
+                    return;
+                }
+            };
+
+        let account_id = old_account.id;
+        let old_url = old_account.server_url.clone();
+        let old_user = old_account.username.clone();
+        let endpoint_changed = new_url != old_url.trim() || new_user != old_user.trim();
+        let had_new_secret = new_secret.is_some();
+
+        tab.testing = true;
+        tab.feedback = Some((
+            true,
+            SharedString::from(format!("正在保存云盘「{new_name}」…")),
+        ));
+        cx.notify();
+
+        let url_for_bg = new_url.clone();
+        let user_for_bg = new_user.clone();
+        cx.spawn(async move |this, cx| {
+            let secret_res = cx
+                .background_executor()
+                .spawn(async move {
+                    if let Some(pwd) = new_secret {
+                        secrets::save_cloud_secret_bound(
+                            account_id,
+                            &url_for_bg,
+                            &user_for_bg,
+                            &pwd,
+                        )?;
+                    } else if endpoint_changed {
+                        let existing =
+                            secrets::load_cloud_secret_bound(account_id, &old_url, &old_user)?
+                                .ok_or_else(|| "修改服务器地址或用户名时请填写密码".to_string())?;
+                        secrets::save_cloud_secret_bound(
+                            account_id,
+                            &url_for_bg,
+                            &user_for_bg,
+                            &existing,
+                        )?;
+                    }
+                    Ok::<(), String>(())
+                })
+                .await;
+
+            let clear_handle = this
+                .update(cx, |this, cx| {
+                    if let Err(err) = secret_res {
+                        if let Some(tab) = this.tabs.cloud_storage.as_mut() {
+                            tab.testing = false;
+                            tab.feedback = Some((
+                                false,
+                                SharedString::from(format!("保存云盘凭据失败：{err}")),
+                            ));
+                        }
+                        cx.notify();
+                        return None;
+                    }
+
+                    let mut found = false;
+                    let save_err = this.app.update(cx, |app, cx| {
+                        app.try_mutate_preferences(cx, |prefs| {
+                            if let Some(a) =
+                                prefs.cloud_accounts.iter_mut().find(|x| x.id == account_id)
+                            {
+                                a.name = new_name.clone();
+                                a.server_url = new_url.clone();
+                                a.username = new_user.clone();
+                                a.bucket_or_path = new_bucket.clone();
+                                found = true;
+                            }
+                        })
+                        .err()
+                    });
+
+                    let handle = this.window_handle;
+                    let pwd_in = if let Some(tab) = this.tabs.cloud_storage.as_mut() {
+                        tab.testing = false;
+                        if let Some(err) = save_err {
+                            tab.feedback = Some((
+                                false,
+                                SharedString::from(format!("保存云盘账号失败：{err}")),
+                            ));
+                            cx.notify();
+                            return None;
+                        }
+                        if !found {
+                            tab.editing_id = None;
+                            tab.feedback =
+                                Some((false, "该云存储账号已被删除，无法保存修改".into()));
+                        } else {
+                            tab.editing_id = None;
+                            if endpoint_changed || had_new_secret {
+                                tab.status.remove(&account_id);
+                            }
+                            tab.feedback = Some((
+                                true,
+                                SharedString::from(format!("已更新云存储账号「{new_name}」")),
+                            ));
+                        }
+                        Some(tab.edit_password_input.clone())
+                    } else {
+                        None
+                    };
+                    cx.notify();
+                    pwd_in.map(|input| (handle, input))
+                })
+                .ok()
+                .flatten();
+
+            if let Some((handle, input)) = clear_handle {
+                let _ = handle.update(cx, |_, window, cx| {
+                    input.update(cx, |s, cx| s.set_value("", window, cx));
+                });
+            }
+        })
+        .detach();
+    }
 }
 
 pub(crate) fn render_cloud_storage(
@@ -334,10 +595,106 @@ pub(crate) fn render_cloud_storage(
             let app_tog = app_entity.clone();
             let app_del = app_entity.clone();
             let id = acc.id;
+            let is_editing = tab.editing_id == Some(id);
+            if is_editing {
+                let acc_for_save = acc.clone();
+                rows.push(
+                    v_flex()
+                        .w_full()
+                        .px_4()
+                        .py_3()
+                        .gap_2()
+                        .bg(p.accent.opacity(0.06))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.accent)
+                                        .child(SharedString::from(format!(
+                                            "编辑：{}",
+                                            acc.provider
+                                        ))),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .child(Input::new(&tab.edit_name_input).cleanable(true)),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .child(Input::new(&tab.edit_url_input).cleanable(true)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .child(Input::new(&tab.edit_user_input).cleanable(true)),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .child(Input::new(&tab.edit_bucket_input).cleanable(true)),
+                                )
+                                .child(div().flex_1().child(Input::new(&tab.edit_password_input))),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .justify_end()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    Button::new(("cloud-edit-cancel", idx))
+                                        .outline()
+                                        .compact()
+                                        .disabled(tab.testing)
+                                        .label("取消")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.cancel_edit_cloud_account(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("cloud-edit-save", idx))
+                                        .primary()
+                                        .compact()
+                                        .disabled(demo_mode || tab.testing)
+                                        .icon(IconName::Check)
+                                        .label("保存")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.save_edit_cloud_account(
+                                                acc_for_save.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                ),
+                        )
+                        .into_any_element(),
+                );
+                continue;
+            }
             let sub = format!("{} · {} ({})", acc.provider, acc.server_url, acc.username);
             let status = tab.status.get(&id).cloned();
             let is_nextcloud = acc.provider == "Nextcloud";
             let acc_for_test = acc.clone();
+            let acc_for_edit = acc.clone();
             rows.push(
                 h_flex()
                     .w_full()
@@ -398,6 +755,17 @@ pub(crate) fn render_cloud_storage(
                                 )
                             })
                             .child(
+                                Button::new(("cloud-edit", idx))
+                                    .ghost()
+                                    .compact()
+                                    .disabled(demo_mode || tab.testing)
+                                    .icon(IconName::Pencil)
+                                    .tooltip("编辑")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.start_edit_cloud_account(&acc_for_edit, window, cx);
+                                    })),
+                            )
+                            .child(
                                 Switch::new(("cloud-sw", idx))
                                     .checked(acc.enabled)
                                     .disabled(demo_mode)
@@ -420,10 +788,10 @@ pub(crate) fn render_cloud_storage(
                                 Button::new(("cloud-del", idx))
                                     .ghost()
                                     .compact()
-                                    .disabled(demo_mode)
+                                    .disabled(demo_mode || tab.testing)
                                     .icon(IconName::Trash)
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        app_del.update(cx, |app, cx| {
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let deleted = app_del.update(cx, |app, cx| {
                                             if app
                                                 .try_mutate_preferences(cx, |prefs| {
                                                     prefs.cloud_accounts.retain(|x| x.id != id);
@@ -431,8 +799,20 @@ pub(crate) fn render_cloud_storage(
                                                 .is_ok()
                                             {
                                                 let _ = secrets::delete_cloud_secret(id);
+                                                true
+                                            } else {
+                                                false
                                             }
                                         });
+                                        if deleted {
+                                            if let Some(tab) = this.tabs.cloud_storage.as_mut() {
+                                                if tab.editing_id == Some(id) {
+                                                    tab.editing_id = None;
+                                                }
+                                                tab.status.remove(&id);
+                                            }
+                                            cx.notify();
+                                        }
                                     })),
                             ),
                     )
@@ -570,26 +950,27 @@ pub(crate) fn render_cloud_storage(
                                 if tab.testing {
                                     return;
                                 }
-                                if tab.provider != "Nextcloud" {
-                                    tab.feedback = Some((
-                                        false,
-                                        "该提供商暂未开放，当前仅支持 Nextcloud".into(),
-                                    ));
-                                    cx.notify();
-                                    return;
-                                }
-                                let name = tab.name_input.read(cx).value().trim().to_string();
-                                let url = tab.url_input.read(cx).value().trim().to_string();
-                                if name.is_empty() || url.is_empty() {
-                                    tab.feedback =
-                                        Some((false, "请填写账号名称与服务器地址".into()));
-                                    cx.notify();
-                                    return;
-                                }
-                                let user = tab.user_input.read(cx).value().trim().to_string();
-                                let bucket = tab.bucket_input.read(cx).value().trim().to_string();
-                                let password =
-                                    tab.password_input.read(cx).value().trim().to_string();
+                                let raw_name = tab.name_input.read(cx).value().to_string();
+                                let raw_url = tab.url_input.read(cx).value().to_string();
+                                let raw_user = tab.user_input.read(cx).value().to_string();
+                                let raw_bucket = tab.bucket_input.read(cx).value().to_string();
+                                let raw_pwd = tab.password_input.read(cx).value().to_string();
+                                let (name, url, user, bucket, password) =
+                                    match validate_add_cloud_account(
+                                        &tab.provider,
+                                        &raw_name,
+                                        &raw_url,
+                                        &raw_user,
+                                        &raw_bucket,
+                                        &raw_pwd,
+                                    ) {
+                                        Ok(v) => v,
+                                        Err(msg) => {
+                                            tab.feedback = Some((false, SharedString::from(msg)));
+                                            cx.notify();
+                                            return;
+                                        }
+                                    };
                                 let provider = tab.provider.clone();
                                 let mut new_account = None;
                                 let save_err = app_add.update(cx, |app, cx| {
@@ -627,13 +1008,7 @@ pub(crate) fn render_cloud_storage(
                                 this.ensure_cloud_storage_state(window, cx).feedback =
                                     Some((true, "已添加云存储账号配置".into()));
                                 if let Some(account) = new_account {
-                                    if !password.is_empty() {
-                                        this.save_cloud_account_secret_and_test(
-                                            account, password, cx,
-                                        );
-                                    } else {
-                                        this.run_cloud_connection_test(account, cx);
-                                    }
+                                    this.save_cloud_account_secret_and_test(account, password, cx);
                                 }
                                 cx.notify();
                             })),
@@ -659,4 +1034,91 @@ pub(crate) fn render_cloud_storage(
         .child(policy_group)
         .child(setting_group("云存储账号", None, CARD_MAX_WIDTH, rows, p))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{validate_add_cloud_account, validate_edit_cloud_account};
+
+    #[test]
+    fn add_cloud_account_requires_user_and_password() {
+        assert!(validate_add_cloud_account(
+            "Nextcloud",
+            "公司网盘",
+            "https://cloud.example.com",
+            "alice",
+            "/Mail",
+            ""
+        )
+        .is_err());
+        assert!(validate_add_cloud_account(
+            "Nextcloud",
+            "公司网盘",
+            "https://cloud.example.com",
+            "   ",
+            "/Mail",
+            "secret"
+        )
+        .is_err());
+        assert!(validate_add_cloud_account(
+            "S3",
+            "S3",
+            "https://s3.example.com",
+            "alice",
+            "bucket",
+            "secret"
+        )
+        .is_err());
+        let ok = validate_add_cloud_account(
+            "Nextcloud",
+            " 公司网盘 ",
+            " https://cloud.example.com ",
+            " alice ",
+            " /Mail ",
+            " app-pwd ",
+        )
+        .expect("valid nextcloud account");
+        assert_eq!(
+            ok,
+            (
+                "公司网盘".to_string(),
+                "https://cloud.example.com".to_string(),
+                "alice".to_string(),
+                "/Mail".to_string(),
+                "app-pwd".to_string(),
+            )
+        );
+    }
+
+    #[test]
+    fn edit_cloud_account_blank_password_preserves_existing_secret() {
+        let kept = validate_edit_cloud_account(
+            " 公司网盘 ",
+            " https://cloud.example.com ",
+            " alice ",
+            " /Mail ",
+            "   ",
+        )
+        .expect("blank password should be allowed on edit");
+        assert_eq!(kept.4, None);
+
+        let replaced = validate_edit_cloud_account(
+            "公司网盘",
+            "https://cloud.example.com",
+            "alice",
+            "",
+            "new-secret",
+        )
+        .expect("non-empty password should override");
+        assert_eq!(replaced.4.as_deref(), Some("new-secret"));
+
+        assert!(validate_edit_cloud_account(
+            "公司网盘",
+            "https://cloud.example.com",
+            "",
+            "",
+            "new-secret"
+        )
+        .is_err());
+    }
 }
