@@ -3251,40 +3251,51 @@ pub(crate) fn render_editor_page(
             f.path.clone(),
         ));
     }
-    let special_specs: [(&'static str, &'static str, &'static str, String); 5] = [
+    let special_specs: [(
+        &'static str,
+        &'static str,
+        &'static str,
+        Option<&'static str>,
+        String,
+    ); 5] = [
         (
             "sent",
             "acct-sf-sent",
             "已发送 (Sent)",
+            None,
             form.special_folders.sent.clone(),
         ),
         (
             "drafts",
             "acct-sf-drafts",
             "草稿箱 (Drafts)",
+            Some("仅影响侧边栏角色标识，草稿当前保存于本地数据库"),
             form.special_folders.drafts.clone(),
         ),
         (
             "trash",
             "acct-sf-trash",
             "废纸篓 (Trash)",
+            None,
             form.special_folders.trash.clone(),
         ),
         (
             "junk",
             "acct-sf-junk",
             "垃圾邮件 (Junk)",
+            None,
             form.special_folders.junk.clone(),
         ),
         (
             "archive",
             "acct-sf-archive",
             "归档 (Archive)",
+            None,
             form.special_folders.archive.clone(),
         ),
     ];
     let mut special_rows: Vec<AnyElement> = Vec::new();
-    for (role_key, btn_id, role_label, current_path) in special_specs {
+    for (role_key, btn_id, role_label, role_subtitle, current_path) in special_specs {
         let mut opts = folder_choices.clone();
         if !current_path.is_empty() && !opts.iter().any(|(_, p)| p == &current_path) {
             opts.push((
@@ -3301,18 +3312,27 @@ pub(crate) fn render_editor_page(
         special_rows.push(
             h_flex()
                 .w_full()
-                .min_h(px(50.0))
+                .min_h(px(if role_subtitle.is_some() { 54.0 } else { 50.0 }))
                 .px_4()
                 .py_2()
                 .gap_3()
                 .items_center()
                 .justify_between()
                 .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(text)
-                        .child(role_label),
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(text)
+                                .child(role_label),
+                        )
+                        .when_some(role_subtitle, |col, subtitle| {
+                            col.child(div().text_xs().text_color(muted_fg).child(subtitle))
+                        }),
                 )
                 .child(combo_button_dynamic(
                     btn_id,

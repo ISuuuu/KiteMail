@@ -2343,6 +2343,53 @@ pub(super) enum MoveTarget {
     Folder(String),
 }
 
+fn resolve_move_target_path(
+    cache: &CacheStore,
+    account_id: u32,
+    special: &config::SpecialFoldersConfig,
+    target: &MoveTarget,
+    is_graph: bool,
+) -> Result<Option<String>, String> {
+    let configured = match target {
+        MoveTarget::Archive => special.archive.trim(),
+        MoveTarget::Trash => special.trash.trim(),
+        MoveTarget::Spam => special.junk.trim(),
+        MoveTarget::Folder(path) => return Ok(Some(path.clone())),
+    };
+    if !configured.is_empty() {
+        let folders = cache.list_folders(account_id)?;
+        if let Some(found) = folders.iter().find(|f| f.path == configured).or_else(|| {
+            folders
+                .iter()
+                .find(|f| f.path.eq_ignore_ascii_case(configured))
+        }) {
+            return Ok(Some(found.path.clone()));
+        }
+    }
+    match target {
+        MoveTarget::Archive => match cache.find_archive_folder(account_id)? {
+            Some((_, path)) => Ok(Some(path)),
+            None => Err("该账号没有归档文件夹，无法归档邮件".to_string()),
+        },
+        MoveTarget::Trash => {
+            if is_graph {
+                match cache.find_trash_folder(account_id)? {
+                    Some((_, path)) => Ok(Some(path)),
+                    None => Ok(Some("deleteditems".to_string())),
+                }
+            } else {
+                Ok(cache.find_trash_folder(account_id)?.map(|(_, path)| path))
+            }
+        }
+        MoveTarget::Spam => match cache.find_spam_folder(account_id)? {
+            Some((_, path)) => Ok(Some(path)),
+            None if is_graph => Ok(Some("junkemail".to_string())),
+            None => Err("该账号没有垃圾邮件文件夹，无法标记为垃圾邮件".to_string()),
+        },
+        MoveTarget::Folder(path) => Ok(Some(path.clone())),
+    }
+}
+
 /// Move a message to the account's archive, trash, spam, or explicit target
 /// folder on the server, then drop it from the local cache and emit a
 /// completion event. Failures (missing account config, missing remote ID,
@@ -2410,27 +2457,16 @@ pub(super) async fn move_message_inner(
     let res = match account.auth_backend {
         AuthBackend::MicrosoftGraphOAuth2 => {
             let target_cl = target.clone();
+            let special_cl = account.special_folders.clone();
             let prep = cache
                 .run(move |c| {
                     let remote_id = c.get_message_remote_id(message_id)?;
                     let Some(remote_id) = remote_id else {
                         return Ok(Err(None));
                     };
-                    let dest_folder = match &target_cl {
-                        // Graph accepts well-known folder names directly.
-                        MoveTarget::Trash => Ok("deleteditems".to_string()),
-                        MoveTarget::Spam => match c.find_spam_folder(account_id) {
-                            Ok(Some((_, path))) => Ok(path),
-                            Ok(None) => Ok("junkemail".to_string()),
-                            Err(e) => Err(e),
-                        },
-                        MoveTarget::Archive => match c.find_archive_folder(account_id) {
-                            Ok(Some((_, path))) => Ok(path),
-                            Ok(None) => Err("该账号没有归档文件夹，无法归档邮件".to_string()),
-                            Err(e) => Err(e),
-                        },
-                        MoveTarget::Folder(path) => Ok(path.clone()),
-                    };
+                    let dest_folder =
+                        resolve_move_target_path(c, account_id, &special_cl, &target_cl, true)
+                            .and_then(|opt| opt.ok_or_else(|| "未找到目标文件夹".to_string()));
                     match dest_folder {
                         Ok(dest) => Ok(Ok((remote_id, dest))),
                         Err(e) => Ok(Err(Some(e))),
@@ -2462,27 +2498,12 @@ pub(super) async fn move_message_inner(
         AuthBackend::Password => {
             let folder_id = detail.folder_id;
             let target_cl = target.clone();
+            let special_cl = account.special_folders.clone();
             let prep = cache
                 .run(move |c| {
                     let expected_uid_validity = cached_uid_validity_for_folder_id(c, folder_id);
-                    let dest_folder = match &target_cl {
-                        MoveTarget::Archive => match c.find_archive_folder(account_id) {
-                            Ok(Some((_, path))) => Ok(Some(path)),
-                            Ok(None) => Err("该账号没有归档文件夹，无法归档邮件".to_string()),
-                            Err(e) => Err(e),
-                        },
-                        MoveTarget::Trash => c
-                            .find_trash_folder(account_id)
-                            .map(|folder| folder.map(|(_, path)| path)),
-                        MoveTarget::Spam => match c.find_spam_folder(account_id) {
-                            Ok(Some((_, path))) => Ok(Some(path)),
-                            Ok(None) => {
-                                Err("该账号没有垃圾邮件文件夹，无法标记为垃圾邮件".to_string())
-                            }
-                            Err(e) => Err(e),
-                        },
-                        MoveTarget::Folder(path) => Ok(Some(path.clone())),
-                    }?;
+                    let dest_folder =
+                        resolve_move_target_path(c, account_id, &special_cl, &target_cl, false)?;
                     Ok((expected_uid_validity, dest_folder))
                 })
                 .await;
@@ -3097,4 +3118,85 @@ pub(super) async fn search_server_inner(
         account_id: target_account_id,
         text: format!("服务端搜索完成，命中 {count} 封邮件"),
     });
+}
+
+#[cfg(test)]
+mod s06_move_target_tests {
+    use super::{resolve_move_target_path, MoveTarget};
+    use crate::cache::{CacheStore, RemoteFolder};
+    use crate::config::SpecialFoldersConfig;
+
+    fn rf(name: &str, path: &str) -> RemoteFolder {
+        RemoteFolder {
+            name: name.to_string(),
+            path: path.to_string(),
+            unread_count: 0,
+            total_count: 0,
+        }
+    }
+
+    #[test]
+    fn move_target_prefers_configured_existing_special_folders_and_falls_back() {
+        let mut cache = CacheStore::open_in_memory().unwrap();
+        cache
+            .sync_folders(
+                1,
+                &[
+                    rf("收件箱", "INBOX"),
+                    rf("Vault", "Custom/Vault"),
+                    rf("Archive", "Archive"),
+                    rf("Bin", "Custom/Bin"),
+                    rf("Quarantine", "Custom/Quarantine"),
+                ],
+            )
+            .unwrap();
+
+        let special = SpecialFoldersConfig {
+            archive: "Custom/Vault".to_string(),
+            trash: "Custom/Bin".to_string(),
+            junk: "Custom/Quarantine".to_string(),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            resolve_move_target_path(&cache, 1, &special, &MoveTarget::Archive, false).unwrap(),
+            Some("Custom/Vault".to_string())
+        );
+        assert_eq!(
+            resolve_move_target_path(&cache, 1, &special, &MoveTarget::Trash, false).unwrap(),
+            Some("Custom/Bin".to_string())
+        );
+        assert_eq!(
+            resolve_move_target_path(&cache, 1, &special, &MoveTarget::Spam, false).unwrap(),
+            Some("Custom/Quarantine".to_string())
+        );
+        assert_eq!(
+            resolve_move_target_path(&cache, 1, &special, &MoveTarget::Trash, true).unwrap(),
+            Some("Custom/Bin".to_string())
+        );
+
+        // 配置的路径不存在于本地文件夹列表时回落启发式或 Graph well-known。
+        let stale = SpecialFoldersConfig {
+            archive: "Missing/Archive".to_string(),
+            trash: "Missing/Trash".to_string(),
+            junk: "Missing/Junk".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_move_target_path(&cache, 1, &stale, &MoveTarget::Archive, false).unwrap(),
+            Some("Archive".to_string())
+        );
+        assert_eq!(
+            resolve_move_target_path(&cache, 1, &stale, &MoveTarget::Trash, true).unwrap(),
+            Some("deleteditems".to_string())
+        );
+        assert_eq!(
+            resolve_move_target_path(&cache, 1, &stale, &MoveTarget::Trash, false).unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_move_target_path(&cache, 1, &stale, &MoveTarget::Spam, true).unwrap(),
+            Some("junkemail".to_string())
+        );
+    }
 }
