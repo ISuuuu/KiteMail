@@ -1402,40 +1402,7 @@ impl HylkiApp {
                 }
                 WorkerEvent::TagsLoaded { tags } => {
                     let had_prev_tags = !self.available_tags.is_empty();
-                    let changed = crate::ui::preferences::tabs::tags::tags_visual_changed(
-                        &self.available_tags,
-                        &tags,
-                    );
-                    self.available_tags = tags;
-                    let mut reloaded = false;
-                    if let Some(active) = self.active_tag_filter.as_deref() {
-                        if !self
-                            .available_tags
-                            .iter()
-                            .any(|t| t.name.eq_ignore_ascii_case(active))
-                        {
-                            self.active_tag_filter = None;
-                            if self.search_query.trim().is_empty() {
-                                self.search_scope = SearchScope::ThisFolder;
-                            }
-                            self.reset_list_pagination();
-                            self.reload_current_page(cx);
-                            reloaded = true;
-                        }
-                    }
-                    if had_prev_tags && changed {
-                        if !reloaded {
-                            self.reload_current_page(cx);
-                        }
-                        if let (Some(detail), Some(w)) =
-                            (self.selected_message.as_ref(), self.worker.as_ref())
-                        {
-                            w.send(MailRequest::LoadMessageBody {
-                                account_id: detail.account_id,
-                                message_id: detail.id,
-                            });
-                        }
-                    }
+                    self.apply_tags_list(tags, had_prev_tags, cx);
                 }
                 WorkerEvent::CachedAttachmentsLoaded { items } => {
                     self.gallery_items = items.clone();
@@ -2083,6 +2050,64 @@ impl HylkiApp {
                 account_id,
                 user_initiated: false,
             });
+        }
+    }
+
+    /// 同步最新标签列表并在重命名/删除当前筛选标签时联动更新 `active_tag_filter`。
+    pub(crate) fn apply_tags_list(
+        &mut self,
+        tags: Vec<kitemail_mail_core::cache::TagItem>,
+        reload_when_visual_changed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let changed =
+            crate::ui::preferences::tabs::tags::tags_visual_changed(&self.available_tags, &tags);
+        let prev_active_id = self.active_tag_filter.as_deref().and_then(|active| {
+            self.available_tags
+                .iter()
+                .find(|t| t.name.eq_ignore_ascii_case(active))
+                .map(|t| t.id)
+        });
+        self.available_tags = tags;
+        let mut reloaded = false;
+        if let Some(active) = self.active_tag_filter.clone() {
+            if let Some(renamed_to) = prev_active_id.and_then(|id| {
+                self.available_tags
+                    .iter()
+                    .find(|t| t.id == id)
+                    .map(|t| t.name.clone())
+            }) {
+                if renamed_to != active {
+                    self.active_tag_filter = Some(renamed_to);
+                    self.reset_list_pagination();
+                    self.reload_current_page(cx);
+                    reloaded = true;
+                }
+            } else if !self
+                .available_tags
+                .iter()
+                .any(|t| t.name.eq_ignore_ascii_case(&active))
+            {
+                self.active_tag_filter = None;
+                if self.search_query.trim().is_empty() {
+                    self.search_scope = SearchScope::ThisFolder;
+                }
+                self.reset_list_pagination();
+                self.reload_current_page(cx);
+                reloaded = true;
+            }
+        }
+        if reload_when_visual_changed && changed {
+            if !reloaded {
+                self.reload_current_page(cx);
+            }
+            if let (Some(detail), Some(w)) = (self.selected_message.as_ref(), self.worker.as_ref())
+            {
+                w.send(MailRequest::LoadMessageBody {
+                    account_id: detail.account_id,
+                    message_id: detail.id,
+                });
+            }
         }
     }
 }

@@ -2553,22 +2553,42 @@ pub(super) async fn move_message_inner(
 
     match res {
         Ok(()) => {
+            let target_hint = match &target {
+                MoveTarget::Trash => Some(UnifiedView::Trash),
+                MoveTarget::Spam => Some(UnifiedView::Junk),
+                MoveTarget::Archive => Some(UnifiedView::Archive),
+                MoveTarget::Folder(_) => None,
+            };
+            let dest_for_tags = dest_for_undo.clone();
+            let account_for_tags = account.clone();
             // Drop the message from the old folder's cache; the UI refreshes
             // its lists when it receives the completion event.
             if let Ok(folders) = cache
                 .run(move |c| {
+                    if let Some(dest) = dest_for_tags.as_deref() {
+                        let resolved_dest = c
+                            .list_folders(account_id)
+                            .ok()
+                            .and_then(|folders| {
+                                resolve_move_dest_folder_id(
+                                    &folders,
+                                    &account_for_tags,
+                                    dest,
+                                    target_hint,
+                                )
+                                .and_then(|fid| {
+                                    folders.into_iter().find(|f| f.id == fid).map(|f| f.path)
+                                })
+                            })
+                            .unwrap_or_else(|| dest.to_string());
+                        let _ = c.preserve_message_tags_for_move(message_id, &resolved_dest);
+                    }
                     let _ = c.remove_message(message_id);
                     c.list_folders(account_id)
                 })
                 .await
             {
                 if let (Some(bg), Some(dest)) = (background, dest_for_undo.as_deref()) {
-                    let target_hint = match &target {
-                        MoveTarget::Trash => Some(UnifiedView::Trash),
-                        MoveTarget::Spam => Some(UnifiedView::Junk),
-                        MoveTarget::Archive => Some(UnifiedView::Archive),
-                        MoveTarget::Folder(_) => None,
-                    };
                     if let Some(dest_folder_id) =
                         resolve_move_dest_folder_id(&folders, &account, dest, target_hint)
                     {

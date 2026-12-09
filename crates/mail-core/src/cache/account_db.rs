@@ -32,6 +32,7 @@ use crate::{
 };
 
 const CURRENT_MAIL_SCHEMA_VERSION: i32 = 3;
+const PENDING_TAG_TRANSFER_TTL_SECS: i64 = 7 * 24 * 60 * 60;
 static ATTACHMENT_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn checkpoint_conn(conn: &Connection) -> Result<(), String> {
@@ -420,6 +421,46 @@ fn rewrite_tags_csv(tags_raw: &str, target_name: &str, replacement: Option<&str>
     deduped.join(",")
 }
 
+fn normalize_pending_rfc_id(raw: &str) -> Option<String> {
+    extract_rfc_message_ids(raw).into_iter().next()
+}
+
+fn merge_tags_csv(existing_raw: &str, incoming_raw: &str) -> String {
+    let mut deduped: Vec<String> = Vec::new();
+    for tag in parse_tags_csv(existing_raw)
+        .into_iter()
+        .chain(parse_tags_csv(incoming_raw))
+    {
+        if !deduped
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&tag))
+        {
+            deduped.push(tag);
+        }
+    }
+    deduped.join(",")
+}
+
+fn ensure_pending_tag_transfers_schema(mail_conn: &Connection) -> Result<(), String> {
+    mail_conn
+        .execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS pending_tag_transfers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                dest_folder_path TEXT NOT NULL,
+                rfc_message_id TEXT NOT NULL,
+                tags TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_pending_tag_transfers_lookup
+                ON pending_tag_transfers(dest_folder_path, rfc_message_id);
+            CREATE INDEX IF NOT EXISTS idx_pending_tag_transfers_created
+                ON pending_tag_transfers(created_at);
+            ",
+        )
+        .map_err(|e| format!("初始化标签迁移暂存表失败: {e}"))
+}
+
 fn infer_folder_role(name: &str, path: &str, is_inbox: bool) -> Option<String> {
     if is_inbox || path.eq_ignore_ascii_case("INBOX") {
         return Some("inbox".to_string());
@@ -606,6 +647,7 @@ impl AccountDb {
 
     /// 幂等创建与升级账号 `mail.db` 的表结构、新增列、索引与 FTS5 触发器。
     fn migrate_mail_schema(mail_conn: &Connection) -> Result<(), String> {
+        ensure_pending_tag_transfers_schema(mail_conn)?;
         let schema_version: i32 = mail_conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap_or(0);
@@ -4673,6 +4715,82 @@ impl AccountDb {
         Ok(())
     }
 
+    pub(crate) fn record_pending_tag_transfer(
+        &mut self,
+        dest_folder_path: &str,
+        rfc_message_id: &str,
+        tags_raw: &str,
+    ) -> Result<(), String> {
+        let now_ts = chrono::Utc::now().timestamp().max(1);
+        self.record_pending_tag_transfer_at(dest_folder_path, rfc_message_id, tags_raw, now_ts)
+    }
+
+    pub(crate) fn record_pending_tag_transfer_at(
+        &mut self,
+        dest_folder_path: &str,
+        rfc_message_id: &str,
+        tags_raw: &str,
+        now_ts: i64,
+    ) -> Result<(), String> {
+        let now_ts = now_ts.max(1);
+        self.cleanup_expired_pending_tag_transfers_at(now_ts)?;
+
+        let dest = dest_folder_path.trim();
+        let Some(norm_mid) = normalize_pending_rfc_id(rfc_message_id) else {
+            return Ok(());
+        };
+        let cleaned_tags = merge_tags_csv("", tags_raw);
+        if dest.is_empty() || cleaned_tags.is_empty() {
+            return Ok(());
+        }
+        self.mail_conn
+            .execute(
+                "
+                INSERT INTO pending_tag_transfers (dest_folder_path, rfc_message_id, tags, created_at)
+                VALUES (?1, ?2, ?3, ?4)
+                ",
+                params![dest, norm_mid, cleaned_tags, now_ts],
+            )
+            .map_err(|e| format!("暂存移动邮件标签失败: {e}"))?;
+        Ok(())
+    }
+
+    pub(crate) fn record_pending_tag_transfer_from_message(
+        &mut self,
+        local_msg_id: u32,
+        dest_folder_path: &str,
+    ) -> Result<(), String> {
+        let row: Option<(String, String)> = self
+            .mail_conn
+            .query_row(
+                "SELECT message_id, tags FROM messages WHERE id = ?1",
+                params![local_msg_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| format!("读取待迁移邮件标签失败: {e}"))?;
+        let Some((rfc_mid, tags)) = row else {
+            return Ok(());
+        };
+        if rfc_mid.trim().is_empty() || tags.trim().is_empty() {
+            return Ok(());
+        }
+        self.record_pending_tag_transfer(dest_folder_path, &rfc_mid, &tags)
+    }
+
+    pub(crate) fn cleanup_expired_pending_tag_transfers_at(
+        &mut self,
+        now_ts: i64,
+    ) -> Result<usize, String> {
+        let expired_before = now_ts.max(1) - PENDING_TAG_TRANSFER_TTL_SECS;
+        self.mail_conn
+            .execute(
+                "DELETE FROM pending_tag_transfers WHERE created_at <= ?1",
+                params![expired_before],
+            )
+            .map_err(|e| format!("清理过期标签迁移暂存失败: {e}"))
+    }
+
     pub(crate) fn rename_message_tag(
         &mut self,
         old_name: &str,
@@ -5426,13 +5544,49 @@ fn commit_folder_headers_step(
 
     let mut deleted_msg_ids: Vec<u32> = Vec::new();
     let mut old_attachment_paths: Vec<String> = Vec::new();
-    let previous_validity: u32 = tx
+    let (previous_validity, folder_path): (u32, String) = tx
         .query_row(
-            "SELECT uid_validity FROM folders WHERE id = ?1",
+            "SELECT uid_validity, path FROM folders WHERE id = ?1",
             params![local_folder_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .map_err(|e| SqliteOpError::from_sqlite("读取文件夹 UIDVALIDITY 失败", e))?;
+
+    let expired_before = entered_at - PENDING_TAG_TRANSFER_TTL_SECS;
+    tx.execute(
+        "DELETE FROM pending_tag_transfers WHERE created_at <= ?1",
+        params![expired_before],
+    )
+    .map_err(|e| SqliteOpError::from_sqlite("清理过期标签迁移暂存失败", e))?;
+
+    let mut pending_transfers: HashMap<String, Vec<(i64, String)>> = HashMap::new();
+    {
+        let mut stmt = tx
+            .prepare(
+                "SELECT id, rfc_message_id, tags FROM pending_tag_transfers
+                 WHERE dest_folder_path = ?1 ORDER BY id ASC",
+            )
+            .map_err(|e| SqliteOpError::from_sqlite("读取待恢复标签暂存失败", e))?;
+        let rows = stmt
+            .query_map(params![folder_path], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|e| SqliteOpError::from_sqlite("遍历待恢复标签暂存失败", e))?;
+        for row in rows {
+            let (transfer_id, rfc_id, tags) =
+                row.map_err(|e| SqliteOpError::from_sqlite("解析待恢复标签暂存失败", e))?;
+            if let Some(norm_mid) = normalize_pending_rfc_id(&rfc_id) {
+                pending_transfers
+                    .entry(norm_mid)
+                    .or_default()
+                    .push((transfer_id, tags));
+            }
+        }
+    }
 
     if previous_validity != 0 && previous_validity != uid_validity {
         let mut stmt = tx
@@ -5608,6 +5762,39 @@ fn commit_folder_headers_step(
                     })?;
             sync_message_rfc_refs(&tx, msg_row_id, &stored_mid, &stored_irt, &stored_refs)
                 .map_err(SqliteOpError::msg)?;
+            if !pending_transfers.is_empty() {
+                if let Some(norm_mid) = normalize_pending_rfc_id(&stored_mid) {
+                    if let Some(entries) = pending_transfers.remove(&norm_mid) {
+                        let existing_tags: String = tx
+                            .query_row(
+                                "SELECT tags FROM messages WHERE id = ?1",
+                                params![msg_row_id],
+                                |row| row.get(0),
+                            )
+                            .map_err(|e| {
+                                SqliteOpError::from_sqlite("读取目标邮件现有标签失败", e)
+                            })?;
+                        let mut merged_tags = existing_tags.clone();
+                        for (transfer_id, pending_tags) in entries {
+                            merged_tags = merge_tags_csv(&merged_tags, &pending_tags);
+                            tx.execute(
+                                "DELETE FROM pending_tag_transfers WHERE id = ?1",
+                                params![transfer_id],
+                            )
+                            .map_err(|e| {
+                                SqliteOpError::from_sqlite("清理已恢复标签迁移暂存失败", e)
+                            })?;
+                        }
+                        if merged_tags != existing_tags {
+                            tx.execute(
+                                "UPDATE messages SET tags = ?1 WHERE id = ?2",
+                                params![merged_tags, msg_row_id],
+                            )
+                            .map_err(|e| SqliteOpError::from_sqlite("恢复目标邮件标签失败", e))?;
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -5910,9 +6097,59 @@ fn store_body_step2(
     Ok(old_paths)
 }
 
+impl super::CacheStore {
+    pub fn record_pending_tag_transfer(
+        &mut self,
+        account_id: u32,
+        dest_folder_path: &str,
+        rfc_message_id: &str,
+        tags_raw: &str,
+    ) -> Result<(), String> {
+        let mut db = self.open_or_get_account_for_write(account_id)?;
+        db.record_pending_tag_transfer(dest_folder_path, rfc_message_id, tags_raw)
+    }
+
+    pub fn preserve_message_tags_for_move(
+        &mut self,
+        message_id: u32,
+        dest_folder_path: &str,
+    ) -> Result<(), String> {
+        let Some((account_id, local_msg_id)) = self.resolve_scoped_account(message_id)? else {
+            return Ok(());
+        };
+        if self.open_existing_account_for_read(account_id)?.is_none() {
+            return Ok(());
+        }
+        let mut db = self.open_or_get_account_for_write(account_id)?;
+        db.record_pending_tag_transfer_from_message(local_msg_id, dest_folder_path)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::infer_folder_role;
+    use super::super::id_codec::decode_scoped_id;
+    use super::{infer_folder_role, AccountDb, PENDING_TAG_TRANSFER_TTL_SECS};
+    use crate::cache::{CachedHeaderInput, RemoteFolder};
+    use rusqlite::params;
+
+    fn mk_header(uid: u32, message_id: &str, subject: &str) -> CachedHeaderInput {
+        CachedHeaderInput {
+            uid,
+            message_id: message_id.to_string(),
+            in_reply_to: String::new(),
+            references_header: String::new(),
+            sender: "Alice <alice@example.com>".to_string(),
+            recipients: "bob@example.com".to_string(),
+            cc: String::new(),
+            subject: subject.to_string(),
+            preview: "preview".to_string(),
+            date_ts: 1_700_000_000 + i64::from(uid),
+            date_display: "10:00".to_string(),
+            unread: false,
+            flagged: false,
+            has_attachment: false,
+        }
+    }
 
     #[test]
     fn infer_folder_role_detects_archive_variants() {
@@ -5937,5 +6174,183 @@ mod tests {
             Some("archive")
         );
         assert_eq!(infer_folder_role("工作", "Work", false), None);
+    }
+
+    #[test]
+    fn pending_tag_transfers_restore_and_consume_on_target_sync() {
+        let mut db = AccountDb::open_in_memory(1, 1).unwrap();
+        let folders = db
+            .sync_folders_with_flags(&[
+                (
+                    RemoteFolder {
+                        name: "收件箱".to_string(),
+                        path: "INBOX".to_string(),
+                        unread_count: 0,
+                        total_count: 0,
+                    },
+                    true,
+                ),
+                (
+                    RemoteFolder {
+                        name: "归档".to_string(),
+                        path: "Archive".to_string(),
+                        unread_count: 0,
+                        total_count: 0,
+                    },
+                    false,
+                ),
+            ])
+            .unwrap();
+        let (_, inbox_local_id) = decode_scoped_id(folders[0].id).unwrap();
+        let (_, archive_local_id) = decode_scoped_id(folders[1].id).unwrap();
+
+        let src_header = mk_header(10, "<Move-Tag-1@Example.COM>", "重要邮件");
+        db.commit_folder_headers_with_remote_at(
+            inbox_local_id,
+            1,
+            &[(src_header, String::new())],
+            None,
+            1_700_000_100,
+        )
+        .unwrap();
+        let src_local_id: u32 = db
+            .mail_conn
+            .query_row(
+                "SELECT id FROM messages WHERE folder_id = ?1 AND uid = 10",
+                params![inbox_local_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        db.set_message_tags(src_local_id, &["重要".to_string(), "待办".to_string()])
+            .unwrap();
+
+        // 模拟移动成功清理旧行前暂存标签并删除源行。
+        db.record_pending_tag_transfer_from_message(src_local_id, "Archive")
+            .unwrap();
+        db.remove_message(src_local_id).unwrap();
+
+        let pending_count: i64 = db
+            .mail_conn
+            .query_row("SELECT COUNT(*) FROM pending_tag_transfers", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(pending_count, 1);
+
+        // 同步目标文件夹（不同 UID，大小写不同的 Message-ID）。
+        let dst_header = mk_header(99, "<move-tag-1@example.com>", "重要邮件");
+        db.commit_folder_headers_with_remote_at(
+            archive_local_id,
+            2,
+            &[(dst_header, "remote-99".to_string())],
+            None,
+            1_700_000_200,
+        )
+        .unwrap();
+
+        let restored_tags: String = db
+            .mail_conn
+            .query_row(
+                "SELECT tags FROM messages WHERE folder_id = ?1 AND uid = 99",
+                params![archive_local_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(restored_tags, "重要,待办");
+
+        // 消费后暂存行必须被删除。
+        let pending_after: i64 = db
+            .mail_conn
+            .query_row("SELECT COUNT(*) FROM pending_tag_transfers", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(pending_after, 0);
+    }
+
+    #[test]
+    fn pending_tag_transfers_merges_existing_tags_and_prunes_expired() {
+        let mut db = AccountDb::open_in_memory(1, 1).unwrap();
+        let folders = db
+            .sync_folders_with_flags(&[(
+                RemoteFolder {
+                    name: "归档".to_string(),
+                    path: "Archive".to_string(),
+                    unread_count: 0,
+                    total_count: 0,
+                },
+                false,
+            )])
+            .unwrap();
+        let (_, archive_local_id) = decode_scoped_id(folders[0].id).unwrap();
+
+        // 目标文件夹已有该邮件并带有一个已有标签。
+        let existing_header = mk_header(50, "<merge@example.com>", "合并标签测试");
+        db.commit_folder_headers_with_remote_at(
+            archive_local_id,
+            1,
+            &[(existing_header.clone(), String::new())],
+            None,
+            1_700_000_100,
+        )
+        .unwrap();
+        let existing_local_id: u32 = db
+            .mail_conn
+            .query_row(
+                "SELECT id FROM messages WHERE folder_id = ?1 AND uid = 50",
+                params![archive_local_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        db.set_message_tags(existing_local_id, &["已有标签".to_string()])
+            .unwrap();
+
+        // 一条过期暂存 + 一条有效暂存（包含重复标签）。
+        db.record_pending_tag_transfer_at("Archive", "<expired@example.com>", "旧标签", 1_000)
+            .unwrap();
+        let now_ts = 1_000 + PENDING_TAG_TRANSFER_TTL_SECS + 100;
+        db.record_pending_tag_transfer_at(
+            "Archive",
+            "<MERGE@example.com>",
+            "已有标签,迁移标签",
+            now_ts,
+        )
+        .unwrap();
+
+        let remaining_before_sync: i64 = db
+            .mail_conn
+            .query_row("SELECT COUNT(*) FROM pending_tag_transfers", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(remaining_before_sync, 1);
+
+        // 同步目标文件夹应保留已有标签并合并迁移标签。
+        db.commit_folder_headers_with_remote_at(
+            archive_local_id,
+            1,
+            &[(existing_header, String::new())],
+            None,
+            now_ts + 5,
+        )
+        .unwrap();
+
+        let merged_tags: String = db
+            .mail_conn
+            .query_row(
+                "SELECT tags FROM messages WHERE id = ?1",
+                params![existing_local_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(merged_tags, "已有标签,迁移标签");
+
+        // 单独验证清理过期接口。
+        db.record_pending_tag_transfer_at("Archive", "<stale@example.com>", "待清理", 500)
+            .unwrap();
+        let pruned = db
+            .cleanup_expired_pending_tag_transfers_at(500 + PENDING_TAG_TRANSFER_TTL_SECS)
+            .unwrap();
+        assert_eq!(pruned, 1);
     }
 }

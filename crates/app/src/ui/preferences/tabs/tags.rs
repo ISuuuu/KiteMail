@@ -7,7 +7,7 @@ use gpui_kit::component::{h_flex, v_flex, Disableable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, px, AnyElement, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
+    ParentElement, ScrollAnchor, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use kitemail_mail_core::cache::{CacheStore, TagItem};
 use kitemail_mail_core::{config, MailRequest};
@@ -16,7 +16,8 @@ use crate::app::HylkiApp;
 use crate::theme::HylkiPalette;
 use crate::ui::avatar::{self, ACCOUNT_ACCENT_COLORS};
 use crate::ui::preferences::widgets::{
-    combo_button, empty_row, feedback_banner, setting_group, CARD_MAX_WIDTH,
+    arm_search_scroll_anchor, combo_button, empty_row, feedback_banner, is_hit,
+    search_scroll_anchor_consumed, setting_group, CARD_MAX_WIDTH,
 };
 use crate::ui::preferences::SettingsWindow;
 
@@ -134,17 +135,7 @@ pub(crate) fn tags_visual_changed(prev: &[TagItem], next: &[TagItem]) -> bool {
 
 fn sync_app_tags(app_entity: &Entity<HylkiApp>, tags: Vec<TagItem>, cx: &mut gpui_kit::AsyncApp) {
     app_entity.update(cx, |app, cx| {
-        let changed = tags_visual_changed(&app.available_tags, &tags);
-        app.available_tags = tags;
-        if changed {
-            app.reload_current_page(cx);
-            if let (Some(detail), Some(w)) = (app.selected_message.as_ref(), app.worker.as_ref()) {
-                w.send(MailRequest::LoadMessageBody {
-                    account_id: detail.account_id,
-                    message_id: detail.id,
-                });
-            }
-        }
+        app.apply_tags_list(tags, true, cx);
         if let Some(ref w) = app.worker {
             w.send(MailRequest::ListTags);
         }
@@ -333,6 +324,11 @@ pub(crate) fn render_tags(
                                                             tab.load_error = None;
                                                             if tab.editing_tag_id == Some(tag_id) {
                                                                 tab.editing_tag_id = None;
+                                                                tab.shortcut = None;
+                                                                tab.color = ACCOUNT_ACCENT_COLORS
+                                                                    [0]
+                                                                .0
+                                                                .to_string();
                                                             }
                                                             tab.feedback =
                                                                 Some((true, "已删除标签".into()));
@@ -369,11 +365,14 @@ pub(crate) fn render_tags(
                 .bg(col)
                 .border_2()
                 .border_color(if selected { p.text } else { p.surface_raised })
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.ensure_tags_state(window, cx).color = hex.to_string();
-                    cx.notify();
-                }))
+                .when(demo_mode, |el| el.opacity(0.45))
+                .when(!demo_mode, |el| {
+                    el.cursor_pointer()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.ensure_tags_state(window, cx).color = hex.to_string();
+                            cx.notify();
+                        }))
+                })
                 .into_any_element(),
         );
     }
@@ -449,6 +448,8 @@ pub(crate) fn render_tags(
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             let tab = this.ensure_tags_state(window, cx);
                                             tab.editing_tag_id = None;
+                                            tab.shortcut = None;
+                                            tab.color = ACCOUNT_ACCENT_COLORS[0].0.to_string();
                                             let input = tab.name_input.clone();
                                             input.update(cx, |s, cx| s.set_value("", window, cx));
                                             cx.notify();
@@ -527,6 +528,9 @@ pub(crate) fn render_tags(
                                                             tab.load_error = None;
                                                             tab.editing_tag_id = None;
                                                             tab.shortcut = None;
+                                                            tab.color = ACCOUNT_ACCENT_COLORS[0]
+                                                                .0
+                                                                .to_string();
                                                             tab.feedback = Some((
                                                                 true,
                                                                 "已保存到 SQLite tags 表".into(),
@@ -563,18 +567,39 @@ pub(crate) fn render_tags(
             .into_any_element(),
     );
 
+    let feedback_el = feedback_banner(tab.feedback.as_ref(), p);
+    let highlighted = is_hit(win, "pref-tags-manage");
+    let scroll_anchor = if highlighted && !search_scroll_anchor_consumed() {
+        let anchor = ScrollAnchor::for_handle(win.content_scroll.clone());
+        arm_search_scroll_anchor(None);
+        anchor.scroll_to(window, cx);
+        Some(anchor)
+    } else {
+        None
+    };
+
     v_flex()
         .w_full()
         .gap_5()
-        .when_some(feedback_banner(tab.feedback.as_ref(), p), |el, b| {
-            el.child(b)
-        })
-        .child(setting_group(
-            "自定义标签（SQLite tags 表）",
-            Some("支持调色板颜色圆点与 1..9 数字快捷键绑定"),
-            CARD_MAX_WIDTH,
-            rows,
-            p,
-        ))
+        .when_some(feedback_el, |el, b| el.child(b))
+        .child(
+            v_flex()
+                .id("pref-tags-manage")
+                .w_full()
+                .max_w(px(CARD_MAX_WIDTH))
+                .when(highlighted, |el| {
+                    el.rounded(px(12.0))
+                        .bg(p.accent.opacity(0.14))
+                        .p_2()
+                        .when_some(scroll_anchor, |el, anchor| el.anchor_scroll(Some(anchor)))
+                })
+                .child(setting_group(
+                    "自定义标签（SQLite tags 表）",
+                    Some("支持调色板颜色圆点与 1..9 数字快捷键绑定"),
+                    CARD_MAX_WIDTH,
+                    rows,
+                    p,
+                )),
+        )
         .into_any_element()
 }

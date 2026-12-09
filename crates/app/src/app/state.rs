@@ -755,6 +755,16 @@ actions!(
         SingleKeyBackToList,
         SingleKeyNextCard,
         SingleKeyPrevCard,
+        // S-05：数字键 1..9 切换自定义标签（受 single_key_shortcuts && !demo_mode 控制）。
+        ToggleTagShortcut1,
+        ToggleTagShortcut2,
+        ToggleTagShortcut3,
+        ToggleTagShortcut4,
+        ToggleTagShortcut5,
+        ToggleTagShortcut6,
+        ToggleTagShortcut7,
+        ToggleTagShortcut8,
+        ToggleTagShortcut9,
         // L-6：阅读器位置（Ctrl+Alt+1/2/3）与专注模式（Ctrl+Shift+F）。
         SetReaderPositionRight,
         SetReaderPositionBelow,
