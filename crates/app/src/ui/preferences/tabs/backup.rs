@@ -26,7 +26,7 @@ pub(crate) struct BackupTabState {
 
 impl SettingsWindow {
     pub(crate) fn export_settings_backup(&mut self, cx: &mut Context<Self>) {
-        if self.file_dialog_open {
+        if self.file_dialog_open || self.app.read(cx).demo_mode {
             return;
         }
         self.file_dialog_open = true;
@@ -87,7 +87,7 @@ impl SettingsWindow {
     }
 
     pub(crate) fn pick_settings_backup(&mut self, cx: &mut Context<Self>) {
-        if self.file_dialog_open {
+        if self.file_dialog_open || self.app.read(cx).demo_mode {
             return;
         }
         self.file_dialog_open = true;
@@ -186,6 +186,7 @@ pub(crate) fn render_backup(
 ) -> AnyElement {
     let _ = win.tabs.backup_mut();
     let tab = win.tabs.backup_ref().expect("backup tab state initialized");
+    let demo_mode = app_entity.read(cx).demo_mode;
 
     let app_apply = app_entity.clone();
     let mut stack = v_flex().w_full().max_w(px(CARD_MAX_WIDTH)).gap_5();
@@ -210,7 +211,7 @@ pub(crate) fn render_backup(
     stack = stack
         .child(setting_group(
             "导出配置备份",
-            Some("生成可移植的 TOML 备份文件（仅包含偏好设置与账号服务器参数；不包含密码、OAuth 令牌和本地邮件）"),
+            Some("生成可移植的 TOML 备份文件（仅包含偏好设置与账号服务器参数；不会包含邮箱密码、OAuth 令牌、本地邮件、自定义标签、本地联系人、翻译接口密钥及应用锁密码）"),
             CARD_MAX_WIDTH,
             vec![setting_row(
                 "pref-backup-export",
@@ -219,13 +220,14 @@ pub(crate) fn render_backup(
                 Button::new("btn-backup-export")
                     .primary()
                     .compact()
+                    .disabled(demo_mode || tab.importing_backup)
                     .icon(IconName::Download)
                     .label("导出备份...")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.export_settings_backup(cx);
                     }))
                     .into_any_element(),
-                false,
+                demo_mode,
                 is_hit(win, "pref-backup-export"),
                 p,
             )],
@@ -242,13 +244,14 @@ pub(crate) fn render_backup(
                 Button::new("btn-backup-pick")
                     .outline()
                     .compact()
+                    .disabled(demo_mode || tab.importing_backup)
                     .icon(IconName::Upload)
                     .label("选择备份文件...")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.pick_settings_backup(cx);
                     }))
                     .into_any_element(),
-                false,
+                demo_mode,
                 is_hit(win, "pref-backup-import"),
                 p,
             )],
@@ -296,7 +299,7 @@ pub(crate) fn render_backup(
                         Button::new("bk-confirm")
                             .primary()
                             .compact()
-                            .disabled(tab.importing_backup)
+                            .disabled(demo_mode || tab.importing_backup)
                             .label(if tab.importing_backup {
                                 "正在导入..."
                             } else {
