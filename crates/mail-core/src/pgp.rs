@@ -937,6 +937,28 @@ pub fn is_valid_recipient_email(email: &str) -> bool {
     tld.len() >= 2 && !tld.bytes().all(|b| b.is_ascii_digit())
 }
 
+const OPENPGP_KEYSERVER_URL: &str = "hkps://keys.openpgp.org";
+
+fn build_locate_key_args<'a>(
+    trimmed_email: &'a str,
+    method: &'a str,
+    keyserver_enabled: bool,
+) -> Vec<&'a str> {
+    let mut args = vec!["--batch", "--no-tty"];
+    if keyserver_enabled {
+        args.push("--keyserver");
+        args.push(OPENPGP_KEYSERVER_URL);
+    }
+    args.extend([
+        "--auto-key-locate",
+        method,
+        "--locate-keys",
+        "--",
+        trimmed_email,
+    ]);
+    args
+}
+
 /// 按开关尝试为收件人查找公钥。开关关闭或邮箱格式非法时绝不发起外部请求；
 /// 查找失败一律静默（返回 false），不阻塞发信流程。
 pub fn lookup_recipient_key(
@@ -960,19 +982,8 @@ pub fn lookup_recipient_key(
         sources.push("keyserver");
     }
     let method = sources.join(",");
-    match run_gpg(
-        &engine.binary,
-        &[
-            "--batch",
-            "--no-tty",
-            "--auto-key-locate",
-            &method,
-            "--locate-keys",
-            "--",
-            trimmed,
-        ],
-        None,
-    ) {
+    let args = build_locate_key_args(trimmed, &method, keyserver_enabled);
+    match run_gpg(&engine.binary, &args, None) {
         Ok(out) => out.status.success(),
         Err(_) => false,
     }
@@ -1236,10 +1247,43 @@ pub fn detect_inbound_payload(body_text: &str, raw_mime: Option<&[u8]>) -> Optio
     extract_pure_inline_armor(body_text).map(PgpPayload::Inline)
 }
 
+/// 判断一封邮件是否可能是 OpenPGP 保护邮件（PGP/MIME `multipart/encrypted` /
+/// `multipart/signed` 或含内联 `-----BEGIN PGP MESSAGE-----`），供后台索引阶段跳过
+/// `body_loaded = 1` 明文缓存，留待阅读时走完整解密/验签链路。
+pub fn is_pgp_protected_candidate(body_text: &str, raw_mime: Option<&[u8]>) -> bool {
+    if body_text.contains(ARMOR_BEGIN) {
+        return true;
+    }
+    if detect_inbound_payload(body_text, raw_mime).is_some() {
+        return true;
+    }
+    if let Some(raw) = raw_mime {
+        if let Some(parsed) = mail_parser::MessageParser::default().parse(raw) {
+            if let Some(root) = parsed.part(0) {
+                let is_pgp_enc = root.is_content_type("multipart", "encrypted")
+                    && root
+                        .content_type()
+                        .and_then(|ct| ct.attribute("protocol"))
+                        .is_none_or(|p| p.trim().eq_ignore_ascii_case("application/pgp-encrypted"));
+                let is_pgp_sig = root.is_content_type("multipart", "signed")
+                    && root
+                        .content_type()
+                        .and_then(|ct| ct.attribute("protocol"))
+                        .is_none_or(|p| p.trim().eq_ignore_ascii_case("application/pgp-signature"));
+                if is_pgp_enc || is_pgp_sig {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 struct InboundOutcome {
     plain_text: Option<String>,
     plain_html: Option<String>,
     clear_html: bool,
+    attachments: Option<Vec<crate::CachedAttachmentInput>>,
     status: PgpInboundStatus,
 }
 
@@ -1249,6 +1293,7 @@ impl InboundOutcome {
             plain_text: None,
             plain_html: None,
             clear_html: false,
+            attachments: None,
             status: PgpInboundStatus {
                 encrypted,
                 signature: PgpSignatureState::Unknown,
@@ -1444,18 +1489,60 @@ fn looks_like_mime_entity(bytes: &[u8]) -> bool {
     })
 }
 
-fn parse_mime_entity_body(bytes: &[u8]) -> Option<(Option<String>, Option<String>, bool)> {
+struct ParsedMimeEntity {
+    text: Option<String>,
+    html: Option<String>,
+    clear_html: bool,
+    attachments: Vec<crate::CachedAttachmentInput>,
+}
+
+fn extract_mime_attachments(
+    parsed: &mail_parser::Message<'_>,
+) -> Vec<crate::CachedAttachmentInput> {
+    let mut attachments = Vec::new();
+    for att in parsed.attachments() {
+        let filename = att
+            .attachment_name()
+            .unwrap_or("attachment.bin")
+            .to_string();
+        let mime_type = att
+            .content_type()
+            .map(|ct| match ct.subtype() {
+                Some(sub) => format!("{}/{}", ct.ctype(), sub),
+                None => ct.ctype().to_string(),
+            })
+            .unwrap_or_else(|| "application/octet-stream".to_string());
+        attachments.push(crate::CachedAttachmentInput::downloaded(
+            filename,
+            mime_type,
+            att.contents().to_vec(),
+        ));
+    }
+    attachments
+}
+
+fn parse_mime_entity_body(bytes: &[u8]) -> Option<ParsedMimeEntity> {
     let parsed = mail_parser::MessageParser::default().parse(bytes)?;
     let html = parsed
         .body_html(0)
         .map(|h| crate::mime::resolve_cid_inline_images(&parsed, h.into_owned()));
-    let text = parsed.body_text(0).map(|t| t.into_owned()).or_else(|| {
-        html.as_deref()
-            .map(crate::imap_client::html_to_readable_text)
-    });
-    if text.is_some() || html.is_some() {
+    let attachments = extract_mime_attachments(&parsed);
+    let text = parsed
+        .body_text(0)
+        .map(|t| t.into_owned())
+        .or_else(|| {
+            html.as_deref()
+                .map(crate::imap_client::html_to_readable_text)
+        })
+        .or_else(|| (!attachments.is_empty()).then(|| "(此邮件无可读正文)".to_string()));
+    if text.is_some() || html.is_some() || !attachments.is_empty() {
         let clear_html = html.is_none();
-        Some((text, html, clear_html))
+        Some(ParsedMimeEntity {
+            text,
+            html,
+            clear_html,
+            attachments,
+        })
     } else {
         None
     }
@@ -1467,12 +1554,19 @@ fn parse_decrypted_body_content(
     is_mime_part: bool,
     outer_sig: PgpSignatureState,
     from_email: Option<&str>,
-) -> (Option<String>, Option<String>, bool, PgpSignatureState) {
+) -> (
+    Option<String>,
+    Option<String>,
+    bool,
+    Option<Vec<crate::CachedAttachmentInput>>,
+    PgpSignatureState,
+) {
     let mut final_sig = outer_sig;
     let should_parse_mime = is_mime_part || looks_like_mime_entity(raw_decrypted);
     if !should_parse_mime {
         let text = String::from_utf8_lossy(raw_decrypted).into_owned();
-        return (Some(text), None, true, final_sig);
+        let attachments = is_mime_part.then(Vec::new);
+        return (Some(text), None, true, attachments, final_sig);
     }
 
     let mut entity_bytes = raw_decrypted.to_vec();
@@ -1495,12 +1589,18 @@ fn parse_decrypted_body_content(
         entity_bytes = signed_entity;
     }
 
-    if let Some((text, html, clear_html)) = parse_mime_entity_body(&entity_bytes) {
-        return (text, html, clear_html, final_sig);
+    if let Some(parsed) = parse_mime_entity_body(&entity_bytes) {
+        return (
+            parsed.text,
+            parsed.html,
+            parsed.clear_html,
+            Some(parsed.attachments),
+            final_sig,
+        );
     }
 
     let fallback = String::from_utf8_lossy(raw_decrypted).into_owned();
-    (Some(fallback), None, true, final_sig)
+    (Some(fallback), None, true, None, final_sig)
 }
 
 /// 解密 + 验签（阻塞调用，应放在 spawn_blocking 中执行）。
@@ -1514,6 +1614,20 @@ fn process_inbound(
         signature,
     } = payload
     {
+        if !decrypt_enabled {
+            return InboundOutcome {
+                plain_text: None,
+                plain_html: None,
+                clear_html: false,
+                attachments: None,
+                status: PgpInboundStatus {
+                    encrypted: false,
+                    signature: PgpSignatureState::Unknown,
+                    summary: "检测到 OpenPGP 数字签名（收件自动解密/验签已关闭）".to_string(),
+                    ok: false,
+                },
+            };
+        }
         let engine = match detect_engine() {
             Ok(engine) => engine,
             Err(e) => return InboundOutcome::undecryptable(false, e),
@@ -1527,8 +1641,16 @@ fn process_inbound(
             Ok(state) => state,
             Err(e) => return InboundOutcome::undecryptable(false, e),
         };
-        let (plain_text, plain_html, clear_html) =
-            parse_mime_entity_body(signed_entity).unwrap_or((None, None, false));
+        let (plain_text, plain_html, clear_html, attachments) =
+            match parse_mime_entity_body(signed_entity) {
+                Some(parsed) => (
+                    parsed.text,
+                    parsed.html,
+                    parsed.clear_html,
+                    Some(parsed.attachments),
+                ),
+                None => (None, None, false, None),
+            };
         let summary = match sig_state {
             PgpSignatureState::Valid => "签名有效（OpenPGP）".to_string(),
             PgpSignatureState::Untrusted => "签名来自未验证公钥（OpenPGP 信任度未知）".to_string(),
@@ -1541,6 +1663,7 @@ fn process_inbound(
             plain_text,
             plain_html,
             clear_html,
+            attachments,
             status: PgpInboundStatus {
                 encrypted: false,
                 signature: sig_state,
@@ -1563,6 +1686,7 @@ fn process_inbound(
             ),
             plain_html: None,
             clear_html: true,
+            attachments: None,
             status: PgpInboundStatus {
                 encrypted: true,
                 signature: PgpSignatureState::Unknown,
@@ -1606,7 +1730,7 @@ fn process_inbound(
     }
 
     let outer_sig = verify_signer_identity(&engine, &output.stderr, from_email);
-    let (plain_text, plain_html, clear_html, signature) =
+    let (plain_text, plain_html, clear_html, attachments, signature) =
         parse_decrypted_body_content(&engine, &output.stdout, is_mime_part, outer_sig, from_email);
     let summary = match signature {
         PgpSignatureState::Valid => "已解密 · 签名有效".to_string(),
@@ -1620,6 +1744,7 @@ fn process_inbound(
         plain_text,
         plain_html,
         clear_html,
+        attachments,
         status: PgpInboundStatus {
             encrypted: true,
             signature,
@@ -1737,7 +1862,6 @@ pub async fn apply_inbound_with_sender_async(
     .unwrap_or_else(|e| {
         InboundOutcome::undecryptable(is_encrypted, format!("OpenPGP 处理任务异常: {e}"))
     });
-    let replaced_body = outcome.plain_text.is_some() || outcome.plain_html.is_some();
     if let Some(text) = outcome.plain_text {
         body.body_text = text;
     }
@@ -1746,8 +1870,8 @@ pub async fn apply_inbound_with_sender_async(
     } else if outcome.clear_html {
         body.body_html = None;
     }
-    if replaced_body {
-        body.attachments.clear();
+    if let Some(attachments) = outcome.attachments {
+        body.attachments = attachments;
     }
     body.pgp_status = Some(outcome.status);
 }
@@ -3021,17 +3145,22 @@ mod tests {
 
         // 5. parse_mime_entity_body 能从 signed_entity 正确提取纯文本/HTML 并设置 clear_html。
         let signed_html = b"Content-Type: text/html; charset=utf-8\r\n\r\n<p>Verified</p>";
-        let (txt, html, clear_html) = parse_mime_entity_body(signed_html).expect("应解析 HTML");
-        assert_eq!(html.as_deref(), Some("<p>Verified</p>"));
-        assert_eq!(txt.as_deref().map(str::trim), Some("Verified"));
-        assert!(!clear_html);
+        let parsed_html = parse_mime_entity_body(signed_html).expect("应解析 HTML");
+        assert_eq!(parsed_html.html.as_deref(), Some("<p>Verified</p>"));
+        assert_eq!(parsed_html.text.as_deref().map(str::trim), Some("Verified"));
+        assert!(!parsed_html.clear_html);
+        assert!(parsed_html.attachments.is_empty());
 
         let signed_plain = b"Content-Type: text/plain; charset=utf-8\r\n\r\nPlain signed";
-        let (txt2, html2, clear_html2) =
-            parse_mime_entity_body(signed_plain).expect("应解析纯文本");
-        assert_eq!(txt2.as_deref(), Some("Plain signed"));
-        assert!(!html2.as_deref().unwrap_or_default().contains("Spoofed"));
-        assert_eq!(clear_html2, html2.is_none());
+        let parsed_plain = parse_mime_entity_body(signed_plain).expect("应解析纯文本");
+        assert_eq!(parsed_plain.text.as_deref(), Some("Plain signed"));
+        assert!(!parsed_plain
+            .html
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Spoofed"));
+        assert_eq!(parsed_plain.clear_html, parsed_plain.html.is_none());
+        assert!(parsed_plain.attachments.is_empty());
     }
 
     #[test]
@@ -3124,5 +3253,110 @@ mod tests {
             ),
             PgpSignatureState::Untrusted
         );
+    }
+
+    #[test]
+    fn parse_mime_entity_body_extracts_inner_attachments() {
+        let inner_mime = concat!(
+            "Content-Type: multipart/mixed; boundary=\"innermix\"\r\n\r\n",
+            "--innermix\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+            "Secret report inside.\r\n",
+            "--innermix\r\n",
+            "Content-Type: application/pdf; name=\"report.pdf\"\r\n",
+            "Content-Disposition: attachment; filename=\"report.pdf\"\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n",
+            "JVBERi0xLjQK\r\n",
+            "--innermix--\r\n"
+        );
+        let parsed = parse_mime_entity_body(inner_mime.as_bytes()).expect("应成功解析内层 MIME");
+        assert_eq!(parsed.text.as_deref(), Some("Secret report inside."));
+        assert_eq!(parsed.attachments.len(), 1);
+        assert_eq!(parsed.attachments[0].filename, "report.pdf");
+        assert_eq!(parsed.attachments[0].mime_type, "application/pdf");
+        assert_eq!(
+            parsed.attachments[0].content.as_deref(),
+            Some(b"%PDF-1.4\n".as_slice())
+        );
+    }
+
+    #[test]
+    fn process_inbound_skips_verify_when_decrypt_disabled_on_signed_payload() {
+        let payload = PgpPayload::Signed {
+            signed_entity: b"Content-Type: text/plain\r\n\r\nHello signed".to_vec(),
+            signature: b"-----BEGIN PGP SIGNATURE-----\r\nFAKE\r\n-----END PGP SIGNATURE-----\r\n"
+                .to_vec(),
+        };
+        let outcome = process_inbound(&payload, Some("alice@example.com"), false);
+        assert!(!outcome.status.encrypted);
+        assert!(!outcome.status.ok);
+        assert_eq!(outcome.status.signature, PgpSignatureState::Unknown);
+        assert!(outcome.plain_text.is_none());
+        assert!(outcome.plain_html.is_none());
+        assert!(!outcome.clear_html);
+        assert!(outcome.attachments.is_none());
+    }
+
+    #[test]
+    fn is_pgp_protected_candidate_detects_pgp_mime_and_inline_only() {
+        let pgp_enc = concat!(
+            "From: a@example.com\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=\"b1\"\r\n\r\n",
+            "--b1\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n",
+            "--b1\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\nx\r\n-----END PGP MESSAGE-----\r\n",
+            "--b1--\r\n"
+        );
+        assert!(is_pgp_protected_candidate("", Some(pgp_enc.as_bytes())));
+
+        let pgp_sig = concat!(
+            "From: a@example.com\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/signed; protocol=\"application/pgp-signature\"; boundary=\"b2\"\r\n\r\n",
+            "--b2\r\nContent-Type: text/plain\r\n\r\nhi\r\n",
+            "--b2\r\nContent-Type: application/pgp-signature\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\ny\r\n-----END PGP SIGNATURE-----\r\n",
+            "--b2--\r\n"
+        );
+        assert!(is_pgp_protected_candidate("", Some(pgp_sig.as_bytes())));
+
+        assert!(is_pgp_protected_candidate(
+            "-----BEGIN PGP MESSAGE-----\nabc\n-----END PGP MESSAGE-----",
+            None
+        ));
+
+        let plain_mail = "From: a@example.com\r\nContent-Type: text/plain\r\n\r\nJust plain text";
+        assert!(!is_pgp_protected_candidate(
+            "Just plain text",
+            Some(plain_mail.as_bytes())
+        ));
+
+        let smime_sig = concat!(
+            "From: a@example.com\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/signed; protocol=\"application/pkcs7-signature\"; boundary=\"b3\"\r\n\r\n",
+            "--b3\r\nContent-Type: text/plain\r\n\r\nhi\r\n",
+            "--b3\r\nContent-Type: application/pkcs7-signature\r\n\r\nAAA\r\n",
+            "--b3--\r\n"
+        );
+        assert!(!is_pgp_protected_candidate(
+            "hi",
+            Some(smime_sig.as_bytes())
+        ));
+    }
+
+    #[test]
+    fn locate_key_args_includes_explicit_keyserver_when_enabled() {
+        let with_ks = build_locate_key_args("bob@example.com", "wkd,keyserver", true);
+        let ks_pos = with_ks
+            .iter()
+            .position(|a| *a == "--keyserver")
+            .expect("应传 --keyserver");
+        assert_eq!(
+            with_ks.get(ks_pos + 1).copied(),
+            Some(OPENPGP_KEYSERVER_URL)
+        );
+
+        let wkd_only = build_locate_key_args("bob@example.com", "wkd", false);
+        assert!(!wkd_only.contains(&"--keyserver"));
     }
 }

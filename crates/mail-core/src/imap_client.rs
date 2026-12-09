@@ -810,31 +810,42 @@ pub async fn fetch_index_texts_batch(
     .map_err(|_| "拉取索引正文超时".to_string())??;
     let _ = tokio::time::timeout(IO_TIMEOUT, session.logout()).await;
 
+    let trusted_receivers =
+        crate::verify::trusted_receiver_domains(&crate::verify::account_receiver_domains(account));
     Ok(fetched
         .into_iter()
         .map(|(uid, bytes)| {
-            if bytes.len() <= MAX_BYTES {
-                if let Ok(full) = parse_rfc822_message(
-                    &bytes,
-                    &crate::verify::trusted_receiver_domains(
-                        &crate::verify::account_receiver_domains(account),
-                    ),
-                ) {
-                    let index_text = if !full.body_text.is_empty()
-                        && full.body_text != "(此邮件无可读正文)"
-                    {
-                        full.body_text.clone()
-                    } else if let Some(ref html) = full.body_html {
-                        html_to_readable_text(html)
-                    } else {
-                        String::new()
-                    };
-                    return (uid, index_text, Some(full));
-                }
-            }
-            (uid, String::new(), None)
+            index_batch_entry_from_bytes(uid, &bytes, MAX_BYTES, &trusted_receivers)
         })
         .collect())
+}
+
+fn index_batch_entry_from_bytes(
+    uid: u32,
+    bytes: &[u8],
+    max_bytes: usize,
+    trusted_receivers: &[String],
+) -> (u32, String, Option<FetchedMessageBody>) {
+    if bytes.len() <= max_bytes {
+        if crate::pgp::is_pgp_protected_candidate("", Some(bytes)) {
+            return (uid, String::new(), None);
+        }
+        if let Ok(full) = parse_rfc822_message(bytes, trusted_receivers) {
+            if crate::pgp::is_pgp_protected_candidate(&full.body_text, Some(bytes)) {
+                return (uid, String::new(), None);
+            }
+            let index_text = if !full.body_text.is_empty() && full.body_text != "(此邮件无可读正文)"
+            {
+                full.body_text.clone()
+            } else if let Some(ref html) = full.body_html {
+                html_to_readable_text(html)
+            } else {
+                String::new()
+            };
+            return (uid, index_text, Some(full));
+        }
+    }
+    (uid, String::new(), None)
 }
 
 /// 将单封邮件的 MIME 字节转换为 `(索引文本, 纯文本正文, HTML 正文)`。
@@ -1280,18 +1291,22 @@ fn decode_binary_section(raw: &[u8], mime_type: &str, transfer_encoding: &str) -
 /// （含 Message-ID）与仿冒判定所需的 From / Reply-To。
 const PARTIAL_FETCH_HEADER_FIELDS: &str = "BODY.PEEK[HEADER.FIELDS (FROM MESSAGE-ID LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST AUTHENTICATION-RESULTS DISPOSITION-NOTIFICATION-TO RETURN-PATH ORIGINAL-RECIPIENT REPLY-TO)]";
 
+#[derive(Default)]
+struct ParsedHeaderMetadata {
+    unsubscribe_url: Option<String>,
+    unsubscribe_one_click: bool,
+    auth_results: Option<String>,
+    receipt: Option<ReceiptRequest>,
+    sender_check: Option<crate::verify::SenderCheck>,
+    fallback_from: Option<String>,
+}
+
 fn parse_header_metadata(
     header_bytes: &[u8],
     trusted_receivers: &[String],
-) -> (
-    Option<String>,
-    bool,
-    Option<String>,
-    Option<ReceiptRequest>,
-    Option<crate::verify::SenderCheck>,
-) {
+) -> ParsedHeaderMetadata {
     if header_bytes.is_empty() {
-        return (None, false, None, None, None);
+        return ParsedHeaderMetadata::default();
     }
     let mut msg_bytes = Vec::with_capacity(header_bytes.len() + 4);
     msg_bytes.extend_from_slice(header_bytes);
@@ -1299,7 +1314,7 @@ fn parse_header_metadata(
         msg_bytes.extend_from_slice(b"\r\n\r\n");
     }
     let Some(parsed) = MessageParser::default().parse(&msg_bytes) else {
-        return (None, false, None, None, None);
+        return ParsedHeaderMetadata::default();
     };
     let unsubscribe_url =
         raw_header_value(parsed.header_raw("List-Unsubscribe").unwrap_or_default())
@@ -1324,13 +1339,20 @@ fn parse_header_metadata(
         &crate::verify::headers_from_message(&parsed),
         trusted_receivers,
     ));
-    (
+    let fallback_from = parsed
+        .from()
+        .and_then(|addrs| addrs.first())
+        .and_then(|addr| addr.address())
+        .map(str::to_string)
+        .filter(|s| !s.trim().is_empty());
+    ParsedHeaderMetadata {
         unsubscribe_url,
         unsubscribe_one_click,
         auth_results,
         receipt,
         sender_check,
-    )
+        fallback_from,
+    }
 }
 
 /// Parse complete RFC 822 message bytes into [`FetchedMessageBody`], caching all
@@ -1608,13 +1630,14 @@ pub async fn fetch_message_body(
                         });
                     }
 
-                    let (
+                    let ParsedHeaderMetadata {
                         unsubscribe_url,
                         unsubscribe_one_click,
                         auth_results,
                         receipt,
                         sender_check,
-                    ) = parse_header_metadata(header_bytes, &trusted_receivers);
+                        fallback_from,
+                    } = parse_header_metadata(header_bytes, &trusted_receivers);
                     let _ = tokio::time::timeout(IO_TIMEOUT, session.logout()).await;
                     let mut fetched = FetchedMessageBody {
                         body_text,
@@ -1627,8 +1650,14 @@ pub async fn fetch_message_body(
                         sender_check,
                         pgp_status: None,
                     };
-                    // 按段拉取拿不到完整原文，仅检测正文里的内联 PGP armor。
-                    crate::pgp::apply_inbound_async(&mut fetched, None, pgp_decrypt).await;
+                    // 按段拉取拿不到完整原文，传入信头提取的发件人地址供内联 PGP 校验身份。
+                    crate::pgp::apply_inbound_with_sender_async(
+                        &mut fetched,
+                        None,
+                        fallback_from.as_deref(),
+                        pgp_decrypt,
+                    )
+                    .await;
                     return Ok(fetched);
                 }
             }
@@ -4887,5 +4916,44 @@ mod tests {
             .iter()
             .any(|c| c == "UID STORE 2 +FLAGS.SILENT (\\Deleted)"));
         assert!(log[1].iter().any(|c| c == "UID EXPUNGE 2"));
+    }
+
+    #[test]
+    fn index_batch_skips_pgp_protected_messages_and_extracts_fallback_from() {
+        let plain = b"From: alice@example.com\r\nContent-Type: text/plain\r\n\r\nHello world";
+        let (uid, idx, full) = super::index_batch_entry_from_bytes(10, plain, 262_144, &[]);
+        assert_eq!(uid, 10);
+        assert_eq!(idx, "Hello world");
+        assert!(full.is_some());
+
+        let pgp_mime = concat!(
+            "From: alice@example.com\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=\"bnd\"\r\n\r\n",
+            "--bnd\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n",
+            "--bnd\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\ncipher\r\n-----END PGP MESSAGE-----\r\n",
+            "--bnd--\r\n"
+        );
+        let (uid_pgp, idx_pgp, full_pgp) =
+            super::index_batch_entry_from_bytes(11, pgp_mime.as_bytes(), 262_144, &[]);
+        assert_eq!(uid_pgp, 11);
+        assert!(idx_pgp.is_empty());
+        assert!(full_pgp.is_none());
+
+        let inline_pgp = concat!(
+            "From: alice@example.com\r\n",
+            "Content-Type: text/plain\r\n\r\n",
+            "-----BEGIN PGP MESSAGE-----\r\ncipher\r\n-----END PGP MESSAGE-----\r\n"
+        );
+        let (_, idx_inline, full_inline) =
+            super::index_batch_entry_from_bytes(12, inline_pgp.as_bytes(), 262_144, &[]);
+        assert!(idx_inline.is_empty());
+        assert!(full_inline.is_none());
+
+        let meta = super::parse_header_metadata(
+            b"From: Alice <alice@example.com>\r\nSubject: Hi\r\n",
+            &[],
+        );
+        assert_eq!(meta.fallback_from.as_deref(), Some("alice@example.com"));
     }
 }

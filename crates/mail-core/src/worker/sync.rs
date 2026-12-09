@@ -2511,7 +2511,9 @@ async fn backfill_history_batch_inner(
                 let mut needs_resync = false;
                 for (message_id, result) in &results {
                     match result {
-                        Ok((_text, Some(full))) => {
+                        Ok((_text, Some(full)))
+                            if !crate::pgp::is_pgp_protected_candidate(&full.body_text, None) =>
+                        {
                             if c.store_message_body_with_html(
                                 *message_id,
                                 &full.body_text,
@@ -2528,8 +2530,19 @@ async fn backfill_history_batch_inner(
                                 stored_count += 1;
                             }
                         }
+                        Ok((_text, Some(_full))) => {
+                            // PGP 受保护邮件不写入 body_loaded = 1，留待打开邮件走 LoadMessageBody 完整解密/验签。
+                            if c.store_index_text(*message_id, "").is_ok() {
+                                stored_count += 1;
+                            }
+                        }
                         Ok((text, None)) => {
-                            if c.store_index_text(*message_id, text).is_ok() {
+                            let safe_text = if crate::pgp::is_pgp_protected_candidate(text, None) {
+                                ""
+                            } else {
+                                text.as_str()
+                            };
+                            if c.store_index_text(*message_id, safe_text).is_ok() {
                                 stored_count += 1;
                             }
                         }
