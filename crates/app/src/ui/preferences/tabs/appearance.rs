@@ -2,20 +2,22 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::menu::DropdownMenu;
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::{h_flex, v_flex, Disableable, Icon, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, img, px, AnyElement, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, SharedString, Styled,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled,
 };
-use kitemail_mail_core::config::{ToolbarItem, ToolbarSide, UI_TEXT_SCALE_STEPS};
+use kitemail_mail_core::config::{
+    ReaderToolbarLayout, ToolbarItem, ToolbarSide, UI_TEXT_SCALE_STEPS,
+};
 
 use crate::app::HylkiApp;
-use crate::theme::HylkiPalette;
+use crate::theme::{self, HylkiPalette};
 use crate::ui::preferences::widgets::{
-    bool_switch, combo_button, is_hit, lookup_label, setting_group, setting_row, theme_gallery,
-    CARDS_WIDE_MAX_WIDTH, CARD_MAX_WIDTH,
+    bool_switch, is_hit, lookup_label, setting_group, setting_row, take_search_scroll_anchor,
+    theme_gallery, CARDS_WIDE_MAX_WIDTH, CARD_MAX_WIDTH,
 };
 use crate::ui::preferences::SettingsWindow;
 
@@ -35,12 +37,58 @@ fn write_toolbar_keys(
     prefs.reader_toolbar_right = layout.right.iter().map(|i| i.key().to_string()).collect();
 }
 
-fn idx_at(layout: &kitemail_mail_core::config::ReaderToolbarLayout, item: ToolbarItem) -> usize {
-    match layout.side(item) {
-        Some(ToolbarSide::Left) => layout.left.iter().position(|i| *i == item).unwrap_or(0),
-        Some(ToolbarSide::Right) => layout.right.iter().position(|i| *i == item).unwrap_or(0),
-        None => 0,
+/// 工具栏编辑器单行展示模型（按左组 → 右组 → 未显示池分段展开，反映真实顺序）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ToolbarEditorRow {
+    pub(crate) item: ToolbarItem,
+    pub(crate) side: Option<ToolbarSide>,
+    pub(crate) index_in_zone: usize,
+    pub(crate) zone_len: usize,
+}
+
+/// 按「左组（真实顺序）→ 右组（真实顺序）→ 未显示池」构造工具栏编辑器行序列，
+/// 使 `↑`/`↓` 调整组内顺序后列表顺序立刻同步可见。
+pub(crate) fn toolbar_editor_rows(layout: &ReaderToolbarLayout) -> Vec<ToolbarEditorRow> {
+    let mut rows = Vec::with_capacity(ToolbarItem::ALL.len());
+    for (idx, item) in layout.left.iter().copied().enumerate() {
+        rows.push(ToolbarEditorRow {
+            item,
+            side: Some(ToolbarSide::Left),
+            index_in_zone: idx,
+            zone_len: layout.left.len(),
+        });
     }
+    for (idx, item) in layout.right.iter().copied().enumerate() {
+        rows.push(ToolbarEditorRow {
+            item,
+            side: Some(ToolbarSide::Right),
+            index_in_zone: idx,
+            zone_len: layout.right.len(),
+        });
+    }
+    let hidden = layout.hidden();
+    for (idx, item) in hidden.iter().copied().enumerate() {
+        rows.push(ToolbarEditorRow {
+            item,
+            side: None,
+            index_in_zone: idx,
+            zone_len: hidden.len(),
+        });
+    }
+    rows
+}
+
+fn toolbar_section_header(title: impl Into<SharedString>, p: &HylkiPalette) -> AnyElement {
+    div()
+        .w_full()
+        .px_4()
+        .py_1p5()
+        .bg(p.surface)
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(p.text_muted)
+        .child(title.into())
+        .into_any_element()
 }
 
 /// WP-05：应用图标静态预览图形。优先渲染与窗口、任务栏、托盘同源的
@@ -167,7 +215,7 @@ pub(crate) fn render_appearance(
             p,
         ))
         .child(theme_gallery(
-            &prefs.theme_id,
+            theme::static_theme_id(&prefs.theme_id),
             is_hit(win, "pref-theme-gallery"),
             app_entity.clone(),
             p,
@@ -178,7 +226,7 @@ pub(crate) fn render_appearance(
         // 多图标选择待图标资源就绪后再开放。
         .child(setting_group(
             "应用图标",
-            Some("当前应用的图标预览。窗口、任务栏与托盘使用同一图标；多图标选择将在图标资源就绪后开放"),
+            Some("仅作默认图标外观预览（暂不支持切换其他图标），窗口、任务栏与托盘共用该图标"),
             CARD_MAX_WIDTH,
             vec![
                 h_flex()
@@ -199,7 +247,9 @@ pub(crate) fn render_appearance(
                             .border_1()
                             .border_color(p.border)
                             .when(is_hit(win, "pref-app-icon"), |el| {
-                                el.border_2().border_color(p.accent)
+                                el.anchor_scroll(take_search_scroll_anchor())
+                                    .border_2()
+                                    .border_color(p.accent)
                             })
                             .child(app_icon_preview_graphic(p))
                             .child(
@@ -219,14 +269,14 @@ pub(crate) fn render_appearance(
                                     .text_sm()
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(p.text)
-                                    .child("默认图标（唯一内置）"),
+                                    .child("默认图标（仅预览 · 暂不支持切换）"),
                             )
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(p.text_muted)
                                     .child(
-                                        "当前仅内置一套应用图标，窗口、任务栏与托盘均使用该图标；多图标选择将在图标资源就绪后开放。",
+                                        "当前仅内置一套默认应用图标，暂不支持自定义切换；窗口、任务栏与托盘均使用该图标。",
                                     ),
                             ),
                     )
@@ -271,10 +321,13 @@ pub(crate) fn render_appearance(
         ))
         .child(setting_group(
             "阅读器工具栏",
-            Some("每个按钮可选择左组（固定显示）/ 右组（窄时折叠进 ⋯）/ 不显示，并可用箭头在组内排序（完整渲染接线随后续工具栏工作落地）"),
+            Some("每个按钮可选择左组（固定显示，最多 7 项）/ 右组（窄时折叠进 ⋯）/ 不显示，并可用 ↑/↓ 在组内调整顺序"),
             CARD_MAX_WIDTH,
             {
                 let layout = prefs.reader_toolbar();
+                let left_count = layout.left.len();
+                let left_full = left_count >= ReaderToolbarLayout::LEFT_MAX;
+                let editor_rows = toolbar_editor_rows(&layout);
                 let mut rows: Vec<AnyElement> = Vec::new();
                 rows.push(setting_row(
                     "pref-reader-fold-right",
@@ -294,23 +347,83 @@ pub(crate) fn render_appearance(
                     is_hit(win, "pref-reader-fold-right"),
                     p,
                 ));
-                for (idx, item) in ToolbarItem::ALL.iter().copied().enumerate() {
+                let mut last_section: Option<Option<ToolbarSide>> = None;
+                let mut has_emitted_section = false;
+                for row in editor_rows {
+                    if !has_emitted_section || last_section != Some(row.side) {
+                        has_emitted_section = true;
+                        last_section = Some(row.side);
+                        let header = match row.side {
+                            Some(ToolbarSide::Left) => {
+                                if left_full {
+                                    format!(
+                                        "左组（固定显示 · {}/{}，左组已达上限 7 项）",
+                                        left_count,
+                                        ReaderToolbarLayout::LEFT_MAX
+                                    )
+                                } else {
+                                    format!(
+                                        "左组（固定显示 · {}/{}）",
+                                        left_count,
+                                        ReaderToolbarLayout::LEFT_MAX
+                                    )
+                                }
+                            }
+                            Some(ToolbarSide::Right) => {
+                                format!("右组（窄时折叠进 ⋯ · {} 项）", row.zone_len)
+                            }
+                            None => format!("未显示池（{} 项）", row.zone_len),
+                        };
+                        rows.push(toolbar_section_header(header, p));
+                    }
+                    let item = row.item;
+                    let side = row.side;
+                    let item_key = item.key();
                     let a_zone = app_entity.clone();
                     let a_up = app_entity.clone();
                     let a_down = app_entity.clone();
-                    let side = layout.side(item);
-                    let in_zone_len = match side {
-                        Some(ToolbarSide::Left) => layout.left.len(),
-                        Some(ToolbarSide::Right) => layout.right.len(),
-                        None => 0,
-                    };
+                    let zone_btn = Button::new(SharedString::from(format!("tb-zone-{item_key}")))
+                        .outline()
+                        .compact()
+                        .label(lookup_label(TOOLBAR_ZONE_OPTIONS, &side, "不显示"))
+                        .icon(IconName::ChevronDown)
+                        .dropdown_menu(move |mut menu, _, _| {
+                            for &(label, zone) in TOOLBAR_ZONE_OPTIONS {
+                                let disabled =
+                                    zone == Some(ToolbarSide::Left)
+                                        && left_full
+                                        && side != Some(ToolbarSide::Left);
+                                let item_label = if disabled {
+                                    "左组（已达上限 7 项）"
+                                } else {
+                                    label
+                                };
+                                let a_c = a_zone.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(item_label)
+                                        .checked(zone == side)
+                                        .disabled(disabled)
+                                        .on_click(move |_, _, cx| {
+                                            a_c.update(cx, |app, cx| {
+                                                app.mutate_preferences(cx, |p| {
+                                                    let mut t = p.reader_toolbar();
+                                                    t.place(item, zone, usize::MAX);
+                                                    write_toolbar_keys(p, &t);
+                                                });
+                                            });
+                                        }),
+                                );
+                            }
+                            menu
+                        })
+                        .into_any_element();
                     let controls = h_flex()
                         .gap_1()
                         .child(
-                            Button::new(("tb-up", idx))
+                            Button::new(SharedString::from(format!("tb-up-{item_key}")))
                                 .ghost()
                                 .compact()
-                                .disabled(side.is_none() || idx_at(&layout, item) == 0)
+                                .disabled(side.is_none() || row.index_in_zone == 0)
                                 .icon(IconName::ArrowUp)
                                 .tooltip("上移")
                                 .on_click(move |_, _, cx| {
@@ -324,12 +437,11 @@ pub(crate) fn render_appearance(
                                 }),
                         )
                         .child(
-                            Button::new(("tb-down", idx))
+                            Button::new(SharedString::from(format!("tb-down-{item_key}")))
                                 .ghost()
                                 .compact()
                                 .disabled(
-                                    side.is_none()
-                                        || idx_at(&layout, item) + 1 >= in_zone_len,
+                                    side.is_none() || row.index_in_zone + 1 >= row.zone_len,
                                 )
                                 .icon(IconName::ArrowDown)
                                 .tooltip("下移")
@@ -343,33 +455,18 @@ pub(crate) fn render_appearance(
                                     });
                                 }),
                         )
-                        .child(combo_button(
-                            ("tb-zone", idx),
-                            lookup_label(
-                                TOOLBAR_ZONE_OPTIONS,
-                                &layout.side(item),
-                                "不显示",
-                            ),
-                            TOOLBAR_ZONE_OPTIONS,
-                            layout.side(item),
-                            false,
-                            move |zone: Option<ToolbarSide>, _, cx| {
-                                a_zone.update(cx, |app, cx| {
-                                    app.mutate_preferences(cx, |p| {
-                                        let mut t = p.reader_toolbar();
-                                        t.place(item, zone, usize::MAX);
-                                        write_toolbar_keys(p, &t);
-                                    });
-                                });
-                            },
-                        ));
+                        .child(zone_btn);
+                    let row_id = format!("pref-toolbar-{item_key}");
+                    let highlighted = is_hit(win, &row_id);
+                    let desc = (left_full && side != Some(ToolbarSide::Left))
+                        .then_some("左组已达上限 7 项，移入左组需先腾出空位");
                     rows.push(setting_row(
-                        SharedString::from(format!("pref-toolbar-{}", item.key())),
+                        SharedString::from(row_id),
                         item.label(),
-                        None,
+                        desc,
                         controls.into_any_element(),
                         false,
-                        false,
+                        highlighted,
                         p,
                     ));
                 }
@@ -387,7 +484,7 @@ pub(crate) fn render_appearance(
                                 .on_click(move |_, _, cx| {
                                     a_restore.update(cx, |app, cx| {
                                         app.mutate_preferences(cx, |p| {
-                                            let t = kitemail_mail_core::config::ReaderToolbarLayout::default();
+                                            let t = ReaderToolbarLayout::default();
                                             write_toolbar_keys(p, &t);
                                         });
                                     });
@@ -400,4 +497,48 @@ pub(crate) fn render_appearance(
             p,
         ))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toolbar_editor_rows_segments_left_right_hidden_in_real_order() {
+        let mut layout = ReaderToolbarLayout::default();
+        layout.move_within(ToolbarItem::Archive, -1);
+        layout.place(ToolbarItem::Print, None, 0);
+
+        let rows = toolbar_editor_rows(&layout);
+        assert_eq!(rows.len(), ToolbarItem::ALL.len());
+
+        let left_items: Vec<_> = rows
+            .iter()
+            .filter(|r| r.side == Some(ToolbarSide::Left))
+            .map(|r| r.item)
+            .collect();
+        let right_items: Vec<_> = rows
+            .iter()
+            .filter(|r| r.side == Some(ToolbarSide::Right))
+            .map(|r| r.item)
+            .collect();
+        let hidden_items: Vec<_> = rows
+            .iter()
+            .filter(|r| r.side.is_none())
+            .map(|r| r.item)
+            .collect();
+
+        assert_eq!(left_items, layout.left);
+        assert_eq!(right_items, layout.right);
+        assert_eq!(hidden_items, vec![ToolbarItem::Print]);
+
+        // 分段顺序：先全部左组，再全部右组，最后未显示池。
+        let first_right = rows
+            .iter()
+            .position(|r| r.side == Some(ToolbarSide::Right))
+            .unwrap();
+        let first_hidden = rows.iter().position(|r| r.side.is_none()).unwrap();
+        assert_eq!(first_right, layout.left.len());
+        assert_eq!(first_hidden, layout.left.len() + layout.right.len());
+    }
 }

@@ -41,8 +41,8 @@ pub(crate) fn arm_search_scroll_anchor(anchor: Option<ScrollAnchor>) {
     SEARCH_SCROLL_ANCHOR.with(|c| *c.borrow_mut() = anchor);
 }
 
-/// `setting_row` 高亮时领取锚点挂到自身，供渲染帧记录行位置。
-fn take_search_scroll_anchor() -> Option<ScrollAnchor> {
+/// `setting_row` 与外观卡片高亮时领取锚点挂到自身，供渲染帧记录行位置。
+pub(crate) fn take_search_scroll_anchor() -> Option<ScrollAnchor> {
     SEARCH_SCROLL_ANCHOR.with(|c| c.borrow_mut().take())
 }
 
@@ -390,12 +390,13 @@ pub(crate) fn theme_gallery(
     p: &HylkiPalette,
     _cx: &mut Context<SettingsWindow>,
 ) -> AnyElement {
+    let normalized_theme_id = theme::static_theme_id(active_theme_id);
     let mut rows = v_flex().gap_2p5().w_full();
     for chunk in THEME_LIST.chunks(3) {
         let mut row = h_flex().gap_2p5().w_full();
         for (id, label) in chunk {
             let theme_id = *id;
-            let selected = active_theme_id == theme_id;
+            let selected = normalized_theme_id == theme_id;
             let light_pal = theme::palette_for(theme_id, false);
             let dark_pal = theme::palette_for(theme_id, true);
             let app_for_click = app_entity.clone();
@@ -466,7 +467,10 @@ pub(crate) fn theme_gallery(
         .max_w(px(CARDS_WIDE_MAX_WIDTH))
         .gap_1p5()
         .when(highlighted, |el| {
-            el.rounded(px(12.0)).bg(p.accent.opacity(0.14)).p_2()
+            el.anchor_scroll(take_search_scroll_anchor())
+                .rounded(px(12.0))
+                .bg(p.accent.opacity(0.14))
+                .p_2()
         })
         .child(
             div()

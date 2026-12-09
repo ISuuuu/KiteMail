@@ -49,7 +49,7 @@ pub(crate) fn plan(layout: &ReaderToolbarLayout, folded: bool) -> ReaderToolbarP
 }
 
 /// 平铺当前布局所需的阅读器窗格最小宽度。`extra` 是配置之外的固定工具按钮
-/// （复制正文、新窗口等）数量；跳过当前上下文下实际不渲染的项（如 `Snooze`、
+/// （复制正文、新窗口等）数量；跳过当前上下文下实际不渲染的项（如
 /// 缺标签时的 `Tags`、无文件夹或演示模式下的 `MoveTo`）。
 pub(crate) fn fold_threshold(
     layout: &ReaderToolbarLayout,
@@ -106,13 +106,12 @@ pub(crate) struct ToolbarItemSpec {
     pub label: &'static str,
     pub enabled: bool,
     pub selected: bool,
-    /// 「移动到」「标签」走子菜单，其余直接触发动作。
+    /// 「移动到」「标签」「稍后处理」走子菜单，其余直接触发动作。
     pub menu: bool,
 }
 
 /// 按 `ToolbarItem` 解析动作、可用条件与当前邮件对象；`None` 表示当前渲染不出来
-/// （GPUI 尚无「稍后处理」、没有标签或没有可移动的目标文件夹），该项在工具栏与
-/// 溢出菜单都不出现。
+/// （例如没有标签或没有可移动的目标文件夹），该项在工具栏与溢出菜单都不出现。
 pub(crate) fn item_spec(item: ToolbarItem, ctx: &ToolbarContext) -> Option<ToolbarItemSpec> {
     use ToolbarItem as T;
     let spec = |icon, label, enabled, menu, selected| ToolbarItemSpec {
@@ -149,8 +148,7 @@ pub(crate) fn item_spec(item: ToolbarItem, ctx: &ToolbarContext) -> Option<Toolb
             false,
             false,
         ),
-        // GPUI 尚未实现稍后处理：配置里保留该项，但没有任何宿主能渲染它。
-        T::Snooze => return None,
+        T::Snooze => spec(IconName::AlarmClock, "稍后处理", has_message, true, false),
         T::Delete => spec(
             IconName::Trash,
             "删除",
@@ -458,7 +456,7 @@ mod tests {
         assert_eq!(pane_width(900.0, 240.0, 360.0, true), 660.0);
     }
 
-    /// 折叠阈值跳过实际不渲染的项（如 Snooze、无标签时的 Tags、演示模式下的 MoveTo）。
+    /// 折叠阈值跳过实际不渲染的项（如无标签时的 Tags、演示模式下的 MoveTo）。
     #[test]
     fn fold_threshold_skips_unrendered_items() {
         let layout = default_layout();
@@ -476,7 +474,7 @@ mod tests {
             demo_mode: true,
             ..ToolbarContext::default()
         };
-        // 默认布局里含 Snooze，不渲染时也不应计入阈值宽度。
+        // `sparse_ctx` 下 `Tags` / `MoveTo` 不渲染，计入阈值的项数应少于完整上下文。
         let full_rendered = layout
             .left
             .iter()
@@ -536,20 +534,29 @@ mod tests {
         );
     }
 
-    /// 不支持的项（Snooze）解析为空，宿主也不会为它生成按钮。
+    /// `Snooze` 已接通并走子菜单；缺少标签 / 目标文件夹的项解析为空，宿主不生成按钮。
     #[test]
-    fn unsupported_item_is_not_rendered() {
+    fn snooze_enabled_and_missing_context_items_not_rendered() {
         let ctx = ToolbarContext {
             has_message: true,
             ..ToolbarContext::default()
         };
-        assert!(item_spec(ToolbarItem::Snooze, &ctx).is_none());
+        let snooze = item_spec(ToolbarItem::Snooze, &ctx).expect("稍后处理按钮应可渲染");
+        assert!(snooze.enabled);
+        assert!(snooze.menu);
+        assert_eq!(snooze.icon, IconName::AlarmClock);
+        assert_eq!(
+            overflow_entry_kind(&snooze, true),
+            OverflowEntryKind::Submenu
+        );
         // 没有标签 / 目标文件夹时同样不出现。
         assert!(item_spec(ToolbarItem::Tags, &ctx).is_none());
         assert!(item_spec(ToolbarItem::MoveTo, &ctx).is_none());
         // 没有当前邮件时动作置灰但仍占位（保持配置顺序）。
         let idle = ToolbarContext::default();
-        let spec = item_spec(ToolbarItem::Reply, &idle).expect("回复按钮仍占位");
-        assert!(!spec.enabled);
+        let reply = item_spec(ToolbarItem::Reply, &idle).expect("回复按钮仍占位");
+        assert!(!reply.enabled);
+        let idle_snooze = item_spec(ToolbarItem::Snooze, &idle).expect("无邮件时稍后处理置灰占位");
+        assert!(!idle_snooze.enabled);
     }
 }

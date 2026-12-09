@@ -14,7 +14,7 @@ use crate::ui::preferences::widgets::{
 };
 use crate::ui::preferences::SettingsWindow;
 
-/// 消息列表布局（宽表完整渲染随 WP-08 落地）。
+/// 消息列表布局选项。
 const LIST_LAYOUT_OPTIONS: &[(&str, &str)] = &[("经典双行", "cards"), ("宽表列视图", "wide")];
 
 /// 消息列表摘要行数。
@@ -26,6 +26,19 @@ fn write_column_keys(
     columns: &[ListColumn],
 ) {
     prefs.list_columns = ListColumn::to_keys(columns);
+}
+
+/// 判断该列是否允许从宽表显示列中移除（`Subject` 为弹性主列，始终保留不可移除）。
+pub(crate) fn can_remove_list_column(col: ListColumn) -> bool {
+    col != ListColumn::Subject
+}
+
+/// 从显示列列表移除指定列；若目标为 `ListColumn::Subject` 则保持原列表不变。
+pub(crate) fn remove_list_column(columns: &[ListColumn], target: ListColumn) -> Vec<ListColumn> {
+    if !can_remove_list_column(target) {
+        return columns.to_vec();
+    }
+    columns.iter().copied().filter(|c| *c != target).collect()
 }
 
 pub(crate) fn render_message_list(
@@ -44,13 +57,25 @@ pub(crate) fn render_message_list(
 
     let a_layout = app_entity.clone();
     let a_preview = app_entity.clone();
+    let is_wide = prefs.list_layout == "wide";
+    let preview_disabled = is_wide || prefs.compact_list;
+    let preview_desc = if is_wide {
+        "单行宽表模式下不显示正文摘要（仅经典双行非紧凑卡片有效）"
+    } else if prefs.compact_list {
+        "紧凑列表行开启时不显示正文摘要"
+    } else {
+        "卡片列表显示的正文预览行数"
+    };
+    let compact_desc = if is_wide {
+        "单行宽表模式下行高由列布局固定，仅经典双行卡片布局可切换"
+    } else {
+        "以更紧凑的双行高度展示更多邮件条目（隐藏正文摘要）"
+    };
 
     v_flex()
         .w_full()
         .max_w(px(CARD_MAX_WIDTH))
         .gap_5()
-        // WP-05：布局与摘要行数（对齐 Linux list.rs 页 Layout / Preview lines；
-        // 宽表的完整列渲染随宽表模式工作落地）。
         .child(setting_group(
             "布局与摘要行数",
             None,
@@ -59,32 +84,21 @@ pub(crate) fn render_message_list(
                 setting_row(
                     "pref-list-layout",
                     "布局",
-                    Some("经典双行卡片，或宽表列视图（选宽表时自动切换为紧凑单行密度）"),
+                    Some("经典双行卡片，或单行宽表列视图"),
                     combo_button(
                         "cb-list-layout",
                         lookup_label(
                             LIST_LAYOUT_OPTIONS,
-                            &if prefs.list_layout == "wide" {
-                                "wide"
-                            } else {
-                                "cards"
-                            },
+                            &if is_wide { "wide" } else { "cards" },
                             "经典双行",
                         ),
                         LIST_LAYOUT_OPTIONS,
-                        if prefs.list_layout == "wide" {
-                            "wide"
-                        } else {
-                            "cards"
-                        },
+                        if is_wide { "wide" } else { "cards" },
                         false,
                         move |val: &str, _, cx| {
                             a_layout.update(cx, |app, cx| {
                                 app.mutate_preferences(cx, |p| {
                                     p.list_layout = val.to_string();
-                                    // 行为映射：宽表列视图即紧凑单行密度（现有逻辑），
-                                    // 经典双行恢复卡片密度；宽表列头渲染随宽表工作落地。
-                                    p.compact_list = val == "wide";
                                 });
                             });
                         },
@@ -96,7 +110,7 @@ pub(crate) fn render_message_list(
                 setting_row(
                     "pref-list-preview-lines",
                     "摘要行数",
-                    Some("列表卡片显示的正文预览行数（多行渲染随宽表模式工作落地）"),
+                    Some(preview_desc),
                     combo_button(
                         "cb-list-preview-lines",
                         lookup_label(
@@ -106,14 +120,14 @@ pub(crate) fn render_message_list(
                         ),
                         LIST_PREVIEW_OPTIONS,
                         prefs.list_preview_lines.clamp(1, 3),
-                        false,
+                        preview_disabled,
                         move |val: u32, _, cx| {
                             a_preview.update(cx, |app, cx| {
                                 app.mutate_preferences(cx, |p| p.list_preview_lines = val);
                             });
                         },
                     ),
-                    false,
+                    preview_disabled,
                     is_hit(win, "pref-list-preview-lines"),
                     p,
                 ),
@@ -128,18 +142,18 @@ pub(crate) fn render_message_list(
                 setting_row(
                     "pref-compact-list",
                     "紧凑列表行",
-                    Some("以更紧凑的单/双行高度展示更多邮件条目"),
+                    Some(compact_desc),
                     bool_switch(
                         "sw-compact-list",
                         prefs.compact_list,
-                        false,
+                        is_wide,
                         move |val, _, cx| {
                             a1.update(cx, |app, cx| {
                                 app.mutate_preferences(cx, |p| p.compact_list = val);
                             });
                         },
                     ),
-                    false,
+                    is_wide,
                     is_hit(win, "pref-compact-list"),
                     p,
                 ),
@@ -244,8 +258,7 @@ pub(crate) fn render_message_list(
             ],
             p,
         ))
-        // WP-05：列顺序与显隐编辑器（对齐 Linux `chips.rs::ColumnEditor` 的
-        // 12 列；上下移排序 + 显隐，完整列渲染随宽表模式工作落地）。
+        // WP-05：列顺序与显隐编辑器（对齐 Linux `chips.rs::ColumnEditor` 的 12 列；上下移排序 + 显隐）。
         .child(setting_group(
             "列顺序与显隐",
             Some("单行宽表模式显示的列，从左到右排序；主题列为弹性列恒在显示"),
@@ -264,15 +277,16 @@ pub(crate) fn render_message_list(
                     p,
                 ));
                 let shown = prefs.list_columns_shown();
-                for (idx, col) in shown.iter().enumerate() {
+                for (idx, col) in shown.iter().copied().enumerate() {
                     let col_key = col.key();
+                    let removable = can_remove_list_column(col);
                     let a_up = app_entity.clone();
                     let a_down = app_entity.clone();
                     let a_remove = app_entity.clone();
                     let controls = h_flex()
                         .gap_1()
                         .child(
-                            Button::new(("col-up", idx))
+                            Button::new(SharedString::from(format!("col-up-{col_key}")))
                                 .ghost()
                                 .compact()
                                 .disabled(idx == 0)
@@ -282,7 +296,7 @@ pub(crate) fn render_message_list(
                                     a_up.update(cx, |app, cx| {
                                         app.mutate_preferences(cx, |p| {
                                             let mut cols = p.list_columns_shown();
-                                            if idx > 0 {
+                                            if idx > 0 && idx < cols.len() {
                                                 cols.swap(idx, idx - 1);
                                                 write_column_keys(p, &cols);
                                             }
@@ -291,7 +305,7 @@ pub(crate) fn render_message_list(
                                 }),
                         )
                         .child(
-                            Button::new(("col-down", idx))
+                            Button::new(SharedString::from(format!("col-down-{col_key}")))
                                 .ghost()
                                 .compact()
                                 .disabled(idx + 1 >= shown.len())
@@ -310,28 +324,35 @@ pub(crate) fn render_message_list(
                                 }),
                         )
                         .child(
-                            Button::new(("col-remove", idx))
+                            Button::new(SharedString::from(format!("col-remove-{col_key}")))
                                 .ghost()
                                 .compact()
+                                .disabled(!removable)
                                 .icon(IconName::Trash)
                                 .label("移除")
+                                .tooltip(if removable {
+                                    "从宽表隐藏此列"
+                                } else {
+                                    "主题列恒在显示，不可移除"
+                                })
                                 .on_click(move |_, _, cx| {
                                     a_remove.update(cx, |app, cx| {
                                         app.mutate_preferences(cx, |p| {
-                                            let mut cols = p.list_columns_shown();
-                                            cols.retain(|c| c.key() != col_key);
-                                            write_column_keys(p, &cols);
+                                            let next =
+                                                remove_list_column(&p.list_columns_shown(), col);
+                                            write_column_keys(p, &next);
                                         });
                                     });
                                 }),
                         );
+                    let row_id = format!("pref-list-col-{col_key}");
                     rows.push(setting_row(
-                        SharedString::from(format!("pref-list-col-{}", col.key())),
+                        SharedString::from(row_id.clone()),
                         col.label(),
-                        None,
+                        (!removable).then_some("弹性主列（恒在显示，不可移除）"),
                         controls.into_any_element(),
                         false,
-                        false,
+                        is_hit(win, &row_id),
                         p,
                     ));
                 }
@@ -392,4 +413,25 @@ pub(crate) fn render_message_list(
             p,
         ))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subject_column_cannot_be_removed() {
+        assert!(!can_remove_list_column(ListColumn::Subject));
+        assert!(can_remove_list_column(ListColumn::Due));
+        assert!(can_remove_list_column(ListColumn::Sender));
+
+        let cols = ListColumn::DEFAULT.to_vec();
+        let after_subject = remove_list_column(&cols, ListColumn::Subject);
+        assert_eq!(after_subject, cols);
+        assert!(after_subject.contains(&ListColumn::Subject));
+
+        let after_star = remove_list_column(&cols, ListColumn::Star);
+        assert!(!after_star.contains(&ListColumn::Star));
+        assert!(after_star.contains(&ListColumn::Subject));
+    }
 }

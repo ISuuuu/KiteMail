@@ -1784,6 +1784,15 @@ impl AccountDb {
             MessageSort::AttachmentFirst => "m.has_attachment DESC, m.date_ts DESC, m.uid DESC",
             MessageSort::ImportanceFirst => "m.importance DESC, m.date_ts DESC, m.uid DESC",
             MessageSort::TagsAsc => "LOWER(m.tags) ASC, m.date_ts DESC, m.uid DESC",
+            MessageSort::DueAsc => {
+                "CASE WHEN m.snoozed_until_ts > 0 THEN 0 ELSE 1 END ASC, m.snoozed_until_ts ASC, m.date_ts DESC, m.uid DESC"
+            }
+            MessageSort::DueDesc => "m.snoozed_until_ts DESC, m.date_ts DESC, m.uid DESC",
+            MessageSort::RecipientsAsc => "LOWER(m.recipients) ASC, m.date_ts DESC, m.uid DESC",
+            MessageSort::RecipientsDesc => "LOWER(m.recipients) DESC, m.date_ts DESC, m.uid DESC",
+            MessageSort::RepliedFirst => {
+                "m.answered DESC, m.forwarded DESC, m.date_ts DESC, m.uid DESC"
+            }
         }
     }
 
@@ -1801,6 +1810,13 @@ impl AccountDb {
             MessageSort::AttachmentFirst => "has_attachment DESC, date_ts DESC, uid DESC",
             MessageSort::ImportanceFirst => "importance DESC, date_ts DESC, uid DESC",
             MessageSort::TagsAsc => "LOWER(tags) ASC, date_ts DESC, uid DESC",
+            MessageSort::DueAsc => {
+                "CASE WHEN snoozed_until_ts > 0 THEN 0 ELSE 1 END ASC, snoozed_until_ts ASC, date_ts DESC, uid DESC"
+            }
+            MessageSort::DueDesc => "snoozed_until_ts DESC, date_ts DESC, uid DESC",
+            MessageSort::RecipientsAsc => "LOWER(recipients) ASC, date_ts DESC, uid DESC",
+            MessageSort::RecipientsDesc => "LOWER(recipients) DESC, date_ts DESC, uid DESC",
+            MessageSort::RepliedFirst => "answered DESC, forwarded DESC, date_ts DESC, uid DESC",
         }
     }
 
@@ -6566,5 +6582,90 @@ mod tests {
             .cleanup_expired_pending_tag_transfers_at(500 + PENDING_TAG_TRANSFER_TTL_SECS)
             .unwrap();
         assert_eq!(pruned, 1);
+    }
+
+    #[test]
+    fn sort_sql_orders_due_recipients_and_replied_correctly() {
+        let mut db = AccountDb::open_in_memory(1, 1).unwrap();
+        let folders = db
+            .sync_folders_with_flags(&[(
+                RemoteFolder {
+                    name: "收件箱".to_string(),
+                    path: "INBOX".to_string(),
+                    unread_count: 0,
+                    total_count: 0,
+                },
+                false,
+            )])
+            .unwrap();
+        let inbox_ext_id = folders[0].id;
+        let (_, inbox_local_id) = decode_scoped_id(inbox_ext_id).unwrap();
+
+        let mut h1 = mk_header(1, "<m1@x.com>", "S1");
+        h1.recipients = "zoe@x.com".to_string();
+        h1.date_ts = 100;
+        let mut h2 = mk_header(2, "<m2@x.com>", "S2");
+        h2.recipients = "alice@x.com".to_string();
+        h2.date_ts = 200;
+        let mut h3 = mk_header(3, "<m3@x.com>", "S3");
+        h3.recipients = "bob@x.com".to_string();
+        h3.date_ts = 300;
+        db.commit_folder_headers_with_remote_at(
+            inbox_local_id,
+            1,
+            &[
+                (h1, String::new()),
+                (h2, String::new()),
+                (h3, String::new()),
+            ],
+            None,
+            1_700_000_100,
+        )
+        .unwrap();
+
+        let id_for_uid = |uid: u32| -> u32 {
+            db.mail_conn
+                .query_row(
+                    "SELECT id FROM messages WHERE folder_id = ?1 AND uid = ?2",
+                    params![inbox_local_id, uid],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        let id1 = id_for_uid(1);
+        let id2 = id_for_uid(2);
+        let id3 = id_for_uid(3);
+        db.snooze_message(id1, 2_000_000_000).unwrap();
+        db.snooze_message(id3, 1_800_000_000).unwrap();
+        db.mail_conn
+            .execute(
+                "UPDATE messages SET answered = 1 WHERE id = ?1",
+                params![id2],
+            )
+            .unwrap();
+
+        let uids_for = |sort| -> Vec<u32> {
+            let req = super::FolderPageRequest {
+                query: "",
+                quick_filters: crate::QuickFilterSet::default(),
+                sort,
+                own_emails: &[],
+                contact_emails_lower: &[],
+                offset: 0,
+                limit: 10,
+            };
+            db.list_messages_page_with_options(inbox_local_id, inbox_ext_id, &req)
+                .unwrap()
+                .items
+                .into_iter()
+                .map(|m| m.uid)
+                .collect()
+        };
+
+        assert_eq!(uids_for(crate::MessageSort::DueAsc), vec![3, 1, 2]);
+        assert_eq!(uids_for(crate::MessageSort::DueDesc), vec![1, 3, 2]);
+        assert_eq!(uids_for(crate::MessageSort::RecipientsAsc), vec![2, 3, 1]);
+        assert_eq!(uids_for(crate::MessageSort::RecipientsDesc), vec![1, 3, 2]);
+        assert_eq!(uids_for(crate::MessageSort::RepliedFirst), vec![2, 3, 1]);
     }
 }

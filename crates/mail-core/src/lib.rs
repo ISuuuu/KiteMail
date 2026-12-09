@@ -563,6 +563,11 @@ pub enum MessageSort {
     AttachmentFirst,
     ImportanceFirst,
     TagsAsc,
+    DueAsc,
+    DueDesc,
+    RecipientsAsc,
+    RecipientsDesc,
+    RepliedFirst,
 }
 
 impl MessageSort {
@@ -592,6 +597,11 @@ impl MessageSort {
             Self::AttachmentFirst => "含附件优先",
             Self::ImportanceFirst => "高优先级优先",
             Self::TagsAsc => "标签（A-Z）",
+            Self::DueAsc => "截止日期（较早优先）",
+            Self::DueDesc => "截止日期（较晚优先）",
+            Self::RecipientsAsc => "收件人（A-Z）",
+            Self::RecipientsDesc => "收件人（Z-A）",
+            Self::RepliedFirst => "已回复优先",
         }
     }
 

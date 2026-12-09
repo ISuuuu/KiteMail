@@ -827,16 +827,49 @@ impl HylkiApp {
             }
             config::ToolbarItem::Star => self.toggle_flagged(&detail, cx),
             config::ToolbarItem::Archive => self.archive_selected(cx),
-            // 稍后处理尚未实现：按钮不会渲染到这里。
-            config::ToolbarItem::Snooze => {}
             config::ToolbarItem::Delete => self.delete_selected(cx),
             config::ToolbarItem::Spam => self.mark_spam_selected(cx),
             config::ToolbarItem::ReadUnread => self.toggle_message_seen(cx),
-            // 「标签」「移动到」由各自的子菜单处理。
-            config::ToolbarItem::Tags | config::ToolbarItem::MoveTo => {}
+            // 「标签」「移动到」「稍后处理」由各自的子菜单处理。
+            config::ToolbarItem::Tags
+            | config::ToolbarItem::MoveTo
+            | config::ToolbarItem::Snooze => {}
             config::ToolbarItem::Find => self.toggle_reader_find(window, cx),
             config::ToolbarItem::Print => self.open_print_preview((*detail).clone(), cx),
         }
+    }
+
+    /// 解析当前阅读窗（主窗口或独立阅读窗）中工具栏「稍后处理」菜单的目标邮件
+    /// `(account_id, message_id, snoozed_until_ts)`。
+    pub(crate) fn snooze_target_for_window(
+        &self,
+        win_handle: gpui_kit::AnyWindowHandle,
+    ) -> Option<(u32, u32, i64)> {
+        if win_handle == self.window_handle {
+            let detail = self.selected_message.as_ref()?;
+            let snoozed_until_ts = self
+                .find_list_summary(detail.id)
+                .map(|m| m.snoozed_until_ts)
+                .unwrap_or(0);
+            return Some((detail.account_id, detail.id, snoozed_until_ts));
+        }
+        let (&msg_id, _) = self
+            .reader_session
+            .popout_message_windows
+            .iter()
+            .find(|(_, handle)| **handle == win_handle)?;
+        if let Some(summary) = self.find_list_summary(msg_id) {
+            return Some((summary.account_id, summary.id, summary.snoozed_until_ts));
+        }
+        if let Some(detail) = self.selected_message.as_ref().filter(|d| d.id == msg_id) {
+            return Some((detail.account_id, detail.id, 0));
+        }
+        if self.demo_mode {
+            if let Some(detail) = self.demo_store.get_message_detail(msg_id) {
+                return Some((detail.account_id, detail.id, 0));
+            }
+        }
+        None
     }
 
     /// 临时允许指定邮件加载远程图片。

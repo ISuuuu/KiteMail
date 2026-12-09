@@ -90,6 +90,22 @@ use crate::ui::toast::{
 use crate::ui::{compose, lock_screen, message_list, reader, sidebar, welcome, window_controls};
 use crate::win_idle;
 
+/// 全局持有主窗口实体的弱引用，供跨窗口共用控件（如独立阅读窗的工具栏菜单）派发主状态动作。
+pub(crate) struct HylkiAppHandle(pub(crate) gpui_kit::WeakEntity<HylkiApp>);
+
+impl gpui_kit::Global for HylkiAppHandle {}
+
+/// 根据偏好 `dark_mode`（`None` 表示跟随系统）与新的系统深浅状态，计算应应用的新 `dark_mode` 与是否需要重绘主题。
+fn resolve_system_appearance_update(
+    pref_dark_mode: Option<bool>,
+    prev_dark_mode: bool,
+    system_dark: bool,
+) -> (bool, bool) {
+    let next_dark_mode = pref_dark_mode.unwrap_or(system_dark);
+    let should_apply = pref_dark_mode.is_none() && next_dark_mode != prev_dark_mode;
+    (next_dark_mode, should_apply)
+}
+
 impl HylkiApp {
     pub(crate) fn new(
         demo_mode: bool,
@@ -101,6 +117,8 @@ impl HylkiApp {
         focus_handle.focus(window, cx);
         let demo_store = Arc::new(DemoStore::new());
         let window_handle = window.window_handle();
+        let app_weak_global = cx.entity().downgrade();
+        cx.set_global(HylkiAppHandle(app_weak_global));
         let tray = TrayHandle::start(crate::APP_ICON_PNG).map(Arc::new);
         window.set_window_title("KiteMail");
         // 点右上角关闭按钮时先保存窗口尺寸，再按偏好隐藏到系统托盘（不直接退出），
@@ -406,10 +424,25 @@ impl HylkiApp {
             .clamp(BELOW_LIST_MIN_HEIGHT, BELOW_PANE_MIN_HEIGHT * 4.0);
         let initial_reader_position =
             ReaderPosition::from_key(&prefs.reader_position).unwrap_or_default();
-        // 当偏好为「跟随系统」且系统是暗色时，补一次主题应用对齐 Windows 外观。
+        // 当偏好为「跟随系统」且系统是暗色时，补一次主题应用对齐 Windows 外观；
+        // 同时监听运行期系统深浅模式切换，确保主窗、设置窗及独立阅读窗实时跟随。
         if prefs.dark_mode.is_none() && system_dark_mode {
             theme::apply(initial_theme_id, true, cx);
         }
+        let weak_for_appearance = cx.entity().downgrade();
+        window
+            .observe_window_appearance(move |window, cx| {
+                let system_dark = matches!(
+                    window.appearance(),
+                    WindowAppearance::Dark | WindowAppearance::VibrantDark
+                );
+                if let Some(app) = weak_for_appearance.upgrade() {
+                    app.update(cx, |this, cx| {
+                        this.sync_system_dark_mode(system_dark, cx);
+                    });
+                }
+            })
+            .detach();
 
         let (prefs_err_tx, mut prefs_err_rx) = futures::channel::mpsc::channel::<(u64, String)>(8);
         let prefs_saver = PrefsSaver::spawn(prefs_err_tx);
@@ -2505,6 +2538,20 @@ impl HylkiApp {
                 .to_string();
     }
 
+    pub(super) fn sync_system_dark_mode(&mut self, system_dark: bool, cx: &mut Context<Self>) {
+        if self.system_dark_mode == system_dark {
+            return;
+        }
+        self.system_dark_mode = system_dark;
+        let (next_dark, should_apply) =
+            resolve_system_appearance_update(self.prefs.dark_mode, self.dark_mode, system_dark);
+        if should_apply {
+            self.dark_mode = next_dark;
+            theme::apply(self.theme_id, self.dark_mode, cx);
+            cx.notify();
+        }
+    }
+
     pub(super) fn apply_preferences_snapshot(
         &mut self,
         prev: &AppPreferences,
@@ -3488,6 +3535,26 @@ mod app_lock_startup_tests {
                 should_clear_persisted: false,
                 error: Some("credential vault unavailable".to_string()),
             }
+        );
+    }
+
+    #[test]
+    fn system_appearance_update_only_reapplies_when_following_system() {
+        assert_eq!(
+            resolve_system_appearance_update(None, false, true),
+            (true, true)
+        );
+        assert_eq!(
+            resolve_system_appearance_update(None, true, true),
+            (true, false)
+        );
+        assert_eq!(
+            resolve_system_appearance_update(Some(false), false, true),
+            (false, false)
+        );
+        assert_eq!(
+            resolve_system_appearance_update(Some(true), true, false),
+            (true, false)
         );
     }
 }

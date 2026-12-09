@@ -436,7 +436,43 @@ pub(crate) fn append_tags_menu_items(
     menu
 }
 
-/// 构建工具栏「移动到 / 标签」动态子菜单（主阅读器与独立阅读窗共用）。
+/// 稍后提醒/稍后处理菜单项回调 `(until_ts, label, window, cx)`。
+pub(crate) type SnoozeMenuCallback = Rc<dyn Fn(i64, &'static str, &mut Window, &mut App)>;
+
+/// 为「稍后提醒 / 稍后处理」弹出菜单追加预设时间项与取消项（列表右键与工具栏共用）。
+pub(crate) fn append_snooze_menu_items(
+    mut menu: PopupMenu,
+    snoozed_until_ts: i64,
+    on_snooze: SnoozeMenuCallback,
+) -> PopupMenu {
+    let now_ts = chrono::Local::now().timestamp();
+    let options: [(&'static str, i64); 5] = [
+        ("今天晚些时候", now_ts + 3 * 3600),
+        ("明天", now_ts + 24 * 3600),
+        ("本周末", now_ts + 3 * 24 * 3600),
+        ("下周一", now_ts + 7 * 24 * 3600),
+        ("自定义...", now_ts + 2 * 24 * 3600),
+    ];
+    for (label, until_ts) in options {
+        let cb = on_snooze.clone();
+        menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+            cb(until_ts, label, window, cx);
+        }));
+    }
+    if snoozed_until_ts > 0 {
+        let cb = on_snooze;
+        menu = menu
+            .separator()
+            .item(
+                PopupMenuItem::new("取消稍后提醒").on_click(move |_, window, cx| {
+                    cb(0, "", window, cx);
+                }),
+            );
+    }
+    menu
+}
+
+/// 构建工具栏「移动到 / 标签 / 稍后处理」动态子菜单（主阅读器与独立阅读窗共用）。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_toolbar_menu(
     folders: Vec<(String, String)>,
@@ -448,7 +484,7 @@ pub(crate) fn build_toolbar_menu(
     on_clear_tags: ToolbarMenuActionCallback,
     on_manage_tags: ToolbarMenuActionCallback,
 ) -> reader_toolbar::ToolbarMenuBuilder {
-    Rc::new(move |item, mut menu, _, _| match item {
+    Rc::new(move |item, mut menu, window, cx| match item {
         config::ToolbarItem::MoveTo => {
             if folders.is_empty() {
                 return menu.item(PopupMenuItem::new("暂无可用文件夹").disabled(true));
@@ -476,6 +512,30 @@ pub(crate) fn build_toolbar_menu(
             Some(on_clear_tags.clone()),
             Some(on_manage_tags.clone()),
         ),
+        config::ToolbarItem::Snooze => {
+            let win_handle = window.window_handle();
+            let Some(app_entity) = cx
+                .try_global::<crate::app::HylkiAppHandle>()
+                .and_then(|h| h.0.upgrade())
+            else {
+                return menu.item(PopupMenuItem::new("当前无选中邮件").disabled(true));
+            };
+            let Some((account_id, message_id, snoozed_until_ts)) =
+                app_entity.read(cx).snooze_target_for_window(win_handle)
+            else {
+                return menu.item(PopupMenuItem::new("当前无选中邮件").disabled(true));
+            };
+            let e_sn = app_entity;
+            append_snooze_menu_items(
+                menu,
+                snoozed_until_ts,
+                Rc::new(move |until_ts, label, _, cx| {
+                    e_sn.update(cx, |app, cx| {
+                        app.snooze_message(account_id, message_id, until_ts, label, cx);
+                    });
+                }),
+            )
+        }
         _ => menu,
     })
 }
