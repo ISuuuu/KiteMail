@@ -2,6 +2,7 @@
 
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{h_flex, v_flex, Disableable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
@@ -100,10 +101,7 @@ pub(crate) fn render_mcp(
         },
         None if prefs.mcp_enabled && !demo_mode => match &mcp_start_error {
             Some(err) => (format!("已停止 · 启动失败：{err}"), false),
-            None => (
-                "已停止 · 启动失败，请更换 MCP 管道路径后重试".to_string(),
-                false,
-            ),
+            None => ("正在启动 MCP 服务…".to_string(), false),
         },
         None => ("未启用".to_string(), false),
     };
@@ -204,7 +202,7 @@ pub(crate) fn render_mcp(
                     "sw-mcp-search",
                     prefs.mcp_allow_search,
                     demo_mode,
-                    app_entity.clone(),
+                    app_entity,
                     |p, v| p.mcp_allow_search = v,
                 ),
                 demo_mode,
@@ -214,30 +212,24 @@ pub(crate) fn render_mcp(
             setting_row(
                 "pref-mcp-draft",
                 "允许创建草稿",
-                Some("创建 / 编辑待您审核发送的草稿（暂未开放）"),
-                mcp_pref_switch(
-                    "sw-mcp-draft",
-                    prefs.mcp_allow_draft,
-                    demo_mode,
-                    app_entity.clone(),
-                    |p, v| p.mcp_allow_draft = v,
-                ),
-                demo_mode,
+                Some("创建 / 编辑待您审核发送的草稿（暂未开放，开启功能将在后续版本提供）"),
+                Switch::new("sw-mcp-draft")
+                    .checked(false)
+                    .disabled(true)
+                    .into_any_element(),
+                true,
                 false,
                 p,
             ),
             setting_row(
                 "pref-mcp-flags",
                 "允许标记已读 / 星标 / 标签",
-                Some("整理收件箱状态与分类标签（暂未开放）"),
-                mcp_pref_switch(
-                    "sw-mcp-flags",
-                    prefs.mcp_allow_modify_flags,
-                    demo_mode,
-                    app_entity,
-                    |p, v| p.mcp_allow_modify_flags = v,
-                ),
-                demo_mode,
+                Some("整理收件箱状态与分类标签（暂未开放，开启功能将在后续版本提供）"),
+                Switch::new("sw-mcp-flags")
+                    .checked(false)
+                    .disabled(true)
+                    .into_any_element(),
+                true,
                 false,
                 p,
             ),
