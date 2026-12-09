@@ -216,8 +216,10 @@ impl HylkiApp {
         .detach();
 
         let data_dir = config::data_dir();
-        // 头像来源开关先交给渲染层，避免首帧按「全部关闭」的默认值解析。
+        // 头像来源开关、日期时间格式与链接净化开关先交给渲染层，避免首帧使用默认值。
         crate::ui::avatar::set_source_prefs(prefs.use_gravatar, prefs.sender_logos);
+        crate::compose_schedule::set_datetime_style(&prefs.date_style, &prefs.clock_style);
+        crate::webview_host::set_clean_links_enabled(prefs.clean_links);
         let existing_accounts = if demo_mode {
             Vec::new()
         } else {
@@ -627,13 +629,33 @@ impl HylkiApp {
 
                 // 方案文档五.2：后台定时刷新——每 30 秒醒来检查一次到期状态，
                 // 间隔由偏好 auto_sync_minutes 控制（0 = 手动），demo 模式不轮询。
-                cx.spawn(async move |this, cx| loop {
-                    cx.background_executor()
-                        .timer(Duration::from_secs(30))
-                        .await;
-                    let res = this.update(cx, |app, cx| app.auto_sync_tick(cx));
-                    if res.is_err() {
-                        break;
+                // 同时每 24 小时检查一次 keep_downloads_days，自动清理过期正文缓存。
+                cx.spawn(async move |this, cx| {
+                    let mut last_prune_at: Option<Instant> = None;
+                    loop {
+                        cx.background_executor()
+                            .timer(Duration::from_secs(30))
+                            .await;
+                        let should_prune = last_prune_at
+                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(24 * 3600));
+                        let mut pruned_now = false;
+                        let res = this.update(cx, |app, cx| {
+                            app.auto_sync_tick(cx);
+                            if should_prune && !app.demo_mode && app.prefs.keep_downloads_days > 0 {
+                                if let Some(ref w) = app.worker {
+                                    w.send(MailRequest::PruneExpiredDownloads {
+                                        keep_days: app.prefs.keep_downloads_days,
+                                    });
+                                    pruned_now = true;
+                                }
+                            }
+                        });
+                        if res.is_err() {
+                            break;
+                        }
+                        if should_prune && pruned_now {
+                            last_prune_at = Some(Instant::now());
+                        }
                     }
                 })
                 .detach();
@@ -1389,50 +1411,22 @@ impl HylkiApp {
             return;
         }
         let mode = self.prefs.link_open_mode.as_str();
-        let mut candidates: Vec<std::path::PathBuf> = match mode {
-            "edge" => vec![
-                std::path::PathBuf::from(
-                    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-                ),
-                std::path::PathBuf::from(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
-            ],
-            "chrome" => {
-                let mut paths = vec![
-                    std::path::PathBuf::from(
-                        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-                    ),
-                    std::path::PathBuf::from(
-                        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-                    ),
-                ];
-                if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
-                    paths.push(
-                        std::path::PathBuf::from(local_app_data)
-                            .join(r"Google\Chrome\Application\chrome.exe"),
-                    );
-                }
-                paths
-            }
-            "firefox" => vec![
-                std::path::PathBuf::from(r"C:\Program Files\Mozilla Firefox\firefox.exe"),
-                std::path::PathBuf::from(r"C:\Program Files (x86)\Mozilla Firefox\firefox.exe"),
-            ],
-            _ => {
-                cx.open_url(safe_url);
-                return;
-            }
-        };
-        let exe = candidates.drain(..).find(|p| p.is_file());
+        let candidates = resolve_browser_candidates(mode);
+        let exe = candidates.into_iter().find(|p| p.is_file());
         match exe {
             Some(path) => {
                 let url_flag = if mode == "firefox" { "-url" } else { "--" };
-                let _ = std::process::Command::new(path)
+                if std::process::Command::new(&path)
                     .arg(url_flag)
                     .arg(safe_url)
-                    .spawn();
+                    .spawn()
+                    .is_err()
+                {
+                    cx.open_url(safe_url);
+                }
             }
             None => {
-                // 指定浏览器未找到：回退系统默认。
+                // 指定浏览器未找到或配置为系统默认：回退系统默认。
                 cx.open_url(safe_url);
             }
         }
@@ -2653,6 +2647,16 @@ impl HylkiApp {
             crate::ui::avatar::set_source_prefs(self.prefs.use_gravatar, self.prefs.sender_logos);
             self.bump_selected_detail_rev();
         }
+        if self.prefs.date_style != prev.date_style || self.prefs.clock_style != prev.clock_style {
+            crate::compose_schedule::set_datetime_style(
+                &self.prefs.date_style,
+                &self.prefs.clock_style,
+            );
+        }
+        if self.prefs.clean_links != prev.clean_links {
+            crate::webview_host::set_clean_links_enabled(self.prefs.clean_links);
+            self.bump_selected_detail_rev();
+        }
         // 审计第 8 项：省流总开关变更时同步 worker 内存标志；恢复可后台执行
         // （开关关闭或当前网络非计费）时复用现有调度唤醒续排历史索引。
         if self.prefs.metered_save_data != prev.metered_save_data {
@@ -3455,6 +3459,51 @@ pub(super) fn resolve_startup_app_lock(
             error: Some(err),
         },
     }
+}
+
+#[cfg(windows)]
+fn query_windows_app_paths(exe_name: &str) -> Vec<std::path::PathBuf> {
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE};
+    use winreg::RegKey;
+
+    let subkey = format!(
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{}",
+        exe_name
+    );
+    let mut out = Vec::new();
+    for root_hkey in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        let root = RegKey::predef(root_hkey);
+        if let Ok(key) = root.open_subkey_with_flags(&subkey, KEY_QUERY_VALUE) {
+            if let Ok(raw) = key.get_value::<String, _>("") {
+                let trimmed = raw.trim().trim_matches('"').trim();
+                if !trimmed.is_empty() {
+                    out.push(std::path::PathBuf::from(trimmed));
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(not(windows))]
+fn query_windows_app_paths(_exe_name: &str) -> Vec<std::path::PathBuf> {
+    Vec::new()
+}
+
+fn resolve_browser_candidates(mode: &str) -> Vec<std::path::PathBuf> {
+    let (exe_name, rel_subpath) = match mode {
+        "edge" => ("msedge.exe", r"Microsoft\Edge\Application\msedge.exe"),
+        "chrome" => ("chrome.exe", r"Google\Chrome\Application\chrome.exe"),
+        "firefox" => ("firefox.exe", r"Mozilla Firefox\firefox.exe"),
+        _ => return Vec::new(),
+    };
+    let mut paths = query_windows_app_paths(exe_name);
+    for env_var in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+        if let Some(base) = std::env::var_os(env_var).filter(|v| !v.is_empty()) {
+            paths.push(std::path::PathBuf::from(base).join(rel_subpath));
+        }
+    }
+    paths
 }
 
 #[cfg(test)]

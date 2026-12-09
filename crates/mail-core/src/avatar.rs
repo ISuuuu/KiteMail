@@ -398,6 +398,82 @@ pub fn raster_data_uri(bytes: &[u8]) -> Option<String> {
 }
 
 const MAX_AVATAR_BYTES: usize = 512 * 1024;
+const MISS_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
+const MAX_SAFE_REDIRECTS: usize = 3;
+
+/// 判断 `.miss` 缓存标记是否在 TTL 内有效；超期则尝试清理并返回 `false` 以便重新抓取。
+fn is_fresh_miss(miss_path: &Path, ttl: Duration) -> bool {
+    let Ok(meta) = std::fs::metadata(miss_path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let Ok(modified) = meta.modified() else {
+        return false;
+    };
+    match modified.elapsed() {
+        Ok(elapsed) if elapsed < ttl => true,
+        Ok(_) => {
+            let _ = std::fs::remove_file(miss_path);
+            false
+        }
+        // 系统时钟回拨等异常下保守视为未过期，避免反复请求。
+        Err(_) => true,
+    }
+}
+
+/// 校验重定向目标：解析相对路径并强制仅允许 `https://`（且随后会再次经过 `public_agent_builder` SSRF 校验）。
+fn resolve_safe_https_redirect(current_url: &str, location: &str) -> Option<String> {
+    let base = url::Url::parse(current_url).ok()?;
+    let next = base.join(location.trim()).ok()?;
+    if next.scheme() != "https" {
+        return None;
+    }
+    Some(next.into())
+}
+
+fn get_with_safe_https_redirects(
+    start_url: &str,
+    label: &str,
+) -> Result<Option<ureq::Response>, String> {
+    let mut current = start_url.to_string();
+    for _hop in 0..=MAX_SAFE_REDIRECTS {
+        let (builder, _) = crate::proxy::public_agent_builder(&current)?;
+        let agent = builder.redirects(0).timeout(Duration::from_secs(5)).build();
+        match agent.get(&current).call() {
+            Ok(resp) => {
+                let status = resp.status();
+                if status == 200 {
+                    return Ok(Some(resp));
+                }
+                if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                    let Some(loc) = resp.header("location") else {
+                        return Ok(None);
+                    };
+                    let Some(next) = resolve_safe_https_redirect(&current, loc) else {
+                        return Ok(None);
+                    };
+                    current = next;
+                    continue;
+                }
+                return Ok(None);
+            }
+            Err(ureq::Error::Status(301 | 302 | 303 | 307 | 308, resp)) => {
+                let Some(loc) = resp.header("location") else {
+                    return Ok(None);
+                };
+                let Some(next) = resolve_safe_https_redirect(&current, loc) else {
+                    return Ok(None);
+                };
+                current = next;
+            }
+            Err(ureq::Error::Status(_, _)) => return Ok(None),
+            Err(e) => return Err(format!("{label}请求失败: {e}")),
+        }
+    }
+    Ok(None)
+}
 
 fn read_bounded_avatar(
     reader: impl std::io::Read,
@@ -432,7 +508,7 @@ pub fn fetch_and_cache_logo(cache_dir: &Path, email: &str) -> Result<Option<Path
     if dest.is_file() {
         return Ok(Some(dest));
     }
-    if miss.is_file() {
+    if is_fresh_miss(&miss, MISS_TTL) {
         return Ok(None);
     }
     let domain = match domain_of(email) {
@@ -440,19 +516,15 @@ pub fn fetch_and_cache_logo(cache_dir: &Path, email: &str) -> Result<Option<Path
         None => return Ok(None),
     };
     for url in favicon_candidates(&domain) {
-        let (builder, _) = crate::proxy::public_agent_builder(&url)?;
-        let agent = builder.redirects(0).timeout(Duration::from_secs(5)).build();
-        match agent.get(&url).call() {
-            Ok(resp) if resp.status() == 200 => {
+        match get_with_safe_https_redirects(&url, "公司徽标")? {
+            Some(resp) => {
                 let bytes = read_bounded_avatar(resp.into_reader(), MAX_AVATAR_BYTES, "公司徽标")?;
                 if supported_raster(&bytes) {
                     std::fs::write(&dest, &bytes).map_err(|e| e.to_string())?;
                     return Ok(Some(dest));
                 }
             }
-            Ok(_) => continue,
-            Err(ureq::Error::Status(_, _)) => continue,
-            Err(e) => return Err(format!("公司徽标请求失败: {e}")),
+            None => continue,
         }
     }
     let _ = std::fs::write(&miss, b"");
@@ -474,14 +546,12 @@ pub fn fetch_and_cache_gravatar(
     if dest.is_file() {
         return Ok(Some(dest));
     }
-    if miss.is_file() {
+    if is_fresh_miss(&miss, MISS_TTL) {
         return Ok(None);
     }
     let url = gravatar_url(email, size);
-    let (builder, _) = crate::proxy::public_agent_builder(&url)?;
-    let agent = builder.redirects(0).timeout(Duration::from_secs(5)).build();
-    match agent.get(&url).call() {
-        Ok(resp) if resp.status() == 200 => {
+    match get_with_safe_https_redirects(&url, "Gravatar")? {
+        Some(resp) => {
             let bytes = read_bounded_avatar(resp.into_reader(), MAX_AVATAR_BYTES, "Gravatar")?;
             if supported_raster(&bytes) {
                 std::fs::write(&dest, &bytes).map_err(|e| e.to_string())?;
@@ -490,15 +560,10 @@ pub fn fetch_and_cache_gravatar(
             let _ = std::fs::write(&miss, b"");
             Ok(None)
         }
-        Ok(_) => {
+        None => {
             let _ = std::fs::write(&miss, b"");
             Ok(None)
         }
-        Err(ureq::Error::Status(404, _)) => {
-            let _ = std::fs::write(&miss, b"");
-            Ok(None)
-        }
-        Err(e) => Err(format!("Gravatar 请求失败: {e}")),
     }
 }
 
@@ -669,5 +734,46 @@ mod tests {
         let err =
             read_bounded_avatar(oversized.as_slice(), MAX_AVATAR_BYTES, "测试头像").unwrap_err();
         assert!(err.contains("512 KiB"), "{err}");
+    }
+
+    #[test]
+    fn miss_marker_expires_after_ttl_and_redirects_require_https() {
+        let dir =
+            std::env::temp_dir().join(format!("kitemail-avatar-miss-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let miss = dir.join("demo.miss");
+        std::fs::write(&miss, b"").unwrap();
+
+        // 刚写入的 .miss 在 7 天 TTL 内有效。
+        assert!(is_fresh_miss(&miss, MISS_TTL));
+        assert!(miss.is_file());
+
+        // 若 TTL 已过（用 0 秒 TTL 模拟超期），应返回 false 并清理旧 .miss。
+        assert!(!is_fresh_miss(&miss, Duration::ZERO));
+        assert!(!miss.exists());
+
+        // 允许相对路径与 HTTPS 重定向，拒绝降级 HTTP。
+        assert_eq!(
+            resolve_safe_https_redirect("https://example.com/favicon.ico", "/assets/logo.png")
+                .as_deref(),
+            Some("https://example.com/assets/logo.png")
+        );
+        assert_eq!(
+            resolve_safe_https_redirect(
+                "https://example.com/favicon.ico",
+                "https://cdn.example.com/logo.png"
+            )
+            .as_deref(),
+            Some("https://cdn.example.com/logo.png")
+        );
+        assert_eq!(
+            resolve_safe_https_redirect(
+                "https://example.com/favicon.ico",
+                "http://cdn.example.com/logo.png"
+            ),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

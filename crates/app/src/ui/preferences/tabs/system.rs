@@ -38,6 +38,7 @@ const LINK_OPEN_OPTIONS: &[(&str, &str)] = &[
 #[derive(Default)]
 pub(crate) struct SystemTabState {
     pub(crate) confirm_clear_cache: bool,
+    pub(crate) clearing_body_cache: bool,
     pub(crate) storage_summary: Option<config::AppStorageSummary>,
     pub(crate) storage_summary_loading: bool,
     pub(crate) storage_summary_gen: u64,
@@ -97,6 +98,47 @@ impl DiagnosticsSnapshot {
     }
 }
 
+const DIAGNOSTICS_LOG_TAIL_BYTES: usize = 64 * 1024;
+
+/// 读取 `<data_dir>/logs/kitemail.log` 末尾若干 KB，脱敏失败或不存在时返回友好提示。
+fn read_diagnostics_log_tail(app_dir: &std::path::Path) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let log_path = app_dir.join("logs").join("kitemail.log");
+    let Ok(mut file) = std::fs::File::open(&log_path) else {
+        return "（暂无本地运行日志）".to_string();
+    };
+    let Ok(meta) = file.metadata() else {
+        return "（无法读取运行日志元数据）".to_string();
+    };
+    let len = meta.len();
+    if len == 0 {
+        return "（本地运行日志为空）".to_string();
+    }
+    let truncated = len > DIAGNOSTICS_LOG_TAIL_BYTES as u64;
+    if truncated {
+        let _ = file.seek(SeekFrom::End(-(DIAGNOSTICS_LOG_TAIL_BYTES as i64)));
+    }
+    let mut buf = Vec::new();
+    if file.read_to_end(&mut buf).is_err() {
+        return "（读取运行日志失败）".to_string();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    // 若从文件中间截断，跳过可能残缺的首行以保持日志行完整。
+    let body = if truncated {
+        text.find('\n')
+            .map(|idx| text[idx + 1..].trim_start_matches('\r'))
+            .unwrap_or(text.as_ref())
+    } else {
+        text.as_ref()
+    };
+    if body.trim().is_empty() {
+        "（本地运行日志为空）".to_string()
+    } else {
+        body.to_string()
+    }
+}
+
 pub(crate) fn build_diagnostics_report(
     snapshot: &DiagnosticsSnapshot,
     summary: &config::AppStorageSummary,
@@ -114,6 +156,7 @@ pub(crate) fn build_diagnostics_report(
     } else {
         "默认"
     };
+    let log_tail = read_diagnostics_log_tail(&summary.app_data_dir);
     format!(
         "KiteMail Windows 诊断信息\n=======================\n\
          版本: v{}\n\
@@ -127,7 +170,8 @@ pub(crate) fn build_diagnostics_report(
          偏好设置: 主题={} 明暗={:?} 列表布局={} 字号缩放={}%\n\
          自动同步: {} 分钟 推送={} 计费省流={}\n\
          黑名单发件人: {} 条\n\
-         导出时间: {}\n",
+         导出时间: {}\n\n\
+         最近运行日志（kitemail.log 末尾）\n-------------------------------\n{}\n",
         snapshot.app_version,
         run_mode,
         std::env::consts::OS,
@@ -150,6 +194,7 @@ pub(crate) fn build_diagnostics_report(
         snapshot.metered_save_data,
         snapshot.blocked_senders_count,
         exported_at,
+        log_tail,
     )
 }
 
@@ -168,6 +213,25 @@ pub(crate) fn explorer_exe_path() -> PathBuf {
 
 impl SettingsWindow {
     pub(crate) fn ensure_system_data_loaded(&mut self, cx: &mut Context<Self>) {
+        // 异步清理正文缓存完成后再失效并重新统计磁盘占用，避免先刷统计后异步清库导致数字不刷新。
+        if self
+            .tabs
+            .system_ref()
+            .is_some_and(|s| s.clearing_body_cache)
+        {
+            let finished = self
+                .app
+                .read(cx)
+                .toast_hub
+                .settings_toasts
+                .visible()
+                .iter()
+                .any(|t| t.message.as_ref() == "正文缓存已清理");
+            if finished {
+                self.tabs.system_mut().clearing_body_cache = false;
+                self.invalidate_storage_summary();
+            }
+        }
         let sys = self.tabs.system_mut();
         if sys.autostart_enabled.is_none() && !sys.autostart_loading {
             sys.autostart_loading = true;
@@ -689,7 +753,7 @@ impl SettingsWindow {
                     .to_string()
             }
         } else if inspection.has_any_entries {
-            "目标目录非空且无现成 Hylki 账号邮件库，当前邮件目录也暂无本地缓存邮件。切换后后续新邮件与缓存将保存到目标目录：".to_string()
+            "目标目录非空且无现成 KiteMail 账号邮件库，当前邮件目录也暂无本地缓存邮件。切换后后续新邮件与缓存将保存到目标目录：".to_string()
         } else {
             "目标目录为空（就绪），当前邮件目录也暂无本地缓存邮件。切换后后续新邮件与缓存将保存到目标目录：".to_string()
         };
@@ -1099,6 +1163,7 @@ pub(crate) fn render_system(
     };
     let autostart_on = tab.autostart_enabled.unwrap_or(prefs.start_at_login);
     let autostart_saving = tab.autostart_saving;
+    let clearing_body_cache = tab.clearing_body_cache;
     let importing_mail_dir_accounts = tab.importing_mail_dir_accounts;
     let mail_dir_switching = tab.mail_dir_switching;
     let app_clear = app_entity.clone();
@@ -1110,7 +1175,21 @@ pub(crate) fn render_system(
     let app_autostart = app_entity.clone();
     let app_keep = app_entity.clone();
     let app_links = app_entity.clone();
+    let app_check_update = app_entity.clone();
+    let app_install_update = app_entity.clone();
+    let update_checking = app_entity.read(cx).update.checking;
+    let update_downloading = app_entity.read(cx).update.downloading;
+    let update_status = app_entity.read(cx).update.status.clone();
+    let update_error = app_entity.read(cx).update.error.clone();
+    let update_info = app_entity.read(cx).update.info.clone();
     let win_for_autostart = cx.entity().clone();
+    let update_desc = update_error
+        .as_ref()
+        .map(|e| format!("检查失败：{e}"))
+        .or_else(|| update_status.as_ref().map(|s| s.to_string()));
+    let update_desc_ref = update_desc
+        .as_deref()
+        .or(Some("手动检查 GitHub 最新发布版本"));
 
     let cache_action: AnyElement = if tab.confirm_clear_cache {
         h_flex()
@@ -1122,7 +1201,7 @@ pub(crate) fn render_system(
                     .label("确认清除")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.tabs.system_mut().confirm_clear_cache = false;
-                        this.invalidate_storage_summary();
+                        this.tabs.system_mut().clearing_body_cache = true;
                         app_clear.update(cx, |app, cx| {
                             app.clear_body_caches(cx);
                         });
@@ -1144,8 +1223,12 @@ pub(crate) fn render_system(
         Button::new("btn-clear-cache")
             .outline()
             .compact()
-            .disabled(demo_mode)
-            .label("清除正文缓存")
+            .disabled(demo_mode || clearing_body_cache)
+            .label(if clearing_body_cache {
+                "正在清理..."
+            } else {
+                "清除正文缓存"
+            })
             .on_click(cx.listener(|this, _, _, cx| {
                 this.tabs.system_mut().confirm_clear_cache = true;
                 cx.notify();
@@ -1522,7 +1605,7 @@ pub(crate) fn render_system(
                 setting_row(
                     "pref-clear-body-cache",
                     "清除本地邮件正文缓存",
-                    Some("仅移除已缓存的 HTML / 纯文本正文，保留账号配置与邮件列表索引"),
+                    Some("移除已缓存的 HTML / 纯文本正文、本地附件缓存及全文索引（FTS5），保留账号配置与邮件列表"),
                     cache_action,
                     demo_mode,
                     is_hit(win, "pref-clear-body-cache"),
@@ -1531,15 +1614,30 @@ pub(crate) fn render_system(
                 setting_row(
                     "pref-export-log",
                     "导出诊断日志",
-                    Some("导出脱敏后的环境、缓存统计与偏好摘要文本（不含密码与邮件正文）"),
-                    Button::new("btn-export-log")
-                        .outline()
-                        .compact()
-                        .icon(IconName::Download)
-                        .label("导出日志")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.export_diagnostics_log(cx);
-                        }))
+                    Some("导出脱敏后的环境、缓存统计、偏好摘要与 kitemail.log 最近运行日志（不含密码与邮件正文）"),
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("btn-open-log-dir")
+                                .outline()
+                                .compact()
+                                .icon(IconName::FolderOpen)
+                                .label("打开日志目录")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let log_dir = config::data_dir().join("logs");
+                                    this.open_dir_in_explorer(&log_dir, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("btn-export-log")
+                                .outline()
+                                .compact()
+                                .icon(IconName::Download)
+                                .label("导出日志")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.export_diagnostics_log(cx);
+                                })),
+                        )
                         .into_any_element(),
                     false,
                     is_hit(win, "pref-export-log"),
@@ -1575,6 +1673,87 @@ pub(crate) fn render_system(
                     "版本号",
                     format!("v{}", crate::app::app_version()),
                     is_hit(win, "pref-about-version"),
+                    p,
+                ),
+                setting_row(
+                    "pref-about-check-updates",
+                    "检查更新",
+                    update_desc_ref,
+                    {
+                        let mut actions = h_flex().gap_2();
+                        if let Some(ref info) = update_info {
+                            let ver = info.version.clone();
+                            actions = actions.child(
+                                Button::new("btn-install-update")
+                                    .primary()
+                                    .compact()
+                                    .disabled(update_downloading)
+                                    .label(if update_downloading {
+                                        "正在下载安装..."
+                                    } else {
+                                        "安装新版本"
+                                    })
+                                    .tooltip(format!("下载并安装 v{ver}"))
+                                    .on_click(cx.listener(move |_this, _, _, cx| {
+                                        app_install_update.update(cx, |app, cx| {
+                                            app.download_and_install_update(cx);
+                                        });
+                                        let app_watch = app_install_update.clone();
+                                        cx.spawn(async move |this, cx| {
+                                            for _ in 0..300 {
+                                                cx.background_executor()
+                                                    .timer(std::time::Duration::from_millis(200))
+                                                    .await;
+                                                let busy = app_watch.read_with(cx, |app, _| {
+                                                    app.update.checking || app.update.downloading
+                                                });
+                                                let _ = this.update(cx, |_, cx| cx.notify());
+                                                if !busy {
+                                                    break;
+                                                }
+                                            }
+                                        })
+                                        .detach();
+                                    })),
+                            );
+                        }
+                        actions
+                            .child(
+                                Button::new("btn-check-updates")
+                                    .outline()
+                                    .compact()
+                                    .disabled(update_checking || update_downloading)
+                                    .label(if update_checking {
+                                        "正在检查..."
+                                    } else {
+                                        "检查更新"
+                                    })
+                                    .on_click(cx.listener(move |_this, _, _, cx| {
+                                        app_check_update.update(cx, |app, cx| {
+                                            app.check_updates(true, cx);
+                                        });
+                                        let app_watch = app_check_update.clone();
+                                        cx.spawn(async move |this, cx| {
+                                            for _ in 0..150 {
+                                                cx.background_executor()
+                                                    .timer(std::time::Duration::from_millis(200))
+                                                    .await;
+                                                let busy = app_watch.read_with(cx, |app, _| {
+                                                    app.update.checking || app.update.downloading
+                                                });
+                                                let _ = this.update(cx, |_, cx| cx.notify());
+                                                if !busy {
+                                                    break;
+                                                }
+                                            }
+                                        })
+                                        .detach();
+                                    })),
+                            )
+                            .into_any_element()
+                    },
+                    false,
+                    is_hit(win, "pref-about-check-updates"),
                     p,
                 ),
                 info_row(

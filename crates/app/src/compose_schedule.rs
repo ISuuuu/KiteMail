@@ -8,7 +8,31 @@
 //! 只做「算出时间戳」这件事，不碰 UI 与状态；调用方把时间戳交给 worker
 //! 入队（`MailRequest::SendDraft { send_at: Some(剩余秒数) }`）。
 
+use std::sync::{OnceLock, RwLock};
+
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, Local, TimeZone, Timelike};
+
+static DATETIME_STYLE: OnceLock<RwLock<(String, String)>> = OnceLock::new();
+
+fn datetime_style_lock() -> &'static RwLock<(String, String)> {
+    DATETIME_STYLE.get_or_init(|| RwLock::new(("system".to_string(), "system".to_string())))
+}
+
+/// 同步当前偏好的 `date_style` / `clock_style`，供无 `HylkiApp` 上下文的格式化辅助函数使用。
+pub(crate) fn set_datetime_style(date_style: &str, clock_style: &str) {
+    if let Ok(mut guard) = datetime_style_lock().write() {
+        guard.0 = date_style.to_string();
+        guard.1 = clock_style.to_string();
+    }
+}
+
+/// 获取当前缓存的 `(date_style, clock_style)`。
+pub(crate) fn current_datetime_style() -> (String, String) {
+    datetime_style_lock()
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| ("system".to_string(), "system".to_string()))
+}
 
 /// 一个预设：菜单里显示的文字 + 对应的本地时间戳（秒）。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -17,9 +41,10 @@ pub(crate) struct LaterPreset {
     pub(crate) at: i64,
 }
 
-/// `hour`:00 的显示文字（`18:00`）。
-fn clock_label(hour: u32) -> String {
-    format!("{hour:02}:00")
+/// 按 `clock_style` 格式化预设时间点（`18:00` / `6:00 PM`）。
+fn clock_label_for(at_ts: i64, hour: u32, clock_style: &str) -> String {
+    let fallback = format!("{hour:02}:00");
+    kitemail_mail_core::format_message_date(at_ts, &fallback, "system", clock_style, at_ts)
 }
 
 /// `days` 天后 `hour`:00 的本地时间戳（对齐原版 `preset_time_from`）。
@@ -48,41 +73,55 @@ fn days_until(today: u32, weekday: u32) -> i64 {
 
 /// 当前时刻的定时发送预设（就近在前）。
 pub(crate) fn later_presets() -> Vec<LaterPreset> {
-    later_presets_at(&Local::now())
+    let (_, clock_style) = current_datetime_style();
+    later_presets_at_with_style(&Local::now(), &clock_style)
 }
 
 /// 以给定时刻为基准算预设，便于测试固定「今天」。
+#[cfg(test)]
 fn later_presets_at<Tz: TimeZone>(now: &DateTime<Tz>) -> Vec<LaterPreset> {
+    later_presets_at_with_style(now, "24h")
+}
+
+fn later_presets_at_with_style<Tz: TimeZone>(
+    now: &DateTime<Tz>,
+    clock_style: &str,
+) -> Vec<LaterPreset> {
     let today = now.weekday().num_days_from_monday();
     let mut presets = Vec::new();
 
     // 今天 18:00——只在 17:00 之前有意义，否则「今晚」已经过去了。
     if now.hour() < 17 {
+        let at = preset_time_from(now, 0, 18);
         presets.push(LaterPreset {
-            label: format!("今天 {}", clock_label(18)),
-            at: preset_time_from(now, 0, 18),
+            label: format!("今天 {}", clock_label_for(at, 18, clock_style)),
+            at,
         });
     }
+    let at_morn = preset_time_from(now, 1, 8);
     presets.push(LaterPreset {
-        label: format!("明天上午 {}", clock_label(8)),
-        at: preset_time_from(now, 1, 8),
+        label: format!("明天上午 {}", clock_label_for(at_morn, 8, clock_style)),
+        at: at_morn,
     });
+    let at_aft = preset_time_from(now, 1, 13);
     presets.push(LaterPreset {
-        label: format!("明天下午 {}", clock_label(13)),
-        at: preset_time_from(now, 1, 13),
+        label: format!("明天下午 {}", clock_label_for(at_aft, 13, clock_style)),
+        at: at_aft,
     });
     // 周五的「明天」已经是周六，这条就没必要了。
     if today < 4 {
+        let at_sat = preset_time_from(now, days_until(today, 5), 8);
         presets.push(LaterPreset {
-            label: format!("周六上午 {}", clock_label(8)),
-            at: preset_time_from(now, days_until(today, 5), 8),
+            label: format!("周六上午 {}", clock_label_for(at_sat, 8, clock_style)),
+            at: at_sat,
         });
     }
     // 周日的「明天上午」就是周一，避免出现两条一样的。
     if today != 6 {
+        let at_mon = preset_time_from(now, days_until(today, 0), 8);
         presets.push(LaterPreset {
-            label: format!("周一上午 {}", clock_label(8)),
-            at: preset_time_from(now, days_until(today, 0), 8),
+            label: format!("周一上午 {}", clock_label_for(at_mon, 8, clock_style)),
+            at: at_mon,
         });
     }
     presets
@@ -135,18 +174,14 @@ pub(crate) fn parse_schedule_input(text: &str, now: DateTime<Local>) -> Result<i
     Ok(at.timestamp())
 }
 
-/// 把时间戳格式化成写信栏里的提示文字（`11月23日 08:00`，跨年才带年份）。
+/// 把时间戳按 `prefs.date_style` / `prefs.clock_style` 格式化成写信栏里的提示文字。
 pub(crate) fn schedule_label(at: i64) -> String {
-    let Some(dt) = Local.timestamp_opt(at, 0).single() else {
-        return String::new();
-    };
-    let now = Local::now();
-    let hm = format!("{:02}:{:02}", dt.hour(), dt.minute());
-    if dt.year() == now.year() {
-        format!("{}月{}日 {}", dt.month(), dt.day(), hm)
-    } else {
-        format!("{}年{}月{}日 {}", dt.year(), dt.month(), dt.day(), hm)
-    }
+    let (date_style, clock_style) = current_datetime_style();
+    schedule_label_with_style(at, &date_style, &clock_style)
+}
+
+fn schedule_label_with_style(at: i64, date_style: &str, clock_style: &str) -> String {
+    kitemail_mail_core::format_message_datetime(at, "", date_style, clock_style)
 }
 
 #[cfg(test)]

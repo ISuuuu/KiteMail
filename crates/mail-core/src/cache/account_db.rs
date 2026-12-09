@@ -4097,12 +4097,14 @@ impl AccountDb {
 
         if let Some(content_conn) = self.open_existing_content_conn()? {
             let _ = content_conn.execute("DELETE FROM message_bodies", []);
-            let _ = content_conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+            let _ = content_conn.execute_batch(
+                "PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA wal_checkpoint(TRUNCATE);",
+            );
         }
         delete_attachment_files(self.attachments_dir.as_deref(), &old_paths);
-        let _ = self
-            .mail_conn
-            .execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        let _ = self.mail_conn.execute_batch(
+            "PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA wal_checkpoint(TRUNCATE);",
+        );
         Ok(cleared)
     }
 
@@ -4133,6 +4135,16 @@ impl AccountDb {
 
         self.delete_content_bodies_for_ids(&target_ids);
         delete_attachment_files(self.attachments_dir.as_deref(), &old_paths);
+        if pruned > 0 || !old_paths.is_empty() {
+            if let Ok(Some(content_conn)) = self.open_existing_content_conn() {
+                let _ = content_conn.execute_batch(
+                    "PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA wal_checkpoint(TRUNCATE);",
+                );
+            }
+            let _ = self.mail_conn.execute_batch(
+                "PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA wal_checkpoint(TRUNCATE);",
+            );
+        }
         Ok(pruned)
     }
 
@@ -6726,5 +6738,124 @@ mod tests {
             assert_eq!(page.total, 1, "query={query}");
             assert_eq!(page.items[0].uid, 1, "query={query}");
         }
+    }
+
+    #[test]
+    fn clear_message_bodies_and_prune_vacuum_reclaim_space() {
+        let dir = std::env::temp_dir().join(format!(
+            "kitemail-vacuum-test-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut db = AccountDb::open_in_dir(1, 1, &dir).unwrap();
+        let folders = db
+            .sync_folders_with_flags(&[(
+                RemoteFolder {
+                    name: "收件箱".to_string(),
+                    path: "INBOX".to_string(),
+                    unread_count: 0,
+                    total_count: 0,
+                },
+                false,
+            )])
+            .unwrap();
+        let inbox_ext_id = folders[0].id;
+        let (_, inbox_local_id) = decode_scoped_id(inbox_ext_id).unwrap();
+
+        let h1 = mk_header(1, "<v1@x.com>", "Vacuum Test 1");
+        let h2 = mk_header(2, "<v2@x.com>", "Vacuum Test 2");
+        db.commit_folder_headers_with_remote_at(
+            inbox_local_id,
+            1,
+            &[(h1, String::new()), (h2, String::new())],
+            None,
+            1_700_000_100,
+        )
+        .unwrap();
+
+        let req = super::FolderPageRequest {
+            query: "",
+            quick_filters: crate::QuickFilterSet::default(),
+            sort: crate::MessageSort::DateNewest,
+            own_emails: &[],
+            contact_emails_lower: &[],
+            offset: 0,
+            limit: 10,
+        };
+        let page = db
+            .list_messages_page_with_options(inbox_local_id, inbox_ext_id, &req)
+            .unwrap();
+        let (_, m1) = decode_scoped_id(page.items[0].id).unwrap();
+        let (_, m2) = decode_scoped_id(page.items[1].id).unwrap();
+
+        let empty_meta = super::MessageBodyMeta {
+            unsubscribe_url: None,
+            unsubscribe_one_click: false,
+            auth_results: None,
+            receipt: None,
+            sender_check: None,
+        };
+        let big_text = "A".repeat(160 * 1024);
+        db.store_message_body_with_html(m1, &big_text, None, &[], &empty_meta)
+            .unwrap();
+        db.store_message_body_with_html(m2, &big_text, None, &[], &empty_meta)
+            .unwrap();
+
+        let content_db_total_bytes = || {
+            let main = std::fs::metadata(dir.join("content.db"))
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let wal = std::fs::metadata(dir.join("content.db-wal"))
+                .map(|m| m.len())
+                .unwrap_or(0);
+            main + wal
+        };
+        let size_before = content_db_total_bytes();
+        assert!(size_before > 100 * 1024, "size_before={size_before}");
+
+        let cleared = db.clear_message_bodies().unwrap();
+        assert_eq!(cleared, 2);
+
+        let size_after_clear = content_db_total_bytes();
+        assert!(
+            size_after_clear < size_before / 2,
+            "expected VACUUM after clear_message_bodies to shrink content.db: before={size_before}, after={size_after_clear}"
+        );
+        let mail_freelist: i64 = db
+            .mail_conn
+            .query_row("PRAGMA freelist_count;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mail_freelist, 0);
+
+        // 再写入一条并标记为 40 天前缓存，验证 prune_expired_downloads 同样执行 VACUUM 收缩
+        db.store_message_body_with_html(m1, &big_text, None, &[], &empty_meta)
+            .unwrap();
+        let size_before_prune = content_db_total_bytes();
+        assert!(
+            size_before_prune > 100 * 1024,
+            "size_before_prune={size_before_prune}"
+        );
+
+        let now_ts = chrono::Utc::now().timestamp();
+        let old_ts = now_ts - 40 * 86_400;
+        db.mail_conn
+            .execute(
+                "UPDATE messages SET body_cached_at = ?1 WHERE id = ?2",
+                params![old_ts, m1],
+            )
+            .unwrap();
+
+        let pruned = db.prune_expired_downloads(30, now_ts).unwrap();
+        assert_eq!(pruned, 1);
+        let size_after_prune = content_db_total_bytes();
+        assert!(
+            size_after_prune < size_before_prune / 2,
+            "expected VACUUM after prune_expired_downloads to shrink content.db: before={size_before_prune}, after={size_after_prune}"
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
