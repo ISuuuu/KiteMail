@@ -848,36 +848,17 @@ fn row_context_menu(
                     })),
                 )
             })
-            .submenu("稍后提醒", window, cx, move |mut sub, _, _| {
-                let now_ts = chrono::Local::now().timestamp();
-                let options: [(&str, i64); 5] = [
-                    ("今天晚些时候", now_ts + 3 * 3600),
-                    ("明天", now_ts + 24 * 3600),
-                    ("本周末", now_ts + 3 * 24 * 3600),
-                    ("下周一", now_ts + 7 * 24 * 3600),
-                    ("自定义...", now_ts + 2 * 24 * 3600),
-                ];
-                for (label, until_ts) in options {
-                    let e_sn = entity_for_snooze.clone();
-                    sub = sub.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+            .submenu("稍后提醒", window, cx, move |sub, _, _| {
+                let e_sn = entity_for_snooze.clone();
+                crate::ui::reader_shared::append_snooze_menu_items(
+                    sub,
+                    snoozed_until_ts,
+                    Rc::new(move |until_ts, label, _, cx| {
                         e_sn.update(cx, |this, cx| {
                             this.snooze_message(account_id, message_id, until_ts, label, cx);
                         });
-                    }));
-                }
-                if snoozed_until_ts > 0 {
-                    let e_unsnooze = entity_for_snooze.clone();
-                    sub = sub
-                        .separator()
-                        .item(
-                            PopupMenuItem::new("取消稍后提醒").on_click(move |_, _, cx| {
-                                e_unsnooze.update(cx, |this, cx| {
-                                    this.snooze_message(account_id, message_id, 0, "", cx);
-                                });
-                            }),
-                        );
-                }
-                sub
+                    }),
+                )
             });
         // 演示模式仅支持本地 seen / flagged / 回复 / 复制 / 原文 / 导出项；
         // 归档 / 标垃圾 / 移动 / 删除仅真实账号可用。
@@ -1054,17 +1035,65 @@ fn visible_columns(app: &HylkiApp, list: &EffectiveList) -> Vec<ListColumn> {
         .collect()
 }
 
-fn column_sort_for(col: ListColumn, current_sort: MessageSort) -> MessageSort {
+pub(crate) fn ui_text_scale_factor(ui_text_scale_percent: u32) -> f32 {
+    kitemail_mail_core::config::clamp_ui_text_scale(ui_text_scale_percent) as f32 / 100.0
+}
+
+pub(crate) fn scaled_wide_row_height(ui_text_scale_percent: u32) -> f32 {
+    WIDE_ROW_HEIGHT * ui_text_scale_factor(ui_text_scale_percent)
+}
+
+pub(crate) fn scaled_preview_max_height(preview_lines: u32, ui_text_scale_percent: u32) -> f32 {
+    preview_lines as f32 * 16.0 * ui_text_scale_factor(ui_text_scale_percent)
+}
+
+fn format_due_text(
+    snoozed_until_ts: i64,
+    date_style: &str,
+    clock_style: &str,
+    now_ts: i64,
+) -> String {
+    if snoozed_until_ts <= 0 {
+        return "—".to_string();
+    }
+    kitemail_mail_core::format_message_date(snoozed_until_ts, "", date_style, clock_style, now_ts)
+}
+
+fn column_sort_for(
+    col: ListColumn,
+    current_sort: MessageSort,
+    show_recipients: bool,
+) -> MessageSort {
     match col {
-        ListColumn::Date | ListColumn::Due => {
+        ListColumn::Date => {
             if current_sort == MessageSort::DateNewest {
                 MessageSort::DateOldest
             } else {
                 MessageSort::DateNewest
             }
         }
-        ListColumn::Sender | ListColumn::Recipients | ListColumn::Correspondents => {
-            if current_sort == MessageSort::SenderAsc {
+        ListColumn::Due => {
+            if current_sort == MessageSort::DueAsc {
+                MessageSort::DueDesc
+            } else {
+                MessageSort::DueAsc
+            }
+        }
+        ListColumn::Recipients => {
+            if current_sort == MessageSort::RecipientsAsc {
+                MessageSort::RecipientsDesc
+            } else {
+                MessageSort::RecipientsAsc
+            }
+        }
+        ListColumn::Sender | ListColumn::Correspondents => {
+            if show_recipients {
+                if current_sort == MessageSort::RecipientsAsc {
+                    MessageSort::RecipientsDesc
+                } else {
+                    MessageSort::RecipientsAsc
+                }
+            } else if current_sort == MessageSort::SenderAsc {
                 MessageSort::SenderDesc
             } else {
                 MessageSort::SenderAsc
@@ -1088,22 +1117,42 @@ fn column_sort_for(col: ListColumn, current_sort: MessageSort) -> MessageSort {
         ListColumn::Attachment => MessageSort::AttachmentFirst,
         ListColumn::Importance => MessageSort::ImportanceFirst,
         ListColumn::Tags => MessageSort::TagsAsc,
-        ListColumn::Replied => MessageSort::UnreadFirst,
+        ListColumn::Replied => MessageSort::RepliedFirst,
     }
 }
 
-fn column_sort_arrow(col: ListColumn, current_sort: MessageSort) -> Option<&'static str> {
+fn column_sort_arrow(
+    col: ListColumn,
+    current_sort: MessageSort,
+    show_recipients: bool,
+) -> Option<&'static str> {
     match (col, current_sort) {
-        (ListColumn::Date | ListColumn::Due, MessageSort::DateNewest) => Some(" ▾"),
-        (ListColumn::Date | ListColumn::Due, MessageSort::DateOldest) => Some(" ▴"),
-        (
-            ListColumn::Sender | ListColumn::Recipients | ListColumn::Correspondents,
-            MessageSort::SenderAsc,
-        ) => Some(" ▴"),
-        (
-            ListColumn::Sender | ListColumn::Recipients | ListColumn::Correspondents,
-            MessageSort::SenderDesc,
-        ) => Some(" ▾"),
+        (ListColumn::Date, MessageSort::DateNewest) => Some(" ▾"),
+        (ListColumn::Date, MessageSort::DateOldest) => Some(" ▴"),
+        (ListColumn::Due, MessageSort::DueAsc) => Some(" ▴"),
+        (ListColumn::Due, MessageSort::DueDesc) => Some(" ▾"),
+        (ListColumn::Recipients, MessageSort::RecipientsAsc) => Some(" ▴"),
+        (ListColumn::Recipients, MessageSort::RecipientsDesc) => Some(" ▾"),
+        (ListColumn::Sender | ListColumn::Correspondents, MessageSort::RecipientsAsc)
+            if show_recipients =>
+        {
+            Some(" ▴")
+        }
+        (ListColumn::Sender | ListColumn::Correspondents, MessageSort::RecipientsDesc)
+            if show_recipients =>
+        {
+            Some(" ▾")
+        }
+        (ListColumn::Sender | ListColumn::Correspondents, MessageSort::SenderAsc)
+            if !show_recipients =>
+        {
+            Some(" ▴")
+        }
+        (ListColumn::Sender | ListColumn::Correspondents, MessageSort::SenderDesc)
+            if !show_recipients =>
+        {
+            Some(" ▾")
+        }
         (ListColumn::Subject, MessageSort::SubjectAsc) => Some(" ▴"),
         (ListColumn::Subject, MessageSort::SubjectDesc) => Some(" ▾"),
         (ListColumn::Account, MessageSort::AccountAsc) => Some(" ▴"),
@@ -1112,6 +1161,7 @@ fn column_sort_arrow(col: ListColumn, current_sort: MessageSort) -> Option<&'sta
         (ListColumn::Attachment, MessageSort::AttachmentFirst) => Some(" ▾"),
         (ListColumn::Importance, MessageSort::ImportanceFirst) => Some(" ▾"),
         (ListColumn::Tags, MessageSort::TagsAsc) => Some(" ▴"),
+        (ListColumn::Replied, MessageSort::RepliedFirst) => Some(" ▾"),
         _ => None,
     }
 }
@@ -1190,7 +1240,9 @@ fn render_headings_bar(
     let mut bar = h_flex()
         .id("list-headings-bar")
         .w_full()
-        .h(px(28.0))
+        .h(px(
+            28.0 * ui_text_scale_factor(app.prefs.ui_text_scale_percent)
+        ))
         .flex_shrink_0()
         .px(px(14.0))
         .gap_2()
@@ -1211,9 +1263,9 @@ fn render_headings_bar(
     bar = bar.child(div().w(px(10.0)).flex_shrink_0());
 
     for &(col, width) in wide_columns {
-        let arrow = column_sort_arrow(col, current_sort);
+        let arrow = column_sort_arrow(col, current_sort, show_recipients);
         let is_sorted = arrow.is_some();
-        let next_sort = column_sort_for(col, current_sort);
+        let next_sort = column_sort_for(col, current_sort, show_recipients);
         let label_text = match col {
             ListColumn::Sender if show_recipients => "收件人",
             ListColumn::Star => "★",
@@ -1292,6 +1344,7 @@ struct RowRenderShared<'a> {
     show_recipients: bool,
     list_focused: bool,
     now_ts: i64,
+    ui_text_scale_percent: u32,
     list: EffectiveList,
     wide_columns: &'a [(ListColumn, f32)],
     date_style: &'a str,
@@ -1374,7 +1427,7 @@ fn message_row(
         .id(("msg", msg_id))
         .flex_shrink_0()
         .when(is_wide, |r| {
-            r.h(px(WIDE_ROW_HEIGHT))
+            r.h(px(scaled_wide_row_height(shared.ui_text_scale_percent)))
                 .mx(px(6.0))
                 .px(px(8.0))
                 .gap_2()
@@ -1653,7 +1706,7 @@ fn message_row(
                     .gap_1()
                     .overflow_hidden()
                     .children(tag_pills(&msg.tags, &app.available_tags, active_sel, p)),
-                ListColumn::Date | ListColumn::Due => div()
+                ListColumn::Date => div()
                     .w(px(width))
                     .flex_shrink_0()
                     .truncate()
@@ -1665,6 +1718,28 @@ fn message_row(
                         p.text_muted
                     })
                     .child(SharedString::from(date_text.clone())),
+                ListColumn::Due => {
+                    let due_text = format_due_text(
+                        msg.snoozed_until_ts,
+                        shared.date_style,
+                        shared.clock_style,
+                        shared.now_ts,
+                    );
+                    div()
+                        .w(px(width))
+                        .flex_shrink_0()
+                        .truncate()
+                        .text_right()
+                        .text_xs()
+                        .text_color(if active_sel {
+                            p.accent_fg
+                        } else if msg.snoozed_until_ts > 0 {
+                            p.accent
+                        } else {
+                            p.text_muted
+                        })
+                        .child(SharedString::from(due_text))
+                }
                 ListColumn::Subject => h_flex()
                     .flex_1()
                     .min_w(px(80.0))
@@ -1937,8 +2012,11 @@ fn message_row(
                                         .text_xs()
                                         .when(preview_lines == 1, |d| d.truncate())
                                         .when(preview_lines > 1, |d| {
-                                            d.max_h(px(preview_lines as f32 * 16.0))
-                                                .overflow_hidden()
+                                            d.max_h(px(scaled_preview_max_height(
+                                                preview_lines,
+                                                shared.ui_text_scale_percent,
+                                            )))
+                                            .overflow_hidden()
                                         })
                                         // 摘要 50% 透明度（原版 .message-preview）；
                                         // WP-01：聚焦选中行反白 accent_fg。
@@ -2047,6 +2125,7 @@ pub(crate) fn render(
         && app.right_mode != RightPaneMode::Compose;
     let date_style = app.prefs.date_style.clone();
     let clock_style = app.prefs.clock_style.clone();
+    let ui_text_scale_percent = app.prefs.ui_text_scale_percent;
     let slot_py = if is_wide { 1.0 } else { 2.0 };
 
     let count_text = if drafts_view {
@@ -2331,6 +2410,7 @@ pub(crate) fn render(
                                 show_recipients,
                                 list_focused,
                                 now_ts,
+                                ui_text_scale_percent,
                                 list: if vm.drafts_view {
                                     EffectiveList {
                                         layout:
@@ -3092,5 +3172,69 @@ mod tests {
         assert_eq!(state.item_count(), 5);
         assert_eq!(state.logical_scroll_top().item_ix, 5);
         assert_eq!(state.logical_scroll_top().offset_in_item, px(0.0));
+    }
+
+    #[test]
+    fn wide_row_and_preview_heights_scale_with_ui_text_scale() {
+        assert!((scaled_wide_row_height(100) - WIDE_ROW_HEIGHT).abs() < 1e-4);
+        assert!((scaled_wide_row_height(135) - WIDE_ROW_HEIGHT * 1.35).abs() < 1e-4);
+        assert!((scaled_wide_row_height(150) - WIDE_ROW_HEIGHT * 1.5).abs() < 1e-4);
+        assert!((scaled_wide_row_height(999) - WIDE_ROW_HEIGHT * 1.5).abs() < 1e-4);
+
+        assert!((scaled_preview_max_height(2, 100) - 32.0).abs() < 1e-4);
+        assert!((scaled_preview_max_height(2, 150) - 48.0).abs() < 1e-4);
+        assert!((scaled_preview_max_height(3, 120) - 57.6).abs() < 1e-4);
+        assert!((scaled_preview_max_height(3, 135) - 64.8).abs() < 1e-4);
+    }
+
+    #[test]
+    fn due_column_renders_snooze_time_and_sorts_by_real_fields() {
+        assert_eq!(format_due_text(0, "system", "24h", 1_700_000_000), "—");
+        assert_eq!(format_due_text(-10, "system", "24h", 1_700_000_000), "—");
+        let formatted = format_due_text(1_700_003_600, "system", "24h", 1_700_000_000);
+        assert_ne!(formatted, "—");
+        assert!(!formatted.is_empty());
+
+        assert_eq!(
+            column_sort_for(ListColumn::Due, MessageSort::DateNewest, false),
+            MessageSort::DueAsc
+        );
+        assert_eq!(
+            column_sort_for(ListColumn::Due, MessageSort::DueAsc, false),
+            MessageSort::DueDesc
+        );
+        assert_eq!(
+            column_sort_arrow(ListColumn::Due, MessageSort::DueAsc, false),
+            Some(" ▴")
+        );
+        assert_eq!(
+            column_sort_arrow(ListColumn::Due, MessageSort::DueDesc, false),
+            Some(" ▾")
+        );
+        assert_eq!(
+            column_sort_arrow(ListColumn::Due, MessageSort::DateNewest, false),
+            None
+        );
+
+        assert_eq!(
+            column_sort_for(ListColumn::Recipients, MessageSort::DateNewest, false),
+            MessageSort::RecipientsAsc
+        );
+        assert_eq!(
+            column_sort_for(ListColumn::Correspondents, MessageSort::DateNewest, true),
+            MessageSort::RecipientsAsc
+        );
+        assert_eq!(
+            column_sort_for(ListColumn::Correspondents, MessageSort::DateNewest, false),
+            MessageSort::SenderAsc
+        );
+        assert_eq!(
+            column_sort_for(ListColumn::Replied, MessageSort::DateNewest, false),
+            MessageSort::RepliedFirst
+        );
+        assert_eq!(
+            column_sort_arrow(ListColumn::Replied, MessageSort::RepliedFirst, false),
+            Some(" ▾")
+        );
     }
 }

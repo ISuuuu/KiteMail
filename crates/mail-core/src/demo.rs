@@ -718,6 +718,47 @@ impl DemoStore {
                         .then_with(|| b.date_ts.cmp(&a.date_ts))
                 });
             }
+            MessageSort::DueAsc => {
+                items.sort_by(|a, b| {
+                    let a_none = a.snoozed_until_ts <= 0;
+                    let b_none = b.snoozed_until_ts <= 0;
+                    a_none
+                        .cmp(&b_none)
+                        .then_with(|| a.snoozed_until_ts.cmp(&b.snoozed_until_ts))
+                        .then_with(|| b.date_ts.cmp(&a.date_ts))
+                });
+            }
+            MessageSort::DueDesc => {
+                items.sort_by(|a, b| {
+                    b.snoozed_until_ts
+                        .cmp(&a.snoozed_until_ts)
+                        .then_with(|| b.date_ts.cmp(&a.date_ts))
+                });
+            }
+            MessageSort::RecipientsAsc => {
+                items.sort_by(|a, b| {
+                    a.recipients
+                        .to_lowercase()
+                        .cmp(&b.recipients.to_lowercase())
+                        .then_with(|| b.date_ts.cmp(&a.date_ts))
+                });
+            }
+            MessageSort::RecipientsDesc => {
+                items.sort_by(|a, b| {
+                    b.recipients
+                        .to_lowercase()
+                        .cmp(&a.recipients.to_lowercase())
+                        .then_with(|| b.date_ts.cmp(&a.date_ts))
+                });
+            }
+            MessageSort::RepliedFirst => {
+                items.sort_by(|a, b| {
+                    b.answered
+                        .cmp(&a.answered)
+                        .then_with(|| b.forwarded.cmp(&a.forwarded))
+                        .then_with(|| b.date_ts.cmp(&a.date_ts))
+                });
+            }
         }
     }
 
@@ -1257,6 +1298,46 @@ mod tests {
         assert_eq!(
             filtered.items[0].tags,
             vec!["工作".to_string(), "个人".to_string()]
+        );
+    }
+
+    #[test]
+    fn sort_summaries_handles_due_recipients_and_replied() {
+        let mut store = DemoStore::new();
+        let mut items = store.inbox_messages.drain(..3).collect::<Vec<_>>();
+        items[0].recipients = "zoe@x.com".to_string();
+        items[0].snoozed_until_ts = 2_000;
+        items[0].answered = false;
+        items[0].forwarded = false;
+        items[1].recipients = "alice@x.com".to_string();
+        items[1].snoozed_until_ts = 0;
+        items[1].answered = true;
+        items[1].forwarded = false;
+        items[2].recipients = "bob@x.com".to_string();
+        items[2].snoozed_until_ts = 1_500;
+        items[2].answered = false;
+        items[2].forwarded = true;
+
+        let ids_sorted = |sort: MessageSort| -> Vec<u32> {
+            let mut copy = items.clone();
+            DemoStore::sort_summaries(&mut copy, sort);
+            copy.into_iter().map(|m| m.id).collect()
+        };
+        assert_eq!(
+            ids_sorted(MessageSort::DueAsc),
+            vec![items[2].id, items[0].id, items[1].id]
+        );
+        assert_eq!(
+            ids_sorted(MessageSort::DueDesc),
+            vec![items[0].id, items[2].id, items[1].id]
+        );
+        assert_eq!(
+            ids_sorted(MessageSort::RecipientsAsc),
+            vec![items[1].id, items[2].id, items[0].id]
+        );
+        assert_eq!(
+            ids_sorted(MessageSort::RepliedFirst),
+            vec![items[1].id, items[2].id, items[0].id]
         );
     }
 }

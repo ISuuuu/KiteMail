@@ -51,6 +51,33 @@ pub(crate) fn compare_message_summaries(
             .to_lowercase()
             .cmp(&b.tags.join(",").to_lowercase())
             .then_with(newest),
+        MessageSort::DueAsc => {
+            let a_none = a.snoozed_until_ts <= 0;
+            let b_none = b.snoozed_until_ts <= 0;
+            a_none
+                .cmp(&b_none)
+                .then_with(|| a.snoozed_until_ts.cmp(&b.snoozed_until_ts))
+                .then_with(newest)
+        }
+        MessageSort::DueDesc => b
+            .snoozed_until_ts
+            .cmp(&a.snoozed_until_ts)
+            .then_with(newest),
+        MessageSort::RecipientsAsc => a
+            .recipients
+            .to_lowercase()
+            .cmp(&b.recipients.to_lowercase())
+            .then_with(newest),
+        MessageSort::RecipientsDesc => b
+            .recipients
+            .to_lowercase()
+            .cmp(&a.recipients.to_lowercase())
+            .then_with(newest),
+        MessageSort::RepliedFirst => b
+            .answered
+            .cmp(&a.answered)
+            .then_with(|| b.forwarded.cmp(&a.forwarded))
+            .then_with(newest),
     }
 }
 
@@ -183,4 +210,80 @@ pub(crate) fn parallel_account_disk_query<T: Send>(
         }
         Ok(results)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_summary(
+        id: u32,
+        recipients: &str,
+        snoozed_until_ts: i64,
+        answered: bool,
+        forwarded: bool,
+        date_ts: i64,
+    ) -> MessageSummary {
+        MessageSummary {
+            id,
+            account_id: 1,
+            folder_id: 1,
+            folder_path: "INBOX".to_string(),
+            uid: id,
+            sender: "sender@example.com".to_string(),
+            subject: "Subj".to_string(),
+            preview: String::new(),
+            date_ts,
+            date_display: String::new(),
+            unread: false,
+            flagged: false,
+            has_attachment: false,
+            recipients: recipients.to_string(),
+            thread_count: 1,
+            importance: 0,
+            tags: Vec::new(),
+            answered,
+            forwarded,
+            snoozed_until_ts,
+        }
+    }
+
+    #[test]
+    fn compare_message_summaries_matches_due_recipients_and_replied_orders() {
+        let mut items = [
+            mk_summary(1, "zoe@x.com", 2_000, false, false, 100),
+            mk_summary(2, "alice@x.com", 0, true, false, 200),
+            mk_summary(3, "bob@x.com", 1_500, false, true, 300),
+        ];
+
+        items.sort_by(|a, b| compare_message_summaries(MessageSort::DueAsc, a, b));
+        assert_eq!(
+            items.iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![3, 1, 2]
+        );
+
+        items.sort_by(|a, b| compare_message_summaries(MessageSort::DueDesc, a, b));
+        assert_eq!(
+            items.iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![1, 3, 2]
+        );
+
+        items.sort_by(|a, b| compare_message_summaries(MessageSort::RecipientsAsc, a, b));
+        assert_eq!(
+            items.iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![2, 3, 1]
+        );
+
+        items.sort_by(|a, b| compare_message_summaries(MessageSort::RecipientsDesc, a, b));
+        assert_eq!(
+            items.iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![1, 3, 2]
+        );
+
+        items.sort_by(|a, b| compare_message_summaries(MessageSort::RepliedFirst, a, b));
+        assert_eq!(
+            items.iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![2, 3, 1]
+        );
+    }
 }
