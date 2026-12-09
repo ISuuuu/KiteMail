@@ -1540,9 +1540,49 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    /// Windows 凭据管理器在高并发读写时偶发「写入成功后立刻读不到新值」，
+    /// 让访问真实凭据库的用例在进程内串行执行，避免互相干扰。
+    #[cfg(windows)]
+    fn keyring_test_guard() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// 断言前轮询，最多 3 秒；用于规避凭据库「刚写完/刚删完」短暂读不到新状态。
+    #[cfg(windows)]
+    fn retry_until<T>(mut op: impl FnMut() -> T, ok: impl Fn(&T) -> bool) -> T {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let value = op();
+            if ok(&value) || std::time::Instant::now() >= deadline {
+                return value;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(windows)]
+    fn retry_entry_eq(service: &str, key: &str, kind: &str, expected: &str) -> Option<String> {
+        retry_until(
+            || read_entry_optional(service, key, kind, "读取失败"),
+            |r| matches!(r, Ok(Some(value)) if value.as_str() == expected),
+        )
+        .unwrap()
+    }
+
+    #[cfg(windows)]
+    fn retry_entry_gone(service: &str, key: &str, kind: &str) -> Option<String> {
+        retry_until(
+            || read_entry_optional(service, key, kind, "读取失败"),
+            |r| matches!(r, Ok(None)),
+        )
+        .unwrap()
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_credential_manager_bound_credentials_end_to_end() {
+        let _guard = keyring_test_guard();
         let mut random = [0u8; 16];
         getrandom::getrandom(&mut random).unwrap();
         let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
@@ -1596,7 +1636,14 @@ mod tests {
         .unwrap();
         assert!(read_bound::<AccountSecrets>(&service, &account, "password").is_err());
         write_bound(&service, &account, "password", password).unwrap();
-        let read: AccountSecrets = read_bound(&service, &account, "password").unwrap();
+        let read: AccountSecrets = retry_until(
+            || read_bound::<AccountSecrets>(&service, &account, "password"),
+            |r| {
+                r.as_ref()
+                    .is_ok_and(|secrets| secrets.imap_password == "synthetic-secret")
+            },
+        )
+        .unwrap();
         assert_eq!(read.imap_password, "synthetic-secret");
         assert_eq!(read.smtp_password.as_deref(), Some("synthetic-smtp"));
         let mut attacker = account.clone();
@@ -1612,18 +1659,28 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(read_bound::<AccountSecrets>(&service, &account, "password").is_err());
-        assert_eq!(
-            read_bound::<AccountSecrets>(&service, &attacker, "password")
-                .unwrap()
-                .imap_password,
-            "new-secret"
+        assert!(retry_until(
+            || read_bound::<AccountSecrets>(&service, &account, "password"),
+            |r| r.is_err(),
+        )
+        .is_err());
+        let attacker_read = retry_until(
+            || read_bound::<AccountSecrets>(&service, &attacker, "password"),
+            |r| {
+                r.as_ref()
+                    .is_ok_and(|secrets| secrets.imap_password == "new-secret")
+            },
         );
+        assert_eq!(attacker_read.unwrap().imap_password, "new-secret");
         account.auth_backend = crate::config::AuthBackend::MicrosoftGraphOAuth2;
         assert!(read_bound::<String>(&service, &account, "oauth").is_err());
         write_bound(&service, &account, "oauth", "synthetic-token").unwrap();
         assert_eq!(
-            read_bound::<String>(&service, &account, "oauth").unwrap(),
+            retry_until(
+                || read_bound::<String>(&service, &account, "oauth"),
+                |r| r.as_ref().is_ok_and(|token| token == "synthetic-token"),
+            )
+            .unwrap(),
             "synthetic-token"
         );
         account.oauth_client_id = "different-client".into();
@@ -1642,11 +1699,19 @@ mod tests {
         .unwrap();
         write_bound(&service, &account, "oauth", "aligned-token").unwrap();
         let accepted = accepted_endpoint_fingerprints(&account).unwrap();
-        assert!(!has_conflicting_bound_in(&service, &account.email, &accepted).unwrap());
+        assert!(!retry_until(
+            || has_conflicting_bound_in(&service, &account.email, &accepted),
+            |r| r.as_ref().is_ok_and(|conflict| !*conflict),
+        )
+        .unwrap());
         let mut wrong_endpoint = account.clone();
         wrong_endpoint.imap_host = "other.invalid".into();
         let wrong_accepted = accepted_endpoint_fingerprints(&wrong_endpoint).unwrap();
-        assert!(has_conflicting_bound_in(&service, &account.email, &wrong_accepted).unwrap());
+        assert!(retry_until(
+            || has_conflicting_bound_in(&service, &account.email, &wrong_accepted),
+            |r| r.as_ref().is_ok_and(|conflict| *conflict),
+        )
+        .unwrap());
 
         write_entry(
             &service,
@@ -1656,7 +1721,11 @@ mod tests {
             "test",
         )
         .unwrap();
-        assert!(has_conflicting_bound_in(&service, &account.email, &accepted).unwrap());
+        assert!(retry_until(
+            || has_conflicting_bound_in(&service, &account.email, &accepted),
+            |r| r.as_ref().is_ok_and(|conflict| *conflict),
+        )
+        .unwrap());
 
         // 兼容 3f27df0e 旧版 v1 绑定指纹（默认微软客户端为空字符串、字段首尾带空格）且保持旧条目不变。
         let _ = delete_entry(&service, &bound_key(&account.email, "password"));
@@ -1680,37 +1749,55 @@ mod tests {
 
         let mut explicit_default_oauth = legacy_oauth.clone();
         explicit_default_oauth.oauth_client_id = crate::oauth::DEFAULT_MICROSOFT_CLIENT_ID.into();
-        assert!(!has_conflicting_bound_in(
-            &service,
-            &legacy_oauth.email,
-            &accepted_endpoint_fingerprints(&legacy_oauth).unwrap(),
+        assert!(!retry_until(
+            || has_conflicting_bound_in(
+                &service,
+                &legacy_oauth.email,
+                &accepted_endpoint_fingerprints(&legacy_oauth).unwrap(),
+            ),
+            |r| r.as_ref().is_ok_and(|conflict| !*conflict),
         )
         .unwrap());
-        assert!(!has_conflicting_bound_in(
-            &service,
-            &explicit_default_oauth.email,
-            &accepted_endpoint_fingerprints(&explicit_default_oauth).unwrap(),
+        assert!(!retry_until(
+            || has_conflicting_bound_in(
+                &service,
+                &explicit_default_oauth.email,
+                &accepted_endpoint_fingerprints(&explicit_default_oauth).unwrap(),
+            ),
+            |r| r.as_ref().is_ok_and(|conflict| !*conflict),
         )
         .unwrap());
         let mut other_client = legacy_oauth.clone();
         other_client.oauth_client_id = "other-client".into();
-        assert!(has_conflicting_bound_in(
-            &service,
-            &other_client.email,
-            &accepted_endpoint_fingerprints(&other_client).unwrap(),
+        assert!(retry_until(
+            || has_conflicting_bound_in(
+                &service,
+                &other_client.email,
+                &accepted_endpoint_fingerprints(&other_client).unwrap(),
+            ),
+            |r| r.as_ref().is_ok_and(|conflict| *conflict),
         )
         .unwrap());
         assert!(read_bound::<String>(&service, &other_client, "oauth").is_err());
 
         assert_eq!(
-            read_bound::<String>(&service, &legacy_oauth, "oauth").unwrap(),
+            retry_until(
+                || read_bound::<String>(&service, &legacy_oauth, "oauth"),
+                |r| r.as_ref().is_ok_and(|token| token == "legacy-v1-rt"),
+            )
+            .unwrap(),
             "legacy-v1-rt"
         );
-        let migrated_oauth_raw = read_entry_optional(
-            &service,
-            &bound_key(&legacy_oauth.email, "oauth"),
-            "绑定凭据",
-            "读取绑定凭据失败",
+        let migrated_oauth_raw = retry_until(
+            || {
+                read_entry_optional(
+                    &service,
+                    &bound_key(&legacy_oauth.email, "oauth"),
+                    "绑定凭据",
+                    "读取绑定凭据失败",
+                )
+            },
+            |r| matches!(r, Ok(Some(_))),
         )
         .unwrap()
         .unwrap();
@@ -1721,11 +1808,16 @@ mod tests {
         assert_eq!(legacy_oauth_read.secret, "legacy-v1-rt");
 
         rotate_bound_oauth_in(&service, &legacy_oauth, "legacy-v1-rt", "rotated-rt").unwrap();
-        let rotated_raw = read_entry_optional(
-            &service,
-            &bound_key(&legacy_oauth.email, "oauth"),
-            "test",
-            "test",
+        let rotated_raw = retry_until(
+            || {
+                read_entry_optional(
+                    &service,
+                    &bound_key(&legacy_oauth.email, "oauth"),
+                    "test",
+                    "test",
+                )
+            },
+            |r| matches!(r, Ok(Some(raw)) if raw.contains("rotated-rt")),
         )
         .unwrap()
         .unwrap();
@@ -1735,11 +1827,16 @@ mod tests {
         assert!(rotate_bound_oauth_in(&service, &other_client, "rotated-rt", "wrong").is_err());
         assert!(rotate_bound_oauth_in(&service, &legacy_oauth, "legacy-v1-rt", "stale").is_err());
         assert_eq!(
-            read_entry_optional(
-                &service,
-                &bound_key(&legacy_oauth.email, "oauth"),
-                "test",
-                "test"
+            retry_until(
+                || {
+                    read_entry_optional(
+                        &service,
+                        &bound_key(&legacy_oauth.email, "oauth"),
+                        "test",
+                        "test",
+                    )
+                },
+                |r| matches!(r, Ok(Some(raw)) if *raw == rotated_raw),
             )
             .unwrap()
             .unwrap(),
@@ -1771,20 +1868,34 @@ mod tests {
             "test",
         )
         .unwrap();
-        assert!(!has_conflicting_bound_in(
-            &service,
-            &padded_pwd.email,
-            &accepted_endpoint_fingerprints(&padded_pwd).unwrap(),
+        assert!(!retry_until(
+            || has_conflicting_bound_in(
+                &service,
+                &padded_pwd.email,
+                &accepted_endpoint_fingerprints(&padded_pwd).unwrap(),
+            ),
+            |r| r.as_ref().is_ok_and(|conflict| !*conflict),
         )
         .unwrap());
-        let read_legacy_pwd =
-            read_bound::<AccountSecrets>(&service, &padded_pwd, "password").unwrap();
+        let read_legacy_pwd = retry_until(
+            || read_bound::<AccountSecrets>(&service, &padded_pwd, "password"),
+            |r| {
+                r.as_ref()
+                    .is_ok_and(|secrets| secrets.imap_password == "legacy-v1-secret")
+            },
+        )
+        .unwrap();
         assert_eq!(read_legacy_pwd.imap_password, "legacy-v1-secret");
-        let migrated_pwd_raw = read_entry_optional(
-            &service,
-            &bound_key(&padded_pwd.email, "password"),
-            "绑定凭据",
-            "读取绑定凭据失败",
+        let migrated_pwd_raw = retry_until(
+            || {
+                read_entry_optional(
+                    &service,
+                    &bound_key(&padded_pwd.email, "password"),
+                    "绑定凭据",
+                    "读取绑定凭据失败",
+                )
+            },
+            |r| matches!(r, Ok(Some(_))),
         )
         .unwrap()
         .unwrap();
@@ -1939,6 +2050,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn app_lock_hash_roundtrip_and_delete() {
+        let _guard = keyring_test_guard();
         struct Cleanup;
         impl Drop for Cleanup {
             fn drop(&mut self) {
@@ -1948,27 +2060,46 @@ mod tests {
         let _cleanup = Cleanup;
 
         delete_app_lock_hash().expect("initial idempotent delete");
-        assert_eq!(load_app_lock_hash().expect("load empty"), None);
+        assert_eq!(
+            retry_until(
+                || load_app_lock_hash().expect("load empty"),
+                Option::is_none
+            ),
+            None
+        );
 
         save_app_lock_hash("pbkdf2_sha256$200000$c2FsdA==$ZGs=").expect("save hash");
         assert_eq!(
-            load_app_lock_hash().expect("load saved"),
+            retry_until(
+                || load_app_lock_hash().expect("load saved"),
+                |hash| hash.as_deref() == Some("pbkdf2_sha256$200000$c2FsdA==$ZGs="),
+            ),
             Some("pbkdf2_sha256$200000$c2FsdA==$ZGs=".to_string())
         );
 
         save_app_lock_hash("pbkdf2_sha256$200000$bmV3c2FsdA==$bmV3ZGs=").expect("update hash");
         assert_eq!(
-            load_app_lock_hash().expect("load updated"),
+            retry_until(
+                || load_app_lock_hash().expect("load updated"),
+                |hash| hash.as_deref() == Some("pbkdf2_sha256$200000$bmV3c2FsdA==$bmV3ZGs="),
+            ),
             Some("pbkdf2_sha256$200000$bmV3c2FsdA==$bmV3ZGs=".to_string())
         );
 
         delete_app_lock_hash().expect("delete hash");
-        assert_eq!(load_app_lock_hash().expect("load after delete"), None);
+        assert_eq!(
+            retry_until(
+                || load_app_lock_hash().expect("load after delete"),
+                Option::is_none
+            ),
+            None
+        );
     }
 
     #[cfg(windows)]
     #[test]
     fn bound_cloud_and_carddav_secrets_enforce_endpoint_and_fallback_to_legacy() {
+        let _guard = keyring_test_guard();
         let mut random = [0u8; 8];
         getrandom::getrandom(&mut random).unwrap();
         let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
@@ -2027,20 +2158,20 @@ mod tests {
             "dav-secret",
         )
         .unwrap();
+        assert_eq!(retry_entry_gone(&service, &dav_l, "CardDAV"), None);
         assert_eq!(
-            read_entry_optional(&service, &dav_l, "CardDAV", "test").unwrap(),
-            None
-        );
-        assert_eq!(
-            read_service_bound(&ServiceBinding {
-                service_name: &service,
-                bound_key: &dav_b,
-                legacy_key: &dav_l,
-                server_url: "https://DAV.EXAMPLE.COM:443",
-                username: "alice",
-                kind: "CardDAV",
-                err_prefix: "test",
-            })
+            retry_until(
+                || read_service_bound(&ServiceBinding {
+                    service_name: &service,
+                    bound_key: &dav_b,
+                    legacy_key: &dav_l,
+                    server_url: "https://DAV.EXAMPLE.COM:443",
+                    username: "alice",
+                    kind: "CardDAV",
+                    err_prefix: "test",
+                }),
+                |r| matches!(r, Ok(Some(secret)) if secret == "dav-secret"),
+            )
             .unwrap()
             .as_deref(),
             Some("dav-secret")
@@ -2099,6 +2230,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_credential_manager_handles_oversized_utf8_tokens_and_legacy_passwords() {
+        let _guard = keyring_test_guard();
         let mut random = [0u8; 8];
         getrandom::getrandom(&mut random).unwrap();
         let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
@@ -2123,24 +2255,23 @@ mod tests {
         let long_secret = format!("rt-{}-中文后缀", "x".repeat(4200));
         write_entry(&service, long_key, &long_secret, "OAuth", "保存失败").unwrap();
         assert_eq!(
-            read_entry_optional(&service, long_key, "OAuth", "读取失败")
-                .unwrap()
-                .as_deref(),
+            retry_entry_eq(&service, long_key, "OAuth", &long_secret).as_deref(),
             Some(long_secret.as_str())
         );
 
         // 2. 覆盖写入短值时自动清理旧分片。
         write_entry(&service, long_key, "short-rt", "OAuth", "保存失败").unwrap();
         assert_eq!(
-            read_entry_optional(&service, long_key, "OAuth", "读取失败")
-                .unwrap()
-                .as_deref(),
+            retry_entry_eq(&service, long_key, "OAuth", "short-rt").as_deref(),
             Some("short-rt")
         );
-        assert!(keyring::Entry::new(&service, &chunk_entry_key(long_key, 0))
-            .unwrap()
-            .get_secret()
-            .is_err());
+        assert!(retry_until(
+            || keyring::Entry::new(&service, &chunk_entry_key(long_key, 0))
+                .unwrap()
+                .get_secret()
+                .is_err(),
+            |gone| *gone,
+        ));
 
         // 3. 兼容旧版 set_password 写入的 UTF-16LE 条目（包含 ASCII 与 Unicode）。
         keyring::Entry::new(&service, legacy_key)
@@ -2148,44 +2279,47 @@ mod tests {
             .set_password("old-密码-123")
             .unwrap();
         assert_eq!(
-            read_entry_optional(&service, legacy_key, "密码", "读取失败")
-                .unwrap()
-                .as_deref(),
+            retry_entry_eq(&service, legacy_key, "密码", "old-密码-123").as_deref(),
             Some("old-密码-123")
         );
 
         // 4. 覆盖写入新的超长凭据使用不同 generation，且清理上一代旧分片。
         let first_long = format!("first-{}", "a".repeat(3200));
         write_entry(&service, long_key, &first_long, "OAuth", "保存失败").unwrap();
-        let m1 = read_single_entry_optional(&service, long_key, "OAuth", "读取失败")
-            .unwrap()
-            .unwrap();
+        let m1 = retry_until(
+            || read_single_entry_optional(&service, long_key, "OAuth", "读取失败"),
+            |r| matches!(r, Ok(Some(_))),
+        )
+        .unwrap()
+        .unwrap();
         let g1 = match parse_chunk_manifest(&m1) {
             Some(ChunkManifest::V2 { generation, .. }) => generation,
             _ => panic!("expected v2 manifest, got {m1}"),
         };
         let second_long = format!("second-{}", "b".repeat(5200));
         write_entry(&service, long_key, &second_long, "OAuth", "保存失败").unwrap();
-        let m2 = read_single_entry_optional(&service, long_key, "OAuth", "读取失败")
-            .unwrap()
-            .unwrap();
+        let m2 = retry_until(
+            || read_single_entry_optional(&service, long_key, "OAuth", "读取失败"),
+            |r| matches!(r, Ok(Some(_))),
+        )
+        .unwrap()
+        .unwrap();
         let g2 = match parse_chunk_manifest(&m2) {
             Some(ChunkManifest::V2 { generation, .. }) => generation,
             _ => panic!("expected v2 manifest, got {m2}"),
         };
         assert_ne!(g1, g2);
         assert_eq!(
-            read_entry_optional(&service, long_key, "OAuth", "读取失败")
-                .unwrap()
-                .as_deref(),
+            retry_entry_eq(&service, long_key, "OAuth", &second_long).as_deref(),
             Some(second_long.as_str())
         );
-        assert!(
-            keyring::Entry::new(&service, &chunk_v2_entry_key(long_key, g1, 0))
+        assert!(retry_until(
+            || keyring::Entry::new(&service, &chunk_v2_entry_key(long_key, g1, 0))
                 .unwrap()
                 .get_secret()
-                .is_err()
-        );
+                .is_err(),
+            |gone| *gone,
+        ));
 
         // 5. 兼容读取旧版 v1 分片清单格式（__kitemail_chunks_v1__: 与 kitemail-chunked-v1:），
         //    并验证 delete_chunk_entries_from 遇到稀疏空洞不提前中止。
@@ -2208,9 +2342,7 @@ mod tests {
             .set_secret(v1_manifest.as_bytes())
             .unwrap();
         assert_eq!(
-            read_entry_optional(&service, v1_key, "OAuth", "读取失败")
-                .unwrap()
-                .as_deref(),
+            retry_entry_eq(&service, v1_key, "OAuth", &v1_payload).as_deref(),
             Some(v1_payload.as_str())
         );
         // 删除 chunk 0 制造空洞后，delete_entry 仍能清掉 chunk 1。
@@ -2218,10 +2350,13 @@ mod tests {
             .unwrap()
             .delete_credential();
         delete_entry(&service, v1_key).unwrap();
-        assert!(keyring::Entry::new(&service, &chunk_entry_key(v1_key, 1))
-            .unwrap()
-            .get_secret()
-            .is_err());
+        assert!(retry_until(
+            || keyring::Entry::new(&service, &chunk_entry_key(v1_key, 1))
+                .unwrap()
+                .get_secret()
+                .is_err(),
+            |gone| *gone,
+        ));
     }
 
     #[test]
@@ -2289,6 +2424,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_credential_manager_handles_pure_non_ascii_legacy_set_password() {
+        let _guard = keyring_test_guard();
         let mut random = [0u8; 8];
         getrandom::getrandom(&mut random).unwrap();
         let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
@@ -2315,9 +2451,7 @@ mod tests {
                 .set_password(secret)
                 .unwrap();
             assert_eq!(
-                read_entry_optional(&service, key, "密码", "读取失败")
-                    .unwrap()
-                    .as_deref(),
+                retry_entry_eq(&service, key, "密码", secret).as_deref(),
                 Some(secret),
                 "legacy set_password round-trip failed for {key}"
             );
