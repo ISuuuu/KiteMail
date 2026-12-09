@@ -353,12 +353,15 @@ impl HylkiApp {
             &lock_passcode_input,
             |this, _, event: &InputEvent, cx| match event {
                 InputEvent::PressEnter { .. } => {
-                    this.submit_unlock_passcode(cx);
+                    if this.has_app_lock_passcode() {
+                        this.submit_unlock_passcode(cx);
+                    }
                 }
                 InputEvent::Change
-                    if this
-                        .lock_cooldown_until
-                        .is_none_or(|until| until <= Instant::now()) =>
+                    if this.has_app_lock_passcode()
+                        && this
+                            .lock_cooldown_until
+                            .is_none_or(|until| until <= Instant::now()) =>
                 {
                     this.lock_error = None;
                 }
@@ -517,17 +520,18 @@ impl HylkiApp {
                 HashMap::new(),
             )
         } else {
-            let (initial_app_lock_hash, initial_app_lock_error) =
-                match secrets::load_app_lock_hash() {
-                    Ok(hash) => (hash, None),
-                    Err(err) => (None, Some(err)),
-                };
-            let initial_app_locked = if initial_app_lock_hash.is_some() {
-                app_lock::is_lock_persisted_in(&data_dir)
-            } else {
+            let persisted_locked = app_lock::is_lock_persisted_in(&data_dir);
+            let resolution =
+                resolve_startup_app_lock(secrets::load_app_lock_hash(), persisted_locked);
+            if resolution.should_clear_persisted {
                 let _ = app_lock::set_lock_persisted_in(&data_dir, false);
-                false
-            };
+            }
+            if let Some(ref err) = resolution.error {
+                crate::app_log::log("WARN", "app_lock", &format_app_lock_load_error(err));
+            }
+            let initial_app_lock_hash = resolution.hash;
+            let initial_app_lock_error = resolution.error;
+            let initial_app_locked = resolution.locked;
             if let Some(ref tray_handle) = tray {
                 tray_handle.set_lock_enabled(initial_app_lock_hash.is_some());
             }
@@ -647,6 +651,12 @@ impl HylkiApp {
                 init_inflight_contacts,
             )
         };
+
+        let initial_lock_error = initial_app_lock_error
+            .as_deref()
+            .map(format_app_lock_load_error)
+            .map(SharedString::from);
+        let initial_lock_input_needs_focus = initial_app_locked && initial_app_lock_hash.is_some();
 
         let mut app = Self {
             focus_handle,
@@ -796,10 +806,10 @@ impl HylkiApp {
             collapsed_day_groups: HashSet::new(),
             app_locked: initial_app_locked,
             lock_passcode_input,
-            lock_error: None,
+            lock_error: initial_lock_error,
             lock_verifying: false,
             lock_cooldown_until: None,
-            lock_input_needs_focus: initial_app_locked,
+            lock_input_needs_focus: initial_lock_input_needs_focus,
             toast_hub: ToastHub {
                 status_line,
                 toasts: WindowToastQueue::default(),
@@ -923,14 +933,16 @@ impl HylkiApp {
             return app;
         }
 
-        if let Some(err) = initial_app_lock_error {
-            app.push_toast(
-                "app-lock-load-err",
-                ToastKind::Warning,
-                format!("无法读取锁屏密码配置：{err}"),
-                None,
-                cx,
-            );
+        if !app.app_locked {
+            if let Some(err) = initial_app_lock_error {
+                app.push_toast(
+                    "app-lock-load-err",
+                    ToastKind::Warning,
+                    format_app_lock_load_error(&err),
+                    None,
+                    cx,
+                );
+            }
         }
 
         // 启动时按偏好里的视图排序覆盖恢复当前视图的有效排序。
@@ -3157,5 +3169,211 @@ impl HylkiApp {
             }
         }
         self.close_modal(cx);
+    }
+
+    /// 凭据管理器读取异常时，由锁屏界面或隐私设置页触发的重试读取方法。
+    ///
+    /// - 再次读取失败时严禁清除持久化锁定标记，继续保持 Fail-Closed 锁定与错误提示；
+    /// - 读取到已有哈希时恢复解锁输入框；
+    /// - 仅当返回 `Ok(None)`（凭据管理器明确无锁屏密码）时才清理持久化标记并允许进入主界面。
+    pub(crate) fn reload_app_lock_hash(&mut self, cx: &mut Context<Self>) {
+        if self.demo_mode || self.lock_verifying {
+            return;
+        }
+        self.lock_verifying = true;
+        cx.notify();
+
+        let data_dir = config::data_dir();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let load_result = secrets::load_app_lock_hash();
+                    let persisted_locked = app_lock::is_lock_persisted_in(&data_dir);
+                    let resolution = resolve_startup_app_lock(load_result, persisted_locked);
+                    if resolution.should_clear_persisted {
+                        let _ = app_lock::set_lock_persisted_in(&data_dir, false);
+                    }
+                    resolution
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                app.lock_verifying = false;
+                if let Some(err) = outcome.error {
+                    let formatted = format_app_lock_load_error(&err);
+                    crate::app_log::log("WARN", "app_lock", &formatted);
+                    app.lock_error = Some(SharedString::from(formatted.clone()));
+                    if !app.app_locked {
+                        app.push_settings_or_main_toast(
+                            "app-lock-load-err",
+                            ToastKind::Warning,
+                            formatted,
+                            None,
+                            cx,
+                        );
+                    }
+                } else if let Some(hash) = outcome.hash {
+                    app.app_lock.app_lock_hash = Some(hash);
+                    if let Some(ref tray) = app.tray {
+                        tray.set_lock_enabled(true);
+                    }
+                    app.lock_error = None;
+                    if app.app_locked {
+                        app.lock_input_needs_focus = true;
+                    } else {
+                        app.push_settings_or_main_toast(
+                            "app-lock-load-err",
+                            ToastKind::Success,
+                            "已重新读取锁屏密码配置",
+                            None,
+                            cx,
+                        );
+                    }
+                } else {
+                    app.app_lock.app_lock_hash = None;
+                    if let Some(ref tray) = app.tray {
+                        tray.set_lock_enabled(false);
+                    }
+                    app.lock_error = None;
+                    if app.app_locked {
+                        app.app_locked = false;
+                        app.sync_mcp_lock();
+                        app.app_lock.lock_failed_attempts = 0;
+                        app.lock_cooldown_until = None;
+                        app.app_lock.lock_tracker.reset_after_unlock(Instant::now());
+                        if std::mem::take(&mut app.app_lock.restore_detached_compose_on_unlock) {
+                            app.pop_out_compose(cx);
+                        }
+                    }
+                }
+                app.with_settings_window(cx, |_, _, cx| cx.notify());
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct StartupAppLockResolution {
+    pub(super) hash: Option<String>,
+    pub(super) locked: bool,
+    pub(super) should_clear_persisted: bool,
+    pub(super) error: Option<String>,
+}
+
+pub(super) fn format_app_lock_load_error(err: &str) -> String {
+    format!("无法读取 Windows 凭据管理器中的锁屏密码：{err}")
+}
+
+/// 启动或重试阶段根据「凭据管理器读取结果 + 持久化锁定标记」判定初始锁定状态。
+///
+/// 遇到 `Err(_)` 时严禁清除持久化锁定标记：若上次退出处于锁定态，必须 Fail-Closed 保持锁定。
+pub(super) fn resolve_startup_app_lock(
+    load_result: Result<Option<String>, String>,
+    persisted_locked: bool,
+) -> StartupAppLockResolution {
+    match load_result {
+        Ok(Some(hash)) => StartupAppLockResolution {
+            hash: Some(hash),
+            locked: persisted_locked,
+            should_clear_persisted: false,
+            error: None,
+        },
+        Ok(None) => StartupAppLockResolution {
+            hash: None,
+            locked: false,
+            should_clear_persisted: persisted_locked,
+            error: None,
+        },
+        Err(err) => StartupAppLockResolution {
+            hash: None,
+            locked: persisted_locked,
+            should_clear_persisted: false,
+            error: Some(err),
+        },
+    }
+}
+
+#[cfg(test)]
+mod app_lock_startup_tests {
+    use super::*;
+
+    #[test]
+    fn resolves_present_hash_with_persisted_true_and_false() {
+        let locked = resolve_startup_app_lock(Ok(Some("hash-1".to_string())), true);
+        assert_eq!(
+            locked,
+            StartupAppLockResolution {
+                hash: Some("hash-1".to_string()),
+                locked: true,
+                should_clear_persisted: false,
+                error: None,
+            }
+        );
+
+        let unlocked = resolve_startup_app_lock(Ok(Some("hash-1".to_string())), false);
+        assert_eq!(
+            unlocked,
+            StartupAppLockResolution {
+                hash: Some("hash-1".to_string()),
+                locked: false,
+                should_clear_persisted: false,
+                error: None,
+            }
+        );
+    }
+
+    #[test]
+    fn resolves_absent_hash_and_clears_stale_persisted_flag() {
+        let stale = resolve_startup_app_lock(Ok(None), true);
+        assert_eq!(
+            stale,
+            StartupAppLockResolution {
+                hash: None,
+                locked: false,
+                should_clear_persisted: true,
+                error: None,
+            }
+        );
+
+        let clean = resolve_startup_app_lock(Ok(None), false);
+        assert_eq!(
+            clean,
+            StartupAppLockResolution {
+                hash: None,
+                locked: false,
+                should_clear_persisted: false,
+                error: None,
+            }
+        );
+    }
+
+    #[test]
+    fn fails_closed_on_credential_error_without_clearing_persisted_flag() {
+        let fail_closed =
+            resolve_startup_app_lock(Err("credential vault unavailable".to_string()), true);
+        assert_eq!(
+            fail_closed,
+            StartupAppLockResolution {
+                hash: None,
+                locked: true,
+                should_clear_persisted: false,
+                error: Some("credential vault unavailable".to_string()),
+            }
+        );
+
+        let unlocked_with_err =
+            resolve_startup_app_lock(Err("credential vault unavailable".to_string()), false);
+        assert_eq!(
+            unlocked_with_err,
+            StartupAppLockResolution {
+                hash: None,
+                locked: false,
+                should_clear_persisted: false,
+                error: Some("credential vault unavailable".to_string()),
+            }
+        );
     }
 }
