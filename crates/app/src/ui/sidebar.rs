@@ -657,6 +657,7 @@ fn unified_subrow(
     app: &HylkiApp,
     acc: &AccountConfig,
     folder: &FolderSummary,
+    show_unread: bool,
     p: &theme::HylkiPalette,
     cx: &mut Context<HylkiApp>,
 ) -> Stateful<Div> {
@@ -699,7 +700,7 @@ fn unified_subrow(
                 })
                 .child(SharedString::from(acc.display_label())),
         )
-        .when(unread > 0, |row| {
+        .when(unread > 0 && show_unread, |row| {
             row.child(count_pill(unread, is_selected, false, p))
         })
 }
@@ -714,6 +715,7 @@ fn unified_row_with_subrows(
     icon: IconName,
     label: &'static str,
     count: Option<(u32, bool)>,
+    show_unread: bool,
     selected: bool,
     multi_account: bool,
     expanded: bool,
@@ -752,7 +754,7 @@ fn unified_row_with_subrows(
             col.children(
                 subrows
                     .iter()
-                    .map(|(acc, folder)| unified_subrow(app, acc, folder, p, cx)),
+                    .map(|(acc, folder)| unified_subrow(app, acc, folder, show_unread, p, cx)),
             )
         })
         .into_any_element()
@@ -1879,6 +1881,8 @@ fn account_section(
     let sync_error = app.account_sync_errors.get(&acc_id).cloned();
     let sync_err_expanded = app.expanded_account_errors.contains(&acc_id);
     let fold_accounts = sb.fold_accounts;
+    let open_inbox_on_click = sb.focused && !sb.click_folds;
+    let header_inbox_target = menu_spec.inbox_target.clone();
 
     v_flex()
         .gap_0p5()
@@ -1894,6 +1898,13 @@ fn account_section(
                 .cursor_pointer()
                 .hover(|s| s.bg(p.accent_soft()))
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    // 专注「单击账号即折叠」关闭时，单击账号行直接进入该账号收件箱（对齐窄轨语义）。
+                    if open_inbox_on_click {
+                        if let Some((folder_id, folder_path)) = header_inbox_target.clone() {
+                            this.select_folder(acc_id, folder_id, folder_path, cx);
+                            return;
+                        }
+                    }
                     // 审计第 9 项：专注「折叠账号为头像」时只切换本次专注的展开，
                     // 不写持久折叠状态；其余情况沿用原有的折叠切换。
                     if fold_accounts {
@@ -2310,6 +2321,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                         IconName::Inbox,
                         "收件箱",
                         sb.unread_counts.then_some((unified_unread, false)),
+                        sb.unread_counts,
                         is_unified_selected,
                         multi_account,
                         expanded,
@@ -2343,6 +2355,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                         IconName::Mail,
                         "未读",
                         None,
+                        sb.unread_counts,
                         is_unread_selected,
                         multi_account,
                         false,
@@ -2360,6 +2373,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                         IconName::Star,
                         "已加星标",
                         None,
+                        sb.unread_counts,
                         is_starred_selected,
                         multi_account,
                         false,
@@ -2379,6 +2393,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                         IconName::Send,
                         "已发送",
                         None,
+                        sb.unread_counts,
                         is_sent_selected,
                         multi_account,
                         expanded,
@@ -2400,6 +2415,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                         IconName::FilePen,
                         "草稿箱",
                         sb.unread_counts.then_some((drafts_count, false)),
+                        sb.unread_counts,
                         is_drafts_selected,
                         multi_account,
                         expanded,
@@ -2419,6 +2435,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                         IconName::Archive,
                         "归档",
                         None,
+                        sb.unread_counts,
                         is_archive_selected,
                         multi_account,
                         expanded,
@@ -2438,6 +2455,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                         IconName::TriangleAlert,
                         "垃圾邮件",
                         None,
+                        sb.unread_counts,
                         is_junk_selected,
                         multi_account,
                         expanded,
@@ -2457,6 +2475,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                         IconName::Trash,
                         "已删除",
                         None,
+                        sb.unread_counts,
                         is_trash_selected,
                         multi_account,
                         expanded,
@@ -2474,6 +2493,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                         IconName::AlarmClock,
                         "稍后处理",
                         None,
+                        sb.unread_counts,
                         is_snoozed_selected,
                         multi_account,
                         false,
@@ -3281,67 +3301,69 @@ pub(crate) fn render_collapsed(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gp
                     })),
             ),
         )
-        // 统一收件箱图标按钮 + 右上角全账号未读迷你角标（固定不随账号区滚动）。
-        .child(
-            h_flex().flex_shrink_0().justify_center().pb_2().child(
-                div()
-                    .relative()
-                    .child(
-                        Button::new("rail-unified")
-                            .ghost()
-                            .compact()
-                            .icon(IconName::Inbox)
-                            .tooltip("统一收件箱")
-                            .selected(is_unified_selected)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.select_unified_view(CurrentView::UnifiedInbox, cx);
-                            })),
-                    )
-                    .when(unified_unread > 0 && sb.rail_dots, |el| {
-                        el.child(
-                            div()
-                                .absolute()
-                                .top(px(-2.0))
-                                .right(px(-2.0))
-                                .rounded_full()
-                                .w(px(8.0))
-                                .h(px(8.0))
-                                .bg(accent)
-                                .border_1()
-                                .border_color(sidebar_bg),
+        // 统一收件箱图标按钮 + 右上角全账号未读迷你角标（固定不随账号区滚动；遵循 sb.unified.inbox）。
+        .when(sb.unified.inbox, |el| {
+            el.child(
+                h_flex().flex_shrink_0().justify_center().pb_2().child(
+                    div()
+                        .relative()
+                        .child(
+                            Button::new("rail-unified")
+                                .ghost()
+                                .compact()
+                                .icon(IconName::Inbox)
+                                .tooltip("统一收件箱")
+                                .selected(is_unified_selected)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.select_unified_view(CurrentView::UnifiedInbox, cx);
+                                })),
                         )
-                    })
-                    .when(
-                        unified_unread > 0 && !sb.rail_dots && sb.unread_counts,
-                        |el| {
+                        .when(unified_unread > 0 && sb.rail_dots, |el| {
                             el.child(
                                 div()
                                     .absolute()
-                                    .top(px(-4.0))
-                                    .right(px(-6.0))
+                                    .top(px(-2.0))
+                                    .right(px(-2.0))
                                     .rounded_full()
-                                    .min_w(px(16.0))
-                                    .h(px(16.0))
+                                    .w(px(8.0))
+                                    .h(px(8.0))
                                     .bg(accent)
                                     .border_1()
-                                    .border_color(sidebar_bg)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .px_0p5()
-                                    .text_size(px(10.0))
-                                    .text_color(accent_fg)
-                                    .font_weight(gpui_kit::FontWeight::BOLD)
-                                    .child(SharedString::from(if unified_unread > 99 {
-                                        "99+".to_string()
-                                    } else {
-                                        unified_unread.to_string()
-                                    })),
+                                    .border_color(sidebar_bg),
                             )
-                        },
-                    ),
-            ),
-        )
+                        })
+                        .when(
+                            unified_unread > 0 && !sb.rail_dots && sb.unread_counts,
+                            |el| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(-4.0))
+                                        .right(px(-6.0))
+                                        .rounded_full()
+                                        .min_w(px(16.0))
+                                        .h(px(16.0))
+                                        .bg(accent)
+                                        .border_1()
+                                        .border_color(sidebar_bg)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .px_0p5()
+                                        .text_size(px(10.0))
+                                        .text_color(accent_fg)
+                                        .font_weight(gpui_kit::FontWeight::BOLD)
+                                        .child(SharedString::from(if unified_unread > 99 {
+                                            "99+".to_string()
+                                        } else {
+                                            unified_unread.to_string()
+                                        })),
+                                )
+                            },
+                        ),
+                ),
+            )
+        })
         // 账号头像滚动区（窄轨模式头像右上角未读角标始终显示）；
         // show_accounts 关闭时随宽栏一并隐藏（对齐原版 Show Accounts）。
         .when(sb.show_accounts, |el| {
@@ -3419,6 +3441,9 @@ pub(crate) fn render_collapsed(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gp
                                     this.sidebar_peek_open = true;
                                 } else {
                                     this.sidebar_hidden = false;
+                                    this.mutate_preferences(cx, |prefs| {
+                                        prefs.sidebar_collapsed = false;
+                                    });
                                 }
                                 // 专注模式下仅切换本次专注的临时展开态，不改动持久 collapsed_accounts。
                                 if this.focus_mode {

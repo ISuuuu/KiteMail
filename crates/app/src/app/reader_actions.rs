@@ -653,12 +653,15 @@ impl HylkiApp {
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_secs(2)).await;
             let _ = this.update(cx, |app, cx| {
-                if app.reader_session.read_mark_generation == generation
-                    && app
-                        .selected_message
-                        .as_ref()
-                        .is_some_and(|m| m.id == message_id)
-                {
+                let still_viewing = app
+                    .selected_message
+                    .as_ref()
+                    .is_some_and(|m| m.id == message_id)
+                    || app
+                        .reader_session
+                        .popout_message_windows
+                        .contains_key(&message_id);
+                if app.reader_session.read_mark_generation == generation && still_viewing {
                     app.mark_message_seen_now(account_id, message_id, uid, &folder_path);
                     if app.is_collapsed_thread_head(message_id) {
                         if let Some(detail) = app
@@ -2173,10 +2176,20 @@ impl HylkiApp {
             return;
         }
         let mark_shown = unread && self.prefs.read_mark_mode == "shown";
+        let mark_delay = unread && self.prefs.read_mark_mode == "delay";
         let is_collapsed_head = self.is_collapsed_thread_head(message_id);
         if self.demo_mode {
             if mark_shown {
                 self.mark_message_seen_now(account_id, message_id, uid, folder_path);
+            } else if mark_delay {
+                self.schedule_delayed_read_mark(
+                    self.reader_session.read_mark_generation,
+                    account_id,
+                    message_id,
+                    uid,
+                    folder_path.to_string(),
+                    cx,
+                );
             }
             if let Some(detail) = self.demo_message_detail(message_id) {
                 self.pop_out_message_window(detail, cx);
@@ -2191,10 +2204,29 @@ impl HylkiApp {
                     if is_collapsed_head {
                         self.mark_thread_same_folder_unread_seen(&detail);
                     }
+                } else if mark_delay {
+                    self.schedule_delayed_read_mark(
+                        self.reader_session.read_mark_generation,
+                        account_id,
+                        message_id,
+                        uid,
+                        folder_path.to_string(),
+                        cx,
+                    );
                 }
                 self.pop_out_message_window(detail, cx);
             }
             return;
+        }
+        if mark_delay {
+            self.schedule_delayed_read_mark(
+                self.reader_session.read_mark_generation,
+                account_id,
+                message_id,
+                uid,
+                folder_path.to_string(),
+                cx,
+            );
         }
         self.reader_session
             .pending_popout_message_ids
@@ -2443,14 +2475,24 @@ impl HylkiApp {
     /// WP-05：按「系统 → 链接打开方式」偏好打开邮件内链接。`system` 走
     /// gpui 的系统 shell；指定浏览器时优先探测其安装路径并用其打开，
     /// 未安装时回退系统默认。
+    /// 当前正文区的有效深色状态：优先遵循 `prefs.message_theme`，`"auto"` 时回落 `app.dark_mode`。
+    pub(crate) fn effective_message_dark(&self) -> bool {
+        match self.prefs.message_theme.as_str() {
+            "light" => false,
+            "dark" => true,
+            _ => self.dark_mode,
+        }
+    }
+
     pub(crate) fn toggle_message_bg_pick(&mut self, message_id: u32, cx: &mut Context<Self>) {
+        let default_dark = self.effective_message_dark();
         let next = match self
             .reader_session
             .message_bg_picks
             .get(&message_id)
             .copied()
         {
-            None => !self.dark_mode,
+            None => !default_dark,
             Some(picked_dark) => !picked_dark,
         };
         self.reader_session

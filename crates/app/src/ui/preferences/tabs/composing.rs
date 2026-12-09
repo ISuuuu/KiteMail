@@ -1,7 +1,7 @@
 //! 偏好设置 — 写信页（按需初始化回复头与附件提醒关键词输入状态）。
 
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
@@ -52,6 +52,23 @@ impl ComposingTabState {
                 .placeholder(DEFAULT_ATTACHMENT_KEYWORDS)
                 .default_value(prefs.attachment_reminder_keywords.clone())
         });
+        cx.subscribe(&reply_header_input, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                let app = this.app.clone();
+                this.apply_reply_header_input(&app, cx);
+            }
+        })
+        .detach();
+        cx.subscribe(
+            &attachment_keywords_input,
+            |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    let app = this.app.clone();
+                    this.apply_attachment_keywords_input(&app, cx);
+                }
+            },
+        )
+        .detach();
         Self {
             reply_header_input,
             attachment_keywords_input,
@@ -182,6 +199,10 @@ pub(crate) fn render_composing(
 
     let app_ref = app_entity.read(cx);
     let prefs = app_ref.prefs.clone();
+    let reply_dirty =
+        tab.reply_header_input.read(cx).value().trim() != prefs.reply_header_template.trim();
+    let kw_dirty = tab.attachment_keywords_input.read(cx).value().trim()
+        != prefs.attachment_reminder_keywords.trim();
     let mut from_options: Vec<(SharedString, String)> = vec![(
         SharedString::from("自动（使用当前查看账号）"),
         String::new(),
@@ -402,6 +423,14 @@ pub(crate) fn render_composing(
                                     })),
                             ),
                     )
+                    .when(reply_dirty, |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(p.accent)
+                                .child("有未应用的修改（按回车或点击「应用」生效）"),
+                        )
+                    })
                     .into_any_element(),
             ],
             p,
@@ -443,6 +472,14 @@ pub(crate) fn render_composing(
                                     })),
                             ),
                     )
+                    .when(kw_dirty, |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(p.accent)
+                                .child("有未应用的修改（按回车或点击「应用」生效）"),
+                        )
+                    })
                     .child(
                         div()
                             .text_xs()

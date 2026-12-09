@@ -54,6 +54,7 @@ pub(crate) struct MessageWindow {
     /// 当前邮件的未读状态（工具栏「已读 / 未读」按钮与标签联动）。
     unread: bool,
     prefer_plain: bool,
+    show_recipients_override: bool,
     expanded_quote_ids: HashSet<u32>,
     find_open: bool,
     find_input: Entity<InputState>,
@@ -216,6 +217,8 @@ impl MessageWindow {
                     let receipt_policy_changed =
                         this.prefs.read_receipt_policy != next_prefs.read_receipt_policy;
                     let prefs_changed = popout_prefs_changed(&this.prefs, next_prefs);
+                    let default_mode_changed =
+                        this.prefs.reader_default_mode != next_prefs.reader_default_mode;
                     let dark_changed = this.webview.appearance.is_some_and(|(appearance, _)| {
                         let forced_dark = match next_prefs.message_theme.as_str() {
                             "light" => Some(false),
@@ -231,6 +234,9 @@ impl MessageWindow {
                     let sync_patch = app_ref.popout_sync_state(message_id);
                     if prefs_changed {
                         this.prefs = next_prefs.clone();
+                        if default_mode_changed {
+                            this.prefer_plain = next_prefs.reader_default_mode == "plain";
+                        }
                     }
                     (
                         remote_changed,
@@ -331,12 +337,14 @@ impl MessageWindow {
             .detach();
         }
 
+        let initial_prefer_plain = prefs.reader_default_mode == "plain";
         Self {
             detail,
             app_entity,
             prefs,
             unread,
-            prefer_plain: false,
+            prefer_plain: initial_prefer_plain,
+            show_recipients_override: false,
             expanded_quote_ids: HashSet::new(),
             find_open: false,
             find_input,
@@ -1099,7 +1107,7 @@ impl Render for MessageWindow {
                                 })),
                         )
                     })
-                    .when(!folded, |el| {
+                    .when(!folded && self.prefs.reader_show_view_switch, |el| {
                         el.child(
                             Button::new("popout-plain")
                                 .ghost()
@@ -1119,6 +1127,7 @@ impl Render for MessageWindow {
                         let fold_press = tb_press.clone();
                         let fold_menu = tb_menu.clone();
                         let plain_entity = cx.entity();
+                        let show_view_switch = self.prefs.reader_show_view_switch;
                         let tr_entity = cx.entity();
                         let popup_entity = cx.entity();
                         el.child(
@@ -1154,17 +1163,20 @@ impl Render for MessageWindow {
                                                 }),
                                         );
                                     }
-                                    let plain_entity = plain_entity.clone();
-                                    menu.separator().item(
-                                        PopupMenuItem::new("阅读视图")
-                                            .icon(Icon::new(IconName::BookText))
-                                            .on_click(move |_, _, cx| {
-                                                plain_entity.update(cx, |this, cx| {
-                                                    this.prefer_plain = !this.prefer_plain;
-                                                    cx.notify();
-                                                });
-                                            }),
-                                    )
+                                    if show_view_switch {
+                                        let plain_entity = plain_entity.clone();
+                                        menu = menu.separator().item(
+                                            PopupMenuItem::new("阅读视图")
+                                                .icon(Icon::new(IconName::BookText))
+                                                .on_click(move |_, _, cx| {
+                                                    plain_entity.update(cx, |this, cx| {
+                                                        this.prefer_plain = !this.prefer_plain;
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                        );
+                                    }
+                                    menu
                                 })
                                 .on_open_change(move |open, _, cx| {
                                     popup_entity.update(cx, |this, cx| {
@@ -1277,26 +1289,62 @@ impl Render for MessageWindow {
                                             }),
                                     )
                                     .when(has_recipients || has_cc, |el| {
-                                        let d_recip = d.recipients.trim().to_string();
-                                        let d_cc = d.cc.trim().to_string();
-                                        el.child(
-                                            v_flex()
-                                                .gap_0p5()
-                                                .text_xs()
-                                                .text_color(muted_fg)
-                                                .when(has_recipients, |row| {
-                                                    row.child(div().truncate().child(
-                                                        SharedString::from(format!(
-                                                            "收件人：{d_recip}"
-                                                        )),
-                                                    ))
-                                                })
-                                                .when(has_cc, |row| {
-                                                    row.child(div().truncate().child(
-                                                        SharedString::from(format!("抄送：{d_cc}")),
-                                                    ))
-                                                }),
-                                        )
+                                        let always = self.prefs.always_show_recipients;
+                                        let show_lines = always || self.show_recipients_override;
+                                        if show_lines {
+                                            let d_recip = d.recipients.trim().to_string();
+                                            let d_cc = d.cc.trim().to_string();
+                                            el.child(
+                                                v_flex()
+                                                    .gap_0p5()
+                                                    .text_xs()
+                                                    .text_color(muted_fg)
+                                                    .when(has_recipients, |row| {
+                                                        row.child(div().truncate().child(
+                                                            SharedString::from(format!(
+                                                                "收件人：{d_recip}"
+                                                            )),
+                                                        ))
+                                                    })
+                                                    .when(has_cc, |row| {
+                                                        row.child(div().truncate().child(
+                                                            SharedString::from(format!(
+                                                                "抄送：{d_cc}"
+                                                            )),
+                                                        ))
+                                                    })
+                                                    .when(!always, |col| {
+                                                        col.child(
+                                                            h_flex().pt_0p5().child(
+                                                                Button::new("popout-recip-hide")
+                                                                    .ghost()
+                                                                    .compact()
+                                                                    .label("收起收件人")
+                                                                    .on_click(cx.listener(
+                                                                        |this, _, _, cx| {
+                                                                            this.show_recipients_override =
+                                                                                false;
+                                                                            cx.notify();
+                                                                        },
+                                                                    )),
+                                                            ),
+                                                        )
+                                                    }),
+                                            )
+                                        } else {
+                                            el.child(
+                                                h_flex().child(
+                                                    Button::new("popout-recip-show")
+                                                        .ghost()
+                                                        .compact()
+                                                        .label("查看收件人")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.show_recipients_override = true;
+                                                            cx.notify();
+                                                        })),
+                                                ),
+                                            )
+                                        }
                                     }),
                             )
                             .child(
@@ -1327,7 +1375,7 @@ impl Render for MessageWindow {
                     .when_some(spoof.banner, |el, banner| {
                         el.child(render_spoof_banner(banner, &p, false))
                     })
-                    .when(has_att, |el| {
+                    .when(self.prefs.card_attachments && has_att, |el| {
                         el.child(
                             div()
                                 .id("popout-att-list")
@@ -1548,6 +1596,10 @@ fn popout_prefs_changed(current: &AppPreferences, next: &AppPreferences) -> bool
         // 仿冒警告横幅受开关控制（Suspicious 级别），切换要立刻生效。
         || current.show_spoof_banner != next.show_spoof_banner
         // 已读回执策略变更要立刻同步独立阅读窗的回执卡片。
+        || current.card_attachments != next.card_attachments
+        || current.reader_default_mode != next.reader_default_mode
+        || current.reader_show_view_switch != next.reader_show_view_switch
+        || current.always_show_recipients != next.always_show_recipients
         || current.read_receipt_policy != next.read_receipt_policy
         // 第 10 项：工具栏布局变化要立刻反映到独立阅读窗。
         || current.reader_toolbar_left != next.reader_toolbar_left

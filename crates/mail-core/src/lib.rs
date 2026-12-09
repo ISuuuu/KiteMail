@@ -1675,7 +1675,20 @@ fn format_year_month_day_part(dt: &chrono::DateTime<chrono::Local>, date_style: 
 /// with any other character (Chinese words such as "附件") match anywhere, since
 /// Chinese carries no whitespace word boundaries.
 pub fn detect_attachment_reminder(subject: &str, body: &str, keywords_csv: &str) -> Option<String> {
-    let hay = strip_quoted_and_signature(subject, body).to_lowercase();
+    detect_attachment_reminder_with_template(subject, body, keywords_csv, "")
+}
+
+/// Like [`detect_attachment_reminder`], while also recognizing a custom
+/// `reply_header_template` as a quoted-reply separator so words inside the
+/// quoted original (e.g. `"attached"`) do not trigger false positives.
+pub fn detect_attachment_reminder_with_template(
+    subject: &str,
+    body: &str,
+    keywords_csv: &str,
+    reply_header_template: &str,
+) -> Option<String> {
+    let hay = strip_quoted_and_signature_with_template(subject, body, reply_header_template)
+        .to_lowercase();
     keywords_csv
         .split([',', '，'])
         .map(str::trim)
@@ -1684,18 +1697,76 @@ pub fn detect_attachment_reminder(subject: &str, body: &str, keywords_csv: &str)
         .map(|kw| kw.to_string())
 }
 
+fn is_builtin_or_common_reply_header(trimmed: &str) -> bool {
+    if trimmed == "------------------ 原始邮件 ------------------"
+        || trimmed == "------------------ 转发邮件 ------------------"
+        || trimmed == "-----Original Message-----"
+        || trimmed == "---------- Forwarded message ---------"
+    {
+        return true;
+    }
+    if trimmed.starts_with("On ") && (trimmed.ends_with("wrote:") || trimmed.ends_with("wrote："))
+    {
+        return true;
+    }
+    trimmed.ends_with("写道：") || trimmed.ends_with("写道:")
+}
+
+fn matches_custom_reply_header_line(trimmed: &str, template: &str) -> bool {
+    let first_tpl_line = template
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    if first_tpl_line.is_empty() {
+        return false;
+    }
+    let mut normalized = first_tpl_line.to_string();
+    for ph in ["{name}", "{address}", "{date}", "{time}", "{subject}"] {
+        normalized = normalized.replace(ph, "\x00");
+    }
+    let parts: Vec<&str> = normalized.split('\x00').collect();
+    if parts.iter().all(|p| p.trim().is_empty()) {
+        return false;
+    }
+    let mut rest = trimmed;
+    for (idx, part) in parts.iter().enumerate() {
+        if part.is_empty() {
+            continue;
+        }
+        if idx == 0 {
+            let Some(after) = rest.strip_prefix(part) else {
+                return false;
+            };
+            rest = after;
+        } else if idx == parts.len() - 1 {
+            return rest.ends_with(part);
+        } else {
+            let Some(pos) = rest.find(part) else {
+                return false;
+            };
+            rest = &rest[pos + part.len()..];
+        }
+    }
+    true
+}
+
 /// The subject plus the user-authored part of `body`: the lines after a quoted
 /// reply separator, the lines starting with `>` and everything from the `-- `
 /// signature marker on are left out — quoted originals and signature disclaimers
 /// are not the user saying that something is attached.
-fn strip_quoted_and_signature(subject: &str, body: &str) -> String {
+fn strip_quoted_and_signature_with_template(
+    subject: &str,
+    body: &str,
+    reply_header_template: &str,
+) -> String {
     let mut authored = String::with_capacity(subject.len() + body.len() + 2);
     authored.push_str(subject);
     authored.push('\n');
     for line in body.lines() {
         let trimmed = line.trim();
-        if trimmed == "------------------ 原始邮件 ------------------"
-            || trimmed == "------------------ 转发邮件 ------------------"
+        if is_builtin_or_common_reply_header(trimmed)
+            || matches_custom_reply_header_line(trimmed, reply_header_template)
         {
             break;
         }
@@ -1765,15 +1836,40 @@ pub fn format_reply_header(
     } else {
         name
     };
-    let (date_part, time_part) = match date_display.trim().rsplit_once(' ') {
-        Some((d, t)) if t.contains(':') => (d.trim(), t.trim()),
-        _ => (date_display.trim(), date_display.trim()),
-    };
+    let (date_part, time_part) = split_reply_date_and_time(date_display);
     tpl.replace("{name}", &name_out)
         .replace("{address}", &address)
         .replace("{date}", date_part)
         .replace("{time}", time_part)
         .replace("{subject}", subject)
+}
+
+fn split_reply_date_and_time(date_display: &str) -> (&str, &str) {
+    let s = date_display.trim();
+    if s.is_empty() {
+        return ("", "");
+    }
+    // 兼容 12 小时制末尾 `" AM"` / `" PM"`：先剥离后缀再按最后一个空格切出时间部分。
+    if let Some((before_meridiem, meridiem)) = s.rsplit_once(' ') {
+        if meridiem.eq_ignore_ascii_case("AM") || meridiem.eq_ignore_ascii_case("PM") {
+            let before_trim = before_meridiem.trim_end();
+            if let Some((d, t)) = before_trim.rsplit_once(' ') {
+                if t.contains(':') {
+                    let time_start =
+                        s.len() - (before_trim.len() - d.len() - 1 + 1 + meridiem.len());
+                    return (d.trim(), s[time_start..].trim());
+                }
+            }
+            if before_trim.contains(':') {
+                return ("", s);
+            }
+        }
+    }
+    match s.rsplit_once(' ') {
+        Some((d, t)) if t.contains(':') => (d.trim(), t.trim()),
+        _ if s.contains(':') => ("", s),
+        _ => (s, s),
+    }
 }
 
 #[cfg(test)]
@@ -2121,6 +2217,40 @@ mod tests {
         assert_eq!(
             custom,
             "On 2026-08-23 at 14:05, Alice <a@example.com> wrote:"
+        );
+
+        let custom_12h = format_reply_header(
+            "On {date} at {time}, {name} wrote:",
+            "Alice <a@example.com>",
+            "Nov 22, 2026 2:30 PM",
+            "Hi",
+        );
+        assert_eq!(custom_12h, "On Nov 22, 2026 at 2:30 PM, Alice wrote:");
+
+        let custom_time_only = format_reply_header(
+            "[{date}|{time}] {name}",
+            "Alice <a@example.com>",
+            "14:20",
+            "Hi",
+        );
+        assert_eq!(custom_time_only, "[|14:20] Alice");
+
+        let quoted_with_custom_hdr =
+            "收到，谢谢！\n\nFrom: Bob <b@example.com> on 2026-08-23\nSee attached file.";
+        assert_eq!(
+            detect_attachment_reminder_with_template(
+                "Re: Hi",
+                quoted_with_custom_hdr,
+                "attached,附件",
+                "From: {name} <{address}> on {date}",
+            ),
+            None
+        );
+        let quoted_en =
+            "收到，谢谢！\n\nOn Nov 22, 2026 at 2:30 PM, Bob wrote:\nSee attached file.";
+        assert_eq!(
+            detect_attachment_reminder("Re: Hi", quoted_en, "attached,附件"),
+            None
         );
     }
 }

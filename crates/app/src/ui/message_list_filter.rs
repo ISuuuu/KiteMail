@@ -44,6 +44,8 @@ struct PanelState {
     cal_year: i32,
     cal_month: u8,
     wide: bool,
+    header_collapsed: bool,
+    search_open: bool,
 }
 
 /// 顶部栏「排序与筛选」按钮 + 三块式弹层。统一收件箱与账号收件箱共用。
@@ -77,6 +79,8 @@ pub(crate) fn filter_button(
         cal_year: app.filter_cal_year,
         cal_month: app.filter_cal_month,
         wide: window.viewport_size().width >= px(WIDE_PANEL_MIN_WIDTH),
+        header_collapsed: app.effective_state().list.header_collapsed,
+        search_open: app.search_open,
     };
     let entity = cx.entity();
     let entity_for_open = entity.clone();
@@ -110,7 +114,8 @@ fn panel(s: PanelState, entity: Entity<HylkiApp>) -> AnyElement {
     } else {
         v_flex().w(px(236.0)).max_h(px(520.0))
     };
-    body.id("list-filter-panel")
+    let grid = body
+        .id("list-filter-panel")
         .overflow_y_scrollbar()
         .text_sm()
         .text_color(s.p.text)
@@ -118,7 +123,44 @@ fn panel(s: PanelState, entity: Entity<HylkiApp>) -> AnyElement {
         .child(column_divider(&s))
         .child(block_filters(&s, &entity))
         .child(column_divider(&s))
-        .child(block_dates(&s, &entity))
+        .child(block_dates(&s, &entity));
+
+    if !s.header_collapsed {
+        return grid.into_any_element();
+    }
+
+    let search_entity = entity.clone();
+    v_flex()
+        .gap_1p5()
+        .child(
+            h_flex()
+                .w_full()
+                .pb_1p5()
+                .border_b_1()
+                .border_color(s.p.border)
+                .items_center()
+                .justify_between()
+                .child(
+                    Button::new("list-filter-search-toggle")
+                        .ghost()
+                        .compact()
+                        .icon(IconName::Search)
+                        .label(if s.search_open {
+                            "收起搜索栏"
+                        } else {
+                            "搜索邮件（Ctrl+F）"
+                        })
+                        .on_click(move |_, _, cx| {
+                            search_entity.update(cx, |app, cx| {
+                                app.search_open = !app.search_open;
+                                app.list_filter_open = false;
+                                app.set_popup_occlusion(PopupOcclusionSource::ListFilter, false);
+                                cx.notify();
+                            });
+                        }),
+                ),
+        )
+        .child(grid)
         .into_any_element()
 }
 

@@ -272,6 +272,24 @@ fn build_card_more_menu(
         .into_any_element()
 }
 
+thread_local! {
+    static EXPANDED_RECIPIENT_CARDS: std::cell::RefCell<std::collections::HashSet<u32>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+fn is_card_recipients_expanded(msg_id: u32) -> bool {
+    EXPANDED_RECIPIENT_CARDS.with(|set| set.borrow().contains(&msg_id))
+}
+
+fn toggle_card_recipients_expanded(msg_id: u32) {
+    EXPANDED_RECIPIENT_CARDS.with(|set| {
+        let mut set = set.borrow_mut();
+        if !set.remove(&msg_id) {
+            set.insert(msg_id);
+        }
+    });
+}
+
 /// 渲染单张邮件正文卡片（用于单封邮件与原生降级视图的多张叠放卡片）。
 ///
 /// `bg_pick` 为 B-5 的单封邮件亮 / 暗背景覆盖（`Some(false)` 强制亮色、
@@ -561,9 +579,11 @@ fn render_message_card(
                         )
                         .child(more_menu),
                 )
-                .when(
-                    always_show_recipients && (!recipient_list.is_empty() || !cc_list.is_empty()),
-                    |el| {
+                .when(!recipient_list.is_empty() || !cc_list.is_empty(), |el| {
+                    let temp_expanded =
+                        !always_show_recipients && is_card_recipients_expanded(msg_id);
+                    let show_lines = always_show_recipients || temp_expanded;
+                    if show_lines {
                         el.child(
                             v_flex()
                                 // 与发件人姓名块左对齐：头像宽度 + 头部 gap_2。
@@ -582,10 +602,37 @@ fn render_message_card(
                                             .truncate()
                                             .child(SharedString::from(format!("抄送：{cc_list}"))),
                                     )
+                                })
+                                .when(!always_show_recipients, |col| {
+                                    col.child(
+                                        h_flex().pt_0p5().child(
+                                            Button::new(("card-recip-hide", msg_id))
+                                                .ghost()
+                                                .compact()
+                                                .label("收起收件人")
+                                                .on_click(cx.listener(move |_, _, _, cx| {
+                                                    toggle_card_recipients_expanded(msg_id);
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                    )
                                 }),
                         )
-                    },
-                ),
+                    } else {
+                        el.child(
+                            h_flex().pl(px(CARD_AVATAR + 8.0)).child(
+                                Button::new(("card-recip-show", msg_id))
+                                    .ghost()
+                                    .compact()
+                                    .label("查看收件人")
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        toggle_card_recipients_expanded(msg_id);
+                                        cx.notify();
+                                    })),
+                            ),
+                        )
+                    }
+                }),
         )
         .when(show_raw_source, |card| {
             card.child(
@@ -1531,7 +1578,7 @@ pub(crate) fn render_with_pane_top(
         .message_bg_picks
         .get(&bg_msg_id)
         .copied()
-        .unwrap_or(app.dark_mode);
+        .unwrap_or_else(|| app.effective_message_dark());
 
     // 构造单卡或原生降级态的多线程叠放卡片列表；多线程由单 WebView2 容器接管时跳过原生卡片构建。
     let cards: Vec<gpui_kit::AnyElement> = if thread_count > 1 {

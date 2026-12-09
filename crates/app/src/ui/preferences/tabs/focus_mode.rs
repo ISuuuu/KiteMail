@@ -38,6 +38,7 @@ pub(crate) fn render_focus_mode(
               label: &'static str,
               desc: Option<&'static str>,
               val: bool,
+              disabled: bool,
               set: fn(&mut kitemail_mail_core::config::AppPreferences, bool)|
      -> AnyElement {
         prefs_switch_row(
@@ -46,12 +47,14 @@ pub(crate) fn render_focus_mode(
             label,
             desc,
             val,
-            false,
+            disabled,
             is_hit(win, id),
             set,
             p,
         )
     };
+    let sidebar_hidden = prefs.focus_hide_sidebar;
+    let list_hidden = prefs.focus_hide_list;
 
     v_flex()
         .w_full()
@@ -84,6 +87,7 @@ pub(crate) fn render_focus_mode(
                     "启动时自动进入专注模式",
                     None,
                     prefs.focus_start_enabled,
+                    false,
                     |p, v| p.focus_start_enabled = v,
                 ),
             ],
@@ -96,10 +100,19 @@ pub(crate) fn render_focus_mode(
             CARD_MAX_WIDTH,
             vec![
                 sw(
+                    "pref-focus-hide-sidebar",
+                    "隐藏整个侧边栏（Windows 行为）",
+                    Some("保留既有专注模式行为：整栏隐藏而非折叠为图标栏"),
+                    prefs.focus_hide_sidebar,
+                    false,
+                    |p, v| p.focus_hide_sidebar = v,
+                ),
+                sw(
                     "pref-focus-rail-sidebar",
                     "折叠侧边栏为图标栏",
                     None,
                     prefs.focus_rail_sidebar,
+                    sidebar_hidden,
                     |p, v| p.focus_rail_sidebar = v,
                 ),
                 sw(
@@ -107,6 +120,7 @@ pub(crate) fn render_focus_mode(
                     "统一视图行显示未读计数",
                     None,
                     prefs.focus_unread_counts,
+                    sidebar_hidden,
                     |p, v| p.focus_unread_counts = v,
                 ),
                 sw(
@@ -114,6 +128,7 @@ pub(crate) fn render_focus_mode(
                     "图标栏以未读圆点代替计数",
                     None,
                     prefs.focus_rail_dots,
+                    sidebar_hidden,
                     |p, v| p.focus_rail_dots = v,
                 ),
                 sw(
@@ -121,6 +136,7 @@ pub(crate) fn render_focus_mode(
                     "悬停图标栏时滑出完整侧边栏",
                     None,
                     prefs.focus_hover_expand,
+                    sidebar_hidden,
                     |p, v| p.focus_hover_expand = v,
                 ),
                 sw(
@@ -128,6 +144,7 @@ pub(crate) fn render_focus_mode(
                     "隐藏账号分区",
                     Some("仅保留统一视图分区。"),
                     prefs.focus_hide_accounts,
+                    sidebar_hidden,
                     |p, v| p.focus_hide_accounts = v,
                 ),
                 sw(
@@ -135,6 +152,7 @@ pub(crate) fn render_focus_mode(
                     "折叠账号为头像",
                     Some("展开的账号收起为其头像"),
                     prefs.focus_fold_accounts,
+                    sidebar_hidden,
                     |p, v| p.focus_fold_accounts = v,
                 ),
                 sw(
@@ -142,6 +160,7 @@ pub(crate) fn render_focus_mode(
                     "单击账号即折叠",
                     None,
                     prefs.focus_click_folds,
+                    sidebar_hidden,
                     |p, v| p.focus_click_folds = v,
                 ),
                 sw(
@@ -149,14 +168,8 @@ pub(crate) fn render_focus_mode(
                     "折叠统一视图行",
                     None,
                     prefs.focus_fold_unified,
+                    sidebar_hidden,
                     |p, v| p.focus_fold_unified = v,
-                ),
-                sw(
-                    "pref-focus-hide-sidebar",
-                    "隐藏整个侧边栏（Windows 行为）",
-                    Some("保留既有专注模式行为：整栏隐藏而非折叠为图标栏"),
-                    prefs.focus_hide_sidebar,
-                    |p, v| p.focus_hide_sidebar = v,
                 ),
             ],
             p,
@@ -172,6 +185,7 @@ pub(crate) fn render_focus_mode(
                     "统一收件箱",
                     None,
                     prefs.focus_show_inboxes,
+                    sidebar_hidden,
                     |p, v| p.focus_show_inboxes = v,
                 ),
                 sw(
@@ -179,6 +193,7 @@ pub(crate) fn render_focus_mode(
                     "已加星标",
                     None,
                     prefs.focus_unified_starred,
+                    sidebar_hidden,
                     |p, v| p.focus_unified_starred = v,
                 ),
                 sw(
@@ -186,6 +201,7 @@ pub(crate) fn render_focus_mode(
                     "已发送",
                     None,
                     prefs.focus_unified_sent,
+                    sidebar_hidden,
                     |p, v| p.focus_unified_sent = v,
                 ),
                 sw(
@@ -193,6 +209,7 @@ pub(crate) fn render_focus_mode(
                     "草稿箱",
                     None,
                     prefs.focus_unified_drafts,
+                    sidebar_hidden,
                     |p, v| p.focus_unified_drafts = v,
                 ),
                 sw(
@@ -200,6 +217,7 @@ pub(crate) fn render_focus_mode(
                     "已归档",
                     None,
                     prefs.focus_unified_archive,
+                    sidebar_hidden,
                     |p, v| p.focus_unified_archive = v,
                 ),
                 sw(
@@ -207,6 +225,7 @@ pub(crate) fn render_focus_mode(
                     "垃圾邮件",
                     None,
                     prefs.focus_unified_junk,
+                    sidebar_hidden,
                     |p, v| p.focus_unified_junk = v,
                 ),
                 sw(
@@ -214,6 +233,7 @@ pub(crate) fn render_focus_mode(
                     "废纸篓",
                     None,
                     prefs.focus_unified_trash,
+                    sidebar_hidden,
                     |p, v| p.focus_unified_trash = v,
                 ),
                 sw(
@@ -221,6 +241,7 @@ pub(crate) fn render_focus_mode(
                     "稍后处理",
                     None,
                     prefs.focus_unified_snoozed,
+                    sidebar_hidden,
                     |p, v| p.focus_unified_snoozed = v,
                 ),
             ],
@@ -237,6 +258,7 @@ pub(crate) fn render_focus_mode(
                     "收藏",
                     None,
                     prefs.focus_show_favorites,
+                    sidebar_hidden,
                     |p, v| p.focus_show_favorites = v,
                 ),
                 sw(
@@ -244,6 +266,7 @@ pub(crate) fn render_focus_mode(
                     "筛选文件夹",
                     None,
                     prefs.focus_show_filters,
+                    sidebar_hidden,
                     |p, v| p.focus_show_filters = v,
                 ),
                 sw(
@@ -251,6 +274,7 @@ pub(crate) fn render_focus_mode(
                     "标签",
                     None,
                     prefs.focus_show_tags,
+                    sidebar_hidden,
                     |p, v| p.focus_show_tags = v,
                 ),
                 sw(
@@ -258,6 +282,7 @@ pub(crate) fn render_focus_mode(
                     "联系人",
                     None,
                     prefs.focus_show_contacts,
+                    sidebar_hidden,
                     |p, v| p.focus_show_contacts = v,
                 ),
                 sw(
@@ -265,6 +290,7 @@ pub(crate) fn render_focus_mode(
                     "附件",
                     None,
                     prefs.focus_show_attachments,
+                    sidebar_hidden,
                     |p, v| p.focus_show_attachments = v,
                 ),
             ],
@@ -276,6 +302,14 @@ pub(crate) fn render_focus_mode(
             None,
             CARD_MAX_WIDTH,
             vec![
+                sw(
+                    "pref-focus-hide-list",
+                    "隐藏中间邮件列表（Windows 行为）",
+                    Some("聚焦阅读当前邮件，隐藏列表窗格"),
+                    prefs.focus_hide_list,
+                    false,
+                    |p, v| p.focus_hide_list = v,
+                ),
                 setting_row(
                     "pref-focus-layout",
                     "布局",
@@ -297,14 +331,14 @@ pub(crate) fn render_focus_mode(
                             "automatic" => "automatic",
                             _ => "cards",
                         },
-                        false,
+                        list_hidden,
                         move |val: &str, _, cx| {
                             a_layout.update(cx, |app, cx| {
                                 app.mutate_preferences(cx, |p| p.focus_layout = val.to_string());
                             });
                         },
                     ),
-                    false,
+                    list_hidden,
                     is_hit(win, "pref-focus-layout"),
                     p,
                 ),
@@ -313,6 +347,7 @@ pub(crate) fn render_focus_mode(
                     "显示列标题",
                     None,
                     prefs.focus_column_headings,
+                    list_hidden,
                     |p, v| p.focus_column_headings = v,
                 ),
                 setting_row(
@@ -328,14 +363,14 @@ pub(crate) fn render_focus_mode(
                         ),
                         FOCUS_PREVIEW_OPTIONS,
                         prefs.focus_preview_lines.min(3),
-                        false,
+                        list_hidden,
                         move |val: u32, _, cx| {
                             a_preview.update(cx, |app, cx| {
                                 app.mutate_preferences(cx, |p| p.focus_preview_lines = val);
                             });
                         },
                     ),
-                    false,
+                    list_hidden,
                     is_hit(win, "pref-focus-preview-lines"),
                     p,
                 ),
@@ -344,6 +379,7 @@ pub(crate) fn render_focus_mode(
                     "折叠列表头部",
                     Some("除侧边栏开关外的全部收进 ⋯。"),
                     prefs.focus_list_header,
+                    list_hidden,
                     |p, v| p.focus_list_header = v,
                 ),
                 sw(
@@ -351,6 +387,7 @@ pub(crate) fn render_focus_mode(
                     "隐藏发件人头像",
                     None,
                     prefs.focus_hide_avatars,
+                    list_hidden,
                     |p, v| p.focus_hide_avatars = v,
                 ),
                 sw(
@@ -358,6 +395,7 @@ pub(crate) fn render_focus_mode(
                     "隐藏主题",
                     Some("标签胶囊随之隐藏。"),
                     prefs.focus_hide_subject,
+                    list_hidden,
                     |p, v| p.focus_hide_subject = v,
                 ),
                 sw(
@@ -365,6 +403,7 @@ pub(crate) fn render_focus_mode(
                     "标签置于文本下方",
                     None,
                     prefs.focus_tags_below,
+                    list_hidden,
                     |p, v| p.focus_tags_below = v,
                 ),
                 sw(
@@ -372,6 +411,7 @@ pub(crate) fn render_focus_mode(
                     "隐藏星标",
                     None,
                     prefs.focus_hide_stars,
+                    list_hidden,
                     |p, v| p.focus_hide_stars = v,
                 ),
                 sw(
@@ -379,14 +419,8 @@ pub(crate) fn render_focus_mode(
                     "隐藏附件图标",
                     None,
                     prefs.focus_hide_attachment_icons,
+                    list_hidden,
                     |p, v| p.focus_hide_attachment_icons = v,
-                ),
-                sw(
-                    "pref-focus-hide-list",
-                    "隐藏中间邮件列表（Windows 行为）",
-                    Some("聚焦阅读当前邮件，隐藏列表窗格"),
-                    prefs.focus_hide_list,
-                    |p, v| p.focus_hide_list = v,
                 ),
             ],
             p,
@@ -402,6 +436,7 @@ pub(crate) fn render_focus_mode(
                     "折叠阅读器工具栏",
                     Some("每个按钮收进其 ⋯ 菜单。"),
                     prefs.focus_fold_toolbar,
+                    false,
                     |p, v| p.focus_fold_toolbar = v,
                 ),
                 sw(
@@ -409,6 +444,7 @@ pub(crate) fn render_focus_mode(
                     "简化阅读视图",
                     Some("打开邮件即进入简化阅读视图。"),
                     prefs.focus_reader_view,
+                    false,
                     |p, v| p.focus_reader_view = v,
                 ),
             ],

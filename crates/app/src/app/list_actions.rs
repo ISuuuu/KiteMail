@@ -48,11 +48,13 @@ impl HylkiApp {
         self.list_view_cache.invalidate();
         if self.selected_message.is_none() {
             if let Some(first) = self.current_page.items.first().cloned() {
-                // L-6：阅读器关闭或设为仅手动标已读时，首屏自动选中不立即标已读。
-                let mark_now = first.unread
+                // L-6：阅读器关闭或设为仅手动标已读时，首屏自动选中不立即标已读；
+                // 延迟模式（"delay"）则调度 2 秒定时器。
+                let can_mark = first.unread
                     && !self.app_locked
-                    && self.reader_position != ReaderPosition::Hidden
-                    && self.prefs.read_mark_mode == "shown";
+                    && self.reader_position != ReaderPosition::Hidden;
+                let mark_now = can_mark && self.prefs.read_mark_mode == "shown";
+                let mark_delay = can_mark && self.prefs.read_mark_mode == "delay";
                 self.load_message_detail_for_reader(
                     first.account_id,
                     first.id,
@@ -62,6 +64,16 @@ impl HylkiApp {
                     self.reader_session.read_mark_generation,
                     cx,
                 );
+                if mark_delay {
+                    self.schedule_delayed_read_mark(
+                        self.reader_session.read_mark_generation,
+                        first.account_id,
+                        first.id,
+                        first.uid,
+                        first.folder_path.clone(),
+                        cx,
+                    );
+                }
             }
         }
     }

@@ -2067,6 +2067,12 @@ impl Render for HylkiApp {
                         .left(px(sidebar::RAIL_WIDTH))
                         .right_0()
                         .bg(black().opacity(0.18))
+                        .when(self.focus_mode && self.prefs.focus_hover_expand, |scrim| {
+                            scrim.on_mouse_move(cx.listener(|this, _, _, cx| {
+                                this.close_sidebar_peek();
+                                cx.notify();
+                            }))
+                        })
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
