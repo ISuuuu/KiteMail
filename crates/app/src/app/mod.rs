@@ -2841,6 +2841,21 @@ impl HylkiApp {
         cx: &mut Context<Self>,
         on_done: impl FnOnce(Result<usize, String>, &mut gpui_kit::AsyncApp) + 'static,
     ) {
+        if self.demo_mode {
+            let msg = "演示模式下不允许导入配置备份".to_string();
+            self.push_settings_or_main_toast(
+                "import-backup-demo",
+                ToastKind::Info,
+                msg.clone(),
+                None,
+                cx,
+            );
+            cx.spawn(async move |_, cx| {
+                on_done(Err(msg), cx);
+            })
+            .detach();
+            return;
+        }
         let prefs_saver = self.prefs_saver.clone();
         let data_dir = config::data_dir();
         cx.spawn(async move |this, cx| {
@@ -2848,44 +2863,61 @@ impl HylkiApp {
                 .background_executor()
                 .spawn(async move {
                     prefs_saver.flush();
-                    let count = config::import_settings_bundle_in(&data_dir, &bundle)?;
-                    Ok::<(SettingsBackupBundle, usize), String>((bundle, count))
+                    let (sanitized_prefs, count) =
+                        config::import_settings_bundle_in(&data_dir, &bundle)?;
+                    Ok::<(AppPreferences, Vec<AccountConfig>, usize), String>((
+                        sanitized_prefs,
+                        bundle.accounts,
+                        count,
+                    ))
                 })
                 .await;
 
+            let mut aborted_demo = false;
             let callback_res = match io_res {
-                Ok((bundle, count)) => {
+                Ok((sanitized_prefs, accounts, count)) => {
                     let _ = this.update(cx, |app, cx| {
+                        if app.demo_mode {
+                            aborted_demo = true;
+                            return;
+                        }
                         let prev = app.prefs.clone();
-                        app.prefs = bundle.preferences;
-                        if !app.demo_mode {
-                            app.accounts = bundle.accounts;
-                            if !app
+                        app.prefs = sanitized_prefs;
+                        app.accounts = accounts;
+                        if !app
+                            .accounts
+                            .iter()
+                            .any(|a| a.id == app.compose_account_id && a.enabled)
+                        {
+                            if let Some(first) = app
                                 .accounts
                                 .iter()
-                                .any(|a| a.id == app.compose_account_id && a.enabled)
+                                .find(|a| a.enabled)
+                                .or_else(|| app.accounts.first())
                             {
-                                if let Some(first) = app
-                                    .accounts
-                                    .iter()
-                                    .find(|a| a.enabled)
-                                    .or_else(|| app.accounts.first())
-                                {
-                                    app.compose_account_id = first.id;
-                                }
+                                app.compose_account_id = first.id;
                             }
-                            if app.accounts.is_empty() {
-                                app.right_mode = RightPaneMode::Welcome;
-                            } else if app.right_mode == RightPaneMode::Welcome {
-                                app.right_mode = RightPaneMode::Reader;
-                            }
-                            if let Some(ref w) = app.worker {
-                                w.reset_read_cache();
-                                w.send(MailRequest::SetPushEnabled {
-                                    enabled: app.prefs.push_enabled,
-                                });
-                                w.send(MailRequest::LoadAllCached);
-                            }
+                        }
+                        if app.accounts.is_empty() {
+                            app.right_mode = RightPaneMode::Welcome;
+                        } else if app.right_mode == RightPaneMode::Welcome {
+                            app.right_mode = RightPaneMode::Reader;
+                        }
+                        app.clear_selected_message();
+                        app.selected_message_ids.clear();
+                        app.active_smart_folder_id = None;
+                        app.active_tag_filter = None;
+                        app.folders_by_account.clear();
+                        app.selected_folder_id = UNIFIED_INBOX_FOLDER_ID;
+                        app.current_view = CurrentView::UnifiedInbox;
+                        app.reset_list_pagination();
+                        app.list_session.backfill.on_scope_refresh();
+                        if let Some(ref w) = app.worker {
+                            w.reset_read_cache();
+                            w.send(MailRequest::SetPushEnabled {
+                                enabled: app.prefs.push_enabled,
+                            });
+                            w.send(MailRequest::LoadAllCached);
                         }
                         app.apply_preferences_snapshot(&prev, cx);
                         app.push_settings_or_main_toast(
@@ -2896,7 +2928,11 @@ impl HylkiApp {
                             cx,
                         );
                     });
-                    Ok(count)
+                    if aborted_demo {
+                        Err("演示模式下不允许导入配置备份".to_string())
+                    } else {
+                        Ok(count)
+                    }
                 }
                 Err(err) => Err(err),
             };

@@ -2768,12 +2768,22 @@ pub fn parse_settings_bundle(text: &str) -> Result<SettingsBackupBundle, String>
     Ok(bundle)
 }
 
+/// Sanitize imported preferences and force dangerous automation/service flags off.
+pub fn sanitize_imported_preferences(bundle_prefs: &AppPreferences) -> AppPreferences {
+    let mut prefs = bundle_prefs.clone();
+    prefs.sanitize();
+    prefs.mcp_enabled = false;
+    prefs.filter_forward_delivery_confirmed = false;
+    prefs.auto_empty_confirmed = false;
+    prefs
+}
+
 /// Import a validated [`SettingsBackupBundle`] into `dir` without touching credentials.
-/// Returns the number of restored accounts.
+/// Returns the sanitized preferences and the number of restored accounts.
 pub fn import_settings_bundle_in(
     dir: &Path,
     bundle: &SettingsBackupBundle,
-) -> Result<usize, String> {
+) -> Result<(AppPreferences, usize), String> {
     if bundle.version != SETTINGS_BACKUP_VERSION {
         return Err(format!("不支持的备份版本: {}", bundle.version));
     }
@@ -2817,14 +2827,10 @@ pub fn import_settings_bundle_in(
             return Err("同一邮箱不能关联不同服务器的共享凭据".to_string());
         }
     }
-    let mut prefs = bundle.preferences.clone();
-    prefs.sanitize();
-    prefs.mcp_enabled = false;
-    prefs.filter_forward_delivery_confirmed = false;
-    prefs.auto_empty_confirmed = false;
+    let prefs = sanitize_imported_preferences(&bundle.preferences);
     save_preferences_in_unlocked(dir, &prefs)?;
     save_accounts_in_unlocked(dir, &bundle.accounts)?;
-    Ok(bundle.accounts.len())
+    Ok((prefs, bundle.accounts.len()))
 }
 
 pub fn normalized_oauth_client_id(account: &AccountConfig) -> &str {
@@ -3727,9 +3733,11 @@ smtp_separate_credentials = false
         assert_eq!(parsed.preferences.undo_send_secs, 10);
         assert_eq!(parsed.accounts.len(), 1);
 
-        let count = import_settings_bundle_in(&restore, &parsed).expect("import bundle");
+        let (restored_prefs, count) =
+            import_settings_bundle_in(&restore, &parsed).expect("import bundle");
         assert_eq!(count, 1);
-        assert_eq!(load_preferences_in(&restore).unwrap(), parsed.preferences);
+        assert_eq!(restored_prefs, parsed.preferences);
+        assert_eq!(load_preferences_in(&restore).unwrap(), restored_prefs);
         assert_eq!(load_accounts_in(&restore).unwrap(), parsed.accounts);
 
         // 版本不匹配或格式错误应拒绝。
@@ -4901,19 +4909,32 @@ smtp_separate_credentials = false
 
         // import_settings_bundle_in resets dangerous confirmation/MCP flags and sanitizes prefs.
         let import_prefs = AppPreferences {
-            page_size: 50_000,
+            page_size: 99_999,
             mcp_enabled: true,
             filter_forward_delivery_confirmed: true,
             auto_empty_confirmed: true,
             ..Default::default()
         };
+        let directly_sanitized = sanitize_imported_preferences(&import_prefs);
+        assert_eq!(directly_sanitized.page_size, 1000);
+        assert!(!directly_sanitized.mcp_enabled);
+        assert!(!directly_sanitized.filter_forward_delivery_confirmed);
+        assert!(!directly_sanitized.auto_empty_confirmed);
+
         let bundle = SettingsBackupBundle {
             version: SETTINGS_BACKUP_VERSION,
             preferences: import_prefs,
             accounts: Vec::new(),
         };
-        import_settings_bundle_in(&dir, &bundle).unwrap();
+        let (returned_prefs, count) = import_settings_bundle_in(&dir, &bundle).unwrap();
+        assert_eq!(count, 0);
+        assert_eq!(returned_prefs, directly_sanitized);
+        assert_eq!(returned_prefs.page_size, 1000);
+        assert!(!returned_prefs.mcp_enabled);
+        assert!(!returned_prefs.filter_forward_delivery_confirmed);
+        assert!(!returned_prefs.auto_empty_confirmed);
         let restored = load_preferences_in(&dir).unwrap();
+        assert_eq!(restored, returned_prefs);
         assert_eq!(restored.page_size, 1000);
         assert!(!restored.mcp_enabled);
         assert!(!restored.filter_forward_delivery_confirmed);
