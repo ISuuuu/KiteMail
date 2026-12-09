@@ -13,8 +13,7 @@
 //!   直接给出地址簿 URL 时回退对 `{base}` 做 `Depth: 1` 枚举。
 //! * 拉取：对地址簿发 `REPORT`（`addressbook-query`，`Depth: 1`）取全量 vCard。
 //!
-//! 只支持 vCard 的 FN / N / EMAIL / TEL 最小子集；quoted-printable 编码的
-//! 属性值保守跳过。
+//! 只支持 vCard 的 FN / N / EMAIL / TEL 最小子集，支持 quoted-printable 编码解码。
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -27,6 +26,7 @@ use crate::config::ContactSourceEntry;
 /// 探测/枚举请求超时；联系人集合通常不大，全量拉取放宽到 2 分钟。
 const PROBE_TIMEOUT_SECS: u64 = 30;
 const FETCH_TIMEOUT_SECS: u64 = 120;
+const MAX_REDIRECTS: usize = 3;
 
 /// 自动同步成功后的最短间隔（30 分钟），避免每次账号同步都全量拉取。
 const AUTO_SUCCESS_COOLDOWN_SECS: u64 = 30 * 60;
@@ -103,17 +103,87 @@ pub fn validate_server_url(raw: &str) -> Result<(String, url::Url), String> {
     validate_server_url_with_options(raw, false)
 }
 
+fn is_same_origin(base: &url::Url, parsed: &url::Url) -> bool {
+    parsed.scheme().eq_ignore_ascii_case(base.scheme())
+        && parsed.host() == base.host()
+        && parsed.port_or_known_default() == base.port_or_known_default()
+}
+
+fn is_same_registrable_https_domain(base: &url::Url, parsed: &url::Url) -> bool {
+    if !base.scheme().eq_ignore_ascii_case("https")
+        || !parsed.scheme().eq_ignore_ascii_case("https")
+    {
+        return false;
+    }
+    if parsed.port_or_known_default() != base.port_or_known_default() {
+        return false;
+    }
+    match (base.host(), parsed.host()) {
+        (Some(url::Host::Domain(b_host)), Some(url::Host::Domain(t_host))) => {
+            let b_clean = b_host.trim_end_matches('.');
+            let t_clean = t_host.trim_end_matches('.');
+            if !b_clean.contains('.') || !t_clean.contains('.') {
+                return false;
+            }
+            let b_reg = crate::verify::registrable(b_clean);
+            let t_reg = crate::verify::registrable(t_clean);
+            !b_reg.is_empty() && b_reg == t_reg
+        }
+        _ => false,
+    }
+}
+
 /// 严格同源校验（相同 scheme + host + 有效端口），防止跨源重定向与 `https -> http` 降级泄露 Basic Auth。
 pub fn ensure_same_origin(base: &url::Url, target: &str) -> Result<String, String> {
     let parsed =
         url::Url::parse(target).map_err(|_| "CardDAV 返回的跳转地址格式无效".to_string())?;
-    let same = parsed.scheme().eq_ignore_ascii_case(base.scheme())
-        && parsed.host() == base.host()
-        && parsed.port_or_known_default() == base.port_or_known_default();
-    if !same {
+    if !is_same_origin(base, &parsed) {
         return Err("已拦截跨源或协议降级的 CardDAV 目标地址".to_string());
     }
     Ok(target.to_string())
+}
+
+/// 可信 CardDAV 目标校验：同源直接放行；HTTPS 下同注册主域的子域切换
+/// （如 `contacts.icloud.com` → `p42-contacts.icloud.com`）允许放行；
+/// 拦截 `https -> http` 协议降级及跳往无关第三方域名的目标。
+pub fn ensure_trusted_dav_target(base: &url::Url, target: &str) -> Result<String, String> {
+    let parsed =
+        url::Url::parse(target).map_err(|_| "CardDAV 返回的跳转地址格式无效".to_string())?;
+    if is_same_origin(base, &parsed) || is_same_registrable_https_domain(base, &parsed) {
+        return Ok(target.to_string());
+    }
+    Err("已拦截跨源或协议降级的 CardDAV 目标地址".to_string())
+}
+
+/// 判定重定向后是否允许继续转发 Basic Auth 认证头：
+/// 禁止 `https -> http` 降级，且仅对同源或 HTTPS 同注册主域转发。
+pub fn should_forward_auth(base: &url::Url, target: &url::Url) -> bool {
+    if base.scheme().eq_ignore_ascii_case("https") && !target.scheme().eq_ignore_ascii_case("https")
+    {
+        return false;
+    }
+    is_same_origin(base, target) || is_same_registrable_https_domain(base, target)
+}
+
+fn validate_redirect_target(
+    initial: &url::Url,
+    current: &url::Url,
+    location: &str,
+) -> Result<url::Url, String> {
+    let next = current
+        .join(location.trim())
+        .map_err(|_| "CardDAV 返回的重定向地址格式无效".to_string())?;
+    if !matches!(next.scheme(), "http" | "https") {
+        return Err("已拦截非 http/https 协议的 CardDAV 重定向".to_string());
+    }
+    if (initial.scheme().eq_ignore_ascii_case("https")
+        || current.scheme().eq_ignore_ascii_case("https"))
+        && !next.scheme().eq_ignore_ascii_case("https")
+    {
+        return Err("已拦截从 HTTPS 降级到 HTTP 的 CardDAV 重定向".to_string());
+    }
+    ensure_trusted_dav_target(initial, next.as_str())?;
+    Ok(next)
 }
 
 /// 用基准 URL 解析多状态应答里的相对 `href`，解析失败时回退字符串拼接。
@@ -319,13 +389,13 @@ pub struct ParsedVCard {
 
 /// 解析单张 vCard 文本：支持折叠行（续行以空格 / 制表符开头）、
 /// 属性参数（`EMAIL;TYPE=INTERNET:…`）、多个 EMAIL 与 TEL、
-/// 缺 FN 时用 N（`Last;First`）推导显示名；quoted-printable 编码的
-/// 属性值保守跳过。没有可用邮箱时返回 `None`（调用方丢弃该名片）。
+/// 缺 FN 时用 N（`Last;First`）推导显示名，并解码 quoted-printable 属性值。
+/// 没有可用邮箱时返回 `None`（调用方丢弃该名片）。
 pub fn parse_vcard(text: &str) -> Option<ParsedVCard> {
     let raw = crate::contacts_io::parse_raw_vcards(
         text,
         crate::contacts_io::VCardParseOptions {
-            decode_quoted_printable: false,
+            decode_quoted_printable: true,
             require_envelope: false,
         },
     )
@@ -387,45 +457,89 @@ fn basic_auth_header(username: &str, password: &str) -> String {
     )
 }
 
-/// 发一个 DAV 请求并读取正文；401 / 404 与其余错误都给出中文提示。
+/// 发一个 DAV 请求并读取正文与最终生效 URL；支持最多 3 次安全重定向（拦截 HTTPS 降级且仅对同注册主域转发认证头）。
 fn dav_request(
-    agent: &ureq::Agent,
+    initial_agent: &ureq::Agent,
+    timeout_secs: u64,
     method: &str,
     url: &str,
     authz: &str,
     depth: &str,
     body: &str,
-) -> Result<String, String> {
-    match agent
-        .request(method, url)
-        .set("Authorization", authz)
-        .set("Depth", depth)
-        .set("Content-Type", "application/xml; charset=utf-8")
-        .send_string(body)
-    {
-        Ok(resp) => {
-            if !(200..300).contains(&resp.status()) {
+) -> Result<(String, String), String> {
+    let initial_url = url::Url::parse(url).map_err(|_| "CardDAV 请求地址格式无效".to_string())?;
+    let mut current_url = url.to_string();
+
+    for hop in 0..=MAX_REDIRECTS {
+        let current_parsed =
+            url::Url::parse(&current_url).map_err(|_| "CardDAV 请求地址格式无效".to_string())?;
+        let owned_agent;
+        let agent = if hop == 0 {
+            initial_agent
+        } else {
+            owned_agent = http_agent(&current_url, timeout_secs);
+            &owned_agent
+        };
+
+        let mut req = agent
+            .request(method, &current_url)
+            .set("Depth", depth)
+            .set("Content-Type", "application/xml; charset=utf-8");
+        if hop == 0 || should_forward_auth(&initial_url, &current_parsed) {
+            req = req.set("Authorization", authz);
+        }
+
+        let resp = match req.send_string(body) {
+            Ok(resp) => resp,
+            Err(ureq::Error::Status(code, resp)) if (300..400).contains(&code) => resp,
+            Err(ureq::Error::Status(401, _)) => return Err("用户名或密码不正确".to_string()),
+            Err(ureq::Error::Status(404, _)) => {
+                return Err(format!("服务端未找到该地址（404）：{current_url}"))
+            }
+            Err(ureq::Error::Status(code, _)) => {
+                return Err(format!("{method} 请求失败（HTTP {code}）"))
+            }
+            Err(ureq::Error::Transport(t)) => return Err(format!("{method} 请求失败：{t}")),
+        };
+
+        let status = resp.status();
+        if (300..400).contains(&status) {
+            let Some(location) = resp.header("Location") else {
                 return Err(format!(
-                    "{method} 请求返回非成功状态码（HTTP {}）",
-                    resp.status()
+                    "{method} 重定向响应缺少 Location 头（HTTP {status}）"
+                ));
+            };
+            if hop == MAX_REDIRECTS {
+                return Err(format!(
+                    "{method} 请求重定向次数超过上限（最多 {MAX_REDIRECTS} 次）"
                 ));
             }
-            resp.into_string()
-                .map_err(|e| format!("无法读取服务端应答：{e}"))
+            let next = validate_redirect_target(&initial_url, &current_parsed, location)?;
+            current_url = next.to_string();
+            continue;
         }
-        Err(ureq::Error::Status(401, _)) => Err("用户名或密码不正确".to_string()),
-        Err(ureq::Error::Status(404, _)) => Err(format!("服务端未找到该地址（404）：{url}")),
-        Err(ureq::Error::Status(code, _)) => Err(format!("{method} 请求失败（HTTP {code}）")),
-        Err(ureq::Error::Transport(t)) => Err(format!("{method} 请求失败：{t}")),
+
+        if !(200..300).contains(&status) {
+            return Err(format!("{method} 请求返回非成功状态码（HTTP {status}）"));
+        }
+        let text = resp
+            .into_string()
+            .map_err(|e| format!("无法读取服务端应答：{e}"))?;
+        return Ok((text, current_url));
     }
+
+    Err(format!(
+        "{method} 请求重定向次数超过上限（最多 {MAX_REDIRECTS} 次）"
+    ))
 }
 
 /// 验证凭据：`PROPFIND` `Depth: 0` 请求 `current-user-principal`，
 /// 能拿到多状态应答（含 principal href）即视为鉴权通过。
 pub fn verify_credentials(server_url: &str, username: &str, password: &str) -> Result<(), String> {
     let (base, _) = validate_server_url(server_url)?;
-    let body = dav_request(
+    let (body, _) = dav_request(
         &http_agent(&base, PROBE_TIMEOUT_SECS),
+        PROBE_TIMEOUT_SECS,
         "PROPFIND",
         &base,
         &basic_auth_header(username, password),
@@ -476,8 +590,9 @@ pub fn discover_addressbooks(
     let agent = http_agent(&base, PROBE_TIMEOUT_SECS);
 
     let mut home_candidates: Vec<String> = Vec::new();
-    let principal_body = dav_request(
+    let (principal_body, effective_base) = dav_request(
         &agent,
+        PROBE_TIMEOUT_SECS,
         "PROPFIND",
         &base,
         &authz,
@@ -486,10 +601,11 @@ pub fn discover_addressbooks(
 <d:propfind xmlns:d="DAV:"><d:prop><d:current-user-principal/></d:prop></d:propfind>"#,
     )?;
     if let Some(principal_href) = extract_principal_href(&principal_body) {
-        let resolved_principal = resolve_href(&base, &principal_href);
-        if let Ok(principal_url) = ensure_same_origin(&base_url, &resolved_principal) {
-            if let Ok(home_body) = dav_request(
+        let resolved_principal = resolve_href(&effective_base, &principal_href);
+        if let Ok(principal_url) = ensure_trusted_dav_target(&base_url, &resolved_principal) {
+            if let Ok((home_body, effective_principal)) = dav_request(
                 &agent,
+                PROBE_TIMEOUT_SECS,
                 "PROPFIND",
                 &principal_url,
                 &authz,
@@ -500,8 +616,8 @@ pub fn discover_addressbooks(
 </d:propfind>"#,
             ) {
                 for href in extract_home_set_hrefs(&home_body) {
-                    let resolved_home = resolve_href(&principal_url, &href);
-                    if let Ok(home_url) = ensure_same_origin(&base_url, &resolved_home) {
+                    let resolved_home = resolve_href(&effective_principal, &href);
+                    if let Ok(home_url) = ensure_trusted_dav_target(&base_url, &resolved_home) {
                         if !home_candidates.contains(&home_url) {
                             home_candidates.push(home_url);
                         }
@@ -515,8 +631,9 @@ pub fn discover_addressbooks(
     let mut seen_books = HashSet::new();
     let collect_from_candidate =
         |candidate: &str, books: &mut Vec<(String, String)>, seen_books: &mut HashSet<String>| {
-            let Ok(listing) = dav_request(
+            let Ok((listing, effective_candidate)) = dav_request(
                 &agent,
+                PROBE_TIMEOUT_SECS,
                 "PROPFIND",
                 candidate,
                 &authz,
@@ -534,8 +651,8 @@ pub fn discover_addressbooks(
                     Some(href) => href,
                     None => continue,
                 };
-                let resolved_book = resolve_href(candidate, &href);
-                let Ok(book_url) = ensure_same_origin(&base_url, &resolved_book) else {
+                let resolved_book = resolve_href(&effective_candidate, &href);
+                let Ok(book_url) = ensure_trusted_dav_target(&base_url, &resolved_book) else {
                     continue;
                 };
                 if !seen_books.insert(book_url.clone()) {
@@ -550,7 +667,7 @@ pub fn discover_addressbooks(
         collect_from_candidate(candidate, &mut books, &mut seen_books);
     }
     if books.is_empty() {
-        collect_from_candidate(&base, &mut books, &mut seen_books);
+        collect_from_candidate(&effective_base, &mut books, &mut seen_books);
     }
     Ok(books)
 }
@@ -576,8 +693,9 @@ pub fn fetch_vcards(
 ) -> Result<Vec<(String, String)>, String> {
     let (validated_url, _) = validate_server_url(addressbook_url)?;
     let authz = basic_auth_header(username, password);
-    let body = dav_request(
+    let (body, _) = dav_request(
         &http_agent(&validated_url, FETCH_TIMEOUT_SECS),
+        FETCH_TIMEOUT_SECS,
         "REPORT",
         &validated_url,
         &authz,
@@ -629,7 +747,7 @@ fn fetch_remote_rows(
     }
     let mut rows = Vec::new();
     for (book_url, _) in &books {
-        let book_url = ensure_same_origin(&base_url, book_url)?;
+        let book_url = ensure_trusted_dav_target(&base_url, book_url)?;
         let vcards = fetch_vcards(&book_url, &source.username, password)?;
         for (uid, text) in vcards {
             let Some(card) = parse_vcard(&text) else {
@@ -932,12 +1050,21 @@ mod tests {
     }
 
     #[test]
-    fn vcard_parse_skips_quoted_printable_values() {
-        // quoted-printable 编码的 FN 无法就地解码：整条属性跳过，N 兜底。
-        let text = "BEGIN:VCARD\r\nFN;ENCODING=QUOTED-PRINTABLE:=E6=9E=97=E6=99=93=E6=98=8E\r\nN:Li;San\r\nEMAIL;ENCODING=QUOTED-PRINTABLE:qp@example.com\r\nEMAIL:plain@example.com\r\nEND:VCARD";
-        let card = parse_vcard(text).expect("has plain email");
-        assert_eq!(card.display_name, "San Li");
-        assert_eq!(card.emails, vec!["plain@example.com".to_string()]);
+    fn vcard_parse_decodes_quoted_printable_chinese_values() {
+        let text = "BEGIN:VCARD\r\nFN;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:=E6=9E=97=E6=99=93=E6=98=8E\r\nN;ENCODING=QUOTED-PRINTABLE:=E5=BC=A0;=E4=B8=89;;;\r\nEMAIL;ENCODING=QUOTED-PRINTABLE:qp@example.com\r\nEMAIL:plain@example.com\r\nEND:VCARD";
+        let card = parse_vcard(text).expect("has emails");
+        assert_eq!(card.display_name, "林晓明");
+        assert_eq!(
+            card.emails,
+            vec![
+                "qp@example.com".to_string(),
+                "plain@example.com".to_string()
+            ]
+        );
+
+        let n_only = "BEGIN:VCARD\r\nN;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:=E5=BC=A0;=E4=B8=89;;;\r\nEMAIL:san@example.com\r\nEND:VCARD";
+        let card_n = parse_vcard(n_only).expect("has email");
+        assert_eq!(card_n.display_name, "三 张");
     }
 
     #[test]
@@ -1084,5 +1211,118 @@ mod tests {
         assert!(validate_server_url("http://[::1]:5232/alice").is_ok());
         assert!(validate_server_url("http://dav.example.com/dav").is_err());
         assert!(validate_server_url_with_options("http://dav.example.com/dav", true).is_ok());
+    }
+
+    #[test]
+    fn trusted_dav_target_allows_https_same_registrable_subdomains_and_blocks_third_party() {
+        let (_, icloud) = validate_server_url("https://contacts.icloud.com").unwrap();
+        assert_eq!(
+            ensure_trusted_dav_target(&icloud, "https://p42-contacts.icloud.com/123/carddavhome/")
+                .as_deref(),
+            Ok("https://p42-contacts.icloud.com/123/carddavhome/")
+        );
+        assert!(ensure_trusted_dav_target(&icloud, "https://evil.example/").is_err());
+        assert!(ensure_trusted_dav_target(&icloud, "http://p42-contacts.icloud.com/123/").is_err());
+        assert!(
+            ensure_trusted_dav_target(&icloud, "https://p42-contacts.icloud.com:8443/123/")
+                .is_err()
+        );
+
+        let (_, sub_a) = validate_server_url("https://a.example.com/dav").unwrap();
+        assert!(ensure_trusted_dav_target(&sub_a, "https://b.example.com/principals/").is_ok());
+
+        let (_, multi_tenant) = validate_server_url("https://alice.github.io/dav").unwrap();
+        assert!(ensure_trusted_dav_target(&multi_tenant, "https://bob.github.io/dav").is_err());
+    }
+
+    #[test]
+    fn redirect_guard_blocks_https_downgrade_and_restricts_auth_forwarding() {
+        let initial_https =
+            url::Url::parse("https://contacts.icloud.com/.well-known/carddav").unwrap();
+        let same_reg = url::Url::parse("https://p42-contacts.icloud.com/123/principal/").unwrap();
+        let third_party = url::Url::parse("https://evil.example/steal").unwrap();
+        let downgraded = url::Url::parse("http://p42-contacts.icloud.com/123/").unwrap();
+
+        assert!(should_forward_auth(&initial_https, &same_reg));
+        assert!(!should_forward_auth(&initial_https, &third_party));
+        assert!(!should_forward_auth(&initial_https, &downgraded));
+
+        assert!(validate_redirect_target(
+            &initial_https,
+            &initial_https,
+            "https://p42-contacts.icloud.com/123/"
+        )
+        .is_ok());
+        assert!(validate_redirect_target(
+            &initial_https,
+            &initial_https,
+            "http://contacts.icloud.com/123/"
+        )
+        .is_err());
+        assert!(validate_redirect_target(
+            &initial_https,
+            &initial_https,
+            "https://evil.example/123/"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn dav_request_follows_up_to_three_safe_redirects_and_stops_on_fourth() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            for hop in 0..=3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&buf[..n]);
+                assert!(
+                    req_text.contains("Authorization: Basic "),
+                    "missing auth on hop {hop}: {req_text}"
+                );
+                if hop < 3 {
+                    let next = hop + 1;
+                    let resp = format!(
+                        "HTTP/1.1 301 Moved Permanently\r\nLocation: /step{next}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    stream.write_all(resp.as_bytes()).unwrap();
+                } else {
+                    let body = r#"<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:propstat><d:prop><d:current-user-principal><d:href>/principals/alice/</d:href></d:current-user-principal></d:prop></d:propstat></d:response></d:multistatus>"#;
+                    let resp = format!(
+                        "HTTP/1.1 207 Multi-Status\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(resp.as_bytes()).unwrap();
+                }
+            }
+        });
+
+        let base = format!("http://{addr}/.well-known/carddav");
+        assert!(verify_credentials(&base, "alice", "secret").is_ok());
+        handle.join().unwrap();
+
+        // 超过 3 次重定向时应报错。
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let handle2 = std::thread::spawn(move || {
+            for hop in 0..=3 {
+                let (mut stream, _) = listener2.accept().unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let next = hop + 1;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: /loop{next}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+        let base2 = format!("http://{addr2}/start");
+        let err = verify_credentials(&base2, "alice", "secret").unwrap_err();
+        assert!(err.contains("重定向次数超过上限"), "unexpected err: {err}");
+        handle2.join().unwrap();
     }
 }
