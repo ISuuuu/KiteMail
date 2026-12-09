@@ -1272,14 +1272,41 @@ mod tests {
         use std::io::{Read, Write};
         use std::net::TcpListener;
 
+        /// 读完整请求（含按 Content-Length 计算的正文）；单次 read 可能只拿到部分数据。
+        fn read_full_request(stream: &mut std::net::TcpStream) -> String {
+            let mut buf: Vec<u8> = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+                let text = String::from_utf8_lossy(&buf).into_owned();
+                let Some(head_end) = text.find("\r\n\r\n") else {
+                    continue;
+                };
+                let content_length = text[..head_end]
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                if buf.len() >= head_end + 4 + content_length {
+                    break;
+                }
+            }
+            String::from_utf8_lossy(&buf).into_owned()
+        }
+
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = std::thread::spawn(move || {
             for hop in 0..=3 {
                 let (mut stream, _) = listener.accept().unwrap();
-                let mut buf = [0u8; 2048];
-                let n = stream.read(&mut buf).unwrap_or(0);
-                let req_text = String::from_utf8_lossy(&buf[..n]);
+                let req_text = read_full_request(&mut stream);
                 assert!(
                     req_text.contains("Authorization: Basic "),
                     "missing auth on hop {hop}: {req_text}"
@@ -1311,8 +1338,7 @@ mod tests {
         let handle2 = std::thread::spawn(move || {
             for hop in 0..=3 {
                 let (mut stream, _) = listener2.accept().unwrap();
-                let mut buf = [0u8; 1024];
-                let _ = stream.read(&mut buf);
+                let _ = read_full_request(&mut stream);
                 let next = hop + 1;
                 let resp = format!(
                     "HTTP/1.1 302 Found\r\nLocation: /loop{next}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
