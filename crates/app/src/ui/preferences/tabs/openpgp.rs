@@ -32,8 +32,9 @@ impl OpenPgpTabState {
         let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("姓名（如：张三）"));
         let email_input = cx
             .new(|cx| InputState::new(window, cx).placeholder("绑定邮箱（如：user@example.com）"));
-        let fp_input = cx
-            .new(|cx| InputState::new(window, cx).placeholder("40 位指纹（留空自动生成本地标识）"));
+        let fp_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("40 位十六进制指纹（留空仅作默认签名邮箱规则）")
+        });
         Self {
             name_input,
             email_input,
@@ -266,24 +267,30 @@ pub(crate) fn render_openpgp(
         key_rows.push(empty_row("尚未登记 OpenPGP 密钥。", p));
     } else {
         for (idx, k) in prefs.pgp_keys.iter().enumerate() {
-            let app_trust = app_entity.clone();
             let app_sign = app_entity.clone();
+            let app_encrypt = app_entity.clone();
             let app_del = app_entity.clone();
             let key_id = k.id;
+            let norm_fp = kitemail_mail_core::pgp::normalize_fingerprint(&k.fingerprint);
+            let has_valid_fp = kitemail_mail_core::pgp::is_full_fingerprint(&norm_fp);
             let title = if k.name.trim().is_empty() {
                 k.email.clone()
             } else {
                 format!("{} <{}>", k.name.trim(), k.email.trim())
             };
-            let sub = format!(
-                "指纹: {} · {}",
-                k.fingerprint,
-                if k.has_secret {
-                    "含私钥"
-                } else {
-                    "仅公钥"
-                }
-            );
+            let sub = if has_valid_fp {
+                format!(
+                    "指纹: {} · {}",
+                    norm_fp,
+                    if k.has_secret {
+                        "含私钥"
+                    } else {
+                        "仅公钥"
+                    }
+                )
+            } else {
+                "未绑定 40 位指纹 · 仅默认签名规则（需完整指纹方可开启默认加密）".to_string()
+            };
             key_rows.push(
                 h_flex()
                     .w_full()
@@ -319,26 +326,6 @@ pub(crate) fn render_openpgp(
                             .gap_1p5()
                             .flex_shrink_0()
                             .child(
-                                Button::new(("pgp-trust", idx))
-                                    .outline()
-                                    .compact()
-                                    .disabled(demo_mode)
-                                    .label(if k.trusted { "已信任" } else { "信任" })
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        app_trust.update(cx, |app, cx| {
-                                            app.mutate_preferences(cx, |prefs| {
-                                                if let Some(item) = prefs
-                                                    .pgp_keys
-                                                    .iter_mut()
-                                                    .find(|x| x.id == key_id)
-                                                {
-                                                    item.trusted = !item.trusted;
-                                                }
-                                            });
-                                        });
-                                    })),
-                            )
-                            .child(
                                 Button::new(("pgp-sign", idx))
                                     .outline()
                                     .compact()
@@ -360,6 +347,53 @@ pub(crate) fn render_openpgp(
                                                 }
                                             });
                                         });
+                                    })),
+                            )
+                            .child(
+                                Button::new(("pgp-encrypt", idx))
+                                    .outline()
+                                    .compact()
+                                    .disabled(demo_mode || (!has_valid_fp && !k.encrypt_by_default))
+                                    .when(!has_valid_fp && !k.encrypt_by_default, |b| {
+                                        b.tooltip("需填写完整 40 位十六进制指纹才能开启默认加密")
+                                    })
+                                    .label(if k.encrypt_by_default {
+                                        "默认加密: 开"
+                                    } else {
+                                        "默认加密: 关"
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let mut blocked = false;
+                                        app_encrypt.update(cx, |app, cx| {
+                                            app.mutate_preferences(cx, |prefs| {
+                                                if let Some(item) = prefs
+                                                    .pgp_keys
+                                                    .iter_mut()
+                                                    .find(|x| x.id == key_id)
+                                                {
+                                                    let item_valid_fp =
+                                                        kitemail_mail_core::pgp::is_full_fingerprint(
+                                                            &kitemail_mail_core::pgp::normalize_fingerprint(
+                                                                &item.fingerprint,
+                                                            ),
+                                                        );
+                                                    if !item_valid_fp && !item.encrypt_by_default {
+                                                        blocked = true;
+                                                    } else {
+                                                        item.encrypt_by_default =
+                                                            !item.encrypt_by_default;
+                                                    }
+                                                }
+                                            });
+                                        });
+                                        if blocked {
+                                            let tab = this.ensure_openpgp_state(window, cx);
+                                            tab.feedback = Some((
+                                                false,
+                                                "开启「默认加密」需要完整的 40 位十六进制指纹".into(),
+                                            ));
+                                            cx.notify();
+                                        }
                                     })),
                             )
                             .child(
@@ -440,10 +474,6 @@ pub(crate) fn render_openpgp(
                                 let name = tab.name_input.read(cx).value().trim().to_string();
                                 let fp = tab.fp_input.read(cx).value().trim().to_string();
                                 if fp.is_empty() {
-                                    let local_fp = format!(
-                                        "LOCAL-{:08X}",
-                                        chrono::Utc::now().timestamp() as u32
-                                    );
                                     let save_err = app_add.update(cx, |app, cx| {
                                         app.try_mutate_preferences(cx, |prefs| {
                                             let next_id = prefs
@@ -457,9 +487,9 @@ pub(crate) fn render_openpgp(
                                                 id: next_id,
                                                 name,
                                                 email,
-                                                fingerprint: local_fp,
+                                                fingerprint: String::new(),
                                                 has_secret: false,
-                                                trusted: true,
+                                                trusted: false,
                                                 sign_by_default: false,
                                                 encrypt_by_default: false,
                                                 created_at: chrono::Utc::now()
@@ -484,7 +514,7 @@ pub(crate) fn render_openpgp(
                                     tab.feedback = Some((
                                         true,
                                         SharedString::from(
-                                            "已保存密钥登记。本地登记标识（未填写指纹，未与密钥环绑定）",
+                                            "已保存邮箱默认签名规则（未填写 40 位指纹，暂不支持开启「默认加密」）",
                                         ),
                                     ));
                                     name_in.update(cx, |s, cx| s.set_value("", window, cx));
@@ -494,13 +524,24 @@ pub(crate) fn render_openpgp(
                                     return;
                                 }
 
+                                let Some(norm_fp) = validate_full_fingerprint_input(&fp) else {
+                                    tab.feedback = Some((
+                                        false,
+                                        SharedString::from(
+                                            "指纹格式无效：请输入完整的 40 位十六进制指纹（或留空仅作默认签名规则）",
+                                        ),
+                                    ));
+                                    cx.notify();
+                                    return;
+                                };
+
                                 tab.busy = true;
                                 tab.feedback = None;
                                 cx.notify();
                                 let app_for_save = app_add.clone();
                                 cx.spawn(async move |this, cx| {
                                     let email_bg = email.clone();
-                                    let fp_bg = fp.clone();
+                                    let fp_bg = norm_fp.clone();
                                     let (has_secret, bound_note) = cx
                                         .background_executor()
                                         .spawn(async move {
@@ -543,9 +584,9 @@ pub(crate) fn render_openpgp(
                                                     id: next_id,
                                                     name,
                                                     email,
-                                                    fingerprint: fp,
+                                                    fingerprint: norm_fp,
                                                     has_secret,
-                                                    trusted: true,
+                                                    trusted: false,
                                                     sign_by_default: false,
                                                     encrypt_by_default: false,
                                                     created_at: chrono::Utc::now()
@@ -611,10 +652,41 @@ pub(crate) fn render_openpgp(
         .child(policy_group)
         .child(setting_group(
             "已登记密钥列表",
-            Some("按邮箱绑定默认签名/加密策略；删除仅移除本地登记"),
+            Some("按邮箱绑定默认签名/加密策略（开启默认加密需提供完整 40 位十六进制指纹）；删除仅移除本地登记"),
             CARD_MAX_WIDTH,
             key_rows,
             p,
         ))
         .into_any_element()
+}
+
+fn validate_full_fingerprint_input(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-' && *c != ':')
+        .collect();
+    if kitemail_mail_core::pgp::is_full_fingerprint(&cleaned) {
+        Some(cleaned.to_ascii_uppercase())
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_full_fingerprint_input;
+
+    #[test]
+    fn fingerprint_input_validation_requires_40_hex_digits() {
+        assert_eq!(
+            validate_full_fingerprint_input("abcd ef01 2345 6789 abcd ef01 2345 6789 abcd ef01")
+                .as_deref(),
+            Some("ABCDEF0123456789ABCDEF0123456789ABCDEF01")
+        );
+        assert!(validate_full_fingerprint_input("LOCAL-12345678").is_none());
+        assert!(validate_full_fingerprint_input("1234").is_none());
+        assert!(
+            validate_full_fingerprint_input("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz").is_none()
+        );
+    }
 }
