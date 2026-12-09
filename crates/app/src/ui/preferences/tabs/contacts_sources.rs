@@ -28,12 +28,60 @@ const CONTACT_PROVIDERS: &[(&str, &str)] = &[
     ("Fastmail 通讯录", "Fastmail"),
 ];
 
+fn recommended_url_for_provider(provider: &str) -> Option<&'static str> {
+    match provider {
+        "iCloud" => Some("https://contacts.icloud.com"),
+        "Fastmail" => Some("https://carddav.fastmail.com"),
+        _ => None,
+    }
+}
+
+fn validate_new_contact_source(
+    name: &str,
+    url: &str,
+    user: &str,
+    password: &str,
+) -> Result<(String, String, String, String), String> {
+    let name = name.trim().to_string();
+    let url = url.trim();
+    let user = user.trim().to_string();
+    let password = password.trim().to_string();
+    if name.is_empty() || url.is_empty() || user.is_empty() || password.is_empty() {
+        return Err("请填写通讯录名称、CardDAV 地址、用户名与密码".to_string());
+    }
+    let (normalized_url, _) = kitemail_mail_core::carddav::validate_server_url(url)?;
+    Ok((name, normalized_url, user, password))
+}
+
+fn validate_edit_contact_source(
+    name: &str,
+    url: &str,
+    user: &str,
+    password: &str,
+) -> Result<(String, String, String, Option<String>), String> {
+    let name = name.trim().to_string();
+    let url = url.trim();
+    let user = user.trim().to_string();
+    let password = password.trim().to_string();
+    if name.is_empty() || url.is_empty() || user.is_empty() {
+        return Err("请填写通讯录名称、CardDAV 地址与用户名".to_string());
+    }
+    let (normalized_url, _) = kitemail_mail_core::carddav::validate_server_url(url)?;
+    let secret = (!password.is_empty()).then_some(password);
+    Ok((name, normalized_url, user, secret))
+}
+
 pub(crate) struct ContactsSourcesTabState {
     pub(crate) provider: String,
     pub(crate) name_input: Entity<InputState>,
     pub(crate) url_input: Entity<InputState>,
     pub(crate) user_input: Entity<InputState>,
     pub(crate) password_input: Entity<InputState>,
+    pub(crate) editing_id: Option<u32>,
+    pub(crate) edit_name_input: Entity<InputState>,
+    pub(crate) edit_url_input: Entity<InputState>,
+    pub(crate) edit_user_input: Entity<InputState>,
+    pub(crate) edit_password_input: Entity<InputState>,
     pub(crate) busy: bool,
     pub(crate) feedback: Option<(bool, SharedString)>,
 }
@@ -53,6 +101,15 @@ impl ContactsSourcesTabState {
                 InputState::new(window, cx)
                     .masked(true)
                     .placeholder("密码 / 应用密码（仅存入系统凭据管理器）")
+            }),
+            editing_id: None,
+            edit_name_input: cx.new(|cx| InputState::new(window, cx).placeholder("通讯录名称")),
+            edit_url_input: cx.new(|cx| InputState::new(window, cx).placeholder("CardDAV 地址")),
+            edit_user_input: cx.new(|cx| InputState::new(window, cx).placeholder("用户名 / 邮箱")),
+            edit_password_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .masked(true)
+                    .placeholder("新密码（留空则保留原密码）")
             }),
             busy: false,
             feedback: None,
@@ -203,6 +260,186 @@ impl SettingsWindow {
         })
         .detach();
     }
+
+    pub(crate) fn start_edit_contact_source(
+        &mut self,
+        source: &ContactSourceEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab = self.ensure_contacts_sources_state(window, cx);
+        if tab.busy {
+            return;
+        }
+        tab.editing_id = Some(source.id);
+        let name_in = tab.edit_name_input.clone();
+        let url_in = tab.edit_url_input.clone();
+        let user_in = tab.edit_user_input.clone();
+        let pwd_in = tab.edit_password_input.clone();
+        name_in.update(cx, |s, cx| s.set_value(source.name.clone(), window, cx));
+        url_in.update(cx, |s, cx| {
+            s.set_value(source.server_url.clone(), window, cx)
+        });
+        user_in.update(cx, |s, cx| s.set_value(source.username.clone(), window, cx));
+        pwd_in.update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_edit_contact_source(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab = self.ensure_contacts_sources_state(window, cx);
+        if tab.busy {
+            return;
+        }
+        tab.editing_id = None;
+        let pwd_in = tab.edit_password_input.clone();
+        pwd_in.update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn save_edit_contact_source(
+        &mut self,
+        old_source: ContactSourceEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab = self.ensure_contacts_sources_state(window, cx);
+        if tab.busy {
+            return;
+        }
+        let raw_name = tab.edit_name_input.read(cx).value().to_string();
+        let raw_url = tab.edit_url_input.read(cx).value().to_string();
+        let raw_user = tab.edit_user_input.read(cx).value().to_string();
+        let raw_pwd = tab.edit_password_input.read(cx).value().to_string();
+        let (new_name, new_url, new_user, new_secret) =
+            match validate_edit_contact_source(&raw_name, &raw_url, &raw_user, &raw_pwd) {
+                Ok(v) => v,
+                Err(msg) => {
+                    tab.feedback = Some((false, SharedString::from(msg)));
+                    cx.notify();
+                    return;
+                }
+            };
+
+        let source_id = old_source.id;
+        let old_url = old_source.server_url.clone();
+        let old_user = old_source.username.clone();
+        let endpoint_changed = new_url
+            != kitemail_mail_core::carddav::normalize_server_url(&old_url)
+            || new_user != old_user.trim();
+
+        tab.busy = true;
+        tab.feedback = Some((
+            true,
+            SharedString::from(format!("正在保存通讯录「{new_name}」…")),
+        ));
+        cx.notify();
+
+        let url_for_bg = new_url.clone();
+        let user_for_bg = new_user.clone();
+        cx.spawn(async move |this, cx| {
+            let secret_res = cx
+                .background_executor()
+                .spawn(async move {
+                    if let Some(pwd) = new_secret {
+                        secrets::save_carddav_secret_bound(
+                            source_id,
+                            &url_for_bg,
+                            &user_for_bg,
+                            &pwd,
+                        )?;
+                    } else if endpoint_changed {
+                        let existing =
+                            secrets::load_carddav_secret_bound(source_id, &old_url, &old_user)?
+                                .ok_or_else(|| "修改服务器地址或用户名时请填写密码".to_string())?;
+                        secrets::save_carddav_secret_bound(
+                            source_id,
+                            &url_for_bg,
+                            &user_for_bg,
+                            &existing,
+                        )?;
+                    }
+                    Ok::<(), String>(())
+                })
+                .await;
+
+            let clear_handle = this
+                .update(cx, |this, cx| {
+                    if let Err(err) = secret_res {
+                        if let Some(tab) = this.tabs.contacts_sources.as_mut() {
+                            tab.busy = false;
+                            tab.feedback = Some((
+                                false,
+                                SharedString::from(format!("保存通讯录源凭据失败：{err}")),
+                            ));
+                        }
+                        cx.notify();
+                        return None;
+                    }
+
+                    let mut found = false;
+                    let save_err = this.app.update(cx, |app, cx| {
+                        let res = app.try_mutate_preferences(cx, |prefs| {
+                            if let Some(s) =
+                                prefs.contact_sources.iter_mut().find(|x| x.id == source_id)
+                            {
+                                s.name = new_name.clone();
+                                s.server_url = new_url.clone();
+                                s.username = new_user.clone();
+                                found = true;
+                            }
+                        });
+                        if res.is_ok() && found {
+                            app.send_known_contacts_request(
+                                String::new(),
+                                app.prefs.contacts_auto_collect_senders,
+                            );
+                        }
+                        res.err()
+                    });
+
+                    let handle = this.window_handle;
+                    let pwd_in = if let Some(tab) = this.tabs.contacts_sources.as_mut() {
+                        tab.busy = false;
+                        if let Some(err) = save_err {
+                            tab.feedback = Some((
+                                false,
+                                SharedString::from(format!("保存通讯录源失败：{err}")),
+                            ));
+                            cx.notify();
+                            return None;
+                        }
+                        if !found {
+                            tab.editing_id = None;
+                            tab.feedback = Some((false, "该通讯录源已被删除，无法保存修改".into()));
+                        } else {
+                            tab.editing_id = None;
+                            tab.feedback = Some((
+                                true,
+                                SharedString::from(format!("已更新通讯录源「{new_name}」")),
+                            ));
+                        }
+                        Some(tab.edit_password_input.clone())
+                    } else {
+                        None
+                    };
+                    cx.notify();
+                    pwd_in.map(|input| (handle, input))
+                })
+                .ok()
+                .flatten();
+
+            if let Some((handle, pwd_in)) = clear_handle {
+                let _ = handle.update(cx, |_, window, cx| {
+                    pwd_in.update(cx, |s, cx| s.set_value("", window, cx));
+                });
+            }
+        })
+        .detach();
+    }
 }
 
 pub(crate) fn render_contacts_sources(
@@ -260,7 +497,92 @@ pub(crate) fn render_contacts_sources(
             let app_del = app_entity.clone();
             let src_for_test = src.clone();
             let src_for_sync = src.clone();
+            let src_for_edit = src.clone();
+            let src_for_edit_save = src.clone();
             let id = src.id;
+            let is_editing = tab.editing_id == Some(id);
+            if is_editing {
+                rows.push(
+                    v_flex()
+                        .w_full()
+                        .px_4()
+                        .py_3()
+                        .gap_2()
+                        .bg(p.accent.opacity(0.06))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.accent)
+                                        .child(SharedString::from(format!(
+                                            "编辑：{}",
+                                            src.provider
+                                        ))),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .child(Input::new(&tab.edit_name_input).cleanable(true)),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .child(Input::new(&tab.edit_url_input).cleanable(true)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .child(Input::new(&tab.edit_user_input).cleanable(true)),
+                                )
+                                .child(div().flex_1().child(Input::new(&tab.edit_password_input))),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .justify_end()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    Button::new(("cs-edit-cancel", idx))
+                                        .outline()
+                                        .compact()
+                                        .disabled(tab.busy)
+                                        .label("取消")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.cancel_edit_contact_source(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("cs-edit-save", idx))
+                                        .primary()
+                                        .compact()
+                                        .disabled(demo_mode || tab.busy)
+                                        .icon(IconName::Check)
+                                        .label("保存")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.save_edit_contact_source(
+                                                src_for_edit_save.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                ),
+                        )
+                        .into_any_element(),
+                );
+                continue;
+            }
             let sub = format!("{} · {} ({})", src.provider, src.server_url, src.username);
             rows.push(
                 h_flex()
@@ -322,6 +644,21 @@ pub(crate) fn render_contacts_sources(
                                     })),
                             )
                             .child(
+                                Button::new(("cs-edit", idx))
+                                    .ghost()
+                                    .compact()
+                                    .disabled(demo_mode || tab.busy)
+                                    .icon(IconName::Pencil)
+                                    .tooltip("编辑")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.start_edit_contact_source(
+                                            &src_for_edit,
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
                                 Switch::new(("cs-sw", idx))
                                     .checked(src.enabled)
                                     .disabled(demo_mode)
@@ -337,6 +674,10 @@ pub(crate) fn render_contacts_sources(
                                                     s.enabled = checked;
                                                 }
                                             });
+                                            app.send_known_contacts_request(
+                                                String::new(),
+                                                app.prefs.contacts_auto_collect_senders,
+                                            );
                                         });
                                     })),
                             )
@@ -367,6 +708,9 @@ pub(crate) fn render_contacts_sources(
                                             ));
                                             cx.notify();
                                             return;
+                                        }
+                                        if tab.editing_id == Some(id) {
+                                            tab.editing_id = None;
                                         }
                                         tab.busy = true;
                                         tab.feedback = Some((
@@ -456,13 +800,25 @@ pub(crate) fn render_contacts_sources(
                         CONTACT_PROVIDERS,
                         provider_cur,
                         demo_mode,
-                        move |val, _, cx| {
-                            win_cs.update(cx, |w, cx| {
+                        move |val, window, cx| {
+                            let prefill = win_cs.update(cx, |w, cx| {
                                 if let Some(tab) = w.tabs.contacts_sources.as_mut() {
                                     tab.provider = val.to_string();
+                                    let is_empty = tab.url_input.read(cx).value().trim().is_empty();
+                                    let rec = if is_empty {
+                                        recommended_url_for_provider(val)
+                                    } else {
+                                        None
+                                    };
+                                    cx.notify();
+                                    rec.map(|u| (tab.url_input.clone(), u))
+                                } else {
+                                    None
                                 }
-                                cx.notify();
                             });
+                            if let Some((url_in, url)) = prefill {
+                                url_in.update(cx, |s, cx| s.set_value(url, window, cx));
+                            }
                         },
                     ))
                     .child(
@@ -498,16 +854,23 @@ pub(crate) fn render_contacts_sources(
                         .label("添加源")
                         .on_click(cx.listener(move |this, _, window, cx| {
                             let tab = this.ensure_contacts_sources_state(window, cx);
-                            let name = tab.name_input.read(cx).value().trim().to_string();
-                            let url = tab.url_input.read(cx).value().trim().to_string();
-                            if name.is_empty() || url.is_empty() {
-                                tab.feedback =
-                                    Some((false, "请填写通讯录名称与 CardDAV 地址".into()));
-                                cx.notify();
-                                return;
-                            }
-                            let user = tab.user_input.read(cx).value().trim().to_string();
-                            let password = tab.password_input.read(cx).value().trim().to_string();
+                            let raw_name = tab.name_input.read(cx).value().to_string();
+                            let raw_url = tab.url_input.read(cx).value().to_string();
+                            let raw_user = tab.user_input.read(cx).value().to_string();
+                            let raw_password = tab.password_input.read(cx).value().to_string();
+                            let (name, url, user, password) = match validate_new_contact_source(
+                                &raw_name,
+                                &raw_url,
+                                &raw_user,
+                                &raw_password,
+                            ) {
+                                Ok(v) => v,
+                                Err(msg) => {
+                                    tab.feedback = Some((false, SharedString::from(msg)));
+                                    cx.notify();
+                                    return;
+                                }
+                            };
                             let provider = tab.provider.clone();
                             let mut new_source = None;
                             let save_err = app_add.update(cx, |app, cx| {
@@ -550,8 +913,7 @@ pub(crate) fn render_contacts_sources(
                             user_in.update(cx, |s, cx| s.set_value("", window, cx));
                             pwd_in.update(cx, |s, cx| s.set_value("", window, cx));
                             if let Some(source) = new_source {
-                                let secret = (!password.is_empty()).then_some(password);
-                                this.run_carddav_connection_test(source, secret, cx);
+                                this.run_carddav_connection_test(source, Some(password), cx);
                             } else {
                                 this.ensure_contacts_sources_state(window, cx).feedback =
                                     Some((true, "已保存 CardDAV 通讯录源".into()));
@@ -578,4 +940,74 @@ pub(crate) fn render_contacts_sources(
             p,
         ))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recommended_url_covers_hosted_providers() {
+        assert_eq!(
+            recommended_url_for_provider("iCloud"),
+            Some("https://contacts.icloud.com")
+        );
+        assert_eq!(
+            recommended_url_for_provider("Fastmail"),
+            Some("https://carddav.fastmail.com")
+        );
+        assert_eq!(recommended_url_for_provider("Nextcloud"), None);
+        assert_eq!(recommended_url_for_provider("CardDAV"), None);
+    }
+
+    #[test]
+    fn new_contact_source_requires_all_four_fields_and_valid_url() {
+        assert!(validate_new_contact_source("", "https://contacts.icloud.com", "u", "p").is_err());
+        assert!(validate_new_contact_source("iCloud", "", "u", "p").is_err());
+        assert!(
+            validate_new_contact_source("iCloud", "https://contacts.icloud.com", "", "p").is_err()
+        );
+        assert!(
+            validate_new_contact_source("iCloud", "https://contacts.icloud.com", "u", "").is_err()
+        );
+        assert!(
+            validate_new_contact_source("iCloud", "http://contacts.icloud.com", "u", "p").is_err()
+        );
+        let ok = validate_new_contact_source(
+            " iCloud ",
+            " https://contacts.icloud.com/ ",
+            " alice ",
+            " app-pw ",
+        )
+        .unwrap();
+        assert_eq!(
+            ok,
+            (
+                "iCloud".to_string(),
+                "https://contacts.icloud.com".to_string(),
+                "alice".to_string(),
+                "app-pw".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn edit_contact_source_allows_optional_password() {
+        let keep_pw =
+            validate_edit_contact_source("Work", "https://dav.example.com/dav/", "alice", "")
+                .unwrap();
+        assert_eq!(keep_pw.3, None);
+        assert_eq!(keep_pw.1, "https://dav.example.com/dav");
+
+        let new_pw = validate_edit_contact_source(
+            "Work",
+            "https://dav.example.com/dav",
+            "alice",
+            "new-secret",
+        )
+        .unwrap();
+        assert_eq!(new_pw.3.as_deref(), Some("new-secret"));
+
+        assert!(validate_edit_contact_source("Work", "https://dav.example.com", "", "").is_err());
+    }
 }
