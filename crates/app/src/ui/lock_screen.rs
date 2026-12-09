@@ -40,16 +40,41 @@ fn lock_feedback_text(
     }
 }
 
+/// 是否处于「凭据读取失败导致 Fail-Closed 锁定」状态。
+fn is_credential_error_lock_state(app_locked: bool, has_passcode: bool) -> bool {
+    app_locked && !has_passcode
+}
+
+/// 凭据读取失败场景下的「重试读取凭据」按钮文案。
+fn retry_credential_button_label(retrying: bool) -> SharedString {
+    if retrying {
+        "正在读取凭据...".into()
+    } else {
+        "重试读取凭据".into()
+    }
+}
+
+/// 凭据读取失败场景下的错误提示文案。
+fn credential_error_message(lock_error: Option<SharedString>) -> SharedString {
+    lock_error.unwrap_or_else(|| {
+        SharedString::from("无法读取 Windows 凭据管理器中的锁屏密码，当前保持锁定状态。")
+    })
+}
+
 /// 渲染锁定后的唯一界面：顶部拖拽与窗口控制栏 + 居中极简密码解锁卡片。
 pub(crate) fn render(
     app: &mut HylkiApp,
     window: &mut Window,
     cx: &mut Context<HylkiApp>,
 ) -> AnyElement {
+    let credential_unavailable =
+        is_credential_error_lock_state(app.app_locked, app.has_app_lock_passcode());
     if app.lock_input_needs_focus {
         app.lock_input_needs_focus = false;
-        app.lock_passcode_input
-            .update(cx, |state, cx| state.focus(window, cx));
+        if !credential_unavailable {
+            app.lock_passcode_input
+                .update(cx, |state, cx| state.focus(window, cx));
+        }
     }
 
     let p = theme::current(cx);
@@ -67,6 +92,8 @@ pub(crate) fn render(
     let feedback_text = lock_feedback_text(cooldown_remaining, app.lock_error.clone());
     let unlock_label = unlock_button_label(app.lock_verifying, cooldown_remaining);
     let unlock_disabled = app.lock_verifying || in_cooldown;
+    let retry_label = retry_credential_button_label(app.lock_verifying);
+    let credential_err_text = credential_error_message(app.lock_error.clone());
 
     let win_controls = window_controls::render_window_controls("lock-wc", window, cx);
 
@@ -132,7 +159,49 @@ pub(crate) fn render(
                                         .child("应用已锁定"),
                                 ),
                         )
-                        .child(
+                        .child(if credential_unavailable {
+                            v_flex()
+                                .w_full()
+                                .gap_3()
+                                .child(
+                                    v_flex()
+                                        .w_full()
+                                        .px_3()
+                                        .py_2p5()
+                                        .rounded(px(8.0))
+                                        .bg(p.danger.opacity(0.12))
+                                        .border_1()
+                                        .border_color(p.danger.opacity(0.3))
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(p.danger)
+                                                .text_center()
+                                                .child(credential_err_text),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.text_muted)
+                                                .text_center()
+                                                .child("为保护本地数据安全，当前禁止跳过锁屏；请恢复凭据管理器后重试读取。"),
+                                        ),
+                                )
+                                .child(
+                                    div().w_full().child(
+                                        Button::new("app-lock-retry-credential-btn")
+                                            .primary()
+                                            .w_full()
+                                            .disabled(app.lock_verifying)
+                                            .label(retry_label)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.reload_app_lock_hash(cx);
+                                            })),
+                                    ),
+                                )
+                        } else {
                             v_flex()
                                 .w_full()
                                 .gap_3()
@@ -165,8 +234,8 @@ pub(crate) fn render(
                                                     .child(msg),
                                             )
                                         }),
-                                ),
-                        ),
+                                )
+                        }),
                 ),
         )
         .into_any_element()
@@ -203,6 +272,32 @@ mod tests {
         assert_eq!(
             lock_feedback_text(Some(12), None),
             Some("密码错误次数过多，请 12 秒后再试".into())
+        );
+    }
+
+    #[test]
+    fn credential_error_lock_state_requires_locked_without_passcode() {
+        assert!(is_credential_error_lock_state(true, false));
+        assert!(!is_credential_error_lock_state(true, true));
+        assert!(!is_credential_error_lock_state(false, false));
+        assert!(!is_credential_error_lock_state(false, true));
+    }
+
+    #[test]
+    fn retry_credential_button_label_reflects_retrying_state() {
+        assert_eq!(retry_credential_button_label(false), "重试读取凭据");
+        assert_eq!(retry_credential_button_label(true), "正在读取凭据...");
+    }
+
+    #[test]
+    fn credential_error_message_prefers_explicit_error_and_has_fallback() {
+        assert_eq!(
+            credential_error_message(Some("凭据库访问被拒绝".into())),
+            "凭据库访问被拒绝"
+        );
+        assert_eq!(
+            credential_error_message(None),
+            "无法读取 Windows 凭据管理器中的锁屏密码，当前保持锁定状态。"
         );
     }
 }

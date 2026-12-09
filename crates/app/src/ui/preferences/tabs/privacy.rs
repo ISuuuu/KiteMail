@@ -318,6 +318,7 @@ impl SettingsWindow {
                     Ok((hash_opt, is_initial_setup, msg)) => {
                         win.app.update(cx, |app, cx| {
                             app.apply_app_lock_hash(hash_opt, is_initial_setup, cx);
+                            app.lock_error = None;
                         });
                         win.close_app_lock_form(None, cx);
                         if let Some(tab) = win.tabs.privacy.as_mut() {
@@ -349,9 +350,19 @@ pub(crate) fn render_privacy(
         return div().into_any_element();
     };
 
-    let (prefs, has_passcode) = {
+    let (prefs, has_passcode, app_lock_load_error, lock_retrying) = {
         let app = app_entity.read(cx);
-        (app.prefs.clone(), app.has_app_lock_passcode())
+        let has_passcode = app.has_app_lock_passcode();
+        (
+            app.prefs.clone(),
+            has_passcode,
+            if !has_passcode {
+                app.lock_error.clone()
+            } else {
+                None
+            },
+            app.lock_verifying,
+        )
     };
     let idle_mins = config::normalize_app_lock_idle_minutes(prefs.app_lock_idle_minutes);
     let bg_timeout =
@@ -418,15 +429,54 @@ pub(crate) fn render_privacy(
         "pref-app-lock-status",
         "锁屏密码",
         Some(if has_passcode {
-            "已启用 · 每次重新打开软件、空闲或切到后台超时后需输入密码解锁"
+            "已启用 · 可在空闲、切后台、系统锁屏或手动锁定后保护应用；锁定状态下重启仍需输入密码解锁"
         } else {
-            "未设置 · 设置密码后将默认开启自动锁定与启动锁屏保护"
+            "未设置 · 开启后可在空闲、切后台、系统锁屏或手动锁定后保护应用；锁定状态下重启仍需输入密码解锁"
         }),
         status_controls,
         false,
         is_hit(win, "pref-app-lock-status"),
         p,
     )];
+
+    if let Some(err_msg) = app_lock_load_error {
+        lock_rows.push(
+            h_flex()
+                .w_full()
+                .px_4()
+                .py_2p5()
+                .gap_3()
+                .items_center()
+                .justify_between()
+                .bg(p.danger.opacity(0.08))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(p.danger)
+                        .child(err_msg),
+                )
+                .child(
+                    Button::new("btn-app-lock-retry-credential")
+                        .outline()
+                        .compact()
+                        .disabled(lock_retrying)
+                        .label(if lock_retrying {
+                            "正在读取..."
+                        } else {
+                            "重试读取凭据"
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.app.update(cx, |app, cx| {
+                                app.reload_app_lock_hash(cx);
+                            });
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        );
+    }
 
     if tab.form_mode != AppLockFormMode::Closed {
         let mode = tab.form_mode;
@@ -666,7 +716,7 @@ pub(crate) fn render_privacy(
     stack
         .child(setting_group(
             "应用锁屏密码",
-            Some("设置本地密码后，无操作或切到后台超过设定时间将自动锁定界面；锁定状态下重启软件仍需输入密码解锁"),
+            Some("开启后可在空闲、切后台、系统锁屏或手动锁定后保护应用；处于锁定状态重启时仍需输入密码解锁"),
             CARD_MAX_WIDTH,
             lock_rows,
             p,
