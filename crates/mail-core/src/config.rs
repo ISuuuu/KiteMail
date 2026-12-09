@@ -1112,6 +1112,27 @@ pub fn clamp_ui_text_scale(percent: u32) -> u32 {
         .unwrap_or(&100)
 }
 
+/// 校验黑名单中的点分域名格式：至少两级标签，禁止首尾点、连续点、路径字符与空白。
+fn is_valid_blocked_domain(domain: &str) -> bool {
+    if domain.is_empty()
+        || domain.starts_with('.')
+        || domain.ends_with('.')
+        || domain.contains("..")
+        || domain.contains('/')
+        || domain.contains('\\')
+    {
+        return false;
+    }
+    let labels: Vec<&str> = domain.split('.').collect();
+    labels.len() >= 2
+        && labels.iter().all(|l| {
+            (1..=63).contains(&l.len())
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
 /// Extract a normalized (trimmed, lowercased) email address from a sender header
 /// such as `"Alice <Alice@Example.com>"` or `"alice@example.com"`.
 pub fn normalize_sender_email(sender: &str) -> String {
@@ -1247,33 +1268,46 @@ impl AppPreferences {
     }
 
     /// WP-05：加入黑名单（接受完整邮箱、`Name <addr>` 形式或裸域名；大小写
-    /// 归一并去重）。返回归一化后的条目；空串或非法邮箱返回 `None`。
+    /// 归一并去重）。返回归一化后的条目；空串或非法邮箱/域名返回 `None`。
     pub fn block_sender(&mut self, entry: &str) -> Option<String> {
         let trimmed = entry.trim().to_ascii_lowercase();
         if trimmed.is_empty() {
             return None;
         }
-        // `Name <addr>` 形式：取尖括号内的地址。
+        // `Name <addr>` 形式：取尖括号内的地址，不允许残余尖括号或尾部杂项。
         let normalized = if let (Some(open), Some(close)) = (trimmed.rfind('<'), trimmed.rfind('>'))
         {
-            if open < close {
+            if open < close && close == trimmed.len() - 1 {
                 trimmed[open + 1..close].trim().to_string()
             } else {
-                trimmed
+                return None;
             }
+        } else if trimmed.contains('<') || trimmed.contains('>') {
+            return None;
         } else {
             trimmed
         };
-        if normalized.is_empty() {
+        if normalized.is_empty()
+            || normalized
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_ascii_control())
+        {
             return None;
         }
-        // 完整邮箱需含 @ 且 @ 后非空；裸域名则不允许含 @。
-        if normalized.contains('@') {
-            let (_, domain) = normalized.rsplit_once('@')?;
-            if domain.is_empty() {
+        // 完整邮箱需 local 与 domain 均非空且 domain 为有效点分域名；裸域名需为有效点分域名。
+        if let Some((local, domain)) = normalized.split_once('@') {
+            if local.is_empty()
+                || local.len() > 64
+                || local.starts_with('.')
+                || local.ends_with('.')
+                || local.contains("..")
+                || local.chars().any(|c| matches!(c, '/' | '\\' | ',' | ';'))
+                || domain.contains('@')
+                || !is_valid_blocked_domain(domain)
+            {
                 return None;
             }
-        } else if normalized.contains('/') || normalized.contains('\\') {
+        } else if !is_valid_blocked_domain(&normalized) {
             return None;
         }
         if !self
@@ -4001,8 +4035,27 @@ smtp_separate_credentials = false
         // 无效条目拒绝。
         assert_eq!(p.block_sender("   "), None);
         assert_eq!(p.block_sender("user@"), None);
+        assert_eq!(p.block_sender("a@"), None);
+        assert_eq!(p.block_sender("@spam.com"), None);
+        assert_eq!(p.block_sender("foo bar"), None);
+        assert_eq!(p.block_sender("a b@spam.com"), None);
         assert_eq!(p.block_sender("path/to"), None);
+        assert_eq!(p.block_sender(".spam.com"), None);
+        assert_eq!(p.block_sender("spam.com."), None);
+        assert_eq!(p.block_sender("spam..com"), None);
+        assert_eq!(p.block_sender("a@localhost"), None);
+        assert_eq!(p.block_sender("a@.spam.com"), None);
+        assert_eq!(p.block_sender("a@b@spam.com"), None);
         assert!(!p.is_sender_blocked(""));
+
+        // 规范化合法输入。
+        assert_eq!(p.block_sender("spam.com").as_deref(), Some("spam.com"));
+        assert_eq!(
+            p.block_sender("User <Spam@Example.COM>").as_deref(),
+            Some("spam@example.com")
+        );
+        assert!(p.unblock_sender("spam.com"));
+        assert!(p.unblock_sender("spam@example.com"));
 
         // 移除。
         assert!(p.unblock_sender("News@Spam.example.com"));
