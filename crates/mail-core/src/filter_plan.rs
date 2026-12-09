@@ -1,7 +1,7 @@
 //! 过滤规则的纯匹配与动作规划。
 //!
 //! 这一层只做决策，不碰 SQLite 和邮件协议：给定规则与一封邮件的快照，得出
-//! 「先执行的不改位置动作（打标签、星标、已读）」和「最后一个有效移动」。
+//! 「先执行的不改位置动作（打标签、星标、已读）」和「第一个有效移动」。
 //! worker 负责按 [`action_steps`] 的顺序落库与同步服务端，因此顺序规则可以单测。
 //!
 //! 表单目前每条规则只有一个条件，`FilterRule::match_all` 因此恒为 `true`：
@@ -131,7 +131,7 @@ pub struct FilterActions {
     pub star: bool,
     /// 标为已读（已读则不再处理）。
     pub mark_read: bool,
-    /// 最后一个有效移动的目标文件夹路径。
+    /// 第一个有效移动的目标文件夹路径。
     pub move_to: Option<String>,
     /// 移动目标不可用（文件夹不存在 / 账号没有归档角色）：保留邮件并计失败。
     pub move_error: Option<String>,
@@ -162,6 +162,15 @@ pub enum FilterOutcome {
     Deferred,
     /// 命中；`actions` 为空表示命中的规则不需要做任何事。
     Matched(FilterActions),
+}
+
+/// 拆分正文延后求值后的完整规划结果。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FilterPlanResult {
+    /// 可立即执行的规划结果（不会因存在缺正文的 `Body` 规则而阻塞其他规则）。
+    pub outcome: FilterOutcome,
+    /// 是否存在因缺少正文而未能求值的 `Body` 规则，需要保留到待处理集合。
+    pub has_deferred_body_rules: bool,
 }
 
 /// 规划所需的外部事实。
@@ -295,7 +304,7 @@ pub fn parse_forward_targets(raw: &str) -> Vec<String> {
     targets
 }
 
-/// 规划一条规则集合对一封邮件的动作。
+/// 规划一条规则集合对一封邮件的动作（保持旧返回形态，单条缺正文规则不阻塞其他规则）。
 ///
 /// `rules` 已由调用方筛过（启用、账号匹配、匹配值非空），保持配置顺序。
 pub fn plan_filter_actions(
@@ -303,22 +312,33 @@ pub fn plan_filter_actions(
     m: &FilterCandidate,
     cx: &FilterPlanContext<'_>,
 ) -> FilterOutcome {
-    // 正文条件只在此刻已缓存正文时求值；缺正文的项整封进入待处理，不为求值
-    // 强行拉取正文。
-    if rules
-        .iter()
-        .any(|r| evaluate_condition(r, m) == ConditionOutcome::NeedsBody)
-    {
-        return FilterOutcome::Deferred;
-    }
+    plan_filter_actions_with_deferred(rules, m, cx).outcome
+}
 
-    let matching: Vec<&FilterRule> = rules
-        .iter()
-        .copied()
-        .filter(|r| evaluate_condition(r, m) == ConditionOutcome::Matched)
-        .collect();
+/// 规划一条规则集合对一封邮件的动作，并返回是否仍有缺正文的规则需要延后重试。
+pub fn plan_filter_actions_with_deferred(
+    rules: &[&FilterRule],
+    m: &FilterCandidate,
+    cx: &FilterPlanContext<'_>,
+) -> FilterPlanResult {
+    let mut has_deferred_body_rules = false;
+    let mut matching: Vec<&FilterRule> = Vec::new();
+    for &rule in rules {
+        match evaluate_condition(rule, m) {
+            ConditionOutcome::Matched => matching.push(rule),
+            ConditionOutcome::NotMatched => {}
+            ConditionOutcome::NeedsBody => has_deferred_body_rules = true,
+        }
+    }
     if matching.is_empty() {
-        return FilterOutcome::Nothing;
+        return FilterPlanResult {
+            outcome: if has_deferred_body_rules {
+                FilterOutcome::Deferred
+            } else {
+                FilterOutcome::Nothing
+            },
+            has_deferred_body_rules,
+        };
     }
 
     let mut actions = FilterActions::default();
@@ -409,7 +429,10 @@ pub fn plan_filter_actions(
         break;
     }
 
-    FilterOutcome::Matched(actions)
+    FilterPlanResult {
+        outcome: FilterOutcome::Matched(actions),
+        has_deferred_body_rules,
+    }
 }
 
 /// 规则的移动目标：显式文件夹优先，其次按账号有效归档角色。
@@ -903,5 +926,38 @@ mod tests {
         assert_ne!(job_a.key, job_b.key);
         assert!(job_a.rule_key.starts_with("alice@example.com|"));
         assert!(job_b.rule_key.starts_with("bob@example.com|"));
+    }
+
+    #[test]
+    fn missing_body_rule_does_not_block_non_body_rules() {
+        let mut r_body = rule(1, FilterField::Body, FilterMatch::Contains, "invoice");
+        r_body.mark_read = true;
+        let mut r_from = rule(2, FilterField::From, FilterMatch::Contains, "billing@");
+        r_from.apply_tag = "账单".into();
+        r_from.star = true;
+
+        let mut m = candidate();
+        m.body = None;
+
+        let refs = [&r_body, &r_from];
+        let folders = vec!["INBOX".to_string()];
+        let starts = HashMap::new();
+        let taken = HashSet::new();
+        let own = Vec::new();
+        let cx = ctx(&folders, &starts, &taken, &own, None, 2_000, false);
+
+        let planned = plan_filter_actions_with_deferred(&refs, &m, &cx);
+        assert!(planned.has_deferred_body_rules);
+        let FilterOutcome::Matched(actions) = planned.outcome else {
+            panic!("正文规则缺正文时，命中的发件人规则应立即规划执行而非整体延后");
+        };
+        assert_eq!(actions.tags, vec!["账单".to_string()]);
+        assert!(actions.star);
+        assert!(!actions.mark_read);
+
+        // 仅存在缺正文规则时仍应返回 Deferred
+        let only_body = plan_filter_actions_with_deferred(&[&r_body], &m, &cx);
+        assert!(only_body.has_deferred_body_rules);
+        assert_eq!(only_body.outcome, FilterOutcome::Deferred);
     }
 }

@@ -1026,6 +1026,9 @@ impl HylkiApp {
                             cx,
                         );
                     }
+                    if report.matched > 0 || report.succeeded > 0 {
+                        self.reload_current_page(cx);
+                    }
                     cx.notify();
                 }
                 WorkerEvent::AccountSyncFinished {

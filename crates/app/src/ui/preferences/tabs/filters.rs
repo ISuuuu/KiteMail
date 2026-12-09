@@ -1,5 +1,7 @@
 //! 偏好设置 — 过滤器规则页（按需初始化规则表单状态）。
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
@@ -36,6 +38,7 @@ const FILTER_MATCH_OPTIONS: &[(&str, FilterMatch)] = &[
 ];
 
 pub(crate) struct FiltersTabState {
+    pub(crate) editing_rule_id: Option<u32>,
     pub(crate) name_input: Entity<InputState>,
     pub(crate) value_input: Entity<InputState>,
     pub(crate) folder_input: Entity<InputState>,
@@ -53,6 +56,7 @@ pub(crate) struct FiltersTabState {
 impl FiltersTabState {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<SettingsWindow>) -> Self {
         Self {
+            editing_rule_id: None,
             name_input: cx
                 .new(|cx| InputState::new(window, cx).placeholder("规则名称（如：账单归档）")),
             value_input: cx.new(|cx| InputState::new(window, cx).placeholder("匹配关键词或邮箱")),
@@ -69,6 +73,66 @@ impl FiltersTabState {
             feedback: None,
         }
     }
+
+    fn clear_form(&mut self, window: &mut Window, cx: &mut Context<SettingsWindow>) {
+        self.editing_rule_id = None;
+        self.field = FilterField::From;
+        self.matcher = FilterMatch::Contains;
+        self.account_email.clear();
+        self.archive = false;
+        self.star = false;
+        self.mark_read = false;
+        let name_in = self.name_input.clone();
+        let val_in = self.value_input.clone();
+        let folder_in = self.folder_input.clone();
+        let tag_in = self.tag_input.clone();
+        let fwd_in = self.forward_input.clone();
+        name_in.update(cx, |s, cx| s.set_value("", window, cx));
+        val_in.update(cx, |s, cx| s.set_value("", window, cx));
+        folder_in.update(cx, |s, cx| s.set_value("", window, cx));
+        tag_in.update(cx, |s, cx| s.set_value("", window, cx));
+        fwd_in.update(cx, |s, cx| s.set_value("", window, cx));
+    }
+}
+
+fn validate_filter_rule_form(
+    value: &str,
+    move_to_folder: &str,
+    archive: bool,
+    star: bool,
+    mark_read: bool,
+    apply_tag: &str,
+    forward_to: &str,
+) -> Result<(), &'static str> {
+    if value.trim().is_empty() {
+        return Err("请填写过滤匹配关键词");
+    }
+    let has_action = !move_to_folder.trim().is_empty()
+        || archive
+        || star
+        || mark_read
+        || !apply_tag.trim().is_empty()
+        || !forward_to.trim().is_empty();
+    if !has_action {
+        return Err("请至少选择一个过滤动作（移动、归档、标星、已读、标签或转发）");
+    }
+    if apply_tag.contains(',') || apply_tag.contains('"') {
+        return Err("标签名不能包含逗号（,）或双引号（\"）");
+    }
+    Ok(())
+}
+
+static LAST_ISSUED_FILTER_RULE_ID: AtomicU32 = AtomicU32::new(0);
+
+fn next_monotonic_filter_rule_id(existing: &[FilterRule], now_secs: u32) -> u32 {
+    let max_existing = existing.iter().map(|r| r.id).max().unwrap_or(0);
+    let mut issued = 0;
+    let _ = LAST_ISSUED_FILTER_RULE_ID.try_update(Ordering::SeqCst, Ordering::SeqCst, |prev| {
+        let next = prev.max(max_existing).saturating_add(1).max(now_secs);
+        issued = next;
+        Some(next)
+    });
+    issued
 }
 
 impl SettingsWindow {
@@ -148,8 +212,13 @@ pub(crate) fn render_filters(
             if !rule.forward_to.is_empty() {
                 actions.push(format!("转发 {}", rule.forward_to));
             }
+            let scope_label = if rule.account_email.trim().is_empty() {
+                "全部账号"
+            } else {
+                rule.account_email.trim()
+            };
             let sub = format!(
-                "{field_str} {match_str} “{}” → {}",
+                "{scope_label} · {field_str} {match_str} “{}” → {}",
                 rule.value,
                 if actions.is_empty() {
                     "无动作".to_string()
@@ -157,6 +226,7 @@ pub(crate) fn render_filters(
                     actions.join("、")
                 }
             );
+            let edit_rule = rule.clone();
             rows.push(
                 h_flex()
                     .w_full()
@@ -216,17 +286,59 @@ pub(crate) fn render_filters(
                                     })),
                             )
                             .child(
+                                Button::new(("flt-edit", idx))
+                                    .ghost()
+                                    .compact()
+                                    .disabled(demo_mode)
+                                    .icon(IconName::Pencil)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let tab = this.ensure_filters_state(window, cx);
+                                        tab.editing_rule_id = Some(edit_rule.id);
+                                        tab.account_email = edit_rule.account_email.clone();
+                                        tab.field = edit_rule.field;
+                                        tab.matcher = edit_rule.matcher;
+                                        tab.archive = edit_rule.archive;
+                                        tab.star = edit_rule.star;
+                                        tab.mark_read = edit_rule.mark_read;
+                                        tab.feedback = None;
+                                        let name_in = tab.name_input.clone();
+                                        let val_in = tab.value_input.clone();
+                                        let folder_in = tab.folder_input.clone();
+                                        let tag_in = tab.tag_input.clone();
+                                        let fwd_in = tab.forward_input.clone();
+                                        let r = edit_rule.clone();
+                                        name_in.update(cx, |s, cx| s.set_value(r.name, window, cx));
+                                        val_in.update(cx, |s, cx| s.set_value(r.value, window, cx));
+                                        folder_in.update(cx, |s, cx| {
+                                            s.set_value(r.move_to_folder, window, cx)
+                                        });
+                                        tag_in.update(cx, |s, cx| {
+                                            s.set_value(r.apply_tag, window, cx)
+                                        });
+                                        fwd_in.update(cx, |s, cx| {
+                                            s.set_value(r.forward_to, window, cx)
+                                        });
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
                                 Button::new(("flt-del", idx))
                                     .ghost()
                                     .compact()
                                     .disabled(demo_mode)
                                     .icon(IconName::Trash)
-                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                    .on_click(cx.listener(move |this, _, window, cx| {
                                         app_del.update(cx, |app, cx| {
                                             app.mutate_preferences(cx, |prefs| {
                                                 prefs.filter_rules.retain(|x| x.id != id);
                                             });
                                         });
+                                        if let Some(tab) = this.tabs.filters.as_mut() {
+                                            if tab.editing_rule_id == Some(id) {
+                                                tab.clear_form(window, cx);
+                                            }
+                                        }
+                                        cx.notify();
                                     })),
                             ),
                     )
@@ -402,82 +514,128 @@ pub(crate) fn render_filters(
                             ),
                     )
                     .child(
-                        Button::new("flt-add-btn")
-                            .primary()
-                            .compact()
-                            .disabled(demo_mode)
-                            .icon(IconName::Plus)
-                            .label("添加规则")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                let tab = this.ensure_filters_state(window, cx);
-                                let value = tab.value_input.read(cx).value().trim().to_string();
-                                if value.is_empty() {
-                                    tab.feedback = Some((false, "请填写过滤匹配关键词".into()));
-                                    cx.notify();
-                                    return;
-                                }
-                                let name = tab.name_input.read(cx).value().trim().to_string();
-                                let move_to_folder =
-                                    tab.folder_input.read(cx).value().trim().to_string();
-                                let apply_tag = tab.tag_input.read(cx).value().trim().to_string();
-                                let forward_to =
-                                    tab.forward_input.read(cx).value().trim().to_string();
-                                let rule = FilterRule {
-                                    id: 0,
-                                    name,
-                                    account_email: tab.account_email.clone(),
-                                    enabled: true,
-                                    match_all: true,
-                                    field: tab.field,
-                                    matcher: tab.matcher,
-                                    value,
-                                    move_to_folder,
-                                    archive: tab.archive,
-                                    star: tab.star,
-                                    mark_read: tab.mark_read,
-                                    apply_tag,
-                                    forward_to,
-                                };
-                                let save_err = app_add.update(cx, |app, cx| {
-                                    app.try_mutate_preferences(cx, |prefs| {
-                                        let next_id = prefs
-                                            .filter_rules
-                                            .iter()
-                                            .map(|r| r.id)
-                                            .max()
-                                            .unwrap_or(0)
-                                            + 1;
-                                        let mut r = rule;
-                                        r.id = next_id;
-                                        prefs.filter_rules.push(r);
+                        h_flex()
+                            .gap_1p5()
+                            .when(tab.editing_rule_id.is_some(), |el| {
+                                el.child(
+                                    Button::new("flt-cancel-edit")
+                                        .ghost()
+                                        .compact()
+                                        .label("取消编辑")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            let tab = this.ensure_filters_state(window, cx);
+                                            tab.clear_form(window, cx);
+                                            tab.feedback = None;
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new("flt-add-btn")
+                                    .primary()
+                                    .compact()
+                                    .disabled(demo_mode)
+                                    .icon(if tab.editing_rule_id.is_some() {
+                                        IconName::Check
+                                    } else {
+                                        IconName::Plus
                                     })
-                                    .err()
-                                });
-                                let tab = this.ensure_filters_state(window, cx);
-                                if let Some(err) = save_err {
-                                    tab.feedback = Some((
-                                        false,
-                                        SharedString::from(format!("保存过滤器规则失败：{err}")),
-                                    ));
-                                    cx.notify();
-                                    return;
-                                }
-                                let name_in = tab.name_input.clone();
-                                let val_in = tab.value_input.clone();
-                                let folder_in = tab.folder_input.clone();
-                                let tag_in = tab.tag_input.clone();
-                                let fwd_in = tab.forward_input.clone();
-                                tab.archive = false;
-                                tab.star = false;
-                                tab.mark_read = false;
-                                tab.feedback = Some((true, "已添加过滤器规则".into()));
-                                name_in.update(cx, |s, cx| s.set_value("", window, cx));
-                                val_in.update(cx, |s, cx| s.set_value("", window, cx));
-                                folder_in.update(cx, |s, cx| s.set_value("", window, cx));
-                                tag_in.update(cx, |s, cx| s.set_value("", window, cx));
-                                fwd_in.update(cx, |s, cx| s.set_value("", window, cx));
-                                cx.notify();
-                            })),
+                                    .label(if tab.editing_rule_id.is_some() {
+                                        "保存修改"
+                                    } else {
+                                        "添加规则"
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let tab = this.ensure_filters_state(window, cx);
+                                        let value =
+                                            tab.value_input.read(cx).value().trim().to_string();
+                                        let name =
+                                            tab.name_input.read(cx).value().trim().to_string();
+                                        let move_to_folder =
+                                            tab.folder_input.read(cx).value().trim().to_string();
+                                        let apply_tag =
+                                            tab.tag_input.read(cx).value().trim().to_string();
+                                        let forward_to =
+                                            tab.forward_input.read(cx).value().trim().to_string();
+                                        if let Err(msg) = validate_filter_rule_form(
+                                            &value,
+                                            &move_to_folder,
+                                            tab.archive,
+                                            tab.star,
+                                            tab.mark_read,
+                                            &apply_tag,
+                                            &forward_to,
+                                        ) {
+                                            tab.feedback = Some((false, SharedString::from(msg)));
+                                            cx.notify();
+                                            return;
+                                        }
+                                        let editing_id = tab.editing_rule_id;
+                                        let rule = FilterRule {
+                                            id: editing_id.unwrap_or(0),
+                                            name,
+                                            account_email: tab.account_email.clone(),
+                                            enabled: true,
+                                            match_all: true,
+                                            field: tab.field,
+                                            matcher: tab.matcher,
+                                            value,
+                                            move_to_folder,
+                                            archive: tab.archive,
+                                            star: tab.star,
+                                            mark_read: tab.mark_read,
+                                            apply_tag,
+                                            forward_to,
+                                        };
+                                        let now_secs = chrono::Utc::now().timestamp().max(1) as u32;
+                                        let save_err = app_add.update(cx, |app, cx| {
+                                            app.try_mutate_preferences(cx, |prefs| {
+                                                if let Some(target_id) = editing_id {
+                                                    if let Some(existing) = prefs
+                                                        .filter_rules
+                                                        .iter_mut()
+                                                        .find(|r| r.id == target_id)
+                                                    {
+                                                        let mut updated = rule;
+                                                        updated.id = target_id;
+                                                        updated.enabled = existing.enabled;
+                                                        *existing = updated;
+                                                        return;
+                                                    }
+                                                }
+                                                let next_id = next_monotonic_filter_rule_id(
+                                                    &prefs.filter_rules,
+                                                    now_secs,
+                                                );
+                                                let mut r = rule;
+                                                r.id = next_id;
+                                                prefs.filter_rules.push(r);
+                                            })
+                                            .err()
+                                        });
+                                        let tab = this.ensure_filters_state(window, cx);
+                                        if let Some(err) = save_err {
+                                            tab.feedback = Some((
+                                                false,
+                                                SharedString::from(format!(
+                                                    "保存过滤器规则失败：{err}"
+                                                )),
+                                            ));
+                                            cx.notify();
+                                            return;
+                                        }
+                                        tab.clear_form(window, cx);
+                                        tab.feedback = Some((
+                                            true,
+                                            SharedString::from(if editing_id.is_some() {
+                                                "已保存过滤器规则"
+                                            } else {
+                                                "已添加过滤器规则"
+                                            }),
+                                        ));
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             )
             .into_any_element(),
@@ -485,7 +643,7 @@ pub(crate) fn render_filters(
 
     let run_group = setting_group(
         "立即运行",
-        Some("由后台 worker 按已启用规则处理现有邮件（打标签 / 标为已读 / 标星 / 移动或归档 / 转发），完成后回报扫描、命中与失败数"),
+        Some("对现有邮件执行打标签 / 标为已读 / 标星 / 移动或归档（自动转发仅针对确认后的新收邮件），完成后回报扫描、命中与失败数"),
         CARD_MAX_WIDTH,
         vec![setting_row(
             "pref-filters-manage",
@@ -522,45 +680,36 @@ pub(crate) fn render_filters(
         p,
     );
 
-    let forward_pending_confirm = !prefs.filter_forward_delivery_confirmed
-        && prefs
-            .filter_rules
-            .iter()
-            .any(|r| r.enabled && !r.forward_to.trim().is_empty());
-    let mut groups = vec![run_group];
-    if forward_pending_confirm {
-        let app_confirm = app_entity.clone();
-        groups.push(setting_group(
-            "自动转发",
-            Some("至少有 1 条启用的规则配置了转发目标。确认前不会真实发信，规则只会记录「本应转发」的邮件"),
-            CARD_MAX_WIDTH,
-            vec![setting_row(
-                "pref-filters-forward-confirm",
-                "允许按规则自动转发",
-                Some("开启后新到达的匹配邮件会通过发件箱投递到转发目标；同一封邮件同一目标只转发一次"),
-                Button::new("flt-forward-confirm")
-                    .primary()
-                    .compact()
-                    .disabled(demo_mode)
-                    .icon(IconName::Check)
-                    .label("确认启用自动转发")
-                    .on_click(cx.listener(move |_this, _, _, cx| {
-                        app_confirm.update(cx, |app, cx| {
-                            app.mutate_preferences(cx, |prefs| {
-                                prefs.filter_forward_delivery_confirmed = true;
-                            });
-                            cx.notify();
+    let app_confirm = app_entity.clone();
+    let forward_group = setting_group(
+        "自动转发",
+        Some("控制带转发目标的启用规则是否真实发信；关闭后仅记录「本应转发」的邮件，可随时重新开启或撤销"),
+        CARD_MAX_WIDTH,
+        vec![setting_row(
+            "pref-filters-forward-confirm",
+            "允许按规则自动转发",
+            Some("开启后新到达的匹配邮件会通过发件箱投递到转发目标；同一封邮件同一目标只转发一次"),
+            Switch::new("flt-forward-confirm")
+                .checked(prefs.filter_forward_delivery_confirmed)
+                .disabled(demo_mode)
+                .on_click(cx.listener(move |_this, checked, _, cx| {
+                    let checked = *checked;
+                    app_confirm.update(cx, |app, cx| {
+                        app.mutate_preferences(cx, |prefs| {
+                            prefs.filter_forward_delivery_confirmed = checked;
                         });
                         cx.notify();
-                    }))
-                    .into_any_element(),
-                demo_mode,
-                win.highlighted_row_id == Some("pref-filters-forward-confirm"),
-                p,
-            )],
+                    });
+                    cx.notify();
+                }))
+                .into_any_element(),
+            demo_mode,
+            win.highlighted_row_id == Some("pref-filters-forward-confirm"),
             p,
-        ));
-    }
+        )],
+        p,
+    );
+    let groups = vec![run_group, forward_group];
 
     v_flex()
         .w_full()
@@ -577,4 +726,30 @@ pub(crate) fn render_filters(
             p,
         ))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_filter_rule_form_requires_action_and_rejects_bad_tag_chars() {
+        assert!(validate_filter_rule_form("", "", true, false, false, "", "").is_err());
+        assert!(validate_filter_rule_form("billing", "", false, false, false, "", "").is_err());
+        assert!(validate_filter_rule_form("billing", "", false, false, false, "a,b", "").is_err());
+        assert!(validate_filter_rule_form("billing", "", false, false, false, "a\"b", "").is_err());
+        assert!(validate_filter_rule_form("billing", "", false, true, false, "账单", "").is_ok());
+    }
+
+    #[test]
+    fn next_monotonic_filter_rule_id_never_reuses_deleted_tail_id() {
+        let r1 = FilterRule {
+            id: 10,
+            ..Default::default()
+        };
+        let id_a = next_monotonic_filter_rule_id(&[r1], 100);
+        assert!(id_a >= 100);
+        let id_b = next_monotonic_filter_rule_id(&[], 100);
+        assert!(id_b > id_a);
+    }
 }

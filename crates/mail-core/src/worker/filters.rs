@@ -512,8 +512,8 @@ pub(super) async fn run_filter_rules_in_folder_with_session(
     evt_tx: &EventSender,
 ) {
     use filter_plan::{
-        action_steps, parse_forward_targets, plan_filter_actions, rule_needs_body, FilterCandidate,
-        FilterOutcome, FilterPlanContext, FilterStep,
+        action_steps, parse_forward_targets, plan_filter_actions_with_deferred, rule_needs_body,
+        FilterCandidate, FilterOutcome, FilterPlanContext, FilterStep,
     };
 
     let Ok(prefs) = load_preferences_async(data_dir).await else {
@@ -685,13 +685,13 @@ pub(super) async fn run_filter_rules_in_folder_with_session(
                 forward_taken: &forward_taken,
                 forward_enabled,
             };
-            match plan_filter_actions(&rule_refs, &candidate, &cx) {
-                FilterOutcome::Nothing => continue,
-                FilterOutcome::Deferred => {
-                    report.deferred += 1;
-                    still_pending.insert(pending_key);
-                    continue;
-                }
+            let planned = plan_filter_actions_with_deferred(&rule_refs, &candidate, &cx);
+            if planned.has_deferred_body_rules {
+                report.deferred += 1;
+                still_pending.insert(pending_key);
+            }
+            match planned.outcome {
+                FilterOutcome::Nothing | FilterOutcome::Deferred => continue,
                 FilterOutcome::Matched(actions) => actions,
             }
         };
