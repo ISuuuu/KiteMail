@@ -396,6 +396,103 @@ pub async fn verify_login(account: &AccountConfig, password: &str) -> Result<(),
     Ok(())
 }
 
+/// Parse an RFC 2087 `* QUOTA ... (STORAGE <used_kb> <total_kb>)` response into `(used_bytes, total_bytes)`.
+/// Returns `None` if no valid `STORAGE` quota tuple is present.
+pub fn parse_quota_response(raw: &str) -> Option<(u64, u64)> {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let upper = trimmed.to_ascii_uppercase();
+        if !upper.starts_with("* QUOTA ") && !upper.contains(" QUOTA ") {
+            continue;
+        }
+        let Some(open) = trimmed.rfind('(') else {
+            continue;
+        };
+        let Some(close) = trimmed[open + 1..].find(')') else {
+            continue;
+        };
+        let inner = &trimmed[open + 1..open + 1 + close];
+        let mut tokens = inner.split_whitespace();
+        while let Some(tok) = tokens.next() {
+            if tok.eq_ignore_ascii_case("STORAGE") {
+                let used_kb = tokens.next()?.parse::<u64>().ok()?;
+                let total_kb = tokens.next()?.parse::<u64>().ok()?;
+                return Some((used_kb.saturating_mul(1024), total_kb.saturating_mul(1024)));
+            }
+        }
+    }
+    None
+}
+
+/// Query `GETQUOTAROOT INBOX` on an existing IMAP session.
+/// Silently returns `None` if the server does not support the `QUOTA` extension or returns no quota.
+pub async fn fetch_inbox_quota_with_session(session: &mut ImapSession) -> Option<(u64, u64)> {
+    let tag = tokio::time::timeout(IO_TIMEOUT, session.run_command("GETQUOTAROOT INBOX"))
+        .await
+        .ok()?
+        .ok()?;
+    let mut found: Option<(u64, u64)> = None;
+    loop {
+        let next = tokio::time::timeout(IO_TIMEOUT, session.read_response())
+            .await
+            .ok()??
+            .ok()?;
+        if found.is_none() {
+            if let async_imap::imap_proto::Response::Quota(quota) = next.parsed() {
+                for res in &quota.resources {
+                    if matches!(res.name, async_imap::imap_proto::QuotaResourceName::Storage) {
+                        found = Some((
+                            res.usage.saturating_mul(1024),
+                            res.limit.saturating_mul(1024),
+                        ));
+                        break;
+                    }
+                }
+            } else {
+                let raw_line = String::from_utf8_lossy(next.borrow_owner());
+                if let Some(parsed) = parse_quota_response(&raw_line) {
+                    found = Some(parsed);
+                }
+            }
+        }
+        if matches!(
+            next.parsed(),
+            async_imap::imap_proto::Response::Done { tag: done_tag, .. } if done_tag == &tag
+        ) {
+            break;
+        }
+    }
+    found
+}
+
+/// Connect to the account's IMAP server and query `GETQUOTAROOT INBOX`.
+/// Silently returns `None` on unsupported servers or connection errors.
+pub async fn fetch_inbox_quota(account: &AccountConfig, password: &str) -> Option<(u64, u64)> {
+    let mut session = connect_imap(account, password).await.ok()?;
+    let quota = fetch_inbox_quota_with_session(&mut session).await;
+    let _ = imap_timeout("IMAP 登出", session.logout()).await;
+    quota
+}
+
+/// Blocking helper for UI/background threads to refresh `GETQUOTAROOT INBOX` for a password IMAP account.
+pub fn fetch_inbox_quota_for_account_blocking(
+    data_dir: &std::path::Path,
+    account: &AccountConfig,
+) -> Option<(u64, u64)> {
+    if !account.enabled
+        || account.auth_backend != crate::config::AuthBackend::Password
+        || account.imap_host.trim().is_empty()
+    {
+        return None;
+    }
+    let secrets = crate::secrets::load_account_secrets_for_config_in(data_dir, account).ok()?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    rt.block_on(fetch_inbox_quota(account, &secrets.imap_password))
+}
+
 /// Fetch mailbox folder list from the IMAP server.
 pub async fn fetch_folders(
     account: &AccountConfig,
@@ -4955,5 +5052,32 @@ mod tests {
             &[],
         );
         assert_eq!(meta.fallback_from.as_deref(), Some("alice@example.com"));
+    }
+
+    #[test]
+    fn parse_quota_response_handles_standard_empty_and_malformed() {
+        assert_eq!(
+            super::parse_quota_response("* QUOTA \"\" (STORAGE 1024 10240)"),
+            Some((1024 * 1024, 10240 * 1024))
+        );
+        assert_eq!(
+            super::parse_quota_response(
+                "* QUOTAROOT \"INBOX\" \"\"\r\n* QUOTA \"INBOX\" (MESSAGE 12 1000 storage 512 2048)\r\n"
+            ),
+            Some((512 * 1024, 2048 * 1024))
+        );
+        assert_eq!(super::parse_quota_response("* QUOTA \"\" ()"), None);
+        assert_eq!(
+            super::parse_quota_response("* QUOTA \"\" (MESSAGE 10 500)"),
+            None
+        );
+        assert_eq!(
+            super::parse_quota_response("BAD command not supported"),
+            None
+        );
+        assert_eq!(
+            super::parse_quota_response("* QUOTA \"\" (STORAGE abc 10240)"),
+            None
+        );
     }
 }

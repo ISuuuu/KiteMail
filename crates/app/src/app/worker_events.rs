@@ -22,6 +22,8 @@ impl HylkiApp {
                     self.cfg_feedback = Some((ok, SharedString::from(message)));
                     if !ok {
                         self.with_settings_window(cx, |win, _, cx| win.on_account_save_failed(cx));
+                    } else {
+                        self.with_settings_window(cx, |_, _, cx| cx.notify());
                     }
                 }
                 WorkerEvent::AccountSaved { account } => {
@@ -224,6 +226,7 @@ impl HylkiApp {
                     // 任务四：新文件夹可能出现（首次同步 / 新账号），重新允许
                     // 后台历史索引探测；实际续排仍由下一个事件驱动点执行。
                     self.list_session.backfill.on_scope_refresh();
+                    self.with_settings_window(cx, |_, _, cx| cx.notify());
                 }
                 WorkerEvent::MessagesPageLoaded { request_id, page } => {
                     if latest_unread_preview.is_none() {
@@ -982,7 +985,13 @@ impl HylkiApp {
                         if is_account_sent_folder(&folder_name, &folder_path, special) {
                             refresh_thread_accounts.insert(account_id);
                         }
+                        let is_inbox =
+                            folder_path.eq_ignore_ascii_case("INBOX") || folder_name == "收件箱";
+                        if is_inbox {
+                            self.maybe_refresh_inbox_quota(account_id, cx);
+                        }
                     }
+                    self.with_settings_window(cx, |_, _, cx| cx.notify());
                 }
                 WorkerEvent::FilterRulesFinished {
                     account_id: _,
@@ -1237,6 +1246,7 @@ impl HylkiApp {
                     self.account_sync_errors.remove(&account_id);
                     let message = format!("账号 {email} 重新授权成功");
                     self.cfg_feedback = Some((true, SharedString::from(message.clone())));
+                    self.with_settings_window(cx, |_, _, cx| cx.notify());
                     self.push_settings_or_main_toast(
                         "oauth-reauth",
                         ToastKind::Success,
@@ -1917,6 +1927,69 @@ impl HylkiApp {
                 if was_metered {
                     app.maybe_drive_backfill(cx);
                 }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn maybe_refresh_inbox_quota(&self, account_id: u32, cx: &mut Context<Self>) {
+        use std::sync::{Mutex, OnceLock};
+        use std::time::{Duration, Instant};
+
+        static QUOTA_COOLDOWN: OnceLock<Mutex<HashMap<u32, Instant>>> = OnceLock::new();
+        const COOLDOWN: Duration = Duration::from_secs(300);
+
+        let Some(account) = self.accounts.iter().find(|a| a.id == account_id).cloned() else {
+            return;
+        };
+        if !account.enabled
+            || account.auth_backend != kitemail_mail_core::config::AuthBackend::Password
+        {
+            return;
+        }
+        {
+            let map = QUOTA_COOLDOWN.get_or_init(|| Mutex::new(HashMap::new()));
+            let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            if guard
+                .get(&account_id)
+                .is_some_and(|prev| now.saturating_duration_since(*prev) < COOLDOWN)
+            {
+                return;
+            }
+            guard.insert(account_id, now);
+        }
+        let data_dir = kitemail_mail_core::config::data_dir();
+        cx.spawn(async move |this, cx| {
+            let quota = cx
+                .background_executor()
+                .spawn(async move {
+                    kitemail_mail_core::imap_client::fetch_inbox_quota_for_account_blocking(
+                        &data_dir, &account,
+                    )
+                })
+                .await;
+            let Some((used, total)) = quota else {
+                return;
+            };
+            let _ = this.update(cx, |app, cx| {
+                let Some(acc) = app.accounts.iter_mut().find(|a| a.id == account_id) else {
+                    return;
+                };
+                if acc.quota_used_bytes == Some(used) && acc.quota_total_bytes == Some(total) {
+                    return;
+                }
+                acc.quota_used_bytes = Some(used);
+                acc.quota_total_bytes = Some(total);
+                let snapshot = app.accounts.clone();
+                let save_dir = kitemail_mail_core::config::data_dir();
+                cx.background_executor()
+                    .spawn(async move {
+                        let _ = kitemail_mail_core::config::save_accounts_in(&save_dir, &snapshot);
+                    })
+                    .detach();
+                app.with_settings_window(cx, |_, _, cx| cx.notify());
                 cx.notify();
             });
         })

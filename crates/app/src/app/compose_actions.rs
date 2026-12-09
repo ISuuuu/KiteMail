@@ -218,14 +218,46 @@ impl HylkiApp {
         cx.notify();
     }
 
-    /// 新写信 / 回复 / 转发入口复位发件身份与 Reply-To。
+    /// 新写信 / 回复 / 转发入口复位发件身份与 Reply-To；若当前账号配置了默认别名则预填。
     pub(super) fn reset_compose_identity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.compose_from_addr.clear();
+        let default_alias = self
+            .accounts
+            .iter()
+            .find(|a| a.id == self.compose_account_id)
+            .and_then(default_alias_identity_for_account);
         self.compose_from_custom = false;
         self.compose_from
             .update(cx, |s, cx| s.set_value("", window, cx));
-        self.compose_reply_to
-            .update(cx, |s, cx| s.set_value("", window, cx));
+        if let Some((from_addr, reply_to)) = default_alias {
+            self.compose_from_addr = from_addr;
+            self.compose_reply_to
+                .update(cx, |s, cx| s.set_value(reply_to, window, cx));
+        } else {
+            self.compose_from_addr.clear();
+            self.compose_reply_to
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        }
+    }
+
+    pub(super) fn apply_matching_recipient_alias(
+        &mut self,
+        detail: &MessageDetail,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let recipients = format!("{}, {}", detail.recipients, detail.cc);
+        let matched = self
+            .accounts
+            .iter()
+            .find(|a| a.id == self.compose_account_id)
+            .and_then(|acc| matching_recipient_alias_for_account(acc, &recipients));
+        if let Some((from_addr, reply_to)) = matched {
+            self.compose_from_addr = from_addr;
+            if !reply_to.trim().is_empty() {
+                self.compose_reply_to
+                    .update(cx, |s, cx| s.set_value(reply_to, window, cx));
+            }
+        }
     }
 
     pub(super) fn compose_signature_for_account(&self, account_id: u32) -> (String, bool) {
@@ -1612,27 +1644,16 @@ impl HylkiApp {
         self.main_view = MainContentView::Mail;
         // P3：从浮层侧栏 / 窄轨发起写信时同步收起浮层。
         self.close_sidebar_peek();
-        let preferred_id = if !self.prefs.compose_default_from.trim().is_empty() {
-            self.accounts
-                .iter()
-                .find(|a| {
-                    a.enabled
-                        && a.email
-                            .eq_ignore_ascii_case(self.prefs.compose_default_from.trim())
-                })
-                .map(|a| a.id)
-        } else {
-            None
-        };
-        self.compose_account_id = preferred_id
-            .or_else(|| {
-                self.accounts
-                    .iter()
-                    .find(|a| a.enabled)
-                    .or_else(|| self.accounts.first())
-                    .map(|a| a.id)
-            })
-            .unwrap_or(1);
+        self.compose_account_id = resolve_new_compose_account_id(
+            &self.accounts,
+            &self.prefs.compose_default_from,
+            self.current_view,
+            self.selected_folder_id,
+            &self.folders_by_account,
+            self.selected_message.as_deref(),
+            &self.current_page.items,
+            &self.selected_message_ids,
+        );
         self.compose_session.compose_draft_id = None;
         self.compose_session.compose_in_reply_to.clear();
         self.compose_attachments.clear();
@@ -1866,6 +1887,7 @@ impl HylkiApp {
         self.compose_autocomplete_field = None;
         self.begin_compose_autosave_tracking();
         self.reset_compose_identity(window, cx);
+        self.apply_matching_recipient_alias(detail, window, cx);
         self.clear_recipient_field(ComposeAddressField::To, window, cx);
         self.clear_compose_cc_bcc(window, cx);
         self.compose_subject
@@ -2058,6 +2080,7 @@ impl HylkiApp {
         self.compose_autocomplete_field = None;
         self.begin_compose_autosave_tracking();
         self.reset_compose_identity(window, cx);
+        self.apply_matching_recipient_alias(detail, window, cx);
         self.set_recipient_field_text(ComposeAddressField::To, to, window, cx);
         self.clear_compose_cc_bcc(window, cx);
         self.compose_subject
@@ -3670,6 +3693,86 @@ pub(crate) fn reattach_compose_tail(translated_main: &str, tail: &str) -> String
     out
 }
 
+fn default_alias_identity_for_account(account: &AccountConfig) -> Option<(String, String)> {
+    account
+        .aliases
+        .iter()
+        .find(|a| a.is_default && !a.email.trim().is_empty())
+        .map(|a| (format_identity(&a.name, &a.email), a.reply_to.clone()))
+}
+
+fn matching_recipient_alias_for_account(
+    account: &AccountConfig,
+    recipients: &str,
+) -> Option<(String, String)> {
+    let recipient_emails: Vec<String> = recipients
+        .split([',', ';'])
+        .filter_map(|part| RecipientPill::parse(part).filter(|p| p.valid))
+        .map(|p| p.address.trim().to_ascii_lowercase())
+        .collect();
+    if recipient_emails.is_empty() {
+        return None;
+    }
+    account
+        .aliases
+        .iter()
+        .find(|a| {
+            let email = a.email.trim();
+            !email.is_empty()
+                && recipient_emails
+                    .iter()
+                    .any(|r| r.eq_ignore_ascii_case(email))
+        })
+        .map(|a| (format_identity(&a.name, &a.email), a.reply_to.clone()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_new_compose_account_id(
+    accounts: &[AccountConfig],
+    compose_default_from: &str,
+    current_view: CurrentView,
+    selected_folder_id: u32,
+    folders_by_account: &BTreeMap<u32, Vec<FolderSummary>>,
+    selected_message: Option<&MessageDetail>,
+    current_page_items: &[MessageSummary],
+    selected_message_ids: &HashSet<u32>,
+) -> u32 {
+    let is_enabled = |id: u32| accounts.iter().any(|a| a.id == id && a.enabled);
+    if !compose_default_from.trim().is_empty() {
+        if let Some(acc) = accounts
+            .iter()
+            .find(|a| a.enabled && a.email.eq_ignore_ascii_case(compose_default_from.trim()))
+        {
+            return acc.id;
+        }
+    }
+    if current_view == CurrentView::AccountFolder {
+        if let Some((&account_id, _)) = folders_by_account
+            .iter()
+            .find(|(&aid, fs)| is_enabled(aid) && fs.iter().any(|f| f.id == selected_folder_id))
+        {
+            return account_id;
+        }
+    }
+    if let Some(msg) = selected_message {
+        if is_enabled(msg.account_id) {
+            return msg.account_id;
+        }
+    }
+    if let Some(msg) = current_page_items
+        .iter()
+        .find(|m| selected_message_ids.contains(&m.id) && is_enabled(m.account_id))
+    {
+        return msg.account_id;
+    }
+    accounts
+        .iter()
+        .find(|a| a.enabled)
+        .or_else(|| accounts.first())
+        .map(|a| a.id)
+        .unwrap_or(1)
+}
+
 #[cfg(test)]
 mod compose_translate_tests {
     use super::*;
@@ -3685,5 +3788,170 @@ mod compose_translate_tests {
         let rebuilt = reattach_compose_tail("Hello, please check.", &tail);
         assert!(rebuilt.starts_with("Hello, please check.\n\n--\nAlice"));
         assert!(rebuilt.contains("--- 原始邮件 ---\nOn Mon, Bob wrote:\n> Hi"));
+    }
+
+    #[test]
+    fn default_alias_and_recipient_alias_resolution() {
+        use kitemail_mail_core::config::SendAsAlias;
+
+        let acc = AccountConfig {
+            id: 1,
+            email: "main@example.com".to_string(),
+            aliases: vec![
+                SendAsAlias {
+                    name: "Sales".to_string(),
+                    email: "sales@example.com".to_string(),
+                    reply_to: "reply-sales@example.com".to_string(),
+                    is_default: false,
+                },
+                SendAsAlias {
+                    name: "Support".to_string(),
+                    email: "support@example.com".to_string(),
+                    reply_to: "reply-support@example.com".to_string(),
+                    is_default: true,
+                },
+            ],
+            ..Default::default()
+        };
+
+        assert_eq!(
+            default_alias_identity_for_account(&acc),
+            Some((
+                "Support <support@example.com>".to_string(),
+                "reply-support@example.com".to_string()
+            ))
+        );
+        assert_eq!(
+            matching_recipient_alias_for_account(
+                &acc,
+                "Other <other@example.com>, sales@example.com"
+            ),
+            Some((
+                "Sales <sales@example.com>".to_string(),
+                "reply-sales@example.com".to_string()
+            ))
+        );
+        assert_eq!(
+            matching_recipient_alias_for_account(&acc, "someone@example.com"),
+            None
+        );
+    }
+
+    #[test]
+    fn resolve_new_compose_account_uses_viewed_account_when_default_from_empty() {
+        let acc1 = AccountConfig {
+            id: 1,
+            email: "a@example.com".to_string(),
+            enabled: true,
+            ..Default::default()
+        };
+        let acc2 = AccountConfig {
+            id: 2,
+            email: "b@example.com".to_string(),
+            enabled: true,
+            ..Default::default()
+        };
+        let accounts = vec![acc1, acc2];
+
+        let mut folders_by_account = BTreeMap::new();
+        folders_by_account.insert(
+            2,
+            vec![FolderSummary {
+                id: 20,
+                account_id: 2,
+                name: "INBOX".to_string(),
+                path: "INBOX".to_string(),
+                unread_count: 0,
+                total_count: 1,
+                has_more_remote: false,
+            }],
+        );
+
+        // 1. 当前选中账号文件夹 -> 自动使用该账号
+        assert_eq!(
+            resolve_new_compose_account_id(
+                &accounts,
+                "",
+                CurrentView::AccountFolder,
+                20,
+                &folders_by_account,
+                None,
+                &[],
+                &HashSet::new(),
+            ),
+            2
+        );
+
+        // 2. 统一收件箱下选中了属于账号 2 的邮件 -> 自动使用账号 2
+        let mut detail = MessageDetail {
+            id: 99,
+            account_id: 2,
+            folder_id: 20,
+            folder_path: "INBOX".to_string(),
+            uid: 1,
+            rfc_message_id: String::new(),
+            sender: "s@example.com".to_string(),
+            recipients: "b@example.com".to_string(),
+            cc: String::new(),
+            subject: "Hi".to_string(),
+            date_ts: 0,
+            date_display: String::new(),
+            body_text: String::new(),
+            body_html: None,
+            flagged: false,
+            attachments: Vec::new(),
+            thread_messages: Vec::new(),
+            unsubscribe_url: None,
+            unsubscribe_one_click: false,
+            auth_results: None,
+            receipt: None,
+            receipt_answer: None,
+            sender_check: None,
+            pgp_status: Default::default(),
+        };
+        assert_eq!(
+            resolve_new_compose_account_id(
+                &accounts,
+                "",
+                CurrentView::UnifiedInbox,
+                0,
+                &folders_by_account,
+                Some(&detail),
+                &[],
+                &HashSet::new(),
+            ),
+            2
+        );
+
+        // 3. 显式配置了 compose_default_from -> 优先使用配置值
+        detail.account_id = 2;
+        assert_eq!(
+            resolve_new_compose_account_id(
+                &accounts,
+                "a@example.com",
+                CurrentView::UnifiedInbox,
+                0,
+                &folders_by_account,
+                Some(&detail),
+                &[],
+                &HashSet::new(),
+            ),
+            1
+        );
+
+        // 4. 无选中且无默认配置 -> 回落首个启用账号
+        assert_eq!(
+            resolve_new_compose_account_id(
+                &accounts,
+                "",
+                CurrentView::UnifiedInbox,
+                0,
+                &folders_by_account,
+                None,
+                &[],
+                &HashSet::new(),
+            ),
+            1
+        );
     }
 }
