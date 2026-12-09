@@ -25,6 +25,7 @@ use super::{
     StorageCoordinator, ARCHIVE_FOLDER_MATCH, JUNK_FOLDER_MATCH, SENT_FOLDER_MATCH,
     SPAM_FOLDER_MATCH, TRASH_FOLDER_MATCH,
 };
+use crate::config::SpecialFoldersConfig;
 use crate::search_query::SearchQuery;
 use crate::{
     start_of_today_ts, AttachmentMeta, FolderSummary, MailPage, MessageDetail, MessageSort,
@@ -121,6 +122,8 @@ pub(crate) struct MessageBodyMeta<'a> {
     pub sender_check: Option<&'a crate::verify::SenderCheck>,
 }
 
+type ContactsCacheEntry = (i64, u64, String, Arc<ContactAgg>);
+
 pub(crate) struct AccountDb {
     pub(crate) account_id: u32,
     pub(crate) slot: u8,
@@ -131,7 +134,16 @@ pub(crate) struct AccountDb {
     read_only: bool,
     pub(crate) dir_generation: u64,
     collapsed_cache: RefCell<CollapsedLruCache>,
-    contacts_cache: RefCell<Option<(i64, u64, Arc<ContactAgg>)>>,
+    contacts_cache: RefCell<Option<ContactsCacheEntry>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FolderRoleKind {
+    Sent,
+    Drafts,
+    Archive,
+    Trash,
+    Junk,
 }
 
 /// Extracted local message row used both for direct single-account pages and cross-account merges.
@@ -461,7 +473,38 @@ fn ensure_pending_tag_transfers_schema(mail_conn: &Connection) -> Result<(), Str
         .map_err(|e| format!("初始化标签迁移暂存表失败: {e}"))
 }
 
+#[cfg(test)]
 fn infer_folder_role(name: &str, path: &str, is_inbox: bool) -> Option<String> {
+    infer_folder_role_with_special(name, path, is_inbox, None)
+}
+
+fn infer_folder_role_with_special(
+    name: &str,
+    path: &str,
+    is_inbox: bool,
+    special: Option<&SpecialFoldersConfig>,
+) -> Option<String> {
+    if let Some(sf) = special {
+        let matches = |configured: &str| {
+            let custom = configured.trim();
+            !custom.is_empty() && path.eq_ignore_ascii_case(custom)
+        };
+        if matches(&sf.sent) {
+            return Some("sent".to_string());
+        }
+        if matches(&sf.drafts) {
+            return Some("drafts".to_string());
+        }
+        if matches(&sf.trash) {
+            return Some("trash".to_string());
+        }
+        if matches(&sf.junk) {
+            return Some("junk".to_string());
+        }
+        if matches(&sf.archive) {
+            return Some("archive".to_string());
+        }
+    }
     if is_inbox || path.eq_ignore_ascii_case("INBOX") {
         return Some("inbox".to_string());
     }
@@ -1283,7 +1326,19 @@ impl AccountDb {
         Ok(out)
     }
 
-    pub(crate) fn list_backfill_folders(&self) -> Result<Vec<(u32, u32, String, bool)>, String> {
+    pub(crate) fn list_backfill_folders(
+        &self,
+        special: Option<&SpecialFoldersConfig>,
+    ) -> Result<Vec<(u32, u32, String, bool)>, String> {
+        let (trash_sql, trash_args) =
+            self.resolve_role_predicate(FolderRoleKind::Trash, special)?;
+        let (junk_sql, junk_args) = self.resolve_role_predicate(FolderRoleKind::Junk, special)?;
+        let (drafts_sql, drafts_args) =
+            self.resolve_role_predicate(FolderRoleKind::Drafts, special)?;
+        let mut args = Vec::new();
+        args.extend(trash_args);
+        args.extend(junk_args);
+        args.extend(drafts_args);
         let mut stmt = self
             .mail_conn
             .prepare(&format!(
@@ -1295,14 +1350,14 @@ impl AccountDb {
                          WHERE m.folder_id = f.id AND m.body_loaded = 0 AND m.index_text IS NULL
                      )
                  )
-                 AND NOT ({TRASH_FOLDER_MATCH} OR {JUNK_FOLDER_MATCH}
-                     OR f.name = '草稿' OR UPPER(f.path) LIKE '%DRAFT%'
+                 AND NOT ({trash_sql} OR {junk_sql}
+                     OR {drafts_sql}
                      OR f.name = '模板' OR UPPER(f.path) LIKE '%TEMPLATE%')
                  ORDER BY (f.is_inbox = 1 OR UPPER(f.path) = 'INBOX') DESC, f.id"
             ))
             .map_err(|e| format!("查询后台索引文件夹失败: {e}"))?;
         let rows = stmt
-            .query_map([], |row| {
+            .query_map(rusqlite::params_from_iter(args.iter()), |row| {
                 Ok((
                     row.get::<_, u32>(0)?,
                     row.get::<_, String>(1)?,
@@ -2322,6 +2377,7 @@ impl AccountDb {
         Ok((total.max(0) as usize, items))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn query_search_candidates(
         &self,
         parsed: &SearchQuery,
@@ -2330,11 +2386,20 @@ impl AccountDb {
         own_emails: &[String],
         contact_emails_lower: &[String],
         fetch_limit: usize,
+        special: Option<&SpecialFoldersConfig>,
     ) -> Result<(usize, Vec<MergedMessageCandidate>), String> {
+        let (trash_sql, trash_args) =
+            self.resolve_role_predicate(FolderRoleKind::Trash, special)?;
+        let (junk_sql, junk_args) = self.resolve_role_predicate(FolderRoleKind::Junk, special)?;
+        let (archive_sql, archive_args) =
+            self.resolve_role_predicate(FolderRoleKind::Archive, special)?;
+
         let mut clauses: Vec<String> = Vec::new();
         let mut args: Vec<rusqlite::types::Value> = Vec::new();
         if parsed.folder.is_empty() {
-            clauses.push(format!("NOT ({TRASH_FOLDER_MATCH} OR {JUNK_FOLDER_MATCH})"));
+            clauses.push(format!("NOT ({trash_sql} OR {junk_sql})"));
+            args.extend(trash_args.clone());
+            args.extend(junk_args.clone());
         }
         let filter_input = SearchFilterInput {
             parsed,
@@ -2374,34 +2439,42 @@ impl AccountDb {
 
         let order_sql = Self::sort_sql_bare(sort);
         let sql_limit = i64::try_from(fetch_limit).unwrap_or(i64::MAX);
-        args.push(sql_limit.into());
+        let mut query_args = Vec::with_capacity(
+            trash_args.len() + junk_args.len() + archive_args.len() + args.len() + 1,
+        );
+        query_args.extend(trash_args);
+        query_args.extend(junk_args);
+        query_args.extend(archive_args);
+        query_args.extend(args);
+        query_args.push(sql_limit.into());
         let sql = format!(
             "
-            WITH ranked AS (
+            WITH folder_prio_map AS (
+                SELECT f.id,
+                       CASE
+                           WHEN UPPER(f.path) = 'INBOX' OR f.is_inbox = 1 THEN 0
+                           WHEN {trash_sql} OR {junk_sql} THEN 3
+                           WHEN {archive_sql} THEN 2
+                           ELSE 1
+                       END AS prio
+                FROM folders f
+            ),
+            ranked AS (
                 SELECT m.id, m.folder_id, f.path AS folder_path, m.uid, m.sender, m.subject,
                        m.preview, m.date_ts, m.date_display, m.unread, m.flagged, m.has_attachment,
                        m.recipients, m.importance, m.tags, m.answered, m.forwarded, m.snoozed_until_ts,
                        m.message_id,
-                       CASE
-                           WHEN UPPER(f.path) = 'INBOX' OR f.is_inbox = 1 THEN 0
-                           WHEN {TRASH_FOLDER_MATCH} OR {JUNK_FOLDER_MATCH} THEN 3
-                           WHEN {ARCHIVE_FOLDER_MATCH} THEN 2
-                           ELSE 1
-                       END AS folder_prio,
+                       fp.prio AS folder_prio,
                        ROW_NUMBER() OVER (
                            PARTITION BY CASE
                                WHEN m.message_id != '' THEN m.message_id
                                ELSE 'id:' || CAST(m.id AS TEXT)
                            END
-                           ORDER BY CASE
-                               WHEN UPPER(f.path) = 'INBOX' OR f.is_inbox = 1 THEN 0
-                               WHEN {TRASH_FOLDER_MATCH} OR {JUNK_FOLDER_MATCH} THEN 3
-                               WHEN {ARCHIVE_FOLDER_MATCH} THEN 2
-                               ELSE 1
-                           END ASC, m.id ASC
+                           ORDER BY fp.prio ASC, m.id ASC
                        ) AS rn
                 FROM messages m
                 JOIN folders f ON f.id = m.folder_id
+                JOIN folder_prio_map fp ON fp.id = f.id
                 WHERE {where_sql}
             )
             SELECT id, folder_id, folder_path, uid, sender, subject,
@@ -2420,7 +2493,7 @@ impl AccountDb {
             .map_err(|e| format!("准备跨文件夹搜索查询失败: {e}"))?;
 
         let rows = stmt
-            .query_map(rusqlite::params_from_iter(args.iter()), |row| {
+            .query_map(rusqlite::params_from_iter(query_args.iter()), |row| {
                 let summary = self.map_local_summary_row(row)?;
                 let rfc_message_id: String = row.get(18)?;
                 let folder_prio: i64 = row.get(19)?;
@@ -2436,7 +2509,18 @@ impl AccountDb {
         Ok((acc_total, rows))
     }
 
-    fn load_trash_or_junk_folders(&self) -> Result<HashMap<u32, bool>, String> {
+    fn load_trash_or_junk_folders(
+        &self,
+        special: Option<&SpecialFoldersConfig>,
+    ) -> Result<HashMap<u32, bool>, String> {
+        let trash_override = special
+            .map(|s| s.trash.trim())
+            .filter(|s| !s.is_empty())
+            .and_then(|p| self.resolve_folder_path_ci(p).ok().flatten());
+        let junk_override = special
+            .map(|s| s.junk.trim())
+            .filter(|s| !s.is_empty())
+            .and_then(|p| self.resolve_folder_path_ci(p).ok().flatten());
         let mut stmt = self
             .mail_conn
             .prepare("SELECT id, name, path FROM folders")
@@ -2446,10 +2530,15 @@ impl AccountDb {
                 let id: u32 = row.get(0)?;
                 let name: String = row.get(1)?;
                 let path: String = row.get(2)?;
-                Ok((
-                    id,
-                    is_trash_folder(&name, &path) || is_junk_folder(&name, &path),
-                ))
+                let is_trash = match trash_override.as_deref() {
+                    Some(custom) => path == custom,
+                    None => is_trash_folder(&name, &path),
+                };
+                let is_junk = match junk_override.as_deref() {
+                    Some(custom) => path == custom,
+                    None => is_junk_folder(&name, &path),
+                };
+                Ok((id, is_trash || is_junk))
             })
             .map_err(|e| format!("读取文件夹属性失败: {e}"))?
             .collect::<Result<Vec<_>, _>>()
@@ -2586,6 +2675,14 @@ impl AccountDb {
     }
 
     pub(crate) fn fill_thread_counts(&self, items: &mut [MessageSummary]) {
+        self.fill_thread_counts_with_special(items, None);
+    }
+
+    pub(crate) fn fill_thread_counts_with_special(
+        &self,
+        items: &mut [MessageSummary],
+        special: Option<&SpecialFoldersConfig>,
+    ) {
         if items.is_empty() {
             return;
         }
@@ -2604,7 +2701,7 @@ impl AccountDb {
         local_ids.sort_unstable();
         local_ids.dedup();
 
-        let Ok(trash_or_junk_folders) = self.load_trash_or_junk_folders() else {
+        let Ok(trash_or_junk_folders) = self.load_trash_or_junk_folders(special) else {
             return;
         };
 
@@ -3140,6 +3237,92 @@ impl AccountDb {
         Ok(Some((detail, uid, body_loaded)))
     }
 
+    fn resolve_folder_path_ci(&self, target_path: &str) -> Result<Option<String>, String> {
+        let trimmed = target_path.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        if let Some(exact) = self
+            .mail_conn
+            .query_row(
+                "SELECT path FROM folders WHERE path = ?1 ORDER BY id ASC LIMIT 1",
+                params![trimmed],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| format!("按路径查找文件夹失败: {e}"))?
+        {
+            return Ok(Some(exact));
+        }
+        self.mail_conn
+            .query_row(
+                "SELECT path FROM folders WHERE LOWER(path) = LOWER(?1) ORDER BY id ASC LIMIT 1",
+                params![trimmed],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| format!("按路径查找文件夹失败: {e}"))
+    }
+
+    pub(crate) fn resolve_role_predicate(
+        &self,
+        role: FolderRoleKind,
+        special: Option<&SpecialFoldersConfig>,
+    ) -> Result<(String, Vec<rusqlite::types::Value>), String> {
+        let configured = special.and_then(|sf| {
+            let raw = match role {
+                FolderRoleKind::Sent => sf.sent.trim(),
+                FolderRoleKind::Drafts => sf.drafts.trim(),
+                FolderRoleKind::Archive => sf.archive.trim(),
+                FolderRoleKind::Trash => sf.trash.trim(),
+                FolderRoleKind::Junk => sf.junk.trim(),
+            };
+            (!raw.is_empty()).then_some(raw)
+        });
+        if let Some(custom) = configured {
+            if let Some(resolved) = self.resolve_folder_path_ci(custom)? {
+                return Ok((
+                    "(f.path = ?)".to_string(),
+                    vec![rusqlite::types::Value::Text(resolved)],
+                ));
+            }
+        }
+        let fallback = match role {
+            FolderRoleKind::Sent => SENT_FOLDER_MATCH,
+            FolderRoleKind::Drafts => {
+                "(f.name = '草稿' OR f.name = '草稿箱' OR UPPER(f.path) LIKE '%DRAFT%')"
+            }
+            FolderRoleKind::Archive => ARCHIVE_FOLDER_MATCH,
+            FolderRoleKind::Trash => TRASH_FOLDER_MATCH,
+            FolderRoleKind::Junk => JUNK_FOLDER_MATCH,
+        };
+        Ok((fallback.to_string(), Vec::new()))
+    }
+
+    pub(crate) fn find_role_folder_with_override(
+        &self,
+        configured_path: Option<&str>,
+        fallback_predicate: &str,
+    ) -> Result<Option<(u32, String)>, String> {
+        if let Some(custom) = configured_path.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(resolved) = self.resolve_folder_path_ci(custom)? {
+                if let Some(local_fid) = self
+                    .mail_conn
+                    .query_row(
+                        "SELECT id FROM folders WHERE path = ?1 ORDER BY id ASC LIMIT 1",
+                        params![resolved],
+                        |row| row.get::<_, u32>(0),
+                    )
+                    .optional()
+                    .map_err(|e| format!("按路径查找角色文件夹失败: {e}"))?
+                {
+                    return Ok(Some((self.encode(local_fid)?, resolved)));
+                }
+            }
+        }
+        self.find_role_folder(fallback_predicate)
+    }
+
     pub(crate) fn find_role_folder(
         &self,
         predicate: &str,
@@ -3169,20 +3352,35 @@ impl AccountDb {
         self.find_role_folder("(UPPER(f.path) = 'INBOX' OR f.is_inbox = 1)")
     }
 
-    pub(crate) fn find_sent_folder(&self) -> Result<Option<(u32, String)>, String> {
-        self.find_role_folder(SENT_FOLDER_MATCH)
+    pub(crate) fn find_sent_folder(
+        &self,
+        special: Option<&SpecialFoldersConfig>,
+    ) -> Result<Option<(u32, String)>, String> {
+        self.find_role_folder_with_override(special.map(|s| s.sent.as_str()), SENT_FOLDER_MATCH)
     }
 
-    pub(crate) fn find_archive_folder(&self) -> Result<Option<(u32, String)>, String> {
-        self.find_role_folder(ARCHIVE_FOLDER_MATCH)
+    pub(crate) fn find_archive_folder(
+        &self,
+        special: Option<&SpecialFoldersConfig>,
+    ) -> Result<Option<(u32, String)>, String> {
+        self.find_role_folder_with_override(
+            special.map(|s| s.archive.as_str()),
+            ARCHIVE_FOLDER_MATCH,
+        )
     }
 
-    pub(crate) fn find_trash_folder(&self) -> Result<Option<(u32, String)>, String> {
-        self.find_role_folder(TRASH_FOLDER_MATCH)
+    pub(crate) fn find_trash_folder(
+        &self,
+        special: Option<&SpecialFoldersConfig>,
+    ) -> Result<Option<(u32, String)>, String> {
+        self.find_role_folder_with_override(special.map(|s| s.trash.as_str()), TRASH_FOLDER_MATCH)
     }
 
-    pub(crate) fn find_spam_folder(&self) -> Result<Option<(u32, String)>, String> {
-        self.find_role_folder(SPAM_FOLDER_MATCH)
+    pub(crate) fn find_spam_folder(
+        &self,
+        special: Option<&SpecialFoldersConfig>,
+    ) -> Result<Option<(u32, String)>, String> {
+        self.find_role_folder_with_override(special.map(|s| s.junk.as_str()), SPAM_FOLDER_MATCH)
     }
 
     pub(crate) fn list_thread_messages(
@@ -3954,6 +4152,7 @@ impl AccountDb {
         &self,
         query: &str,
         fetch_limit: usize,
+        special: Option<&SpecialFoldersConfig>,
     ) -> Result<Vec<CachedAttachment>, String> {
         let trimmed = query.trim();
         let (where_clause, pattern) = if trimmed.is_empty() {
@@ -4027,7 +4226,8 @@ impl AccountDb {
             is_inbox,
         ) in raw_rows
         {
-            let folder_role = infer_folder_role(&folder_name, &folder_path, is_inbox);
+            let folder_role =
+                infer_folder_role_with_special(&folder_name, &folder_path, is_inbox, special);
             out.push(CachedAttachment {
                 id: self.encode(local_att_id)?,
                 message_id: self.encode(local_msg_id)?,
@@ -4047,14 +4247,27 @@ impl AccountDb {
         Ok(out)
     }
 
-    pub(crate) fn aggregate_contacts(&self) -> Result<Arc<ContactAgg>, String> {
+    pub(crate) fn aggregate_contacts(
+        &self,
+        special: Option<&SpecialFoldersConfig>,
+    ) -> Result<Arc<ContactAgg>, String> {
+        let (sent_sql, sent_args) = self.resolve_role_predicate(FolderRoleKind::Sent, special)?;
+        let sent_key = sent_args
+            .first()
+            .and_then(|v| match v {
+                rusqlite::types::Value::Text(s) => Some(s.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
         let version: i64 = self
             .mail_conn
             .query_row("PRAGMA data_version", [], |row| row.get(0))
             .map_err(|e| format!("读取联系人缓存版本失败: {e}"))?;
         let changes = self.mail_conn.total_changes();
-        if let Some((cached_ver, cached_changes, ref cached_agg)) = *self.contacts_cache.borrow() {
-            if cached_ver == version && cached_changes == changes {
+        if let Some((cached_ver, cached_changes, ref cached_sent_key, ref cached_agg)) =
+            *self.contacts_cache.borrow()
+        {
+            if cached_ver == version && cached_changes == changes && cached_sent_key == &sent_key {
                 return Ok(Arc::clone(cached_agg));
             }
         }
@@ -4064,7 +4277,7 @@ impl AccountDb {
             .prepare(&format!(
                 "
                 SELECT m.sender, m.recipients,
-                       CASE WHEN {SENT_FOLDER_MATCH} THEN 1 ELSE 0 END AS is_sent,
+                       CASE WHEN {sent_sql} THEN 1 ELSE 0 END AS is_sent,
                        COUNT(*) AS msg_cnt
                 FROM messages m
                 LEFT JOIN folders f ON f.id = m.folder_id
@@ -4074,7 +4287,7 @@ impl AccountDb {
             .map_err(|e| format!("查询联系人来源失败: {e}"))?;
         let mut agg = ContactAgg::default();
         let mut rows = stmt
-            .query([])
+            .query(rusqlite::params_from_iter(sent_args.iter()))
             .map_err(|e| format!("读取联系人来源失败: {e}"))?;
         while let Some(row) = rows
             .next()
@@ -4109,7 +4322,8 @@ impl AccountDb {
             .query_row("PRAGMA data_version", [], |row| row.get(0))
             .map_err(|e| format!("读取联系人缓存版本失败: {e}"))?;
         if end_version == version && self.mail_conn.total_changes() == changes {
-            *self.contacts_cache.borrow_mut() = Some((version, changes, Arc::clone(&arc)));
+            *self.contacts_cache.borrow_mut() =
+                Some((version, changes, sent_key, Arc::clone(&arc)));
         }
         Ok(arc)
     }

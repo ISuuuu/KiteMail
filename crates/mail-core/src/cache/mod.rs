@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
-use account_db::AccountDb;
+use account_db::{AccountDb, FolderRoleKind};
 use global_db::GlobalDb;
 
 /// `(account_id, path, has_more_remote, remote_next_link, min_cached_uid, cached_count)`
@@ -1046,6 +1046,12 @@ enum StoreMode {
     InMemory,
 }
 
+enum RoleQueryFilter<'a> {
+    Static(&'a str),
+    Role(FolderRoleKind),
+    Unread,
+}
+
 /// Split SQLite mail cache facade routing global tables to `global.db` and per-account mail data
 /// to isolated `<mail_data_dir>/<email>/mail.db` + lazy `content.db` + sharded attachments.
 pub struct CacheStore {
@@ -1055,6 +1061,7 @@ pub struct CacheStore {
     accounts: RefCell<HashMap<u32, AccountDb>>,
     slot_to_account: RefCell<HashMap<u8, u32>>,
     account_to_slot: RefCell<HashMap<u32, (u8, String)>>,
+    account_special_folders: RefCell<HashMap<u32, config::SpecialFoldersConfig>>,
     own_emails: Vec<String>,
 }
 
@@ -1222,6 +1229,7 @@ impl CacheStore {
             accounts: RefCell::new(HashMap::new()),
             slot_to_account: RefCell::new(slot_to_account),
             account_to_slot: RefCell::new(account_to_slot),
+            account_special_folders: RefCell::new(HashMap::new()),
             own_emails: Vec::new(),
         })
     }
@@ -1285,6 +1293,12 @@ impl CacheStore {
 
     /// Synchronize configured `accounts.toml` entries with `global.db` `account_slots`.
     pub fn sync_account_registry(&mut self, accounts: &[AccountConfig]) -> Result<(), String> {
+        {
+            let mut special_map = self.account_special_folders.borrow_mut();
+            for acc in accounts {
+                special_map.insert(acc.id, acc.special_folders.clone());
+            }
+        }
         let read_only = matches!(
             self.mode,
             StoreMode::Disk {
@@ -1359,6 +1373,44 @@ impl CacheStore {
             .map(|e| e.trim().to_lowercase())
             .filter(|e| !e.is_empty())
             .collect();
+    }
+
+    /// Update per-account special folder path overrides in memory (useful for tests or callers
+    /// that mutate account config without rewriting `accounts.toml`).
+    pub fn set_account_special_folders(
+        &mut self,
+        account_id: u32,
+        special_folders: config::SpecialFoldersConfig,
+    ) {
+        self.account_special_folders
+            .borrow_mut()
+            .insert(account_id, special_folders);
+    }
+
+    fn load_special_folders_map(&self) -> HashMap<u32, config::SpecialFoldersConfig> {
+        let mut map = self.account_special_folders.borrow().clone();
+        if let StoreMode::Disk { app_data_dir, .. } = &self.mode {
+            if let Ok(accounts) = config::load_accounts_in(app_data_dir) {
+                for acc in accounts {
+                    map.insert(acc.id, acc.special_folders);
+                }
+            }
+        }
+        map
+    }
+
+    fn special_folders_for_account(&self, account_id: u32) -> Option<config::SpecialFoldersConfig> {
+        if let StoreMode::Disk { app_data_dir, .. } = &self.mode {
+            if let Ok(accounts) = config::load_accounts_in(app_data_dir) {
+                if let Some(acc) = accounts.into_iter().find(|a| a.id == account_id) {
+                    return Some(acc.special_folders);
+                }
+            }
+        }
+        self.account_special_folders
+            .borrow()
+            .get(&account_id)
+            .cloned()
     }
 
     fn refresh_slots_cache(&self) {
@@ -1728,10 +1780,11 @@ impl CacheStore {
     pub fn list_backfill_folders(&self) -> Result<Vec<(u32, u32, String, bool)>, String> {
         let _global_lease = self.begin_global_op(StorageLeaseKind::ReadOnly)?;
         let _lease = self.begin_mail_op(StorageLeaseKind::ReadOnly)?;
+        let special_map = self.load_special_folders_map();
         let mut all = Vec::new();
         for acc_id in self.all_known_account_ids() {
             if let Some(db) = self.open_existing_account_for_read(acc_id)? {
-                all.extend(db.list_backfill_folders()?);
+                all.extend(db.list_backfill_folders(special_map.get(&acc_id))?);
             }
         }
         all.sort_by(|a, b| {
@@ -2015,7 +2068,7 @@ impl CacheStore {
         limit: usize,
     ) -> Result<MailPage, String> {
         self.list_role_messages_with_options(
-            "(UPPER(f.path) = 'INBOX' OR f.is_inbox = 1)",
+            RoleQueryFilter::Static("(UPPER(f.path) = 'INBOX' OR f.is_inbox = 1)"),
             "统一收件箱",
             query,
             quick_filters,
@@ -2037,7 +2090,7 @@ impl CacheStore {
         limit: usize,
     ) -> Result<MailPage, String> {
         self.list_role_messages_with_options_for_accounts(
-            "(UPPER(f.path) = 'INBOX' OR f.is_inbox = 1)",
+            RoleQueryFilter::Static("(UPPER(f.path) = 'INBOX' OR f.is_inbox = 1)"),
             "统一收件箱",
             Some(allowed_account_ids),
             query,
@@ -2083,7 +2136,7 @@ impl CacheStore {
         limit: usize,
     ) -> Result<MailPage, String> {
         self.list_role_messages_with_options(
-            "m.flagged = 1",
+            RoleQueryFilter::Static("m.flagged = 1"),
             "星标邮件",
             query,
             quick_filters,
@@ -2126,8 +2179,6 @@ impl CacheStore {
         limit: usize,
         retained_external_ids: &[u32],
     ) -> Result<MailPage, String> {
-        let predicate =
-            format!("m.unread = 1 AND NOT ({TRASH_FOLDER_MATCH} OR {JUNK_FOLDER_MATCH})");
         let mut retained_by_slot: HashMap<u8, Vec<u32>> = HashMap::new();
         for &ext_id in retained_external_ids {
             if let Some((slot, local_id)) = decode_scoped_id(ext_id) {
@@ -2140,7 +2191,7 @@ impl CacheStore {
         }
         let retained_opt = (!retained_by_slot.is_empty()).then_some(&retained_by_slot);
         self.list_role_messages_with_options_and_retained_for_accounts(
-            &predicate,
+            RoleQueryFilter::Unread,
             "未读邮件",
             Some(allowed_account_ids),
             query,
@@ -2164,7 +2215,7 @@ impl CacheStore {
         limit: usize,
     ) -> Result<MailPage, String> {
         self.list_role_messages_with_options_for_accounts(
-            "m.flagged = 1",
+            RoleQueryFilter::Static("m.flagged = 1"),
             "星标邮件",
             Some(allowed_account_ids),
             query,
@@ -2210,7 +2261,7 @@ impl CacheStore {
         limit: usize,
     ) -> Result<MailPage, String> {
         self.list_role_messages_with_options(
-            SENT_FOLDER_MATCH,
+            RoleQueryFilter::Role(FolderRoleKind::Sent),
             "已发送",
             query,
             quick_filters,
@@ -2232,7 +2283,7 @@ impl CacheStore {
         limit: usize,
     ) -> Result<MailPage, String> {
         self.list_role_messages_with_options_for_accounts(
-            SENT_FOLDER_MATCH,
+            RoleQueryFilter::Role(FolderRoleKind::Sent),
             "已发送",
             Some(allowed_account_ids),
             query,
@@ -2278,7 +2329,7 @@ impl CacheStore {
         limit: usize,
     ) -> Result<MailPage, String> {
         self.list_role_messages_with_options(
-            ARCHIVE_FOLDER_MATCH,
+            RoleQueryFilter::Role(FolderRoleKind::Archive),
             "归档",
             query,
             quick_filters,
@@ -2300,7 +2351,7 @@ impl CacheStore {
         limit: usize,
     ) -> Result<MailPage, String> {
         self.list_role_messages_with_options_for_accounts(
-            ARCHIVE_FOLDER_MATCH,
+            RoleQueryFilter::Role(FolderRoleKind::Archive),
             "归档",
             Some(allowed_account_ids),
             query,
@@ -2323,7 +2374,7 @@ impl CacheStore {
         limit: usize,
     ) -> Result<MailPage, String> {
         self.list_role_messages_with_options_for_accounts(
-            JUNK_FOLDER_MATCH,
+            RoleQueryFilter::Role(FolderRoleKind::Junk),
             "垃圾邮件",
             Some(allowed_account_ids),
             query,
@@ -2346,7 +2397,7 @@ impl CacheStore {
         limit: usize,
     ) -> Result<MailPage, String> {
         self.list_role_messages_with_options_for_accounts(
-            TRASH_FOLDER_MATCH,
+            RoleQueryFilter::Role(FolderRoleKind::Trash),
             "已删除",
             Some(allowed_account_ids),
             query,
@@ -2369,7 +2420,7 @@ impl CacheStore {
         limit: usize,
     ) -> Result<MailPage, String> {
         self.list_role_messages_with_options_for_accounts(
-            "m.snoozed_until_ts > 0",
+            RoleQueryFilter::Static("m.snoozed_until_ts > 0"),
             "稍后处理",
             Some(allowed_account_ids),
             query,
@@ -2384,7 +2435,7 @@ impl CacheStore {
     #[allow(clippy::too_many_arguments)]
     fn list_role_messages_with_options(
         &self,
-        predicate: &str,
+        role_filter: RoleQueryFilter<'_>,
         label: &str,
         query: &str,
         quick_filters: QuickFilterSet,
@@ -2394,7 +2445,7 @@ impl CacheStore {
         collapse_threads: bool,
     ) -> Result<MailPage, String> {
         self.list_role_messages_with_options_for_accounts(
-            predicate,
+            role_filter,
             label,
             None,
             query,
@@ -2409,7 +2460,7 @@ impl CacheStore {
     #[allow(clippy::too_many_arguments)]
     fn list_role_messages_with_options_for_accounts(
         &self,
-        predicate: &str,
+        role_filter: RoleQueryFilter<'_>,
         label: &str,
         allowed_account_ids: Option<&[u32]>,
         query: &str,
@@ -2420,7 +2471,7 @@ impl CacheStore {
         collapse_threads: bool,
     ) -> Result<MailPage, String> {
         self.list_role_messages_with_options_and_retained_for_accounts(
-            predicate,
+            role_filter,
             label,
             allowed_account_ids,
             query,
@@ -2436,7 +2487,7 @@ impl CacheStore {
     #[allow(clippy::too_many_arguments)]
     fn list_role_messages_with_options_and_retained_for_accounts(
         &self,
-        predicate: &str,
+        role_filter: RoleQueryFilter<'_>,
         label: &str,
         allowed_account_ids: Option<&[u32]>,
         query: &str,
@@ -2464,35 +2515,44 @@ impl CacheStore {
             Vec::new()
         };
         let fetch_limit = offset.saturating_add(limit);
+        let special_map = self.load_special_folders_map();
 
         let mut total = 0usize;
         let mut candidates: Vec<MessageSummary> = Vec::new();
         for acc_id in &target_ids {
             if let Some(db) = self.open_existing_account_for_read(*acc_id)? {
-                let acc_predicate: String;
-                let acc_predicate_args: [rusqlite::types::Value; 1];
-                let (eff_predicate, eff_args): (&str, &[rusqlite::types::Value]) = if let Some(
-                    local_ids,
-                ) =
-                    unread_retained_by_slot.and_then(|map| map.get(&db.slot))
-                {
-                    if local_ids.is_empty() {
-                        (predicate, &[])
-                    } else {
-                        let json_ids = serde_json::to_string(local_ids)
-                            .map_err(|e| format!("序列化未读保留 ID 失败: {e}"))?;
-                        acc_predicate = format!(
-                                "(m.unread = 1 OR m.id IN (SELECT value FROM json_each(?))) AND NOT ({TRASH_FOLDER_MATCH} OR {JUNK_FOLDER_MATCH})"
-                            );
-                        acc_predicate_args = [rusqlite::types::Value::Text(json_ids)];
-                        (&acc_predicate, &acc_predicate_args)
+                let special = special_map.get(acc_id);
+                let (eff_predicate, eff_args) = match role_filter {
+                    RoleQueryFilter::Static(pred) => (pred.to_string(), Vec::new()),
+                    RoleQueryFilter::Role(kind) => db.resolve_role_predicate(kind, special)?,
+                    RoleQueryFilter::Unread => {
+                        let (trash_sql, trash_args) =
+                            db.resolve_role_predicate(FolderRoleKind::Trash, special)?;
+                        let (junk_sql, junk_args) =
+                            db.resolve_role_predicate(FolderRoleKind::Junk, special)?;
+                        let mut args = Vec::new();
+                        let unread_cond = if let Some(local_ids) = unread_retained_by_slot
+                            .and_then(|map| map.get(&db.slot))
+                            .filter(|ids| !ids.is_empty())
+                        {
+                            let json_ids = serde_json::to_string(local_ids)
+                                .map_err(|e| format!("序列化未读保留 ID 失败: {e}"))?;
+                            args.push(rusqlite::types::Value::Text(json_ids));
+                            "(m.unread = 1 OR m.id IN (SELECT value FROM json_each(?)))"
+                        } else {
+                            "m.unread = 1"
+                        };
+                        args.extend(trash_args);
+                        args.extend(junk_args);
+                        (
+                            format!("{unread_cond} AND NOT ({trash_sql} OR {junk_sql})"),
+                            args,
+                        )
                     }
-                } else {
-                    (predicate, &[])
                 };
                 let (acc_total, acc_items) = db.query_role_candidates(
-                    eff_predicate,
-                    eff_args,
+                    &eff_predicate,
+                    &eff_args,
                     label,
                     query,
                     quick_filters,
@@ -2550,6 +2610,7 @@ impl CacheStore {
         let fetch_limit = offset.saturating_add(limit);
 
         let own_emails = &self.own_emails;
+        let special_map = self.load_special_folders_map();
         let mut sum_acc_total = 0usize;
         let all_candidates = if let Some(disk_targets) = self.disk_query_targets(&target_ids) {
             let ref_targets: Vec<(u32, u8, &Path)> = disk_targets
@@ -2564,6 +2625,7 @@ impl CacheStore {
                     own_emails,
                     &contact_emails,
                     fetch_limit,
+                    special_map.get(&db.account_id),
                 )
             })?;
             let mut combined = Vec::new();
@@ -2583,6 +2645,7 @@ impl CacheStore {
                         &self.own_emails,
                         &contact_emails,
                         fetch_limit,
+                        special_map.get(acc_id),
                     )?;
                     sum_acc_total = sum_acc_total.saturating_add(acc_total);
                     combined.extend(rows);
@@ -2615,11 +2678,12 @@ impl CacheStore {
         for (idx, item) in items.iter().enumerate() {
             by_account.entry(item.account_id).or_default().push(idx);
         }
+        let special_map = self.load_special_folders_map();
         for (acc_id, indices) in by_account {
             if let Ok(Some(db)) = self.open_existing_account_for_read(acc_id) {
                 let mut sub: Vec<MessageSummary> =
                     indices.iter().map(|&i| items[i].clone()).collect();
-                db.fill_thread_counts(&mut sub);
+                db.fill_thread_counts_with_special(&mut sub, special_map.get(&acc_id));
                 for (pos, orig_idx) in indices.into_iter().enumerate() {
                     items[orig_idx].thread_count = sub[pos].thread_count;
                 }
@@ -2673,7 +2737,8 @@ impl CacheStore {
         let Some(db) = self.open_existing_account_for_read(account_id)? else {
             return Ok(None);
         };
-        db.find_sent_folder()
+        let special = self.special_folders_for_account(account_id);
+        db.find_sent_folder(special.as_ref())
     }
 
     pub fn list_thread_messages(
@@ -2834,10 +2899,15 @@ impl CacheStore {
         let _global_lease = self.begin_global_op(StorageLeaseKind::ReadOnly)?;
         let _lease = self.begin_mail_op(StorageLeaseKind::ReadOnly)?;
         let fetch_limit = offset.saturating_add(limit);
+        let special_map = self.load_special_folders_map();
         let mut combined = Vec::new();
         for acc_id in self.all_known_account_ids() {
             if let Some(db) = self.open_existing_account_for_read(acc_id)? {
-                combined.extend(db.list_cached_attachments(query, fetch_limit)?);
+                combined.extend(db.list_cached_attachments(
+                    query,
+                    fetch_limit,
+                    special_map.get(&acc_id),
+                )?);
             }
         }
         combined.sort_by(|a, b| b.date_ts.cmp(&a.date_ts).then_with(|| a.id.cmp(&b.id)));
@@ -2876,14 +2946,16 @@ impl CacheStore {
         let mut emails: HashMap<String, String> = HashMap::new();
 
         if allow_mail_derived {
+            let special_map = self.load_special_folders_map();
             let all_ids = self.all_known_account_ids();
             if let Some(disk_targets) = self.disk_query_targets(&all_ids) {
                 let ref_targets: Vec<(u32, u8, &Path)> = disk_targets
                     .iter()
                     .map(|(acc, slot, p)| (*acc, *slot, p.as_path()))
                     .collect();
-                let batches =
-                    parallel_account_disk_query(&ref_targets, &|db| db.aggregate_contacts())?;
+                let batches = parallel_account_disk_query(&ref_targets, &|db| {
+                    db.aggregate_contacts(special_map.get(&db.account_id))
+                })?;
                 for (_, agg) in batches {
                     ContactAgg::merge_into(
                         &agg,
@@ -2896,7 +2968,7 @@ impl CacheStore {
             } else {
                 for acc_id in all_ids {
                     if let Some(db) = self.open_existing_account_for_read(acc_id)? {
-                        let agg = db.aggregate_contacts()?;
+                        let agg = db.aggregate_contacts(special_map.get(&acc_id))?;
                         agg.merge_into(&mut counts, &mut sent_counts, &mut names, &mut emails);
                     }
                 }
@@ -3285,21 +3357,24 @@ impl CacheStore {
         let Some(db) = self.open_existing_account_for_read(account_id)? else {
             return Ok(None);
         };
-        db.find_archive_folder()
+        let special = self.special_folders_for_account(account_id);
+        db.find_archive_folder(special.as_ref())
     }
 
     pub fn find_trash_folder(&self, account_id: u32) -> Result<Option<(u32, String)>, String> {
         let Some(db) = self.open_existing_account_for_read(account_id)? else {
             return Ok(None);
         };
-        db.find_trash_folder()
+        let special = self.special_folders_for_account(account_id);
+        db.find_trash_folder(special.as_ref())
     }
 
     pub fn find_spam_folder(&self, account_id: u32) -> Result<Option<(u32, String)>, String> {
         let Some(db) = self.open_existing_account_for_read(account_id)? else {
             return Ok(None);
         };
-        db.find_spam_folder()
+        let special = self.special_folders_for_account(account_id);
+        db.find_spam_folder(special.as_ref())
     }
 
     pub fn remove_message(&mut self, message_id: u32) -> Result<Option<u32>, String> {
@@ -4081,4 +4156,405 @@ pub(crate) fn write_exported_attachment_from_reader(
         let _ = std::fs::remove_file(&temp);
     }
     result
+}
+
+#[cfg(test)]
+mod special_folder_tests {
+    use super::*;
+    use crate::config::SpecialFoldersConfig;
+
+    fn sample_header(uid: u32, msg_id: &str, subject: &str, unread: bool) -> CachedHeaderInput {
+        CachedHeaderInput {
+            uid,
+            message_id: msg_id.to_string(),
+            in_reply_to: String::new(),
+            references_header: String::new(),
+            sender: "Alice <alice@example.com>".to_string(),
+            recipients: "bob@example.com".to_string(),
+            cc: String::new(),
+            subject: subject.to_string(),
+            preview: "preview".to_string(),
+            date_ts: 1_700_000_000 + i64::from(uid),
+            date_display: "10:00".to_string(),
+            unread,
+            flagged: false,
+            has_attachment: false,
+        }
+    }
+
+    fn remote_folder(name: &str, path: &str) -> RemoteFolder {
+        RemoteFolder {
+            name: name.to_string(),
+            path: path.to_string(),
+            unread_count: 0,
+            total_count: 0,
+        }
+    }
+
+    #[test]
+    fn custom_special_folders_drive_unified_queries_unread_roles_and_attachments() {
+        let mut cache = CacheStore::open_in_memory().unwrap();
+        let folders = cache
+            .sync_folders_with_flags(
+                1,
+                &[
+                    (remote_folder("收件箱", "INBOX"), true),
+                    (remote_folder("Archive", "Archive"), false),
+                    (remote_folder("Vault", "Custom/Vault"), false),
+                    (remote_folder("Sent", "Sent"), false),
+                    (remote_folder("OutboxSent", "OutboxSent"), false),
+                    (remote_folder("BinCustom", "BinCustom"), false),
+                    (remote_folder("SpamCustom", "SpamCustom"), false),
+                ],
+            )
+            .unwrap();
+        let id_of = |path: &str| folders.iter().find(|f| f.path == path).unwrap().id;
+
+        cache
+            .commit_folder_headers(
+                1,
+                id_of("INBOX"),
+                1,
+                &[sample_header(1, "<inbox@t>", "Inbox Mail", true)],
+                None,
+            )
+            .unwrap();
+        cache
+            .commit_folder_headers(
+                1,
+                id_of("Custom/Vault"),
+                1,
+                &[sample_header(2, "<vault@t>", "Vault Mail", false)],
+                None,
+            )
+            .unwrap();
+        cache
+            .commit_folder_headers(
+                1,
+                id_of("Archive"),
+                1,
+                &[sample_header(
+                    3,
+                    "<heur-arch@t>",
+                    "Heuristic Archive",
+                    false,
+                )],
+                None,
+            )
+            .unwrap();
+        cache
+            .commit_folder_headers(
+                1,
+                id_of("OutboxSent"),
+                1,
+                &[sample_header(
+                    4,
+                    "<outboxsent@t>",
+                    "Custom Sent Mail",
+                    false,
+                )],
+                None,
+            )
+            .unwrap();
+        cache
+            .commit_folder_headers(
+                1,
+                id_of("Sent"),
+                1,
+                &[sample_header(5, "<heur-sent@t>", "Heuristic Sent", false)],
+                None,
+            )
+            .unwrap();
+        cache
+            .commit_folder_headers(
+                1,
+                id_of("BinCustom"),
+                1,
+                &[sample_header(6, "<bin@t>", "Custom Trash Unread", true)],
+                None,
+            )
+            .unwrap();
+        cache
+            .commit_folder_headers(
+                1,
+                id_of("SpamCustom"),
+                1,
+                &[sample_header(7, "<spam@t>", "Custom Junk Unread", true)],
+                None,
+            )
+            .unwrap();
+
+        let custom_vault_msg_id = cache
+            .list_messages_page(id_of("Custom/Vault"), "", 0, 10)
+            .unwrap()
+            .items[0]
+            .id;
+        cache
+            .store_message_body(
+                custom_vault_msg_id,
+                "body",
+                &[CachedAttachmentInput::downloaded(
+                    "vault.pdf",
+                    "application/pdf",
+                    b"pdf".to_vec(),
+                )],
+            )
+            .unwrap();
+
+        let mut acc = AccountConfig {
+            id: 1,
+            email: "u@example.com".to_string(),
+            special_folders: SpecialFoldersConfig {
+                sent: "OutboxSent".to_string(),
+                archive: "Custom/Vault".to_string(),
+                trash: "BinCustom".to_string(),
+                junk: "SpamCustom".to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        cache
+            .sync_account_registry(std::slice::from_ref(&acc))
+            .unwrap();
+
+        // 文件夹角色解析命中自定义目录。
+        assert_eq!(
+            cache.find_archive_folder(1).unwrap().map(|(_, p)| p),
+            Some("Custom/Vault".to_string())
+        );
+        assert_eq!(
+            cache.find_sent_folder(1).unwrap().map(|(_, p)| p),
+            Some("OutboxSent".to_string())
+        );
+        assert_eq!(
+            cache.find_trash_folder(1).unwrap().map(|(_, p)| p),
+            Some("BinCustom".to_string())
+        );
+        assert_eq!(
+            cache.find_spam_folder(1).unwrap().map(|(_, p)| p),
+            Some("SpamCustom".to_string())
+        );
+
+        // 统一归档 / 已发送 / 回收站 / 垃圾邮件视图仅命中自定义路径。
+        let archived = cache
+            .list_archived_messages_for_accounts(
+                &[1],
+                "",
+                QuickFilterSet::default(),
+                MessageSort::DateNewest,
+                0,
+                10,
+            )
+            .unwrap();
+        assert_eq!(
+            archived
+                .items
+                .iter()
+                .map(|m| m.subject.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Vault Mail"]
+        );
+
+        let sent = cache
+            .list_sent_messages_for_accounts(
+                &[1],
+                "",
+                QuickFilterSet::default(),
+                MessageSort::DateNewest,
+                0,
+                10,
+            )
+            .unwrap();
+        assert_eq!(
+            sent.items
+                .iter()
+                .map(|m| m.subject.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Custom Sent Mail"]
+        );
+
+        let trash = cache
+            .list_trash_messages_for_accounts(
+                &[1],
+                "",
+                QuickFilterSet::default(),
+                MessageSort::DateNewest,
+                0,
+                10,
+            )
+            .unwrap();
+        assert_eq!(
+            trash
+                .items
+                .iter()
+                .map(|m| m.subject.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Custom Trash Unread"]
+        );
+
+        let junk = cache
+            .list_junk_messages_for_accounts(
+                &[1],
+                "",
+                QuickFilterSet::default(),
+                MessageSort::DateNewest,
+                0,
+                10,
+            )
+            .unwrap();
+        assert_eq!(
+            junk.items
+                .iter()
+                .map(|m| m.subject.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Custom Junk Unread"]
+        );
+
+        // 统一未读视图排除自定义回收站与垃圾邮件目录。
+        let unread = cache
+            .list_unread_messages_for_accounts(
+                &[1],
+                "",
+                QuickFilterSet::default(),
+                MessageSort::DateNewest,
+                0,
+                10,
+            )
+            .unwrap();
+        assert_eq!(
+            unread
+                .items
+                .iter()
+                .map(|m| m.subject.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Inbox Mail"]
+        );
+
+        // 附件总览的角色解析命中自定义归档目录。
+        let attachments = cache.list_cached_attachments("", 0, 10).unwrap();
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0].folder_role.as_deref(), Some("archive"));
+
+        // 配置不存在的路径时回落到启发式目录。
+        acc.special_folders.archive = "Missing/Archive".to_string();
+        acc.special_folders.sent = String::new();
+        cache.sync_account_registry(&[acc]).unwrap();
+        assert_eq!(
+            cache.find_archive_folder(1).unwrap().map(|(_, p)| p),
+            Some("Archive".to_string())
+        );
+        assert_eq!(
+            cache.find_sent_folder(1).unwrap().map(|(_, p)| p),
+            Some("Sent".to_string())
+        );
+    }
+
+    #[test]
+    fn disk_cache_reads_updated_accounts_toml_special_folders() {
+        let dir = std::env::temp_dir().join(format!(
+            "kitemail-s06-disk-cache-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut acc = AccountConfig {
+            id: 1,
+            email: "disk@example.com".to_string(),
+            ..Default::default()
+        };
+        config::save_accounts_in(&dir, std::slice::from_ref(&acc)).unwrap();
+
+        let mut cache = CacheStore::open_for_data_dir(&dir).unwrap();
+        let folders = cache
+            .sync_folders_with_flags(
+                1,
+                &[
+                    (remote_folder("收件箱", "INBOX"), true),
+                    (remote_folder("Vault", "Custom/Vault"), false),
+                    (remote_folder("Dispatched", "Custom/OutboxCopy"), false),
+                ],
+            )
+            .unwrap();
+        let vault_id = folders
+            .iter()
+            .find(|f| f.path == "Custom/Vault")
+            .unwrap()
+            .id;
+        let sent_id = folders
+            .iter()
+            .find(|f| f.path == "Custom/OutboxCopy")
+            .unwrap()
+            .id;
+        cache
+            .commit_folder_headers(
+                1,
+                vault_id,
+                1,
+                &[sample_header(10, "<disk-vault@t>", "Disk Vault", false)],
+                None,
+            )
+            .unwrap();
+        cache
+            .commit_folder_headers(
+                1,
+                sent_id,
+                1,
+                &[sample_header(11, "<disk-sent@t>", "Disk Sent", false)],
+                None,
+            )
+            .unwrap();
+
+        // 初始未配置特殊目录时，统一查询不命中 Custom/Vault / Custom/OutboxCopy。
+        assert_eq!(cache.find_archive_folder(1).unwrap(), None);
+        assert_eq!(cache.find_sent_folder(1).unwrap(), None);
+
+        // 外部写入 accounts.toml（模拟侧栏右键或账号页更新）后，已打开的 CacheStore 与只读实例都能立即生效。
+        acc.special_folders.archive = "Custom/Vault".to_string();
+        acc.special_folders.sent = "Custom/OutboxCopy".to_string();
+        config::upsert_account_in(&dir, acc).unwrap();
+
+        assert_eq!(
+            cache.find_archive_folder(1).unwrap().map(|(_, p)| p),
+            Some("Custom/Vault".to_string())
+        );
+        assert_eq!(
+            cache.find_sent_folder(1).unwrap().map(|(_, p)| p),
+            Some("Custom/OutboxCopy".to_string())
+        );
+
+        let ro = CacheStore::open_for_data_dir_read_only(&dir).unwrap();
+        let archived = ro
+            .list_archived_messages_for_accounts(
+                &[1],
+                "",
+                QuickFilterSet::default(),
+                MessageSort::DateNewest,
+                0,
+                10,
+            )
+            .unwrap();
+        assert_eq!(archived.total, 1);
+        assert_eq!(archived.items[0].subject, "Disk Vault");
+
+        let sent = ro
+            .list_sent_messages_for_accounts(
+                &[1],
+                "",
+                QuickFilterSet::default(),
+                MessageSort::DateNewest,
+                0,
+                10,
+            )
+            .unwrap();
+        assert_eq!(sent.total, 1);
+        assert_eq!(sent.items[0].subject, "Disk Sent");
+
+        drop(ro);
+        cache.checkpoint_and_close_all();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

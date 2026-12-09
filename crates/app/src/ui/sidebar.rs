@@ -35,7 +35,7 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, Window, WindowControlArea,
 };
 use kitemail_mail_core::config::{
-    self, AccountConfig, AuthBackend, SidebarFolderRef, SidebarFolderRole,
+    self, AccountConfig, AuthBackend, SidebarFolderRef, SidebarFolderRole, SpecialFoldersConfig,
 };
 use kitemail_mail_core::{FolderSummary, OutboxItem, OutboxStatus};
 
@@ -46,6 +46,7 @@ use crate::app::{
 use crate::theme;
 use crate::ui::avatar;
 use crate::ui::effective_state::EffectiveSidebar;
+use crate::ui::toast::ToastKind;
 
 /// 左栏默认宽度（方案文档：230 ~ 250px；L-2 起可拖拽调整为 180~280，持久化到偏好）。
 pub(crate) const SIDEBAR_WIDTH: f32 = 240.0;
@@ -172,19 +173,134 @@ impl FolderRole {
     }
 }
 
-/// 文件夹角色分类：先看用户「指定特殊角色」（偏好持久化，覆盖路径推断），
+fn special_folder_path_for_role(sf: &SpecialFoldersConfig, role: FolderRole) -> Option<&str> {
+    let raw = match role {
+        FolderRole::Inbox => return None,
+        FolderRole::Drafts => sf.drafts.trim(),
+        FolderRole::Sent => sf.sent.trim(),
+        FolderRole::Archive => sf.archive.trim(),
+        FolderRole::Junk => sf.junk.trim(),
+        FolderRole::Trash => sf.trash.trim(),
+    };
+    (!raw.is_empty()).then_some(raw)
+}
+
+fn clear_special_folder_role_for_path(sf: &mut SpecialFoldersConfig, path: &str) -> bool {
+    let mut changed = false;
+    for slot in [
+        &mut sf.sent,
+        &mut sf.drafts,
+        &mut sf.trash,
+        &mut sf.junk,
+        &mut sf.archive,
+    ] {
+        if !slot.trim().is_empty() && slot.trim().eq_ignore_ascii_case(path.trim()) {
+            slot.clear();
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn set_special_folder_role(sf: &mut SpecialFoldersConfig, role: FolderRole, path: &str) -> bool {
+    let mut changed = clear_special_folder_role_for_path(sf, path);
+    let target = match role {
+        FolderRole::Inbox => return changed,
+        FolderRole::Drafts => &mut sf.drafts,
+        FolderRole::Sent => &mut sf.sent,
+        FolderRole::Archive => &mut sf.archive,
+        FolderRole::Junk => &mut sf.junk,
+        FolderRole::Trash => &mut sf.trash,
+    };
+    if target != path {
+        *target = path.to_string();
+        changed = true;
+    }
+    changed
+}
+
+fn update_account_special_folder_role(
+    accounts: &mut [AccountConfig],
+    account_id: u32,
+    path: &str,
+    role: Option<FolderRole>,
+) -> Option<AccountConfig> {
+    let acc = accounts.iter_mut().find(|a| a.id == account_id)?;
+    let changed = match role {
+        Some(target) => set_special_folder_role(&mut acc.special_folders, target, path),
+        None => clear_special_folder_role_for_path(&mut acc.special_folders, path),
+    };
+    changed.then(|| acc.clone())
+}
+
+fn update_prefs_special_roles(
+    special_roles: &mut Vec<SidebarFolderRole>,
+    account_id: u32,
+    path: &str,
+    role: Option<FolderRole>,
+) {
+    let target_key = role.map(FolderRole::key);
+    special_roles.retain(|r| {
+        !(r.account_id == account_id
+            && (r.path.eq_ignore_ascii_case(path) || target_key == Some(r.role.as_str())))
+    });
+    if let Some(target) = role {
+        special_roles.push(SidebarFolderRole {
+            account_id,
+            path: path.to_string(),
+            role: target.key().to_string(),
+        });
+    }
+}
+
+/// 显式指派的角色：优先读取账号级 `AccountConfig.special_folders`（单一真相源），
+/// 其次回落 `prefs.sidebar_special_roles`（支持 `Inbox` 及历史偏好记录）。
+fn assigned_role_for_folder(
+    account_id: u32,
+    path: &str,
+    special_folders: Option<&SpecialFoldersConfig>,
+    special_roles: &[SidebarFolderRole],
+) -> Option<FolderRole> {
+    if let Some(sf) = special_folders {
+        for role in [
+            FolderRole::Sent,
+            FolderRole::Drafts,
+            FolderRole::Archive,
+            FolderRole::Junk,
+            FolderRole::Trash,
+        ] {
+            if special_folder_path_for_role(sf, role)
+                .is_some_and(|configured| path.eq_ignore_ascii_case(configured))
+            {
+                return Some(role);
+            }
+        }
+    }
+    if let Some(role) = special_roles
+        .iter()
+        .find(|r| r.account_id == account_id && r.path.eq_ignore_ascii_case(path))
+        .and_then(|r| FolderRole::from_key(&r.role))
+    {
+        let overridden_elsewhere = special_folders
+            .and_then(|sf| special_folder_path_for_role(sf, role))
+            .is_some_and(|configured| !configured.eq_ignore_ascii_case(path));
+        if !overridden_elsewhere {
+            return Some(role);
+        }
+    }
+    None
+}
+
+/// 文件夹角色分类：先看显式覆盖映射（`AccountConfig.special_folders` / 右键指派），
 /// 再按 IMAP 路径 / 显示名推断（匹配规则与 [`folder_icon`] 一致）。
 fn classified_role(
     account_id: u32,
     path: &str,
     name: &str,
+    special_folders: Option<&SpecialFoldersConfig>,
     special_roles: &[SidebarFolderRole],
 ) -> Option<FolderRole> {
-    if let Some(role) = special_roles
-        .iter()
-        .find(|r| r.account_id == account_id && r.path == path)
-        .and_then(|r| FolderRole::from_key(&r.role))
-    {
+    if let Some(role) = assigned_role_for_folder(account_id, path, special_folders, special_roles) {
         return Some(role);
     }
     intrinsic_role(path, name)
@@ -300,6 +416,7 @@ fn order_custom_tree(customs: &[&str], delim: Option<char>) -> Vec<String> {
 fn partition_folders<'a>(
     account_id: u32,
     folders: &'a [FolderSummary],
+    special_folders: Option<&SpecialFoldersConfig>,
     special_roles: &[SidebarFolderRole],
     hidden: &[String],
 ) -> (Vec<(&'a FolderSummary, FolderRole)>, Vec<&'a FolderSummary>) {
@@ -312,7 +429,7 @@ fn partition_folders<'a>(
         if is_hidden(&f.path) {
             continue;
         }
-        match classified_role(account_id, &f.path, &f.name, special_roles) {
+        match classified_role(account_id, &f.path, &f.name, special_folders, special_roles) {
             Some(role) => roles.push((f, role)),
             None => customs.push(f),
         }
@@ -327,11 +444,21 @@ fn unified_subrow_folder(
     view: FolderRole,
     account_id: u32,
     folders: &[FolderSummary],
+    special_folders: Option<&SpecialFoldersConfig>,
     special_roles: &[SidebarFolderRole],
 ) -> Option<FolderSummary> {
     folders
         .iter()
-        .find(|f| classified_role(account_id, &f.path, &f.name, special_roles) == Some(view))
+        .find(|f| {
+            assigned_role_for_folder(account_id, &f.path, special_folders, special_roles)
+                == Some(view)
+        })
+        .or_else(|| {
+            folders.iter().find(|f| {
+                classified_role(account_id, &f.path, &f.name, special_folders, special_roles)
+                    == Some(view)
+            })
+        })
         .cloned()
 }
 
@@ -1195,6 +1322,43 @@ fn tree_chevron(
 /// 全部标为已读 / 刷新 / 收藏；自定义文件夹另有 新建子文件夹 / 重命名 /
 /// 删除（后端待接线，先禁用占位）/ 隐藏文件夹 / 指定特殊角色；
 /// 垃圾与已删除可清空。
+fn assign_sidebar_special_role(
+    app: &mut HylkiApp,
+    account_id: u32,
+    path: &str,
+    role: Option<FolderRole>,
+    cx: &mut Context<HylkiApp>,
+) {
+    if let Some(updated_account) =
+        update_account_special_folder_role(&mut app.accounts, account_id, path, role)
+    {
+        if !app.demo_mode {
+            if let Err(e) = config::upsert_account_in(&config::data_dir(), updated_account) {
+                app.push_settings_or_main_toast(
+                    "special-folders-save-fail",
+                    ToastKind::Error,
+                    e,
+                    None,
+                    cx,
+                );
+            }
+        }
+    }
+    app.mutate_preferences(cx, |prefs| {
+        update_prefs_special_roles(&mut prefs.sidebar_special_roles, account_id, path, role);
+    });
+    if matches!(
+        app.current_view,
+        CurrentView::Unread
+            | CurrentView::Sent
+            | CurrentView::Archive
+            | CurrentView::Junk
+            | CurrentView::Trash
+    ) {
+        app.reload_current_page(cx);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn folder_context_menu(
     menu: PopupMenu,
@@ -1339,22 +1503,18 @@ fn folder_context_menu(
                     ] {
                         let e = e.clone();
                         let path = path.clone();
-                        let key = role.key();
                         sub = sub.item(
                             PopupMenuItem::new(role.label())
                                 .checked(assigned_role == Some(role))
                                 .on_click(move |_, _, cx| {
                                     e.update(cx, |this, cx| {
-                                        this.mutate_preferences(cx, |prefs| {
-                                            prefs.sidebar_special_roles.retain(|r| {
-                                                !(r.account_id == acc_id && r.path == path)
-                                            });
-                                            prefs.sidebar_special_roles.push(SidebarFolderRole {
-                                                account_id: acc_id,
-                                                path: path.clone(),
-                                                role: key.to_string(),
-                                            });
-                                        });
+                                        assign_sidebar_special_role(
+                                            this,
+                                            acc_id,
+                                            &path,
+                                            Some(role),
+                                            cx,
+                                        );
                                     });
                                 }),
                         );
@@ -1365,11 +1525,7 @@ fn folder_context_menu(
                         sub = sub.item(PopupMenuItem::new("清除指定角色").on_click(
                             move |_, _, cx| {
                                 e.update(cx, |this, cx| {
-                                    this.mutate_preferences(cx, |prefs| {
-                                        prefs.sidebar_special_roles.retain(|r| {
-                                            !(r.account_id == acc_id && r.path == path)
-                                        });
-                                    });
+                                    assign_sidebar_special_role(this, acc_id, &path, None, cx);
                                 });
                             },
                         ));
@@ -1445,7 +1601,7 @@ fn account_folder_row(
     let icon = role
         .map(FolderRole::icon)
         .unwrap_or_else(|| folder_icon(&folder.path, &folder.name));
-    let is_trash_or_junk = {
+    let is_trash_or_junk = matches!(role, Some(FolderRole::Trash | FolderRole::Junk)) || {
         let up = folder.path.to_ascii_uppercase();
         up.contains("TRASH")
             || up.contains("DELETED")
@@ -1454,11 +1610,9 @@ fn account_folder_row(
             || up.contains("SPAM")
             || folder.name.contains("垃圾")
     };
+    let acc_cfg = app.accounts.iter().find(|a| a.id == acc_id);
     // Graph（Outlook OAuth）账号暂无批量清空能力，禁用「清空文件夹」。
-    let is_graph = app
-        .accounts
-        .iter()
-        .find(|a| a.id == acc_id)
+    let is_graph = acc_cfg
         .map(|a| a.auth_backend == AuthBackend::MicrosoftGraphOAuth2)
         .unwrap_or(false);
     let favorite = app
@@ -1466,13 +1620,13 @@ fn account_folder_row(
         .sidebar_favorite_folders
         .iter()
         .any(|r| r.account_id == acc_id && r.path == folder.path);
-    // 用户右键「指定特殊角色」指派的角色（路径推断的角色不算）。
-    let assigned_role = app
-        .prefs
-        .sidebar_special_roles
-        .iter()
-        .find(|r| r.account_id == acc_id && r.path == folder.path)
-        .and_then(|r| FolderRole::from_key(&r.role));
+    // 显式指定的角色（AccountConfig.special_folders 为主，兼容旧偏好 sidebar_special_roles）。
+    let assigned_role = assigned_role_for_folder(
+        acc_id,
+        &folder.path,
+        acc_cfg.map(|a| &a.special_folders),
+        &app.prefs.sidebar_special_roles,
+    );
     let menu_entity = cx.entity();
     let (text, accent, muted_fg, soft) = (p.text, p.accent, p.text_muted, p.accent_soft());
     let demo_mode = app.demo_mode;
@@ -1563,8 +1717,14 @@ fn account_context_menu_spec(
     demo_mode: bool,
 ) -> AccountContextMenuSpec {
     let paths: Vec<&str> = folders.iter().map(|f| f.path.as_str()).collect();
-    let inbox_target = unified_subrow_folder(FolderRole::Inbox, acc.id, folders, special_roles)
-        .map(|f| (f.id, f.path));
+    let inbox_target = unified_subrow_folder(
+        FolderRole::Inbox,
+        acc.id,
+        folders,
+        Some(&acc.special_folders),
+        special_roles,
+    )
+    .map(|f| (f.id, f.path));
     let delimiter = detect_delimiter(&paths).unwrap_or('/');
     let is_graph = acc.auth_backend == AuthBackend::MicrosoftGraphOAuth2;
     // 审计第 7 项：隐藏数量直接取该账号的 `AccountConfig.hidden_folders`。
@@ -1695,7 +1855,15 @@ fn account_section(
     };
     let account_unread: u32 = folders
         .iter()
-        .filter(|f| f.path.eq_ignore_ascii_case("INBOX") || f.name.contains("收件箱"))
+        .filter(|f| {
+            classified_role(
+                acc_id,
+                &f.path,
+                &f.name,
+                Some(&acc.special_folders),
+                &app.prefs.sidebar_special_roles,
+            ) == Some(FolderRole::Inbox)
+        })
         .map(|f| f.unread_count)
         .sum();
     let menu_spec = account_context_menu_spec(
@@ -1845,6 +2013,7 @@ fn account_section(
             let (roles, customs) = partition_folders(
                 acc_id,
                 folders,
+                Some(&acc.special_folders),
                 &app.prefs.sidebar_special_roles,
                 &acc.hidden_folders,
             );
@@ -1956,7 +2125,13 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                 let folders = app.folders_by_account.get(&acc.id)?;
                 Some((
                     *acc,
-                    unified_subrow_folder(view, acc.id, folders, &special_roles)?,
+                    unified_subrow_folder(
+                        view,
+                        acc.id,
+                        folders,
+                        Some(&acc.special_folders),
+                        &special_roles,
+                    )?,
                 ))
             })
             .collect()
@@ -3193,7 +3368,13 @@ pub(crate) fn render_collapsed(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gp
                         let account_unread: u32 = acc_folders
                             .iter()
                             .filter(|f| {
-                                f.path.eq_ignore_ascii_case("INBOX") || f.name.contains("收件箱")
+                                classified_role(
+                                    acc_id,
+                                    &f.path,
+                                    &f.name,
+                                    Some(&acc.special_folders),
+                                    &app.prefs.sidebar_special_roles,
+                                ) == Some(FolderRole::Inbox)
                             })
                             .map(|f| f.unread_count)
                             .sum();
@@ -3210,6 +3391,7 @@ pub(crate) fn render_collapsed(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gp
                             FolderRole::Inbox,
                             acc_id,
                             acc_folders,
+                            Some(&acc.special_folders),
                             &app.prefs.sidebar_special_roles,
                         )
                         .map(|f| (f.id, f.path.clone()));
@@ -3407,24 +3589,103 @@ mod tests {
             role: "sent".to_string(),
         }];
         assert_eq!(
-            classified_role(1, "Mail/Outbox mirror", "Outbox mirror", &assigned),
+            classified_role(1, "Mail/Outbox mirror", "Outbox mirror", None, &assigned),
             Some(FolderRole::Sent)
         );
         // 其他账号的同名路径不受影响。
         assert_eq!(
-            classified_role(2, "Mail/Outbox mirror", "Outbox mirror", &assigned),
+            classified_role(2, "Mail/Outbox mirror", "Outbox mirror", None, &assigned),
+            None
+        );
+        // AccountConfig.special_folders 覆盖路径优先且覆盖旧偏好条目。
+        let special = SpecialFoldersConfig {
+            archive: "Custom/Vault".to_string(),
+            sent: "Custom/Outbox".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            classified_role(1, "Custom/Vault", "Vault", Some(&special), &assigned),
+            Some(FolderRole::Archive)
+        );
+        // special_folders.sent 指向 Custom/Outbox 时，旧偏好里的 Mail/Outbox mirror 不再生效。
+        assert_eq!(
+            classified_role(
+                1,
+                "Mail/Outbox mirror",
+                "Outbox mirror",
+                Some(&special),
+                &assigned
+            ),
             None
         );
         // 未指派时按路径推断。
         assert_eq!(
-            classified_role(1, "INBOX", "收件箱", &[]),
+            classified_role(1, "INBOX", "收件箱", None, &[]),
             Some(FolderRole::Inbox)
         );
         assert_eq!(
-            classified_role(1, "Folders/Junk", "Junk", &[]),
+            classified_role(1, "Folders/Junk", "Junk", None, &[]),
             Some(FolderRole::Junk)
         );
-        assert_eq!(classified_role(1, "Notes", "Notes", &[]), None);
+        assert_eq!(classified_role(1, "Notes", "Notes", None, &[]), None);
+    }
+
+    #[test]
+    fn special_role_assignment_syncs_account_config_and_prefs() {
+        let mut accounts = vec![AccountConfig {
+            id: 1,
+            email: "u@example.com".to_string(),
+            ..Default::default()
+        }];
+        let mut prefs = config::AppPreferences::default();
+
+        let updated = update_account_special_folder_role(
+            &mut accounts,
+            1,
+            "Custom/Vault",
+            Some(FolderRole::Archive),
+        )
+        .expect("should update account special_folders.archive");
+        update_prefs_special_roles(
+            &mut prefs.sidebar_special_roles,
+            1,
+            "Custom/Vault",
+            Some(FolderRole::Archive),
+        );
+        assert_eq!(updated.special_folders.archive, "Custom/Vault");
+        assert_eq!(
+            assigned_role_for_folder(
+                1,
+                "Custom/Vault",
+                Some(&accounts[0].special_folders),
+                &prefs.sidebar_special_roles
+            ),
+            Some(FolderRole::Archive)
+        );
+
+        // 将同一目录改为 Sent，应清除旧的 archive 并写入 sent。
+        let updated = update_account_special_folder_role(
+            &mut accounts,
+            1,
+            "Custom/Vault",
+            Some(FolderRole::Sent),
+        )
+        .expect("should reassign role");
+        update_prefs_special_roles(
+            &mut prefs.sidebar_special_roles,
+            1,
+            "Custom/Vault",
+            Some(FolderRole::Sent),
+        );
+        assert_eq!(updated.special_folders.archive, "");
+        assert_eq!(updated.special_folders.sent, "Custom/Vault");
+
+        // 清除指定角色应同步清空 account.special_folders 与 prefs。
+        let cleared = update_account_special_folder_role(&mut accounts, 1, "Custom/Vault", None)
+            .expect("should clear role");
+        update_prefs_special_roles(&mut prefs.sidebar_special_roles, 1, "Custom/Vault", None);
+        assert_eq!(cleared.special_folders.sent, "");
+        assert!(prefs.sidebar_special_roles.is_empty());
     }
 
     #[test]
@@ -3439,7 +3700,7 @@ mod tests {
         ];
         // 审计第 7 项：隐藏列表按账号已过滤，元素是远端完整路径。
         let hidden = vec!["Archive/2024".to_string()];
-        let (roles, customs) = partition_folders(1, &folders, &[], &hidden);
+        let (roles, customs) = partition_folders(1, &folders, None, &[], &hidden);
         let role_paths: Vec<&str> = roles.iter().map(|(f, _)| f.path.as_str()).collect();
         assert_eq!(role_paths, vec!["INBOX", "Sent", "Archive", "Trash"]);
         // 隐藏文件夹整行剔除，剩余自定义只有 Projects。
@@ -3464,7 +3725,13 @@ mod tests {
             ..Default::default()
         };
 
-        let (roles, customs) = partition_folders(1, &folders, &[], &acc.hidden_folders);
+        let (roles, customs) = partition_folders(
+            1,
+            &folders,
+            Some(&acc.special_folders),
+            &[],
+            &acc.hidden_folders,
+        );
         assert_eq!(
             roles
                 .iter()
@@ -3489,14 +3756,22 @@ mod tests {
             folder(1, "INBOX", "INBOX"),
             folder(2, "Sent Items", "Sent Items"),
             folder(3, "Notes", "Notes"),
+            folder(4, "CustomSent", "CustomSent"),
         ];
-        let inbox = unified_subrow_folder(FolderRole::Inbox, 1, &folders, &[]);
-        let sent = unified_subrow_folder(FolderRole::Sent, 1, &folders, &[]);
+        let inbox = unified_subrow_folder(FolderRole::Inbox, 1, &folders, None, &[]);
+        let sent = unified_subrow_folder(FolderRole::Sent, 1, &folders, None, &[]);
         assert_eq!(inbox.map(|f| f.id), Some(1));
         assert_eq!(sent.map(|f| f.id), Some(2));
+        // 配置 special_folders.sent 时优先命中指定目录而非前面的 Sent Items。
+        let special = SpecialFoldersConfig {
+            sent: "CustomSent".to_string(),
+            ..Default::default()
+        };
+        let custom_sent = unified_subrow_folder(FolderRole::Sent, 1, &folders, Some(&special), &[]);
+        assert_eq!(custom_sent.map(|f| f.id), Some(4));
         // 已加星标没有对应服务器文件夹 → 无子行。
         assert_eq!(
-            unified_subrow_folder(FolderRole::Trash, 1, &folders, &[]),
+            unified_subrow_folder(FolderRole::Trash, 1, &folders, None, &[]),
             None
         );
     }
