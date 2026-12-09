@@ -32,10 +32,14 @@ use crate::ui::preferences::tabs::PreferencesTabStates;
 use crate::ui::preferences::widgets::{NARROW_BREAKPOINT, SEARCH_HIGHLIGHT_MS};
 use crate::ui::toast::ToastKind;
 
+type FolderSummaryRow = (u32, String, String, u32, usize);
+
 #[derive(PartialEq)]
 struct SettingsAppSnapshot {
     prefs: AppPreferences,
     accounts: Vec<AccountConfig>,
+    cfg_feedback: Option<(bool, SharedString)>,
+    folders_summary: Vec<(u32, Vec<FolderSummaryRow>)>,
     demo_mode: bool,
     focus_mode: bool,
     app_locked: bool,
@@ -58,9 +62,31 @@ impl SettingsAppSnapshot {
             .into_iter()
             .map(|t| (t.key.clone(), t.kind, t.message.clone(), t.detail.clone()))
             .collect();
+        let folders_summary = app
+            .folders_by_account
+            .iter()
+            .map(|(&aid, fs)| {
+                (
+                    aid,
+                    fs.iter()
+                        .map(|f| {
+                            (
+                                f.id,
+                                f.name.clone(),
+                                f.path.clone(),
+                                f.unread_count,
+                                f.total_count,
+                            )
+                        })
+                        .collect(),
+                )
+            })
+            .collect();
         Self {
             prefs: app.prefs.clone(),
             accounts: app.accounts.clone(),
+            cfg_feedback: app.cfg_feedback.clone(),
+            folders_summary,
             demo_mode: app.demo_mode,
             focus_mode: app.focus_mode,
             app_locked: app.app_locked,

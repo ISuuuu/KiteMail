@@ -570,6 +570,7 @@ pub(crate) struct AccountFormState {
     pub(crate) default_new_signature: Option<usize>,
     pub(crate) default_reply_signature: Option<usize>,
     pub(crate) special_folders: SpecialFoldersConfig,
+    pub(crate) server_saves_sent_user_touched: bool,
     pub(crate) sync_interval_minutes: Option<u32>,
     pub(crate) download_window_days: u32,
     pub(crate) auto_empty_trash_days: u32,
@@ -892,6 +893,12 @@ impl AccountFormState {
                 if matches!(event, InputEvent::Change) {
                     let email_val = input.read(cx).value().to_string();
                     this.form.validation_error = None;
+                    if this.form.editing_account_id.is_none()
+                        && !this.form.server_saves_sent_user_touched
+                    {
+                        this.form.special_folders.server_saves_sent =
+                            config::default_server_saves_sent_for_email(&email_val);
+                    }
                     if this.form.label_synced {
                         this.form
                             .label
@@ -1007,6 +1014,7 @@ impl AccountFormState {
             default_new_signature: cfg.default_new_signature,
             default_reply_signature: cfg.default_reply_signature,
             special_folders,
+            server_saves_sent_user_touched: false,
             sync_interval_minutes: cfg.sync_interval_minutes,
             download_window_days: cfg.download_window_days,
             auto_empty_trash_days: cfg.auto_empty_trash_days,
@@ -1114,6 +1122,7 @@ impl AccountFormState {
         self.default_new_signature = c.default_new_signature;
         self.default_reply_signature = c.default_reply_signature;
         self.special_folders = c.special_folders;
+        self.server_saves_sent_user_touched = false;
         self.sync_interval_minutes = c.sync_interval_minutes;
         self.download_window_days = c.download_window_days;
         self.auto_empty_trash_days = c.auto_empty_trash_days;
@@ -1160,6 +1169,14 @@ impl AccountFormState {
                 s.set_value(provider.smtp_port.to_string(), window, cx)
             });
             self.smtp_tls = provider.smtp_tls;
+        }
+        if self.editing_account_id.is_none() && !self.server_saves_sent_user_touched {
+            let email_val = self.email.read(cx).value().to_string();
+            self.special_folders.server_saves_sent = if !email_val.trim().is_empty() {
+                config::default_server_saves_sent_for_email(&email_val)
+            } else {
+                matches!(provider.id, "gmail" | "microsoft" | "icloud")
+            };
         }
     }
 
@@ -2700,7 +2717,14 @@ pub(crate) fn render_editor_page(
 
     // ---- WP-06 分组 0：存储配额（Storage） ----
     let storage_group: Option<AnyElement> = if editing_id.is_some() {
-        let (quota_subtitle, quota_ratio) = match (form.quota_used_bytes, form.quota_total_bytes) {
+        let live_account = editing_id.and_then(|id| existing_accounts.iter().find(|a| a.id == id));
+        let quota_used = live_account
+            .and_then(|a| a.quota_used_bytes)
+            .or(form.quota_used_bytes);
+        let quota_total = live_account
+            .and_then(|a| a.quota_total_bytes)
+            .or(form.quota_total_bytes);
+        let (quota_subtitle, quota_ratio, quota_badge) = match (quota_used, quota_total) {
             (Some(used), Some(total)) if total > 0 => {
                 let pct = ((used as f64 / total as f64) * 100.0).clamp(0.0, 100.0);
                 (
@@ -2711,11 +2735,21 @@ pub(crate) fn render_editor_page(
                         pct
                     ),
                     Some((used as f32 / total as f32).clamp(0.0, 1.0)),
+                    "无配额上限",
                 )
             }
-            _ => (
-                "服务器未上报配额（IMAP GETQUOTAROOT 同步后自动更新）".to_string(),
+            (Some(used), _) => (
+                format!(
+                    "已用 {}（服务端未返回配额上限或不支持 IMAP QUOTA 扩展）",
+                    config::format_bytes(used)
+                ),
                 None,
+                "无配额上限",
+            ),
+            _ => (
+                "服务端未返回配额或不支持 IMAP QUOTA 扩展（同步收件箱后自动更新）".to_string(),
+                None,
+                "未上报配额",
             ),
         };
         let quota_bar: AnyElement = if let Some(ratio) = quota_ratio {
@@ -2737,7 +2771,7 @@ pub(crate) fn render_editor_page(
             div()
                 .text_xs()
                 .text_color(muted_fg)
-                .child("无配额上限")
+                .child(quota_badge)
                 .into_any_element()
         };
         Some(setting_group(
@@ -3392,6 +3426,7 @@ pub(crate) fn render_editor_page(
                     .on_click(move |checked, _, cx| {
                         win_for_sss.update(cx, |win, cx| {
                             win.form.special_folders.server_saves_sent = *checked;
+                            win.form.server_saves_sent_user_touched = true;
                             cx.notify();
                         });
                     }),

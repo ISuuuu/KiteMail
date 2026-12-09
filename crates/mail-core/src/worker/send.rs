@@ -759,6 +759,19 @@ async fn deliver_outbox_item(
                     None,
                     None,
                 ),
+                _ if !item.from_addr.trim().is_empty()
+                    && crate::pgp::extract_email_address(&item.from_addr)
+                        .is_none_or(|addr| !addr.eq_ignore_ascii_case(account.email.trim())) =>
+                {
+                    (
+                        SendOutcome::Failed(
+                            "Microsoft Graph 账号暂不支持切换发信别名（将由主账号发信）"
+                                .to_string(),
+                        ),
+                        None,
+                        None,
+                    )
+                }
                 _ => match ensure_graph_token(tokens, &account).await {
                     Ok(token) => {
                         let to_addr = item.to_addr.clone();
