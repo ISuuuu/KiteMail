@@ -33,14 +33,51 @@ pub(crate) fn autostart_command() -> Option<String> {
     Some(format!("\"{}\"", exe.display()))
 }
 
-/// 当前是否已启用开机自启（Run 键中存在本应用值，且未被 `StartupApproved\Run` 禁用）。
+/// 从 Run 键命令行提取可执行文件路径（支持 `"C:\path\app.exe" --arg` 或无引号路径）。
+fn extract_exe_path_from_command(raw_cmd: &str) -> Option<&str> {
+    let trimmed = raw_cmd.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"')?;
+        let inner = rest[..end].trim();
+        return (!inner.is_empty()).then_some(inner);
+    }
+    // 无引号但可能带参数（如 `C:\dir\kitemail.exe --minimized`）或整串就是路径。
+    if std::path::Path::new(trimmed).is_file() {
+        return Some(trimmed);
+    }
+    trimmed.split_whitespace().next()
+}
+
+fn normalize_windows_path(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    stripped.replace('/', "\\").to_ascii_lowercase()
+}
+
+fn command_matches_exe(raw_cmd: &str, exe: &std::path::Path) -> bool {
+    let Some(cmd_exe) = extract_exe_path_from_command(raw_cmd) else {
+        return false;
+    };
+    normalize_windows_path(std::path::Path::new(cmd_exe)) == normalize_windows_path(exe)
+}
+
+/// 当前是否已启用开机自启（Run 键中存在本应用值、指向当前 `current_exe()`，且未被 `StartupApproved\Run` 禁用）。
 pub(crate) fn is_autostart_enabled() -> bool {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     // 只读打开：键或值不存在即未启用，不创建任何内容。
     let Ok(run_key) = hkcu.open_subkey_with_flags(RUN_KEY_PATH, KEY_QUERY_VALUE) else {
         return false;
     };
-    if run_key.get_value::<String, _>(RUN_VALUE_NAME).is_err() {
+    let Ok(raw_cmd) = run_key.get_value::<String, _>(RUN_VALUE_NAME) else {
+        return false;
+    };
+    let Ok(current_exe) = std::env::current_exe() else {
+        return false;
+    };
+    if !command_matches_exe(&raw_cmd, &current_exe) {
         return false;
     }
     if let Ok(approved_key) =
@@ -132,5 +169,20 @@ mod tests {
         assert!(!is_startup_approved_enabled(&[0x03, 0, 0, 0]));
         assert!(!is_startup_approved_enabled(&[0x07, 0, 0, 0]));
         assert!(is_startup_approved_enabled(&[]));
+    }
+
+    #[test]
+    fn command_matches_exe_checks_exact_executable_path() {
+        let exe = PathBuf::from(r"C:\Program Files\KiteMail\kitemail.exe");
+        assert!(command_matches_exe(
+            r#""C:\Program Files\KiteMail\kitemail.exe""#,
+            &exe
+        ));
+        assert!(command_matches_exe(
+            r#""c:/program files/kitemail/KiteMail.exe" --silent"#,
+            &exe
+        ));
+        assert!(!command_matches_exe(r#""D:\OldBuild\kitemail.exe""#, &exe));
+        assert!(!command_matches_exe("", &exe));
     }
 }

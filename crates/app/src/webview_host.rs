@@ -130,6 +130,180 @@ pub(crate) fn prepared_mail_link(value: &str, clean: bool) -> Option<String> {
     Some(url.into())
 }
 
+static CLEAN_LINKS_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn set_clean_links_enabled(enabled: bool) {
+    CLEAN_LINKS_ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn clean_links_enabled() -> bool {
+    CLEAN_LINKS_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn decode_basic_html_entities(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    s.replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+}
+
+fn encode_html_attr_value(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// 在 `<a ...>` 标签内查找并净化 `href` 属性值，使悬停预览与右键复制也得到净化。
+fn rewrite_anchor_tag_href(tag: &str) -> String {
+    let bytes = tag.as_bytes();
+    let len = bytes.len();
+    // 跳过 `<a` 及其后空白
+    let mut i = 2usize;
+    while i < len {
+        // 跳过空白
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len || bytes[i] == b'>' || bytes[i] == b'/' {
+            break;
+        }
+        // 读取属性名
+        let name_start = i;
+        while i < len
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'>'
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        let attr_name = &tag[name_start..i];
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1; // 跳过 '='
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let (val_start, val_end, quote) = if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let q = bytes[i];
+            let s = i + 1;
+            let mut e = s;
+            while e < len && bytes[e] != q {
+                e += 1;
+            }
+            if e < len {
+                i = e + 1;
+            } else {
+                i = len;
+            }
+            (s, e, Some(q as char))
+        } else {
+            let s = i;
+            while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                i += 1;
+            }
+            (s, i, None)
+        };
+        if attr_name.eq_ignore_ascii_case("href") {
+            let raw_val = &tag[val_start..val_end];
+            let decoded = decode_basic_html_entities(raw_val);
+            let trimmed = decoded.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                if let Some(cleaned) = prepared_mail_link(trimmed, true) {
+                    let encoded = encode_html_attr_value(&cleaned);
+                    let mut out = String::with_capacity(tag.len());
+                    out.push_str(&tag[..val_start]);
+                    if quote.is_none() && encoded.contains('"') {
+                        out.push('"');
+                        out.push_str(&encoded);
+                        out.push('"');
+                    } else {
+                        out.push_str(&encoded);
+                    }
+                    out.push_str(&tag[val_end..]);
+                    return out;
+                }
+            }
+            break;
+        }
+    }
+    tag.to_string()
+}
+
+/// 预先净化 HTML 中所有 `<a href="...">` 追踪参数（保留 `#` 锚点与非链接内容）。
+pub(crate) fn clean_html_links(html: &str) -> String {
+    if !html.contains('<') {
+        return html.to_string();
+    }
+    let bytes = html.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut pos = 0usize;
+
+    while pos < len {
+        let Some(rel_lt) = html[pos..].find('<') else {
+            out.push_str(&html[pos..]);
+            break;
+        };
+        let lt = pos + rel_lt;
+        out.push_str(&html[pos..lt]);
+
+        if html[lt..].starts_with("<!--") {
+            let end = html[lt + 4..]
+                .find("-->")
+                .map(|idx| lt + 4 + idx + 3)
+                .unwrap_or(len);
+            out.push_str(&html[lt..end]);
+            pos = end;
+            continue;
+        }
+
+        // 查找标签闭合 `>`（跳过引号内字符）
+        let mut i = lt + 1;
+        let mut quote: Option<u8> = None;
+        while i < len {
+            let b = bytes[i];
+            match quote {
+                Some(q) if b == q => quote = None,
+                Some(_) => {}
+                None if b == b'"' || b == b'\'' => quote = Some(b),
+                None if b == b'>' => {
+                    i += 1;
+                    break;
+                }
+                None => {}
+            }
+            i += 1;
+        }
+        let tag = &html[lt..i];
+        let is_anchor = tag.len() >= 3
+            && (bytes[lt + 1] == b'a' || bytes[lt + 1] == b'A')
+            && bytes[lt + 2].is_ascii_whitespace();
+        if is_anchor {
+            out.push_str(&rewrite_anchor_tag_href(tag));
+        } else {
+            out.push_str(tag);
+        }
+        pos = i;
+    }
+
+    out
+}
+
 fn document_headers(allow_remote_images: bool) -> String {
     let image_sources = if allow_remote_images {
         "data: http: https:"
@@ -238,7 +412,15 @@ pub(crate) struct DocumentAppearance {
 }
 
 pub(crate) fn build_body_document(html: &str, appearance: DocumentAppearance) -> Vec<u8> {
-    make_document(html, None, appearance)
+    build_body_document_with_clean_links(html, appearance, clean_links_enabled())
+}
+
+pub(crate) fn build_body_document_with_clean_links(
+    html: &str,
+    appearance: DocumentAppearance,
+    clean_links: bool,
+) -> Vec<u8> {
+    make_document(html, None, appearance, clean_links)
 }
 
 pub(crate) fn build_document(
@@ -247,13 +429,19 @@ pub(crate) fn build_document(
     sender: &str,
     appearance: DocumentAppearance,
 ) -> Vec<u8> {
-    make_document(html, Some((subject, sender)), appearance)
+    make_document(
+        html,
+        Some((subject, sender)),
+        appearance,
+        clean_links_enabled(),
+    )
 }
 
 fn make_document(
     html: &str,
     header: Option<(&str, &str)>,
     appearance: DocumentAppearance,
+    clean_links: bool,
 ) -> Vec<u8> {
     let escape = |value: &str| {
         value
@@ -262,10 +450,16 @@ fn make_document(
             .replace('<', "&lt;")
             .replace('>', "&gt;")
     };
-    let html = if appearance.dark {
-        dark::adapt_colors_for_dark(html)
+    let cleaned = if clean_links {
+        Some(clean_html_links(html))
     } else {
-        html.to_string()
+        None
+    };
+    let source_html = cleaned.as_deref().unwrap_or(html);
+    let html = if appearance.dark {
+        dark::adapt_colors_for_dark(source_html)
+    } else {
+        source_html.to_string()
     };
     let html = dark::pin_color_scheme(&html, appearance.dark);
     let bg = crate::theme::css_hex_color(appearance.background);
@@ -3032,5 +3226,29 @@ mod tests {
         assert!(host.retire_for_remote_reload(false));
         assert!(rc.borrow().closed);
         assert!(host.retire_if_unhealthy());
+    }
+
+    #[test]
+    fn build_body_document_cleans_anchor_href_when_enabled() {
+        let light = DocumentAppearance {
+            dark: false,
+            zoom_percent: 100,
+            background: gpui_kit::hsla(0.0, 0.0, 1.0, 1.0),
+            foreground: gpui_kit::hsla(0.0, 0.0, 0.1, 1.0),
+        };
+        let html = r##"<p><a href="https://example.com/item?id=42&amp;utm_source=mail&amp;fbclid=xyz">查看</a> <a href="#sec1">目录</a></p>"##;
+        let cleaned_doc =
+            String::from_utf8(build_body_document_with_clean_links(html, light, true)).unwrap();
+        assert!(
+            cleaned_doc.contains("https://example.com/item?id=42"),
+            "{cleaned_doc}"
+        );
+        assert!(!cleaned_doc.contains("utm_source"), "{cleaned_doc}");
+        assert!(!cleaned_doc.contains("fbclid"), "{cleaned_doc}");
+        assert!(cleaned_doc.contains("#sec1"), "{cleaned_doc}");
+
+        let raw_doc =
+            String::from_utf8(build_body_document_with_clean_links(html, light, false)).unwrap();
+        assert!(raw_doc.contains("utm_source"), "{raw_doc}");
     }
 }

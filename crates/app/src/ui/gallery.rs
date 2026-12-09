@@ -218,6 +218,7 @@ struct GalleryItemViewModel {
     sender: SharedString,
     subject: SharedString,
     size_text: SharedString,
+    date_ts: i64,
     date_display: SharedString,
     icon: IconName,
     is_image: bool,
@@ -630,6 +631,15 @@ fn build_gallery_view_models(
             } else {
                 format!("约 {} · 未下载", format_size(item.size_bytes))
             };
+            let (date_style, clock_style) = crate::compose_schedule::current_datetime_style();
+            let now_ts = chrono::Utc::now().timestamp();
+            let date_display = kitemail_mail_core::format_message_date(
+                item.date_ts,
+                &item.date_display,
+                &date_style,
+                &clock_style,
+                now_ts,
+            );
             GalleryItemViewModel {
                 attachment_id: item.id,
                 message_id: item.message_id,
@@ -637,7 +647,8 @@ fn build_gallery_view_models(
                 sender: SharedString::from(item.sender.clone()),
                 subject: SharedString::from(item.subject.clone()),
                 size_text: SharedString::from(size_text),
-                date_display: SharedString::from(item.date_display.clone()),
+                date_ts: item.date_ts,
+                date_display: SharedString::from(date_display),
                 icon: icon_for_mime(&item.mime_type),
                 is_image: item.mime_type.to_ascii_lowercase().starts_with("image/"),
                 downloaded: item.downloaded,
@@ -721,7 +732,18 @@ fn gallery_list_row(
                 .text_xs()
                 .text_color(muted_fg)
                 .truncate()
-                .child(item.date_display.clone()),
+                .child({
+                    let (date_style, clock_style) =
+                        crate::compose_schedule::current_datetime_style();
+                    let now_ts = chrono::Utc::now().timestamp();
+                    kitemail_mail_core::format_message_date(
+                        item.date_ts,
+                        item.date_display.as_ref(),
+                        &date_style,
+                        &clock_style,
+                        now_ts,
+                    )
+                }),
         )
         // 操作按钮。
         .child(

@@ -213,7 +213,7 @@ pub(crate) fn render_general(
                                 "swing" => "swing",
                                 _ => "click",
                             },
-                            !prefs.desktop_notifications || !prefs.notification_sound_enabled,
+                            !prefs.desktop_notifications,
                             move |val: &str, _, cx| {
                                 a_sound.update(cx, |app, cx| {
                                     app.mutate_preferences(cx, |p| {
@@ -260,7 +260,7 @@ pub(crate) fn render_general(
         // 组：6 选 3，超出置灰）。
         .child(setting_group(
             "通知操作按钮",
-            Some("单封邮件的通知最多显示 3 个操作按钮，超过后其余按钮置灰（通知按钮的实际渲染随后续通知工作落地）"),
+            None,
             CARD_MAX_WIDTH,
             {
                 let buttons = NotificationButtons::from_list(&prefs.notification_buttons);

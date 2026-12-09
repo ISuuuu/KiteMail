@@ -261,12 +261,31 @@ pub(crate) fn strip_link_tags(html: &str) -> String {
     out
 }
 
+#[cfg(test)]
 fn build_card_frame_html(
     body_text: &str,
     body_html: Option<&str>,
     block_remote: bool,
     card_dark: bool,
     zoom_percent: u32,
+) -> (String, usize) {
+    build_card_frame_html_with_clean_links(
+        body_text,
+        body_html,
+        block_remote,
+        card_dark,
+        zoom_percent,
+        crate::webview_host::clean_links_enabled(),
+    )
+}
+
+fn build_card_frame_html_with_clean_links(
+    body_text: &str,
+    body_html: Option<&str>,
+    block_remote: bool,
+    card_dark: bool,
+    zoom_percent: u32,
+    clean_links: bool,
 ) -> (String, usize) {
     let (source_html, blocked_images) =
         if let Some(raw_html) = body_html.filter(|s| !s.trim().is_empty()) {
@@ -275,7 +294,13 @@ fn build_card_frame_html(
             } else {
                 (raw_html.to_string(), 0)
             };
-            (strip_link_tags(&base), blocked)
+            let stripped = strip_link_tags(&base);
+            let final_html = if clean_links {
+                crate::webview_host::clean_html_links(&stripped)
+            } else {
+                stripped
+            };
+            (final_html, blocked)
         } else {
             (plain_text_to_html(body_text), 0)
         };
@@ -518,12 +543,13 @@ pub(crate) fn build_thread_document(ctx: &ThreadDocContext<'_>) -> (Vec<u8>, boo
             if !card.block_remote && eff_html.is_some_and(|h| !h.trim().is_empty()) {
                 any_remote_allowed = true;
             }
-            let (frame_doc, blocked) = build_card_frame_html(
+            let (frame_doc, blocked) = build_card_frame_html_with_clean_links(
                 eff_text,
                 eff_html,
                 card.block_remote,
                 card.card_dark,
                 ctx.zoom_percent,
+                crate::webview_host::clean_links_enabled(),
             );
             let src_attr = if card.is_collapsed {
                 "data-km-srcdoc"

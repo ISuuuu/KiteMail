@@ -12,12 +12,12 @@ pub(crate) struct PrefSearchItem {
     pub(crate) keywords: &'static str,
 }
 
-/// 静态设置项目录：覆盖 2 个分组、14 个分页下的全部真实设置项。
+/// 静态设置项目录：覆盖全部 22 个分页下的真实设置项。
 pub(crate) const SEARCH_ITEMS: &[PrefSearchItem] = &[
     // ---- 账号：邮箱账号 ----
     PrefSearchItem {
         tab: PrefTab::MailAccounts,
-        row_id: "accounts-manage",
+        row_id: "pref-accounts-card",
         title: "邮箱账号管理与添加",
         subtitle: "QQ/163/126/企业邮/Gmail/Outlook 等服务商预设、账号昵称/强调色/头像、推送覆盖、统一收件箱与拖拽排序",
         keywords: "account mail provider imap smtp oauth outlook qq 163 126 exmail aliyun gmail icloud yahoo proton fastmail aol zoho gmx yandex nickname label color emoji avatar unified push reorder 邮箱 账号 服务商 网易 腾讯企业邮 阿里企业邮 登录 密码 签名 昵称 颜色 强调色 头像 推送 排序 统一收件箱",
@@ -102,6 +102,13 @@ pub(crate) const SEARCH_ITEMS: &[PrefSearchItem] = &[
         keywords: "reader toolbar fold overflow 更多 工具栏 折叠",
     },
     // ---- 专注模式 ----
+    PrefSearchItem {
+        tab: PrefTab::FocusMode,
+        row_id: "pref-focus-enabled",
+        title: "启用专注模式",
+        subtitle: "一键切换极简聚焦界面（Ctrl+Shift+F），减少视觉干扰",
+        keywords: "focus mode enable toggle shortcut 专注 模式 开关 启用",
+    },
     PrefSearchItem {
         tab: PrefTab::FocusMode,
         row_id: "pref-focus-start",
@@ -445,6 +452,13 @@ pub(crate) const SEARCH_ITEMS: &[PrefSearchItem] = &[
         subtitle: "调整时间显示为 24 小时制或 12 小时 AM/PM 制",
         keywords: "clock time 12h 24h am pm 时间 小时制 格式",
     },
+    PrefSearchItem {
+        tab: PrefTab::DateTime,
+        row_id: "pref-datetime-preview",
+        title: "日期时间格式实时预览",
+        subtitle: "查看当前日期与时间制式在列表及阅读器中的显示效果",
+        keywords: "date time preview format 日期 时间 预览",
+    },
     // ---- 系统 ----
     PrefSearchItem {
         tab: PrefTab::System,
@@ -499,8 +513,8 @@ pub(crate) const SEARCH_ITEMS: &[PrefSearchItem] = &[
         tab: PrefTab::System,
         row_id: "pref-clear-body-cache",
         title: "清除本地邮件正文缓存",
-        subtitle: "释放已下载邮件正文的磁盘空间（保留账号配置与标题索引）",
-        keywords: "clear body cache storage clean 清除 正文 缓存 磁盘",
+        subtitle: "移除已缓存的 HTML / 纯文本正文、本地附件缓存及全文索引（FTS5），保留账号配置与邮件列表",
+        keywords: "clear body cache storage clean fts5 attachment 清除 正文 附件 索引 缓存 磁盘",
     },
     PrefSearchItem {
         tab: PrefTab::System,
@@ -508,6 +522,13 @@ pub(crate) const SEARCH_ITEMS: &[PrefSearchItem] = &[
         title: "启动时检查更新",
         subtitle: "启动后读取 GitHub 最新发布并在「关于 KiteMail」提示可用更新",
         keywords: "update upgrade release github 更新 升级 新版本",
+    },
+    PrefSearchItem {
+        tab: PrefTab::System,
+        row_id: "pref-about-check-updates",
+        title: "手动检查更新与安装",
+        subtitle: "在「关于 KiteMail」立即检查 GitHub 最新发布并一键下载安装",
+        keywords: "check update install download release 检查 更新 安装 下载",
     },
     PrefSearchItem {
         tab: PrefTab::System,
@@ -549,9 +570,23 @@ pub(crate) const SEARCH_ITEMS: &[PrefSearchItem] = &[
     PrefSearchItem {
         tab: PrefTab::General,
         row_id: "pref-notification-sound",
-        title: "新邮件提示音与音效选择",
-        subtitle: "开启新邮件或发信提示音，选择内置提示音（Click / Hum / String / Swing）",
+        title: "新邮件提示音",
+        subtitle: "收到新邮件弹出通知时播放提示音效",
         keywords: "sound audio notification chime ringtone 提示音 音效 声音",
+    },
+    PrefSearchItem {
+        tab: PrefTab::General,
+        row_id: "pref-notification-sound-choice",
+        title: "提示音选择与试听",
+        subtitle: "选择内置提示音（Click / Hum / String / Swing）并随时试听",
+        keywords: "sound choice preview click hum string swing 提示音 选择 试听",
+    },
+    PrefSearchItem {
+        tab: PrefTab::General,
+        row_id: "pref-send-sound",
+        title: "发送邮件提示音",
+        subtitle: "邮件经服务器确认发出后播放提示音",
+        keywords: "send sound audio chime 发送 提示音",
     },
     PrefSearchItem {
         tab: PrefTab::General,
@@ -584,16 +619,37 @@ pub(crate) const SEARCH_ITEMS: &[PrefSearchItem] = &[
     PrefSearchItem {
         tab: PrefTab::Sidebar,
         row_id: "pref-sidebar-filtered",
-        title: "侧边栏分区：筛选文件夹 / 智能文件夹 / 标签",
-        subtitle: "控制筛选文件夹、智能文件夹与标签分区在侧边栏的显示",
-        keywords: "sidebar sections filtered smart tags 筛选 智能文件夹 标签 分区",
+        title: "侧边栏分区：筛选文件夹",
+        subtitle: "控制未读、星标等筛选文件夹分区在侧边栏的显示",
+        keywords: "sidebar sections filtered 筛选 分区",
+    },
+    PrefSearchItem {
+        tab: PrefTab::Sidebar,
+        row_id: "pref-sidebar-smart",
+        title: "侧边栏分区：智能文件夹",
+        subtitle: "控制智能文件夹分区在侧边栏的显示",
+        keywords: "sidebar sections smart folders 智能文件夹 分区",
+    },
+    PrefSearchItem {
+        tab: PrefTab::Sidebar,
+        row_id: "pref-sidebar-tags",
+        title: "侧边栏分区：标签",
+        subtitle: "控制自定义标签分区在侧边栏的显示",
+        keywords: "sidebar sections tags 标签 分区",
     },
     PrefSearchItem {
         tab: PrefTab::MessageList,
         row_id: "pref-list-layout",
-        title: "消息列表布局与摘要行数",
-        subtitle: "切换经典双行或宽表列视图，设置 1~3 行正文摘要",
-        keywords: "message list layout cards wide preview lines 列表 布局 宽表 摘要行数",
+        title: "消息列表布局",
+        subtitle: "切换经典双行卡片或宽表列视图",
+        keywords: "message list layout cards wide 列表 布局 宽表",
+    },
+    PrefSearchItem {
+        tab: PrefTab::MessageList,
+        row_id: "pref-list-preview-lines",
+        title: "列表正文摘要行数",
+        subtitle: "设置邮件列表中每行显示 1 ~ 3 行正文摘要",
+        keywords: "preview lines excerpt snippet summary 列表 摘要 行数",
     },
     PrefSearchItem {
         tab: PrefTab::MessageList,
@@ -612,9 +668,16 @@ pub(crate) const SEARCH_ITEMS: &[PrefSearchItem] = &[
     PrefSearchItem {
         tab: PrefTab::Privacy,
         row_id: "pref-use-gravatar",
-        title: "Gravatar 头像与公司徽标",
-        subtitle: "控制是否加载发件人 Gravatar 头像和企业品牌徽标",
-        keywords: "gravatar avatar company logo sender 头像 公司 徽标",
+        title: "加载发件人 Gravatar 头像",
+        subtitle: "通过发件人邮箱哈希请求 Gravatar 公开头像",
+        keywords: "gravatar avatar sender 头像",
+    },
+    PrefSearchItem {
+        tab: PrefTab::Privacy,
+        row_id: "pref-sender-logos",
+        title: "显示发件人公司徽标",
+        subtitle: "按发件人域名抓取企业品牌 Favicon 徽标",
+        keywords: "sender company logo favicon brand domain 公司 徽标 品牌",
     },
     PrefSearchItem {
         tab: PrefTab::Privacy,
@@ -654,9 +717,9 @@ pub(crate) const SEARCH_ITEMS: &[PrefSearchItem] = &[
     PrefSearchItem {
         tab: PrefTab::System,
         row_id: "pref-export-log",
-        title: "导出诊断日志",
-        subtitle: "导出脱敏后的环境、缓存统计与偏好摘要文件",
-        keywords: "export diagnostics log debug 导出 诊断 日志",
+        title: "导出诊断日志与打开日志目录",
+        subtitle: "导出脱敏后的环境、缓存统计、偏好摘要与 kitemail.log 最近运行日志，或直接打开 logs 目录",
+        keywords: "export diagnostics log debug folder dir 导出 诊断 日志 目录",
     },
     // ---- WP-06 新增 8 个一级分类 ----
     PrefSearchItem {
@@ -683,9 +746,16 @@ pub(crate) const SEARCH_ITEMS: &[PrefSearchItem] = &[
     PrefSearchItem {
         tab: PrefTab::OpenPgp,
         row_id: "pref-openpgp-wkd",
-        title: "OpenPGP 密钥与加密策略",
-        subtitle: "WKD / 密钥服务器查询、本地 PGP 密钥管理与签名加密绑定",
-        keywords: "openpgp pgp gpg key encrypt sign wkd keyserver 密钥 加密 签名",
+        title: "WKD 公钥自动发现",
+        subtitle: "通过 Web Key Directory 自动查询收件人 OpenPGP 公钥",
+        keywords: "openpgp pgp gpg key wkd discovery 公钥 自动发现",
+    },
+    PrefSearchItem {
+        tab: PrefTab::OpenPgp,
+        row_id: "pref-openpgp-keyserver",
+        title: "OpenPGP 密钥服务器（Keyserver）",
+        subtitle: "配置 keys.openpgp.org 等 HKP/HTTPS 密钥服务器地址与上传/查询公钥",
+        keywords: "openpgp pgp gpg keyserver hkp keys.openpgp.org 密钥服务器",
     },
     PrefSearchItem {
         tab: PrefTab::CloudStorage,
@@ -732,16 +802,72 @@ pub(crate) const SEARCH_ITEMS: &[PrefSearchItem] = &[
     PrefSearchItem {
         tab: PrefTab::Translation,
         row_id: "pref-translation-engine",
-        title: "邮件翻译引擎与目标语言",
-        subtitle: "配置多个可命名自定义接口、OpenAI 兼容（DeepSeek 等）/ DeepL / Google / Microsoft / LibreTranslate、提示词及读写入口",
-        keywords: "translation translate openai deepseek deepl libretranslate google microsoft llm model prompt language custom endpoint 多接口 自定义接口 命名 翻译 模型 提示词 语言",
+        title: "邮件翻译引擎与接口管理",
+        subtitle: "配置多个可命名自定义接口、OpenAI 兼容（DeepSeek 等）/ DeepL / Google / Microsoft / LibreTranslate、模型与提示词",
+        keywords: "translation translate openai deepseek deepl libretranslate google microsoft llm model prompt custom endpoint 多接口 自定义接口 命名 翻译 模型 提示词",
+    },
+    PrefSearchItem {
+        tab: PrefTab::Translation,
+        row_id: "pref-translation-openai-preset",
+        title: "OpenAI 兼容服务商预设",
+        subtitle: "一键填充 DeepSeek、OpenAI 等兼容接口 Base URL 与推荐模型",
+        keywords: "translation openai deepseek preset endpoint 翻译 预设 服务商",
+    },
+    PrefSearchItem {
+        tab: PrefTab::Translation,
+        row_id: "pref-translation-target",
+        title: "默认翻译目标语言",
+        subtitle: "设置阅读器与写信页一键翻译的默认目标语言",
+        keywords: "translation target language chinese english 翻译 目标 语言",
+    },
+    PrefSearchItem {
+        tab: PrefTab::Translation,
+        row_id: "pref-translation-reader",
+        title: "在阅读器中启用翻译入口",
+        subtitle: "控制阅读器工具栏与会话卡片中的翻译按钮显隐",
+        keywords: "translation reader button toggle 翻译 阅读器 开关",
+    },
+    PrefSearchItem {
+        tab: PrefTab::Translation,
+        row_id: "pref-translation-composer",
+        title: "在写信页中启用翻译入口",
+        subtitle: "控制写信工具栏中的译文辅助按钮显隐",
+        keywords: "translation composer button toggle 翻译 写信 开关",
     },
     PrefSearchItem {
         tab: PrefTab::Mcp,
         row_id: "pref-mcp-enabled",
-        title: "MCP 服务与 AI 助手权限",
-        subtitle: "本地 MCP Server 开关、命名管道路径及读邮件/搜邮件/建草稿权限",
-        keywords: "mcp model context protocol ai assistant pipe socket 助手 权限 管道",
+        title: "启用本地 MCP Server",
+        subtitle: "开启或关闭本地命名管道 MCP 服务，供外部 AI 助手接入",
+        keywords: "mcp model context protocol ai assistant pipe socket 助手 管道 启用",
+    },
+    PrefSearchItem {
+        tab: PrefTab::Mcp,
+        row_id: "pref-mcp-read",
+        title: "MCP 权限：读取邮件列表与正文",
+        subtitle: "允许 AI 客户端通过 MCP 读取账号目录与邮件正文",
+        keywords: "mcp permission read mail list body 权限 读取 邮件",
+    },
+    PrefSearchItem {
+        tab: PrefTab::Mcp,
+        row_id: "pref-mcp-search",
+        title: "MCP 权限：全文搜索邮件",
+        subtitle: "允许 AI 客户端调用本地 FTS5 搜索邮件",
+        keywords: "mcp permission search fts 权限 搜索",
+    },
+    PrefSearchItem {
+        tab: PrefTab::Mcp,
+        row_id: "pref-mcp-draft",
+        title: "MCP 权限：创建本地草稿",
+        subtitle: "允许 AI 客户端保存本地草稿（绝不自动发送邮件）",
+        keywords: "mcp permission draft compose 权限 草稿",
+    },
+    PrefSearchItem {
+        tab: PrefTab::Mcp,
+        row_id: "pref-mcp-flags",
+        title: "MCP 权限：修改星标与已读状态",
+        subtitle: "允许 AI 客户端标记已读/未读或切换星标",
+        keywords: "mcp permission flags star read unread 权限 星标 已读",
     },
 ];
 
@@ -858,5 +984,29 @@ mod tests {
         assert!(trans.subtitle.contains("DeepL"));
         assert!(trans.subtitle.contains("Microsoft"));
         assert!(trans.subtitle.contains("LibreTranslate"));
+    }
+
+    #[test]
+    fn search_items_row_ids_follow_consistent_format_and_are_unique() {
+        let mut seen = std::collections::HashSet::new();
+        for item in SEARCH_ITEMS {
+            assert!(
+                item.row_id.starts_with("pref-"),
+                "row_id must start with `pref-`: {:?}",
+                item
+            );
+            assert!(
+                item.row_id
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+                "row_id contains invalid characters: {}",
+                item.row_id
+            );
+            assert!(
+                seen.insert(item.row_id),
+                "duplicate row_id in SEARCH_ITEMS: {}",
+                item.row_id
+            );
+        }
     }
 }
