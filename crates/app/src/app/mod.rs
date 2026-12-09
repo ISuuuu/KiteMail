@@ -2633,48 +2633,162 @@ impl HylkiApp {
 
     /// 审计第 21 项：按当前 MCP 偏好同步本地命名管道服务生命周期。
     pub(super) fn sync_mcp_server(&mut self, cx: &mut Context<Self>) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Mutex;
+
+        static MCP_SYNC_SEQ: AtomicU64 = AtomicU64::new(0);
+        static MCP_LIFECYCLE_LOCK: Mutex<()> = Mutex::new(());
+        static MCP_PENDING_SERVER: Mutex<Option<Arc<kitemail_mail_core::mcp::McpServerHandle>>> =
+            Mutex::new(None);
+
         let caps = kitemail_mail_core::mcp::McpCaps::from_prefs(&self.prefs);
         let path = kitemail_mail_core::mcp::normalize_pipe_path(&self.prefs.mcp_socket_path);
         let enabled = self.prefs.mcp_enabled && !self.demo_mode;
         if let Some(srv) = self.mcp.as_ref() {
             srv.set_caps(caps);
-            if !enabled || srv.status().path != path {
-                if let Some(old_srv) = self.mcp.take() {
-                    cx.background_executor()
-                        .spawn(async move {
-                            old_srv.shutdown();
-                        })
-                        .detach();
-                }
+            if enabled && srv.status().path == path {
+                return;
             }
         }
-        if !enabled {
-            self.mcp_last_error = None;
+
+        let old_srv = self.mcp.take();
+        self.mcp_last_error = None;
+        if !enabled && old_srv.is_none() && MCP_SYNC_SEQ.load(Ordering::SeqCst) == 0 {
             return;
         }
-        if self.mcp.is_none() {
-            match kitemail_mail_core::mcp::McpServerHandle::start(
-                config::data_dir(),
-                path,
-                caps,
-                self.app_locked,
-            ) {
-                Ok(srv) => {
-                    self.mcp = Some(srv);
-                    self.mcp_last_error = None;
+
+        let seq = MCP_SYNC_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+        let data_dir = config::data_dir();
+        let locked = self.app_locked;
+
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let _lifecycle_guard = MCP_LIFECYCLE_LOCK
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+                    if let Some(old) = old_srv {
+                        old.shutdown();
+                        drop(old);
+                    }
+                    if let Some(unclaimed) = MCP_PENDING_SERVER
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take()
+                    {
+                        unclaimed.shutdown();
+                        drop(unclaimed);
+                    }
+
+                    if !enabled || MCP_SYNC_SEQ.load(Ordering::SeqCst) != seq {
+                        return None;
+                    }
+
+                    let (status_tx, status_rx) = futures::channel::mpsc::unbounded::<()>();
+                    let on_status_change: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                        let _ = status_tx.unbounded_send(());
+                    });
+
+                    match kitemail_mail_core::mcp::McpServerHandle::start_with_callback(
+                        data_dir,
+                        path,
+                        caps,
+                        locked,
+                        Some(on_status_change),
+                    ) {
+                        Ok(srv) => {
+                            if MCP_SYNC_SEQ.load(Ordering::SeqCst) != seq {
+                                srv.shutdown();
+                                drop(srv);
+                                return None;
+                            }
+                            *MCP_PENDING_SERVER
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                Some(Arc::clone(&srv));
+                            Some(Ok((srv, status_rx)))
+                        }
+                        Err(err) => Some(Err(err)),
+                    }
+                })
+                .await;
+
+            let Some(result) = outcome else {
+                return;
+            };
+
+            let fallback_srv = result.as_ref().ok().map(|(srv, _)| Arc::clone(srv));
+            let update_res = this.update(cx, |app, cx| {
+                if MCP_SYNC_SEQ.load(Ordering::SeqCst) != seq {
+                    // 已有更新的同步请求，丢弃过期结果；若包含未领用句柄，将由后续任务或退出清理。
+                    return;
                 }
-                Err(message) => {
-                    self.mcp_last_error = Some(SharedString::from(message.clone()));
-                    self.push_settings_or_main_toast(
-                        "mcp-start-failed",
-                        ToastKind::Error,
-                        message,
-                        None,
-                        cx,
-                    );
+                match result {
+                    Ok((srv, mut status_rx)) => {
+                        {
+                            let mut pending = MCP_PENDING_SERVER
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if pending.as_ref().is_some_and(|p| Arc::ptr_eq(p, &srv)) {
+                                *pending = None;
+                            }
+                        }
+                        srv.set_locked(app.app_locked);
+                        srv.set_caps(kitemail_mail_core::mcp::McpCaps::from_prefs(&app.prefs));
+                        app.mcp = Some(srv);
+                        app.mcp_last_error = None;
+                        app.with_settings_window(cx, |_, _, cx| cx.notify());
+                        cx.notify();
+
+                        cx.spawn(async move |this, cx| {
+                            use futures::StreamExt as _;
+                            while status_rx.next().await.is_some() {
+                                while status_rx.try_recv().is_ok() {}
+                                let res = this.update(cx, |app, cx| {
+                                    app.with_settings_window(cx, |_, _, cx| cx.notify());
+                                    cx.notify();
+                                });
+                                if res.is_err() {
+                                    break;
+                                }
+                            }
+                        })
+                        .detach();
+                    }
+                    Err(message) => {
+                        app.mcp = None;
+                        app.mcp_last_error = Some(SharedString::from(message.clone()));
+                        app.push_settings_or_main_toast(
+                            "mcp-start-failed",
+                            ToastKind::Error,
+                            message,
+                            None,
+                            cx,
+                        );
+                        app.with_settings_window(cx, |_, _, cx| cx.notify());
+                        cx.notify();
+                    }
+                }
+            });
+
+            if update_res.is_err() {
+                if let Some(srv) = fallback_srv {
+                    let mut pending = MCP_PENDING_SERVER
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if pending.as_ref().is_some_and(|p| Arc::ptr_eq(p, &srv)) {
+                        *pending = None;
+                    }
+                    drop(pending);
+                    std::thread::spawn(move || {
+                        srv.shutdown();
+                    });
                 }
             }
-        }
+        })
+        .detach();
     }
 
     /// 审计第 21 项：把当前锁屏状态同步给 MCP 服务（下一次请求即时生效）。

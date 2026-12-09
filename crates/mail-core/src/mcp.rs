@@ -455,6 +455,7 @@ fn lock_shared(shared: &SharedArc) -> std::sync::MutexGuard<'_, SharedInner> {
 pub struct McpServerHandle {
     shared: SharedArc,
     stop: StopArc,
+    shutdown_lock: Mutex<()>,
     #[cfg(windows)]
     shutdown_event: std::sync::Arc<win_pipe::EventHandle>,
     #[cfg(windows)]
@@ -472,6 +473,17 @@ impl McpServerHandle {
         caps: McpCaps,
         locked: bool,
     ) -> Result<std::sync::Arc<Self>, String> {
+        Self::start_with_callback(data_dir, pipe_path, caps, locked, None)
+    }
+
+    /// 启动命名管道监听，并在客户端连接建立/断开或服务状态变化时触发 `on_status_change`。
+    pub fn start_with_callback(
+        data_dir: PathBuf,
+        pipe_path: String,
+        caps: McpCaps,
+        locked: bool,
+        on_status_change: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<std::sync::Arc<Self>, String> {
         #[cfg(windows)]
         let first = win_pipe::PipeInstance::create(&pipe_path, true)
             .map_err(|code| pipe_start_error_message(code, &pipe_path))?;
@@ -481,7 +493,7 @@ impl McpServerHandle {
                 .map_err(|code| pipe_start_error_message(code, &pipe_path))?,
         );
         #[cfg(not(windows))]
-        let _ = pipe_path;
+        let _ = (&pipe_path, &on_status_change);
 
         let handle = std::sync::Arc::new(Self {
             shared: std::sync::Arc::new(Mutex::new(SharedInner {
@@ -495,6 +507,7 @@ impl McpServerHandle {
                 last_error: None,
             })),
             stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            shutdown_lock: Mutex::new(()),
             #[cfg(windows)]
             shutdown_event: std::sync::Arc::clone(&shutdown_event),
             #[cfg(windows)]
@@ -510,7 +523,16 @@ impl McpServerHandle {
             let conn_done = std::sync::Arc::clone(&handle.conn_done);
             let jh = std::thread::Builder::new()
                 .name("kitemail-mcp-server".to_string())
-                .spawn(move || accept_loop(shared, stop, shutdown_event, conn_done, first))
+                .spawn(move || {
+                    accept_loop(
+                        shared,
+                        stop,
+                        shutdown_event,
+                        conn_done,
+                        first,
+                        on_status_change,
+                    )
+                })
                 .map_err(|e| format!("启动 MCP 监听线程失败: {e}"))?;
             *handle
                 .accept_thread
@@ -542,8 +564,13 @@ impl McpServerHandle {
     }
 
     /// 停止监听并清理连接（幂等；Drop 时同样调用）。通过置停止位与退出事件
-    /// 中断阻塞中的 `ConnectNamedPipe` 与所有在途连接读写，并等待句柄释放。
+    /// 中断阻塞中的 `ConnectNamedPipe` 与所有在途连接读写，并严格等待监听线程与连接句柄释放退出完毕。
     pub fn shutdown(&self) {
+        // 串行化并发 shutdown() 调用，确保后来的调用者也等待监听线程与连接句柄全部退出完毕。
+        let _shutdown_guard = self
+            .shutdown_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
         {
             let mut inner = lock_shared(&self.shared);
@@ -596,12 +623,20 @@ impl Drop for McpServerHandle {
 // ---------------------------------------------------------------------------
 
 #[cfg(windows)]
+fn notify_status_change(cb: &Option<std::sync::Arc<dyn Fn() + Send + Sync>>) {
+    if let Some(cb) = cb {
+        cb();
+    }
+}
+
+#[cfg(windows)]
 fn accept_loop(
     shared: SharedArc,
     stop: StopArc,
     shutdown_event: std::sync::Arc<win_pipe::EventHandle>,
     conn_done: std::sync::Arc<(Mutex<()>, Condvar)>,
     first: win_pipe::PipeInstance,
+    on_status_change: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 ) {
     let mut pending: Option<win_pipe::PipeInstance> = Some(first);
     loop {
@@ -627,21 +662,47 @@ fn accept_loop(
             drop(pipe);
             break;
         }
-        if lock_shared(&shared).active_connections < MAX_ACTIVE_CONNECTIONS {
-            lock_shared(&shared).active_connections += 1;
+        let incremented = {
+            let mut inner = lock_shared(&shared);
+            if inner.active_connections < MAX_ACTIVE_CONNECTIONS {
+                inner.active_connections += 1;
+                true
+            } else {
+                false
+            }
+        };
+        if incremented {
             let conn_shared = std::sync::Arc::clone(&shared);
             let conn_stop = std::sync::Arc::clone(&stop);
             let conn_event = std::sync::Arc::clone(&shutdown_event);
             let conn_notify = std::sync::Arc::clone(&conn_done);
-            if std::thread::Builder::new()
+            let conn_cb = on_status_change.clone();
+            match std::thread::Builder::new()
                 .name("kitemail-mcp-conn".to_string())
                 .spawn(move || {
-                    serve_connection(pipe, conn_shared, conn_stop, conn_event, conn_notify)
-                })
-                .is_err()
-            {
-                lock_shared(&shared).active_connections -= 1;
-                conn_done.1.notify_all();
+                    serve_connection(
+                        pipe,
+                        conn_shared,
+                        conn_stop,
+                        conn_event,
+                        conn_notify,
+                        conn_cb,
+                    )
+                }) {
+                Ok(_) => notify_status_change(&on_status_change),
+                Err(_) => {
+                    {
+                        let mut inner = lock_shared(&shared);
+                        inner.active_connections = inner.active_connections.saturating_sub(1);
+                    }
+                    {
+                        let _guard = conn_done
+                            .0
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        conn_done.1.notify_all();
+                    }
+                }
             }
         } else {
             pipe.disconnect();
@@ -664,7 +725,9 @@ fn accept_loop(
             break;
         }
     }
+    drop(pending);
     lock_shared(&shared).listening = false;
+    notify_status_change(&on_status_change);
 }
 
 /// 为下一轮 accept 创建新管道实例；失败时记录启动错误。返回 `false`
@@ -701,6 +764,7 @@ struct ConnGuard {
     pipe: Option<win_pipe::PipeInstance>,
     shared: SharedArc,
     conn_done: std::sync::Arc<(Mutex<()>, Condvar)>,
+    on_status_change: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 }
 
 #[cfg(windows)]
@@ -709,11 +773,13 @@ impl ConnGuard {
         pipe: win_pipe::PipeInstance,
         shared: &SharedArc,
         conn_done: std::sync::Arc<(Mutex<()>, Condvar)>,
+        on_status_change: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     ) -> Self {
         Self {
             pipe: Some(pipe),
             shared: std::sync::Arc::clone(shared),
             conn_done,
+            on_status_change,
         }
     }
 
@@ -736,7 +802,15 @@ impl Drop for ConnGuard {
             let mut inner = lock_shared(&self.shared);
             inner.active_connections = inner.active_connections.saturating_sub(1);
         }
-        self.conn_done.1.notify_all();
+        {
+            let _guard = self
+                .conn_done
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.conn_done.1.notify_all();
+        }
+        notify_status_change(&self.on_status_change);
     }
 }
 
@@ -754,6 +828,7 @@ fn serve_connection(
     stop: StopArc,
     shutdown_event: std::sync::Arc<win_pipe::EventHandle>,
     conn_done: std::sync::Arc<(Mutex<()>, Condvar)>,
+    on_status_change: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 ) {
     serve_connection_with_timeout(
         pipe,
@@ -761,6 +836,7 @@ fn serve_connection(
         stop,
         shutdown_event,
         conn_done,
+        on_status_change,
         CONN_READ_TIMEOUT_MS,
     );
 }
@@ -772,9 +848,10 @@ fn serve_connection_with_timeout(
     stop: StopArc,
     shutdown_event: std::sync::Arc<win_pipe::EventHandle>,
     conn_done: std::sync::Arc<(Mutex<()>, Condvar)>,
+    on_status_change: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     read_timeout_ms: u32,
 ) {
-    let guard = ConnGuard::new(pipe, &shared, conn_done);
+    let guard = ConnGuard::new(pipe, &shared, conn_done, on_status_change);
     let pipe = guard.pipe();
     let mut pending = Vec::<u8>::new();
     let mut chunk = [0u8; 8192];
@@ -1957,7 +2034,9 @@ mod tests {
         let srv_done = std::sync::Arc::clone(&conn_done);
         let jh = std::thread::spawn(move || {
             pipe.connect(&srv_event).unwrap();
-            serve_connection_with_timeout(pipe, srv_shared, srv_stop, srv_event, srv_done, 180);
+            serve_connection_with_timeout(
+                pipe, srv_shared, srv_stop, srv_event, srv_done, None, 180,
+            );
         });
 
         let mut client = std::fs::OpenOptions::new()
@@ -1983,6 +2062,113 @@ mod tests {
 
         jh.join().unwrap();
         assert_eq!(lock_shared(&shared).active_connections, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rapid_restart_same_pipe_after_shutdown_and_status_callback() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!("kitemail-mcp-restart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("创建临时数据目录");
+        {
+            let store = crate::cache::CacheStore::open_for_data_dir(&dir).expect("初始化缓存");
+            drop(store);
+        }
+        let path = format!(r"\\.\pipe\kitemail-mcp-restart-{}", std::process::id());
+        let caps = McpCaps {
+            read: true,
+            search: true,
+            draft: false,
+            flags: false,
+        };
+
+        // 1) 验证客户端连接建立与断开均触发连接数变化回调，且回调内可安全读取 status()。
+        let notify_count = Arc::new(AtomicUsize::new(0));
+        let observed_max_conns = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let srv_slot: Arc<Mutex<Option<Arc<McpServerHandle>>>> = Arc::new(Mutex::new(None));
+
+        let notify_count_cb = Arc::clone(&notify_count);
+        let observed_max_cb = Arc::clone(&observed_max_conns);
+        let srv_slot_cb = Arc::clone(&srv_slot);
+        let cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            notify_count_cb.fetch_add(1, Ordering::SeqCst);
+            if let Some(srv) = srv_slot_cb
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+            {
+                let conns = srv.status().active_connections;
+                observed_max_cb.fetch_max(conns, Ordering::SeqCst);
+            }
+        });
+
+        let srv =
+            McpServerHandle::start_with_callback(dir.clone(), path.clone(), caps, false, Some(cb))
+                .expect("首次启动监听应成功");
+        *srv_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&srv));
+
+        let mut client = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("客户端连接应成功");
+        // 发送一条请求确保服务端已 accept 并进入连接处理。
+        writeln!(client, r#"{{"id":1,"method":"list_inbox"}}"#).expect("写入请求");
+        let mut reader = BufReader::new(&client);
+        let mut resp = String::new();
+        reader.read_line(&mut resp).expect("读取响应");
+        assert!(resp.contains(r#""ok":true"#), "意外响应: {resp}");
+        assert!(notify_count.load(Ordering::SeqCst) >= 1);
+        assert_eq!(srv.status().active_connections, 1);
+
+        // 断开客户端，等待断开回调与连接计数归零。
+        let before_drop_notifies = notify_count.load(Ordering::SeqCst);
+        drop(reader);
+        drop(client);
+        let wait_start = std::time::Instant::now();
+        while (srv.status().active_connections > 0
+            || notify_count.load(Ordering::SeqCst) == before_drop_notifies)
+            && wait_start.elapsed() < std::time::Duration::from_secs(2)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(srv.status().active_connections, 0);
+        assert!(
+            notify_count.load(Ordering::SeqCst) > before_drop_notifies,
+            "客户端断开时应触发状态回调"
+        );
+        assert_eq!(observed_max_conns.load(Ordering::SeqCst), 1);
+
+        *srv_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        srv.shutdown();
+
+        // 2) 同一命名管道路径连续「启动 → shutdown 等待完成 → 立即重新启动」不得出现 ERROR_ACCESS_DENIED。
+        for round in 0..5 {
+            let s =
+                McpServerHandle::start_with_callback(dir.clone(), path.clone(), caps, false, None)
+                    .unwrap_or_else(|e| panic!("第 {round} 轮立即重启不应失败: {e}"));
+            let c = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .expect("重连命名管道应成功");
+            // 留出短暂窗口让 accept 线程完成连接接管，随后在客户端仍在位时直接 shutdown。
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            s.shutdown();
+            assert!(!s.status().listening);
+            assert_eq!(s.status().active_connections, 0);
+            drop(c);
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
