@@ -675,22 +675,37 @@ mod tests {
 
     #[test]
     fn persisted_lock_state_roundtrip_and_missing_is_false() {
+        #[cfg(windows)]
+        let _guard = crate::secrets::keyring_test_guard();
+
         let dir = std::env::temp_dir().join(format!("hylki-lock-state-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
 
-        assert!(!is_lock_persisted_in(&dir));
+        let wait_persisted = |expected: bool| -> bool {
+            #[cfg(windows)]
+            {
+                crate::secrets::retry_until(|| is_lock_persisted_in(&dir), |&v| v == expected)
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = expected;
+                is_lock_persisted_in(&dir)
+            }
+        };
+
+        assert!(!wait_persisted(false));
         set_lock_persisted_in(&dir, false).expect("clearing absent state succeeds");
-        assert!(!is_lock_persisted_in(&dir));
+        assert!(!wait_persisted(false));
 
         set_lock_persisted_in(&dir, true).expect("persisting locked state succeeds");
-        assert!(is_lock_persisted_in(&dir));
+        assert!(wait_persisted(true));
 
         // 删掉本地 app_lock.state 后，凭据管理器备份标记仍使锁定状态生效，防重启绕过。
         let _ = fs::remove_file(dir.join(LOCK_STATE_FILE_NAME));
-        assert!(is_lock_persisted_in(&dir));
+        assert!(wait_persisted(true));
 
         set_lock_persisted_in(&dir, false).expect("clearing persisted state succeeds");
-        assert!(!is_lock_persisted_in(&dir));
+        assert!(!wait_persisted(false));
 
         let _ = fs::remove_dir_all(&dir);
     }
