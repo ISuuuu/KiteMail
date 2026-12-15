@@ -52,6 +52,24 @@ pub(crate) fn fragment_root_children(dom: &RcDom) -> Vec<Handle> {
     doc_children.clone()
 }
 
+/// Iteratively drain all node children so deeply nested DOM trees drop without stack overflow.
+fn drop_rcdom(dom: RcDom) {
+    let mut stack = vec![dom.document.clone()];
+    drop(dom);
+    while let Some(node) = stack.pop() {
+        let children = std::mem::take(&mut *node.children.borrow_mut());
+        stack.extend(children);
+        if let NodeData::Element {
+            template_contents, ..
+        } = &node.data
+        {
+            if let Some(tpl) = template_contents.borrow_mut().take() {
+                stack.push(tpl);
+            }
+        }
+    }
+}
+
 pub(crate) fn contains_document_shell(html: &str) -> bool {
     let lower = html.to_ascii_lowercase();
     let bytes = lower.as_bytes();
@@ -214,7 +232,13 @@ pub(crate) fn decode_html_entities(text: &str) -> String {
             continue;
         }
 
-        if let Some(semi) = rest.find(';').filter(|&i| i > 0 && i <= 16) {
+        if let Some(semi) = rest
+            .as_bytes()
+            .iter()
+            .take(17)
+            .position(|&b| b == b';')
+            .filter(|&i| i > 0 && i <= 16)
+        {
             let entity = &rest[..semi];
             let decoded = match entity {
                 "hellip" => Some('…'),
@@ -509,7 +533,7 @@ fn read_css_ident(css: &str, start: usize) -> Option<(String, usize)> {
     }
 }
 
-fn find_css_paren_end(css: &str, open_paren_pos: usize) -> Option<usize> {
+fn find_css_paren_end_or_eof(css: &str, open_paren_pos: usize) -> (usize, bool) {
     let bytes = css.as_bytes();
     let mut j = open_paren_pos + 1;
     let mut quote: Option<u8> = None;
@@ -540,14 +564,14 @@ fn find_css_paren_end(css: &str, open_paren_pos: usize) -> Option<usize> {
             None if b == b')' => {
                 depth -= 1;
                 if depth == 0 {
-                    return Some(j + 1);
+                    return (j + 1, true);
                 }
                 j += 1;
             }
             None => j += 1,
         }
     }
-    None
+    (bytes.len(), false)
 }
 
 fn find_css_decl_or_stmt_end(
@@ -617,8 +641,9 @@ fn match_css_url_call(css: &str, start: usize) -> Option<(usize, usize, usize, u
     if bytes.get(i).copied() != Some(b'(') {
         return None;
     }
-    let call_end = find_css_paren_end(css, i)?;
-    Some((i, i + 1, call_end - 1, call_end))
+    let (call_end, closed) = find_css_paren_end_or_eof(css, i);
+    let inner_end = if closed { call_end - 1 } else { call_end };
+    Some((i, i + 1, inner_end, call_end))
 }
 
 fn strip_css_comments_outside_quotes(s: &str) -> String {
@@ -692,6 +717,7 @@ fn css_import_has_remote_url(body: &str) -> bool {
             }
             i += 1;
         }
+        return is_remote_url_token(&decode_css_escapes(&trimmed[1..]));
     }
     false
 }
@@ -711,11 +737,20 @@ fn is_safe_css_embed_url_value(raw_arg: &str) -> bool {
     compact.starts_with('#') || compact.starts_with("cid:") || is_safe_data_image_uri(&compact)
 }
 
+fn has_unclosed_leading_css_quote(trimmed: &str) -> bool {
+    let b = trimmed.as_bytes();
+    matches!(b.first(), Some(b'"' | b'\'')) && (b.len() < 2 || b.last() != b.first())
+}
+
 fn is_allowed_css_url(raw_arg: &str, mode: CssSanitizeMode) -> bool {
     match mode {
         CssSanitizeMode::RemoteUrlsOnly => {
             let no_comments = strip_css_comments_outside_quotes(raw_arg);
-            let unquoted = strip_matching_css_quotes(no_comments.trim());
+            let trimmed = no_comments.trim();
+            if has_unclosed_leading_css_quote(trimmed) {
+                return false;
+            }
+            let unquoted = strip_matching_css_quotes(trimmed);
             !is_remote_url_token(&decode_css_escapes(unquoted))
         }
         CssSanitizeMode::EmbedSafe => is_safe_css_embed_url_value(raw_arg),
@@ -768,7 +803,17 @@ pub(crate) fn escape_css_for_style_tag(css: &str) -> String {
     css.replace('<', "\\3c ")
 }
 
+const MAX_CSS_DEPTH: usize = 32;
+
 pub(crate) fn sanitize_css(css: &str, mode: CssSanitizeMode) -> (String, usize) {
+    sanitize_css_with_depth(css, mode, MAX_CSS_DEPTH)
+}
+
+fn sanitize_css_with_depth(
+    css: &str,
+    mode: CssSanitizeMode,
+    remaining_depth: usize,
+) -> (String, usize) {
     let mut out = String::with_capacity(css.len());
     let mut blocked = 0usize;
     let bytes = css.as_bytes();
@@ -823,6 +868,12 @@ pub(crate) fn sanitize_css(css: &str, mode: CssSanitizeMode) -> (String, usize) 
                     };
                     if drop_stmt {
                         blocked += 1;
+                        i = consume_to;
+                        at_decl_start = true;
+                        continue;
+                    }
+                    if !css[after_kw..consume_to].contains('(') {
+                        out.push_str(&css[i..consume_to]);
                         i = consume_to;
                         at_decl_start = true;
                         continue;
@@ -893,43 +944,59 @@ pub(crate) fn sanitize_css(css: &str, mode: CssSanitizeMode) -> (String, usize) 
                 }
 
                 // 拦截 url(...) / expression(...) / image-set(...) / -webkit-image-set(...)。
-                if k < len && bytes[k] == b'(' {
-                    if let Some(call_end) = find_css_paren_end(css, k) {
-                        if ident == "expression" && mode == CssSanitizeMode::EmbedSafe {
+                if k < len
+                    && bytes[k] == b'('
+                    && ((ident == "expression" && mode == CssSanitizeMode::EmbedSafe)
+                        || ident == "url"
+                        || ident == "image-set"
+                        || ident == "-webkit-image-set")
+                {
+                    let (call_end, closed) = find_css_paren_end_or_eof(css, k);
+                    let inner_end = if closed { call_end - 1 } else { call_end };
+                    if ident == "expression" {
+                        out.push_str("none");
+                        blocked += 1;
+                        i = call_end;
+                        at_decl_start = false;
+                        continue;
+                    }
+                    if ident == "url" {
+                        let inner = &css[k + 1..inner_end];
+                        if is_allowed_css_url(inner, mode) {
+                            out.push_str(&css[i..call_end]);
+                        } else {
+                            out.push_str("none");
+                            blocked += 1;
+                        }
+                        i = call_end;
+                        at_decl_start = false;
+                        continue;
+                    }
+                    if ident == "image-set" || ident == "-webkit-image-set" {
+                        if remaining_depth == 0 {
                             out.push_str("none");
                             blocked += 1;
                             i = call_end;
                             at_decl_start = false;
                             continue;
                         }
-                        if ident == "url" {
-                            let inner = &css[k + 1..call_end - 1];
-                            if is_allowed_css_url(inner, mode) {
-                                out.push_str(&css[i..call_end]);
-                            } else {
-                                out.push_str("none");
-                                blocked += 1;
-                            }
-                            i = call_end;
-                            at_decl_start = false;
-                            continue;
-                        }
-                        if ident == "image-set" || ident == "-webkit-image-set" {
-                            let inner = &css[k + 1..call_end - 1];
-                            let (clean_inner, inner_blocked) = sanitize_css(inner, mode);
-                            let bad_str = image_set_has_disallowed_string(&clean_inner, mode);
-                            if inner_blocked > 0 || bad_str {
-                                out.push_str("none");
-                                blocked += if inner_blocked > 0 { inner_blocked } else { 1 };
-                            } else {
-                                out.push_str(&css[i..k + 1]);
-                                out.push_str(&clean_inner);
+                        let inner = &css[k + 1..inner_end];
+                        let (clean_inner, inner_blocked) =
+                            sanitize_css_with_depth(inner, mode, remaining_depth - 1);
+                        let bad_str = image_set_has_disallowed_string(&clean_inner, mode);
+                        if inner_blocked > 0 || bad_str {
+                            out.push_str("none");
+                            blocked += if inner_blocked > 0 { inner_blocked } else { 1 };
+                        } else {
+                            out.push_str(&css[i..k + 1]);
+                            out.push_str(&clean_inner);
+                            if closed {
                                 out.push(')');
                             }
-                            i = call_end;
-                            at_decl_start = false;
-                            continue;
                         }
+                        i = call_end;
+                        at_decl_start = false;
+                        continue;
                     }
                 }
             }
@@ -1034,6 +1101,7 @@ pub fn html_to_readable_text(html: &str) -> String {
     let dom = parse_html_document(html);
     let mut raw = String::with_capacity(html.len() / 2);
     walk(&dom.document, &mut raw, MAX_DOM_DEPTH);
+    drop_rcdom(dom);
 
     let mut normalized = String::with_capacity(raw.len());
     let mut empty_run = 0usize;
@@ -1851,6 +1919,7 @@ pub fn sanitize_html_for_display_with_options(
         &mut cell_content,
         MAX_DOM_DEPTH,
     );
+    drop_rcdom(dom);
     (out, blocked)
 }
 
@@ -1920,7 +1989,7 @@ pub fn strip_remote_images_for_webview(html: &str) -> (String, usize) {
                 if is_tail && cfg.unclosed_trailing_comment && !raw.contains("-->") {
                     let _ = write!(out, "<!--{raw}");
                 } else {
-                    let safe_comment = raw.replace("-->", "--&gt;");
+                    let safe_comment = raw.replace("-->", "--&gt;").replace("--!>", "--!&gt;");
                     let _ = write!(out, "<!--{safe_comment}-->");
                 }
             }
@@ -1931,6 +2000,20 @@ pub fn strip_remote_images_for_webview(html: &str) -> (String, usize) {
                 let attrs_ref = attrs.borrow();
 
                 if tag_lower == "script" {
+                    return;
+                }
+                if tag_lower == "noscript" {
+                    let mut discarded = String::new();
+                    for child in node.children.borrow().iter() {
+                        walk(
+                            child,
+                            &mut discarded,
+                            blocked,
+                            cfg,
+                            remaining_depth - 1,
+                            false,
+                        );
+                    }
                     return;
                 }
                 if tag_lower == "meta"
@@ -2064,6 +2147,7 @@ pub fn strip_remote_images_for_webview(html: &str) -> (String, usize) {
             MAX_DOM_DEPTH,
             true,
         );
+        drop_rcdom(dom);
     } else {
         let dom = parse_html_fragment(html);
         let cfg = WalkCfg {
@@ -2083,6 +2167,8 @@ pub fn strip_remote_images_for_webview(html: &str) -> (String, usize) {
                 idx + 1 == len,
             );
         }
+        drop(children);
+        drop_rcdom(dom);
     }
     (out, blocked)
 }
@@ -2423,5 +2509,462 @@ mod tests {
             allowed.contains("url(https://cdn.example/b.png)"),
             "{allowed}"
         );
+    }
+
+    fn assert_sanitized_dom_has_no_xss_vectors(sanitized: &str) {
+        fn check_node(node: &Handle, depth: usize, sanitized: &str) {
+            if depth == 0 {
+                return;
+            }
+            if let NodeData::Element { name, attrs, .. } = &node.data {
+                let tag = name.local.as_ref().to_ascii_lowercase();
+                assert!(
+                    !matches!(
+                        tag.as_str(),
+                        "script"
+                            | "style"
+                            | "iframe"
+                            | "object"
+                            | "embed"
+                            | "noscript"
+                            | "template"
+                            | "form"
+                            | "meta"
+                            | "base"
+                            | "svg"
+                            | "math"
+                    ),
+                    "dangerous tag `{tag}` survived in sanitized output: {sanitized}"
+                );
+                for attr in attrs.borrow().iter() {
+                    let attr_name = attr_name_str(attr).to_ascii_lowercase();
+                    assert!(
+                        !is_event_handler_attr(&attr_name) && attr_name != "srcdoc",
+                        "dangerous attribute `{attr_name}` survived in: {sanitized}"
+                    );
+                    let val = attr.value.as_ref();
+                    if matches!(
+                        attr_name.as_str(),
+                        "href"
+                            | "xlink:href"
+                            | "src"
+                            | "action"
+                            | "formaction"
+                            | "poster"
+                            | "background"
+                            | "data-src"
+                            | "data-original"
+                            | "lowsrc"
+                            | "dynsrc"
+                    ) {
+                        assert!(
+                            is_safe_display_attr_uri(&attr_name, val),
+                            "unsafe URI in `{attr_name}={val:?}` survived in: {sanitized}"
+                        );
+                    }
+                    if attr_name == "srcset" {
+                        assert!(
+                            is_safe_display_srcset(val),
+                            "unsafe srcset `{val:?}` survived in: {sanitized}"
+                        );
+                    }
+                    if attr_name == "style" {
+                        assert!(
+                            !has_dangerous_inline_css(val),
+                            "dangerous inline CSS `{val:?}` survived in: {sanitized}"
+                        );
+                    }
+                }
+            }
+            for child in node.children.borrow().iter() {
+                check_node(child, depth - 1, sanitized);
+            }
+        }
+
+        let dom = parse_html_document(sanitized);
+        check_node(&dom.document, MAX_DOM_DEPTH + 16, sanitized);
+        drop_rcdom(dom);
+    }
+
+    #[test]
+    fn security_regression_mxss_and_hidden_parse_contexts() {
+        let mxss_cases = [
+            // <noscript> scripting-flag differential mXSS
+            r#"<noscript><p title="</noscript><img src=https://tracker.example/nos1.png onerror=alert(1)>"></noscript>"#,
+            r#"<noscript><p title="</noscript><script>alert(1)</script>"></noscript>"#,
+            // <template> inert content / pseudo-closing breakout
+            r#"<template><img src="https://tracker.example/tpl.png" onerror="alert(1)"></template>"#,
+            r#"<template><p title="</template><script>alert(1)</script>"></template>"#,
+            // RAWTEXT / RCDATA contexts with pseudo-closing or encoded closing tags
+            r#"<xmp><img src="https://tracker.example/xmp.png" onerror="alert(1)"></xmp>"#,
+            r#"<xmp><p title="</xmp><script>alert(1)</script>"></xmp>"#,
+            r#"<noembed><p title="</noembed><script>alert(1)</script>"></noembed>"#,
+            r#"<noembed><img src="https://tracker.example/noemb.png" onerror="alert(1)"></noembed>"#,
+            r#"<textarea>&lt;/textarea&gt;<script>alert(1)</script></textarea>"#,
+            r#"<textarea></textarea><img src="https://tracker.example/ta.png" onerror="alert(1)"></textarea>"#,
+            r#"<title>&lt;/title&gt;<script>alert(1)</script></title>"#,
+            r#"<body><title>&lt;/title&gt;<img src="https://tracker.example/ti.png" onerror="alert(1)"></title><p>ok</p></body>"#,
+            // HTML5 comment abrupt-close and --!> close escapes
+            r#"<!--><script>alert(1)</script><p>safe</p>"#,
+            r#"<!--><img src="https://tracker.example/c1.png" onerror="alert(1)">"#,
+            r#"<!-- --!><script>alert(2)</script><img src="https://tracker.example/c2.png">"#,
+            r#"<!---> <iframe src="javascript:alert(1)"></iframe>"#,
+        ];
+
+        for raw in mxss_cases {
+            let (disp, _) = sanitize_html_for_display_with_options(raw, true, true);
+            assert_sanitized_dom_has_no_xss_vectors(&disp);
+            assert!(!disp.contains("<script"), "disp leaked script: {disp}");
+            assert!(!disp.contains("<img"), "disp leaked img: {disp}");
+
+            let (wv, _) = strip_remote_images_for_webview(raw);
+            assert!(!wv.contains("<script"), "webview kept script: {wv}");
+            assert!(!wv.contains("<noscript"), "webview kept noscript: {wv}");
+            assert!(!wv.contains("<img"), "webview leaked img: {wv}");
+            // Re-parse webview output and ensure no <script>, <noscript>, or remote <img> exists.
+            let dom = parse_html_document(&wv);
+            let mut stack = vec![dom.document.clone()];
+            while let Some(node) = stack.pop() {
+                if let NodeData::Element { name, attrs, .. } = &node.data {
+                    let tag = name.local.as_ref().to_ascii_lowercase();
+                    assert_ne!(tag, "script", "reparsed webview has script: {wv}");
+                    assert_ne!(tag, "noscript", "reparsed webview has noscript: {wv}");
+                    if tag == "img" {
+                        assert!(
+                            !img_attrs_have_remote_url(&attrs.borrow()),
+                            "reparsed webview has remote img: {wv}"
+                        );
+                    }
+                }
+                stack.extend(node.children.borrow().iter().cloned());
+            }
+            drop_rcdom(dom);
+        }
+
+        // Comment serialization must neutralize both `-->` and `--!>`
+        let (wv_comment, _) = strip_remote_images_for_webview("<!-- a --!><p>ok</p><!-- b -->");
+        assert!(wv_comment.contains("<p>ok</p>"), "{wv_comment}");
+    }
+
+    #[test]
+    fn security_regression_svg_mathml_and_dangerous_embed_tags() {
+        let cases = [
+            r#"<svg><script>alert(1)</script></svg>"#,
+            r#"<svg onload="alert(1)"><circle cx="5" cy="5" r="4"/></svg>"#,
+            r#"<svg><foreignObject><body onload="alert(1)"><script>alert(2)</script></body></foreignObject></svg>"#,
+            r#"<foreignObject onload="alert(1)"><script>alert(2)</script></foreignObject>"#,
+            r#"<math><mtext><table><mglyph><style><!--</style><img title="--><img src=x onerror=alert(1)>"></mglyph></table></mtext></math>"#,
+            r#"<math><annotation-xml encoding="text/html"><script>alert(1)</script></annotation-xml></math>"#,
+            r#"<iframe src="https://evil.example/" srcdoc="<script>alert(1)</script>"></iframe>"#,
+            r#"<div srcdoc="<script>alert(1)</script>">content</div>"#,
+            r#"<object data="data:text/html,<script>alert(1)</script>"></object>"#,
+            r#"<embed src="javascript:alert(1)" type="text/html">"#,
+            r#"<base href="https://evil.example/base/">"#,
+            r#"<meta HTTP-EQUIV="  Refresh " content="0;url=javascript:alert(1)">"#,
+            r#"<form action="javascript:alert(1)"><button formaction="vbscript:msgbox(1)">Go</button></form>"#,
+            r#"<button formaction="&#x6a;avascript:alert(1)">Go</button>"#,
+        ];
+
+        for raw in cases {
+            let (clean, _) = sanitize_html_for_display_with_options(raw, true, true);
+            assert_sanitized_dom_has_no_xss_vectors(&clean);
+            assert!(!clean.contains("alert("), "raw={raw}, clean={clean}");
+            assert!(!clean.contains("msgbox("), "raw={raw}, clean={clean}");
+            assert!(!clean.contains("evil.example"), "raw={raw}, clean={clean}");
+        }
+    }
+
+    #[test]
+    fn security_regression_attr_and_uri_scheme_obfuscation() {
+        let cases = [
+            // Event handler case, leading newlines/tabs/slash
+            "<img src=\"data:image/png;base64,AA\" OnErRoR=\"alert(1)\">",
+            "<img\nsrc=\"data:image/png;base64,AA\"\tonload=\"alert(1)\">",
+            "<div\r\n  oNmOuSeOvEr=\"alert(1)\">hover</div>",
+            "<a/ONCLICK=\"alert(1)\" href=\"https://safe.example\">link</a>",
+            // href / xlink:href obfuscations
+            "<a href=\"javascript:alert(1)\">js</a>",
+            "<a href=\"JaVaScRiPt:alert(1)\">js2</a>",
+            "<a href=\"vbscript:msgbox(1)\">vbs</a>",
+            "<a href=\"data:text/html,<script>alert(1)</script>\">datahtml</a>",
+            "<a href=\"&#x6a;avascript:alert(1)\">hex</a>",
+            "<a href=\"&#106;avascript:alert(1)\">dec</a>",
+            "<a href=\"&#0000106&#x00061vascript:alert(1)\">nosemi</a>",
+            "<a href=\"java&#x09;script:alert(1)\">tabent</a>",
+            "<a href=\"java\tscript:alert(1)\">tab</a>",
+            "<a href=\"java\nscript:alert(1)\">lf</a>",
+            "<a href=\"java\rscript:alert(1)\">cr</a>",
+            "<a href=\"&#x01;javascript:alert(1)\">ctrl</a>",
+            "<a href=\"&#x00;javascript:alert(1)\">nul</a>",
+            "<a href=\"javascript&colon;alert(1)\">colon</a>",
+            "<a xlink:href=\"&#x6a;avascript:alert(1)\">xlink</a>",
+            // src / poster / srcset obfuscations
+            "<img src=\"data:text/html,<script>alert(1)</script>\">",
+            "<img src=\"data:image/svg+xml,<svg onload=alert(1)>\">",
+            "<img src=\"&#x6a;avascript:alert(1)\">",
+            "<video poster=\"java&#x0a;script:alert(1)\">V</video>",
+            "<video poster=\"vbscript:msgbox(1)\">V</video>",
+            "<img srcset=\"https://safe.example/a.png 1x, &#x6a;avascript:alert(1) 2x\">",
+            "<img srcset=\"data:image/png;base64,AA 1x, data:text/html,<script>1</script> 2x\">",
+            "<img srcset=\"java\tscript:alert(1) 1x\">",
+            "<img srcset=\"&#x64;ata:image/svg+xml,<svg onload=alert(1)> 1x\">",
+        ];
+
+        for raw in cases {
+            let (clean, _) = sanitize_html_for_display_with_options(raw, false, true);
+            assert_sanitized_dom_has_no_xss_vectors(&clean);
+            assert!(!clean.contains("alert(1)"), "raw={raw}, clean={clean}");
+            assert!(!clean.contains("msgbox(1)"), "raw={raw}, clean={clean}");
+        }
+
+        // Direct checks on shared URI primitives
+        assert!(!is_safe_embed_attr_uri("href", "&#x6a;avascript:alert(1)"));
+        assert!(!is_safe_embed_attr_uri(
+            "xlink:href",
+            "java\tscript:alert(1)"
+        ));
+        assert!(!is_safe_embed_attr_uri("poster", "vbscript:msgbox(1)"));
+        assert!(!is_safe_embed_attr_uri(
+            "src",
+            "data:text/html,<script>1</script>"
+        ));
+        assert!(!is_safe_signature_url("&#0000106;avascript:alert(1)"));
+        assert!(!is_safe_signature_url("java\tscript:alert(1)"));
+        assert!(!is_safe_signature_url("data:text/html,hi"));
+    }
+
+    #[test]
+    fn security_regression_css_injection_breakout_and_unclosed_calls() {
+        // Inline style attribute bypass attempts
+        let inline_cases = [
+            r#"<div style="width: expression(alert(1))">x</div>"#,
+            r#"<div style="width: expr/*x*/ession(alert(1))">x</div>"#,
+            r#"<div style="width: ex\70 ression(alert(1))">x</div>"#,
+            r#"<div style="width: expression(alert(1)">x</div>"#,
+            r#"<div style="background: url(javascript:alert(1))">x</div>"#,
+            r#"<div style="background: url(java/*x*/script:alert(1))">x</div>"#,
+            r#"<div style="background: url(\6a avascript:alert(1))">x</div>"#,
+            r#"<div style="background: url(vbscript:msgbox(1))">x</div>"#,
+            r#"<div style="behavior: url(#default#VML)">x</div>"#,
+            r#"<div style="-moz-binding: url(https://evil.example/x.xml)">x</div>"#,
+        ];
+        for raw in inline_cases {
+            let (clean, _) = sanitize_html_for_display_with_options(raw, true, true);
+            assert_sanitized_dom_has_no_xss_vectors(&clean);
+            assert!(!clean.contains("style="), "raw={raw}, clean={clean}");
+        }
+
+        // EmbedSafe sanitize_css checks
+        let embed_css_cases = [
+            r#"@import "https://evil.example/a.css"; .a{color:red}"#,
+            r#"@\69mport url(https://evil.example/b.css); .a{color:red}"#,
+            r#"@import "https://evil.example/unclosed"#,
+            r#".a{width:expression(alert(1));color:red}"#,
+            r#".a{width:expression/*x*/(alert(1));color:red}"#,
+            r#".a{width:ex\70ression(alert(1));color:red}"#,
+            r#".a{width:expression(alert(1)"#,
+            r#".a{background:url(javascript:alert(1));color:red}"#,
+            r#".a{background:url(java/*x*/script:alert(1));color:red}"#,
+            r#".a{background:url("https://evil.example/unclosed);color:red}"#,
+            r#".a{background:url(https://evil.example/unclosed"#,
+            r#".a{behavior:url(#default#VML);-moz-binding:url(cid:x);color:red}"#,
+            r#".a{background:image-set("javascript:alert(1)" 1x);color:red}"#,
+        ];
+        for css in embed_css_cases {
+            let (clean, blocked) = sanitize_css(css, CssSanitizeMode::EmbedSafe);
+            assert!(blocked >= 1, "expected blocked >= 1 for {css}, got {clean}");
+            assert!(!clean.contains("@import"), "css={css}, clean={clean}");
+            assert!(!clean.contains("expression("), "css={css}, clean={clean}");
+            assert!(!clean.contains("javascript:"), "css={css}, clean={clean}");
+            assert!(!clean.contains("evil.example"), "css={css}, clean={clean}");
+            assert!(!clean.contains("behavior:"), "css={css}, clean={clean}");
+            assert!(!clean.contains("-moz-binding"), "css={css}, clean={clean}");
+        }
+        let (pos_clean, _) = sanitize_css(
+            ".a{position/*c*/:fixed !important;color:red}",
+            CssSanitizeMode::EmbedSafe,
+        );
+        assert!(pos_clean.contains("position: static;"), "{pos_clean}");
+        assert!(!pos_clean.contains("fixed"), "{pos_clean}");
+
+        // Unclosed remote url() / @import in RemoteUrlsOnly mode + </style> escape
+        let (wv_unclosed, wv_blocked) = strip_remote_images_for_webview(
+            "<style>body{background:url(https://tracker.example/leak</style>",
+        );
+        assert_eq!(wv_blocked, 1, "wv={wv_unclosed}");
+        assert!(!wv_unclosed.contains("tracker.example"), "{wv_unclosed}");
+
+        let (wv_unclosed_quote, wv_blocked2) = strip_remote_images_for_webview(
+            "<style>body{background:url(\"https://tracker.example/leak)</style>",
+        );
+        assert_eq!(wv_blocked2, 1, "wv={wv_unclosed_quote}");
+        assert!(
+            !wv_unclosed_quote.contains("tracker.example"),
+            "{wv_unclosed_quote}"
+        );
+
+        let (wv_breakout, _) = strip_remote_images_for_webview(
+            "<style></st@import \"https://tracker.example/x.css\";yle><script>alert(1)</script></style>",
+        );
+        assert!(!wv_breakout.contains("</style><script>"), "{wv_breakout}");
+        assert!(wv_breakout.contains("\\3c /style>"), "{wv_breakout}");
+    }
+
+    #[test]
+    fn security_robustness_deep_nesting_and_linear_complexity_bounds() {
+        let start = std::time::Instant::now();
+
+        // 1. 2,000-level deep nesting must not stack overflow in any DOM entry point.
+        let deep_html = format!(
+            "{}<p>leaf</p>{}",
+            "<div>".repeat(2000),
+            "</div>".repeat(2000)
+        );
+        let (disp_out, _) = sanitize_html_for_display_with_options(&deep_html, true, true);
+        assert!(!disp_out.is_empty());
+        let (wv_out, _) = strip_remote_images_for_webview(&deep_html);
+        assert!(!wv_out.is_empty());
+        let _ = html_to_readable_text(&deep_html);
+
+        // 2. Large malformed entity string without semicolons must run in linear time.
+        let many_amps = "&".repeat(50_000);
+        let decoded = decode_html_entities(&many_amps);
+        assert_eq!(decoded.len(), 50_000);
+        let norm_uri = normalized_uri_for_scheme_check(&many_amps, true);
+        assert_eq!(norm_uri.len(), 50_000);
+
+        // 3. Repeated unclosed CSS calls / @import / deeply nested image-set must not hang or overflow.
+        let many_unclosed_urls = "url(".repeat(20_000);
+        let (c1, b1) = sanitize_css(&many_unclosed_urls, CssSanitizeMode::EmbedSafe);
+        assert_eq!(b1, 1);
+        assert_eq!(c1, "none");
+
+        let many_unclosed_expr = "expression(".repeat(20_000);
+        let (c2, b2) = sanitize_css(&many_unclosed_expr, CssSanitizeMode::RemoteUrlsOnly);
+        assert_eq!(b2, 0);
+        assert_eq!(c2.len(), many_unclosed_expr.len());
+
+        let many_local_imports = "@import \"a\" ".repeat(20_000);
+        let (c3, b3) = sanitize_css(&many_local_imports, CssSanitizeMode::RemoteUrlsOnly);
+        assert_eq!(b3, 0);
+        assert_eq!(c3.len(), many_local_imports.len());
+
+        let deep_image_set = format!("{}{}", "image-set(".repeat(1000), ")".repeat(1000));
+        let (c4, b4) = sanitize_css(&deep_image_set, CssSanitizeMode::EmbedSafe);
+        assert!(b4 >= 1, "c4={c4}");
+
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "robustness checks took too long: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn deterministic_mutation_corpus_maintains_sanitizer_invariants() {
+        struct SplitMix64(u64);
+        impl SplitMix64 {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^ (z >> 31)
+            }
+            fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+                &items[(self.next_u64() as usize) % items.len()]
+            }
+        }
+
+        let wrappers = [
+            ("", ""),
+            ("<noscript>", "</noscript>"),
+            ("<template>", "</template>"),
+            ("<xmp>", "</xmp>"),
+            ("<noembed>", "</noembed>"),
+            ("<textarea>", "</textarea>"),
+            ("<svg>", "</svg>"),
+            ("<math><mtext>", "</mtext></math>"),
+            ("<!-->", "-->"),
+            ("<!-- --!>", ""),
+        ];
+        let payload_frags = [
+            r#"<script>alert(1)</script>"#,
+            r#"<img src="&#x6a;avascript:alert(1)" ONERROR="alert(1)">"#,
+            r#"<img/onload=alert(1) src="https://tracker.example/a.png">"#,
+            r#"<a href="java&#x09;script:alert(1)">x</a>"#,
+            r#"<a href="vbscript:msgbox(1)">v</a>"#,
+            r#"<a xlink:href="&#0000106&#x00061vascript:alert(1)">xl</a>"#,
+            r#"<img srcset="https://safe.example/a.png 1x, data:text/html,<script>1</script> 2x">"#,
+            r#"<video poster="java&#x0a;script:alert(1)">V</video>"#,
+            r#"<iframe srcdoc="<script>alert(1)</script>"></iframe>"#,
+            r#"<object data="data:text/html,<script>1</script>"></object>"#,
+            r#"<embed src="javascript:alert(1)">"#,
+            r#"<base href="https://evil.example/">"#,
+            r#"<meta http-equiv="refresh" content="0;url=javascript:alert(1)">"#,
+            r#"<form action="javascript:alert(1)"><input type="submit"></form>"#,
+            r#"<div style="width:expr/*x*/ession(alert(1))">s1</div>"#,
+            r#"<div style="background:url(java/*x*/script:alert(1))">s2</div>"#,
+            r#"<style></st@import "https://tracker.example/x.css";yle><script>alert(1)</script></style>"#,
+        ];
+        let noise_tokens = [
+            "",
+            "\t",
+            "\n",
+            "<!--> ",
+            "</noscript>",
+            "</style>",
+            "&lt;script&gt;",
+            "<p>safe</p>",
+        ];
+
+        // Systematic wrapper x payload cartesian matrix
+        for &(open, close) in &wrappers {
+            for &frag in &payload_frags {
+                let mut combined =
+                    String::with_capacity(open.len() + frag.len() + close.len() + 32);
+                combined.push_str(open);
+                combined.push_str(frag);
+                combined.push_str(close);
+                let (clean, _) = sanitize_html_for_display_with_options(&combined, true, true);
+                assert_sanitized_dom_has_no_xss_vectors(&clean);
+                let (wv, _) = strip_remote_images_for_webview(&combined);
+                assert!(!wv.contains("<script"), "wv={wv}");
+                assert!(!wv.contains("<noscript"), "wv={wv}");
+            }
+        }
+
+        // Deterministic PRNG mutation loop (256 compound documents)
+        let mut rng = SplitMix64(0x5EED_C0DE_2026_1215);
+        for _ in 0..256 {
+            let mut doc = String::new();
+            let parts = 2 + (rng.next_u64() as usize % 5);
+            for _ in 0..parts {
+                let &(open, close) = rng.pick(&wrappers);
+                let frag = *rng.pick(&payload_frags);
+                let noise = *rng.pick(&noise_tokens);
+                doc.push_str(open);
+                doc.push_str(noise);
+                doc.push_str(frag);
+                if (rng.next_u64() & 1) == 0 {
+                    doc.push_str(close);
+                }
+            }
+            let (clean, _) = sanitize_html_for_display_with_options(&doc, true, true);
+            assert_sanitized_dom_has_no_xss_vectors(&clean);
+
+            let (wv, _) = strip_remote_images_for_webview(&doc);
+            let wv_dom = parse_html_document(&wv);
+            let mut stack = vec![wv_dom.document.clone()];
+            while let Some(node) = stack.pop() {
+                if let NodeData::Element { name, .. } = &node.data {
+                    let tag = name.local.as_ref().to_ascii_lowercase();
+                    assert_ne!(tag, "script", "mutated webview leaked <script>: {wv}");
+                    assert_ne!(tag, "noscript", "mutated webview leaked <noscript>: {wv}");
+                }
+                stack.extend(node.children.borrow().iter().cloned());
+            }
+            drop_rcdom(wv_dom);
+        }
     }
 }
