@@ -1017,6 +1017,35 @@ fn peek_sidebar_width_clamps_to_preference_and_viewport() {
     assert_eq!(peek_sidebar_width(280.0, 60.0), 0.0);
 }
 
+#[test]
+fn clamp_sidebar_unified_height_respects_min_and_lower_reserve() {
+    // 常规容器高度：container_top = 100.0, container_height = 500.0
+    assert_eq!(clamp_sidebar_unified_height(320.0, 100.0, 500.0), 220.0);
+    // 拖到上方越界：钳制到 SIDEBAR_UNIFIED_MIN_HEIGHT (72.0)
+    assert_eq!(
+        clamp_sidebar_unified_height(120.0, 100.0, 500.0),
+        SIDEBAR_UNIFIED_MIN_HEIGHT
+    );
+    assert_eq!(
+        clamp_sidebar_unified_height(50.0, 100.0, 500.0),
+        SIDEBAR_UNIFIED_MIN_HEIGHT
+    );
+    // 拖到下方越界：下半区保底 SIDEBAR_LOWER_MIN_HEIGHT (96.0)
+    assert_eq!(
+        clamp_sidebar_unified_height(580.0, 100.0, 500.0),
+        500.0 - SIDEBAR_LOWER_MIN_HEIGHT
+    );
+    assert_eq!(
+        clamp_sidebar_unified_height(700.0, 100.0, 500.0),
+        500.0 - SIDEBAR_LOWER_MIN_HEIGHT
+    );
+    // 极矮容器（120.0 < 72.0 + 96.0）：上限退化为 SIDEBAR_UNIFIED_MIN_HEIGHT，不发生 panic
+    assert_eq!(
+        clamp_sidebar_unified_height(250.0, 100.0, 120.0),
+        SIDEBAR_UNIFIED_MIN_HEIGHT
+    );
+}
+
 /// L-2：布局常量自洽（侧栏范围、列表 / 阅读器最小值与顶栏收纳阈值关系）。
 #[test]
 fn layout_constants_are_self_consistent() {
@@ -2696,6 +2725,22 @@ fn prune_unmounted_occlusion_sources_clears_stale_menus_without_touching_shell()
     assert!(sources.contains(&PopupOcclusionSource::MainMenu));
     assert!(sources.contains(&PopupOcclusionSource::ListFilter));
     assert!(sources.contains(&PopupOcclusionSource::Modal));
+}
+
+#[test]
+fn sidebar_smart_folder_single_select_toggles_and_switches() {
+    use crate::app::list_actions::next_active_smart_folder;
+
+    let selected = next_active_smart_folder(None, 10);
+    assert_eq!(selected, Some(10));
+
+    // 再点同一智能文件夹应取消激活。
+    let cleared = next_active_smart_folder(selected, 10);
+    assert_eq!(cleared, None);
+
+    // 点选另一个智能文件夹时直接切换。
+    let switched = next_active_smart_folder(selected, 20);
+    assert_eq!(switched, Some(20));
 }
 
 #[test]

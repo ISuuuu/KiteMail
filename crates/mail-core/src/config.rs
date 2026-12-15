@@ -647,6 +647,9 @@ pub struct AppPreferences {
     /// L-2：左栏（侧边栏）宽度，逻辑像素（180~280）；`None` 用默认 240。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sidebar_width: Option<f32>,
+    /// 侧边栏上半区（统一导航区）手动拖拽后的高度，逻辑像素；`None` 表示自动随内容撑开。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_unified_height: Option<f32>,
     /// L-2：中栏邮件列表宽度，逻辑像素（≥280）；`None` 用默认 360。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub list_width: Option<f32>,
@@ -1155,6 +1158,7 @@ impl AppPreferences {
             &mut self.window_width,
             &mut self.window_height,
             &mut self.sidebar_width,
+            &mut self.sidebar_unified_height,
             &mut self.list_width,
             &mut self.list_below_height,
         ] {
@@ -1411,6 +1415,7 @@ impl Default for AppPreferences {
             reader_zoom_percent: 100,
             single_key_shortcuts: true,
             sidebar_width: None,
+            sidebar_unified_height: None,
             list_width: None,
             reader_position: "right".to_string(),
             list_below_height: None,
@@ -3429,6 +3434,7 @@ smtp_separate_credentials = false
             reader_zoom_percent: 125,
             single_key_shortcuts: false,
             sidebar_width: None,
+            sidebar_unified_height: None,
             list_width: None,
             reader_position: "right".to_string(),
             list_below_height: None,
@@ -3595,6 +3601,7 @@ smtp_separate_credentials = false
         .expect("write legacy prefs");
         let legacy = load_preferences_in(&base).expect("load legacy file");
         assert_eq!(legacy.sidebar_width, None);
+        assert_eq!(legacy.sidebar_unified_height, None);
         assert_eq!(legacy.list_width, None);
         assert_eq!(legacy.reader_position, "right");
         assert_eq!(legacy.list_below_height, None);
@@ -3602,6 +3609,7 @@ smtp_separate_credentials = false
         // 往返：持久化全部布局字段。
         let prefs = AppPreferences {
             sidebar_width: Some(208.0),
+            sidebar_unified_height: Some(216.0),
             list_width: Some(640.0),
             reader_position: "below".to_string(),
             list_below_height: Some(420.0),
@@ -4994,5 +5002,24 @@ smtp_separate_credentials = false
         assert!(!restored.auto_empty_confirmed);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_clears_invalid_sidebar_unified_height() {
+        for invalid in [-12.0, 0.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut prefs = AppPreferences {
+                sidebar_unified_height: Some(invalid),
+                ..AppPreferences::default()
+            };
+            prefs.sanitize();
+            assert_eq!(prefs.sidebar_unified_height, None);
+        }
+
+        let mut valid_prefs = AppPreferences {
+            sidebar_unified_height: Some(216.0),
+            ..AppPreferences::default()
+        };
+        valid_prefs.sanitize();
+        assert_eq!(valid_prefs.sidebar_unified_height, Some(216.0));
     }
 }

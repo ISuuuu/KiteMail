@@ -415,6 +415,9 @@ impl HylkiApp {
             .sidebar_width
             .unwrap_or(crate::ui::sidebar::SIDEBAR_WIDTH)
             .clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
+        let initial_sidebar_unified_height = prefs
+            .sidebar_unified_height
+            .map(|h| h.max(SIDEBAR_UNIFIED_MIN_HEIGHT));
         let initial_list_width = prefs
             .list_width
             .unwrap_or(message_list::LIST_WIDTH)
@@ -853,6 +856,7 @@ impl HylkiApp {
             tray,
             window_handle,
             sidebar_width: initial_sidebar_width,
+            sidebar_unified_height: initial_sidebar_unified_height,
             list_wide: initial_list_wide,
             reader_position: initial_reader_position,
             focus_mode: initial_focus_mode,

@@ -30,9 +30,9 @@ use gpui_kit::component::Icon;
 use gpui_kit::component::{h_flex, v_flex, Disableable, Selectable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, Anchor, AnyElement, App, AppContext, Axis, Context, Div, Entity, Global,
-    InteractiveElement, IntoElement, ParentElement, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, Window, WindowControlArea,
+    div, px, Anchor, AnyElement, App, AppContext, Axis, Context, Div, DragMoveEvent, Entity,
+    Global, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, Window, WindowControlArea,
 };
 use kitemail_mail_core::config::{
     self, AccountConfig, AuthBackend, SidebarFolderRef, SidebarFolderRole, SpecialFoldersConfig,
@@ -41,7 +41,7 @@ use kitemail_mail_core::{FolderSummary, OutboxItem, OutboxStatus};
 
 use crate::app::{
     CurrentView, FolderActionPrompt, HylkiApp, MainContentView, PopupOcclusionSource,
-    ReaderPosition, SidebarDrag,
+    ReaderPosition, SidebarDrag, SidebarSplitDrag,
 };
 use crate::theme;
 use crate::ui::avatar;
@@ -2200,6 +2200,11 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
 
     // 菜单按钮的弹出菜单（账号管理 / 切换亮暗主题 / 偏好设置 / 命令面板 / 退出）。
     let menu_button = main_menu_button(app, "sb", cx);
+    let has_lower_section = sb.show_accounts
+        || (sb.show_favorites && !favorites.is_empty())
+        || sb.show_filters
+        || (sb.show_smart && !app.prefs.smart_folders.is_empty())
+        || (sb.show_tags && !app.available_tags.is_empty());
 
     v_flex()
         .w(px(app.sidebar_width))
@@ -2314,323 +2319,343 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                     )
                 })
         }))
-        // 统一导航固定区（对齐原版 pinned_box 三段式）：置于滚动区上方，
-        // 账号多时统一收件箱等入口不会被滚走。
+        // 统一导航区 + 账号/智能文件夹分区：支持拖拽中间分隔线上下分配高度，双击恢复自适应。
         .child(
             v_flex()
-                .flex_shrink_0()
-                .px_2()
-                .gap_0p5()
-                .when(sb.unified.inbox, |el| {
-                    let expanded =
-                        multi_account && ui.unified_row_expanded("nav-inbox", sb.fold_unified);
-                    el.child(unified_row_with_subrows(
-                        app,
-                        &p,
-                        cx,
-                        "nav-inbox",
-                        IconName::Inbox,
-                        "收件箱",
-                        sb.unread_counts.then_some((unified_unread, false)),
-                        sb.unread_counts,
-                        is_unified_selected,
-                        multi_account,
-                        expanded,
-                        &inbox_subrows,
-                        |this, cx| this.select_unified_view(CurrentView::UnifiedInbox, cx),
-                        // 统一视图行右键：仅「全部标为已读」（对所有账号收件箱批量）。
-                        {
-                            let menu_entity = cx.entity();
-                            move |menu, _, _| {
-                                let menu_entity = menu_entity.clone();
-                                menu.item(
-                                    PopupMenuItem::new("全部标为已读（所有账号收件箱）")
-                                        .disabled(demo_mode)
-                                        .on_click(move |_, _, cx| {
-                                            menu_entity.update(cx, |this, cx| {
-                                                this.mark_all_inboxes_read(cx);
-                                            });
-                                        }),
-                                )
-                            }
-                        },
-                    ))
-                })
-                // 迭代 2：未读 / 已加星标 / 已发送 / 归档接入 mail-core 统一视图查询。
-                .when(sb.unified.unread, |el| {
-                    el.child(unified_row_with_subrows(
-                        app,
-                        &p,
-                        cx,
-                        "nav-unread",
-                        IconName::Mail,
-                        "未读",
-                        None,
-                        sb.unread_counts,
-                        is_unread_selected,
-                        multi_account,
-                        false,
-                        &[],
-                        |this, cx| this.select_unified_view(CurrentView::Unread, cx),
-                        |menu, _, _| menu,
-                    ))
-                })
-                .when(sb.unified.starred, |el| {
-                    el.child(unified_row_with_subrows(
-                        app,
-                        &p,
-                        cx,
-                        "nav-starred",
-                        IconName::Star,
-                        "已加星标",
-                        None,
-                        sb.unread_counts,
-                        is_starred_selected,
-                        multi_account,
-                        false,
-                        &[],
-                        |this, cx| this.select_unified_view(CurrentView::Starred, cx),
-                        |menu, _, _| menu,
-                    ))
-                })
-                .when(sb.unified.sent, |el| {
-                    let expanded =
-                        multi_account && ui.unified_row_expanded("nav-sent", sb.fold_unified);
-                    el.child(unified_row_with_subrows(
-                        app,
-                        &p,
-                        cx,
-                        "nav-sent",
-                        IconName::Send,
-                        "已发送",
-                        None,
-                        sb.unread_counts,
-                        is_sent_selected,
-                        multi_account,
-                        expanded,
-                        &sent_subrows,
-                        |this, cx| this.select_unified_view(CurrentView::Sent, cx),
-                        |menu, _, _| menu,
-                    ))
-                })
-                // 草稿箱：真实账号展示本地草稿（中栏列表 + 侧栏条目），
-                // 演示模式映射到演示草稿箱文件夹。
-                .when(sb.unified.drafts, |el| {
-                    let expanded =
-                        multi_account && ui.unified_row_expanded("nav-drafts", sb.fold_unified);
-                    el.child(unified_row_with_subrows(
-                        app,
-                        &p,
-                        cx,
-                        "nav-drafts",
-                        IconName::FilePen,
-                        "草稿箱",
-                        sb.unread_counts.then_some((drafts_count, false)),
-                        sb.unread_counts,
-                        is_drafts_selected,
-                        multi_account,
-                        expanded,
-                        &drafts_subrows,
-                        |this, cx| this.select_unified_view(CurrentView::Drafts, cx),
-                        |menu, _, _| menu,
-                    ))
-                })
-                .when(sb.unified.archive, |el| {
-                    let expanded =
-                        multi_account && ui.unified_row_expanded("nav-archive", sb.fold_unified);
-                    el.child(unified_row_with_subrows(
-                        app,
-                        &p,
-                        cx,
-                        "nav-archive",
-                        IconName::Archive,
-                        "归档",
-                        None,
-                        sb.unread_counts,
-                        is_archive_selected,
-                        multi_account,
-                        expanded,
-                        &archive_subrows,
-                        |this, cx| this.select_unified_view(CurrentView::Archive, cx),
-                        |menu, _, _| menu,
-                    ))
-                })
-                .when(sb.unified.junk, |el| {
-                    let expanded =
-                        multi_account && ui.unified_row_expanded("nav-junk", sb.fold_unified);
-                    el.child(unified_row_with_subrows(
-                        app,
-                        &p,
-                        cx,
-                        "nav-junk",
-                        IconName::TriangleAlert,
-                        "垃圾邮件",
-                        None,
-                        sb.unread_counts,
-                        is_junk_selected,
-                        multi_account,
-                        expanded,
-                        &junk_subrows,
-                        |this, cx| this.select_unified_view(CurrentView::Junk, cx),
-                        |menu, _, _| menu,
-                    ))
-                })
-                .when(sb.unified.trash, |el| {
-                    let expanded =
-                        multi_account && ui.unified_row_expanded("nav-trash", sb.fold_unified);
-                    el.child(unified_row_with_subrows(
-                        app,
-                        &p,
-                        cx,
-                        "nav-trash",
-                        IconName::Trash,
-                        "已删除",
-                        None,
-                        sb.unread_counts,
-                        is_trash_selected,
-                        multi_account,
-                        expanded,
-                        &trash_subrows,
-                        |this, cx| this.select_unified_view(CurrentView::Trash, cx),
-                        |menu, _, _| menu,
-                    ))
-                })
-                .when(sb.unified.snoozed, |el| {
-                    el.child(unified_row_with_subrows(
-                        app,
-                        &p,
-                        cx,
-                        "nav-snoozed",
-                        IconName::AlarmClock,
-                        "稍后处理",
-                        None,
-                        sb.unread_counts,
-                        is_snoozed_selected,
-                        multi_account,
-                        false,
-                        &[],
-                        |this, cx| this.select_unified_view(CurrentView::Snoozed, cx),
-                        |menu, _, _| menu,
-                    ))
-                })
-                .when(!outbox_items.is_empty(), |el| {
-                    let now_utc = chrono::Utc::now().timestamp();
-                    el.child(
-                        nav_row(
-                            "nav-outbox",
-                            IconName::TriangleAlert,
-                            "发件箱待处理",
-                            Some((outbox_pending.max(outbox_items.len() as u32), true)),
-                            app.outbox_expanded,
-                            &p,
-                        )
-                        .child(
-                            Icon::new(if app.outbox_expanded {
-                                IconName::ChevronDown
-                            } else {
-                                IconName::ChevronRight
+                .flex_1()
+                .min_h_0()
+                .on_drag_move(cx.listener(
+                    |this, event: &DragMoveEvent<SidebarSplitDrag>, _, cx| {
+                        this.on_sidebar_split_drag_move(event, cx);
+                    },
+                ))
+                .child({
+                    let unified_section =
+                        v_flex()
+                            .px_2()
+                            .gap_0p5()
+                            .when(sb.unified.inbox, |el| {
+                                let expanded = multi_account
+                                    && ui.unified_row_expanded("nav-inbox", sb.fold_unified);
+                                el.child(unified_row_with_subrows(
+                                    app,
+                                    &p,
+                                    cx,
+                                    "nav-inbox",
+                                    IconName::Inbox,
+                                    "收件箱",
+                                    sb.unread_counts.then_some((unified_unread, false)),
+                                    sb.unread_counts,
+                                    is_unified_selected,
+                                    multi_account,
+                                    expanded,
+                                    &inbox_subrows,
+                                    |this, cx| {
+                                        this.select_unified_view(CurrentView::UnifiedInbox, cx)
+                                    },
+                                    // 统一视图行右键：仅「全部标为已读」（对所有账号收件箱批量）。
+                                    {
+                                        let menu_entity = cx.entity();
+                                        move |menu, _, _| {
+                                            let menu_entity = menu_entity.clone();
+                                            menu.item(
+                                                PopupMenuItem::new(
+                                                    "全部标为已读（所有账号收件箱）",
+                                                )
+                                                .disabled(demo_mode)
+                                                .on_click(move |_, _, cx| {
+                                                    menu_entity.update(cx, |this, cx| {
+                                                        this.mark_all_inboxes_read(cx);
+                                                    });
+                                                }),
+                                            )
+                                        }
+                                    },
+                                ))
                             })
-                            .with_size(px(14.0))
-                            .text_color(muted_fg),
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.outbox_expanded = !this.outbox_expanded;
-                            if !this.outbox_expanded {
-                                this.focused_outbox_item = None;
-                            }
-                            cx.notify();
-                        })),
-                    )
-                    .when(app.outbox_expanded, |el| {
-                        el.children(outbox_items.iter().map(|item| {
-                            let outbox_id = item.id;
-                            let account_id = item.account_id;
-                            let in_active_undo = app.is_active_undo_outbox(account_id, outbox_id);
-                            let is_focused =
-                                app.focused_outbox_item == Some((account_id, outbox_id));
-                            let is_detail_open = app
-                                .expanded_outbox_errors
-                                .contains(&(account_id, outbox_id));
-                            let is_long_error =
-                                item.last_error.chars().count() > OUTBOX_ERROR_COLLAPSE_CHARS;
-                            let needs_edit = outbox_error_needs_edit(&item.last_error);
-                            let can_dismiss = matches!(
-                                item.status,
-                                OutboxStatus::Failed | OutboxStatus::Uncertain
-                            );
-                            let (label, subline) = match item.status {
-                                OutboxStatus::Uncertain => (
-                                    "发送结果待确认".to_string(),
-                                    Some("请先核对已发送文件夹或收件人，避免重复发送".to_string()),
-                                ),
-                                OutboxStatus::Failed => ("发送失败".to_string(), None),
-                                OutboxStatus::Sending => ("正在发送".to_string(), None),
-                                OutboxStatus::Queued => match item.send_at {
-                                    Some(ts) if !in_active_undo && ts > now_utc => (
-                                        "已定时".to_string(),
-                                        Some(format!(
-                                            "计划于 {} 发送",
-                                            crate::compose_schedule::schedule_label(ts)
-                                        )),
-                                    ),
-                                    Some(ts) if in_active_undo && ts > now_utc => (
-                                        "等待发送".to_string(),
-                                        Some(format!("剩余 {} 秒", ts - now_utc)),
-                                    ),
-                                    _ => (
-                                        "等待发送".to_string(),
-                                        Some("已到投递时刻，等待后台处理".to_string()),
-                                    ),
-                                },
-                            };
-                            let label_color = match item.status {
-                                OutboxStatus::Failed | OutboxStatus::Uncertain => danger,
-                                OutboxStatus::Sending => muted_fg,
-                                OutboxStatus::Queued => p.accent,
-                            };
-                            let subj_text = if item.subject.trim().is_empty() {
-                                "(无主题)".to_string()
-                            } else {
-                                item.subject.clone()
-                            };
-                            let to_text = item.to_addr.trim().to_string();
-                            v_flex()
-                                .ml_2()
-                                .mr_1()
-                                .my_0p5()
-                                .p_2()
-                                .gap_1()
-                                .rounded(px(8.0))
-                                .border_1()
-                                .border_color(if is_focused {
-                                    p.accent
-                                } else if matches!(
-                                    item.status,
-                                    OutboxStatus::Failed | OutboxStatus::Uncertain
-                                ) {
-                                    danger.opacity(0.35)
-                                } else {
-                                    p.border
-                                })
-                                .bg(if is_focused {
-                                    p.accent_soft()
-                                } else {
-                                    p.canvas
-                                })
-                                .child(
-                                    h_flex()
-                                        .justify_between()
-                                        .items_center()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(gpui_kit::FontWeight::BOLD)
-                                                .text_color(label_color)
-                                                .child(SharedString::from(label)),
-                                        )
-                                        .when(can_dismiss, |row| {
-                                            row.child(
+                            // 迭代 2：未读 / 已加星标 / 已发送 / 归档接入 mail-core 统一视图查询。
+                            .when(sb.unified.unread, |el| {
+                                el.child(unified_row_with_subrows(
+                                    app,
+                                    &p,
+                                    cx,
+                                    "nav-unread",
+                                    IconName::Mail,
+                                    "未读",
+                                    None,
+                                    sb.unread_counts,
+                                    is_unread_selected,
+                                    multi_account,
+                                    false,
+                                    &[],
+                                    |this, cx| this.select_unified_view(CurrentView::Unread, cx),
+                                    |menu, _, _| menu,
+                                ))
+                            })
+                            .when(sb.unified.starred, |el| {
+                                el.child(unified_row_with_subrows(
+                                    app,
+                                    &p,
+                                    cx,
+                                    "nav-starred",
+                                    IconName::Star,
+                                    "已加星标",
+                                    None,
+                                    sb.unread_counts,
+                                    is_starred_selected,
+                                    multi_account,
+                                    false,
+                                    &[],
+                                    |this, cx| this.select_unified_view(CurrentView::Starred, cx),
+                                    |menu, _, _| menu,
+                                ))
+                            })
+                            .when(sb.unified.sent, |el| {
+                                let expanded = multi_account
+                                    && ui.unified_row_expanded("nav-sent", sb.fold_unified);
+                                el.child(unified_row_with_subrows(
+                                    app,
+                                    &p,
+                                    cx,
+                                    "nav-sent",
+                                    IconName::Send,
+                                    "已发送",
+                                    None,
+                                    sb.unread_counts,
+                                    is_sent_selected,
+                                    multi_account,
+                                    expanded,
+                                    &sent_subrows,
+                                    |this, cx| this.select_unified_view(CurrentView::Sent, cx),
+                                    |menu, _, _| menu,
+                                ))
+                            })
+                            // 草稿箱：真实账号展示本地草稿（中栏列表 + 侧栏条目），
+                            // 演示模式映射到演示草稿箱文件夹。
+                            .when(sb.unified.drafts, |el| {
+                                let expanded = multi_account
+                                    && ui.unified_row_expanded("nav-drafts", sb.fold_unified);
+                                el.child(unified_row_with_subrows(
+                                    app,
+                                    &p,
+                                    cx,
+                                    "nav-drafts",
+                                    IconName::FilePen,
+                                    "草稿箱",
+                                    sb.unread_counts.then_some((drafts_count, false)),
+                                    sb.unread_counts,
+                                    is_drafts_selected,
+                                    multi_account,
+                                    expanded,
+                                    &drafts_subrows,
+                                    |this, cx| this.select_unified_view(CurrentView::Drafts, cx),
+                                    |menu, _, _| menu,
+                                ))
+                            })
+                            .when(sb.unified.archive, |el| {
+                                let expanded = multi_account
+                                    && ui.unified_row_expanded("nav-archive", sb.fold_unified);
+                                el.child(unified_row_with_subrows(
+                                    app,
+                                    &p,
+                                    cx,
+                                    "nav-archive",
+                                    IconName::Archive,
+                                    "归档",
+                                    None,
+                                    sb.unread_counts,
+                                    is_archive_selected,
+                                    multi_account,
+                                    expanded,
+                                    &archive_subrows,
+                                    |this, cx| this.select_unified_view(CurrentView::Archive, cx),
+                                    |menu, _, _| menu,
+                                ))
+                            })
+                            .when(sb.unified.junk, |el| {
+                                let expanded = multi_account
+                                    && ui.unified_row_expanded("nav-junk", sb.fold_unified);
+                                el.child(unified_row_with_subrows(
+                                    app,
+                                    &p,
+                                    cx,
+                                    "nav-junk",
+                                    IconName::TriangleAlert,
+                                    "垃圾邮件",
+                                    None,
+                                    sb.unread_counts,
+                                    is_junk_selected,
+                                    multi_account,
+                                    expanded,
+                                    &junk_subrows,
+                                    |this, cx| this.select_unified_view(CurrentView::Junk, cx),
+                                    |menu, _, _| menu,
+                                ))
+                            })
+                            .when(sb.unified.trash, |el| {
+                                let expanded = multi_account
+                                    && ui.unified_row_expanded("nav-trash", sb.fold_unified);
+                                el.child(unified_row_with_subrows(
+                                    app,
+                                    &p,
+                                    cx,
+                                    "nav-trash",
+                                    IconName::Trash,
+                                    "已删除",
+                                    None,
+                                    sb.unread_counts,
+                                    is_trash_selected,
+                                    multi_account,
+                                    expanded,
+                                    &trash_subrows,
+                                    |this, cx| this.select_unified_view(CurrentView::Trash, cx),
+                                    |menu, _, _| menu,
+                                ))
+                            })
+                            .when(sb.unified.snoozed, |el| {
+                                el.child(unified_row_with_subrows(
+                                    app,
+                                    &p,
+                                    cx,
+                                    "nav-snoozed",
+                                    IconName::AlarmClock,
+                                    "稍后处理",
+                                    None,
+                                    sb.unread_counts,
+                                    is_snoozed_selected,
+                                    multi_account,
+                                    false,
+                                    &[],
+                                    |this, cx| this.select_unified_view(CurrentView::Snoozed, cx),
+                                    |menu, _, _| menu,
+                                ))
+                            })
+                            .when(!outbox_items.is_empty(), |el| {
+                                let now_utc = chrono::Utc::now().timestamp();
+                                el.child(
+                                    nav_row(
+                                        "nav-outbox",
+                                        IconName::TriangleAlert,
+                                        "发件箱待处理",
+                                        Some((outbox_pending.max(outbox_items.len() as u32), true)),
+                                        app.outbox_expanded,
+                                        &p,
+                                    )
+                                    .child(
+                                        Icon::new(if app.outbox_expanded {
+                                            IconName::ChevronDown
+                                        } else {
+                                            IconName::ChevronRight
+                                        })
+                                        .with_size(px(14.0))
+                                        .text_color(muted_fg),
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.outbox_expanded = !this.outbox_expanded;
+                                            if !this.outbox_expanded {
+                                                this.focused_outbox_item = None;
+                                            }
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                                .when(app.outbox_expanded, |el| {
+                                    el.children(outbox_items.iter().map(|item| {
+                                        let outbox_id = item.id;
+                                        let account_id = item.account_id;
+                                        let in_active_undo =
+                                            app.is_active_undo_outbox(account_id, outbox_id);
+                                        let is_focused = app.focused_outbox_item
+                                            == Some((account_id, outbox_id));
+                                        let is_detail_open = app
+                                            .expanded_outbox_errors
+                                            .contains(&(account_id, outbox_id));
+                                        let is_long_error = item.last_error.chars().count()
+                                            > OUTBOX_ERROR_COLLAPSE_CHARS;
+                                        let needs_edit = outbox_error_needs_edit(&item.last_error);
+                                        let can_dismiss = matches!(
+                                            item.status,
+                                            OutboxStatus::Failed | OutboxStatus::Uncertain
+                                        );
+                                        let (label, subline) = match item.status {
+                                            OutboxStatus::Uncertain => (
+                                                "发送结果待确认".to_string(),
+                                                Some(
+                                                    "请先核对已发送文件夹或收件人，避免重复发送"
+                                                        .to_string(),
+                                                ),
+                                            ),
+                                            OutboxStatus::Failed => ("发送失败".to_string(), None),
+                                            OutboxStatus::Sending => ("正在发送".to_string(), None),
+                                            OutboxStatus::Queued => match item.send_at {
+                                                Some(ts) if !in_active_undo && ts > now_utc => (
+                                                    "已定时".to_string(),
+                                                    Some(format!(
+                                                        "计划于 {} 发送",
+                                                        crate::compose_schedule::schedule_label(ts)
+                                                    )),
+                                                ),
+                                                Some(ts) if in_active_undo && ts > now_utc => (
+                                                    "等待发送".to_string(),
+                                                    Some(format!("剩余 {} 秒", ts - now_utc)),
+                                                ),
+                                                _ => (
+                                                    "等待发送".to_string(),
+                                                    Some("已到投递时刻，等待后台处理".to_string()),
+                                                ),
+                                            },
+                                        };
+                                        let label_color = match item.status {
+                                            OutboxStatus::Failed | OutboxStatus::Uncertain => {
+                                                danger
+                                            }
+                                            OutboxStatus::Sending => muted_fg,
+                                            OutboxStatus::Queued => p.accent,
+                                        };
+                                        let subj_text = if item.subject.trim().is_empty() {
+                                            "(无主题)".to_string()
+                                        } else {
+                                            item.subject.clone()
+                                        };
+                                        let to_text = item.to_addr.trim().to_string();
+                                        v_flex()
+                                            .ml_2()
+                                            .mr_1()
+                                            .my_0p5()
+                                            .p_2()
+                                            .gap_1()
+                                            .rounded(px(8.0))
+                                            .border_1()
+                                            .border_color(if is_focused {
+                                                p.accent
+                                            } else if matches!(
+                                                item.status,
+                                                OutboxStatus::Failed | OutboxStatus::Uncertain
+                                            ) {
+                                                danger.opacity(0.35)
+                                            } else {
+                                                p.border
+                                            })
+                                            .bg(if is_focused {
+                                                p.accent_soft()
+                                            } else {
+                                                p.canvas
+                                            })
+                                            .child(
+                                                h_flex()
+                                                    .justify_between()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(gpui_kit::FontWeight::BOLD)
+                                                            .text_color(label_color)
+                                                            .child(SharedString::from(label)),
+                                                    )
+                                                    .when(can_dismiss, |row| {
+                                                        row.child(
                                                 Button::new(("dismiss-outbox-x", outbox_id))
                                                     .ghost()
                                                     .compact()
@@ -2644,71 +2669,75 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                                         },
                                                     )),
                                             )
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(p.text)
-                                        .truncate()
-                                        .child(SharedString::from(subj_text)),
-                                )
-                                .when(!to_text.is_empty(), |col| {
-                                    col.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(muted_fg)
-                                            .truncate()
-                                            .child(SharedString::from(format!("致：{to_text}"))),
-                                    )
-                                })
-                                .when_some(subline, |col, s| {
-                                    col.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(muted_fg)
-                                            .child(SharedString::from(s)),
-                                    )
-                                })
-                                .when(!item.last_error.is_empty(), |col| {
-                                    col.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(danger)
-                                            .when(is_long_error && !is_detail_open, |d| {
-                                                d.truncate()
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(p.text)
+                                                    .truncate()
+                                                    .child(SharedString::from(subj_text)),
+                                            )
+                                            .when(!to_text.is_empty(), |col| {
+                                                col.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(muted_fg)
+                                                        .truncate()
+                                                        .child(SharedString::from(format!(
+                                                            "致：{to_text}"
+                                                        ))),
+                                                )
                                             })
-                                            .child(SharedString::from(item.last_error.clone())),
-                                    )
-                                    .when(
-                                        is_long_error,
-                                        |col| {
-                                            col.child(
-                                                h_flex().justify_end().child(
-                                                    Button::new((
-                                                        "outbox-detail-toggle",
-                                                        outbox_id,
-                                                    ))
-                                                    .ghost()
-                                                    .compact()
-                                                    .text_size(px(11.0))
-                                                    .label(if is_detail_open {
-                                                        "收起"
-                                                    } else {
-                                                        "展开错误"
-                                                    })
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.toggle_outbox_error_detail(
+                                            .when_some(subline, |col, s| {
+                                                col.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(muted_fg)
+                                                        .child(SharedString::from(s)),
+                                                )
+                                            })
+                                            .when(!item.last_error.is_empty(), |col| {
+                                                col.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(danger)
+                                                        .when(
+                                                            is_long_error && !is_detail_open,
+                                                            |d| d.truncate(),
+                                                        )
+                                                        .child(SharedString::from(
+                                                            item.last_error.clone(),
+                                                        )),
+                                                )
+                                                .when(is_long_error, |col| {
+                                                    col.child(
+                                                        h_flex().justify_end().child(
+                                                            Button::new((
+                                                                "outbox-detail-toggle",
+                                                                outbox_id,
+                                                            ))
+                                                            .ghost()
+                                                            .compact()
+                                                            .text_size(px(11.0))
+                                                            .label(if is_detail_open {
+                                                                "收起"
+                                                            } else {
+                                                                "展开错误"
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.toggle_outbox_error_detail(
                                                             account_id, outbox_id, cx,
                                                         );
-                                                    })),
-                                                ),
-                                            )
-                                        },
-                                    )
-                                })
-                                .when(item.status == OutboxStatus::Queued, |col| {
-                                    col.child(
+                                                                },
+                                                            )),
+                                                        ),
+                                                    )
+                                                })
+                                            })
+                                            .when(item.status == OutboxStatus::Queued, |col| {
+                                                col.child(
                                         h_flex()
                                             .gap_1()
                                             .flex_wrap()
@@ -2743,14 +2772,14 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                                     )),
                                             ),
                                     )
-                                })
-                                .when(item.status == OutboxStatus::Failed, |col| {
-                                    col.child(
-                                        h_flex()
-                                            .gap_1()
-                                            .flex_wrap()
-                                            .when(needs_edit, |row| {
-                                                row.child(
+                                            })
+                                            .when(item.status == OutboxStatus::Failed, |col| {
+                                                col.child(
+                                                    h_flex()
+                                                        .gap_1()
+                                                        .flex_wrap()
+                                                        .when(needs_edit, |row| {
+                                                            row.child(
                                                     Button::new(("edit-failed-outbox", outbox_id))
                                                         .primary()
                                                         .compact()
@@ -2778,9 +2807,9 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                                         );
                                                     })),
                                                 )
-                                            })
-                                            .when(!needs_edit, |row| {
-                                                row.child(
+                                                        })
+                                                        .when(!needs_edit, |row| {
+                                                            row.child(
                                                     Button::new(("retry-outbox", outbox_id))
                                                         .primary()
                                                         .compact()
@@ -2807,11 +2836,11 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                                             },
                                                         )),
                                                 )
-                                            }),
-                                    )
-                                })
-                                .when(item.status == OutboxStatus::Uncertain, |col| {
-                                    col.child(
+                                                        }),
+                                                )
+                                            })
+                                            .when(item.status == OutboxStatus::Uncertain, |col| {
+                                                col.child(
                                         h_flex()
                                             .gap_1()
                                             .flex_wrap()
@@ -2844,59 +2873,101 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                                 })),
                                             ),
                                     )
+                                            })
+                                    }))
                                 })
-                        }))
-                    })
-                }),
-        )
-        .when_some(app.folder_action.as_ref(), |el, action| {
-            el.child(folder_action_prompt_bar(app, action, &p, cx))
-        })
-        // 账号区段：细分隔线 + 可滚动区（WP-07 收藏 / 筛选 / 智能文件夹 / 标签 / 账号分组树）。
-        // Ctrl+Shift+A / 主菜单「显示 / 隐藏账号列表」（show_accounts，对齐
-        // 原版 Show Accounts）只隐藏账号分组；其余分区有内容时保持可见。
-        .when(
-            sb.show_accounts
-                || (sb.show_favorites && !favorites.is_empty())
-                || sb.show_filters
-                || (sb.show_smart && !app.prefs.smart_folders.is_empty())
-                || (sb.show_tags && !app.available_tags.is_empty()),
-            |el| {
-                el.child(div().mx_2().my_1().h(px(1.0)).bg(border)).child(
-                    v_flex()
-                        .id("sidebar-scroll")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scrollbar()
-                        .px_2()
-                        .py_1()
-                        .gap_0p5()
-                        .when(sb.show_favorites && !favorites.is_empty(), |el| {
-                            el.child(favorites_section(app, &favorites, &p, &ui, cx))
-                        })
-                        .when(sb.show_filters, |el| {
-                            el.child(filtered_section(app, &p, &ui, cx))
-                        })
-                        .when(sb.show_smart && !app.prefs.smart_folders.is_empty(), |el| {
-                            el.child(smart_folders_section(app, &p, &ui, cx))
-                        })
-                        .when(sb.show_tags && !app.available_tags.is_empty(), |el| {
-                            el.child(tags_section(app, &p, &ui, cx))
-                        })
-                        .when(sb.show_accounts, |el| {
-                            el.when(app.accounts.is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .pt_1()
-                                        .text_xs()
-                                        .text_color(muted_fg)
-                                        .child("尚未配置邮箱，请在右侧添加账号。"),
+                            });
+                    if has_lower_section {
+                        if let Some(unified_h) = app.sidebar_unified_height {
+                            unified_section
+                                .w_full()
+                                .h(px(unified_h))
+                                .min_h(px(crate::app::SIDEBAR_UNIFIED_MIN_HEIGHT))
+                                .flex_shrink(1.0)
+                                .overflow_y_scrollbar()
+                                .id("sidebar-unified-scroll")
+                                .into_any_element()
+                        } else {
+                            unified_section.flex_shrink_0().into_any_element()
+                        }
+                    } else {
+                        unified_section.flex_shrink_0().into_any_element()
+                    }
+                })
+                .when(has_lower_section, |el| {
+                    el.child(
+                        // 可上下拖拽的细分隔线（不调用 `.inside(...)` 以跨越边界提供 9px 易抓热区，
+                        // 视觉保持 1px 细线 + 悬停/拖拽 pill 指示器；双击恢复自适应高度）。
+                        div()
+                            .relative()
+                            .mx_2()
+                            .my_1()
+                            .h(px(1.0))
+                            .flex_shrink_0()
+                            .child(
+                                resize_handle::<SidebarSplitDrag, SidebarSplitDrag>(
+                                    "sidebar-split-handle",
+                                    Axis::Vertical,
                                 )
+                                .on_drag(SidebarSplitDrag, |_, _, _, cx| {
+                                    cx.new(|_| SidebarSplitDrag)
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                                        if event.click_count >= 2 {
+                                            this.reset_sidebar_unified_height(cx);
+                                        }
+                                    }),
+                                ),
+                            ),
+                    )
+                })
+                .when_some(app.folder_action.as_ref(), |el, action| {
+                    el.child(folder_action_prompt_bar(app, action, &p, cx))
+                })
+                // 账号区段：可滚动区（WP-07 收藏 / 筛选 / 智能文件夹 / 标签 / 账号分组树）。
+                // Ctrl+Shift+A / 主菜单「显示 / 隐藏账号列表」（show_accounts，对齐
+                // 原版 Show Accounts）只隐藏账号分组；其余分区有内容时保持可见。
+                .when(has_lower_section, |el| {
+                    el.child(
+                        v_flex()
+                            .id("sidebar-scroll")
+                            .flex_1()
+                            .when(app.sidebar_unified_height.is_some(), |s| {
+                                s.min_h(px(crate::app::SIDEBAR_LOWER_MIN_HEIGHT))
                             })
-                            .children(account_sections)
-                        }),
-                )
-            },
+                            .when(app.sidebar_unified_height.is_none(), |s| s.min_h_0())
+                            .overflow_y_scrollbar()
+                            .px_2()
+                            .py_1()
+                            .gap_0p5()
+                            .when(sb.show_favorites && !favorites.is_empty(), |el| {
+                                el.child(favorites_section(app, &favorites, &p, &ui, cx))
+                            })
+                            .when(sb.show_filters, |el| {
+                                el.child(filtered_section(app, &p, &ui, cx))
+                            })
+                            .when(sb.show_smart && !app.prefs.smart_folders.is_empty(), |el| {
+                                el.child(smart_folders_section(app, &p, &ui, cx))
+                            })
+                            .when(sb.show_tags && !app.available_tags.is_empty(), |el| {
+                                el.child(tags_section(app, &p, &ui, cx))
+                            })
+                            .when(sb.show_accounts, |el| {
+                                el.when(app.accounts.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .pt_1()
+                                            .text_xs()
+                                            .text_color(muted_fg)
+                                            .child("尚未配置邮箱，请在右侧添加账号。"),
+                                    )
+                                })
+                                .children(account_sections)
+                            }),
+                    )
+                }),
         )
         // 底部固定区：联系人 / 附件入口。
         .when(sb.show_contacts || sb.show_attachments, |el| {

@@ -447,6 +447,22 @@ impl HylkiApp {
         cx.notify();
     }
 
+    fn finish_sidebar_filter_transition(&mut self, cx: &mut Context<Self>) {
+        self.close_sidebar_peek();
+        self.clear_unmounted_panel_occlusion();
+        self.main_view = MainContentView::Mail;
+        self.right_mode = RightPaneMode::Reader;
+        self.current_view = CurrentView::UnifiedInbox;
+        self.resolve_list_sort_for_current_view();
+        self.reset_list_pagination();
+        self.clear_selected_message();
+        self.reader_session.pending_mark_thread_seen = None;
+        self.expanded_threads.clear();
+        self.thread_children_cache.clear();
+        self.reload_current_page(cx);
+        cx.notify();
+    }
+
     /// WP-07 侧边栏快捷入口（筛选文件夹 / 智能文件夹 / 标签）：
     /// 写入搜索词并切到全部文件夹搜索，立即刷新列表。
     ///
@@ -461,12 +477,6 @@ impl HylkiApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.close_sidebar_peek();
-        self.clear_unmounted_panel_occlusion();
-        self.main_view = MainContentView::Mail;
-        self.right_mode = RightPaneMode::Reader;
-        self.current_view = CurrentView::UnifiedInbox;
-        self.resolve_list_sort_for_current_view();
         self.search_scope = SearchScope::AllFolders;
         self.search_query = query.clone();
         self.active_smart_folder_id = smart_folder_id;
@@ -474,13 +484,28 @@ impl HylkiApp {
         self.search_account_id = account_id;
         self.search_input
             .update(cx, |s, cx| s.set_value(query, window, cx));
-        self.reset_list_pagination();
-        self.clear_selected_message();
-        self.reader_session.pending_mark_thread_seen = None;
-        self.expanded_threads.clear();
-        self.thread_children_cache.clear();
-        self.reload_current_page(cx);
-        cx.notify();
+        self.finish_sidebar_filter_transition(cx);
+    }
+
+    /// 取消当前激活的智能文件夹筛选，清空搜索词与绑定账号作用域并恢复收件箱视图。
+    pub(crate) fn clear_smart_folder_filter(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.search_open = false;
+        self.search_scope = if self.active_tag_filter.is_some() {
+            SearchScope::AllFolders
+        } else {
+            SearchScope::ThisFolder
+        };
+        self.search_query = String::new();
+        self.active_smart_folder_id = None;
+        self.search_account_id = None;
+        self.clear_server_search();
+        self.search_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.finish_sidebar_filter_transition(cx);
     }
 
     /// 侧栏「标签」单选切换：点一下选中并跨文件夹按该标签过滤，再点一下取消选中。
@@ -513,7 +538,8 @@ impl HylkiApp {
         cx.notify();
     }
 
-    /// 打开智能文件夹：按已保存配置解析绑定账号作用域后进入其搜索视图。
+    /// 打开或切换智能文件夹：命中当前已激活智能文件夹时再次点击取消生效；
+    /// 否则按已保存配置解析绑定账号作用域后进入其搜索视图。
     ///
     /// 绑定账号不存在或已停用时不回退为全部账号，而是弹 toast 提示用户重新绑定。
     pub(crate) fn open_smart_folder(
@@ -522,6 +548,10 @@ impl HylkiApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if next_active_smart_folder(self.active_smart_folder_id, folder_id).is_none() {
+            self.clear_smart_folder_filter(window, cx);
+            return;
+        }
         let Some(sf) = self
             .prefs
             .smart_folders
@@ -2957,6 +2987,15 @@ pub(crate) fn smart_folder_icon(key: &str) -> gpui_kit::assets::IconName {
         "tag" => IconName::Tag,
         "filter" => IconName::ListFilter,
         _ => IconName::FolderSearch,
+    }
+}
+
+/// 侧栏智能文件夹单选切换：命中当前已激活智能文件夹时取消激活（返回 `None`），否则激活新文件夹。
+pub(crate) fn next_active_smart_folder(current: Option<u32>, clicked_id: u32) -> Option<u32> {
+    if current == Some(clicked_id) {
+        None
+    } else {
+        Some(clicked_id)
     }
 }
 

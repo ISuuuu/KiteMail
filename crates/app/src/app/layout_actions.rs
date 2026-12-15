@@ -309,6 +309,7 @@ impl HylkiApp {
         let layout_changed = self.list_session.layout_save_deadline.take().is_some();
         if geometry_changed || layout_changed {
             self.prefs.sidebar_width = Some(self.sidebar_width);
+            self.prefs.sidebar_unified_height = self.sidebar_unified_height;
             self.prefs.list_width = Some(self.list_session.list_width);
             self.prefs.list_below_height = Some(self.list_session.list_below_height);
             self.enqueue_preferences_save();
@@ -992,6 +993,7 @@ impl HylkiApp {
     /// 把当前三栏宽度写入偏好副本并排入异步序列化落盘队列（拖拽结束 / 退出时调用）。
     pub(super) fn persist_layout_prefs(&mut self) {
         self.prefs.sidebar_width = Some(self.sidebar_width);
+        self.prefs.sidebar_unified_height = self.sidebar_unified_height;
         self.prefs.list_width = Some(self.list_session.list_width);
         self.prefs.list_below_height = Some(self.list_session.list_below_height);
         self.enqueue_preferences_save();
@@ -1045,6 +1047,39 @@ impl HylkiApp {
         }
         self.sidebar_width = next;
         self.schedule_layout_save(cx);
+        cx.notify();
+    }
+
+    /// 侧边栏上下分隔把手移动：上半区高度 = 指针 y − 中间容器上缘，
+    /// 钳制在 `[SIDEBAR_UNIFIED_MIN_HEIGHT, container_height - SIDEBAR_LOWER_MIN_HEIGHT]`。
+    pub(crate) fn on_sidebar_split_drag_move(
+        &mut self,
+        event: &DragMoveEvent<SidebarSplitDrag>,
+        cx: &mut Context<Self>,
+    ) {
+        let pointer_y = event.event.position.y.as_f32();
+        let container_top = event.bounds.top().as_f32();
+        let container_height = event.bounds.size.height.as_f32();
+        let next = clamp_sidebar_unified_height(pointer_y, container_top, container_height);
+        if self
+            .sidebar_unified_height
+            .is_some_and(|prev| (next - prev).abs() < 0.01)
+        {
+            return;
+        }
+        self.sidebar_unified_height = Some(next);
+        self.schedule_layout_save(cx);
+        cx.notify();
+    }
+
+    /// 双击侧边栏上下分隔线：恢复统一导航区自适应内容高度并立即持久化清除覆盖值。
+    pub(crate) fn reset_sidebar_unified_height(&mut self, cx: &mut Context<Self>) {
+        if self.sidebar_unified_height.is_none() && self.prefs.sidebar_unified_height.is_none() {
+            return;
+        }
+        self.sidebar_unified_height = None;
+        self.list_session.layout_save_deadline = None;
+        self.persist_layout_prefs();
         cx.notify();
     }
 

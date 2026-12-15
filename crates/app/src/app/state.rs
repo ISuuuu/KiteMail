@@ -41,6 +41,10 @@ pub(crate) const UNIFIED_INBOX_FOLDER_ID: u32 = 0;
 pub(crate) const SIDEBAR_MIN_WIDTH: f32 = 180.0;
 /// 左栏最大宽度（原版 `max_sidebar_width`）。
 pub(crate) const SIDEBAR_MAX_WIDTH: f32 = 280.0;
+/// 侧边栏上半区（统一导航区）手动拖拽时的最小高度（约 2 行导航入口）。
+pub(crate) const SIDEBAR_UNIFIED_MIN_HEIGHT: f32 = 72.0;
+/// 侧边栏下半区（智能文件夹 / 账号树等可滚动区）拖拽时的保底最小高度。
+pub(crate) const SIDEBAR_LOWER_MIN_HEIGHT: f32 = 96.0;
 /// 中栏列表最小宽度（列表自身的下限）。
 pub(crate) const LIST_MIN_WIDTH: f32 = 280.0;
 /// 右栏（阅读器）最小宽度（原版 READER_MIN_WIDTH = 441：顶栏整排动作不被挤出窗口）。
@@ -85,6 +89,17 @@ pub(super) fn peek_sidebar_width(pref_width: f32, viewport_w: f32) -> f32 {
     pref_width
         .clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH)
         .min((viewport_w - sidebar::RAIL_WIDTH).max(0.0))
+}
+
+/// 计算侧边栏上下分隔把手拖拽后的上半区高度：
+/// 上半区不低于 [`SIDEBAR_UNIFIED_MIN_HEIGHT`]，下半区保底 [`SIDEBAR_LOWER_MIN_HEIGHT`]。
+pub(crate) fn clamp_sidebar_unified_height(
+    pointer_y: f32,
+    container_top: f32,
+    container_height: f32,
+) -> f32 {
+    let max = (container_height - SIDEBAR_LOWER_MIN_HEIGHT).max(SIDEBAR_UNIFIED_MIN_HEIGHT);
+    (pointer_y - container_top).clamp(SIDEBAR_UNIFIED_MIN_HEIGHT, max)
 }
 
 pub(super) fn is_selected_message_ready_for_popout(
@@ -277,6 +292,8 @@ impl ReaderPosition {
 // L-2：三栏拖拽把手载荷。gpui 按载荷类型区分拖拽事件；渲染为空白 div（无拖拽预览）。
 /// 左栏右缘把手载荷。
 pub(crate) struct SidebarDrag;
+/// 侧边栏统一导航区与下方分区之间的水平分隔把手载荷。
+pub(crate) struct SidebarSplitDrag;
 /// 列表与右栏之间的竖直分隔把手载荷（Right 模式）。
 pub(crate) struct ListDrag;
 /// 列表与下方阅读器之间的水平分隔把手载荷（Below 模式）。
@@ -300,6 +317,12 @@ impl Render for ColumnResizeDrag {
 }
 
 impl Render for SidebarDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+impl Render for SidebarSplitDrag {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
     }
@@ -1786,6 +1809,8 @@ pub(crate) struct HylkiApp {
     // ---- L-2：三栏可拖拽调宽（宽度实时更新，停 600ms 后防抖落盘）----
     /// 左栏宽度（180~280；窄轨模式固定 80px 不参与）。
     pub(crate) sidebar_width: f32,
+    /// 侧边栏上半区（统一导航区）手动拖拽后的高度；`None` 表示自动随内容撑开。
+    pub(crate) sidebar_unified_height: Option<f32>,
     /// 中栏 ≥600px 自动单行表格模式的迟滞状态（原版 LIST_WIDE_ON / LIST_WIDE_OFF）。
     pub(crate) list_wide: bool,
 
