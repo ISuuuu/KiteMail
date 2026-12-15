@@ -634,9 +634,6 @@ pub struct AppPreferences {
     /// Place the bottom status bar at the top of the main window.
     #[serde(default)]
     pub status_bar_top: bool,
-    /// Lowercased sender email addresses always allowed to load remote images.
-    #[serde(default)]
-    pub allowed_remote_senders: Vec<String>,
     /// Reader body zoom percentage (`50..=250`, default `100`).
     #[serde(default = "default_reader_zoom_percent")]
     pub reader_zoom_percent: u32,
@@ -1173,44 +1170,6 @@ impl AppPreferences {
         !self.block_remote_images || message_allowed
     }
 
-    /// Return whether `sender` is in the persistent remote-image allowlist.
-    pub fn is_remote_sender_allowed(&self, sender: &str) -> bool {
-        let email = normalize_sender_email(sender);
-        if email.is_empty() {
-            return false;
-        }
-        self.allowed_remote_senders
-            .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(&email))
-    }
-
-    /// Add `sender`'s normalized email address to [`Self::allowed_remote_senders`]
-    /// if valid and not already present. Returns the normalized email on insert/hit.
-    pub fn allow_remote_sender(&mut self, sender: &str) -> Option<String> {
-        let email = normalize_sender_email(sender);
-        if email.is_empty() || !email.contains('@') {
-            return None;
-        }
-        if !self
-            .allowed_remote_senders
-            .iter()
-            .any(|existing| existing.eq_ignore_ascii_case(&email))
-        {
-            self.allowed_remote_senders.push(email.clone());
-        }
-        Some(email)
-    }
-
-    /// Remove `sender`'s normalized email address from [`Self::allowed_remote_senders`].
-    /// Returns `true` if at least one entry was removed.
-    pub fn remove_remote_sender(&mut self, sender: &str) -> bool {
-        let email = normalize_sender_email(sender);
-        let before = self.allowed_remote_senders.len();
-        self.allowed_remote_senders
-            .retain(|existing| !existing.eq_ignore_ascii_case(&email));
-        self.allowed_remote_senders.len() != before
-    }
-
     /// Resolve effective thread fold mode (`"never"`, `"read"`, or `"all_but_newest"`),
     /// migrating seamlessly from legacy [`Self::fold_older_messages`] when unset.
     pub fn effective_fold_messages_mode(&self) -> &'static str {
@@ -1411,7 +1370,6 @@ impl Default for AppPreferences {
             clock_style: "system".to_string(),
             start_fullscreen: false,
             status_bar_top: false,
-            allowed_remote_senders: Vec::new(),
             reader_zoom_percent: 100,
             single_key_shortcuts: true,
             sidebar_width: None,
@@ -3430,7 +3388,6 @@ smtp_separate_credentials = false
             last_folder: None,
             thread_newest_first: false,
             fold_older_messages: false,
-            allowed_remote_senders: vec!["trusted@example.com".to_string()],
             reader_zoom_percent: 125,
             single_key_shortcuts: false,
             sidebar_width: None,
@@ -3623,31 +3580,14 @@ smtp_separate_credentials = false
     }
 
     #[test]
-    fn remote_sender_whitelist_and_zoom_clamping_work() {
-        let mut prefs = AppPreferences::default();
+    fn reader_defaults_and_zoom_clamping_work() {
+        let prefs = AppPreferences::default();
         // 默认值：按时间倒序排列会话卡片、不自动折叠会话。
         assert!(prefs.thread_newest_first);
         assert!(!prefs.fold_older_messages);
         assert_eq!(prefs.reader_zoom_percent, 100);
         // 阶段 3：单键快捷键默认开启。
         assert!(prefs.single_key_shortcuts);
-        assert!(prefs.allowed_remote_senders.is_empty());
-
-        assert!(!prefs.is_remote_sender_allowed("Alice <Alice@Example.COM>"));
-        let added = prefs.allow_remote_sender("Alice <Alice@Example.COM>");
-        assert_eq!(added.as_deref(), Some("alice@example.com"));
-        assert_eq!(prefs.allowed_remote_senders, vec!["alice@example.com"]);
-
-        // 重复添加不会产生重复项，且大小写不敏感匹配。
-        let again = prefs.allow_remote_sender("alice@example.com");
-        assert_eq!(again.as_deref(), Some("alice@example.com"));
-        assert_eq!(prefs.allowed_remote_senders.len(), 1);
-        assert!(prefs.is_remote_sender_allowed("ALICE@EXAMPLE.COM"));
-        assert!(prefs.is_remote_sender_allowed("Display Name <alice@example.com>"));
-        assert!(!prefs.is_remote_sender_allowed("bob@example.com"));
-
-        // 无效发件人（不含 @）不写入白名单。
-        assert_eq!(prefs.allow_remote_sender("(未知发件人)"), None);
 
         // 字号范围钳制在 50..=250。
         assert_eq!(clamp_reader_zoom(40), 50);
@@ -3655,11 +3595,6 @@ smtp_separate_credentials = false
         assert_eq!(clamp_reader_zoom(100), 100);
         assert_eq!(clamp_reader_zoom(220), 220);
         assert_eq!(clamp_reader_zoom(260), 250);
-
-        // 移除发件人白名单（大小写不敏感与格式化邮箱）。
-        assert!(prefs.remove_remote_sender("Alice <ALICE@EXAMPLE.COM>"));
-        assert!(prefs.allowed_remote_senders.is_empty());
-        assert!(!prefs.remove_remote_sender("missing@example.com"));
     }
 
     #[test]
@@ -3855,16 +3790,49 @@ smtp_separate_credentials = false
     }
 
     #[test]
-    fn legacy_sender_allowlist_cannot_unblock_another_message() {
+    fn allow_message_images_respects_block_remote_images() {
         let mut prefs = AppPreferences {
             block_remote_images: true,
             ..Default::default()
         };
-        prefs.allow_remote_sender("someone@example.invalid");
         assert!(!prefs.allow_message_images(false));
         assert!(prefs.allow_message_images(true));
         prefs.block_remote_images = false;
         assert!(prefs.allow_message_images(false));
+    }
+
+    #[test]
+    fn legacy_allowed_remote_senders_toml_is_ignored_compatibly() {
+        let legacy_prefs_toml = r#"
+theme_id = "midnight"
+undo_send_secs = 12
+block_remote_images = true
+allowed_remote_senders = ["legacy@example.com"]
+"#;
+        let parsed: AppPreferences =
+            toml::from_str(legacy_prefs_toml).expect("legacy preferences toml should parse");
+        assert_eq!(parsed.theme_id, "midnight");
+        assert_eq!(parsed.undo_send_secs, 12);
+        assert!(parsed.block_remote_images);
+        assert_eq!(parsed.reader_zoom_percent, 100);
+        assert!(parsed.single_key_shortcuts);
+
+        let legacy_bundle_toml = r#"
+version = 1
+
+[preferences]
+theme_id = "midnight"
+undo_send_secs = 12
+block_remote_images = true
+allowed_remote_senders = ["legacy@example.com"]
+"#;
+        let bundle =
+            parse_settings_bundle(legacy_bundle_toml).expect("legacy settings bundle should parse");
+        assert_eq!(bundle.version, SETTINGS_BACKUP_VERSION);
+        assert_eq!(bundle.preferences.theme_id, "midnight");
+        assert_eq!(bundle.preferences.undo_send_secs, 12);
+        assert!(bundle.preferences.block_remote_images);
+        assert_eq!(bundle.preferences.reader_zoom_percent, 100);
     }
 
     #[test]
