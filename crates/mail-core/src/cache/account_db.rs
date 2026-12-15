@@ -114,12 +114,19 @@ pub(crate) struct FolderPageRequest<'a> {
     pub limit: usize,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum PgpStatusUpdate<'a> {
+    Keep,
+    Replace(Option<&'a crate::pgp::PgpInboundStatus>),
+}
+
 pub(crate) struct MessageBodyMeta<'a> {
     pub unsubscribe_url: Option<&'a str>,
     pub unsubscribe_one_click: bool,
     pub auth_results: Option<&'a str>,
     pub receipt: Option<&'a crate::receipt::ReceiptRequest>,
     pub sender_check: Option<&'a crate::verify::SenderCheck>,
+    pub pgp_status: PgpStatusUpdate<'a>,
 }
 
 type ContactsCacheEntry = (i64, u64, String, Arc<ContactAgg>);
@@ -3845,6 +3852,7 @@ impl AccountDb {
             auth_results,
             receipt,
             sender_check,
+            pgp_status,
         } = *meta;
         // Step 1: commit body into lazy content.db first so mail.db never flags body_loaded=1 before body is durable.
         {
@@ -3880,6 +3888,7 @@ impl AccountDb {
             auth_results,
             receipt,
             sender_check,
+            pgp_status,
         ) {
             Ok(old_paths) => {
                 delete_attachment_files(self.attachments_dir.as_deref(), &old_paths);
@@ -3910,6 +3919,7 @@ impl AccountDb {
             auth_results,
             receipt,
             sender_check,
+            pgp_status,
         ) {
             Ok(old_paths) => {
                 delete_attachment_files(self.attachments_dir.as_deref(), &old_paths);
@@ -6214,7 +6224,17 @@ fn store_body_step2(
     auth_results: Option<&str>,
     receipt: Option<&crate::receipt::ReceiptRequest>,
     sender_check: Option<&crate::verify::SenderCheck>,
+    pgp_status: PgpStatusUpdate<'_>,
 ) -> Result<Vec<String>, SqliteOpError> {
+    let pgp_status_param: Option<String> = match pgp_status {
+        PgpStatusUpdate::Keep => None,
+        PgpStatusUpdate::Replace(Some(status)) => Some(
+            serde_json::to_string(status)
+                .map_err(|e| SqliteOpError::msg(format!("序列化 OpenPGP 状态失败: {e}")))?,
+        ),
+        PgpStatusUpdate::Replace(None) => Some(String::new()),
+    };
+
     let tx = mail_conn
         .transaction()
         .map_err(|e| SqliteOpError::from_sqlite("开启正文缓存事务失败", e))?;
@@ -6237,7 +6257,8 @@ fn store_body_step2(
             list_unsubscribe_post = ?5,
             auth_results = ?6,
             receipt_request = ?7,
-            sender_check = ?8
+            sender_check = ?8,
+            pgp_status = COALESCE(?9, pgp_status)
         WHERE id = ?3
         ",
         params![
@@ -6249,6 +6270,7 @@ fn store_body_step2(
             auth_results.unwrap_or_default(),
             receipt_json,
             sender_check_json,
+            pgp_status_param,
         ],
     )
     .map_err(|e| SqliteOpError::from_sqlite("保存邮件正文索引失败", e))?;
@@ -6800,6 +6822,7 @@ mod tests {
             auth_results: None,
             receipt: None,
             sender_check: None,
+            pgp_status: super::PgpStatusUpdate::Keep,
         };
         let big_text = "A".repeat(160 * 1024);
         db.store_message_body_with_html(m1, &big_text, None, &[], &empty_meta)
