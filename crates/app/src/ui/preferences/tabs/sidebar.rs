@@ -1,18 +1,90 @@
 //! 偏好设置 — 侧边栏页。
 
-use gpui_kit::component::v_flex;
-use gpui_kit::{px, AnyElement, Context, Entity, IntoElement, ParentElement, Styled};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::Button;
+use gpui_kit::component::{h_flex, v_flex, Disableable, Icon, Sizable};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::{
+    div, px, AnyElement, Context, Entity, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, StatefulInteractiveElement, Styled,
+};
+use kitemail_mail_core::config::AppPreferences;
 
 use crate::app::HylkiApp;
 use crate::theme::HylkiPalette;
 use crate::ui::preferences::widgets::{
-    bool_switch, combo_button, is_hit, lookup_label, prefs_switch_row, setting_group, setting_row,
-    CARD_MAX_WIDTH,
+    bool_switch, is_hit, prefs_switch_row, segmented_control, setting_group, setting_row,
+    take_search_scroll_anchor, CARD_MAX_WIDTH,
 };
 use crate::ui::preferences::SettingsWindow;
 
-const DEFAULT_VIEW_OPTIONS: &[(&str, &str)] =
-    &[("统一收件箱", "unified"), ("恢复上次位置", "last")];
+const DEFAULT_VIEW_OPTIONS: &[(&str, Option<IconName>, &str)] = &[
+    ("统一收件箱", None, "unified"),
+    ("恢复上次位置", None, "last"),
+];
+
+#[allow(clippy::too_many_arguments)]
+fn unified_nav_switch_row(
+    app_entity: &Entity<HylkiApp>,
+    row_id: &'static str,
+    switch_id: &'static str,
+    icon: IconName,
+    label: &'static str,
+    value: bool,
+    highlighted: bool,
+    set: impl Fn(&mut AppPreferences, bool) + 'static,
+    p: &HylkiPalette,
+) -> AnyElement {
+    let app = app_entity.clone();
+    let highlight_bg = p.accent.opacity(0.18);
+    let hover_bg = p.surface.opacity(0.65);
+
+    h_flex()
+        .id(row_id)
+        .w_full()
+        .min_h(px(52.0))
+        .px_4()
+        .py_2p5()
+        .gap_3()
+        .items_center()
+        .justify_between()
+        .when(highlighted, |el| {
+            el.anchor_scroll(take_search_scroll_anchor())
+                .bg(highlight_bg)
+        })
+        .when(!highlighted, |el| el.hover(move |s| s.bg(hover_bg)))
+        .child(
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .gap_2p5()
+                .child(
+                    Icon::new(icon)
+                        .small()
+                        .flex_shrink_0()
+                        .text_color(p.text_muted),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text)
+                        .child(label),
+                ),
+        )
+        .child(div().flex_shrink_0().child(bool_switch(
+            switch_id,
+            value,
+            false,
+            move |val, _, cx| {
+                app.update(cx, |app, cx| {
+                    app.mutate_preferences(cx, |p| set(p, val));
+                });
+            },
+        )))
+        .into_any_element()
+}
 
 pub(crate) fn render_sidebar(
     win: &SettingsWindow,
@@ -27,11 +99,18 @@ pub(crate) fn render_sidebar(
     let a4 = app_entity.clone();
     let a5 = app_entity.clone();
     let a6 = app_entity.clone();
-    let u1 = app_entity.clone();
-    let u2 = app_entity.clone();
-    let u3 = app_entity.clone();
-    let u4 = app_entity.clone();
-    let u5 = app_entity.clone();
+    let a_restore = app_entity.clone();
+
+    let defaults = AppPreferences::default();
+    let is_default_unified = prefs.unified_show_inbox == defaults.unified_show_inbox
+        && prefs.unified_show_unread == defaults.unified_show_unread
+        && prefs.unified_show_starred == defaults.unified_show_starred
+        && prefs.unified_show_sent == defaults.unified_show_sent
+        && prefs.unified_show_drafts == defaults.unified_show_drafts
+        && prefs.unified_show_archive == defaults.unified_show_archive
+        && prefs.unified_show_junk == defaults.unified_show_junk
+        && prefs.unified_show_trash == defaults.unified_show_trash
+        && prefs.unified_show_snoozed == defaults.unified_show_snoozed;
 
     v_flex()
         .w_full()
@@ -46,13 +125,8 @@ pub(crate) fn render_sidebar(
                     "pref-default-view",
                     "启动时默认打开视图",
                     Some("选择每次冷启动定位的视图或恢复上一次阅读的文件夹"),
-                    combo_button(
-                        "cb-default-view",
-                        lookup_label(
-                            DEFAULT_VIEW_OPTIONS,
-                            &prefs.default_view.as_str(),
-                            "统一收件箱",
-                        ),
+                    segmented_control(
+                        "seg-default-view",
                         DEFAULT_VIEW_OPTIONS,
                         if prefs.default_view == "last" {
                             "last"
@@ -60,6 +134,7 @@ pub(crate) fn render_sidebar(
                             "unified"
                         },
                         false,
+                        p,
                         move |val: &str, _, cx| {
                             a6.update(cx, |app, cx| {
                                 app.mutate_preferences(cx, |p| p.default_view = val.to_string());
@@ -144,8 +219,8 @@ pub(crate) fn render_sidebar(
                 ),
                 setting_row(
                     "pref-rail-dots",
-                    "窄栏模式下用未读圆点代替数字计数",
-                    None,
+                    "窄图标栏下用未读圆点代替数字计数",
+                    Some("折叠为窄图标栏后以简洁小圆点指示未读状态，避免数字徽标拥挤"),
                     bool_switch(
                         "sw-rail-dots",
                         prefs.rail_unread_dots,
@@ -168,147 +243,139 @@ pub(crate) fn render_sidebar(
             Some("控制侧边栏顶部跨账号统一视图入口的显示与隐藏"),
             CARD_MAX_WIDTH,
             vec![
-                setting_row(
+                unified_nav_switch_row(
+                    &app_entity,
                     "pref-unified-inbox",
-                    "显示「统一收件箱」",
-                    None,
-                    bool_switch(
-                        "sw-u-inbox",
-                        prefs.unified_show_inbox,
-                        false,
-                        move |val, _, cx| {
-                            u1.update(cx, |app, cx| {
-                                app.mutate_preferences(cx, |p| p.unified_show_inbox = val);
-                            });
-                        },
-                    ),
-                    false,
+                    "sw-u-inbox",
+                    IconName::Inbox,
+                    "统一收件箱",
+                    prefs.unified_show_inbox,
                     is_hit(win, "pref-unified-inbox"),
+                    |p, v| p.unified_show_inbox = v,
                     p,
                 ),
-                prefs_switch_row(
+                unified_nav_switch_row(
                     &app_entity,
                     "pref-unified-unread",
-                    "显示「未读」",
-                    None,
+                    "sw-u-unread",
+                    IconName::Mail,
+                    "未读",
                     prefs.unified_show_unread,
-                    false,
                     is_hit(win, "pref-unified-unread"),
                     |p, v| p.unified_show_unread = v,
                     p,
                 ),
-                setting_row(
+                unified_nav_switch_row(
+                    &app_entity,
                     "pref-unified-starred",
-                    "显示「已加星标」",
-                    None,
-                    bool_switch(
-                        "sw-u-starred",
-                        prefs.unified_show_starred,
-                        false,
-                        move |val, _, cx| {
-                            u2.update(cx, |app, cx| {
-                                app.mutate_preferences(cx, |p| p.unified_show_starred = val);
-                            });
-                        },
-                    ),
-                    false,
+                    "sw-u-starred",
+                    IconName::Star,
+                    "已加星标",
+                    prefs.unified_show_starred,
                     is_hit(win, "pref-unified-starred"),
+                    |p, v| p.unified_show_starred = v,
                     p,
                 ),
-                setting_row(
+                unified_nav_switch_row(
+                    &app_entity,
                     "pref-unified-sent",
-                    "显示「已发送」",
-                    None,
-                    bool_switch(
-                        "sw-u-sent",
-                        prefs.unified_show_sent,
-                        false,
-                        move |val, _, cx| {
-                            u3.update(cx, |app, cx| {
-                                app.mutate_preferences(cx, |p| p.unified_show_sent = val);
-                            });
-                        },
-                    ),
-                    false,
+                    "sw-u-sent",
+                    IconName::Send,
+                    "已发送",
+                    prefs.unified_show_sent,
                     is_hit(win, "pref-unified-sent"),
+                    |p, v| p.unified_show_sent = v,
                     p,
                 ),
-                setting_row(
+                unified_nav_switch_row(
+                    &app_entity,
                     "pref-unified-drafts",
-                    "显示「草稿箱」",
-                    None,
-                    bool_switch(
-                        "sw-u-drafts",
-                        prefs.unified_show_drafts,
-                        false,
-                        move |val, _, cx| {
-                            u4.update(cx, |app, cx| {
-                                app.mutate_preferences(cx, |p| p.unified_show_drafts = val);
-                            });
-                        },
-                    ),
-                    false,
+                    "sw-u-drafts",
+                    IconName::Pencil,
+                    "草稿箱",
+                    prefs.unified_show_drafts,
                     is_hit(win, "pref-unified-drafts"),
+                    |p, v| p.unified_show_drafts = v,
                     p,
                 ),
-                setting_row(
+                unified_nav_switch_row(
+                    &app_entity,
                     "pref-unified-archive",
-                    "显示「已归档」",
-                    None,
-                    bool_switch(
-                        "sw-u-archive",
-                        prefs.unified_show_archive,
-                        false,
-                        move |val, _, cx| {
-                            u5.update(cx, |app, cx| {
-                                app.mutate_preferences(cx, |p| p.unified_show_archive = val);
-                            });
-                        },
-                    ),
-                    false,
+                    "sw-u-archive",
+                    IconName::Archive,
+                    "已归档",
+                    prefs.unified_show_archive,
                     is_hit(win, "pref-unified-archive"),
+                    |p, v| p.unified_show_archive = v,
                     p,
                 ),
-                prefs_switch_row(
+                unified_nav_switch_row(
                     &app_entity,
                     "pref-unified-junk",
-                    "显示「垃圾邮件」",
-                    None,
+                    "sw-u-junk",
+                    IconName::Ban,
+                    "垃圾邮件",
                     prefs.unified_show_junk,
-                    false,
                     is_hit(win, "pref-unified-junk"),
                     |p, v| p.unified_show_junk = v,
                     p,
                 ),
-                prefs_switch_row(
+                unified_nav_switch_row(
                     &app_entity,
                     "pref-unified-trash",
-                    "显示「废纸篓」",
-                    None,
+                    "sw-u-trash",
+                    IconName::Trash,
+                    "废纸篓",
                     prefs.unified_show_trash,
-                    false,
                     is_hit(win, "pref-unified-trash"),
                     |p, v| p.unified_show_trash = v,
                     p,
                 ),
-                prefs_switch_row(
+                unified_nav_switch_row(
                     &app_entity,
                     "pref-unified-snoozed",
-                    "显示「稍后处理」",
-                    None,
+                    "sw-u-snoozed",
+                    IconName::AlarmClock,
+                    "稍后处理",
                     prefs.unified_show_snoozed,
-                    false,
                     is_hit(win, "pref-unified-snoozed"),
                     |p, v| p.unified_show_snoozed = v,
                     p,
                 ),
+                h_flex()
+                    .px_4()
+                    .py_2p5()
+                    .justify_end()
+                    .child(
+                        Button::new("btn-unified-restore")
+                            .outline()
+                            .compact()
+                            .disabled(is_default_unified)
+                            .label("恢复默认显示")
+                            .on_click(move |_, _, cx| {
+                                a_restore.update(cx, |app, cx| {
+                                    app.mutate_preferences(cx, |p| {
+                                        let d = AppPreferences::default();
+                                        p.unified_show_inbox = d.unified_show_inbox;
+                                        p.unified_show_unread = d.unified_show_unread;
+                                        p.unified_show_starred = d.unified_show_starred;
+                                        p.unified_show_sent = d.unified_show_sent;
+                                        p.unified_show_drafts = d.unified_show_drafts;
+                                        p.unified_show_archive = d.unified_show_archive;
+                                        p.unified_show_junk = d.unified_show_junk;
+                                        p.unified_show_trash = d.unified_show_trash;
+                                        p.unified_show_snoozed = d.unified_show_snoozed;
+                                    });
+                                });
+                            }),
+                    )
+                    .into_any_element(),
             ],
             p,
         ))
-        // WP-05：分区分组（对齐 Linux sidebar.rs 页 "Sections" 组）。
         .child(setting_group(
-            "分区分组",
-            Some("控制筛选文件夹 / 智能文件夹 / 标签等分区入口的显示（分区的实际渲染随侧边栏分区工作落地）"),
+            "扩展分区",
+            Some("控制筛选文件夹、智能文件夹与标签等分区入口的显示"),
             CARD_MAX_WIDTH,
             vec![
                 prefs_switch_row(
