@@ -3,6 +3,7 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::{h_flex, v_flex, Disableable, Icon, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
@@ -260,6 +261,7 @@ pub(crate) struct SmartFoldersTabState {
     pub(crate) has_attachment: bool,
     pub(crate) advanced_mode: bool,
     pub(crate) editing_id: Option<u32>,
+    pub(crate) confirm_delete_id: Option<u32>,
     pub(crate) feedback: Option<(bool, SharedString)>,
 }
 
@@ -287,6 +289,7 @@ impl SmartFoldersTabState {
             has_attachment: false,
             advanced_mode: false,
             editing_id: None,
+            confirm_delete_id: None,
             feedback: None,
         }
     }
@@ -323,6 +326,7 @@ impl SmartFoldersTabState {
 
     fn reset_editor(&mut self, window: &mut Window, cx: &mut Context<SettingsWindow>) {
         self.editing_id = None;
+        self.confirm_delete_id = None;
         self.icon = "folder-search".to_string();
         self.account_email.clear();
         self.advanced_mode = false;
@@ -384,6 +388,7 @@ pub(crate) fn render_smart_folders(
     };
 
     let editing_id = tab.editing_id;
+    let confirm_delete_id = tab.confirm_delete_id;
     let mut list_rows: Vec<AnyElement> = Vec::new();
     if prefs.smart_folders.is_empty() {
         list_rows.push(empty_row(
@@ -396,6 +401,7 @@ pub(crate) fn render_smart_folders(
             let sf_clone = sf.clone();
             let id = sf.id;
             let row_is_editing = editing_id == Some(id);
+            let confirming_delete = confirm_delete_id == Some(id);
             let preview_icon = smart_folder_icon(&sf.icon);
             let scope = if sf.account_email.is_empty() {
                 "全部账号".to_string()
@@ -403,8 +409,10 @@ pub(crate) fn render_smart_folders(
                 sf.account_email.clone()
             };
             let summary = describe_smart_query(&sf.query);
+            let hover_bg = p.surface.opacity(0.65);
             list_rows.push(
                 h_flex()
+                    .id(("sf-list-row", idx))
                     .w_full()
                     .min_h(px(58.0))
                     .px_4()
@@ -413,6 +421,9 @@ pub(crate) fn render_smart_folders(
                     .items_center()
                     .justify_between()
                     .when(row_is_editing, |el| el.bg(p.accent.opacity(0.08)))
+                    .when(!row_is_editing && !demo_mode, |el| {
+                        el.hover(move |s| s.bg(hover_bg))
+                    })
                     .child(
                         div()
                             .size(px(32.0))
@@ -436,10 +447,12 @@ pub(crate) fn render_smart_folders(
                             .child(
                                 h_flex()
                                     .w_full()
+                                    .min_w_0()
                                     .gap_2()
                                     .items_center()
                                     .child(
                                         div()
+                                            .min_w_0()
                                             .text_sm()
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(p.text)
@@ -448,6 +461,8 @@ pub(crate) fn render_smart_folders(
                                     )
                                     .child(
                                         div()
+                                            .max_w(px(180.0))
+                                            .truncate()
                                             .px_1p5()
                                             .py_0p5()
                                             .rounded(px(4.0))
@@ -482,7 +497,50 @@ pub(crate) fn render_smart_folders(
                                     .child(SharedString::from(summary)),
                             ),
                     )
-                    .child(
+                    .child(if confirming_delete {
+                        h_flex()
+                            .gap_1()
+                            .flex_shrink_0()
+                            .child(
+                                Button::new(("sf-del-cancel", idx))
+                                    .outline()
+                                    .compact()
+                                    .disabled(demo_mode)
+                                    .label("取消")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let tab = this.ensure_smart_folders_state(window, cx);
+                                        tab.confirm_delete_id = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new(("sf-del-confirm", idx))
+                                    .danger()
+                                    .compact()
+                                    .disabled(demo_mode)
+                                    .label("确认删除")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        app_del.update(cx, |app, cx| {
+                                            app.mutate_preferences(cx, |prefs| {
+                                                prefs.smart_folders.retain(|x| x.id != id);
+                                            });
+                                            if app.active_smart_folder_id == Some(id) {
+                                                app.active_smart_folder_id = None;
+                                                app.search_account_id = None;
+                                                app.reset_list_pagination();
+                                                app.reload_current_page(cx);
+                                            }
+                                        });
+                                        if let Some(tab) = this.tabs.smart_folders.as_mut() {
+                                            tab.confirm_delete_id = None;
+                                            if tab.editing_id == Some(id) {
+                                                tab.reset_editor(window, cx);
+                                            }
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                    } else {
                         h_flex()
                             .gap_1()
                             .flex_shrink_0()
@@ -496,6 +554,7 @@ pub(crate) fn render_smart_folders(
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         let tab = this.ensure_smart_folders_state(window, cx);
                                         tab.editing_id = Some(sf_clone.id);
+                                        tab.confirm_delete_id = None;
                                         tab.icon = sf_clone.icon.clone();
                                         tab.account_email = sf_clone.account_email.clone();
                                         tab.feedback = None;
@@ -522,26 +581,12 @@ pub(crate) fn render_smart_folders(
                                     .icon(IconName::Trash)
                                     .tooltip("删除智能文件夹")
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        app_del.update(cx, |app, cx| {
-                                            app.mutate_preferences(cx, |prefs| {
-                                                prefs.smart_folders.retain(|x| x.id != id);
-                                            });
-                                            if app.active_smart_folder_id == Some(id) {
-                                                app.active_smart_folder_id = None;
-                                                app.search_account_id = None;
-                                                app.reset_list_pagination();
-                                                app.reload_current_page(cx);
-                                            }
-                                        });
-                                        if let Some(tab) = this.tabs.smart_folders.as_mut() {
-                                            if tab.editing_id == Some(id) {
-                                                tab.reset_editor(window, cx);
-                                            }
-                                        }
+                                        let tab = this.ensure_smart_folders_state(window, cx);
+                                        tab.confirm_delete_id = Some(id);
                                         cx.notify();
                                     })),
-                            ),
-                    )
+                            )
+                    })
                     .into_any_element(),
             );
         }
@@ -669,21 +714,34 @@ pub(crate) fn render_smart_folders(
                 .items_end()
                 .child(field_block(
                     "显示图标",
-                    combo_button(
-                        "cb-sf-icon",
-                        icon_lbl,
-                        SMART_ICON_OPTIONS,
-                        icon_cur,
-                        demo_mode,
-                        move |val, _, cx| {
-                            win_icon.update(cx, |w, cx| {
-                                if let Some(tab) = w.tabs.smart_folders.as_mut() {
-                                    tab.icon = val.to_string();
-                                }
-                                cx.notify();
-                            });
-                        },
-                    ),
+                    Button::new("cb-sf-icon")
+                        .outline()
+                        .compact()
+                        .disabled(demo_mode)
+                        .icon(smart_folder_icon(icon_cur))
+                        .label(icon_lbl)
+                        .dropdown_caret(true)
+                        .dropdown_menu(move |mut menu, _, _| {
+                            for (label, value) in SMART_ICON_OPTIONS {
+                                let value = *value;
+                                let win_icon = win_icon.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(*label)
+                                        .icon(smart_folder_icon(value))
+                                        .checked(value == icon_cur)
+                                        .on_click(move |_, _, cx| {
+                                            win_icon.update(cx, |w, cx| {
+                                                if let Some(tab) = w.tabs.smart_folders.as_mut() {
+                                                    tab.icon = value.to_string();
+                                                }
+                                                cx.notify();
+                                            });
+                                        }),
+                                );
+                            }
+                            menu
+                        })
+                        .into_any_element(),
                     p,
                 ))
                 .child(field_block(
@@ -833,7 +891,8 @@ pub(crate) fn render_smart_folders(
                     .into_any_element(),
                 p,
             ))
-            .child(
+            .child(field_block(
+                "状态、标签与属性",
                 h_flex()
                     .w_full()
                     .flex_wrap()
@@ -870,8 +929,10 @@ pub(crate) fn render_smart_folders(
                         },
                     ))
                     .child(star_btn)
-                    .child(att_btn),
-            )
+                    .child(att_btn)
+                    .into_any_element(),
+                p,
+            ))
             .child(
                 v_flex()
                     .w_full()
@@ -884,18 +945,20 @@ pub(crate) fn render_smart_folders(
                     .border_color(p.border)
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(if has_preview { p.text } else { p.text_muted })
-                            .truncate()
                             .child(SharedString::from(preview_summary)),
                     )
                     .when(has_preview, |el| {
                         el.child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .text_xs()
                                 .text_color(p.text_muted)
-                                .truncate()
                                 .child(SharedString::from(format!("表达式：{preview_query}"))),
                         )
                     }),
@@ -1093,7 +1156,6 @@ pub(crate) fn render_smart_folders(
                 .when(highlighted, |el| {
                     el.rounded(px(12.0))
                         .bg(p.accent.opacity(0.14))
-                        .p_2()
                         .when_some(scroll_anchor, |el, anchor| el.anchor_scroll(Some(anchor)))
                 })
                 .child(setting_group(
