@@ -15,13 +15,12 @@ use gpui_kit::component::text::TextView;
 use gpui_kit::component::{h_flex, v_flex, Disableable, Icon, Selectable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, Anchor, Context, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled,
+    div, px, Anchor, Context, Entity, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, ParentElement, SharedString, StatefulInteractiveElement, Styled,
 };
 
 use crate::app::{
-    filter_contact_suggestions, ComposeAddressField, ComposeMarkup, HylkiApp, PopupOcclusionSource,
-    RecipientPill,
+    ComposeAddressField, ComposeMarkup, HylkiApp, PopupOcclusionSource, RecipientPill,
 };
 use crate::theme;
 use kitemail_mail_core::imap_client::sanitize_html_for_display;
@@ -173,7 +172,38 @@ fn recipient_row(
                 .items_center()
                 .gap_1()
                 .children(pills)
-                .child(div().flex_1().min_w(px(120.0)).child(Input::new(&input))),
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(120.0))
+                        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                            let mods = &event.keystroke.modifiers;
+                            if mods.control || mods.alt || mods.platform || mods.shift {
+                                return;
+                            }
+                            let handled = match event.keystroke.key.as_str() {
+                                "down" => this.move_compose_autocomplete_selection(field, 1, cx),
+                                "up" => this.move_compose_autocomplete_selection(field, -1, cx),
+                                "tab" => {
+                                    if let Some(contact) =
+                                        this.selected_compose_autocomplete_contact(field, cx)
+                                    {
+                                        this.apply_contact_suggestion(field, &contact, window, cx);
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                                "escape" => this.dismiss_compose_autocomplete(field, cx),
+                                _ => false,
+                            };
+                            if handled {
+                                window.prevent_default();
+                                cx.stop_propagation();
+                            }
+                        }))
+                        .child(Input::new(&input)),
+                ),
         )
 }
 
@@ -368,22 +398,17 @@ fn render_autocomplete_dropdown(
         return None;
     }
     // 已收进胶囊的地址不再出现在建议里（输入框现在只承载「正在输入的这一段」）。
-    let taken: std::collections::HashSet<String> = app
-        .compose_pills(field)
-        .iter()
-        .map(|p| p.address.to_lowercase())
-        .collect();
-    let suggestions: Vec<_> = filter_contact_suggestions(input_value, &app.known_contacts, 8)
-        .into_iter()
-        .filter(|c| !taken.contains(&c.email.to_lowercase()))
-        .take(5)
-        .collect();
+    let suggestions = app.compose_autocomplete_suggestions(field, input_value);
     if suggestions.is_empty() {
         return None;
     }
-    let (border, surface_raised, accent_soft, text_fg, muted_fg) = (
+    let selected_idx = app
+        .compose_autocomplete_selected
+        .filter(|&idx| idx < suggestions.len());
+    let (border, surface_raised, accent, accent_soft, text_fg, muted_fg) = (
         p.border,
         p.surface_raised,
+        p.accent,
         p.accent_soft(),
         p.text,
         p.text_muted,
@@ -392,6 +417,7 @@ fn render_autocomplete_dropdown(
         .into_iter()
         .enumerate()
         .map(|(idx, contact)| {
+            let is_selected = selected_idx == Some(idx);
             let contact_owned = contact.clone();
             let display_name = if contact.name.trim().is_empty() {
                 contact.email.clone()
@@ -408,7 +434,8 @@ fn render_autocomplete_dropdown(
                 .justify_between()
                 .rounded(px(6.0))
                 .cursor_pointer()
-                .hover(move |s| s.bg(accent_soft))
+                .when(is_selected, |row| row.bg(accent_soft))
+                .when(!is_selected, |row| row.hover(move |s| s.bg(accent_soft)))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, window, cx| {
@@ -420,7 +447,7 @@ fn render_autocomplete_dropdown(
                     div()
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(text_fg)
+                        .text_color(if is_selected { accent } else { text_fg })
                         .truncate()
                         .child(SharedString::from(display_name)),
                 )

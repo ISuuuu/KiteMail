@@ -1290,6 +1290,7 @@ pub(crate) struct ComposeWindowSnapshot {
     pub(super) compose_attachments: Vec<String>,
     pub(super) compose_confirm_discard: bool,
     pub(super) compose_autocomplete_field: Option<ComposeAddressField>,
+    pub(super) compose_autocomplete_selected: Option<usize>,
     pub(super) compose_to_pills: Vec<RecipientPill>,
     pub(super) compose_cc_pills: Vec<RecipientPill>,
     pub(super) compose_bcc_pills: Vec<RecipientPill>,
@@ -1645,6 +1646,8 @@ pub(crate) struct HylkiApp {
     pub(crate) compose_confirm_discard: bool,
     /// 当前触发联系人自动补全的地址框。
     pub(crate) compose_autocomplete_field: Option<ComposeAddressField>,
+    /// 自动补全下拉框当前键盘高亮的候选下标（`None` 表示尚未用上下键选中）。
+    pub(crate) compose_autocomplete_selected: Option<usize>,
     /// WP-10-1 收件人胶囊：To / Cc / Bcc 各自已确认的地址列表。
     pub(crate) compose_to_pills: Vec<RecipientPill>,
     pub(super) file_dialog_open: bool,

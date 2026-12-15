@@ -765,6 +765,7 @@ impl HylkiApp {
             compose_attachments: Vec::new(),
             compose_confirm_discard: false,
             compose_autocomplete_field: None,
+            compose_autocomplete_selected: None,
             compose_to_pills: Vec::new(),
             file_dialog_open: false,
             compose_autosaved_at: None,

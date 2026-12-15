@@ -881,6 +881,26 @@ fn contact_autocomplete_filters_limits_dedupes_and_applies() {
 }
 
 #[test]
+fn next_autocomplete_index_cycles_and_handles_empty() {
+    assert_eq!(next_autocomplete_index(None, 0, 1), None);
+    assert_eq!(next_autocomplete_index(Some(0), 0, -1), None);
+
+    // 未选中时按 ↓ 选首项，按 ↑ 选末项
+    assert_eq!(next_autocomplete_index(None, 3, 1), Some(0));
+    assert_eq!(next_autocomplete_index(None, 3, -1), Some(2));
+
+    // 已选中时上下循环移动
+    assert_eq!(next_autocomplete_index(Some(0), 3, 1), Some(1));
+    assert_eq!(next_autocomplete_index(Some(2), 3, 1), Some(0));
+    assert_eq!(next_autocomplete_index(Some(0), 3, -1), Some(2));
+    assert_eq!(next_autocomplete_index(Some(2), 3, -1), Some(1));
+
+    // 越界索引被安全夹紧
+    assert_eq!(next_autocomplete_index(Some(9), 3, 0), Some(2));
+    assert_eq!(next_autocomplete_index(Some(9), 3, -1), Some(1));
+}
+
+#[test]
 fn next_adjacent_index_respects_bounds() {
     assert_eq!(next_adjacent_index(None, 0, 1), None);
     assert_eq!(next_adjacent_index(None, 3, 1), Some(0));

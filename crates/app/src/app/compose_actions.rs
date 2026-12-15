@@ -63,6 +63,7 @@ impl HylkiApp {
             compose_attachments: self.compose_attachments.clone(),
             compose_confirm_discard: self.compose_confirm_discard,
             compose_autocomplete_field: self.compose_autocomplete_field,
+            compose_autocomplete_selected: self.compose_autocomplete_selected,
             compose_to_pills: self.compose_to_pills.clone(),
             compose_cc_pills: self.compose_session.compose_cc_pills.clone(),
             compose_bcc_pills: self.compose_session.compose_bcc_pills.clone(),
@@ -597,13 +598,103 @@ impl HylkiApp {
             remaining.clear();
         }
         if remaining != value {
-            input.update(cx, |state, cx| state.set_value(remaining, window, cx));
+            input.update(cx, |state, cx| {
+                state.set_value(remaining.clone(), window, cx)
+            });
+            changed = true;
+        }
+        if remaining.trim().is_empty() && self.compose_autocomplete_field == Some(field) {
+            self.clear_compose_autocomplete();
             changed = true;
         }
         if changed {
             self.schedule_draft_autosave(cx);
             cx.notify();
         }
+    }
+
+    /// 清除收件人自动补全弹层与键盘高亮状态。
+    pub(crate) fn clear_compose_autocomplete(&mut self) {
+        self.compose_autocomplete_field = None;
+        self.compose_autocomplete_selected = None;
+    }
+
+    /// 获取指定收件人字段当前的联系人自动补全候选（过滤已加入胶囊的地址，最多 5 条）。
+    pub(crate) fn compose_autocomplete_suggestions(
+        &self,
+        field: ComposeAddressField,
+        input_value: &str,
+    ) -> Vec<&KnownContact> {
+        let taken: HashSet<String> = self
+            .compose_pills(field)
+            .iter()
+            .map(|p| p.address.to_lowercase())
+            .collect();
+        filter_contact_suggestions(input_value, &self.known_contacts, 8)
+            .into_iter()
+            .filter(|c| !taken.contains(&c.email.to_lowercase()))
+            .take(5)
+            .collect()
+    }
+
+    /// 键盘 ↑ / ↓ 移动收件人自动补全高亮项；下拉框不可见或无候选时返回 `false`。
+    pub(crate) fn move_compose_autocomplete_selection(
+        &mut self,
+        field: ComposeAddressField,
+        delta: isize,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.compose_autocomplete_field != Some(field) {
+            return false;
+        }
+        let input_value = self.compose_field_input(field).read(cx).value().to_string();
+        let len = self
+            .compose_autocomplete_suggestions(field, &input_value)
+            .len();
+        let Some(next) = next_autocomplete_index(self.compose_autocomplete_selected, len, delta)
+        else {
+            return false;
+        };
+        self.compose_autocomplete_selected = Some(next);
+        cx.notify();
+        true
+    }
+
+    /// 读取当前键盘选中的自动补全联系人（仅在下拉激活且下标有效时返回）。
+    pub(crate) fn selected_compose_autocomplete_contact(
+        &self,
+        field: ComposeAddressField,
+        cx: &Context<Self>,
+    ) -> Option<KnownContact> {
+        if self.compose_autocomplete_field != Some(field) {
+            return None;
+        }
+        let idx = self.compose_autocomplete_selected?;
+        let input_value = self.compose_field_input(field).read(cx).value().to_string();
+        self.compose_autocomplete_suggestions(field, &input_value)
+            .get(idx)
+            .map(|c| (*c).clone())
+    }
+
+    /// 按 Esc 收起当前收件人自动补全弹层；弹层不可见时返回 `false` 交由外层处理。
+    pub(crate) fn dismiss_compose_autocomplete(
+        &mut self,
+        field: ComposeAddressField,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.compose_autocomplete_field != Some(field) {
+            return false;
+        }
+        let input_value = self.compose_field_input(field).read(cx).value().to_string();
+        if self
+            .compose_autocomplete_suggestions(field, &input_value)
+            .is_empty()
+        {
+            return false;
+        }
+        self.clear_compose_autocomplete();
+        cx.notify();
+        true
     }
 
     /// 把输入框里剩下的内容整段提交成胶囊（回车 / 失焦触发）。
@@ -647,7 +738,20 @@ impl HylkiApp {
         match event {
             InputEvent::Change => {
                 self.compose_field_errors.clear_address_field(field);
-                self.compose_autocomplete_field = Some(field);
+                let empty = self
+                    .compose_field_input(field)
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .is_empty();
+                if empty {
+                    if self.compose_autocomplete_field == Some(field) {
+                        self.clear_compose_autocomplete();
+                    }
+                } else {
+                    self.compose_autocomplete_field = Some(field);
+                    self.compose_autocomplete_selected = None;
+                }
                 self.schedule_draft_autosave(cx);
                 let handle = self.compose_window.unwrap_or(self.window_handle);
                 let entity = cx.entity();
@@ -658,9 +762,29 @@ impl HylkiApp {
                 });
                 cx.notify();
             }
-            InputEvent::PressEnter { .. } | InputEvent::Blur => {
+            InputEvent::PressEnter { .. } => {
+                let selected_contact = self.selected_compose_autocomplete_contact(field, cx);
                 if self.compose_autocomplete_field == Some(field) {
-                    self.compose_autocomplete_field = None;
+                    self.clear_compose_autocomplete();
+                }
+                let handle = self.compose_window.unwrap_or(self.window_handle);
+                let entity = cx.entity();
+                cx.defer(move |cx| {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        entity.update(cx, |app, cx| {
+                            if let Some(contact) = selected_contact {
+                                app.apply_contact_suggestion(field, &contact, window, cx);
+                            } else {
+                                app.commit_recipient_typed(field, window, cx);
+                            }
+                        });
+                    });
+                });
+                cx.notify();
+            }
+            InputEvent::Blur => {
+                if self.compose_autocomplete_field == Some(field) {
+                    self.clear_compose_autocomplete();
                 }
                 let handle = self.compose_window.unwrap_or(self.window_handle);
                 let entity = cx.entity();
@@ -721,6 +845,7 @@ impl HylkiApp {
             state.focus(window, cx);
         });
         self.compose_autocomplete_field = Some(field);
+        self.compose_autocomplete_selected = None;
         cx.notify();
     }
 
@@ -1738,7 +1863,7 @@ impl HylkiApp {
         self.compose_quoted_html = None;
         self.compose_attachment_reminder = None;
         self.compose_session.pending_forward_msg_id = None;
-        self.compose_autocomplete_field = None;
+        self.clear_compose_autocomplete();
         self.begin_compose_autosave_tracking();
         self.reset_compose_identity(window, cx);
         let (signature_body, signature_is_html) = self.account_signature(self.compose_account_id);
@@ -1959,7 +2084,7 @@ impl HylkiApp {
         self.compose_format = ComposeFormat::default();
         self.compose_attachment_reminder = None;
         self.compose_session.pending_forward_msg_id = Some(detail.id);
-        self.compose_autocomplete_field = None;
+        self.clear_compose_autocomplete();
         self.begin_compose_autosave_tracking();
         self.reset_compose_identity(window, cx);
         self.apply_matching_recipient_alias(detail, window, cx);
@@ -2081,7 +2206,7 @@ impl HylkiApp {
         self.compose_quoted_html = None;
         self.compose_attachment_reminder = None;
         self.compose_session.pending_forward_msg_id = None;
-        self.compose_autocomplete_field = None;
+        self.clear_compose_autocomplete();
         self.begin_compose_autosave_tracking();
         self.reset_compose_identity(window, cx);
         self.set_recipient_field_text(ComposeAddressField::To, &detail.recipients, window, cx);
@@ -2152,7 +2277,7 @@ impl HylkiApp {
         self.compose_format = ComposeFormat::default();
         self.compose_attachment_reminder = None;
         self.compose_session.pending_forward_msg_id = None;
-        self.compose_autocomplete_field = None;
+        self.clear_compose_autocomplete();
         self.begin_compose_autosave_tracking();
         self.reset_compose_identity(window, cx);
         self.apply_matching_recipient_alias(detail, window, cx);
@@ -2261,7 +2386,7 @@ impl HylkiApp {
         self.compose_quoted_html = None;
         self.compose_attachment_reminder = None;
         self.compose_session.pending_forward_msg_id = None;
-        self.compose_autocomplete_field = None;
+        self.clear_compose_autocomplete();
         self.finish_compose_session(cx);
         self.right_mode = RightPaneMode::Reader;
         cx.notify();
@@ -2277,7 +2402,7 @@ impl HylkiApp {
         self.compose_quoted_html = None;
         self.compose_attachment_reminder = None;
         self.compose_session.pending_forward_msg_id = None;
-        self.compose_autocomplete_field = None;
+        self.clear_compose_autocomplete();
         self.finish_compose_session(cx);
         self.right_mode = RightPaneMode::Reader;
         cx.notify();
@@ -2295,7 +2420,7 @@ impl HylkiApp {
         let current = target.read(cx).value().to_string();
         let next = apply_contact_completion(&current, contact);
         target.update(cx, |s, cx| s.set_value(next, window, cx));
-        self.compose_autocomplete_field = None;
+        self.clear_compose_autocomplete();
         self.commit_recipient_typed(field, window, cx);
     }
 
@@ -2702,7 +2827,7 @@ impl HylkiApp {
         }
 
         self.compose_confirm_discard = false;
-        self.compose_autocomplete_field = None;
+        self.clear_compose_autocomplete();
         self.compose_session.pending_forward_msg_id = None;
         self.compose_quoted_html = None;
         // F-4：发送即清除挂起的自动保存（草稿由发送流程交接删除，不再落库）。
@@ -3718,6 +3843,33 @@ pub(crate) fn apply_contact_completion(current: &str, contact: &KnownContact) ->
     parts.retain(|p| !p.is_empty());
     parts.push(formatted);
     format!("{}, ", parts.join(", "))
+}
+
+/// 计算收件人自动补全下拉列表的上下键目标下标（未选中时 `↓` 选首项、`↑` 选末项，已选中时循环移动）。
+pub(crate) fn next_autocomplete_index(
+    current: Option<usize>,
+    len: usize,
+    delta: isize,
+) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    if delta == 0 {
+        return current.map(|idx| idx.min(len - 1));
+    }
+    match current {
+        None => {
+            if delta > 0 {
+                Some(0)
+            } else {
+                Some(len - 1)
+            }
+        }
+        Some(idx) => {
+            let clamped = idx.min(len - 1) as isize;
+            Some((clamped + delta).rem_euclid(len as isize) as usize)
+        }
+    }
 }
 
 /// 计算方向键切换上一封 / 下一封邮件的目标索引。
