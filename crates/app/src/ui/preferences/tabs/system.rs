@@ -5,11 +5,13 @@ use std::path::PathBuf;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, Disableable, Icon, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    black, div, px, AnyElement, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, SharedString, Styled, Window,
+    black, div, px, AnyElement, ClipboardItem, Context, Entity, FontWeight, InteractiveElement,
+    IntoElement, MouseButton, ParentElement, SharedString, StatefulInteractiveElement, Styled,
+    Window,
 };
 use kitemail_mail_core::cache::{self, MailDirInspection, MailDirSwitchMode};
 use kitemail_mail_core::config::{self, AccountConfig};
@@ -17,8 +19,9 @@ use kitemail_mail_core::config::{self, AccountConfig};
 use crate::app::HylkiApp;
 use crate::theme::HylkiPalette;
 use crate::ui::preferences::widgets::{
-    bool_switch, combo_button, info_row, is_hit, lookup_label, prefs_switch_row, setting_group,
-    setting_row, CARD_MAX_WIDTH,
+    bool_switch, combo_button, feedback_banner_dismissible, info_row, inline_confirm_bar, is_hit,
+    lookup_label, prefs_switch_row, setting_group, setting_row, status_badge,
+    take_search_scroll_anchor, BadgeTone, CARD_MAX_WIDTH,
 };
 use crate::ui::preferences::SettingsWindow;
 
@@ -634,7 +637,7 @@ impl SettingsWindow {
                             .p_6()
                             .child(
                                 v_flex()
-                                    .w(px(520.0))
+                                    .w_full()
                                     .max_w(px(520.0))
                                     .bg(p.surface)
                                     .rounded(px(12.0))
@@ -665,6 +668,8 @@ impl SettingsWindow {
                                     )
                                     .child(
                                         v_flex()
+                                            .w_full()
+                                            .min_w_0()
                                             .rounded(px(8.0))
                                             .bg(p.canvas)
                                             .border_1()
@@ -680,6 +685,9 @@ impl SettingsWindow {
                                             )
                                             .child(
                                                 div()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .truncate()
                                                     .text_xs()
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(p.text)
@@ -759,7 +767,7 @@ impl SettingsWindow {
         };
 
         let mut card = v_flex()
-            .w(px(560.0))
+            .w_full()
             .max_w(px(560.0))
             .bg(p.surface)
             .rounded(px(12.0))
@@ -795,6 +803,8 @@ impl SettingsWindow {
             )
             .child(
                 v_flex()
+                    .w_full()
+                    .min_w_0()
                     .rounded(px(8.0))
                     .bg(p.canvas)
                     .border_1()
@@ -803,10 +813,15 @@ impl SettingsWindow {
                     .gap_2()
                     .child(
                         v_flex()
+                            .w_full()
+                            .min_w_0()
                             .gap_0p5()
                             .child(div().text_xs().text_color(p.text_muted).child("当前目录"))
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_xs()
                                     .text_color(p.text)
                                     .child(current_dir.display().to_string()),
@@ -815,10 +830,15 @@ impl SettingsWindow {
                     .child(div().w_full().h(px(1.0)).bg(p.border))
                     .child(
                         v_flex()
+                            .w_full()
+                            .min_w_0()
                             .gap_0p5()
                             .child(div().text_xs().text_color(p.text_muted).child("目标目录"))
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_xs()
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(p.text)
@@ -911,40 +931,31 @@ impl SettingsWindow {
             card = card.child(acc_list);
         }
 
-        let actions = if has_importable {
-            h_flex()
-                .flex_wrap()
-                .justify_end()
-                .gap_2()
-                .child(
-                    Button::new("mail-switch-cancel")
+        let mut right_actions = h_flex().flex_wrap().items_center().justify_end().gap_2();
+        if has_importable {
+            if inspection.current_has_mail_data {
+                right_actions = right_actions.child(
+                    Button::new("mail-switch-migrate")
                         .outline()
                         .compact()
-                        .label("取消")
+                        .flex_shrink_0()
+                        .disabled(sys.mail_dir_switching)
+                        .label("迁移当前邮件")
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.cancel_mail_dir_switch(cx);
+                            this.confirm_mail_dir_switch(
+                                MailDirSwitchMode::MigrateCurrent,
+                                false,
+                                cx,
+                            );
                         })),
-                )
-                .when(inspection.current_has_mail_data, |el| {
-                    el.child(
-                        Button::new("mail-switch-migrate")
-                            .outline()
-                            .compact()
-                            .disabled(sys.mail_dir_switching)
-                            .label("迁移当前邮件")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.confirm_mail_dir_switch(
-                                    MailDirSwitchMode::MigrateCurrent,
-                                    false,
-                                    cx,
-                                );
-                            })),
-                    )
-                })
+                );
+            }
+            right_actions = right_actions
                 .child(
                     Button::new("mail-switch-reuse-only")
                         .outline()
                         .compact()
+                        .flex_shrink_0()
                         .disabled(sys.mail_dir_switching)
                         .label("仅切换目录")
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -959,6 +970,7 @@ impl SettingsWindow {
                     Button::new("mail-switch-reuse-import")
                         .primary()
                         .compact()
+                        .flex_shrink_0()
                         .disabled(sys.mail_dir_switching)
                         .label(format!("切换并导入 {importable_count} 个账号"))
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -968,71 +980,45 @@ impl SettingsWindow {
                                 cx,
                             );
                         })),
-                )
+                );
         } else if has_existing {
-            h_flex()
-                .flex_wrap()
-                .justify_end()
-                .gap_2()
-                .child(
-                    Button::new("mail-switch-cancel")
+            if inspection.current_has_mail_data {
+                right_actions = right_actions.child(
+                    Button::new("mail-switch-migrate")
                         .outline()
                         .compact()
-                        .label("取消")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.cancel_mail_dir_switch(cx);
-                        })),
-                )
-                .when(inspection.current_has_mail_data, |el| {
-                    el.child(
-                        Button::new("mail-switch-migrate")
-                            .outline()
-                            .compact()
-                            .disabled(sys.mail_dir_switching)
-                            .label("迁移当前邮件到此目录")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.confirm_mail_dir_switch(
-                                    MailDirSwitchMode::MigrateCurrent,
-                                    false,
-                                    cx,
-                                );
-                            })),
-                    )
-                })
-                .child(
-                    Button::new("mail-switch-reuse")
-                        .primary()
-                        .compact()
+                        .flex_shrink_0()
                         .disabled(sys.mail_dir_switching)
-                        .label("直接使用已有邮件数据（复用）")
+                        .label("迁移当前邮件")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.confirm_mail_dir_switch(
-                                MailDirSwitchMode::ReuseExisting,
+                                MailDirSwitchMode::MigrateCurrent,
                                 false,
                                 cx,
                             );
                         })),
-                )
+                );
+            }
+            right_actions = right_actions.child(
+                Button::new("mail-switch-reuse")
+                    .primary()
+                    .compact()
+                    .flex_shrink_0()
+                    .disabled(sys.mail_dir_switching)
+                    .label("复用已有邮件数据")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.confirm_mail_dir_switch(MailDirSwitchMode::ReuseExisting, false, cx);
+                    })),
+            );
         } else if inspection.current_has_mail_data {
-            h_flex()
-                .flex_wrap()
-                .justify_end()
-                .gap_2()
-                .child(
-                    Button::new("mail-switch-cancel")
-                        .outline()
-                        .compact()
-                        .label("取消")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.cancel_mail_dir_switch(cx);
-                        })),
-                )
+            right_actions = right_actions
                 .child(
                     Button::new("mail-switch-reuse")
                         .outline()
                         .compact()
+                        .flex_shrink_0()
                         .disabled(sys.mail_dir_switching)
-                        .label("直接使用该目录（不迁移）")
+                        .label("仅切换（不迁移）")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.confirm_mail_dir_switch(
                                 MailDirSwitchMode::ReuseExisting,
@@ -1045,8 +1031,9 @@ impl SettingsWindow {
                     Button::new("mail-switch-migrate")
                         .primary()
                         .compact()
+                        .flex_shrink_0()
                         .disabled(sys.mail_dir_switching)
-                        .label("确认迁移当前邮件到此目录")
+                        .label("迁移邮件到此目录")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.confirm_mail_dir_switch(
                                 MailDirSwitchMode::MigrateCurrent,
@@ -1054,35 +1041,38 @@ impl SettingsWindow {
                                 cx,
                             );
                         })),
-                )
+                );
         } else {
-            h_flex()
-                .justify_end()
-                .gap_2()
-                .child(
-                    Button::new("mail-switch-cancel")
-                        .outline()
-                        .compact()
-                        .label("取消")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.cancel_mail_dir_switch(cx);
-                        })),
-                )
-                .child(
-                    Button::new("mail-switch-reuse")
-                        .primary()
-                        .compact()
-                        .disabled(sys.mail_dir_switching)
-                        .label("确认切换到该目录")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.confirm_mail_dir_switch(
-                                MailDirSwitchMode::ReuseExisting,
-                                false,
-                                cx,
-                            );
-                        })),
-                )
-        };
+            right_actions = right_actions.child(
+                Button::new("mail-switch-reuse")
+                    .primary()
+                    .compact()
+                    .flex_shrink_0()
+                    .disabled(sys.mail_dir_switching)
+                    .label("确认切换到该目录")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.confirm_mail_dir_switch(MailDirSwitchMode::ReuseExisting, false, cx);
+                    })),
+            );
+        }
+
+        let actions = h_flex()
+            .w_full()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                Button::new("mail-switch-cancel")
+                    .outline()
+                    .compact()
+                    .flex_shrink_0()
+                    .label("取消")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.cancel_mail_dir_switch(cx);
+                    })),
+            )
+            .child(right_actions);
         card = card.child(actions);
 
         Some(
@@ -1113,6 +1103,116 @@ impl SettingsWindow {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn directory_path_row(
+    row_id: &'static str,
+    copy_btn_id: &'static str,
+    label: &'static str,
+    badge: Option<(&'static str, BadgeTone)>,
+    path_display: Option<String>,
+    loading_text: &'static str,
+    actions: Vec<AnyElement>,
+    win_weak: gpui_kit::WeakEntity<SettingsWindow>,
+    highlighted: bool,
+    p: &HylkiPalette,
+) -> AnyElement {
+    let highlight_bg = p.accent.opacity(0.18);
+    let path_for_display = path_display.clone();
+    v_flex()
+        .id(row_id)
+        .w_full()
+        .px_4()
+        .py_3()
+        .gap_2()
+        .when(highlighted, |el| {
+            el.anchor_scroll(take_search_scroll_anchor())
+                .bg(highlight_bg)
+        })
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text)
+                                .child(label),
+                        )
+                        .when_some(badge, |el, (badge_text, tone)| {
+                            el.child(status_badge(badge_text, tone, p))
+                        }),
+                )
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_1p5()
+                        .children(actions),
+                ),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .px_2p5()
+                .py_1p5()
+                .gap_2()
+                .items_center()
+                .justify_between()
+                .rounded(px(6.0))
+                .bg(p.canvas)
+                .border_1()
+                .border_color(p.border)
+                .child(
+                    div()
+                        .id((copy_btn_id, 1u32))
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_family("Consolas")
+                        .text_xs()
+                        .text_color(if path_for_display.is_some() {
+                            p.text
+                        } else {
+                            p.text_muted
+                        })
+                        .when_some(path_for_display.clone(), |el, s| {
+                            el.tooltip(move |window, cx| Tooltip::new(s.clone()).build(window, cx))
+                        })
+                        .child(path_for_display.unwrap_or_else(|| loading_text.to_string())),
+                )
+                .when_some(path_display, |el, copy_text| {
+                    el.child(
+                        Button::new(copy_btn_id)
+                            .ghost()
+                            .compact()
+                            .xsmall()
+                            .icon(IconName::Copy)
+                            .tooltip("复制路径")
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                                let _ = win_weak.update(cx, |win, cx| {
+                                    win.tabs.system_mut().system_feedback = Some((
+                                        true,
+                                        SharedString::from(format!("已复制路径：{copy_text}")),
+                                    ));
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                }),
+        )
+        .into_any_element()
+}
+
 pub(crate) fn render_system(
     win: &mut SettingsWindow,
     app_entity: Entity<HylkiApp>,
@@ -1131,19 +1231,15 @@ pub(crate) fn render_system(
         .unwrap_or_else(config::data_dir);
     let app_dir_str = app_dir_path.display().to_string();
     let mail_dir_path = summary_opt.map(|s| s.mail_data_dir.clone());
+    let mail_dir_str = mail_dir_path.as_ref().map(|d| d.display().to_string());
     let is_custom_mail_dir = summary_opt.is_some_and(|s| s.is_custom_mail_dir);
-    let mail_dir_desc = match summary_opt {
-        Some(summary) => format!(
-            "{} · {}",
-            if summary.is_custom_mail_dir {
-                "自定义目录"
-            } else {
-                "默认位置"
-            },
-            summary.mail_data_dir.display()
-        ),
-        None => "正在读取邮件存储目录...".to_string(),
-    };
+    let mail_dir_badge = summary_opt.map(|s| {
+        if s.is_custom_mail_dir {
+            ("自定义目录", BadgeTone::Accent)
+        } else {
+            ("默认位置", BadgeTone::Muted)
+        }
+    });
     let storage_text = match summary_opt {
         Some(summary) => format!(
             "配置与全局索引 {}（{} 文件）· 邮件与附件 {}（{} 文件）",
@@ -1154,12 +1250,24 @@ pub(crate) fn render_system(
         ),
         None => "正在后台统计磁盘占用...".to_string(),
     };
-    let run_mode_text = if demo_mode {
-        "演示模式（内存模拟）"
+    let (run_mode_badge, run_mode_tone, run_mode_desc) = if demo_mode {
+        (
+            "演示模式",
+            BadgeTone::Warning,
+            "内存模拟运行，不读写本地真实配置与邮件",
+        )
     } else if summary_opt.map_or_else(kitemail_mail_core::update::is_portable, |s| s.is_portable) {
-        "便携版（EXE 同级 data 配置 + 分账号分库存储）"
+        (
+            "便携版",
+            BadgeTone::Accent,
+            "EXE 同级 data 目录保存配置与全局索引 + 分账号分库存储",
+        )
     } else {
-        "安装版（LocalAppData 配置 + 分账号分库存储）"
+        (
+            "安装版",
+            BadgeTone::Muted,
+            "LocalAppData 目录保存配置与全局索引 + 分账号分库存储",
+        )
     };
     let autostart_on = tab.autostart_enabled.unwrap_or(prefs.start_at_login);
     let autostart_saving = tab.autostart_saving;
@@ -1183,76 +1291,27 @@ pub(crate) fn render_system(
     let update_error = app_entity.read(cx).update.error.clone();
     let update_info = app_entity.read(cx).update.info.clone();
     let win_for_autostart = cx.entity().clone();
-    let update_desc = update_error
-        .as_ref()
-        .map(|e| format!("检查失败：{e}"))
-        .or_else(|| update_status.as_ref().map(|s| s.to_string()));
-    let update_desc_ref = update_desc
-        .as_deref()
-        .or(Some("手动检查 GitHub 最新发布版本"));
-
-    let cache_action: AnyElement = if tab.confirm_clear_cache {
-        h_flex()
-            .gap_2()
-            .child(
-                Button::new("confirm-clear-cache")
-                    .primary()
-                    .compact()
-                    .label("确认清除")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.tabs.system_mut().confirm_clear_cache = false;
-                        this.tabs.system_mut().clearing_body_cache = true;
-                        app_clear.update(cx, |app, cx| {
-                            app.clear_body_caches(cx);
-                        });
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Button::new("cancel-clear-cache")
-                    .outline()
-                    .compact()
-                    .label("取消")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.tabs.system_mut().confirm_clear_cache = false;
-                        cx.notify();
-                    })),
-            )
-            .into_any_element()
-    } else {
-        Button::new("btn-clear-cache")
-            .outline()
-            .compact()
-            .disabled(demo_mode || clearing_body_cache)
-            .label(if clearing_body_cache {
-                "正在清理..."
-            } else {
-                "清除正文缓存"
-            })
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.tabs.system_mut().confirm_clear_cache = true;
-                cx.notify();
-            }))
-            .into_any_element()
-    };
+    let win_weak_sys_fb = cx.entity().downgrade();
+    let win_weak_mail_fb = cx.entity().downgrade();
+    let win_weak_copy_app = cx.entity().downgrade();
+    let win_weak_copy_mail = cx.entity().downgrade();
+    let win_weak_cancel_cache = cx.entity().downgrade();
+    let win_weak_confirm_cache = cx.entity().downgrade();
 
     let mut stack = v_flex().w_full().max_w(px(CARD_MAX_WIDTH)).gap_5();
 
-    if let Some((ok, ref msg)) = tab.system_feedback {
-        stack = stack.child(
-            div()
-                .px_3()
-                .py_2()
-                .rounded(px(8.0))
-                .bg(if ok {
-                    p.accent.opacity(0.12)
-                } else {
-                    p.danger.opacity(0.12)
-                })
-                .text_xs()
-                .text_color(if ok { p.accent } else { p.danger })
-                .child(msg.clone()),
-        );
+    if let Some(banner) = feedback_banner_dismissible(
+        "btn-dismiss-system-feedback",
+        tab.system_feedback.as_ref(),
+        p,
+        move |_, cx| {
+            let _ = win_weak_sys_fb.update(cx, |this, cx| {
+                this.tabs.system_mut().system_feedback = None;
+                cx.notify();
+            });
+        },
+    ) {
+        stack = stack.child(banner);
     }
 
     stack
@@ -1264,7 +1323,7 @@ pub(crate) fn render_system(
                 setting_row(
                     "pref-start-at-login",
                     "登录 Windows 时自动启动",
-                    Some("读写 HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run 注册表项"),
+                    Some("在开机登录 Windows 桌面后自动在后台启动 KiteMail"),
                     bool_switch(
                         "sw-start-at-login",
                         autostart_on,
@@ -1275,7 +1334,7 @@ pub(crate) fn render_system(
                             });
                         },
                     ),
-                    false,
+                    autostart_saving,
                     is_hit(win, "pref-start-at-login"),
                     p,
                 ),
@@ -1402,106 +1461,108 @@ pub(crate) fn render_system(
             p,
         ))
         .child({
-            let mut storage_rows = vec![
-                setting_row(
-                    "pref-data-dir",
-                    "程序配置目录",
-                    Some(&app_dir_str),
-                    Button::new("btn-open-app-dir")
+            let mut mail_dir_actions = vec![
+                Button::new("btn-pick-mail-dir")
+                    .outline()
+                    .compact()
+                    .disabled(demo_mode || tab.mail_dir_switching)
+                    .label(if tab.mail_dir_switching {
+                        "切换中..."
+                    } else {
+                        "更改目录"
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.pick_mail_data_dir(cx);
+                    }))
+                    .into_any_element(),
+                Button::new("btn-open-mail-dir")
+                    .outline()
+                    .compact()
+                    .icon(IconName::FolderOpen)
+                    .disabled(mail_dir_path.is_none())
+                    .label("打开目录")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(ref path) = mail_dir_path {
+                            this.open_dir_in_explorer(path, cx);
+                        }
+                    }))
+                    .into_any_element(),
+            ];
+            if is_custom_mail_dir {
+                mail_dir_actions.push(
+                    Button::new("btn-reset-mail-dir")
                         .outline()
                         .compact()
+                        .disabled(demo_mode || tab.mail_dir_switching)
+                        .label("恢复默认")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.request_reset_mail_data_dir(cx);
+                        }))
+                        .into_any_element(),
+                );
+            }
+
+            let mut storage_rows = vec![
+                setting_row(
+                    "pref-run-mode",
+                    "运行模式",
+                    Some(run_mode_desc),
+                    status_badge(run_mode_badge, run_mode_tone, p),
+                    false,
+                    false,
+                    p,
+                ),
+                directory_path_row(
+                    "pref-data-dir",
+                    "btn-copy-app-dir",
+                    "程序配置目录",
+                    None,
+                    Some(app_dir_str),
+                    "正在读取程序配置目录...",
+                    vec![Button::new("btn-open-app-dir")
+                        .outline()
+                        .compact()
+                        .icon(IconName::FolderOpen)
                         .label("打开目录")
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.open_dir_in_explorer(&app_dir_path, cx);
                         }))
-                        .into_any_element(),
-                    false,
+                        .into_any_element()],
+                    win_weak_copy_app,
                     is_hit(win, "pref-data-dir"),
                     p,
                 ),
-                setting_row(
+                directory_path_row(
                     "pref-mail-data-dir",
+                    "btn-copy-mail-dir",
                     "邮件存储目录",
-                    Some(&mail_dir_desc),
-                    h_flex()
-                        .gap_1p5()
-                        .child(
-                            Button::new("btn-pick-mail-dir")
-                                .outline()
-                                .compact()
-                                .disabled(demo_mode || tab.mail_dir_switching)
-                                .label(if tab.mail_dir_switching {
-                                    "切换中..."
-                                } else {
-                                    "更改目录"
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.pick_mail_data_dir(cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("btn-open-mail-dir")
-                                .outline()
-                                .compact()
-                                .disabled(mail_dir_path.is_none())
-                                .label("打开目录")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(ref path) = mail_dir_path {
-                                        this.open_dir_in_explorer(path, cx);
-                                    }
-                                })),
-                        )
-                        .when(is_custom_mail_dir, |el| {
-                            el.child(
-                                Button::new("btn-reset-mail-dir")
-                                    .outline()
-                                    .compact()
-                                    .disabled(demo_mode || tab.mail_dir_switching)
-                                    .label("恢复默认")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.request_reset_mail_data_dir(cx);
-                                    })),
-                            )
-                        })
-                        .into_any_element(),
-                    demo_mode || tab.mail_dir_switching,
+                    mail_dir_badge,
+                    mail_dir_str,
+                    "正在读取邮件存储目录...",
+                    mail_dir_actions,
+                    win_weak_copy_mail,
                     is_hit(win, "pref-mail-data-dir"),
                     p,
                 ),
             ];
-            if let Some((ok, ref msg)) = tab.mail_dir_feedback {
+            if let Some(banner) = feedback_banner_dismissible(
+                "btn-dismiss-mail-dir-feedback",
+                tab.mail_dir_feedback.as_ref(),
+                p,
+                move |_, cx| {
+                    let _ = win_weak_mail_fb.update(cx, |this, cx| {
+                        this.tabs.system_mut().mail_dir_feedback = None;
+                        cx.notify();
+                    });
+                },
+            ) {
                 storage_rows.push(
-                    h_flex()
+                    div()
                         .id("pref-mail-dir-feedback")
                         .w_full()
                         .px_4()
-                        .py_2p5()
-                        .gap_3()
-                        .items_center()
-                        .justify_between()
-                        .bg(if ok {
-                            p.accent.opacity(0.10)
-                        } else {
-                            p.danger.opacity(0.10)
-                        })
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_xs()
-                                .text_color(if ok { p.accent } else { p.danger })
-                                .child(msg.clone()),
-                        )
-                        .child(
-                            Button::new("btn-dismiss-mail-dir-feedback")
-                                .ghost()
-                                .compact()
-                                .label("关闭")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.tabs.system_mut().mail_dir_feedback = None;
-                                    cx.notify();
-                                })),
-                        )
+                        .py_2()
+                        .child(banner)
                         .into_any_element(),
                 );
             }
@@ -1553,30 +1614,91 @@ pub(crate) fn render_system(
                         .into_any_element(),
                 );
             }
-            storage_rows.push(info_row(
-                "pref-storage-stats",
-                "本地缓存与附件占用",
-                storage_text,
-                is_hit(win, "pref-storage-stats"),
-                p,
-            ));
-            if let Some(summary) = summary_opt {
-                for acc_stat in &summary.per_account {
-                    storage_rows.push(info_row(
-                        SharedString::from(format!("pref-acc-storage-{}", acc_stat.account_id)),
-                        format!("  · {}", acc_stat.email),
-                        format!(
-                            "文件夹 {} · {}（{} 个文件）",
-                            acc_stat.dir_name,
-                            config::format_bytes(acc_stat.stats.total_bytes),
-                            acc_stat.stats.file_count
-                        ),
-                        false,
-                        p,
-                    ));
-                }
-            }
-            storage_rows.extend([
+            let stats_block = v_flex()
+                .w_full()
+                .child(info_row(
+                    "pref-storage-stats",
+                    "本地缓存与附件占用",
+                    storage_text,
+                    is_hit(win, "pref-storage-stats"),
+                    p,
+                ))
+                .when_some(
+                    summary_opt.filter(|s| !s.per_account.is_empty()),
+                    |el, summary| {
+                        let mut list_box = v_flex()
+                            .w_full()
+                            .rounded(px(8.0))
+                            .bg(p.canvas)
+                            .border_1()
+                            .border_color(p.border)
+                            .px_3()
+                            .py_1p5()
+                            .gap_1();
+                        for (idx, acc_stat) in summary.per_account.iter().enumerate() {
+                            if idx > 0 {
+                                list_box = list_box
+                                    .child(div().w_full().h(px(1.0)).bg(p.border.opacity(0.55)));
+                            }
+                            list_box = list_box.child(
+                                h_flex()
+                                    .id(SharedString::from(format!(
+                                        "pref-acc-storage-{}",
+                                        acc_stat.account_id
+                                    )))
+                                    .w_full()
+                                    .min_h(px(24.0))
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .child(
+                                        h_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(p.text)
+                                                    .child(acc_stat.email.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_xs()
+                                                    .text_color(p.text_muted)
+                                                    .child(format!("({})", acc_stat.dir_name)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .text_color(p.text_muted)
+                                            .child(format!(
+                                                "{} · {} 个文件",
+                                                config::format_bytes(acc_stat.stats.total_bytes),
+                                                acc_stat.stats.file_count
+                                            )),
+                                    ),
+                            );
+                        }
+                        el.child(div().w_full().px_4().pb_3().child(list_box))
+                    },
+                )
+                .into_any_element();
+            storage_rows.push(stats_block);
+            setting_group("本地目录与存储空间", None, CARD_MAX_WIDTH, storage_rows, p)
+        })
+        .child(setting_group(
+            "缓存与诊断日志",
+            None,
+            CARD_MAX_WIDTH,
+            vec![
                 setting_row(
                     "pref-keep-downloads",
                     "已下载邮件保留时长",
@@ -1601,16 +1723,61 @@ pub(crate) fn render_system(
                     is_hit(win, "pref-keep-downloads"),
                     p,
                 ),
-                info_row("pref-run-mode", "运行模式", run_mode_text, false, p),
-                setting_row(
-                    "pref-clear-body-cache",
-                    "清除本地邮件正文缓存",
-                    Some("移除已缓存的 HTML / 纯文本正文、本地附件缓存及全文索引（FTS5），保留账号配置与邮件列表"),
-                    cache_action,
-                    demo_mode,
-                    is_hit(win, "pref-clear-body-cache"),
-                    p,
-                ),
+                v_flex()
+                    .w_full()
+                    .child(setting_row(
+                        "pref-clear-body-cache",
+                        "清除本地邮件正文缓存",
+                        Some("移除已缓存的 HTML / 纯文本正文、本地附件缓存及全文索引（FTS5），保留账号配置与邮件列表"),
+                        if tab.confirm_clear_cache {
+                            status_badge("等待确认", BadgeTone::Warning, p)
+                        } else {
+                            Button::new("btn-clear-cache")
+                                .outline()
+                                .compact()
+                                .disabled(demo_mode || clearing_body_cache)
+                                .label(if clearing_body_cache {
+                                    "正在清理..."
+                                } else {
+                                    "清除正文缓存"
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.tabs.system_mut().confirm_clear_cache = true;
+                                    cx.notify();
+                                }))
+                                .into_any_element()
+                        },
+                        demo_mode,
+                        is_hit(win, "pref-clear-body-cache"),
+                        p,
+                    ))
+                    .when(tab.confirm_clear_cache, |el| {
+                        el.child(
+                            div().w_full().px_4().pb_3().child(inline_confirm_bar(
+                                "clear-body-cache",
+                                "将移除所有本地已缓存正文、附件缓存及全文索引，不会影响服务器邮件与账号配置。",
+                                "确认清除",
+                                move |_, cx| {
+                                    let _ = win_weak_cancel_cache.update(cx, |this, cx| {
+                                        this.tabs.system_mut().confirm_clear_cache = false;
+                                        cx.notify();
+                                    });
+                                },
+                                move |_, cx| {
+                                    let _ = win_weak_confirm_cache.update(cx, |this, cx| {
+                                        this.tabs.system_mut().confirm_clear_cache = false;
+                                        this.tabs.system_mut().clearing_body_cache = true;
+                                        app_clear.update(cx, |app, cx| {
+                                            app.clear_body_caches(cx);
+                                        });
+                                        cx.notify();
+                                    });
+                                },
+                                p,
+                            )),
+                        )
+                    })
+                    .into_any_element(),
                 setting_row(
                     "pref-export-log",
                     "导出诊断日志",
@@ -1643,28 +1810,11 @@ pub(crate) fn render_system(
                     is_hit(win, "pref-export-log"),
                     p,
                 ),
-            ]);
-            setting_group("本地数据与缓存维护", None, CARD_MAX_WIDTH, storage_rows, p)
-        })
-        .child(setting_group(
-            "软件更新",
-            None,
-            CARD_MAX_WIDTH,
-            vec![prefs_switch_row(
-                &app_entity,
-                "pref-check-updates",
-                "启动时检查更新",
-                Some("启动约 10 秒后读取 GitHub 最新发布；发现新版本时在「关于 KiteMail」中提示并支持安装"),
-                prefs.check_updates,
-                false,
-                is_hit(win, "pref-check-updates"),
-                |p, val| p.check_updates = val,
-                p,
-            )],
+            ],
             p,
         ))
         .child(setting_group(
-            "关于 KiteMail",
+            "关于与更新",
             None,
             CARD_MAX_WIDTH,
             vec![
@@ -1675,87 +1825,6 @@ pub(crate) fn render_system(
                     is_hit(win, "pref-about-version"),
                     p,
                 ),
-                setting_row(
-                    "pref-about-check-updates",
-                    "检查更新",
-                    update_desc_ref,
-                    {
-                        let mut actions = h_flex().gap_2();
-                        if let Some(ref info) = update_info {
-                            let ver = info.version.clone();
-                            actions = actions.child(
-                                Button::new("btn-install-update")
-                                    .primary()
-                                    .compact()
-                                    .disabled(update_downloading)
-                                    .label(if update_downloading {
-                                        "正在下载安装..."
-                                    } else {
-                                        "安装新版本"
-                                    })
-                                    .tooltip(format!("下载并安装 v{ver}"))
-                                    .on_click(cx.listener(move |_this, _, _, cx| {
-                                        app_install_update.update(cx, |app, cx| {
-                                            app.download_and_install_update(cx);
-                                        });
-                                        let app_watch = app_install_update.clone();
-                                        cx.spawn(async move |this, cx| {
-                                            for _ in 0..300 {
-                                                cx.background_executor()
-                                                    .timer(std::time::Duration::from_millis(200))
-                                                    .await;
-                                                let busy = app_watch.read_with(cx, |app, _| {
-                                                    app.update.checking || app.update.downloading
-                                                });
-                                                let _ = this.update(cx, |_, cx| cx.notify());
-                                                if !busy {
-                                                    break;
-                                                }
-                                            }
-                                        })
-                                        .detach();
-                                    })),
-                            );
-                        }
-                        actions
-                            .child(
-                                Button::new("btn-check-updates")
-                                    .outline()
-                                    .compact()
-                                    .disabled(update_checking || update_downloading)
-                                    .label(if update_checking {
-                                        "正在检查..."
-                                    } else {
-                                        "检查更新"
-                                    })
-                                    .on_click(cx.listener(move |_this, _, _, cx| {
-                                        app_check_update.update(cx, |app, cx| {
-                                            app.check_updates(true, cx);
-                                        });
-                                        let app_watch = app_check_update.clone();
-                                        cx.spawn(async move |this, cx| {
-                                            for _ in 0..150 {
-                                                cx.background_executor()
-                                                    .timer(std::time::Duration::from_millis(200))
-                                                    .await;
-                                                let busy = app_watch.read_with(cx, |app, _| {
-                                                    app.update.checking || app.update.downloading
-                                                });
-                                                let _ = this.update(cx, |_, cx| cx.notify());
-                                                if !busy {
-                                                    break;
-                                                }
-                                            }
-                                        })
-                                        .detach();
-                                    })),
-                            )
-                            .into_any_element()
-                    },
-                    false,
-                    is_hit(win, "pref-about-check-updates"),
-                    p,
-                ),
                 info_row(
                     "pref-about-engine",
                     "界面与通信内核",
@@ -1763,6 +1832,169 @@ pub(crate) fn render_system(
                     false,
                     p,
                 ),
+                prefs_switch_row(
+                    &app_entity,
+                    "pref-check-updates",
+                    "启动时检查更新",
+                    Some("启动约 10 秒后读取 GitHub 最新发布；发现新版本时在下方提示并支持一键安装"),
+                    prefs.check_updates,
+                    false,
+                    is_hit(win, "pref-check-updates"),
+                    |p, val| p.check_updates = val,
+                    p,
+                ),
+                {
+                    let highlighted = is_hit(win, "pref-about-check-updates");
+                    let mut actions = h_flex().flex_shrink_0().gap_2();
+                    if let Some(ref info) = update_info {
+                        let ver = info.version.clone();
+                        actions = actions.child(
+                            Button::new("btn-install-update")
+                                .primary()
+                                .compact()
+                                .disabled(update_downloading)
+                                .label(if update_downloading {
+                                    "正在下载安装..."
+                                } else {
+                                    "安装新版本"
+                                })
+                                .tooltip(format!("下载并安装 v{ver}"))
+                                .on_click(cx.listener(move |_this, _, _, cx| {
+                                    app_install_update.update(cx, |app, cx| {
+                                        app.download_and_install_update(cx);
+                                    });
+                                    let app_watch = app_install_update.clone();
+                                    cx.spawn(async move |this, cx| {
+                                        for _ in 0..300 {
+                                            cx.background_executor()
+                                                .timer(std::time::Duration::from_millis(200))
+                                                .await;
+                                            let busy = app_watch.read_with(cx, |app, _| {
+                                                app.update.checking || app.update.downloading
+                                            });
+                                            let _ = this.update(cx, |_, cx| cx.notify());
+                                            if !busy {
+                                                break;
+                                            }
+                                        }
+                                    })
+                                    .detach();
+                                })),
+                        );
+                    }
+                    actions = actions.child(
+                        Button::new("btn-check-updates")
+                            .outline()
+                            .compact()
+                            .disabled(update_checking || update_downloading)
+                            .label(if update_checking {
+                                "正在检查..."
+                            } else {
+                                "检查更新"
+                            })
+                            .on_click(cx.listener(move |_this, _, _, cx| {
+                                app_check_update.update(cx, |app, cx| {
+                                    app.check_updates(true, cx);
+                                });
+                                let app_watch = app_check_update.clone();
+                                cx.spawn(async move |this, cx| {
+                                    for _ in 0..150 {
+                                        cx.background_executor()
+                                            .timer(std::time::Duration::from_millis(200))
+                                            .await;
+                                        let busy = app_watch.read_with(cx, |app, _| {
+                                            app.update.checking || app.update.downloading
+                                        });
+                                        let _ = this.update(cx, |_, cx| cx.notify());
+                                        if !busy {
+                                            break;
+                                        }
+                                    }
+                                })
+                                .detach();
+                            })),
+                    );
+
+                    h_flex()
+                        .id("pref-about-check-updates")
+                        .w_full()
+                        .min_h(px(52.0))
+                        .px_4()
+                        .py_2p5()
+                        .gap_3()
+                        .items_center()
+                        .justify_between()
+                        .when(highlighted, |el| {
+                            el.anchor_scroll(take_search_scroll_anchor())
+                                .bg(p.accent.opacity(0.18))
+                        })
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.text)
+                                                .child("检查更新"),
+                                        )
+                                        .when(update_error.is_some(), |el| {
+                                            el.child(status_badge("检查失败", BadgeTone::Danger, p))
+                                        })
+                                        .when_some(
+                                            update_info.as_ref().filter(|_| update_error.is_none()),
+                                            |el, info| {
+                                                el.child(status_badge(
+                                                    format!("发现 v{}", info.version),
+                                                    BadgeTone::Accent,
+                                                    p,
+                                                ))
+                                            },
+                                        ),
+                                )
+                                .child(if let Some(ref err) = update_error {
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            Icon::new(IconName::CircleX)
+                                                .xsmall()
+                                                .flex_shrink_0()
+                                                .text_color(p.danger),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.danger)
+                                                .child(format!("检查失败：{err}")),
+                                        )
+                                        .into_any_element()
+                                } else {
+                                    let desc_text = update_status
+                                        .as_ref()
+                                        .map(|s| s.to_string())
+                                        .unwrap_or_else(|| {
+                                            "手动检查 GitHub 最新发布版本".to_string()
+                                        });
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text_muted)
+                                        .child(desc_text)
+                                        .into_any_element()
+                                }),
+                        )
+                        .child(actions)
+                        .into_any_element()
+                },
             ],
             p,
         ))
