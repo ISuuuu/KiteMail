@@ -33,9 +33,10 @@ use crate::theme;
 use crate::ui::preferences::PrefTab;
 use crate::ui::reader_shared::{
     self, apply_find_highlights, build_toolbar_menu, render_attachment_chip, render_find_bar,
-    render_quote_section, render_receipt_card, render_remote_images_banner, render_spoof_banner,
-    render_trust_badge, resolve_reader_body, trust_badge_info, CachedReaderBody,
-    LinkPreviewTooltip, ReaderBodyInput, ToolbarMenuOpenHandler, WebViewController,
+    render_pgp_status_banner, render_quote_section, render_receipt_card,
+    render_remote_images_banner, render_spoof_banner, render_trust_badge, resolve_reader_body,
+    trust_badge_info, CachedReaderBody, LinkPreviewTooltip, ReaderBodyInput,
+    ToolbarMenuOpenHandler, WebViewController,
 };
 use crate::ui::toast::{self, ToastAction, ToastActionKind, ToastKind, WindowToastQueue};
 use crate::ui::{
@@ -273,6 +274,16 @@ impl MessageWindow {
                 if let Some(folder_path) = sync_patch.folder_path {
                     if this.detail.folder_path != folder_path {
                         Arc::make_mut(&mut this.detail).folder_path = folder_path;
+                        state_synced = true;
+                    }
+                }
+                if let Some(updated) = sync_patch.updated_detail {
+                    if !Arc::ptr_eq(&this.detail, &updated) {
+                        this.detail = updated;
+                        this.cached_body = None;
+                        this.webview.appearance = None;
+                        this.text_states.clear();
+                        this.detected_language = None;
                         state_synced = true;
                     }
                 }
@@ -1368,6 +1379,28 @@ impl Render for MessageWindow {
                             },
                             |this: &mut MessageWindow, _, cx| {
                                 this.dismiss_translation(cx);
+                            },
+                            cx,
+                        ))
+                    })
+                    .when_some(d.pgp_status.clone(), |el, pgp_status| {
+                        let pgp_account_id = d.account_id;
+                        let pgp_msg_id = d.id;
+                        el.child(render_pgp_status_banner(
+                            ("popout-pgp-retry", pgp_msg_id),
+                            &pgp_status,
+                            &p,
+                            move |this: &mut MessageWindow, _, cx| {
+                                let _ = this.app_entity.update(cx, |app, cx| {
+                                    app.reader_session.pending_body_message_id = None;
+                                    if let Some(ref w) = app.worker {
+                                        w.send(kitemail_mail_core::MailRequest::ReloadMessageBody {
+                                            account_id: pgp_account_id,
+                                            message_id: pgp_msg_id,
+                                        });
+                                        cx.notify();
+                                    }
+                                });
                             },
                             cx,
                         ))

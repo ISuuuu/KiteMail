@@ -658,6 +658,59 @@ pub(crate) fn render_trust_badge(label: &'static str, color: Hsla, bg: Hsla) -> 
         .child(SharedString::from(label))
 }
 
+/// 渲染 OpenPGP 收件解密 / 验签状态横幅（供原生阅读卡片与独立阅读窗共用）。
+pub(crate) fn render_pgp_status_banner<V: 'static>(
+    retry_id: impl Into<ElementId>,
+    status: &kitemail_mail_core::pgp::PgpInboundStatus,
+    p: &HylkiPalette,
+    on_retry: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+    cx: &mut Context<V>,
+) -> gpui_kit::Div {
+    let is_danger =
+        !status.ok || status.signature == kitemail_mail_core::pgp::PgpSignatureState::Invalid;
+    let border = if is_danger {
+        p.danger.opacity(0.45)
+    } else {
+        p.accent.opacity(0.45)
+    };
+    let bg = if is_danger {
+        p.danger.opacity(0.10)
+    } else {
+        p.accent_soft()
+    };
+    let text_color = if is_danger { p.danger } else { p.text };
+
+    h_flex()
+        .px_3()
+        .py_1p5()
+        .gap_2()
+        .items_center()
+        .justify_between()
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(border)
+        .bg(bg)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_xs()
+                .text_color(text_color)
+                .child(SharedString::from(format!("🔐 {}", status.summary))),
+        )
+        .when(!status.ok, |row| {
+            row.child(
+                Button::new(retry_id)
+                    .ghost()
+                    .compact()
+                    .label("重新解密 / 验签")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        on_retry(this, window, cx);
+                    })),
+            )
+        })
+}
+
 /// 渲染发件人仿冒警告横幅。
 pub(crate) fn render_spoof_banner(
     warning: String,

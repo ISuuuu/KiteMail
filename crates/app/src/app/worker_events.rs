@@ -334,6 +334,17 @@ impl HylkiApp {
                         .pending_popout_message_ids
                         .remove(&detail.id);
                     let detail = Arc::new(detail);
+                    if self
+                        .reader_session
+                        .popout_message_windows
+                        .contains_key(&detail.id)
+                    {
+                        self.reader_session
+                            .popout_sync_patches
+                            .entry(detail.id)
+                            .or_default()
+                            .updated_detail = Some(Arc::clone(&detail));
+                    }
                     if popped_out {
                         self.pop_out_message_window(Arc::clone(&detail), cx);
                     }

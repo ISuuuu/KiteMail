@@ -6,10 +6,11 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{h_flex, v_flex, Disableable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, AnyElement, AppContext, Context, Entity, FontWeight, IntoElement, ParentElement,
-    SharedString, Styled, Window,
+    div, px, AnyElement, AppContext, ClipboardItem, Context, Entity, FontWeight, IntoElement,
+    ParentElement, SharedString, Styled, Window,
 };
 use kitemail_mail_core::config::PgpKeyEntry;
+use kitemail_mail_core::pgp::DiscoveredKey;
 
 use crate::app::HylkiApp;
 use crate::theme::HylkiPalette;
@@ -175,7 +176,7 @@ pub(crate) fn render_openpgp(
             setting_row(
                 "pref-openpgp-policy",
                 "发件加密策略",
-                Some("从不=全部明文；自动=收件人缺钥或引擎不可用时回退明文；必须=缺钥即拦截发送并保留草稿。Graph 账号暂不支持 OpenPGP 封装"),
+                Some("从不=全部明文；自动=收件人缺钥或引擎不可用时回退明文；必须=缺钥即拦截发送并保留草稿。Graph 账号通过原始 MIME 发送（单封上限 4 MB）"),
                 Button::new("pgp-policy-cycle")
                     .outline()
                     .compact()
@@ -258,6 +259,172 @@ pub(crate) fn render_openpgp(
                 hl == Some("pref-openpgp-keyserver"),
                 p,
             ),
+            setting_row(
+                "pref-openpgp-keyring",
+                "密钥环同步与公钥导入",
+                Some("从本机 GnuPG 密钥环同步已生成/已导入的密钥，或导入联系人的 .asc / .gpg 公钥文件"),
+                h_flex()
+                    .gap_1p5()
+                    .child(
+                        Button::new("pgp-sync-keyring-btn")
+                            .outline()
+                            .compact()
+                            .disabled(demo_mode || tab.busy)
+                            .label("从本机密钥环同步")
+                            .on_click({
+                                let app_sync = app_entity.clone();
+                                cx.listener(move |this, _, window, cx| {
+                                    let tab = this.ensure_openpgp_state(window, cx);
+                                    if tab.busy {
+                                        return;
+                                    }
+                                    tab.busy = true;
+                                    tab.feedback = None;
+                                    cx.notify();
+                                    let app_for_save = app_sync.clone();
+                                    cx.spawn(async move |this, cx| {
+                                        let res = cx
+                                            .background_executor()
+                                            .spawn(async move {
+                                                let engine =
+                                                    kitemail_mail_core::pgp::detect_engine()?;
+                                                let keys =
+                                                    kitemail_mail_core::pgp::list_keys(&engine)?;
+                                                let summary = format!(
+                                                    "{} · 密钥 {} 把（含私钥 {} 把）",
+                                                    engine.describe(),
+                                                    keys.len(),
+                                                    keys.iter().filter(|k| k.has_secret).count()
+                                                );
+                                                Ok::<_, String>((summary, keys))
+                                            })
+                                            .await;
+                                        let _ = this.update(cx, |this, cx| {
+                                            match res {
+                                                Ok((summary, keys)) => {
+                                                    let mut counts = (0usize, 0usize);
+                                                    let save_err = app_for_save
+                                                        .update(cx, |app, cx| {
+                                                            app.try_mutate_preferences(
+                                                                cx,
+                                                                |prefs| {
+                                                                    counts =
+                                                                        merge_discovered_keys_into_prefs(
+                                                                            &mut prefs.pgp_keys,
+                                                                            &keys,
+                                                                        );
+                                                                },
+                                                            )
+                                                            .err()
+                                                        });
+                                                    let Some(tab) = this.tabs.openpgp.as_mut()
+                                                    else {
+                                                        return;
+                                                    };
+                                                    tab.busy = false;
+                                                    tab.engine_status =
+                                                        Some((true, SharedString::from(summary)));
+                                                    if let Some(err) = save_err {
+                                                        tab.feedback = Some((
+                                                            false,
+                                                            SharedString::from(format!(
+                                                                "保存同步结果失败：{err}"
+                                                            )),
+                                                        ));
+                                                    } else {
+                                                        tab.feedback = Some((
+                                                            true,
+                                                            SharedString::from(format!(
+                                                                "已同步本机密钥环：新增 {} 条，更新 {} 条",
+                                                                counts.0, counts.1
+                                                            )),
+                                                        ));
+                                                    }
+                                                }
+                                                Err(e) => {
+                                                    if let Some(tab) = this.tabs.openpgp.as_mut() {
+                                                        tab.busy = false;
+                                                        tab.feedback =
+                                                            Some((false, SharedString::from(e)));
+                                                    }
+                                                }
+                                            }
+                                            cx.notify();
+                                        });
+                                    })
+                                    .detach();
+                                })
+                            }),
+                    )
+                    .child(
+                        Button::new("pgp-import-pubkey-btn")
+                            .outline()
+                            .compact()
+                            .disabled(demo_mode || tab.busy)
+                            .label("导入公钥文件")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let tab = this.ensure_openpgp_state(window, cx);
+                                if tab.busy {
+                                    return;
+                                }
+                                tab.busy = true;
+                                tab.feedback = None;
+                                cx.notify();
+                                cx.spawn(async move |this, cx| {
+                                    let res = cx
+                                        .background_executor()
+                                        .spawn(async move {
+                                            let Some(path) = rfd::FileDialog::new()
+                                                .add_filter(
+                                                    "OpenPGP 公钥",
+                                                    &["asc", "gpg", "pgp", "pub"],
+                                                )
+                                                .pick_file()
+                                            else {
+                                                return Ok(None);
+                                            };
+                                            let meta = std::fs::metadata(&path)
+                                                .map_err(|e| format!("读取公钥文件失败：{e}"))?;
+                                            if meta.len() > 2 * 1024 * 1024 {
+                                                return Err("公钥文件超过 2 MB 上限".to_string());
+                                            }
+                                            let bytes = std::fs::read(&path)
+                                                .map_err(|e| format!("读取公钥文件失败：{e}"))?;
+                                            let engine = kitemail_mail_core::pgp::detect_engine()?;
+                                            let msg =
+                                                kitemail_mail_core::pgp::import_public_key_bytes(
+                                                    &engine, &bytes,
+                                                )?;
+                                            Ok::<_, String>(Some(msg))
+                                        })
+                                        .await;
+                                    let _ = this.update(cx, |this, cx| {
+                                        let Some(tab) = this.tabs.openpgp.as_mut() else {
+                                            return;
+                                        };
+                                        tab.busy = false;
+                                        match res {
+                                            Ok(Some(msg)) => {
+                                                tab.feedback =
+                                                    Some((true, SharedString::from(msg)));
+                                            }
+                                            Ok(None) => {}
+                                            Err(e) => {
+                                                tab.feedback =
+                                                    Some((false, SharedString::from(e)));
+                                            }
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                                .detach();
+                            })),
+                    )
+                    .into_any_element(),
+                demo_mode,
+                hl == Some("pref-openpgp-keyring"),
+                p,
+            ),
         ],
         p,
     );
@@ -325,6 +492,65 @@ pub(crate) fn render_openpgp(
                         h_flex()
                             .gap_1p5()
                             .flex_shrink_0()
+                            .when(has_valid_fp, |row| {
+                                let fp_export = norm_fp.clone();
+                                row.child(
+                                    Button::new(("pgp-copy-pub", idx))
+                                        .outline()
+                                        .compact()
+                                        .disabled(demo_mode || tab.busy)
+                                        .label("复制公钥")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            let tab = this.ensure_openpgp_state(window, cx);
+                                            if tab.busy {
+                                                return;
+                                            }
+                                            tab.busy = true;
+                                            tab.feedback = None;
+                                            cx.notify();
+                                            let fp_bg = fp_export.clone();
+                                            cx.spawn(async move |this, cx| {
+                                                let res = cx
+                                                    .background_executor()
+                                                    .spawn(async move {
+                                                        let engine =
+                                                            kitemail_mail_core::pgp::detect_engine(
+                                                            )?;
+                                                        kitemail_mail_core::pgp::export_public_key_armor(&engine, &fp_bg)
+                                                    })
+                                                    .await;
+                                                let _ = this.update(cx, |this, cx| {
+                                                    let Some(tab) = this.tabs.openpgp.as_mut()
+                                                    else {
+                                                        return;
+                                                    };
+                                                    tab.busy = false;
+                                                    match res {
+                                                        Ok(armor) => {
+                                                            cx.write_to_clipboard(
+                                                                ClipboardItem::new_string(armor),
+                                                            );
+                                                            tab.feedback = Some((
+                                                                true,
+                                                                SharedString::from(
+                                                                    "已复制公钥到剪贴板，可直接发给联系人导入",
+                                                                ),
+                                                            ));
+                                                        }
+                                                        Err(e) => {
+                                                            tab.feedback = Some((
+                                                                false,
+                                                                SharedString::from(e),
+                                                            ));
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            })
+                                            .detach();
+                                        })),
+                                )
+                            })
                             .child(
                                 Button::new(("pgp-sign", idx))
                                     .outline()
@@ -631,7 +857,112 @@ pub(crate) fn render_openpgp(
                                 })
                                 .detach();
                             })),
-                    ),
+                    )
+                    .child({
+                        let app_gen = app_entity.clone();
+                        Button::new("pgp-gen-btn")
+                            .outline()
+                            .compact()
+                            .disabled(demo_mode || tab.busy)
+                            .label("一键生成密钥")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let tab = this.ensure_openpgp_state(window, cx);
+                                if tab.busy {
+                                    return;
+                                }
+                                let email = tab.email_input.read(cx).value().trim().to_string();
+                                let name = tab.name_input.read(cx).value().trim().to_string();
+                                if let Err(msg) =
+                                    kitemail_mail_core::pgp::validate_key_uid(&name, &email)
+                                {
+                                    tab.feedback = Some((false, SharedString::from(msg)));
+                                    cx.notify();
+                                    return;
+                                }
+                                tab.busy = true;
+                                tab.feedback = None;
+                                cx.notify();
+                                let app_for_save = app_gen.clone();
+                                cx.spawn(async move |this, cx| {
+                                    let name_bg = name.clone();
+                                    let email_bg = email.clone();
+                                    let res = cx
+                                        .background_executor()
+                                        .spawn(async move {
+                                            let engine = kitemail_mail_core::pgp::detect_engine()?;
+                                            let key = kitemail_mail_core::pgp::generate_key(
+                                                &engine, &name_bg, &email_bg,
+                                            )?;
+                                            Ok::<_, String>((engine.describe(), key))
+                                        })
+                                        .await;
+                                    let _ = this.update(cx, |this, cx| {
+                                        match res {
+                                            Ok((engine_desc, key)) => {
+                                                let fp = key.fingerprint.clone();
+                                                let save_err = app_for_save.update(cx, |app, cx| {
+                                                    app.try_mutate_preferences(cx, |prefs| {
+                                                        upsert_generated_key_into_prefs(
+                                                            &mut prefs.pgp_keys,
+                                                            &name,
+                                                            &email,
+                                                            &fp,
+                                                        );
+                                                    })
+                                                    .err()
+                                                });
+                                                let handle = this.window_handle;
+                                                let Some(tab) = this.tabs.openpgp.as_mut() else {
+                                                    return;
+                                                };
+                                                tab.busy = false;
+                                                tab.engine_status =
+                                                    Some((true, SharedString::from(engine_desc)));
+                                                if let Some(err) = save_err {
+                                                    tab.feedback = Some((
+                                                        false,
+                                                        SharedString::from(format!(
+                                                            "密钥已生成（{fp}），但保存配置失败：{err}"
+                                                        )),
+                                                    ));
+                                                    cx.notify();
+                                                    return;
+                                                }
+                                                let name_in = tab.name_input.clone();
+                                                let email_in = tab.email_input.clone();
+                                                let fp_in = tab.fp_input.clone();
+                                                tab.feedback = Some((
+                                                    true,
+                                                    SharedString::from(format!(
+                                                        "已生成并绑定密钥：{fp}（含私钥，无口令）"
+                                                    )),
+                                                ));
+                                                let _ = handle.update(cx, |_, window, cx| {
+                                                    name_in.update(cx, |s, cx| {
+                                                        s.set_value("", window, cx)
+                                                    });
+                                                    email_in.update(cx, |s, cx| {
+                                                        s.set_value("", window, cx)
+                                                    });
+                                                    fp_in.update(cx, |s, cx| {
+                                                        s.set_value("", window, cx)
+                                                    });
+                                                });
+                                            }
+                                            Err(e) => {
+                                                if let Some(tab) = this.tabs.openpgp.as_mut() {
+                                                    tab.busy = false;
+                                                    tab.feedback =
+                                                        Some((false, SharedString::from(e)));
+                                                }
+                                            }
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                                .detach();
+                            }))
+                    }),
             )
             .into_any_element(),
     );
@@ -672,9 +1003,99 @@ fn validate_full_fingerprint_input(raw: &str) -> Option<String> {
     }
 }
 
+/// 将本机 `gpg` 密钥环发现的可用密钥按 `(小写邮箱, 40位指纹)` 合并入本地设置列表，
+/// 刷新 `has_secret` 且保留用户已设置的 `sign_by_default` / `encrypt_by_default`。
+fn merge_discovered_keys_into_prefs(
+    prefs_keys: &mut Vec<PgpKeyEntry>,
+    discovered: &[DiscoveredKey],
+) -> (usize, usize) {
+    let mut added = 0usize;
+    let mut updated = 0usize;
+    let mut next_id = prefs_keys.iter().map(|k| k.id).max().unwrap_or(0) + 1;
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+
+    for key in discovered {
+        if !key.is_usable() {
+            continue;
+        }
+        let fp = kitemail_mail_core::pgp::normalize_fingerprint(&key.fingerprint);
+        if !kitemail_mail_core::pgp::is_full_fingerprint(&fp) {
+            continue;
+        }
+        for raw_email in &key.emails {
+            let email_trimmed = raw_email.trim();
+            if !kitemail_mail_core::pgp::is_valid_recipient_email(email_trimmed) {
+                continue;
+            }
+            let email_norm = email_trimmed.to_ascii_lowercase();
+            if let Some(existing) = prefs_keys.iter_mut().find(|item| {
+                item.email.trim().to_ascii_lowercase() == email_norm
+                    && kitemail_mail_core::pgp::normalize_fingerprint(&item.fingerprint) == fp
+            }) {
+                if existing.has_secret != key.has_secret {
+                    existing.has_secret = key.has_secret;
+                    updated += 1;
+                }
+            } else {
+                prefs_keys.push(PgpKeyEntry {
+                    id: next_id,
+                    name: String::new(),
+                    email: email_trimmed.to_string(),
+                    fingerprint: fp.clone(),
+                    has_secret: key.has_secret,
+                    trusted: false,
+                    sign_by_default: false,
+                    encrypt_by_default: false,
+                    created_at: today.clone(),
+                });
+                next_id += 1;
+                added += 1;
+            }
+        }
+    }
+    (added, updated)
+}
+
+fn upsert_generated_key_into_prefs(
+    prefs_keys: &mut Vec<PgpKeyEntry>,
+    name: &str,
+    email: &str,
+    fingerprint: &str,
+) {
+    let email_norm = email.trim().to_ascii_lowercase();
+    let fp_norm = kitemail_mail_core::pgp::normalize_fingerprint(fingerprint);
+    if let Some(existing) = prefs_keys.iter_mut().find(|item| {
+        item.email.trim().to_ascii_lowercase() == email_norm
+            && kitemail_mail_core::pgp::normalize_fingerprint(&item.fingerprint) == fp_norm
+    }) {
+        existing.has_secret = true;
+        if existing.name.trim().is_empty() && !name.trim().is_empty() {
+            existing.name = name.trim().to_string();
+        }
+        return;
+    }
+    let next_id = prefs_keys.iter().map(|k| k.id).max().unwrap_or(0) + 1;
+    prefs_keys.push(PgpKeyEntry {
+        id: next_id,
+        name: name.trim().to_string(),
+        email: email.trim().to_string(),
+        fingerprint: fp_norm,
+        has_secret: true,
+        trusted: false,
+        sign_by_default: false,
+        encrypt_by_default: false,
+        created_at: chrono::Utc::now().format("%Y-%m-%d").to_string(),
+    });
+}
+
 #[cfg(test)]
 mod tests {
-    use super::validate_full_fingerprint_input;
+    use super::{
+        merge_discovered_keys_into_prefs, upsert_generated_key_into_prefs,
+        validate_full_fingerprint_input,
+    };
+    use kitemail_mail_core::config::PgpKeyEntry;
+    use kitemail_mail_core::pgp::DiscoveredKey;
 
     #[test]
     fn fingerprint_input_validation_requires_40_hex_digits() {
@@ -688,5 +1109,59 @@ mod tests {
         assert!(
             validate_full_fingerprint_input("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz").is_none()
         );
+    }
+
+    #[test]
+    fn merge_discovered_keys_deduplicates_and_preserves_user_flags() {
+        let mut prefs_keys = vec![PgpKeyEntry {
+            id: 1,
+            name: "Alice".to_string(),
+            email: "alice@example.com".to_string(),
+            fingerprint: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string(),
+            has_secret: false,
+            trusted: false,
+            sign_by_default: true,
+            encrypt_by_default: true,
+            created_at: "2026-01-01".to_string(),
+        }];
+        let discovered = vec![
+            DiscoveredKey {
+                fingerprint: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string(),
+                subkey_fingerprints: Vec::new(),
+                emails: vec!["Alice@Example.com".to_string()],
+                has_secret: true,
+                validity: "u".to_string(),
+                can_encrypt: true,
+                can_sign: true,
+            },
+            DiscoveredKey {
+                fingerprint: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".to_string(),
+                subkey_fingerprints: Vec::new(),
+                emails: vec!["bob@example.com".to_string()],
+                has_secret: false,
+                validity: String::new(),
+                can_encrypt: true,
+                can_sign: true,
+            },
+        ];
+
+        let (added, updated) = merge_discovered_keys_into_prefs(&mut prefs_keys, &discovered);
+        assert_eq!((added, updated), (1, 1));
+        assert_eq!(prefs_keys.len(), 2);
+        assert!(prefs_keys[0].has_secret);
+        assert!(prefs_keys[0].sign_by_default);
+        assert!(prefs_keys[0].encrypt_by_default);
+        assert_eq!(prefs_keys[1].id, 2);
+        assert_eq!(prefs_keys[1].email, "bob@example.com");
+
+        upsert_generated_key_into_prefs(
+            &mut prefs_keys,
+            "Bob",
+            "bob@example.com",
+            "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+        );
+        assert_eq!(prefs_keys.len(), 2);
+        assert!(prefs_keys[1].has_secret);
+        assert_eq!(prefs_keys[1].name, "Bob");
     }
 }

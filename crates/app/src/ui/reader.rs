@@ -31,9 +31,9 @@ use crate::theme;
 use crate::ui::attachment_drawer::{self, AttachmentDrawerDrag, DrawerAttachment};
 use crate::ui::preferences::PrefTab;
 use crate::ui::reader_shared::{
-    self, action_button, render_attachment_chip, render_find_bar, render_quote_section,
-    render_receipt_card, render_remote_images_banner, render_spoof_banner, render_trust_badge,
-    resolve_reader_body, trust_badge_info, LinkPreviewTooltip, ReaderBodyInput,
+    self, action_button, render_attachment_chip, render_find_bar, render_pgp_status_banner,
+    render_quote_section, render_receipt_card, render_remote_images_banner, render_spoof_banner,
+    render_trust_badge, resolve_reader_body, trust_badge_info, LinkPreviewTooltip, ReaderBodyInput,
     ToolbarMenuOpenHandler,
 };
 pub(crate) use crate::ui::reader_shared::{
@@ -456,6 +456,17 @@ fn render_message_card(
         .selected_message
         .as_ref()
         .is_some_and(|d| app.is_message_encrypted(d, msg_id));
+    let card_pgp_status = app.selected_message.as_ref().and_then(|d| {
+        d.thread_messages
+            .iter()
+            .find(|tm| tm.id == msg_id)
+            .and_then(|tm| tm.pgp_status.clone())
+            .or_else(|| {
+                (is_current || d.id == msg_id)
+                    .then(|| d.pgp_status.clone())
+                    .flatten()
+            })
+    });
 
     let body_view_is_native = body_view == BodyView::Native;
     let body_input = ReaderBodyInput {
@@ -679,6 +690,31 @@ fn render_message_card(
                 )
             },
             |card, section| card.child(section),
+        )
+        .when_some(
+            if show_raw_source {
+                None
+            } else {
+                card_pgp_status
+            },
+            |card, pgp_status| {
+                card.child(render_pgp_status_banner(
+                    ("pgp-retry-card", msg_id),
+                    &pgp_status,
+                    p,
+                    move |this: &mut HylkiApp, _, cx| {
+                        this.reader_session.pending_body_message_id = None;
+                        if let Some(ref w) = this.worker {
+                            w.send(MailRequest::ReloadMessageBody {
+                                account_id,
+                                message_id: msg_id,
+                            });
+                            cx.notify();
+                        }
+                    },
+                    cx,
+                ))
+            },
         )
         .when_some(spoof_banner, |card, warning| {
             card.child(render_spoof_banner(warning, p, true))

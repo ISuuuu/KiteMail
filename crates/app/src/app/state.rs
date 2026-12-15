@@ -491,13 +491,14 @@ pub(crate) struct PendingPageRequest {
     pub(crate) offset: usize,
 }
 
-/// 独立读信窗口状态同步快照（主窗口变更星标 / 已读 / 移动 / 删除时同步）。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// 独立读信窗口状态同步快照（主窗口变更星标 / 已读 / 移动 / 删除 / 正文重载时同步）。
+#[derive(Clone, Debug, Default)]
 pub(crate) struct PopoutSyncPatch {
     pub(crate) flagged: Option<bool>,
     pub(crate) unread: Option<bool>,
     pub(crate) folder_path: Option<String>,
     pub(crate) deleted: bool,
+    pub(crate) updated_detail: Option<Arc<MessageDetail>>,
 }
 
 pub(super) enum PrefsSaveCmd {

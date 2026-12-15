@@ -754,21 +754,17 @@ async fn deliver_outbox_item(
 
     let (outcome, sent_raw_rfc822, imap_password_for_sent) = match account.auth_backend {
         AuthBackend::MicrosoftGraphOAuth2 => {
-            // Graph 通道走 JSON 投递而非原始 MIME，暂不支持 OpenPGP 封装：
-            // 有加密/签名计划时明确报错，绝不把明文误发出去。
-            match pgp_preparation.as_ref() {
-                Err(e) => (SendOutcome::Failed(e.clone()), None, None),
-                Ok(prep) if prep.plan.is_some() => (
-                    SendOutcome::Failed(
-                        "Graph 发信通道暂不支持 OpenPGP 加密/签名，请改用 SMTP 账号或调整 OpenPGP 发件策略".to_string(),
-                    ),
-                    None,
-                    None,
-                ),
-                _ if !item.from_addr.trim().is_empty()
-                    && crate::pgp::extract_email_address(&item.from_addr)
-                        .is_none_or(|addr| !addr.eq_ignore_ascii_case(account.email.trim())) =>
+            // Graph 通道在触发 OpenPGP 加密/签名计划时组装标准 RFC 822 → pgp::seal_message →
+            // `sendMail` MIME 接口发送（受 Graph 4 MB 单封直发上限约束）；明文则走原 JSON 接口。
+            match pgp_preparation {
+                Err(e) => (SendOutcome::Failed(e), None, None),
+                Ok(prep)
+                    if !item.from_addr.trim().is_empty()
+                        && crate::pgp::extract_email_address(&item.from_addr).is_none_or(
+                            |addr| !addr.eq_ignore_ascii_case(account.email.trim()),
+                        ) =>
                 {
+                    let _ = prep;
                     (
                         SendOutcome::Failed(
                             "Microsoft Graph 账号暂不支持切换发信别名（将由主账号发信）"
@@ -778,34 +774,97 @@ async fn deliver_outbox_item(
                         None,
                     )
                 }
-                _ => match ensure_graph_token(tokens, &account).await {
-                    Ok(token) => {
+                Ok(prep) => match prep.plan {
+                    Some(plan) => {
+                        let account_cl = account.clone();
                         let to_addr = item.to_addr.clone();
                         let cc_addrs = item.cc_addr.clone();
                         let bcc_addrs = item.bcc_addr.clone();
-                        let reply_to = item.reply_to.clone();
                         let subject = item.subject.clone();
                         let body = item.body_text.clone();
+                        let in_reply_to = item.in_reply_to.clone();
+                        let from_addr = item.from_addr.clone();
+                        let reply_to = item.reply_to.clone();
                         let body_html = item.body_html.clone();
                         let atts = item.attachment_paths.clone();
-                        let out = tokio::task::spawn_blocking(move || {
-                            graph_client::send_message(
-                                &token,
+                        let sealed_res = tokio::task::spawn_blocking(move || {
+                            let raw_rfc822 = smtp_client::build_rfc822_message(
+                                &account_cl,
                                 &to_addr,
                                 &cc_addrs,
                                 &bcc_addrs,
-                                (!reply_to.trim().is_empty()).then_some(reply_to.as_str()),
                                 &subject,
                                 &body,
+                                &in_reply_to,
+                                &from_addr,
+                                &reply_to,
                                 body_html.as_deref(),
                                 &atts,
-                            )
+                                true,
+                            )?;
+                            crate::pgp::seal_message(raw_rfc822, &plan)
+                                .map_err(|e| format!("OpenPGP 处理失败: {e}"))
                         })
                         .await
-                        .unwrap_or_else(|e| SendOutcome::Uncertain(format!("Graph 发信任务异常: {e}")));
-                        (out, None, None)
+                        .unwrap_or_else(|e| Err(format!("OpenPGP 任务异常: {e}")));
+                        match sealed_res {
+                            Err(e) => (SendOutcome::Failed(e), None, None),
+                            Ok(sealed) => {
+                                if let Err(msg) =
+                                    graph_client::check_graph_raw_mime_size(sealed.len())
+                                {
+                                    (SendOutcome::Failed(msg), None, None)
+                                } else {
+                                    match ensure_graph_token(tokens, &account).await {
+                                        Ok(token) => {
+                                            let out = tokio::task::spawn_blocking(move || {
+                                                graph_client::send_mime_message(&token, &sealed)
+                                            })
+                                            .await
+                                            .unwrap_or_else(|e| {
+                                                SendOutcome::Uncertain(format!(
+                                                    "Graph 发信任务异常: {e}"
+                                                ))
+                                            });
+                                            (out, None, None)
+                                        }
+                                        Err(e) => (SendOutcome::Failed(e), None, None),
+                                    }
+                                }
+                            }
+                        }
                     }
-                    Err(e) => (SendOutcome::Failed(e), None, None),
+                    None => match ensure_graph_token(tokens, &account).await {
+                        Ok(token) => {
+                            let to_addr = item.to_addr.clone();
+                            let cc_addrs = item.cc_addr.clone();
+                            let bcc_addrs = item.bcc_addr.clone();
+                            let reply_to = item.reply_to.clone();
+                            let subject = item.subject.clone();
+                            let body = item.body_text.clone();
+                            let body_html = item.body_html.clone();
+                            let atts = item.attachment_paths.clone();
+                            let out = tokio::task::spawn_blocking(move || {
+                                graph_client::send_message(
+                                    &token,
+                                    &to_addr,
+                                    &cc_addrs,
+                                    &bcc_addrs,
+                                    (!reply_to.trim().is_empty()).then_some(reply_to.as_str()),
+                                    &subject,
+                                    &body,
+                                    body_html.as_deref(),
+                                    &atts,
+                                )
+                            })
+                            .await
+                            .unwrap_or_else(|e| {
+                                SendOutcome::Uncertain(format!("Graph 发信任务异常: {e}"))
+                            });
+                            (out, None, None)
+                        }
+                        Err(e) => (SendOutcome::Failed(e), None, None),
+                    },
                 },
             }
         }

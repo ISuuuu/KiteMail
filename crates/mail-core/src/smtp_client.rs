@@ -521,6 +521,56 @@ async fn connect_and_send_via_smtp(
     send_envelope_on_connection(&mut conn, envelope, raw_bytes, action_label).await
 }
 
+/// 构建完整的 RFC 822 原始字节（供 Graph OpenPGP 封装前使用；`include_bcc_header` 为 true 时
+/// 在外层信头补入 `Bcc:`，供 Microsoft Graph `sendMail` MIME 投递识别密送收件人）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_rfc822_message(
+    account: &AccountConfig,
+    to_addr: &str,
+    cc_addrs: &str,
+    bcc_addrs: &str,
+    subject: &str,
+    body_text: &str,
+    in_reply_to: &str,
+    from_addr: &str,
+    reply_to: &str,
+    body_html: Option<&str>,
+    attachment_paths: &[String],
+    include_bcc_header: bool,
+) -> Result<Vec<u8>, String> {
+    let bcc_mailboxes = if include_bcc_header {
+        parse_mailbox_list(bcc_addrs, "密送")?
+    } else {
+        Vec::new()
+    };
+    let builder = build_envelope(
+        account,
+        to_addr,
+        cc_addrs,
+        bcc_addrs,
+        subject,
+        in_reply_to,
+        from_addr,
+        reply_to,
+    )?;
+    let email = assemble_body(builder, body_text, body_html, attachment_paths)?;
+    let mut raw = email.formatted();
+    if include_bcc_header && !bcc_mailboxes.is_empty() {
+        use lettre::message::header::Headers;
+        use lettre::message::Mailboxes;
+        let mut headers = Headers::new();
+        headers.set(lettre::message::header::Bcc::from(Mailboxes::from_iter(
+            bcc_mailboxes,
+        )));
+        let bcc_line = headers.to_string();
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            let insert_at = pos + 2;
+            raw.splice(insert_at..insert_at, bcc_line.into_bytes());
+        }
+    }
+    Ok(raw)
+}
+
 /// Build and send an email, also returning the serialized RFC 822 bytes when accepted
 /// so the caller can independently append a Sent copy via IMAP.
 ///
@@ -937,5 +987,54 @@ mod tests {
             ""
         )
         .is_err());
+    }
+
+    #[test]
+    fn rfc822_message_handles_bcc_header() {
+        let account = AccountConfig {
+            email: "me@example.com".to_string(),
+            ..Default::default()
+        };
+        let raw_no_bcc = build_rfc822_message(
+            &account,
+            "to@example.com",
+            "cc@example.com",
+            "bcc@example.com",
+            "subj",
+            "hello",
+            "",
+            "",
+            "",
+            None,
+            &[],
+            false,
+        )
+        .expect("builds rfc822 without bcc");
+        let text_no_bcc = String::from_utf8_lossy(&raw_no_bcc);
+        assert!(
+            !text_no_bcc.contains("Bcc:"),
+            "SMTP 路径不得输出 Bcc 头: {text_no_bcc}"
+        );
+
+        let raw_with_bcc = build_rfc822_message(
+            &account,
+            "to@example.com",
+            "cc@example.com",
+            "bcc@example.com",
+            "subj",
+            "hello",
+            "",
+            "",
+            "",
+            None,
+            &[],
+            true,
+        )
+        .expect("builds rfc822 with bcc");
+        let text_with_bcc = String::from_utf8_lossy(&raw_with_bcc);
+        assert!(
+            text_with_bcc.contains("Bcc: bcc@example.com"),
+            "Graph 路径需包含 Bcc 头:\n{text_with_bcc}"
+        );
     }
 }

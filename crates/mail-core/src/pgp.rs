@@ -923,6 +923,149 @@ pub fn check_binding(engine: &GnupgEngine, fingerprint: &str, email: &str) -> Bi
     check_binding_against_keys(&keys, fingerprint, email)
 }
 
+/// 仅匹配纯函数：校验并拼装 `--quick-generate-key` 用的 UID，严格拦截控制字符、换行与边界符。
+pub fn validate_key_uid(name: &str, email: &str) -> Result<String, String> {
+    let email_trimmed = email.trim();
+    if !is_valid_recipient_email(email_trimmed) {
+        return Err("绑定邮箱格式无效，无法用于生成 OpenPGP 密钥".to_string());
+    }
+    let name_trimmed = name.trim();
+    if name_trimmed.is_empty() {
+        return Ok(email_trimmed.to_string());
+    }
+    if name_trimmed.chars().count() > 120
+        || name_trimmed.starts_with('-')
+        || name_trimmed
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '<' | '>' | '"' | '\\'))
+    {
+        return Err("姓名包含非法字符或长度超过限制".to_string());
+    }
+    Ok(format!("{name_trimmed} <{email_trimmed}>"))
+}
+
+const MAX_PUBLIC_KEY_IMPORT_BYTES: usize = 2 * 1024 * 1024;
+
+/// 解析 `gpg --status-fd 2 --import` 输出中的 `[GNUPG:] IMPORT_RES` 统计：`(总数, 新增, 未变更)`。
+pub fn parse_import_status(status_text: &str) -> Option<(usize, usize, usize)> {
+    for line in status_text.lines().rev() {
+        let Some(rest) = line.strip_prefix("[GNUPG:] ") else {
+            continue;
+        };
+        let mut tokens = rest.split_whitespace();
+        if tokens.next() != Some("IMPORT_RES") {
+            continue;
+        }
+        let nums: Vec<usize> = tokens.take(6).filter_map(|s| s.parse().ok()).collect();
+        if nums.len() >= 5 {
+            return Some((nums[0], nums[2], nums[4]));
+        }
+    }
+    None
+}
+
+/// 通过本机 GnuPG 快速生成一对无口令的 OpenPGP 密钥（默认算法、2 年有效期），返回新生成的可用密钥信息。
+pub fn generate_key(
+    engine: &GnupgEngine,
+    name: &str,
+    email: &str,
+) -> Result<DiscoveredKey, String> {
+    let uid = validate_key_uid(name, email)?;
+    let email_trimmed = email.trim();
+    let before_fps: std::collections::HashSet<String> = list_keys(engine)?
+        .into_iter()
+        .map(|k| k.fingerprint)
+        .collect();
+    let output = run_gpg(
+        &engine.binary,
+        &[
+            "--batch",
+            "--no-tty",
+            "--passphrase",
+            "",
+            "--pinentry-mode",
+            "loopback",
+            "--quick-generate-key",
+            &uid,
+            "default",
+            "default",
+            "2y",
+        ],
+        None,
+    )?;
+    if !output.status.success() {
+        return Err(
+            gpg_error_hint(&output.stderr).unwrap_or_else(|| "gpg 生成密钥失败".to_string())
+        );
+    }
+    let after = list_keys(engine)?;
+    after
+        .iter()
+        .find(|k| {
+            !before_fps.contains(&k.fingerprint)
+                && k.is_usable()
+                && k.has_secret
+                && k.matches_email(email_trimmed)
+        })
+        .or_else(|| {
+            after
+                .iter()
+                .find(|k| k.is_usable() && k.has_secret && k.matches_email(email_trimmed))
+        })
+        .cloned()
+        .ok_or_else(|| "密钥已生成，但未在密钥环中检测到对应可用私钥".to_string())
+}
+
+/// 导出指定 40 位指纹的 ASCII Armor 公钥文本，便于用户发给联系人导入。
+pub fn export_public_key_armor(engine: &GnupgEngine, fingerprint: &str) -> Result<String, String> {
+    let norm = normalize_fingerprint(fingerprint);
+    if !is_full_fingerprint(&norm) {
+        return Err("导出公钥需要完整的 40 位十六进制指纹".to_string());
+    }
+    let output = run_gpg(
+        &engine.binary,
+        &["--batch", "--no-tty", "--armor", "--export", "--", &norm],
+        None,
+    )?;
+    if !output.status.success() {
+        return Err(
+            gpg_error_hint(&output.stderr).unwrap_or_else(|| "gpg 导出公钥失败".to_string())
+        );
+    }
+    let armor = output.stdout_string();
+    if !armor.contains("-----BEGIN PGP PUBLIC KEY BLOCK-----") {
+        return Err("密钥环中未找到对应公钥或导出结果为空".to_string());
+    }
+    Ok(armor)
+}
+
+/// 从字节流导入联系人公钥到本机 GnuPG 密钥环（支持 ASCII Armor 与二进制 `.gpg`/`.pgp`）。
+pub fn import_public_key_bytes(engine: &GnupgEngine, bytes: &[u8]) -> Result<String, String> {
+    if bytes.is_empty() {
+        return Err("公钥文件内容为空".to_string());
+    }
+    if bytes.len() > MAX_PUBLIC_KEY_IMPORT_BYTES {
+        return Err("公钥文件超过 2 MB 上限".to_string());
+    }
+    let output = run_gpg(
+        &engine.binary,
+        &["--batch", "--no-tty", "--status-fd", "2", "--import"],
+        Some(bytes),
+    )?;
+    if !output.status.success() {
+        return Err(
+            gpg_error_hint(&output.stderr).unwrap_or_else(|| "gpg 导入公钥失败".to_string())
+        );
+    }
+    match parse_import_status(&output.stderr) {
+        Some((0, _, _)) => Err("文件中未检测到有效的 OpenPGP 公钥".to_string()),
+        Some((_, imported, unchanged)) => Ok(format!(
+            "已完成公钥导入（新增 {imported} 把，已存在 {unchanged} 把）"
+        )),
+        None => Ok("已完成公钥导入".to_string()),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 密钥发现开关（WKD / 公钥服务器）
 // ---------------------------------------------------------------------------
@@ -1053,6 +1196,8 @@ pub enum PgpPayload {
     MimePart(Vec<u8>),
     /// 内联 PGP（ASCII armor）密文块。
     Inline(String),
+    /// 内联 PGP 明文签名（Clearsigned，`-----BEGIN PGP SIGNED MESSAGE-----`）。
+    InlineSigned(String),
     /// PGP/MIME（RFC 3156）`multipart/signed` 分离签名。
     Signed {
         signed_entity: Vec<u8>,
@@ -1062,6 +1207,9 @@ pub enum PgpPayload {
 
 const ARMOR_BEGIN: &str = "-----BEGIN PGP MESSAGE-----";
 const ARMOR_END: &str = "-----END PGP MESSAGE-----";
+const CLEARSIGN_BEGIN: &str = "-----BEGIN PGP SIGNED MESSAGE-----";
+const SIG_BEGIN: &str = "-----BEGIN PGP SIGNATURE-----";
+const SIG_END: &str = "-----END PGP SIGNATURE-----";
 
 /// 提取一段完整的 ASCII armor 密文块（含起止标记；纯函数）。
 pub fn extract_armor(text: &str) -> Option<String> {
@@ -1075,6 +1223,21 @@ pub fn extract_armor(text: &str) -> Option<String> {
 fn extract_pure_inline_armor(text: &str) -> Option<String> {
     let trimmed = text.trim();
     if trimmed.starts_with(ARMOR_BEGIN) && trimmed.ends_with(ARMOR_END) {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+/// 提取纯内联 PGP 明文签名块（Clearsigned；纯函数）。
+pub(crate) fn extract_pure_inline_clearsigned(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if !trimmed.starts_with(CLEARSIGN_BEGIN) || !trimmed.ends_with(SIG_END) {
+        return None;
+    }
+    let sig_start = trimmed.find(SIG_BEGIN)?;
+    let sig_end = trimmed.rfind(SIG_END)?;
+    if sig_start > CLEARSIGN_BEGIN.len() && sig_start < sig_end {
         Some(trimmed.to_string())
     } else {
         None
@@ -1260,7 +1423,7 @@ pub fn detect_mime_pgp_payload(raw: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-/// 收件链路总入口：优先检测顶层 PGP/MIME（加密 / 分离签名），其次检测纯内联 PGP 正文。
+/// 收件链路总入口：优先检测顶层 PGP/MIME（加密 / 分离签名），其次检测纯内联 PGP 加密或明文签名正文。
 pub fn detect_inbound_payload(body_text: &str, raw_mime: Option<&[u8]>) -> Option<PgpPayload> {
     if let Some(raw) = raw_mime {
         if let Some(bytes) = detect_mime_pgp_payload(raw) {
@@ -1272,16 +1435,27 @@ pub fn detect_inbound_payload(body_text: &str, raw_mime: Option<&[u8]>) -> Optio
                 signature,
             });
         }
+        if raw.len() <= MAX_PGP_PAYLOAD_BYTES {
+            if let Some(parsed) = mail_parser::MessageParser::default().parse(raw) {
+                if let mail_parser::PartType::Text(text) = &parsed.root_part().body {
+                    if let Some(clearsigned) = extract_pure_inline_clearsigned(text) {
+                        return Some(PgpPayload::InlineSigned(clearsigned));
+                    }
+                }
+            }
+        }
         return None;
     }
-    extract_pure_inline_armor(body_text).map(PgpPayload::Inline)
+    extract_pure_inline_armor(body_text)
+        .map(PgpPayload::Inline)
+        .or_else(|| extract_pure_inline_clearsigned(body_text).map(PgpPayload::InlineSigned))
 }
 
 /// 判断一封邮件是否可能是 OpenPGP 保护邮件（PGP/MIME `multipart/encrypted` /
-/// `multipart/signed` 或含内联 `-----BEGIN PGP MESSAGE-----`），供后台索引阶段跳过
+/// `multipart/signed`、内联 `-----BEGIN PGP MESSAGE-----` 或内联明文签名），供后台索引阶段跳过
 /// `body_loaded = 1` 明文缓存，留待阅读时走完整解密/验签链路。
 pub fn is_pgp_protected_candidate(body_text: &str, raw_mime: Option<&[u8]>) -> bool {
-    if body_text.contains(ARMOR_BEGIN) {
+    if body_text.contains(ARMOR_BEGIN) || body_text.contains(CLEARSIGN_BEGIN) {
         return true;
     }
     if detect_inbound_payload(body_text, raw_mime).is_some() {
@@ -1633,6 +1807,17 @@ fn parse_decrypted_body_content(
     (Some(fallback), None, true, None, final_sig)
 }
 
+fn signed_status_summary(sig_state: PgpSignatureState) -> String {
+    match sig_state {
+        PgpSignatureState::Valid => "签名有效（OpenPGP）".to_string(),
+        PgpSignatureState::Untrusted => "签名来自未验证公钥（OpenPGP 信任度未知）".to_string(),
+        PgpSignatureState::Invalid => "签名无效（内容可能被篡改）".to_string(),
+        PgpSignatureState::MissingKey => "缺少发件人公钥，无法验签".to_string(),
+        PgpSignatureState::None => "未检测到数字签名".to_string(),
+        PgpSignatureState::Unknown => "签名密钥不受信任或与发件人不匹配".to_string(),
+    }
+}
+
 /// 解密 + 验签（阻塞调用，应放在 spawn_blocking 中执行）。
 fn process_inbound(
     payload: &PgpPayload,
@@ -1681,14 +1866,7 @@ fn process_inbound(
                 ),
                 None => (None, None, false, None),
             };
-        let summary = match sig_state {
-            PgpSignatureState::Valid => "签名有效（OpenPGP）".to_string(),
-            PgpSignatureState::Untrusted => "签名来自未验证公钥（OpenPGP 信任度未知）".to_string(),
-            PgpSignatureState::Invalid => "签名无效（内容可能被篡改）".to_string(),
-            PgpSignatureState::MissingKey => "缺少发件人公钥，无法验签".to_string(),
-            PgpSignatureState::None => "未检测到数字签名".to_string(),
-            PgpSignatureState::Unknown => "签名密钥不受信任或与发件人不匹配".to_string(),
-        };
+        let summary = signed_status_summary(sig_state);
         return InboundOutcome {
             plain_text,
             plain_html,
@@ -1703,10 +1881,66 @@ fn process_inbound(
         };
     }
 
+    if let PgpPayload::InlineSigned(text) = payload {
+        if !decrypt_enabled {
+            return InboundOutcome {
+                plain_text: None,
+                plain_html: None,
+                clear_html: false,
+                attachments: None,
+                status: PgpInboundStatus {
+                    encrypted: false,
+                    signature: PgpSignatureState::Unknown,
+                    summary: "检测到 OpenPGP 内联数字签名（收件自动解密/验签已关闭）".to_string(),
+                    ok: false,
+                },
+            };
+        }
+        if text.len() > MAX_PGP_PAYLOAD_BYTES {
+            return InboundOutcome::undecryptable(false, "载荷过大，已跳过验签".to_string());
+        }
+        let engine = match detect_engine() {
+            Ok(engine) => engine,
+            Err(e) => return InboundOutcome::undecryptable(false, e),
+        };
+        let output = match run_gpg(
+            &engine.binary,
+            &[
+                "--batch",
+                "--no-tty",
+                "--status-fd",
+                "2",
+                "--max-output",
+                MAX_PGP_OUTPUT_ARG,
+                "--decrypt",
+            ],
+            Some(text.as_bytes()),
+        ) {
+            Ok(out) => out,
+            Err(e) => return InboundOutcome::undecryptable(false, e),
+        };
+        let sig_state = verify_signer_identity(&engine, &output.stderr, from_email);
+        let has_plain = !output.stdout.iter().all(|b| b.is_ascii_whitespace());
+        let plain_text = has_plain.then(|| String::from_utf8_lossy(&output.stdout).into_owned());
+        let summary = signed_status_summary(sig_state);
+        return InboundOutcome {
+            plain_text,
+            plain_html: None,
+            clear_html: has_plain,
+            attachments: None,
+            status: PgpInboundStatus {
+                encrypted: false,
+                signature: sig_state,
+                summary,
+                ok: sig_state == PgpSignatureState::Valid,
+            },
+        };
+    }
+
     let (ciphertext, is_mime_part) = match payload {
         PgpPayload::MimePart(bytes) => (bytes.as_slice(), true),
         PgpPayload::Inline(text) => (text.as_bytes(), false),
-        PgpPayload::Signed { .. } => unreachable!(),
+        PgpPayload::Signed { .. } | PgpPayload::InlineSigned(_) => unreachable!(),
     };
 
     if !decrypt_enabled {
@@ -1884,7 +2118,10 @@ pub async fn apply_inbound_with_sender_async(
     let from_email = raw_mime
         .and_then(extract_from_email_from_raw_mime)
         .or_else(|| fallback_from.and_then(extract_email_address));
-    let is_encrypted = !matches!(payload, PgpPayload::Signed { .. });
+    let is_encrypted = !matches!(
+        payload,
+        PgpPayload::Signed { .. } | PgpPayload::InlineSigned(_)
+    );
     let outcome = tokio::task::spawn_blocking(move || {
         process_inbound(&payload, from_email.as_deref(), decrypt_enabled)
     })
@@ -3509,5 +3746,60 @@ mod tests {
         assert!(prep_plain.downgraded);
         assert!(prep_plain.note.is_some());
         assert!(prep_plain.plan.is_none());
+    }
+
+    #[test]
+    fn inline_clearsigned_detection_and_disabled_policy() {
+        let clearsigned = concat!(
+            "-----BEGIN PGP SIGNED MESSAGE-----\n",
+            "Hash: SHA256\n\n",
+            "Hello signed body\n",
+            "-----BEGIN PGP SIGNATURE-----\n",
+            "iQEzBAEBCAAdFiEE...\n",
+            "-----END PGP SIGNATURE-----\n"
+        );
+        assert!(is_pgp_protected_candidate(clearsigned, None));
+        assert!(matches!(
+            detect_inbound_payload(clearsigned, None),
+            Some(PgpPayload::InlineSigned(_))
+        ));
+
+        let raw_mime = format!(
+            "From: a@example.com\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{}",
+            clearsigned.replace('\n', "\r\n")
+        );
+        assert!(matches!(
+            detect_inbound_payload("", Some(raw_mime.as_bytes())),
+            Some(PgpPayload::InlineSigned(_))
+        ));
+
+        let quoted = format!("> wrote:\n{clearsigned}");
+        assert!(extract_pure_inline_clearsigned(&quoted).is_none());
+
+        let payload = detect_inbound_payload(clearsigned, None).unwrap();
+        let outcome = process_inbound(&payload, Some("a@example.com"), false);
+        assert!(!outcome.status.encrypted);
+        assert!(!outcome.status.ok);
+        assert!(outcome.status.summary.contains("内联数字签名"));
+    }
+
+    #[test]
+    fn key_uid_validation_and_import_status_parsing() {
+        assert_eq!(
+            validate_key_uid("张三", "alice@example.com").unwrap(),
+            "张三 <alice@example.com>"
+        );
+        assert_eq!(
+            validate_key_uid("", "alice@example.com").unwrap(),
+            "alice@example.com"
+        );
+        assert!(validate_key_uid("张三", "not-an-email").is_err());
+        assert!(validate_key_uid("-rf", "alice@example.com").is_err());
+        assert!(validate_key_uid("Bob <bad>", "alice@example.com").is_err());
+        assert!(validate_key_uid("Line1\nLine2", "alice@example.com").is_err());
+
+        let parsed = parse_import_status("[GNUPG:] IMPORT_RES 2 0 1 0 1 0 0 0 0 0 0 0 0 0 0");
+        assert_eq!(parsed, Some((2, 1, 1)));
+        assert_eq!(parse_import_status("[GNUPG:] GOODSIG 1234"), None);
     }
 }

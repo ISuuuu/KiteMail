@@ -941,6 +941,39 @@ fn compose_editor(app: &HylkiApp, cx: &Context<HylkiApp>) -> gpui_kit::AnyElemen
         .into_any_element()
 }
 
+/// 发件人行旁展示的 OpenPGP 策略状态徽标：返回 `(文案, 是否强调加密)`。
+fn compose_openpgp_badge(
+    prefs: &kitemail_mail_core::config::AppPreferences,
+    sender_email: &str,
+) -> Option<(&'static str, bool)> {
+    use kitemail_mail_core::pgp::{parse_outbound_policy, PgpOutboundPolicy};
+
+    let policy = parse_outbound_policy(&prefs.openpgp_outbound_policy);
+    if policy == PgpOutboundPolicy::Never {
+        return None;
+    }
+    let sender_norm = sender_email.trim().to_ascii_lowercase();
+    let sign_on = !sender_norm.is_empty()
+        && prefs
+            .pgp_keys
+            .iter()
+            .any(|k| k.sign_by_default && k.email.trim().to_ascii_lowercase() == sender_norm);
+    let encrypt_on = !sender_norm.is_empty()
+        && prefs
+            .pgp_keys
+            .iter()
+            .any(|k| k.encrypt_by_default && k.email.trim().to_ascii_lowercase() == sender_norm);
+
+    match (policy, sign_on, encrypt_on) {
+        (PgpOutboundPolicy::Require, true, _) => Some(("🔐 OpenPGP: 签名+必须加密", true)),
+        (PgpOutboundPolicy::Require, false, _) => Some(("🔐 OpenPGP: 必须加密", true)),
+        (PgpOutboundPolicy::Auto, true, true) => Some(("🔐 OpenPGP: 自动签名+加密", true)),
+        (PgpOutboundPolicy::Auto, false, true) => Some(("🔐 OpenPGP: 自动加密", true)),
+        (PgpOutboundPolicy::Auto, true, false) => Some(("✒ OpenPGP: 默认签名", false)),
+        _ => None,
+    }
+}
+
 pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::AnyElement {
     // 避坑清单第 4 条：render 开头先把语义色 Copy 成局部变量。
     let p = theme::current(cx);
@@ -1444,6 +1477,11 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                 })
                 .when(!app.accounts.is_empty(), |form| {
                     // 发件人行（B-8：From 入信头表单第一行，标签与其它行左对齐）。
+                    let from_display = app.compose_from_display();
+                    let from_email = RecipientPill::parse(&from_display)
+                        .map(|pill| pill.address)
+                        .unwrap_or(from_display);
+                    let openpgp_badge = compose_openpgp_badge(&app.prefs, &from_email);
                     form.child(
                         h_flex()
                             .items_center()
@@ -1467,6 +1505,23 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                     .gap_1()
                                     .children(account_pills),
                             )
+                            .when_some(openpgp_badge, |row, (label, is_encrypt)| {
+                                row.child(
+                                    Button::new("compose-openpgp-badge")
+                                        .outline()
+                                        .compact()
+                                        .text_size(px(12.0))
+                                        .tooltip("点击打开 OpenPGP 设置")
+                                        .when(is_encrypt, |b| b.text_color(p.accent))
+                                        .label(label)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.open_settings_on_tab(
+                                                crate::ui::preferences::PrefTab::OpenPgp,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            })
                             // WP-10-2：发件身份下拉（账号默认身份 + 别名 + 自定义）。
                             .child(compose_from_control(app, cx.entity(), &p, cx)),
                     )
@@ -1695,4 +1750,63 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                 ),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compose_openpgp_badge;
+    use kitemail_mail_core::config::{AppPreferences, PgpKeyEntry};
+
+    fn prefs_with(policy: &str, sign: bool, encrypt: bool) -> AppPreferences {
+        let mut prefs = AppPreferences {
+            openpgp_outbound_policy: policy.to_string(),
+            ..Default::default()
+        };
+        if sign || encrypt {
+            prefs.pgp_keys.push(PgpKeyEntry {
+                id: 1,
+                name: "Alice".to_string(),
+                email: "alice@example.com".to_string(),
+                fingerprint: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string(),
+                has_secret: true,
+                trusted: false,
+                sign_by_default: sign,
+                encrypt_by_default: encrypt,
+                created_at: "2026-01-01".to_string(),
+            });
+        }
+        prefs
+    }
+
+    #[test]
+    fn compose_openpgp_badge_reflects_policy_and_sender_rules() {
+        assert_eq!(
+            compose_openpgp_badge(&prefs_with("never", true, true), "alice@example.com"),
+            None
+        );
+        assert_eq!(
+            compose_openpgp_badge(&prefs_with("require", false, false), "alice@example.com"),
+            Some(("🔐 OpenPGP: 必须加密", true))
+        );
+        assert_eq!(
+            compose_openpgp_badge(&prefs_with("require", true, false), "Alice@Example.com"),
+            Some(("🔐 OpenPGP: 签名+必须加密", true))
+        );
+        assert_eq!(
+            compose_openpgp_badge(&prefs_with("auto", true, true), "alice@example.com"),
+            Some(("🔐 OpenPGP: 自动签名+加密", true))
+        );
+        assert_eq!(
+            compose_openpgp_badge(&prefs_with("auto", false, true), "alice@example.com"),
+            Some(("🔐 OpenPGP: 自动加密", true))
+        );
+        assert_eq!(
+            compose_openpgp_badge(&prefs_with("auto", true, false), "alice@example.com"),
+            Some(("✒ OpenPGP: 默认签名", false))
+        );
+        assert_eq!(
+            compose_openpgp_badge(&prefs_with("auto", true, true), "other@example.com"),
+            None
+        );
+    }
 }

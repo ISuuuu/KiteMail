@@ -12,6 +12,8 @@ use crate::smtp_client::SendOutcome;
 use crate::{FetchedMessageBody, AUTO_CACHE_ATTACHMENT_MAX_BYTES};
 
 const MAX_INLINE_CID_BYTES: usize = 5 * 1024 * 1024;
+/// Microsoft Graph `sendMail` 直接发送原始 Base64 MIME 的请求体上限（4 MiB）。
+pub(crate) const GRAPH_RAW_MIME_MAX_ENCODED_BYTES: usize = 4 * 1024 * 1024;
 
 const GRAPH_BASE: &str = "https://graph.microsoft.com/v1.0/me";
 
@@ -564,6 +566,69 @@ pub fn fetch_message_body(
     remote_id: &str,
     trusted_receivers: &[String],
 ) -> Result<FetchedMessageBody, String> {
+    fetch_message_body_inner(access_token, remote_id, trusted_receivers, false)
+        .map(|(body, _)| body)
+}
+
+/// 与 [`fetch_message_body`] 相同，并在识别到可能包含 PGP/MIME 或内联 PGP 时顺带拉取原始 MIME（受大小上限约束）。
+pub fn fetch_message_body_with_pgp_raw(
+    access_token: &str,
+    remote_id: &str,
+    trusted_receivers: &[String],
+) -> Result<(FetchedMessageBody, Option<Vec<u8>>), String> {
+    fetch_message_body_inner(access_token, remote_id, trusted_receivers, true)
+}
+
+/// 纯函数：判断 Graph 返回的正文/附件/信头是否可能是 OpenPGP 保护邮件（PGP/MIME 或内联 PGP）。
+pub(crate) fn is_pgp_mime_candidate(
+    body_text: &str,
+    attachments: &[CachedAttachmentInput],
+    internet_headers: &serde_json::Value,
+) -> bool {
+    if body_text.contains("-----BEGIN PGP MESSAGE-----")
+        || body_text.contains("-----BEGIN PGP SIGNED MESSAGE-----")
+    {
+        return true;
+    }
+    if let Some(arr) = internet_headers.as_array() {
+        for h in arr {
+            let name = h["name"].as_str().unwrap_or("").trim();
+            if name.eq_ignore_ascii_case("content-type") {
+                let val = h["value"].as_str().unwrap_or("").to_ascii_lowercase();
+                if val.contains("multipart/encrypted")
+                    || val.contains("multipart/signed")
+                    || val.contains("application/pgp-encrypted")
+                    || val.contains("application/pgp-signature")
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    for att in attachments {
+        let mime = att.mime_type.trim().to_ascii_lowercase();
+        if mime == "application/pgp-encrypted" || mime == "application/pgp-signature" {
+            return true;
+        }
+        let name = att.filename.trim().to_ascii_lowercase();
+        if matches!(
+            name.as_str(),
+            "encrypted.asc" | "signature.asc" | "openpgp-encrypted-message.asc"
+        ) || name.ends_with(".pgp")
+            || name.ends_with(".gpg")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn fetch_message_body_inner(
+    access_token: &str,
+    remote_id: &str,
+    trusted_receivers: &[String],
+    fetch_pgp_raw: bool,
+) -> Result<(FetchedMessageBody, Option<Vec<u8>>), String> {
     let encoded_id = urlencoding_segment(remote_id);
     let url = format!(
         "{GRAPH_BASE}/messages/{encoded_id}?$select=body,hasAttachments,internetMessageHeaders"
@@ -700,20 +765,31 @@ pub fn fetch_message_body(
     let (unsubscribe_url, unsubscribe_one_click, auth_results, receipt, sender_headers) =
         parse_graph_headers(&json["internetMessageHeaders"]);
 
-    Ok(FetchedMessageBody {
-        body_text,
-        body_html,
-        attachments,
-        unsubscribe_url,
-        unsubscribe_one_click,
-        auth_results,
-        receipt,
-        sender_check: Some(crate::verify::check_headers(
-            &sender_headers,
-            trusted_receivers,
-        )),
-        pgp_status: None,
-    })
+    let raw_mime = if fetch_pgp_raw
+        && is_pgp_mime_candidate(&body_text, &attachments, &json["internetMessageHeaders"])
+    {
+        fetch_raw_message_limited(access_token, remote_id, crate::pgp::MAX_PGP_PAYLOAD_BYTES).ok()
+    } else {
+        None
+    };
+
+    Ok((
+        FetchedMessageBody {
+            body_text,
+            body_html,
+            attachments,
+            unsubscribe_url,
+            unsubscribe_one_click,
+            auth_results,
+            receipt,
+            sender_check: Some(crate::verify::check_headers(
+                &sender_headers,
+                trusted_receivers,
+            )),
+            pgp_status: None,
+        },
+        raw_mime,
+    ))
 }
 
 fn parse_graph_headers(
@@ -831,6 +907,9 @@ pub fn fetch_index_text(
     } else {
         content.to_string()
     };
+    if is_pgp_mime_candidate(&text, &[], &json["internetMessageHeaders"]) {
+        return Ok((String::new(), None));
+    }
     let has_attachments = json["hasAttachments"].as_bool().unwrap_or(false);
     let full = if !has_attachments {
         let (unsubscribe_url, unsubscribe_one_click, auth_results, receipt, sender_headers) =
@@ -870,6 +949,31 @@ pub fn fetch_raw_message(access_token: &str, remote_id: &str) -> Result<Vec<u8>,
     reader
         .read_to_end(&mut bytes)
         .map_err(|e| format!("读取 Graph 原始邮件失败: {e}"))?;
+    Ok(bytes)
+}
+
+/// 带字节上限地拉取 Graph `/$value` 原始 MIME（用于 OpenPGP 收件解密/验签，防超大附件 OOM）。
+pub fn fetch_raw_message_limited(
+    access_token: &str,
+    remote_id: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let encoded_id = urlencoding_segment(remote_id);
+    let url = format!("{GRAPH_BASE}/messages/{encoded_id}/$value");
+    let resp = graph_agent()
+        .get(&url)
+        .set("Authorization", &format!("Bearer {access_token}"))
+        .call()
+        .map_err(format_graph_error)
+        .and_then(require_graph_success)?;
+    let mut bytes = Vec::new();
+    resp.into_reader()
+        .take((max_bytes + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("读取 Graph 原始邮件失败: {e}"))?;
+    if bytes.len() > max_bytes {
+        return Err("Graph 原始邮件体积超过 OpenPGP 处理上限".to_string());
+    }
     Ok(bytes)
 }
 
@@ -1135,6 +1239,30 @@ pub fn send_message(
 /// Microsoft Graph 的 `sendMail` 支持直接用 MIME：请求体是 Base64 编码的整封 MIME，
 /// `Content-Type` 必须是 `text/plain`（见 Graph「发送 MIME 邮件」文档）。
 pub fn send_raw_mime(access_token: &str, mime: &[u8]) -> SendOutcome {
+    send_raw_mime_with_label(access_token, mime, "回执")
+}
+
+/// 校验发送整封原始 MIME 的体积上限（Base64 编码后不超过 4 MiB），供 Graph OpenPGP 发件使用。
+pub(crate) fn check_graph_raw_mime_size(mime_len: usize) -> Result<(), String> {
+    let encoded_len = mime_len.div_ceil(3) * 4;
+    if encoded_len > GRAPH_RAW_MIME_MAX_ENCODED_BYTES {
+        return Err(
+            "OpenPGP 封装后的邮件体积超过 Microsoft Graph 4 MB 直发上限，请减小附件后重试"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// 通过 Microsoft Graph `sendMail`（MIME 模式）发送整封已封装好的邮件。
+pub fn send_mime_message(access_token: &str, mime: &[u8]) -> SendOutcome {
+    if let Err(msg) = check_graph_raw_mime_size(mime.len()) {
+        return SendOutcome::Failed(msg);
+    }
+    send_raw_mime_with_label(access_token, mime, "邮件")
+}
+
+fn send_raw_mime_with_label(access_token: &str, mime: &[u8], action_label: &str) -> SendOutcome {
     let body = base64::engine::general_purpose::STANDARD.encode(mime);
     let url = format!("{GRAPH_BASE}/sendMail");
     match graph_agent()
@@ -1147,13 +1275,13 @@ pub fn send_raw_mime(access_token: &str, mime: &[u8]) -> SendOutcome {
         Ok(response) => graph_send_success(response),
         Err(ureq::Error::Status(code, _)) => {
             if code >= 500 {
-                SendOutcome::Uncertain(format!("Graph 回执发送结果待确认 (HTTP {code})"))
+                SendOutcome::Uncertain(format!("Graph {action_label}发送结果待确认 (HTTP {code})"))
             } else {
-                SendOutcome::Failed(format!("Graph 拒绝回执 (HTTP {code})"))
+                SendOutcome::Failed(format!("Graph 拒绝{action_label} (HTTP {code})"))
             }
         }
         Err(ureq::Error::Transport(t)) => SendOutcome::Uncertain(format!(
-            "Graph 网络中断，回执发送结果待确认: {:?}",
+            "Graph 网络中断，{action_label}发送结果待确认: {:?}",
             t.kind()
         )),
     }
@@ -1445,5 +1573,52 @@ mod graph_url_security_tests {
             "{url}"
         );
         assert!(!url.contains("+ge+"), "{url}");
+    }
+
+    #[test]
+    fn pgp_mime_candidate_detects_headers_attachments_and_inline() {
+        let hdr_enc = serde_json::json!([
+            { "name": "Content-Type", "value": "multipart/encrypted; protocol=\"application/pgp-encrypted\"" }
+        ]);
+        assert!(is_pgp_mime_candidate("", &[], &hdr_enc));
+
+        let hdr_sig = serde_json::json!([
+            { "name": "content-type", "value": "multipart/signed; protocol=\"application/pgp-signature\"" }
+        ]);
+        assert!(is_pgp_mime_candidate("", &[], &hdr_sig));
+
+        let att_sig = vec![CachedAttachmentInput {
+            filename: "signature.asc".to_string(),
+            mime_type: "application/pgp-signature".to_string(),
+            size_bytes: 128,
+            content: None,
+            remote_part: "1".to_string(),
+            transfer_encoding: "graph".to_string(),
+        }];
+        assert!(is_pgp_mime_candidate("", &att_sig, &serde_json::json!([])));
+
+        assert!(is_pgp_mime_candidate(
+            "-----BEGIN PGP SIGNED MESSAGE-----\nhi\n-----BEGIN PGP SIGNATURE-----\n...",
+            &[],
+            &serde_json::json!([])
+        ));
+        assert!(!is_pgp_mime_candidate(
+            "hello plain world",
+            &[],
+            &serde_json::json!([{ "name": "Content-Type", "value": "text/plain" }])
+        ));
+    }
+
+    #[test]
+    fn send_mime_message_rejects_oversized_payload_before_network() {
+        let limit_raw = (GRAPH_RAW_MIME_MAX_ENCODED_BYTES / 4) * 3;
+        assert!(check_graph_raw_mime_size(limit_raw).is_ok());
+        assert!(check_graph_raw_mime_size(limit_raw + 1).is_err());
+
+        let oversized = vec![b'a'; limit_raw + 1];
+        assert!(matches!(
+            send_mime_message("unused-token", &oversized),
+            SendOutcome::Failed(msg) if msg.contains("4 MB")
+        ));
     }
 }

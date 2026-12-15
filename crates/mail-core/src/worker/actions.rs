@@ -1159,24 +1159,31 @@ pub(super) async fn handle_load_message_body(
     let fetch_res = match account.auth_backend {
         AuthBackend::MicrosoftGraphOAuth2 => {
             let remote_id = remote_id_opt.unwrap_or_default();
-            let mut graph_res = match ctx.tokens.ensure_graph_token(&account).await {
+            let graph_res = match ctx.tokens.ensure_graph_token(&account).await {
                 Ok(token) => tokio::task::spawn_blocking(move || {
-                    graph_client::fetch_message_body(&token, &remote_id, &trusted_receivers)
+                    graph_client::fetch_message_body_with_pgp_raw(
+                        &token,
+                        &remote_id,
+                        &trusted_receivers,
+                    )
                 })
                 .await
                 .unwrap_or_else(|e| Err(format!("Graph 任务异常: {e}"))),
                 Err(e) => Err(e),
             };
-            if let Ok(ref mut fetched) = graph_res {
-                crate::pgp::apply_inbound_with_sender_async(
-                    fetched,
-                    None,
-                    Some(&detail.sender),
-                    pgp_decrypt,
-                )
-                .await;
+            match graph_res {
+                Ok((mut fetched, raw_mime)) => {
+                    crate::pgp::apply_inbound_with_sender_async(
+                        &mut fetched,
+                        raw_mime.as_deref(),
+                        Some(&detail.sender),
+                        pgp_decrypt,
+                    )
+                    .await;
+                    Ok(fetched)
+                }
+                Err(e) => Err(e),
             }
-            graph_res
         }
         AuthBackend::Password => {
             let folder_path = folder_path_opt.unwrap_or_default();

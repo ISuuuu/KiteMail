@@ -733,7 +733,7 @@ pub(crate) const SEARCH_ITEMS: &[PrefSearchItem] = &[
         tab: PrefTab::OpenPgp,
         row_id: "pref-openpgp-policy",
         title: "OpenPGP 发件加密策略",
-        subtitle: "配置从不 / 自动 / 必须加密策略（Graph 账号暂不支持 OpenPGP 封装）",
+        subtitle: "配置从不 / 自动 / 必须加密策略（Graph 账号通过原始 MIME 发送，单封上限 4 MB）",
         keywords: "openpgp pgp gpg outbound encrypt policy never auto require 发件 加密 策略",
     },
     PrefSearchItem {
