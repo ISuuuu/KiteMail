@@ -3137,3 +3137,19 @@ fn non_anchor_decrypted_thread_card_stays_encrypted_and_keeps_pgp_status() {
     let card_detail = super::reader_actions::build_thread_card_detail(&detail, &tm1);
     assert_eq!(card_detail.pgp_status, Some(status1));
 }
+
+#[test]
+fn card_pgp_retry_clears_pending_body_only_when_message_id_matches() {
+    use super::reader_actions::clear_pending_body_if_matches;
+
+    let mut pending = Some(42);
+    clear_pending_body_if_matches(&mut pending, 99);
+    assert_eq!(pending, Some(42));
+
+    clear_pending_body_if_matches(&mut pending, 42);
+    assert_eq!(pending, None);
+
+    let mut empty = None;
+    clear_pending_body_if_matches(&mut empty, 42);
+    assert_eq!(empty, None);
+}

@@ -490,7 +490,10 @@ impl HylkiApp {
             }
             WebViewAction::CardPgpRetry(msg_id) => {
                 if find_tm(msg_id).is_some() {
-                    self.reader_session.pending_body_message_id = None;
+                    clear_pending_body_if_matches(
+                        &mut self.reader_session.pending_body_message_id,
+                        msg_id,
+                    );
                     if let Some(ref w) = self.worker {
                         w.send(MailRequest::ReloadMessageBody {
                             account_id: detail.account_id,
@@ -3171,6 +3174,16 @@ pub(super) fn compute_default_collapsed_cards(
         })
         .map(|m| m.id)
         .collect()
+}
+
+/// 仅当当前等待加载的正文属于目标邮件时，才清理 `pending_body_message_id`。
+pub(super) fn clear_pending_body_if_matches(
+    pending_body_message_id: &mut Option<u32>,
+    msg_id: u32,
+) {
+    if *pending_body_message_id == Some(msg_id) {
+        *pending_body_message_id = None;
+    }
 }
 
 /// 判断邮件发件人是否为本账号任一身份（兼容 `显示名 <邮箱>` 与裸邮箱）。

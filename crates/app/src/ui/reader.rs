@@ -921,17 +921,24 @@ fn render_message_card(
         .when(body_view == BodyView::Html, |card| {
             #[cfg(windows)]
             {
-                let host = app.webview.reader_webview.as_ref().unwrap().clone();
-                let visible =
-                    app.reader_webview_base_visible() && !app.reader_webview_yields_to_popup();
-                let reserved_bottom = app.reader_webview_bottom_clearance_px();
-                card.child(reader_shared::render_webview_slot(
-                    host,
-                    visible,
-                    scale_factor,
-                    Some(reserved_bottom),
-                    true,
-                ))
+                if let Some(host) = app.webview.reader_webview.as_ref().cloned() {
+                    let visible =
+                        app.reader_webview_base_visible() && !app.reader_webview_yields_to_popup();
+                    let reserved_bottom = app.reader_webview_bottom_clearance_px();
+                    card.child(reader_shared::render_webview_slot(
+                        host,
+                        visible,
+                        scale_factor,
+                        Some(reserved_bottom),
+                        true,
+                    ))
+                } else {
+                    card.child(
+                        body_loading(body_bg, body_muted, body_pending)
+                            .flex_1()
+                            .min_h_0(),
+                    )
+                }
             }
             #[cfg(not(windows))]
             card
@@ -2246,18 +2253,21 @@ pub(crate) fn render_with_pane_top(
             #[cfg(windows)]
             let thread_webview_el: Option<gpui_kit::AnyElement> = if thread_count > 1 {
                 if body_view == BodyView::Html {
-                    let host = app.webview.reader_webview.as_ref().unwrap().clone();
-                    let visible =
-                        app.reader_webview_base_visible() && !app.reader_webview_yields_to_popup();
-                    let scale_factor = window.scale_factor();
-                    let reserved_bottom = app.reader_webview_bottom_clearance_px();
-                    Some(reader_shared::render_webview_slot(
-                        host,
-                        visible,
-                        scale_factor,
-                        Some(reserved_bottom),
-                        true,
-                    ))
+                    if let Some(host) = app.webview.reader_webview.as_ref().cloned() {
+                        let visible = app.reader_webview_base_visible()
+                            && !app.reader_webview_yields_to_popup();
+                        let scale_factor = window.scale_factor();
+                        let reserved_bottom = app.reader_webview_bottom_clearance_px();
+                        Some(reader_shared::render_webview_slot(
+                            host,
+                            visible,
+                            scale_factor,
+                            Some(reserved_bottom),
+                            true,
+                        ))
+                    } else {
+                        None
+                    }
                 } else if body_view == BodyView::Loading {
                     Some(
                         body_loading(canvas, muted_fg, body_pending)
