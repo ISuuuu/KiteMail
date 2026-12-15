@@ -16,12 +16,13 @@ use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::text::TextView;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, Disableable, Icon, Selectable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, img, px, rgb, white, AnyElement, App, AppContext, Context, Entity, FontWeight, Hsla,
-    InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, StyledImage, Window,
+    div, img, px, rgb, white, AnyElement, App, AppContext, Context, ElementId, Entity, FontWeight,
+    Hsla, InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement, Render,
+    SharedString, StatefulInteractiveElement, Styled, StyledImage, Window,
 };
 use kitemail_mail_core::config::{
     self, AccountConfig, AuthBackend, NamedSignature, SecurityMode, SendAsAlias,
@@ -33,16 +34,14 @@ use kitemail_mail_core::{markup, signature, MailRequest};
 use crate::app::HylkiApp;
 use crate::theme::{self, HylkiPalette};
 use crate::ui::avatar::{self, ACCOUNT_ACCENT_COLORS};
-use crate::ui::preferences::widgets::{
-    combo_button, combo_button_dynamic, setting_group, CARD_MAX_WIDTH,
-};
+use crate::ui::preferences::widgets::{combo_button, combo_button_dynamic, setting_group};
 use crate::ui::toast::ToastKind;
+
+/// 账号列表与编辑页卡片最大宽度（640px）。
+const ACCOUNTS_CARD_MAX_WIDTH: f32 = 640.0;
 
 /// 常用快捷 Emoji 预设列表。
 const QUICK_EMOJIS: &[&str] = &["💼", "🏠", "📧", "⭐", "🚀", "🎨", "🌿", "📮"];
-
-/// IMAP / SMTP 加密方式下拉选项。
-const SECURITY_OPTIONS: &[(&str, bool)] = &[("SSL/TLS", true), ("STARTTLS", false)];
 
 /// 逐账号实时推送覆盖下拉选项。
 const PUSH_OVERRIDE_OPTIONS: &[(&str, Option<bool>)] = &[
@@ -576,8 +575,35 @@ pub(crate) struct AccountFormState {
     pub(crate) auto_empty_trash_days: u32,
     pub(crate) auto_empty_junk_days: u32,
     pub(crate) hidden_folders: Vec<String>,
+    pub(crate) new_advanced_expanded: bool,
+    pub(crate) hidden_folders_expanded: bool,
+    pub(crate) confirm_delete_sig: bool,
     pub(crate) validation_error: Option<SharedString>,
     initial_fingerprint: String,
+}
+
+/// 账号列表中显示的协议/认证类型胶囊文案及是否为强调样式（OAuth2）。
+fn account_protocol_badge(auth_backend: AuthBackend) -> (&'static str, bool) {
+    match auth_backend {
+        AuthBackend::MicrosoftGraphOAuth2 => ("OAuth2", true),
+        AuthBackend::Password => ("IMAP", false),
+    }
+}
+
+/// 切换加密协议时自动联动标准默认端口（自定义端口保持不变）。
+fn linked_port_for_security(
+    current_port: &str,
+    is_imap: bool,
+    next_tls: bool,
+) -> Option<&'static str> {
+    let trimmed = current_port.trim();
+    match (is_imap, next_tls) {
+        (true, true) if matches!(trimmed, "" | "143") => Some("993"),
+        (true, false) if matches!(trimmed, "" | "993") => Some("143"),
+        (false, true) if matches!(trimmed, "" | "587") => Some("465"),
+        (false, false) if matches!(trimmed, "" | "465") => Some("587"),
+        _ => None,
+    }
 }
 
 fn normalize_initial_label(label: Option<&str>, email: &str) -> (String, bool) {
@@ -945,6 +971,7 @@ impl AccountFormState {
             &imap_pass,
             &smtp_host,
             &smtp_port,
+            &alias_email_input,
         ] {
             cx.subscribe(watched, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -952,6 +979,22 @@ impl AccountFormState {
                     cx.notify();
                 }
             })
+            .detach();
+        }
+
+        for alias_input in [&alias_name_input, &alias_email_input, &alias_reply_to_input] {
+            cx.subscribe_in(
+                alias_input,
+                window,
+                |this, _, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. })
+                        && !this.app.read(cx).demo_mode
+                    {
+                        this.form.try_add_alias(window, cx);
+                        cx.notify();
+                    }
+                },
+            )
             .detach();
         }
 
@@ -1020,6 +1063,9 @@ impl AccountFormState {
             auto_empty_trash_days: cfg.auto_empty_trash_days,
             auto_empty_junk_days: cfg.auto_empty_junk_days,
             hidden_folders: cfg.hidden_folders,
+            new_advanced_expanded: false,
+            hidden_folders_expanded: false,
+            confirm_delete_sig: false,
             validation_error: None,
             initial_fingerprint: String::new(),
         };
@@ -1128,6 +1174,9 @@ impl AccountFormState {
         self.auto_empty_trash_days = c.auto_empty_trash_days;
         self.auto_empty_junk_days = c.auto_empty_junk_days;
         self.hidden_folders = c.hidden_folders;
+        self.new_advanced_expanded = false;
+        self.hidden_folders_expanded = false;
+        self.confirm_delete_sig = false;
         self.validation_error = None;
         self.snapshot_clean(cx);
     }
@@ -1201,11 +1250,63 @@ impl AccountFormState {
         self.sync_active_signature_from_inputs(cx);
         self.active_sig_idx = idx;
         self.sig_preview = false;
+        self.confirm_delete_sig = false;
         let sig = self.signatures[idx].clone();
         self.sig_name_input
             .update(cx, |s, cx| s.set_value(sig.name, window, cx));
         self.signature
             .update(cx, |s, cx| s.set_value(sig.body, window, cx));
+    }
+
+    /// 校验并添加发信别名（供「添加别名」按钮与输入框回车共用）。
+    pub(crate) fn try_add_alias(&mut self, window: &mut Window, cx: &mut App) -> bool {
+        let email = self.alias_email_input.read(cx).value().trim().to_string();
+        if email.is_empty() || !email.contains('@') {
+            self.validation_error = Some("请输入有效的别名邮箱地址".into());
+            return false;
+        }
+        let name = self.alias_name_input.read(cx).value().trim().to_string();
+        let reply_to = self
+            .alias_reply_to_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let is_default = self.aliases.is_empty();
+        self.aliases.push(SendAsAlias {
+            name,
+            email,
+            reply_to,
+            is_default,
+        });
+        self.alias_name_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.alias_email_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.alias_reply_to_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.validation_error = None;
+        true
+    }
+
+    /// 切换 IMAP 加密协议并在端口为标准默认值（993 / 143）时自动联动。
+    pub(crate) fn set_imap_security(&mut self, next_tls: bool, window: &mut Window, cx: &mut App) {
+        self.imap_tls = next_tls;
+        let current_port = self.imap_port.read(cx).value().to_string();
+        if let Some(next_port) = linked_port_for_security(&current_port, true, next_tls) {
+            self.imap_port
+                .update(cx, |s, cx| s.set_value(next_port, window, cx));
+        }
+    }
+
+    /// 切换 SMTP 加密协议并在端口为标准默认值（465 / 587）时自动联动。
+    pub(crate) fn set_smtp_security(&mut self, next_tls: bool, window: &mut Window, cx: &mut App) {
+        self.smtp_tls = next_tls;
+        let current_port = self.smtp_port.read(cx).value().to_string();
+        if let Some(next_port) = linked_port_for_security(&current_port, false, next_tls) {
+            self.smtp_port
+                .update(cx, |s, cx| s.set_value(next_port, window, cx));
+        }
     }
 
     fn fingerprint(&self, cx: &App) -> String {
@@ -1518,7 +1619,6 @@ pub(crate) fn render_list_page(
     let muted_fg = p.text_muted;
     let surface_raised = p.surface_raised;
     let surface = p.surface;
-    let danger = p.danger;
 
     let mut card = v_flex()
         .w_full()
@@ -1586,6 +1686,7 @@ pub(crate) fn render_list_page(
                 acc.email.clone()
             };
             let brand = brand_for_account(acc);
+            let (protocol_label, is_oauth_pill) = account_protocol_badge(acc.auth_backend);
             let enabled = acc.enabled;
             let app_for_toggle = app_entity.clone();
             let app_for_drop = app_entity.clone();
@@ -1622,7 +1723,7 @@ pub(crate) fn render_list_page(
                     on_edit_row(acc_id, window, cx);
                 });
 
-            if !demo_mode {
+            if !demo_mode && total > 1 {
                 row = row
                     .on_drag(drag_payload, |drag, _, _, cx| cx.new(|_| drag.clone()))
                     .drag_over::<AccountRowDrag>(move |style, dragged, _, _| {
@@ -1646,11 +1747,13 @@ pub(crate) fn render_list_page(
             }
 
             row = row
-                .child(
-                    Icon::new(IconName::GripVertical)
-                        .small()
-                        .text_color(muted_fg.opacity(if demo_mode { 0.3 } else { 0.75 })),
-                )
+                .when(total > 1, |el| {
+                    el.child(
+                        Icon::new(IconName::GripVertical)
+                            .small()
+                            .text_color(muted_fg.opacity(if demo_mode { 0.3 } else { 0.75 })),
+                    )
+                })
                 .child(div().when(!enabled, |el| el.opacity(0.55)).child(circle))
                 .child(
                     v_flex()
@@ -1678,25 +1781,26 @@ pub(crate) fn render_list_page(
                 )
                 .child(
                     div()
-                        .w(px(44.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .flex_shrink_0()
-                        .child(render_brand_mark(brand, 24.0)),
-                )
-                .child(
-                    div()
                         .px_2()
                         .py_0p5()
                         .rounded(px(6.0))
-                        .bg(surface)
+                        .bg(if is_oauth_pill {
+                            p.accent_soft()
+                        } else {
+                            surface
+                        })
                         .border_1()
-                        .border_color(border)
+                        .border_color(if is_oauth_pill {
+                            accent.opacity(0.35)
+                        } else {
+                            border
+                        })
                         .text_xs()
-                        .text_color(muted_fg)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if is_oauth_pill { accent } else { muted_fg })
+                        .when(!enabled, |el| el.opacity(0.65))
                         .flex_shrink_0()
-                        .child("KiteMail"),
+                        .child(protocol_label),
                 )
                 .child(
                     div()
@@ -1735,17 +1839,19 @@ pub(crate) fn render_list_page(
         }
     }
 
+    let app_for_feedback_close = app_entity.clone();
     v_flex()
         .id("accounts-list-scroll")
         .flex_1()
         .min_h_0()
         .px_6()
         .py_5()
+        .items_center()
         .overflow_y_scrollbar()
         .child(
             v_flex()
                 .w_full()
-                .max_w(px(CARD_MAX_WIDTH))
+                .max_w(px(ACCOUNTS_CARD_MAX_WIDTH))
                 .mx_auto()
                 .gap_4()
                 .child(
@@ -1755,23 +1861,12 @@ pub(crate) fn render_list_page(
                         .justify_between()
                         .gap_3()
                         .child(
-                            v_flex()
+                            div()
                                 .flex_1()
                                 .min_w_0()
-                                .gap_0p5()
-                                .child(
-                                    div()
-                                        .text_lg()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(text)
-                                        .child("邮箱账号"),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(muted_fg)
-                                        .child("管理已连接的邮箱账号，拖拽调整侧栏显示顺序"),
-                                ),
+                                .text_xs()
+                                .text_color(muted_fg)
+                                .child("管理已连接的邮箱账号，拖拽调整侧栏显示顺序"),
                         )
                         .when(!demo_mode, |el| {
                             let on_new_hdr = on_new.clone();
@@ -1813,28 +1908,122 @@ pub(crate) fn render_list_page(
                     )
                 })
                 .when_some(cfg_feedback.as_ref(), |el, (ok, msg)| {
-                    el.child(
-                        div()
-                            .px_3()
-                            .py_2()
-                            .rounded(px(8.0))
-                            .border_1()
-                            .border_color(if *ok {
-                                accent.opacity(0.45)
-                            } else {
-                                danger.opacity(0.45)
-                            })
-                            .bg(if *ok {
-                                p.accent_soft()
-                            } else {
-                                danger.opacity(0.10)
-                            })
-                            .text_xs()
-                            .text_color(if *ok { accent } else { danger })
-                            .child(msg.clone()),
-                    )
+                    let app_close = app_for_feedback_close.clone();
+                    el.child(render_feedback_banner(
+                        *ok,
+                        msg.clone(),
+                        Some((
+                            ElementId::from("acct-list-feedback-close"),
+                            Rc::new(move |_, cx| {
+                                app_close.update(cx, |app, cx| {
+                                    app.cfg_feedback = None;
+                                    cx.notify();
+                                });
+                            }),
+                        )),
+                        p,
+                    ))
                 })
                 .child(card),
+        )
+        .into_any_element()
+}
+
+type FeedbackCloseCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// 统一状态反馈横幅（带状态图标、描边底色与可选关闭按钮）。
+fn render_feedback_banner(
+    ok: bool,
+    msg: SharedString,
+    close: Option<(ElementId, FeedbackCloseCallback)>,
+    p: &HylkiPalette,
+) -> AnyElement {
+    let fg = if ok { p.accent } else { p.danger };
+    let border_col = fg.opacity(0.45);
+    let bg_col = if ok {
+        p.accent_soft()
+    } else {
+        p.danger.opacity(0.10)
+    };
+    let status_icon = if ok {
+        IconName::CircleCheck
+    } else {
+        IconName::TriangleAlert
+    };
+
+    h_flex()
+        .w_full()
+        .px_3()
+        .py_2()
+        .gap_2()
+        .items_center()
+        .justify_between()
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(border_col)
+        .bg(bg_col)
+        .child(
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_2()
+                .items_center()
+                .child(Icon::new(status_icon).small().text_color(fg))
+                .child(div().flex_1().min_w_0().text_xs().text_color(fg).child(msg)),
+        )
+        .when_some(close, |el, (id, close_cb)| {
+            el.child(
+                Button::new(id)
+                    .ghost()
+                    .compact()
+                    .icon(IconName::X)
+                    .tooltip("关闭提示")
+                    .on_click(move |_, window, cx| {
+                        close_cb(window, cx);
+                    }),
+            )
+        })
+        .into_any_element()
+}
+
+/// 2 项加密协议分段切换（SSL/TLS / STARTTLS）。
+fn render_security_segmented(
+    id_prefix: &'static str,
+    tls_selected: bool,
+    demo_mode: bool,
+    p: &HylkiPalette,
+    on_change: impl Fn(bool, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let cb = Rc::new(on_change);
+    let cb_starttls = Rc::clone(&cb);
+    h_flex()
+        .gap_1()
+        .p_0p5()
+        .rounded(px(8.0))
+        .bg(p.surface)
+        .border_1()
+        .border_color(p.border)
+        .child(
+            Button::new((id_prefix, 0usize))
+                .ghost()
+                .compact()
+                .disabled(demo_mode)
+                .selected(tls_selected)
+                .label("SSL/TLS")
+                .on_click(move |_, window, cx| {
+                    cb(true, window, cx);
+                }),
+        )
+        .child(
+            Button::new((id_prefix, 1usize))
+                .ghost()
+                .compact()
+                .disabled(demo_mode)
+                .selected(!tls_selected)
+                .label("STARTTLS")
+                .on_click(move |_, window, cx| {
+                    cb_starttls(false, window, cx);
+                }),
         )
         .into_any_element()
 }
@@ -1851,6 +2040,29 @@ fn form_entry_row(label: &str, control: AnyElement, muted_fg: Hsla) -> AnyElemen
         .child(
             div()
                 .w(px(128.0))
+                .flex_shrink_0()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(muted_fg)
+                .child(SharedString::from(label.to_string())),
+        )
+        .child(div().flex_1().min_w_0().child(control))
+        .into_any_element()
+}
+
+/// 表单内多行/双行输入行（左标签顶部对齐首行控件）。
+fn form_entry_row_top(label: &str, control: AnyElement, muted_fg: Hsla) -> AnyElement {
+    h_flex()
+        .w_full()
+        .min_h(px(56.0))
+        .px_4()
+        .py_2p5()
+        .gap_3()
+        .items_start()
+        .child(
+            div()
+                .w(px(128.0))
+                .pt_1p5()
                 .flex_shrink_0()
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
@@ -1897,6 +2109,13 @@ pub(crate) fn render_editor_page(
         p.border,
         p.surface,
     );
+    let is_verifying = cfg_feedback
+        .as_ref()
+        .is_some_and(|(ok, msg)| *ok && msg.as_ref() == "正在验证 IMAP / SMTP 连接...");
+    let is_saving = cfg_feedback
+        .as_ref()
+        .is_some_and(|(ok, msg)| *ok && msg.as_ref() == "正在保存凭据并启动同步...");
+    let is_busy_feedback = is_verifying || is_saving;
 
     let sync_status_text = match editing_id.and_then(|id| folders_by_account.get(&id)) {
         Some(folders) if !folders.is_empty() => {
@@ -2100,32 +2319,61 @@ pub(crate) fn render_editor_page(
         ));
 
         let win_for_imap_sec = cx.entity();
-        account_rows.push(form_entry_row(
+        account_rows.push(form_entry_row_top(
             "IMAP 服务器",
-            h_flex()
+            v_flex()
                 .w_full()
                 .gap_2()
-                .items_center()
-                .child(div().flex_1().min_w_0().child(Input::new(&form.imap_host)))
+                .child(div().w_full().child(Input::new(&form.imap_host)))
                 .child(
-                    div()
-                        .w(px(74.0))
-                        .flex_shrink_0()
-                        .child(Input::new(&form.imap_port)),
+                    h_flex()
+                        .w_full()
+                        .gap_3()
+                        .items_center()
+                        .flex_wrap()
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted_fg)
+                                        .flex_shrink_0()
+                                        .child("端口"),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(84.0))
+                                        .flex_shrink_0()
+                                        .child(Input::new(&form.imap_port)),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted_fg)
+                                        .flex_shrink_0()
+                                        .child("加密"),
+                                )
+                                .child(render_security_segmented(
+                                    "acct-imap-sec",
+                                    form.imap_tls,
+                                    demo_mode,
+                                    p,
+                                    move |tls, window, cx| {
+                                        win_for_imap_sec.update(cx, |win, cx| {
+                                            win.form.set_imap_security(tls, window, cx);
+                                            cx.notify();
+                                        });
+                                    },
+                                )),
+                        ),
                 )
-                .child(combo_button(
-                    "acct-imap-sec",
-                    if form.imap_tls { "SSL/TLS" } else { "STARTTLS" },
-                    SECURITY_OPTIONS,
-                    form.imap_tls,
-                    demo_mode,
-                    move |tls, _, cx| {
-                        win_for_imap_sec.update(cx, |win, cx| {
-                            win.form.imap_tls = tls;
-                            cx.notify();
-                        });
-                    },
-                ))
                 .into_any_element(),
             muted_fg,
         ));
@@ -2134,65 +2382,108 @@ pub(crate) fn render_editor_page(
             Input::new(&form.imap_user).into_any_element(),
             muted_fg,
         ));
-        account_rows.push(form_entry_row(
-            if editing_id.is_some() {
-                "密码 / 授权码（留空保留）"
-            } else {
-                "密码 / 授权码"
-            },
-            Input::new(&form.imap_pass).mask_toggle().into_any_element(),
-            muted_fg,
-        ));
+        if editing_id.is_some() {
+            account_rows.push(form_entry_row_top(
+                "密码 / 授权码",
+                v_flex()
+                    .w_full()
+                    .gap_1()
+                    .child(Input::new(&form.imap_pass).mask_toggle())
+                    .child(div().text_xs().text_color(muted_fg).child("留空保留原密码"))
+                    .into_any_element(),
+                muted_fg,
+            ));
+        } else {
+            account_rows.push(form_entry_row(
+                "密码 / 授权码",
+                Input::new(&form.imap_pass).mask_toggle().into_any_element(),
+                muted_fg,
+            ));
+        }
 
         let win_for_smtp_sec = cx.entity();
-        account_rows.push(form_entry_row(
+        account_rows.push(form_entry_row_top(
             "SMTP 服务器",
-            h_flex()
+            v_flex()
                 .w_full()
                 .gap_2()
-                .items_center()
-                .child(div().flex_1().min_w_0().child(Input::new(&form.smtp_host)))
+                .child(div().w_full().child(Input::new(&form.smtp_host)))
                 .child(
-                    div()
-                        .w(px(74.0))
-                        .flex_shrink_0()
-                        .child(Input::new(&form.smtp_port)),
+                    h_flex()
+                        .w_full()
+                        .gap_3()
+                        .items_center()
+                        .flex_wrap()
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted_fg)
+                                        .flex_shrink_0()
+                                        .child("端口"),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(84.0))
+                                        .flex_shrink_0()
+                                        .child(Input::new(&form.smtp_port)),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted_fg)
+                                        .flex_shrink_0()
+                                        .child("加密"),
+                                )
+                                .child(render_security_segmented(
+                                    "acct-smtp-sec",
+                                    form.smtp_tls,
+                                    demo_mode,
+                                    p,
+                                    move |tls, window, cx| {
+                                        win_for_smtp_sec.update(cx, |win, cx| {
+                                            win.form.set_smtp_security(tls, window, cx);
+                                            cx.notify();
+                                        });
+                                    },
+                                )),
+                        ),
                 )
-                .child(combo_button(
-                    "acct-smtp-sec",
-                    if form.smtp_tls { "SSL/TLS" } else { "STARTTLS" },
-                    SECURITY_OPTIONS,
-                    form.smtp_tls,
-                    demo_mode,
-                    move |tls, _, cx| {
-                        win_for_smtp_sec.update(cx, |win, cx| {
-                            win.form.smtp_tls = tls;
-                            cx.notify();
-                        });
-                    },
-                ))
                 .into_any_element(),
             muted_fg,
         ));
 
         account_rows.push(
             h_flex()
+                .id("acct-smtp-separate-row")
                 .w_full()
                 .min_h(px(48.0))
                 .px_4()
                 .py_2()
                 .items_center()
                 .justify_between()
+                .when(!demo_mode, |el| {
+                    el.hover(move |s| s.bg(surface.opacity(0.65)))
+                })
                 .child(
                     div()
                         .text_sm()
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(text)
+                        .text_color(if demo_mode { muted_fg } else { text })
                         .child("SMTP 使用独立用户名与授权码"),
                 )
                 .child(
                     Switch::new("acct-smtp-separate")
                         .checked(form.smtp_separate)
+                        .disabled(demo_mode)
                         .on_click(cx.listener(|this, next: &bool, _, cx| {
                             this.form.smtp_separate = *next;
                             cx.notify();
@@ -2207,11 +2498,24 @@ pub(crate) fn render_editor_page(
                 Input::new(&form.smtp_user).into_any_element(),
                 muted_fg,
             ));
-            account_rows.push(form_entry_row(
-                "SMTP 授权码",
-                Input::new(&form.smtp_pass).mask_toggle().into_any_element(),
-                muted_fg,
-            ));
+            if editing_id.is_some() {
+                account_rows.push(form_entry_row_top(
+                    "SMTP 授权码",
+                    v_flex()
+                        .w_full()
+                        .gap_1()
+                        .child(Input::new(&form.smtp_pass).mask_toggle())
+                        .child(div().text_xs().text_color(muted_fg).child("留空保留原密码"))
+                        .into_any_element(),
+                    muted_fg,
+                ));
+            } else {
+                account_rows.push(form_entry_row(
+                    "SMTP 授权码",
+                    Input::new(&form.smtp_pass).mask_toggle().into_any_element(),
+                    muted_fg,
+                ));
+            }
         }
 
         let app_for_verify = app_entity.clone();
@@ -2233,9 +2537,22 @@ pub(crate) fn render_editor_page(
                     Button::new("acct-verify-btn")
                         .outline()
                         .compact()
-                        .disabled(demo_mode)
-                        .label("测试连接")
+                        .disabled(demo_mode || is_verifying)
+                        .label(if is_verifying {
+                            "测试中…"
+                        } else {
+                            "测试连接"
+                        })
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            let is_busy =
+                                app_for_verify.read(cx).cfg_feedback.as_ref().is_some_and(
+                                    |(ok, msg)| {
+                                        *ok && msg.as_ref() == "正在验证 IMAP / SMTP 连接..."
+                                    },
+                                );
+                            if app_for_verify.read(cx).demo_mode || is_busy {
+                                return;
+                            }
                             let existing = app_for_verify.read(cx).accounts.clone();
                             let (cfg, imap_pwd, smtp_pwd) = this.form.collect(&existing, cx);
                             app_for_verify.update(cx, |app, cx| {
@@ -2249,6 +2566,7 @@ pub(crate) fn render_editor_page(
 
     account_rows.push(
         h_flex()
+            .id("acct-in-unified-row")
             .w_full()
             .min_h(px(52.0))
             .px_4()
@@ -2256,6 +2574,9 @@ pub(crate) fn render_editor_page(
             .gap_3()
             .items_center()
             .justify_between()
+            .when(!demo_mode, |el| {
+                el.hover(move |s| s.bg(surface.opacity(0.65)))
+            })
             .child(
                 v_flex()
                     .flex_1()
@@ -2265,7 +2586,7 @@ pub(crate) fn render_editor_page(
                         div()
                             .text_sm()
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(text)
+                            .text_color(if demo_mode { muted_fg } else { text })
                             .child("在「所有收件箱」中显示"),
                     )
                     .child(
@@ -2278,6 +2599,7 @@ pub(crate) fn render_editor_page(
             .child(
                 Switch::new("acct-in-unified")
                     .checked(form.in_unified)
+                    .disabled(demo_mode)
                     .on_click(cx.listener(|this, next: &bool, _, cx| {
                         this.form.in_unified = *next;
                         cx.notify();
@@ -2354,10 +2676,11 @@ pub(crate) fn render_editor_page(
     let swatches = ACCOUNT_ACCENT_COLORS
         .iter()
         .enumerate()
-        .map(|(idx, (hex, _name))| {
+        .map(|(idx, (hex, name))| {
             let selected = effective_hex.eq_ignore_ascii_case(hex);
             let swatch_color = avatar::parse_hex_color(hex).unwrap_or(accent);
             let hex_owned = (*hex).to_string();
+            let color_name = *name;
             div()
                 .id(("acct-swatch", idx))
                 .size(px(26.0))
@@ -2369,6 +2692,7 @@ pub(crate) fn render_editor_page(
                 .flex()
                 .items_center()
                 .justify_center()
+                .tooltip(move |window, cx| Tooltip::new(color_name).build(window, cx))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.form.color = Some(hex_owned.clone());
                     cx.notify();
@@ -2407,6 +2731,7 @@ pub(crate) fn render_editor_page(
             .justify_between()
             .child(
                 div()
+                    .flex_shrink_0()
                     .text_sm()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(text)
@@ -2777,7 +3102,7 @@ pub(crate) fn render_editor_page(
         Some(setting_group(
             "存储空间",
             None,
-            CARD_MAX_WIDTH,
+            ACCOUNTS_CARD_MAX_WIDTH,
             vec![h_flex()
                 .w_full()
                 .min_h(px(54.0))
@@ -2864,20 +3189,35 @@ pub(crate) fn render_editor_page(
                 .child(
                     h_flex()
                         .gap_1p5()
+                        .items_center()
                         .flex_shrink_0()
-                        .child(
+                        .child(if is_def {
+                            div()
+                                .px_2()
+                                .py_0p5()
+                                .rounded(px(6.0))
+                                .bg(p.accent_soft())
+                                .border_1()
+                                .border_color(accent.opacity(0.35))
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(accent)
+                                .child("默认")
+                                .into_any_element()
+                        } else {
                             Button::new(("acct-alias-default", idx))
                                 .outline()
                                 .compact()
                                 .disabled(demo_mode)
-                                .label(if is_def { "默认" } else { "设为默认" })
+                                .label("设为默认")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     for (i, item) in this.form.aliases.iter_mut().enumerate() {
                                         item.is_default = i == idx;
                                     }
                                     cx.notify();
-                                })),
-                        )
+                                }))
+                                .into_any_element()
+                        })
                         .child(
                             Button::new(("acct-alias-del", idx))
                                 .ghost()
@@ -2887,7 +3227,10 @@ pub(crate) fn render_editor_page(
                                 .tooltip("移除此别名")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if idx < this.form.aliases.len() {
-                                        this.form.aliases.remove(idx);
+                                        let removed = this.form.aliases.remove(idx);
+                                        if removed.is_default && !this.form.aliases.is_empty() {
+                                            this.form.aliases[0].is_default = true;
+                                        }
                                         cx.notify();
                                     }
                                 })),
@@ -2901,86 +3244,74 @@ pub(crate) fn render_editor_page(
             .w_full()
             .px_4()
             .py_3()
-            .gap_2()
+            .gap_2p5()
             .child(
                 h_flex()
                     .w_full()
                     .gap_2()
                     .child(
-                        div()
+                        v_flex()
                             .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(muted_fg)
+                                    .child("显示名称（可选）"),
+                            )
                             .child(Input::new(&form.alias_name_input).cleanable(true)),
                     )
                     .child(
-                        div()
+                        v_flex()
                             .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(muted_fg)
+                                    .child("别名邮箱地址"),
+                            )
                             .child(Input::new(&form.alias_email_input).cleanable(true)),
                     ),
             )
             .child(
-                h_flex()
+                v_flex()
                     .w_full()
-                    .gap_2()
-                    .items_center()
+                    .gap_1()
                     .child(
                         div()
-                            .flex_1()
-                            .child(Input::new(&form.alias_reply_to_input).cleanable(true)),
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(muted_fg)
+                            .child("Reply-To 回复地址（可选）"),
                     )
                     .child(
-                        Button::new("acct-alias-add")
-                            .outline()
-                            .compact()
-                            .disabled(demo_mode)
-                            .icon(IconName::Plus)
-                            .label("添加别名")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                let email = this
-                                    .form
-                                    .alias_email_input
-                                    .read(cx)
-                                    .value()
-                                    .trim()
-                                    .to_string();
-                                if email.is_empty() || !email.contains('@') {
-                                    this.form.validation_error =
-                                        Some("请输入有效的别名邮箱地址".into());
-                                    cx.notify();
-                                    return;
-                                }
-                                let name = this
-                                    .form
-                                    .alias_name_input
-                                    .read(cx)
-                                    .value()
-                                    .trim()
-                                    .to_string();
-                                let reply_to = this
-                                    .form
-                                    .alias_reply_to_input
-                                    .read(cx)
-                                    .value()
-                                    .trim()
-                                    .to_string();
-                                let is_default = this.form.aliases.is_empty();
-                                this.form.aliases.push(SendAsAlias {
-                                    name,
-                                    email,
-                                    reply_to,
-                                    is_default,
-                                });
-                                this.form
-                                    .alias_name_input
-                                    .update(cx, |s, cx| s.set_value("", window, cx));
-                                this.form
-                                    .alias_email_input
-                                    .update(cx, |s, cx| s.set_value("", window, cx));
-                                this.form
-                                    .alias_reply_to_input
-                                    .update(cx, |s, cx| s.set_value("", window, cx));
-                                this.form.validation_error = None;
-                                cx.notify();
-                            })),
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&form.alias_reply_to_input).cleanable(true)),
+                            )
+                            .child(
+                                Button::new("acct-alias-add")
+                                    .outline()
+                                    .compact()
+                                    .disabled(demo_mode)
+                                    .icon(IconName::Plus)
+                                    .label("添加别名")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.form.try_add_alias(window, cx);
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             )
             .into_any_element(),
@@ -2988,7 +3319,7 @@ pub(crate) fn render_editor_page(
     let aliases_group = setting_group(
         "发信别名",
         Some("为一个账号配置多个发件身份（名称 + 邮箱 + Reply-To），写信时可在发件人中切换"),
-        CARD_MAX_WIDTH,
+        ACCOUNTS_CARD_MAX_WIDTH,
         alias_rows,
         p,
     );
@@ -3041,7 +3372,7 @@ pub(crate) fn render_editor_page(
                     cx.notify();
                 })),
         )
-        .when(sig_count > 1, |el| {
+        .when(sig_count > 1 && !form.confirm_delete_sig, |el| {
             el.child(
                 Button::new("acct-sig-del")
                     .ghost()
@@ -3049,34 +3380,21 @@ pub(crate) fn render_editor_page(
                     .disabled(demo_mode)
                     .icon(IconName::Trash)
                     .tooltip("删除当前签名")
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if this.form.signatures.len() <= 1 {
-                            return;
-                        }
-                        let rm_idx = this.form.active_sig_idx;
-                        this.form.signatures.remove(rm_idx);
-                        let next_idx = rm_idx.min(this.form.signatures.len() - 1);
-                        this.form.active_sig_idx = next_idx;
-                        this.form.sig_preview = false;
-                        let sig = this.form.signatures[next_idx].clone();
-                        this.form
-                            .sig_name_input
-                            .update(cx, |s, cx| s.set_value(sig.name, window, cx));
-                        this.form
-                            .signature
-                            .update(cx, |s, cx| s.set_value(sig.body, window, cx));
-                        adjust_default_sig_after_remove(
-                            &mut this.form.default_new_signature,
-                            rm_idx,
-                        );
-                        adjust_default_sig_after_remove(
-                            &mut this.form.default_reply_signature,
-                            rm_idx,
-                        );
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.form.confirm_delete_sig = true;
                         cx.notify();
                     })),
             )
         });
+
+    let active_sig_label = {
+        let live_name = form.sig_name_input.read(cx).value().trim().to_string();
+        if !live_name.is_empty() {
+            live_name
+        } else {
+            format!("签名 {}", active_sig_idx + 1)
+        }
+    };
 
     let mut sig_choice_options: Vec<(SharedString, String)> =
         vec![(SharedString::from("不使用签名"), String::new())];
@@ -3120,7 +3438,7 @@ pub(crate) fn render_editor_page(
             .id("acct-sig-preview")
             .w_full()
             .h(px(150.0))
-            .overflow_y_scroll()
+            .overflow_y_scrollbar()
             .child(
                 TextView::html("acct-sig-preview-text", html)
                     .selectable(true)
@@ -3136,68 +3454,175 @@ pub(crate) fn render_editor_page(
     let signature_group = setting_group(
         "签名",
         Some("支持多个命名 HTML/纯文本签名，并分别指定新邮件与回复/转发默认签名"),
-        CARD_MAX_WIDTH,
+        ACCOUNTS_CARD_MAX_WIDTH,
         vec![
             v_flex()
                 .w_full()
                 .p_3()
                 .gap_2p5()
                 .child(sig_tabs)
+                .when(sig_count > 1 && form.confirm_delete_sig, |el| {
+                    el.child(
+                        h_flex()
+                            .w_full()
+                            .px_3()
+                            .py_2()
+                            .gap_2()
+                            .items_center()
+                            .justify_between()
+                            .rounded(px(8.0))
+                            .bg(danger.opacity(0.08))
+                            .border_1()
+                            .border_color(danger.opacity(0.45))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(danger)
+                                    .truncate()
+                                    .child(SharedString::from(format!(
+                                        "确定删除签名「{active_sig_label}」？"
+                                    ))),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .flex_shrink_0()
+                                    .child(
+                                        Button::new("acct-sig-del-cancel")
+                                            .outline()
+                                            .compact()
+                                            .label("取消")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.form.confirm_delete_sig = false;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("acct-sig-del-confirm")
+                                            .danger()
+                                            .compact()
+                                            .icon(IconName::Trash)
+                                            .label("确认删除")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.form.confirm_delete_sig = false;
+                                                if this.form.signatures.len() <= 1 {
+                                                    return;
+                                                }
+                                                let rm_idx = this.form.active_sig_idx;
+                                                this.form.signatures.remove(rm_idx);
+                                                let next_idx =
+                                                    rm_idx.min(this.form.signatures.len() - 1);
+                                                this.form.active_sig_idx = next_idx;
+                                                this.form.sig_preview = false;
+                                                let sig = this.form.signatures[next_idx].clone();
+                                                this.form.sig_name_input.update(cx, |s, cx| {
+                                                    s.set_value(sig.name, window, cx)
+                                                });
+                                                this.form.signature.update(cx, |s, cx| {
+                                                    s.set_value(sig.body, window, cx)
+                                                });
+                                                adjust_default_sig_after_remove(
+                                                    &mut this.form.default_new_signature,
+                                                    rm_idx,
+                                                );
+                                                adjust_default_sig_after_remove(
+                                                    &mut this.form.default_reply_signature,
+                                                    rm_idx,
+                                                );
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                })
+                .child(
+                    div()
+                        .w_full()
+                        .child(Input::new(&form.sig_name_input).cleanable(true)),
+                )
                 .child(
                     h_flex()
                         .w_full()
                         .gap_2()
                         .items_center()
+                        .justify_between()
                         .child(
-                            div()
-                                .flex_1()
-                                .child(Input::new(&form.sig_name_input).cleanable(true)),
+                            h_flex()
+                                .gap_1()
+                                .p_0p5()
+                                .rounded(px(8.0))
+                                .bg(surface)
+                                .border_1()
+                                .border_color(border)
+                                .child(
+                                    Button::new("acct-sig-mode-plain")
+                                        .ghost()
+                                        .compact()
+                                        .disabled(demo_mode)
+                                        .selected(!active_sig_is_html)
+                                        .label("纯文本")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(sig) =
+                                                this.form.signatures.get_mut(active_sig_idx)
+                                            {
+                                                sig.is_html = false;
+                                            }
+                                            this.form.sig_preview = false;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("acct-sig-mode-html")
+                                        .ghost()
+                                        .compact()
+                                        .disabled(demo_mode)
+                                        .selected(active_sig_is_html)
+                                        .label("HTML")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(sig) =
+                                                this.form.signatures.get_mut(active_sig_idx)
+                                            {
+                                                sig.is_html = true;
+                                            }
+                                            this.form.sig_preview = false;
+                                            cx.notify();
+                                        })),
+                                ),
                         )
                         .child(
-                            Button::new("acct-sig-html-toggle")
-                                .outline()
-                                .compact()
-                                .disabled(demo_mode)
-                                .label(if active_sig_is_html {
-                                    "HTML 模式"
-                                } else {
-                                    "纯文本模式"
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(sig) = this.form.signatures.get_mut(active_sig_idx)
-                                    {
-                                        sig.is_html = !sig.is_html;
-                                    }
-                                    this.form.sig_preview = false;
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("acct-sig-import")
-                                .ghost()
-                                .compact()
-                                .disabled(demo_mode)
-                                .label("导入 HTML…")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.import_signature_file(window, cx);
-                                })),
-                        )
-                        .when(active_sig_is_html, |el| {
-                            el.child(
-                                Button::new("acct-sig-preview-btn")
-                                    .ghost()
-                                    .compact()
-                                    .label(if form.sig_preview {
-                                        "编辑源码"
-                                    } else {
-                                        "预览"
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.form.sig_preview = !this.form.sig_preview;
-                                        cx.notify();
-                                    })),
-                            )
-                        }),
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .child(
+                                    Button::new("acct-sig-import")
+                                        .ghost()
+                                        .compact()
+                                        .disabled(demo_mode)
+                                        .label("导入 HTML…")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.import_signature_file(window, cx);
+                                        })),
+                                )
+                                .when(active_sig_is_html, |el| {
+                                    el.child(
+                                        Button::new("acct-sig-preview-btn")
+                                            .ghost()
+                                            .compact()
+                                            .label(if form.sig_preview {
+                                                "编辑源码"
+                                            } else {
+                                                "预览"
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.form.sig_preview = !this.form.sig_preview;
+                                                cx.notify();
+                                            })),
+                                    )
+                                }),
+                        ),
                 )
                 .child(
                     div()
@@ -3436,7 +3861,7 @@ pub(crate) fn render_editor_page(
     let special_folders_group = setting_group(
         "特殊文件夹",
         Some("绑定各标准角色对应的远端 IMAP 文件夹"),
-        CARD_MAX_WIDTH,
+        ACCOUNTS_CARD_MAX_WIDTH,
         special_rows,
         p,
     );
@@ -3731,7 +4156,13 @@ pub(crate) fn render_editor_page(
                 .into_any_element(),
         );
     } else {
-        for (idx, (fname, fpath)) in all_folder_paths.into_iter().enumerate() {
+        let total_folders = all_folder_paths.len();
+        let visible_limit = if total_folders > 6 && !form.hidden_folders_expanded {
+            6
+        } else {
+            total_folders
+        };
+        for (idx, (fname, fpath)) in all_folder_paths.into_iter().take(visible_limit).enumerate() {
             let is_hidden = form.hidden_folders.iter().any(|p| p == &fpath);
             let win_for_hf = cx.entity();
             let path_for_toggle = fpath.clone();
@@ -3785,11 +4216,42 @@ pub(crate) fn render_editor_page(
                     .into_any_element(),
             );
         }
+        if total_folders > 6 {
+            let expanded = form.hidden_folders_expanded;
+            hidden_rows.push(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_2()
+                    .justify_center()
+                    .child(
+                        Button::new("acct-hidden-folders-toggle")
+                            .ghost()
+                            .compact()
+                            .icon(if expanded {
+                                IconName::ChevronUp
+                            } else {
+                                IconName::ChevronDown
+                            })
+                            .label(if expanded {
+                                "收起文件夹列表".to_string()
+                            } else {
+                                format!("展开全部 {total_folders} 个文件夹")
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.form.hidden_folders_expanded =
+                                    !this.form.hidden_folders_expanded;
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element(),
+            );
+        }
     }
     let hidden_folders_group = setting_group(
         "隐藏文件夹",
         Some("开启后该远端文件夹将不在主窗口侧边栏显示"),
-        CARD_MAX_WIDTH,
+        ACCOUNTS_CARD_MAX_WIDTH,
         hidden_rows,
         p,
     );
@@ -3850,6 +4312,14 @@ pub(crate) fn render_editor_page(
     }
 
     let app_for_delete = app_entity.clone();
+    let app_for_top_fb_close = app_entity.clone();
+    let app_for_bottom_fb_close = app_entity.clone();
+    let app_for_bottom_save = app_entity.clone();
+    let win_for_top_err_close = cx.entity();
+    let win_for_bottom_err_close = cx.entity();
+    let is_new_mode = editing_id.is_none();
+    let new_adv_expanded = form.new_advanced_expanded;
+    let sync_group = setting_group("同步", None, ACCOUNTS_CARD_MAX_WIDTH, sync_rows, p);
 
     v_flex()
         .id("accounts-editor-scroll")
@@ -3857,11 +4327,12 @@ pub(crate) fn render_editor_page(
         .min_h_0()
         .px_6()
         .py_5()
+        .items_center()
         .overflow_y_scrollbar()
         .child(
             v_flex()
                 .w_full()
-                .max_w(px(CARD_MAX_WIDTH))
+                .max_w(px(ACCOUNTS_CARD_MAX_WIDTH))
                 .mx_auto()
                 .gap_5()
                 .child(
@@ -3946,69 +4417,206 @@ pub(crate) fn render_editor_page(
                     }
                 })
                 .when_some(form.validation_error.as_ref(), |el, err| {
-                    el.child(
-                        div()
-                            .px_3()
-                            .py_2()
-                            .rounded(px(8.0))
-                            .border_1()
-                            .border_color(danger.opacity(0.5))
-                            .bg(danger.opacity(0.10))
-                            .text_xs()
-                            .text_color(danger)
-                            .child(err.clone()),
-                    )
+                    let win_close = win_for_top_err_close.clone();
+                    el.child(render_feedback_banner(
+                        false,
+                        err.clone(),
+                        Some((
+                            ElementId::from("acct-editor-top-err-close"),
+                            Rc::new(move |_, cx| {
+                                win_close.update(cx, |win, cx| {
+                                    win.form.validation_error = None;
+                                    cx.notify();
+                                });
+                            }),
+                        )),
+                        p,
+                    ))
                 })
                 .when_some(
                     cfg_feedback
                         .as_ref()
                         .filter(|_| form.validation_error.is_none()),
                     |el, (ok, msg)| {
-                        el.child(
-                            div()
-                                .px_3()
-                                .py_2()
-                                .rounded(px(8.0))
-                                .border_1()
-                                .border_color(if *ok {
-                                    accent.opacity(0.45)
-                                } else {
-                                    danger.opacity(0.45)
-                                })
-                                .bg(if *ok {
-                                    p.accent_soft()
-                                } else {
-                                    danger.opacity(0.10)
-                                })
-                                .text_xs()
-                                .text_color(if *ok { accent } else { danger })
-                                .child(msg.clone()),
-                        )
+                        let app_close = app_for_top_fb_close.clone();
+                        let close = (!is_busy_feedback).then(|| {
+                            let cb: FeedbackCloseCallback = Rc::new(move |_, cx| {
+                                app_close.update(cx, |app, cx| {
+                                    app.cfg_feedback = None;
+                                    cx.notify();
+                                });
+                            });
+                            (ElementId::from("acct-editor-top-feedback-close"), cb)
+                        });
+                        el.child(render_feedback_banner(*ok, msg.clone(), close, p))
                     },
                 )
                 .when_some(storage_group, |el, sg| el.child(sg))
                 .child(setting_group(
                     "邮箱账号",
                     None,
-                    CARD_MAX_WIDTH,
+                    ACCOUNTS_CARD_MAX_WIDTH,
                     account_rows,
                     p,
                 ))
                 .child(setting_group(
                     "外观",
                     None,
-                    CARD_MAX_WIDTH,
+                    ACCOUNTS_CARD_MAX_WIDTH,
                     appearance_rows,
                     p,
                 ))
-                .child(aliases_group)
-                .child(signature_group)
-                .child(special_folders_group)
-                .child(setting_group("同步", None, CARD_MAX_WIDTH, sync_rows, p))
-                .child(hidden_folders_group)
-                .child(div().px_1().pb_4().text_xs().text_color(muted_fg).child(
-                    "密码与 OAuth 令牌安全保存在 Windows 凭据管理器中，本地配置仅保存非敏感设置。",
-                )),
+                .when(is_new_mode, |el| {
+                    el.child(
+                        h_flex()
+                            .id("acct-new-advanced-toggle")
+                            .w_full()
+                            .px_4()
+                            .py_3()
+                            .gap_3()
+                            .items_center()
+                            .justify_between()
+                            .rounded(px(12.0))
+                            .bg(p.surface_raised)
+                            .border_1()
+                            .border_color(border)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(surface.opacity(0.65)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.form.new_advanced_expanded =
+                                    !this.form.new_advanced_expanded;
+                                cx.notify();
+                            }))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(text)
+                                            .child("更多高级设置（可选）"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted_fg)
+                                            .child("发信别名、邮件签名、特殊文件夹映射、同步策略与隐藏文件夹"),
+                                    ),
+                            )
+                            .child(
+                                Icon::new(if new_adv_expanded {
+                                    IconName::ChevronUp
+                                } else {
+                                    IconName::ChevronDown
+                                })
+                                .small()
+                                .text_color(muted_fg),
+                            ),
+                    )
+                })
+                .when(!is_new_mode || new_adv_expanded, |el| {
+                    el.child(aliases_group)
+                        .child(signature_group)
+                        .child(special_folders_group)
+                        .child(sync_group)
+                        .child(hidden_folders_group)
+                })
+                .when_some(form.validation_error.as_ref(), |el, err| {
+                    let win_close = win_for_bottom_err_close.clone();
+                    el.child(render_feedback_banner(
+                        false,
+                        err.clone(),
+                        Some((
+                            ElementId::from("acct-editor-bottom-err-close"),
+                            Rc::new(move |_, cx| {
+                                win_close.update(cx, |win, cx| {
+                                    win.form.validation_error = None;
+                                    cx.notify();
+                                });
+                            }),
+                        )),
+                        p,
+                    ))
+                })
+                .when_some(
+                    cfg_feedback
+                        .as_ref()
+                        .filter(|_| form.validation_error.is_none()),
+                    |el, (ok, msg)| {
+                        let app_close = app_for_bottom_fb_close.clone();
+                        let close = (!is_busy_feedback).then(|| {
+                            let cb: FeedbackCloseCallback = Rc::new(move |_, cx| {
+                                app_close.update(cx, |app, cx| {
+                                    app.cfg_feedback = None;
+                                    cx.notify();
+                                });
+                            });
+                            (ElementId::from("acct-editor-bottom-feedback-close"), cb)
+                        });
+                        el.child(render_feedback_banner(*ok, msg.clone(), close, p))
+                    },
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .px_1()
+                        .pb_4()
+                        .gap_3()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(muted_fg)
+                                .child("密码与 OAuth 令牌安全保存在 Windows 凭据管理器中，本地配置仅保存非敏感设置。"),
+                        )
+                        .when(!demo_mode, |el| {
+                            el.child(
+                                Button::new("acct-editor-bottom-save")
+                                    .primary()
+                                    .disabled(is_saving)
+                                    .icon(IconName::Check)
+                                    .label(if is_saving { "保存中…" } else { "保存更改" })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let busy = app_for_bottom_save
+                                            .read(cx)
+                                            .cfg_feedback
+                                            .as_ref()
+                                            .is_some_and(|(ok, msg)| {
+                                                *ok && msg.as_ref() == "正在保存凭据并启动同步..."
+                                            });
+                                        if app_for_bottom_save.read(cx).demo_mode || busy {
+                                            return;
+                                        }
+                                        if let Err(msg) = this.form.validate_before_save(cx) {
+                                            this.form.validation_error =
+                                                Some(SharedString::from(msg));
+                                            cx.notify();
+                                            return;
+                                        }
+                                        this.form.validation_error = None;
+                                        let existing =
+                                            app_for_bottom_save.read(cx).accounts.clone();
+                                        let (cfg, imap_pwd, smtp_pwd) =
+                                            this.form.collect(&existing, cx);
+                                        app_for_bottom_save.update(cx, |app, cx| {
+                                            app.save_account_config(
+                                                cfg,
+                                                imap_pwd,
+                                                smtp_pwd,
+                                                cx,
+                                            );
+                                        });
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
+                ),
         )
         .into_any_element()
 }
@@ -4162,5 +4770,31 @@ mod tests {
         let mut none_sig = None;
         adjust_default_sig_after_remove(&mut none_sig, 0);
         assert_eq!(none_sig, None);
+    }
+
+    #[test]
+    fn account_protocol_badge_distinguishes_oauth2_and_imap() {
+        assert_eq!(
+            account_protocol_badge(AuthBackend::MicrosoftGraphOAuth2),
+            ("OAuth2", true)
+        );
+        assert_eq!(
+            account_protocol_badge(AuthBackend::Password),
+            ("IMAP", false)
+        );
+    }
+
+    #[test]
+    fn linked_port_for_security_updates_defaults_and_preserves_custom_ports() {
+        assert_eq!(linked_port_for_security("993", true, false), Some("143"));
+        assert_eq!(linked_port_for_security("143", true, true), Some("993"));
+        assert_eq!(linked_port_for_security(" 143 ", true, true), Some("993"));
+        assert_eq!(linked_port_for_security("", true, false), Some("143"));
+        assert_eq!(linked_port_for_security("1143", true, true), None);
+
+        assert_eq!(linked_port_for_security("465", false, false), Some("587"));
+        assert_eq!(linked_port_for_security("587", false, true), Some("465"));
+        assert_eq!(linked_port_for_security("", false, true), Some("465"));
+        assert_eq!(linked_port_for_security("1025", false, true), None);
     }
 }
