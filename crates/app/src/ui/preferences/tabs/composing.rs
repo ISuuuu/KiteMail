@@ -2,19 +2,21 @@
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::{h_flex, v_flex, Disableable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, AnyElement, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, SharedString, Styled, Window,
+    div, px, AnyElement, AppContext, Context, Entity, Focusable, FontWeight, InteractiveElement,
+    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use kitemail_mail_core::config::{AppPreferences, DEFAULT_ATTACHMENT_KEYWORDS};
+use kitemail_mail_core::format_reply_header;
 
 use crate::app::HylkiApp;
 use crate::theme::HylkiPalette;
 use crate::ui::preferences::widgets::{
-    bool_switch, combo_button, combo_button_dynamic, is_hit, lookup_label, setting_group,
-    setting_row, CARD_MAX_WIDTH,
+    bool_switch, combo_button, combo_button_dynamic, feedback_banner_dismissible, is_hit,
+    lookup_label, segmented_control, setting_group, setting_row, status_badge,
+    take_search_scroll_anchor, BadgeTone, CARD_MAX_WIDTH,
 };
 use crate::ui::preferences::SettingsWindow;
 
@@ -27,13 +29,23 @@ const UNDO_SEND_OPTIONS: &[(&str, u32)] = &[
     ("30 秒", 30),
 ];
 
-const SIGNATURE_POSITION_OPTIONS: &[(&str, bool)] =
-    &[("在引用内容上方", true), ("在引用内容下方", false)];
+const SIGNATURE_POSITION_OPTIONS: &[(&str, Option<gpui_kit::assets::IconName>, bool)] = &[
+    ("在引用内容上方", None, true),
+    ("在引用内容下方", None, false),
+];
+
+const REPLY_HEADER_PLACEHOLDERS: &[(&str, &str)] = &[
+    ("{name}", "插入发件人姓名 {name}"),
+    ("{address}", "插入发件人邮箱 {address}"),
+    ("{date}", "插入原邮件日期 {date}"),
+    ("{time}", "插入原邮件时间 {time}"),
+    ("{subject}", "插入原邮件主题 {subject}"),
+];
 
 pub(crate) struct ComposingTabState {
     pub(crate) reply_header_input: Entity<InputState>,
     pub(crate) attachment_keywords_input: Entity<InputState>,
-    pub(crate) feedback: Option<SharedString>,
+    pub(crate) feedback: Option<(bool, SharedString)>,
 }
 
 impl ComposingTabState {
@@ -49,23 +61,34 @@ impl ComposingTabState {
         });
         let attachment_keywords_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(DEFAULT_ATTACHMENT_KEYWORDS)
+                .placeholder("留空即关闭附件遗漏提醒；多个关键词用逗号分隔")
                 .default_value(prefs.attachment_reminder_keywords.clone())
         });
-        cx.subscribe(&reply_header_input, |this, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                let app = this.app.clone();
-                this.apply_reply_header_input(&app, cx);
-            }
-        })
+        cx.subscribe(
+            &reply_header_input,
+            |this, _, event: &InputEvent, cx| match event {
+                InputEvent::PressEnter { .. } => {
+                    let app = this.app.clone();
+                    this.apply_reply_header_input(&app, cx);
+                }
+                InputEvent::Change => {
+                    cx.notify();
+                }
+                _ => {}
+            },
+        )
         .detach();
         cx.subscribe(
             &attachment_keywords_input,
-            |this, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
+            |this, _, event: &InputEvent, cx| match event {
+                InputEvent::PressEnter { .. } => {
                     let app = this.app.clone();
                     this.apply_attachment_keywords_input(&app, cx);
                 }
+                InputEvent::Change => {
+                    cx.notify();
+                }
+                _ => {}
             },
         )
         .detach();
@@ -124,7 +147,7 @@ impl SettingsWindow {
         app_entity.update(cx, |app, cx| {
             app.mutate_preferences(cx, |p| p.reply_header_template = value);
         });
-        tab.feedback = Some(SharedString::from("已应用自定义回复引用头模板"));
+        tab.feedback = Some((true, SharedString::from("已应用自定义回复引用头模板")));
         cx.notify();
     }
 
@@ -140,7 +163,7 @@ impl SettingsWindow {
         app_entity.update(cx, |app, cx| {
             app.mutate_preferences(cx, |p| p.reply_header_template.clear());
         });
-        tab.feedback = Some(SharedString::from("已恢复默认中文回复引用头"));
+        tab.feedback = Some((true, SharedString::from("已恢复默认中文回复引用头")));
         cx.notify();
     }
 
@@ -161,7 +184,7 @@ impl SettingsWindow {
         app_entity.update(cx, |app, cx| {
             app.mutate_preferences(cx, |p| p.attachment_reminder_keywords = value);
         });
-        tab.feedback = Some(SharedString::from("已更新附件遗漏检测关键词"));
+        tab.feedback = Some((true, SharedString::from("已更新附件遗漏检测关键词")));
         cx.notify();
     }
 
@@ -180,7 +203,7 @@ impl SettingsWindow {
                 p.attachment_reminder_keywords = DEFAULT_ATTACHMENT_KEYWORDS.to_string();
             });
         });
-        tab.feedback = Some(SharedString::from("已恢复默认附件检测关键词"));
+        tab.feedback = Some((true, SharedString::from("已恢复默认附件检测关键词")));
         cx.notify();
     }
 }
@@ -199,10 +222,26 @@ pub(crate) fn render_composing(
 
     let app_ref = app_entity.read(cx);
     let prefs = app_ref.prefs.clone();
-    let reply_dirty =
-        tab.reply_header_input.read(cx).value().trim() != prefs.reply_header_template.trim();
-    let kw_dirty = tab.attachment_keywords_input.read(cx).value().trim()
-        != prefs.attachment_reminder_keywords.trim();
+    let reply_input_val = tab.reply_header_input.read(cx).value().to_string();
+    let kw_input_val = tab.attachment_keywords_input.read(cx).value().to_string();
+
+    let reply_dirty = reply_input_val.trim() != prefs.reply_header_template.trim();
+    let reply_is_default =
+        reply_input_val.trim().is_empty() && prefs.reply_header_template.trim().is_empty();
+    let reply_is_custom = !prefs.reply_header_template.trim().is_empty();
+
+    let kw_dirty = kw_input_val.trim() != prefs.attachment_reminder_keywords.trim();
+    let kw_is_default = kw_input_val.trim() == DEFAULT_ATTACHMENT_KEYWORDS
+        && prefs.attachment_reminder_keywords.trim() == DEFAULT_ATTACHMENT_KEYWORDS;
+    let kw_enabled = !prefs.attachment_reminder_keywords.trim().is_empty();
+
+    let reply_preview = format_reply_header(
+        &reply_input_val,
+        "林晓明 <xiaoming.lin@example.com>",
+        "2026-11-22 14:35",
+        "项目进度周报",
+    );
+
     let mut from_options: Vec<(SharedString, String)> = vec![(
         SharedString::from("自动（使用当前查看账号）"),
         String::new(),
@@ -236,47 +275,133 @@ pub(crate) fn render_composing(
     let a_hdr_reset = app_entity.clone();
     let a_kw_save = app_entity.clone();
     let a_kw_reset = app_entity.clone();
+    let win_dismiss = cx.entity();
 
-    let mut stack = v_flex().w_full().max_w(px(CARD_MAX_WIDTH)).gap_5();
-    if let Some(ref feedback) = tab.feedback {
-        stack = stack.child(
-            div()
-                .px_3()
-                .py_2()
-                .rounded(px(8.0))
-                .bg(p.accent.opacity(0.12))
-                .text_xs()
-                .text_color(p.accent)
-                .child(feedback.clone()),
+    let mut placeholder_chips = h_flex().flex_wrap().items_center().gap_1p5().child(
+        div()
+            .text_xs()
+            .text_color(p.text_muted)
+            .child("插入占位符："),
+    );
+    for (idx, (token, hint)) in REPLY_HEADER_PLACEHOLDERS.iter().enumerate() {
+        let reply_input = tab.reply_header_input.clone();
+        let win_chip = cx.entity();
+        let token_str = *token;
+        placeholder_chips = placeholder_chips.child(
+            Button::new(("reply-placeholder", idx))
+                .outline()
+                .compact()
+                .xsmall()
+                .label(token_str)
+                .tooltip(SharedString::from(*hint))
+                .on_click(move |_, window, cx| {
+                    reply_input.update(cx, |s, cx| {
+                        let fh = s.focus_handle(cx);
+                        if fh.is_focused(window) {
+                            s.insert(token_str, window, cx);
+                        } else {
+                            let mut next = s.value().to_string();
+                            next.push_str(token_str);
+                            s.set_value(next, window, cx);
+                            fh.focus(window, cx);
+                        }
+                    });
+                    win_chip.update(cx, |_, cx| cx.notify());
+                }),
         );
     }
 
-    stack
+    v_flex()
+        .w_full()
+        .max_w(px(CARD_MAX_WIDTH))
+        .gap_5()
+        .when_some(
+            feedback_banner_dismissible(
+                "composing-feedback-dismiss",
+                tab.feedback.as_ref(),
+                p,
+                move |_, cx| {
+                    win_dismiss.update(cx, |w, cx| {
+                        if let Some(tab) = w.tabs.composing.as_mut() {
+                            tab.feedback = None;
+                        }
+                        cx.notify();
+                    });
+                },
+            ),
+            |el, banner| el.child(banner),
+        )
         .child(setting_group(
             "发件身份与签名",
-            None,
+            Some("各账号具体签名内容请在「邮箱账号」中编辑"),
             CARD_MAX_WIDTH,
             vec![
                 setting_row(
                     "pref-compose-default-from",
                     "新邮件默认发件账号",
                     None,
-                    combo_button_dynamic(
-                        "cb-compose-from",
-                        current_from_label,
-                        from_options,
-                        prefs.compose_default_from.clone(),
-                        false,
-                        move |email, _, cx| {
-                            a_from.update(cx, |app, cx| {
-                                app.mutate_preferences(cx, |p| p.compose_default_from = email);
-                            });
-                        },
-                    ),
+                    div()
+                        .max_w(px(260.0))
+                        .min_w_0()
+                        .overflow_hidden()
+                        .child(combo_button_dynamic(
+                            "cb-compose-from",
+                            current_from_label,
+                            from_options,
+                            prefs.compose_default_from.clone(),
+                            false,
+                            move |email, _, cx| {
+                                a_from.update(cx, |app, cx| {
+                                    app.mutate_preferences(cx, |p| p.compose_default_from = email);
+                                });
+                            },
+                        ))
+                        .into_any_element(),
                     false,
                     is_hit(win, "pref-compose-default-from"),
                     p,
                 ),
+                setting_row(
+                    "pref-signature-above-quote",
+                    "回复与转发时的签名位置",
+                    Some("默认在引用内容上方，使新写正文与签名紧靠在一起"),
+                    segmented_control(
+                        "seg-sig-position",
+                        SIGNATURE_POSITION_OPTIONS,
+                        prefs.signature_above_quote,
+                        false,
+                        p,
+                        move |above, _, cx| {
+                            a_above.update(cx, |app, cx| {
+                                app.mutate_preferences(cx, |p| p.signature_above_quote = above);
+                            });
+                        },
+                    ),
+                    false,
+                    is_hit(win, "pref-signature-above-quote"),
+                    p,
+                ),
+                setting_row(
+                    "pref-signature-dashes",
+                    "签名前插入 \"-- \" 分隔符",
+                    None,
+                    bool_switch("sw-sig-dash", prefs.signature_dashes, false, move |val, _, cx| {
+                        a_dash.update(cx, |app, cx| {
+                            app.mutate_preferences(cx, |p| p.signature_dashes = val);
+                        });
+                    }),
+                    false,
+                    is_hit(win, "pref-signature-dashes"),
+                    p,
+                ),
+            ],
+            p,
+        ))
+        .child(setting_group(
+            "写信窗口行为",
+            None,
+            CARD_MAX_WIDTH,
+            vec![
                 setting_row(
                     "pref-compose-inline",
                     "在主窗口中新建邮件",
@@ -313,43 +438,6 @@ pub(crate) fn render_composing(
                     is_hit(win, "pref-reply-inline"),
                     p,
                 ),
-                setting_row(
-                    "pref-signature-above-quote",
-                    "回复与转发时的签名位置",
-                    Some("默认在引用内容上方，使新写正文与签名紧靠在一起"),
-                    combo_button(
-                        "cb-sig-position",
-                        lookup_label(
-                            SIGNATURE_POSITION_OPTIONS,
-                            &prefs.signature_above_quote,
-                            "在引用内容上方",
-                        ),
-                        SIGNATURE_POSITION_OPTIONS,
-                        prefs.signature_above_quote,
-                        false,
-                        move |above, _, cx| {
-                            a_above.update(cx, |app, cx| {
-                                app.mutate_preferences(cx, |p| p.signature_above_quote = above);
-                            });
-                        },
-                    ),
-                    false,
-                    is_hit(win, "pref-signature-above-quote"),
-                    p,
-                ),
-                setting_row(
-                    "pref-signature-dashes",
-                    "签名前插入 \"-- \" 分隔符",
-                    None,
-                    bool_switch("sw-sig-dash", prefs.signature_dashes, false, move |val, _, cx| {
-                        a_dash.update(cx, |app, cx| {
-                            app.mutate_preferences(cx, |p| p.signature_dashes = val);
-                        });
-                    }),
-                    false,
-                    is_hit(win, "pref-signature-dashes"),
-                    p,
-                ),
             ],
             p,
         ))
@@ -382,22 +470,48 @@ pub(crate) fn render_composing(
                     .id("pref-reply-header-template")
                     .px_4()
                     .py_3()
-                    .gap_2()
+                    .gap_2p5()
                     .when(is_hit(win, "pref-reply-header-template"), |el| {
-                        el.bg(p.accent.opacity(0.18))
+                        el.anchor_scroll(take_search_scroll_anchor())
+                            .bg(p.accent.opacity(0.18))
                     })
                     .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.text)
-                            .child("自定义回复引用头模板"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.text_muted)
-                            .child("支持 {name}、{address}、{date}、{time}、{subject}；留空即用默认中文格式"),
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text)
+                                            .child("自定义回复引用头模板"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.text_muted)
+                                            .child("支持 {name}、{address}、{date}、{time}、{subject}；留空即用默认中文格式"),
+                                    ),
+                            )
+                            .child(status_badge(
+                                if reply_is_custom {
+                                    "自定义模板"
+                                } else {
+                                    "默认格式"
+                                },
+                                if reply_is_custom {
+                                    BadgeTone::Accent
+                                } else {
+                                    BadgeTone::Muted
+                                },
+                                p,
+                            )),
                     )
                     .child(
                         h_flex()
@@ -408,6 +522,7 @@ pub(crate) fn render_composing(
                                 Button::new("apply-reply-hdr")
                                     .primary()
                                     .compact()
+                                    .disabled(!reply_dirty)
                                     .label("应用")
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.apply_reply_header_input(&a_hdr_save, cx);
@@ -417,12 +532,14 @@ pub(crate) fn render_composing(
                                 Button::new("reset-reply-hdr")
                                     .outline()
                                     .compact()
+                                    .disabled(reply_is_default)
                                     .label("恢复默认")
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.reset_reply_header_input(&a_hdr_reset, window, cx);
                                     })),
                             ),
                     )
+                    .child(placeholder_chips)
                     .when(reply_dirty, |el| {
                         el.child(
                             div()
@@ -431,23 +548,98 @@ pub(crate) fn render_composing(
                                 .child("有未应用的修改（按回车或点击「应用」生效）"),
                         )
                     })
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .p_2p5()
+                            .gap_1()
+                            .rounded(px(8.0))
+                            .bg(p.surface)
+                            .border_1()
+                            .border_color(p.border)
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text_muted)
+                                            .child("实时预览"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.text_muted)
+                                            .child(if reply_input_val.trim().is_empty() {
+                                                "当前效果：默认中文格式"
+                                            } else {
+                                                "当前效果：自定义模板"
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                v_flex().gap_0p5().children(reply_preview.lines().map(|line| {
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text)
+                                        .child(SharedString::from(line.to_string()))
+                                })),
+                            ),
+                    )
                     .into_any_element(),
             ],
             p,
         ))
         .child(setting_group(
             "附件遗漏检测",
-            Some("多个关键词用逗号分隔；若发件主题或输入正文中出现关键词但附件列表为空，将在发送前提醒"),
+            None,
             CARD_MAX_WIDTH,
             vec![
                 v_flex()
                     .id("pref-attachment-keywords")
                     .px_4()
                     .py_3()
-                    .gap_2()
+                    .gap_2p5()
                     .when(is_hit(win, "pref-attachment-keywords"), |el| {
-                        el.bg(p.accent.opacity(0.18))
+                        el.anchor_scroll(take_search_scroll_anchor())
+                            .bg(p.accent.opacity(0.18))
                     })
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text)
+                                            .child("遗漏附件检测关键词"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.text_muted)
+                                            .child("多个关键词用逗号分隔；若发件主题或输入正文中出现关键词但附件列表为空，将在发送前提醒"),
+                                    ),
+                            )
+                            .child(status_badge(
+                                if kw_enabled { "启用中" } else { "已关闭" },
+                                if kw_enabled {
+                                    BadgeTone::Success
+                                } else {
+                                    BadgeTone::Muted
+                                },
+                                p,
+                            )),
+                    )
                     .child(
                         h_flex()
                             .gap_2()
@@ -457,6 +649,7 @@ pub(crate) fn render_composing(
                                 Button::new("apply-att-kw")
                                     .primary()
                                     .compact()
+                                    .disabled(!kw_dirty)
                                     .label("应用")
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.apply_attachment_keywords_input(&a_kw_save, cx);
@@ -466,6 +659,7 @@ pub(crate) fn render_composing(
                                 Button::new("reset-att-kw")
                                     .outline()
                                     .compact()
+                                    .disabled(kw_is_default)
                                     .label("恢复默认")
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.reset_attachment_keywords_input(&a_kw_reset, window, cx);
@@ -478,6 +672,14 @@ pub(crate) fn render_composing(
                                 .text_xs()
                                 .text_color(p.accent)
                                 .child("有未应用的修改（按回车或点击「应用」生效）"),
+                        )
+                    })
+                    .when(kw_input_val.trim().is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(p.text_muted)
+                                .child("留空即关闭附件遗漏提醒"),
                         )
                     })
                     .child(
