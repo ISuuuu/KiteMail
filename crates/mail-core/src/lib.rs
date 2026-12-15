@@ -193,6 +193,9 @@ pub struct ThreadMessage {
     /// 该邮件的回执处理结果（已发 / 已拒绝 / 待投递）。
     #[serde(default)]
     pub receipt_answer: Option<crate::receipt::ReceiptAnswer>,
+    /// OpenPGP 收件处理状态（检测/解密/验签结果；旧缓存或未命中为 `None`）。
+    #[serde(default)]
+    pub pgp_status: Option<crate::pgp::PgpInboundStatus>,
 }
 
 /// Full message payload shown in the reading pane.
@@ -835,6 +838,11 @@ pub enum MailRequest {
         account_id: u32,
         message_id: u32,
     },
+    /// 忽略本地 `body_loaded` 缓存强制重新拉取正文并执行 OpenPGP 解密/验签。
+    ReloadMessageBody {
+        account_id: u32,
+        message_id: u32,
+    },
     /// Fetch the complete raw RFC 822 message bytes for .eml export
     /// (IMAP `UID FETCH (BODY.PEEK[])` / Graph `/$value`).
     FetchRawMessage {
@@ -1207,6 +1215,7 @@ pub enum WorkerEvent {
         account_id: u32,
         outbox_id: u32,
         subject: String,
+        pgp_warning: Option<String>,
     },
     /// 邮件已由服务端接收，但保存到 IMAP「已发送」文件夹失败。
     SentCopySaveFailed {

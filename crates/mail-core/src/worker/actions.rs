@@ -1061,10 +1061,25 @@ pub(super) async fn handle_load_all_cached(ctx: &WorkerContext) {
         .await;
 }
 
+pub(super) fn should_retry_cached_pgp_body(
+    pgp_status: Option<&crate::pgp::PgpInboundStatus>,
+    pgp_decrypt: bool,
+    force_reload: bool,
+) -> bool {
+    if force_reload {
+        return true;
+    }
+    if !pgp_decrypt {
+        return false;
+    }
+    pgp_status.is_some_and(|s| !s.ok && s.signature != crate::pgp::PgpSignatureState::Invalid)
+}
+
 pub(super) async fn handle_load_message_body(
     ctx: &WorkerContext,
     account_id: u32,
     message_id: u32,
+    force_reload: bool,
 ) {
     let newest_first = pref_thread_newest_first_async(&ctx.data_dir).await;
     let Ok(Some((detail, uid, body_loaded))) = ctx
@@ -1074,7 +1089,13 @@ pub(super) async fn handle_load_message_body(
     else {
         return;
     };
-    if body_loaded {
+    let pgp_decrypt = load_preferences_async(&ctx.data_dir)
+        .await
+        .map(|prefs| prefs.openpgp_inbound_decrypt)
+        .unwrap_or(true);
+    if body_loaded
+        && !should_retry_cached_pgp_body(detail.pgp_status.as_ref(), pgp_decrypt, force_reload)
+    {
         let _ = ctx.evt_tx.send(WorkerEvent::MessageBodyLoaded(detail));
         return;
     }
@@ -1134,10 +1155,6 @@ pub(super) async fn handle_load_message_body(
 
     let trusted_receivers =
         crate::verify::trusted_receiver_domains(&crate::verify::account_receiver_domains(&account));
-    let pgp_decrypt = load_preferences_async(&ctx.data_dir)
-        .await
-        .map(|prefs| prefs.openpgp_inbound_decrypt)
-        .unwrap_or(true);
 
     let fetch_res = match account.auth_backend {
         AuthBackend::MicrosoftGraphOAuth2 => {
@@ -3198,5 +3215,42 @@ mod s06_move_target_tests {
             resolve_move_target_path(&cache, 1, &stale, &MoveTarget::Spam, true).unwrap(),
             Some("junkemail".to_string())
         );
+    }
+}
+
+#[cfg(test)]
+mod pgp_retry_tests {
+    use super::should_retry_cached_pgp_body;
+
+    #[test]
+    fn cached_pgp_retry_predicate_handles_force_failure_and_invalid() {
+        use crate::pgp::{PgpInboundStatus, PgpSignatureState};
+
+        let failed = PgpInboundStatus {
+            encrypted: true,
+            signature: PgpSignatureState::Unknown,
+            summary: "OpenPGP 内容未能处理：未找到 gpg".to_string(),
+            ok: false,
+        };
+        let invalid = PgpInboundStatus {
+            encrypted: false,
+            signature: PgpSignatureState::Invalid,
+            summary: "签名无效".to_string(),
+            ok: false,
+        };
+        let ok = PgpInboundStatus {
+            encrypted: true,
+            signature: PgpSignatureState::Valid,
+            summary: "已解密 · 签名有效".to_string(),
+            ok: true,
+        };
+
+        assert!(!should_retry_cached_pgp_body(None, true, false));
+        assert!(should_retry_cached_pgp_body(None, true, true));
+        assert!(should_retry_cached_pgp_body(Some(&failed), true, false));
+        assert!(!should_retry_cached_pgp_body(Some(&failed), false, false));
+        assert!(!should_retry_cached_pgp_body(Some(&invalid), true, false));
+        assert!(should_retry_cached_pgp_body(Some(&invalid), true, true));
+        assert!(!should_retry_cached_pgp_body(Some(&ok), true, false));
     }
 }

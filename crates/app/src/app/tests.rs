@@ -471,6 +471,7 @@ fn send_sound_fires_only_for_confirmed_delivery() {
         account_id: 1,
         outbox_id: 2,
         subject: "周报".to_string(),
+        pgp_warning: None,
     }));
     assert!(!is_delivery_confirmed(&WorkerEvent::OutboxEnqueued {
         token: 1,
@@ -652,6 +653,7 @@ fn compute_default_collapsed_cards_keeps_newest_and_current_expanded() {
         folder_path: "INBOX".to_string(),
         receipt: None,
         receipt_answer: None,
+        pgp_status: None,
     };
     let detail = MessageDetail {
         id: 2,
@@ -1206,6 +1208,7 @@ fn same_folder_unread_thread_targets_filters_self_read_and_other_folders() {
             folder_path: folder_path.to_string(),
             receipt: None,
             receipt_answer: None,
+            pgp_status: None,
         };
     let detail = MessageDetail {
         id: 30,
@@ -1293,6 +1296,7 @@ fn resolve_selected_list_index_falls_back_to_collapsed_thread_head() {
         folder_path: "INBOX".to_string(),
         receipt: None,
         receipt_answer: None,
+        pgp_status: None,
     };
     let items = vec![mk_summary(100, 1), mk_summary(200, 3), mk_summary(300, 1)];
     let selected_old_card = MessageDetail {
@@ -2971,4 +2975,90 @@ fn tags_visual_changed_detects_rename_recolor_delete_and_skips_initial_empty() {
 
     // 删除触发。
     assert!(tags_visual_changed(&[t1.clone(), t2], &[t1]));
+}
+
+#[test]
+fn non_anchor_decrypted_thread_card_stays_encrypted_and_keeps_pgp_status() {
+    use kitemail_mail_core::pgp::{PgpInboundStatus, PgpSignatureState};
+
+    let status1 = PgpInboundStatus {
+        encrypted: true,
+        signature: PgpSignatureState::Valid,
+        summary: "已解密 · 签名有效".to_string(),
+        ok: true,
+    };
+    let tm1 = kitemail_mail_core::ThreadMessage {
+        id: 101,
+        rfc_message_id: "<m101@example.com>".to_string(),
+        subject: "机密".to_string(),
+        sender: "alice@example.com".to_string(),
+        recipients: "me@example.com".to_string(),
+        cc: String::new(),
+        date_ts: 1000,
+        date_display: "10:00".to_string(),
+        body_text: "已经解密后的明文内容".to_string(),
+        body_html: None,
+        body_loaded: true,
+        unread: false,
+        flagged: false,
+        attachments: Vec::new(),
+        uid: 101,
+        folder_path: "INBOX".to_string(),
+        receipt: None,
+        receipt_answer: None,
+        pgp_status: Some(status1.clone()),
+    };
+    let tm2 = kitemail_mail_core::ThreadMessage {
+        id: 102,
+        rfc_message_id: "<m102@example.com>".to_string(),
+        subject: "Re: 机密".to_string(),
+        sender: "bob@example.com".to_string(),
+        recipients: "me@example.com".to_string(),
+        cc: String::new(),
+        date_ts: 2000,
+        date_display: "10:05".to_string(),
+        body_text: "普通回复".to_string(),
+        body_html: None,
+        body_loaded: true,
+        unread: false,
+        flagged: false,
+        attachments: Vec::new(),
+        uid: 102,
+        folder_path: "INBOX".to_string(),
+        receipt: None,
+        receipt_answer: None,
+        pgp_status: None,
+    };
+    let detail = MessageDetail {
+        id: 102,
+        account_id: 1,
+        folder_id: 1,
+        folder_path: "INBOX".to_string(),
+        uid: 102,
+        rfc_message_id: "<m102@example.com>".to_string(),
+        sender: "bob@example.com".to_string(),
+        recipients: "me@example.com".to_string(),
+        cc: String::new(),
+        subject: "Re: 机密".to_string(),
+        date_ts: 2000,
+        date_display: "10:05".to_string(),
+        body_text: "普通回复".to_string(),
+        body_html: None,
+        flagged: false,
+        attachments: Vec::new(),
+        thread_messages: vec![tm1.clone(), tm2],
+        unsubscribe_url: None,
+        unsubscribe_one_click: false,
+        auth_results: None,
+        receipt: None,
+        receipt_answer: None,
+        sender_check: None,
+        pgp_status: None,
+    };
+
+    assert!(super::reader_actions::message_is_encrypted(&detail, 101));
+    assert!(!super::reader_actions::message_is_encrypted(&detail, 102));
+
+    let card_detail = super::reader_actions::build_thread_card_detail(&detail, &tm1);
+    assert_eq!(card_detail.pgp_status, Some(status1));
 }

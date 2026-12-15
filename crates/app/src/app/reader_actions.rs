@@ -488,6 +488,18 @@ impl HylkiApp {
                     }
                 }
             }
+            WebViewAction::CardPgpRetry(msg_id) => {
+                if find_tm(msg_id).is_some() {
+                    self.reader_session.pending_body_message_id = None;
+                    if let Some(ref w) = self.worker {
+                        w.send(MailRequest::ReloadMessageBody {
+                            account_id: detail.account_id,
+                            message_id: msg_id,
+                        });
+                        cx.notify();
+                    }
+                }
+            }
             WebViewAction::CardSaveAttachment(att_id) => {
                 if let Some(att) = detail
                     .thread_messages
@@ -1246,13 +1258,7 @@ impl HylkiApp {
         detail: &kitemail_mail_core::MessageDetail,
         msg_id: u32,
     ) -> bool {
-        if detail.id == msg_id && detail.pgp_status.as_ref().is_some_and(|p| p.encrypted) {
-            return true;
-        }
-        if let Some(tm) = detail.thread_messages.iter().find(|m| m.id == msg_id) {
-            return tm.body_text.contains("-----BEGIN PGP MESSAGE-----");
-        }
-        detail.id == msg_id && detail.body_text.contains("-----BEGIN PGP MESSAGE-----")
+        message_is_encrypted(detail, msg_id)
     }
 
     /// 阅读器标题栏当前应展示的主题（锚点邮件显示译文时替换为译后主题）。
@@ -3092,14 +3098,29 @@ pub(crate) fn build_thread_card_detail(
         } else {
             None
         },
-        pgp_status: if is_anchor {
-            detail.pgp_status.clone()
-        } else {
-            None
-        },
+        pgp_status: tm
+            .pgp_status
+            .clone()
+            .or_else(|| is_anchor.then(|| detail.pgp_status.clone()).flatten()),
         receipt: tm.receipt.clone(),
         receipt_answer: tm.receipt_answer,
     }
+}
+
+pub(crate) fn message_is_encrypted(
+    detail: &kitemail_mail_core::MessageDetail,
+    msg_id: u32,
+) -> bool {
+    if detail.id == msg_id && detail.pgp_status.as_ref().is_some_and(|p| p.encrypted) {
+        return true;
+    }
+    if let Some(tm) = detail.thread_messages.iter().find(|m| m.id == msg_id) {
+        if tm.pgp_status.as_ref().is_some_and(|p| p.encrypted) {
+            return true;
+        }
+        return tm.body_text.contains("-----BEGIN PGP MESSAGE-----");
+    }
+    detail.id == msg_id && detail.body_text.contains("-----BEGIN PGP MESSAGE-----")
 }
 
 /// 收集当前会话处于折叠态且排好序的卡片 ID 列表（供与单 WebView2 DOM 增量同步）。

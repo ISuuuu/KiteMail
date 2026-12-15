@@ -999,6 +999,7 @@ struct BodyStructureFetchPlan {
     body_parts: Vec<PlannedBodyPart>,
     inline_cids: Vec<PlannedInlineCid>,
     attachments: Vec<PlannedAttachment>,
+    is_pgp_mime: bool,
 }
 
 impl BodyStructureFetchPlan {
@@ -1307,6 +1308,23 @@ fn plan_bodystructure_fetch(bs: &BodyStructure<'_>) -> BodyStructureFetchPlan {
     }
 
     let mut plan = BodyStructureFetchPlan::default();
+    if let BodyStructure::Multipart { common, .. } = bs {
+        if common.ty.ty.eq_ignore_ascii_case("multipart") {
+            let proto = body_param_value(&common.ty.params, "protocol")
+                .map(|p| p.trim().trim_matches('"').trim().to_ascii_lowercase());
+            let is_encrypted = common.ty.subtype.eq_ignore_ascii_case("encrypted")
+                && proto
+                    .as_deref()
+                    .is_none_or(|p| p == "application/pgp-encrypted");
+            let is_signed = common.ty.subtype.eq_ignore_ascii_case("signed")
+                && proto
+                    .as_deref()
+                    .is_none_or(|p| p == "application/pgp-signature");
+            if is_encrypted || is_signed {
+                plan.is_pgp_mime = true;
+            }
+        }
+    }
     let root_section = if matches!(bs, BodyStructure::Multipart { .. }) {
         ""
     } else {
@@ -1586,7 +1604,9 @@ pub async fn fetch_message_body(
     let fetch_full = size_opt.is_some_and(|s| (s as usize) <= AUTO_CACHE_ATTACHMENT_MAX_BYTES)
         || plan_opt
             .as_ref()
-            .is_none_or(|p| p.body_parts.is_empty() || !p.has_deferred_attachments());
+            .is_none_or(|p| p.body_parts.is_empty() || !p.has_deferred_attachments())
+        || (plan_opt.as_ref().is_some_and(|p| p.is_pgp_mime)
+            && size_opt.is_none_or(|s| (s as usize) <= crate::pgp::MAX_PGP_PAYLOAD_BYTES));
 
     if !fetch_full {
         if let Some(plan) = plan_opt {
@@ -3927,6 +3947,73 @@ mod tests {
         assert_eq!(plan.attachments[2].section, "4");
         assert_eq!(plan.attachments[2].estimated_size, 4_384_614);
         assert!(!plan.attachments[2].download_now);
+        assert!(!plan.is_pgp_mime);
+
+        let pgp_signed_bs = Bs::Multipart {
+            common: common(
+                "multipart",
+                "signed",
+                None,
+                vec![("protocol", "application/pgp-signature")],
+            ),
+            bodies: vec![
+                Bs::Multipart {
+                    common: common("multipart", "mixed", None, vec![]),
+                    bodies: vec![
+                        Bs::Text {
+                            common: common("text", "plain", None, vec![("charset", "utf-8")]),
+                            other: single(None, ContentEncoding::EightBit, 120),
+                            lines: 4,
+                            extension: None,
+                        },
+                        Bs::Basic {
+                            common: common(
+                                "application",
+                                "zip",
+                                Some(("attachment", vec![("filename", "big.zip")])),
+                                vec![],
+                            ),
+                            other: single(None, ContentEncoding::Base64, 6_000_000),
+                            extension: None,
+                        },
+                    ],
+                    extension: None,
+                },
+                Bs::Basic {
+                    common: common("application", "pgp-signature", None, vec![]),
+                    other: single(None, ContentEncoding::SevenBit, 512),
+                    extension: None,
+                },
+            ],
+            extension: None,
+        };
+        let pgp_signed_plan = super::plan_bodystructure_fetch(&pgp_signed_bs);
+        assert!(pgp_signed_plan.is_pgp_mime);
+        assert!(pgp_signed_plan.has_deferred_attachments());
+
+        let smime_signed_bs = Bs::Multipart {
+            common: common(
+                "multipart",
+                "signed",
+                None,
+                vec![("protocol", "application/pkcs7-signature")],
+            ),
+            bodies: vec![
+                Bs::Text {
+                    common: common("text", "plain", None, vec![("charset", "utf-8")]),
+                    other: single(None, ContentEncoding::EightBit, 120),
+                    lines: 4,
+                    extension: None,
+                },
+                Bs::Basic {
+                    common: common("application", "pkcs7-signature", None, vec![]),
+                    other: single(None, ContentEncoding::Base64, 512),
+                    extension: None,
+                },
+            ],
+            extension: None,
+        };
+        assert!(!super::plan_bodystructure_fetch(&smime_signed_bs).is_pgp_mime);
     }
 
     #[test]

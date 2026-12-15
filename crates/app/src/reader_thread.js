@@ -332,6 +332,8 @@
                 sendAction("card-allow-remote:" + msgId);
             } else if (action === "load-body" && msgId) {
                 sendAction("card-load-body:" + msgId);
+            } else if (action === "pgp-retry" && msgId) {
+                sendAction("card-pgp-retry:" + msgId);
             } else if (action === "save-att" && actionBtn.dataset.attId) {
                 sendAction("card-save-att:" + actionBtn.dataset.attId);
             } else if (action === "save-all-atts" && msgId) {

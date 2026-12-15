@@ -1037,6 +1037,7 @@ impl DemoStore {
                     folder_path: folder_path.clone(),
                     receipt: None,
                     receipt_answer: None,
+                    pgp_status: None,
                 },
                 ThreadMessage {
                     id: 90_001,
@@ -1057,6 +1058,7 @@ impl DemoStore {
                     folder_path: folder_path.clone(),
                     receipt: None,
                     receipt_answer: None,
+                    pgp_status: None,
                 },
             ],
             3 => vec![
@@ -1079,6 +1081,7 @@ impl DemoStore {
                     folder_path: folder_path.clone(),
                     receipt: None,
                     receipt_answer: None,
+                    pgp_status: None,
                 },
                 ThreadMessage {
                     id: 90_002,
@@ -1099,6 +1102,7 @@ impl DemoStore {
                     folder_path: folder_path.clone(),
                     receipt: None,
                     receipt_answer: None,
+                    pgp_status: None,
                 },
             ],
             _ => Vec::new(),

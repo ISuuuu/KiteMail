@@ -393,6 +393,7 @@ pub(crate) enum WebViewAction {
     CardUnsubscribe(u32),
     CardAllowRemote(u32),
     CardLoadBody(u32),
+    CardPgpRetry(u32),
     CardSaveAttachment(u32),
     CardSaveAllAttachments(u32),
     CardIcsReply { msg_id: u32, status: &'static str },
@@ -1871,6 +1872,7 @@ pub(crate) fn parse_thread_action(message: &str) -> Option<WebViewAction> {
         ("card-unsub", None) => Some(WebViewAction::CardUnsubscribe(id)),
         ("card-allow-remote", None) => Some(WebViewAction::CardAllowRemote(id)),
         ("card-load-body", None) => Some(WebViewAction::CardLoadBody(id)),
+        ("card-pgp-retry", None) => Some(WebViewAction::CardPgpRetry(id)),
         ("card-save-att", None) => Some(WebViewAction::CardSaveAttachment(id)),
         ("card-save-all-atts", None) => Some(WebViewAction::CardSaveAllAttachments(id)),
         ("card-ics", Some("ACCEPTED")) => Some(WebViewAction::CardIcsReply {
@@ -2616,6 +2618,10 @@ mod tests {
         assert_eq!(
             parse_thread_action("card-load-body:7"),
             Some(WebViewAction::CardLoadBody(7))
+        );
+        assert_eq!(
+            parse_thread_action("card-pgp-retry:7"),
+            Some(WebViewAction::CardPgpRetry(7))
         );
         assert_eq!(
             parse_thread_action("card-save-att:99"),

@@ -7174,3 +7174,50 @@ fn delete_tag_cascades_across_accounts_and_preserves_other_tags() {
         vec!["保留A", "保留B"]
     );
 }
+
+#[test]
+fn thread_messages_include_stored_pgp_status() {
+    let dir = temp_cache_dir("thread-pgp-status");
+    let mut store = CacheStore::open_for_data_dir(&dir).unwrap();
+    store
+        .sync_account_registry(&[crate::config::AccountConfig {
+            id: 1,
+            email: "me@example.com".to_string(),
+            ..Default::default()
+        }])
+        .unwrap();
+    let inbox = store.sync_folders(1, &[folder("收件箱", "INBOX")]).unwrap()[0].id;
+    let mut h1 = sample_header(1, "加密会话测试");
+    h1.message_id = "<pgp-1@example.com>".to_string();
+    let mut h2 = sample_header(2, "Re: 加密会话测试");
+    h2.message_id = "<pgp-2@example.com>".to_string();
+    h2.in_reply_to = "<pgp-1@example.com>".to_string();
+    store
+        .commit_folder_headers(1, inbox, 1, &[h1, h2], None)
+        .unwrap();
+
+    let m1 = store.list_summaries_by_uids(inbox, &[1]).unwrap()[0].id;
+    let m2 = store.list_summaries_by_uids(inbox, &[2]).unwrap()[0].id;
+
+    let status1 = crate::pgp::PgpInboundStatus {
+        encrypted: true,
+        signature: crate::pgp::PgpSignatureState::Valid,
+        summary: "已解密 · 签名有效".to_string(),
+        ok: true,
+    };
+    store.store_message_pgp_status(m1, &status1).unwrap();
+
+    let (detail, _, _) = store.get_message_detail_ordered(m2, true).unwrap().unwrap();
+    let card1 = detail
+        .thread_messages
+        .iter()
+        .find(|tm| tm.id == m1)
+        .expect("应包含第一封会话卡片");
+    assert_eq!(card1.pgp_status.as_ref(), Some(&status1));
+    let card2 = detail
+        .thread_messages
+        .iter()
+        .find(|tm| tm.id == m2)
+        .expect("应包含第二封会话卡片");
+    assert!(card2.pgp_status.is_none());
+}

@@ -1880,7 +1880,17 @@ fn dispatch_request(ctx: &WorkerContext, req: MailRequest) {
         } => {
             let ctx = ctx.clone();
             ctx.tasks.clone().spawn(async move {
-                handle_load_message_body(&ctx, account_id, message_id).await;
+                handle_load_message_body(&ctx, account_id, message_id, false).await;
+            });
+        }
+
+        MailRequest::ReloadMessageBody {
+            account_id,
+            message_id,
+        } => {
+            let ctx = ctx.clone();
+            ctx.tasks.clone().spawn(async move {
+                handle_load_message_body(&ctx, account_id, message_id, true).await;
             });
         }
 

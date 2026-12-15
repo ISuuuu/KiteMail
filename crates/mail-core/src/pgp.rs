@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 /// 单次 gpg 子进程超时。
 const GPG_TIMEOUT: Duration = Duration::from_secs(30);
 /// 超过该大小的 OpenPGP 载荷不尝试解密（防止加密附件拖垮正文抓取）。
-const MAX_PGP_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_PGP_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
 /// `gpg --decrypt` 解压输出字节上限（32 MiB，防 OpenPGP 压缩炸弹 OOM）。
 const MAX_PGP_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PGP_OUTPUT_ARG: &str = "33554432";
@@ -853,24 +853,27 @@ pub struct BindingCheck {
     pub message: String,
 }
 
-/// 将一条登记项（指纹或邮箱）与真实密钥环核对。
-pub fn check_binding(engine: &GnupgEngine, fingerprint: &str, email: &str) -> BindingCheck {
-    let keys = match list_keys(engine) {
-        Ok(keys) => keys,
-        Err(e) => {
-            return BindingCheck {
-                matched: false,
-                has_secret: false,
-                message: format!("读取密钥环失败：{e}"),
-            };
-        }
-    };
+/// 纯函数：将一条登记项（指纹与/或邮箱）与已解析的密钥列表核对。
+/// 若同时提供指纹与邮箱，两者必须命中同一把可用密钥。
+pub fn check_binding_against_keys(
+    keys: &[DiscoveredKey],
+    fingerprint: &str,
+    email: &str,
+) -> BindingCheck {
     let fp = normalize_fingerprint(fingerprint);
-    let matched = keys.iter().find(|k| {
-        k.is_usable()
-            && ((!fp.is_empty() && k.fingerprint == fp)
-                || (!email.trim().is_empty() && k.matches_email(email)))
-    });
+    let email_trimmed = email.trim();
+    let matched = if !fp.is_empty() && !email_trimmed.is_empty() {
+        keys.iter()
+            .find(|k| k.is_usable() && k.fingerprint == fp && k.matches_email(email_trimmed))
+    } else if !fp.is_empty() {
+        keys.iter().find(|k| k.is_usable() && k.fingerprint == fp)
+    } else if !email_trimmed.is_empty() {
+        keys.iter()
+            .find(|k| k.is_usable() && k.matches_email(email_trimmed))
+    } else {
+        None
+    };
+
     match matched {
         Some(k) => BindingCheck {
             matched: true,
@@ -885,12 +888,39 @@ pub fn check_binding(engine: &GnupgEngine, fingerprint: &str, email: &str) -> Bi
                 }
             ),
         },
-        None => BindingCheck {
-            matched: false,
-            has_secret: false,
-            message: "未在密钥环中找到该指纹/邮箱，登记项保持未绑定".to_string(),
-        },
+        None => {
+            let message = if !fp.is_empty()
+                && !email_trimmed.is_empty()
+                && keys.iter().any(|k| k.is_usable() && k.fingerprint == fp)
+            {
+                format!("密钥环中存在该指纹，但其 UID 未绑定邮箱 {email_trimmed}，登记项保持未绑定")
+            } else if !fp.is_empty() {
+                "未在密钥环中找到该指纹，登记项保持未绑定".to_string()
+            } else {
+                "未在密钥环中找到该指纹/邮箱，登记项保持未绑定".to_string()
+            };
+            BindingCheck {
+                matched: false,
+                has_secret: false,
+                message,
+            }
+        }
     }
+}
+
+/// 将一条登记项（指纹或邮箱）与真实密钥环核对。
+pub fn check_binding(engine: &GnupgEngine, fingerprint: &str, email: &str) -> BindingCheck {
+    let keys = match list_keys(engine) {
+        Ok(keys) => keys,
+        Err(e) => {
+            return BindingCheck {
+                matched: false,
+                has_secret: false,
+                message: format!("读取密钥环失败：{e}"),
+            };
+        }
+    };
+    check_binding_against_keys(&keys, fingerprint, email)
 }
 
 // ---------------------------------------------------------------------------
@@ -1968,6 +1998,12 @@ pub fn decide_outbound(
                     detail: format!("以下收件人缺少公钥，已按「必须加密」策略拦截发送: {list}"),
                     sendable: false,
                 }
+            } else if want_sign && sign_fingerprint.is_some() {
+                OutboundDecision {
+                    action: OutboundAction::SignOnly,
+                    detail: format!("以下收件人缺少公钥，已跳过加密并改为仅签名发送: {list}"),
+                    sendable: true,
+                }
             } else {
                 OutboundDecision {
                     action: OutboundAction::Plain,
@@ -2016,6 +2052,8 @@ pub fn decide_outbound(
 pub struct OutboundPreparation {
     pub plan: Option<SealPlan>,
     pub note: Option<String>,
+    /// 是否发生了策略降级（例如期望加密/签名但因缺钥、缺私钥或引擎不可用而跳过）。
+    pub downgraded: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2049,6 +2087,7 @@ pub fn plan_outbound(
         return Ok(OutboundPreparation {
             plan: None,
             note: None,
+            downgraded: false,
         });
     }
 
@@ -2062,6 +2101,7 @@ pub fn plan_outbound(
             return Ok(OutboundPreparation {
                 plan: None,
                 note: Some(decision.detail),
+                downgraded: true,
             });
         }
     };
@@ -2130,11 +2170,37 @@ pub fn plan_outbound(
         }
     }
 
+    Ok(build_outbound_preparation(
+        decision,
+        encrypt_to,
+        sign_fingerprint,
+        want_sign,
+        want_encrypt,
+    ))
+}
+
+fn build_outbound_preparation(
+    decision: OutboundDecision,
+    encrypt_to: Vec<String>,
+    sign_fingerprint: Option<String>,
+    want_sign: bool,
+    want_encrypt: bool,
+) -> OutboundPreparation {
+    let downgraded = (want_encrypt
+        && !matches!(
+            decision.action,
+            OutboundAction::EncryptOnly | OutboundAction::SignAndEncrypt
+        ))
+        || (want_sign
+            && !matches!(
+                decision.action,
+                OutboundAction::SignOnly | OutboundAction::SignAndEncrypt
+            ));
     let plan = match decision.action {
         OutboundAction::Plain => None,
         OutboundAction::SignOnly => Some(SealPlan {
             encrypt_to: Vec::new(),
-            sign_fingerprint: sign_fingerprint.clone(),
+            sign_fingerprint,
         }),
         OutboundAction::EncryptOnly => Some(SealPlan {
             encrypt_to,
@@ -2146,10 +2212,11 @@ pub fn plan_outbound(
         }),
     };
     let has_plan = plan.is_some();
-    Ok(OutboundPreparation {
+    OutboundPreparation {
         plan,
-        note: has_plan.then_some(decision.detail),
-    })
+        note: (has_plan || downgraded).then_some(decision.detail),
+        downgraded,
+    }
 }
 
 fn resolve_recipient_fingerprint(email: &str, keys: &[DiscoveredKey]) -> Option<String> {
@@ -2942,6 +3009,7 @@ mod tests {
         let prep = plan_outbound(&prefs, "sender@example.com", &["bob@example.com".into()])
             .expect("不同发件人开关不应触发本账号加密/签名");
         assert!(prep.plan.is_none());
+        assert!(!prep.downgraded);
     }
 
     #[test]
@@ -3358,5 +3426,88 @@ mod tests {
 
         let wkd_only = build_locate_key_args("bob@example.com", "wkd", false);
         assert!(!wkd_only.contains(&"--keyserver"));
+    }
+
+    #[test]
+    fn check_binding_against_keys_requires_fingerprint_and_email_match_together() {
+        let keys = parse_colon_key_listing(
+            "sec:u:2048:1:1111:1600000000:::u:::scESC:\n\
+             fpr:::::::::AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA:\n\
+             uid:u::::::::Alice <alice@example.com>:\n\
+             pub:u:2048:1:2222:1600000000:::u:::scESC:\n\
+             fpr:::::::::BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB:\n\
+             uid:u::::::::Bob <bob@example.com>:\n",
+        );
+
+        let ok = check_binding_against_keys(
+            &keys,
+            "AAAA AAAA AAAA AAAA AAAA AAAA AAAA AAAA AAAA AAAA",
+            "alice@example.com",
+        );
+        assert!(ok.matched);
+        assert!(ok.has_secret);
+
+        let wrong_fp = check_binding_against_keys(
+            &keys,
+            "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC",
+            "alice@example.com",
+        );
+        assert!(!wrong_fp.matched, "指纹错误时不得因为邮箱命中而误报已绑定");
+        assert!(!wrong_fp.has_secret);
+
+        let mismatched_email = check_binding_against_keys(
+            &keys,
+            "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+            "alice@example.com",
+        );
+        assert!(
+            !mismatched_email.matched,
+            "指纹属于其他邮箱时不得误报已绑定"
+        );
+        assert!(mismatched_email.message.contains("未绑定邮箱"));
+
+        let email_only = check_binding_against_keys(&keys, "", "alice@example.com");
+        assert!(email_only.matched);
+        assert!(email_only.has_secret);
+    }
+
+    #[test]
+    fn auto_policy_downgrades_sign_and_encrypt_to_sign_only_when_recipient_key_missing() {
+        let d = decide_outbound(
+            PgpOutboundPolicy::Auto,
+            true,
+            Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+            &recipients(&[("a@x", true), ("b@x", false)]),
+            true,
+            true,
+        );
+        assert_eq!(d.action, OutboundAction::SignOnly);
+        assert!(d.sendable);
+        assert!(d.detail.contains("b@x"));
+        assert!(d.detail.contains("仅签名"));
+
+        let prep_sign_only = build_outbound_preparation(
+            d,
+            Vec::new(),
+            Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string()),
+            true,
+            true,
+        );
+        assert!(prep_sign_only.downgraded);
+        assert!(prep_sign_only.note.is_some());
+        assert!(prep_sign_only.plan.is_some());
+
+        let d_plain = decide_outbound(
+            PgpOutboundPolicy::Auto,
+            false,
+            None,
+            &recipients(&[("a@x", true)]),
+            false,
+            true,
+        );
+        let prep_plain = build_outbound_preparation(d_plain, Vec::new(), None, false, true);
+        assert!(prep_plain.downgraded);
+        assert!(prep_plain.note.is_some());
+        assert!(prep_plain.plan.is_none());
     }
 }

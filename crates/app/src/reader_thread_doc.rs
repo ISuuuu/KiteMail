@@ -731,30 +731,44 @@ pub(crate) fn build_thread_document(ctx: &ThreadDocContext<'_>) -> (Vec<u8>, boo
             );
         }
 
-        // OpenPGP 收件处理状态条（审计第 17 项）：命中 detail 或加密态的卡片均展示，按成功/异常区分样式。
-        if card.is_current || tm.id == ctx.detail.id {
-            if let Some(pgp_status) = ctx.detail.pgp_status.as_ref() {
-                let is_danger = !pgp_status.ok
-                    || pgp_status.signature == kitemail_mail_core::pgp::PgpSignatureState::Invalid;
-                let banner_class = if is_danger {
-                    "km-banner km-banner-danger"
-                } else {
-                    "km-banner km-banner-accent"
-                };
+        // OpenPGP 收件处理状态条（审计第 17 项）：优先读取卡片自身状态，否则回退到当前锚点 detail 状态。
+        let card_pgp_status = tm.pgp_status.as_ref().or_else(|| {
+            (card.is_current || tm.id == ctx.detail.id)
+                .then_some(ctx.detail.pgp_status.as_ref())
+                .flatten()
+        });
+        if let Some(pgp_status) = card_pgp_status {
+            let is_danger = !pgp_status.ok
+                || pgp_status.signature == kitemail_mail_core::pgp::PgpSignatureState::Invalid;
+            let banner_class = if is_danger {
+                "km-banner km-banner-danger"
+            } else {
+                "km-banner km-banner-accent"
+            };
+            if !pgp_status.ok {
+                let _ = write!(
+                    cards_html,
+                    "<div class=\"{banner_class}\"><span>🔐 {}</span><div class=\"km-btn-group\"><button type=\"button\" class=\"km-btn ghost\" data-action=\"pgp-retry\" data-msg-id=\"{}\">重新解密 / 验签</button></div></div>",
+                    escape_html(&pgp_status.summary),
+                    tm.id
+                );
+            } else {
                 let _ = write!(
                     cards_html,
                     "<div class=\"{banner_class}\"><span>🔐 {}</span></div>",
                     escape_html(&pgp_status.summary)
                 );
-            } else if card.encrypted {
+            }
+        } else if card.encrypted {
+            if card.is_current || tm.id == ctx.detail.id {
                 cards_html.push_str(
                     "<div class=\"km-banner km-banner-danger\"><span>🔐 检测到 OpenPGP 加密内容（尚未解密）</span></div>",
                 );
+            } else {
+                cards_html.push_str(
+                    "<div class=\"km-banner km-banner-danger\"><span>🔐 检测到 OpenPGP 加密内容（切换至此邮件查看解密/验签状态）</span></div>",
+                );
             }
-        } else if card.encrypted {
-            cards_html.push_str(
-                "<div class=\"km-banner km-banner-danger\"><span>🔐 检测到 OpenPGP 加密内容（切换至此邮件查看解密/验签状态）</span></div>",
-            );
         }
 
         if card.receipt_card.visible() && !card.is_collapsed {
@@ -909,6 +923,7 @@ mod tests {
             folder_path: "INBOX".to_string(),
             receipt: None,
             receipt_answer: None,
+            pgp_status: None,
         }
     }
 
@@ -1670,7 +1685,7 @@ mod tests {
         let html_invalid = render_with_detail(&detail);
         assert!(html_invalid.contains("<div class=\"km-banner km-banner-danger\"><span>🔐 已解密 · 签名无效（内容可能被篡改）</span></div>"));
 
-        // 3. !ok（解密失败 / 缺少密钥）也必须用 km-banner-danger
+        // 3. !ok（解密失败 / 缺少密钥）也必须用 km-banner-danger 且提供重试按钮
         detail.pgp_status = Some(PgpInboundStatus {
             encrypted: true,
             signature: PgpSignatureState::Unknown,
@@ -1678,6 +1693,78 @@ mod tests {
             ok: false,
         });
         let html_fail = render_with_detail(&detail);
-        assert!(html_fail.contains("<div class=\"km-banner km-banner-danger\"><span>🔐 OpenPGP 内容未能处理：解密失败</span></div>"));
+        assert!(html_fail.contains("<div class=\"km-banner km-banner-danger\"><span>🔐 OpenPGP 内容未能处理：解密失败</span><div class=\"km-btn-group\"><button type=\"button\" class=\"km-btn ghost\" data-action=\"pgp-retry\" data-msg-id=\"2\">重新解密 / 验签</button></div></div>"));
+
+        // 4. 非锚点卡片自带 tm.pgp_status（例如此前已解密为明文）时仍展示状态横幅且不渲染翻译按钮
+        let mut msgs_with_tm_pgp = vec![
+            sample_thread_msg(1, Some("<p>Decrypted card body</p>"), "Decrypted card body"),
+            sample_thread_msg(2, Some("<p>Detail card</p>"), "Detail"),
+        ];
+        msgs_with_tm_pgp[0].pgp_status = Some(PgpInboundStatus {
+            encrypted: true,
+            signature: PgpSignatureState::Valid,
+            summary: "已解密 · 签名有效".to_string(),
+            ok: true,
+        });
+        let mut detail_tm = sample_detail(msgs_with_tm_pgp.clone());
+        detail_tm.pgp_status = None;
+        let inputs_tm = vec![
+            ThreadCardRenderInput {
+                message: &msgs_with_tm_pgp[0],
+                is_current: false,
+                is_collapsed: false,
+                show_raw_source: false,
+                block_remote: true,
+                card_dark: false,
+                card_pending: false,
+                eml_exporting: false,
+                spoof: SpoofWarning::unverified(),
+                unsubscribe_url: None,
+                receipt_card: ReceiptCardState::default(),
+                translation: None,
+                detected_language: None,
+                encrypted: true,
+            },
+            ThreadCardRenderInput {
+                message: &msgs_with_tm_pgp[1],
+                is_current: true,
+                is_collapsed: false,
+                show_raw_source: false,
+                block_remote: true,
+                card_dark: false,
+                card_pending: false,
+                eml_exporting: false,
+                spoof: SpoofWarning::unverified(),
+                unsubscribe_url: None,
+                receipt_card: ReceiptCardState::default(),
+                translation: None,
+                detected_language: None,
+                encrypted: false,
+            },
+        ];
+        let ctx_tm = ThreadDocContext {
+            detail: &detail_tm,
+            cards: &inputs_tm,
+            palette: &palette,
+            app_dark_mode: false,
+            zoom_percent: 100,
+            ui_text_scale_percent: 100,
+            date_style: "relative",
+            clock_style: "24h",
+            show_remote_banner: true,
+            always_show_recipients: false,
+            card_attachments: true,
+            demo_mode: false,
+            initial_anchor: None,
+            translation_engine: None,
+            translation_offer_reader: true,
+            translation_target: "zh-Hans",
+        };
+        let (bytes_tm, _) = build_thread_document(&ctx_tm);
+        let html_tm = String::from_utf8(bytes_tm).unwrap();
+        assert!(html_tm.contains(
+            "<div class=\"km-banner km-banner-accent\"><span>🔐 已解密 · 签名有效</span></div>"
+        ));
+        assert!(!html_tm.contains("data-action=\"translate\" data-msg-id=\"1\""));
     }
 }

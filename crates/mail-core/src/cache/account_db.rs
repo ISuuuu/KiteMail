@@ -3430,6 +3430,7 @@ impl AccountDb {
             unread: bool,
             flagged: bool,
             receipt_request: String,
+            pgp_status: String,
         }
 
         let anchor_info: Option<(u32, String, String, String)> = if local_anchor_id != 0 {
@@ -3483,6 +3484,7 @@ impl AccountDb {
                 flagged: row.get::<_, i32>(16)? != 0,
                 cc: row.get(17)?,
                 receipt_request: row.get(18)?,
+                pgp_status: row.get(19)?,
             })
         };
 
@@ -3502,7 +3504,7 @@ impl AccountDb {
                     SELECT m.id, m.folder_id, f.name, f.path, m.uid, m.message_id,
                            m.in_reply_to, m.references_header, m.sender, m.recipients,
                            m.subject, m.date_ts, m.date_display, m.body_loaded,
-                           m.preview, m.unread, m.flagged, m.cc, m.receipt_request
+                           m.preview, m.unread, m.flagged, m.cc, m.receipt_request, m.pgp_status
                     FROM messages m
                     JOIN folders f ON f.id = m.folder_id
                     WHERE m.id IN ({placeholders})
@@ -3541,7 +3543,7 @@ impl AccountDb {
                     SELECT m.id, m.folder_id, f.name, f.path, m.uid, m.message_id,
                            m.in_reply_to, m.references_header, m.sender, m.recipients,
                            m.subject, m.date_ts, m.date_display, m.body_loaded,
-                           m.preview, m.unread, m.flagged, m.cc, m.receipt_request
+                           m.preview, m.unread, m.flagged, m.cc, m.receipt_request, m.pgp_status
                     FROM messages m
                     JOIN folders f ON f.id = m.folder_id
                     WHERE m.thread_subject = ?1
@@ -3569,7 +3571,7 @@ impl AccountDb {
                         SELECT m.id, m.folder_id, f.name, f.path, m.uid, m.message_id,
                                m.in_reply_to, m.references_header, m.sender, m.recipients,
                                m.subject, m.date_ts, m.date_display, m.body_loaded,
-                               m.preview, m.unread, m.flagged, m.cc, m.receipt_request
+                               m.preview, m.unread, m.flagged, m.cc, m.receipt_request, m.pgp_status
                         FROM messages m
                         JOIN folders f ON f.id = m.folder_id
                         WHERE m.id = ?1 AND m.thread_subject = ?2
@@ -3728,6 +3730,7 @@ impl AccountDb {
                 folder_path: row.folder_path,
                 receipt,
                 receipt_answer,
+                pgp_status: decode_pgp_status(&row.pgp_status),
             });
         }
         Ok(out)

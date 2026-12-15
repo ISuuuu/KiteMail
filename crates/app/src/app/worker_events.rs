@@ -820,6 +820,7 @@ impl HylkiApp {
                     account_id,
                     outbox_id,
                     subject,
+                    pgp_warning,
                 } => {
                     self.compose_session.pending_sends.retain(|p| {
                         !(p.account_id == account_id && p.outbox_id == Some(outbox_id))
@@ -830,13 +831,24 @@ impl HylkiApp {
                     } else {
                         format!("邮件已发出：「{subj}」")
                     };
-                    self.push_toast(
-                        format!("draft-sent-{account_id}-{outbox_id}"),
-                        ToastKind::Success,
-                        msg,
-                        None,
-                        cx,
-                    );
+                    if let Some(warn) = pgp_warning {
+                        self.push_recovery_toast(
+                            format!("draft-sent-{account_id}-{outbox_id}"),
+                            ToastKind::Warning,
+                            msg,
+                            Some(SharedString::from(warn)),
+                            None,
+                            cx,
+                        );
+                    } else {
+                        self.push_toast(
+                            format!("draft-sent-{account_id}-{outbox_id}"),
+                            ToastKind::Success,
+                            msg,
+                            None,
+                            cx,
+                        );
+                    }
                 }
                 WorkerEvent::SentCopySaveFailed {
                     account_id,

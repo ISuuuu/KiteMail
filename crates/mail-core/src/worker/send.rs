@@ -746,6 +746,12 @@ async fn deliver_outbox_item(
         .unwrap_or_else(|e| Err(format!("OpenPGP 准备任务异常: {e}")))
     };
 
+    let pgp_warning = pgp_preparation
+        .as_ref()
+        .ok()
+        .filter(|prep| prep.downgraded)
+        .and_then(|prep| prep.note.clone());
+
     let (outcome, sent_raw_rfc822, imap_password_for_sent) = match account.auth_backend {
         AuthBackend::MicrosoftGraphOAuth2 => {
             // Graph 通道走 JSON 投递而非原始 MIME，暂不支持 OpenPGP 封装：
@@ -858,6 +864,7 @@ async fn deliver_outbox_item(
                 account_id,
                 outbox_id,
                 subject: item.subject.clone(),
+                pgp_warning,
             });
             // 移植方案阶段 2：服务器确认接收后，保存已发副本属于独立操作；
             // 若 `server_saves_sent` 为 true（Gmail/Outlook/iCloud 等）则跳过 APPEND 避免重复；
