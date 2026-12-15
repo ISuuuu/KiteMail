@@ -1066,13 +1066,36 @@ pub(super) fn should_retry_cached_pgp_body(
     pgp_decrypt: bool,
     force_reload: bool,
 ) -> bool {
-    if force_reload {
-        return true;
-    }
-    if !pgp_decrypt {
-        return false;
-    }
-    pgp_status.is_some_and(|s| !s.ok && s.signature != crate::pgp::PgpSignatureState::Invalid)
+    let _ = (pgp_status, pgp_decrypt);
+    // 已完成正文缓存且带 pgp_status（包括缺少 gpg、缺少私钥、口令不可用、签名无效等
+    // 本地/永久性失败态）的邮件不再自动联网重拉，仅用户显式触发「重新解密 / 验签」
+    // （force_reload = true）时强制重拉。
+    force_reload
+}
+
+pub(super) async fn persist_fetched_message_body(
+    main_cache: &CacheHandle,
+    message_id: u32,
+    fetched: FetchedMessageBody,
+    newest_first: bool,
+) -> Result<Option<(MessageDetail, u32, bool)>, String> {
+    main_cache
+        .run(move |c| {
+            c.store_message_body_with_pgp_status(
+                message_id,
+                &fetched.body_text,
+                fetched.body_html.as_deref(),
+                &fetched.attachments,
+                fetched.unsubscribe_url.as_deref(),
+                fetched.unsubscribe_one_click,
+                fetched.auth_results.as_deref(),
+                fetched.receipt.as_ref(),
+                fetched.sender_check.as_ref(),
+                fetched.pgp_status.as_ref(),
+            )?;
+            c.get_message_detail_ordered(message_id, newest_first)
+        })
+        .await
 }
 
 pub(super) fn should_retry_cached_exchange_pgp_body(
@@ -1159,7 +1182,17 @@ pub(super) async fn handle_load_message_body(
             return;
         }
         Ok(tuple) => tuple,
-        Err(_) => return,
+        Err(e) => {
+            if body_loaded {
+                let _ = ctx.evt_tx.send(WorkerEvent::MessageBodyLoaded(detail));
+            }
+            let _ = ctx.evt_tx.send(WorkerEvent::MessageBodyLoadFailed {
+                account_id,
+                message_id,
+                message: e,
+            });
+            return;
+        }
     };
 
     {
@@ -1233,26 +1266,9 @@ pub(super) async fn handle_load_message_body(
 
     match fetch_res {
         Ok(fetched) => {
-            let db_res = ctx
-                .main_cache
-                .run(move |c| {
-                    c.store_message_body_with_html(
-                        message_id,
-                        &fetched.body_text,
-                        fetched.body_html.as_deref(),
-                        &fetched.attachments,
-                        fetched.unsubscribe_url.as_deref(),
-                        fetched.unsubscribe_one_click,
-                        fetched.auth_results.as_deref(),
-                        fetched.receipt.as_ref(),
-                        fetched.sender_check.as_ref(),
-                    )?;
-                    if let Some(status) = fetched.pgp_status.as_ref() {
-                        c.store_message_pgp_status(message_id, status)?;
-                    }
-                    c.get_message_detail_ordered(message_id, newest_first)
-                })
-                .await;
+            let db_res =
+                persist_fetched_message_body(&ctx.main_cache, message_id, fetched, newest_first)
+                    .await;
 
             match db_res {
                 Ok(Some((updated, _, _))) => {
@@ -1260,6 +1276,9 @@ pub(super) async fn handle_load_message_body(
                 }
                 Ok(None) => {}
                 Err(e) => {
+                    if body_loaded {
+                        let _ = ctx.evt_tx.send(WorkerEvent::MessageBodyLoaded(detail));
+                    }
                     let _ = ctx.evt_tx.send(WorkerEvent::MessageBodyLoadFailed {
                         account_id,
                         message_id,
@@ -1269,6 +1288,9 @@ pub(super) async fn handle_load_message_body(
             }
         }
         Err(e) => {
+            if body_loaded {
+                let _ = ctx.evt_tx.send(WorkerEvent::MessageBodyLoaded(detail));
+            }
             let _ = ctx.evt_tx.send(WorkerEvent::MessageBodyLoadFailed {
                 account_id,
                 message_id,
@@ -3257,19 +3279,44 @@ mod pgp_retry_tests {
     use super::should_retry_cached_pgp_body;
 
     #[test]
-    fn cached_pgp_retry_predicate_handles_force_failure_and_invalid() {
+    fn cached_pgp_retry_predicate_only_retries_on_force_reload() {
         use crate::pgp::{PgpInboundStatus, PgpSignatureState};
 
-        let failed = PgpInboundStatus {
+        let missing_gpg = PgpInboundStatus {
             encrypted: true,
             signature: PgpSignatureState::Unknown,
-            summary: "OpenPGP 内容未能处理：未找到 gpg".to_string(),
+            summary: "OpenPGP 内容未能处理：未找到可用的 GnuPG 引擎".to_string(),
+            ok: false,
+        };
+        let missing_secret_key = PgpInboundStatus {
+            encrypted: true,
+            signature: PgpSignatureState::Unknown,
+            summary: "OpenPGP 内容未能处理：gpg: decryption failed: No secret key".to_string(),
+            ok: false,
+        };
+        let passphrase_required = PgpInboundStatus {
+            encrypted: true,
+            signature: PgpSignatureState::Unknown,
+            summary: "OpenPGP 内容未能处理：gpg: decryption failed: Operation cancelled"
+                .to_string(),
+            ok: false,
+        };
+        let missing_pubkey = PgpInboundStatus {
+            encrypted: false,
+            signature: PgpSignatureState::MissingKey,
+            summary: "缺少发件人公钥，无法验签".to_string(),
+            ok: false,
+        };
+        let untrusted = PgpInboundStatus {
+            encrypted: false,
+            signature: PgpSignatureState::Untrusted,
+            summary: "签名来自未验证公钥（OpenPGP 信任度未知）".to_string(),
             ok: false,
         };
         let invalid = PgpInboundStatus {
             encrypted: false,
             signature: PgpSignatureState::Invalid,
-            summary: "签名无效".to_string(),
+            summary: "签名无效（内容可能被篡改）".to_string(),
             ok: false,
         };
         let ok = PgpInboundStatus {
@@ -3281,11 +3328,21 @@ mod pgp_retry_tests {
 
         assert!(!should_retry_cached_pgp_body(None, true, false));
         assert!(should_retry_cached_pgp_body(None, true, true));
-        assert!(should_retry_cached_pgp_body(Some(&failed), true, false));
-        assert!(!should_retry_cached_pgp_body(Some(&failed), false, false));
-        assert!(!should_retry_cached_pgp_body(Some(&invalid), true, false));
-        assert!(should_retry_cached_pgp_body(Some(&invalid), true, true));
-        assert!(!should_retry_cached_pgp_body(Some(&ok), true, false));
+
+        for status in [
+            &missing_gpg,
+            &missing_secret_key,
+            &passphrase_required,
+            &missing_pubkey,
+            &untrusted,
+            &invalid,
+            &ok,
+        ] {
+            assert!(!should_retry_cached_pgp_body(Some(status), true, false));
+            assert!(!should_retry_cached_pgp_body(Some(status), false, false));
+            assert!(should_retry_cached_pgp_body(Some(status), true, true));
+            assert!(should_retry_cached_pgp_body(Some(status), false, true));
+        }
     }
 
     #[test]

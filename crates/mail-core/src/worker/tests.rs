@@ -2761,3 +2761,294 @@ fn remote_search_collects_actual_probed_uid_after_hash_collision() {
     drop(cache);
     let _ = std::fs::remove_dir_all(root);
 }
+
+fn pgp_load_test_dir(tag: &str) -> PathBuf {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "hylki-worker-{tag}-{}-{unique}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+struct PgpLoadTestHarness {
+    root: PathBuf,
+    ctx: WorkerContext,
+    rx: tokio::sync::mpsc::Receiver<WorkerEvent>,
+    _internal_rx: tokio::sync::mpsc::Receiver<InternalCmd>,
+    _local_write_rx: tokio::sync::mpsc::UnboundedReceiver<LocalWriteCmd>,
+    _shutdown_tx: tokio::sync::watch::Sender<bool>,
+    msg_id: u32,
+}
+
+impl PgpLoadTestHarness {
+    fn new(tag: &str, body_text: &str, pgp_status: Option<&crate::pgp::PgpInboundStatus>) -> Self {
+        let root = pgp_load_test_dir(tag);
+        let acc = AccountConfig {
+            id: 1,
+            email: format!("pgp-test-{}@invalid.example", std::process::id()),
+            imap_host: String::new(),
+            ..Default::default()
+        };
+        config::save_accounts_in(&root, std::slice::from_ref(&acc)).unwrap();
+        let mut cache = CacheStore::open_for_data_dir(&root).unwrap();
+        cache.sync_account_registry(&[acc]).unwrap();
+        let folders = cache
+            .sync_folders(
+                1,
+                &[crate::cache::RemoteFolder {
+                    name: "收件箱".into(),
+                    path: "INBOX".into(),
+                    unread_count: 1,
+                    total_count: 1,
+                }],
+            )
+            .unwrap();
+        let inbox_id = folders[0].id;
+        cache
+            .commit_folder_headers(
+                1,
+                inbox_id,
+                1,
+                &[crate::cache::CachedHeaderInput {
+                    uid: 10,
+                    message_id: "<pgp-r03@example.com>".into(),
+                    in_reply_to: String::new(),
+                    references_header: String::new(),
+                    sender: "sender@example.com".into(),
+                    recipients: "pgp-test@invalid.example".into(),
+                    cc: String::new(),
+                    subject: "PGP test".into(),
+                    preview: String::new(),
+                    date_ts: 100,
+                    date_display: "01-01 00:01".into(),
+                    unread: false,
+                    flagged: false,
+                    has_attachment: false,
+                }],
+                None,
+            )
+            .unwrap();
+        let msg_id = cache.list_summaries_by_uids(inbox_id, &[10]).unwrap()[0].id;
+        cache
+            .store_message_body_with_pgp_status(
+                msg_id,
+                body_text,
+                None,
+                &[],
+                None,
+                false,
+                None,
+                None,
+                None,
+                pgp_status,
+            )
+            .unwrap();
+
+        let main_cache = CacheHandle::new(root.clone(), Some(cache));
+        let tokens = SharedTokenCache::for_data_dir(root.clone());
+        let tasks = TaskRegistry::default();
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        let evt_tx = EventSender::new(tx, None);
+        let (internal_tx, internal_rx) = tokio::sync::mpsc::channel(4);
+        let (local_write_tx, local_write_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let background = BackgroundTasks::new(
+            root.clone(),
+            tokens.clone(),
+            tasks.clone(),
+            shutdown_rx.clone(),
+            evt_tx.clone(),
+        );
+        let imap_sessions =
+            ShortLivedImapPool::new(Duration::from_secs(15), tasks.clone(), shutdown_rx);
+        let ctx = WorkerContext {
+            data_dir: root.clone(),
+            main_cache,
+            tokens,
+            imap_sessions,
+            in_flight_bodies: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            account_slots: SlotLocks::default(),
+            outbox_slots: SlotLocks::default(),
+            tasks,
+            background,
+            internal_tx,
+            local_write_tx,
+            evt_tx,
+        };
+        Self {
+            root,
+            ctx,
+            rx,
+            _internal_rx: internal_rx,
+            _local_write_rx: local_write_rx,
+            _shutdown_tx: shutdown_tx,
+            msg_id,
+        }
+    }
+
+    fn drain_events(&mut self) -> Vec<WorkerEvent> {
+        let mut out = Vec::new();
+        while let Ok(evt) = self.rx.try_recv() {
+            out.push(evt);
+        }
+        out
+    }
+
+    async fn cleanup(self) {
+        self.ctx.imap_sessions.close_all().await;
+        self.ctx.tasks.abort_all();
+        self.ctx.main_cache.checkpoint_and_close(true, true).await;
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+#[tokio::test]
+async fn pgp_cached_permanent_failure_does_not_retry_on_normal_load() {
+    use crate::pgp::{PgpInboundStatus, PgpSignatureState};
+
+    let permanent_cases = [
+        PgpInboundStatus {
+            encrypted: true,
+            signature: PgpSignatureState::Unknown,
+            summary: "OpenPGP 内容未能处理：未找到可用的 GnuPG 引擎".to_string(),
+            ok: false,
+        },
+        PgpInboundStatus {
+            encrypted: true,
+            signature: PgpSignatureState::Unknown,
+            summary: "OpenPGP 内容未能处理：gpg: decryption failed: No secret key".to_string(),
+            ok: false,
+        },
+        PgpInboundStatus {
+            encrypted: true,
+            signature: PgpSignatureState::Unknown,
+            summary: "OpenPGP 内容未能处理：gpg: decryption failed: Operation cancelled"
+                .to_string(),
+            ok: false,
+        },
+        PgpInboundStatus {
+            encrypted: false,
+            signature: PgpSignatureState::Invalid,
+            summary: "签名无效（内容可能被篡改）".to_string(),
+            ok: false,
+        },
+    ];
+
+    for (idx, status) in permanent_cases.iter().enumerate() {
+        let mut harness = PgpLoadTestHarness::new(
+            &format!("pgp-no-retry-{idx}"),
+            "cached cipher placeholder",
+            Some(status),
+        );
+        handle_load_message_body(&harness.ctx, 1, harness.msg_id, false).await;
+        let events = harness.drain_events();
+        assert_eq!(
+            events.len(),
+            1,
+            "永久性失败在 force_reload=false 时不应触发网络重拉，只应返回缓存正文"
+        );
+        match &events[0] {
+            WorkerEvent::MessageBodyLoaded(detail) => {
+                assert_eq!(detail.id, harness.msg_id);
+                assert_eq!(detail.body_text, "cached cipher placeholder");
+                assert_eq!(detail.pgp_status.as_ref(), Some(status));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        harness.cleanup().await;
+    }
+}
+
+#[tokio::test]
+async fn pgp_force_reload_attempts_fetch_and_falls_back_to_cached_detail_on_failure() {
+    use crate::pgp::{PgpInboundStatus, PgpSignatureState};
+
+    let failed_status = PgpInboundStatus {
+        encrypted: true,
+        signature: PgpSignatureState::Unknown,
+        summary: "OpenPGP 内容未能处理：未找到可用的 GnuPG 引擎".to_string(),
+        ok: false,
+    };
+    let mut harness =
+        PgpLoadTestHarness::new("pgp-force-fallback", "cached body", Some(&failed_status));
+
+    handle_load_message_body(&harness.ctx, 1, harness.msg_id, true).await;
+    let events = harness.drain_events();
+    assert_eq!(
+        events.len(),
+        3,
+        "force_reload=true 应尝试重拉，并在失败时先回落发送缓存 detail 再发送失败提示: {events:?}"
+    );
+    assert!(matches!(
+        events[0],
+        WorkerEvent::Status {
+            account_id: Some(1),
+            ..
+        }
+    ));
+    match &events[1] {
+        WorkerEvent::MessageBodyLoaded(detail) => {
+            assert_eq!(detail.id, harness.msg_id);
+            assert_eq!(detail.body_text, "cached body");
+            assert_eq!(detail.pgp_status.as_ref(), Some(&failed_status));
+        }
+        other => panic!("expected cached MessageBodyLoaded fallback, got {other:?}"),
+    }
+    assert!(matches!(
+        &events[2],
+        WorkerEvent::MessageBodyLoadFailed { account_id: 1, message_id, .. } if *message_id == harness.msg_id
+    ));
+
+    harness.cleanup().await;
+}
+
+#[tokio::test]
+async fn persist_fetched_message_body_replaces_old_pgp_status_with_none() {
+    use crate::pgp::{PgpInboundStatus, PgpSignatureState};
+
+    let failed_status = PgpInboundStatus {
+        encrypted: true,
+        signature: PgpSignatureState::Unknown,
+        summary: "OpenPGP 内容未能处理：gpg: decryption failed: No secret key".to_string(),
+        ok: false,
+    };
+    let harness =
+        PgpLoadTestHarness::new("pgp-replace-none", "old cached body", Some(&failed_status));
+
+    let fetched = FetchedMessageBody {
+        body_text: "plain body after reload".to_string(),
+        body_html: Some("<p>plain body after reload</p>".to_string()),
+        attachments: Vec::new(),
+        unsubscribe_url: None,
+        unsubscribe_one_click: false,
+        auth_results: None,
+        receipt: None,
+        sender_check: None,
+        pgp_status: None,
+    };
+    let persisted =
+        persist_fetched_message_body(&harness.ctx.main_cache, harness.msg_id, fetched, true)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(persisted.0.body_text, "plain body after reload");
+    assert_eq!(persisted.0.pgp_status, None);
+
+    let msg_id = harness.msg_id;
+    let reloaded = harness
+        .ctx
+        .main_cache
+        .run(move |c| c.get_message_detail_ordered(msg_id, true))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reloaded.0.body_text, "plain body after reload");
+    assert_eq!(reloaded.0.pgp_status, None);
+
+    harness.cleanup().await;
+}
