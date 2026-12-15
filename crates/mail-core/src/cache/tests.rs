@@ -7323,3 +7323,166 @@ fn thread_messages_include_stored_pgp_status() {
         .expect("应包含第二封会话卡片");
     assert!(card2.pgp_status.is_none());
 }
+
+fn setup_pgp_cache_test_store(name: &str) -> (std::path::PathBuf, CacheStore, u32) {
+    let dir = temp_cache_dir(name);
+    let mut store = CacheStore::open_for_data_dir(&dir).unwrap();
+    store
+        .sync_account_registry(&[crate::config::AccountConfig {
+            id: 1,
+            email: "me@example.com".to_string(),
+            ..Default::default()
+        }])
+        .unwrap();
+    let inbox = store.sync_folders(1, &[folder("收件箱", "INBOX")]).unwrap()[0].id;
+    let mut header = sample_header(1, "PGP 正文缓存事务测试");
+    header.message_id = "<pgp-body-tx@example.com>".to_string();
+    store
+        .commit_folder_headers(1, inbox, 1, &[header], None)
+        .unwrap();
+    let msg_id = store.list_summaries_by_uids(inbox, &[1]).unwrap()[0].id;
+    (dir, store, msg_id)
+}
+
+#[test]
+fn store_message_body_with_pgp_status_persists_status_atomically() {
+    let (dir, mut store, msg_id) = setup_pgp_cache_test_store("pgp-body-persist");
+    let status = crate::pgp::PgpInboundStatus {
+        encrypted: true,
+        signature: crate::pgp::PgpSignatureState::Valid,
+        summary: "已解密 · 签名有效".to_string(),
+        ok: true,
+    };
+
+    store
+        .store_message_body_with_pgp_status(
+            msg_id,
+            "decrypted body",
+            Some("<p>decrypted body</p>"),
+            &[],
+            None,
+            false,
+            None,
+            None,
+            None,
+            Some(&status),
+        )
+        .unwrap();
+
+    let (detail, _, _) = store
+        .get_message_detail_ordered(msg_id, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(detail.body_text, "decrypted body");
+    assert_eq!(detail.body_html.as_deref(), Some("<p>decrypted body</p>"));
+    assert_eq!(detail.pgp_status.as_ref(), Some(&status));
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn store_message_body_with_pgp_status_none_clears_previous_status() {
+    let (dir, mut store, msg_id) = setup_pgp_cache_test_store("pgp-body-clear");
+    let failed_status = crate::pgp::PgpInboundStatus {
+        encrypted: true,
+        signature: crate::pgp::PgpSignatureState::MissingKey,
+        summary: "解密失败：缺少私钥".to_string(),
+        ok: false,
+    };
+
+    store
+        .store_message_body_with_pgp_status(
+            msg_id,
+            "ciphertext placeholder",
+            None,
+            &[],
+            None,
+            false,
+            None,
+            None,
+            None,
+            Some(&failed_status),
+        )
+        .unwrap();
+    let (before, _, _) = store
+        .get_message_detail_ordered(msg_id, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(before.pgp_status.as_ref(), Some(&failed_status));
+
+    store
+        .store_message_body_with_pgp_status(
+            msg_id,
+            "plain body after re-fetch",
+            Some("<p>plain body after re-fetch</p>"),
+            &[],
+            None,
+            false,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+    let (after, _, _) = store
+        .get_message_detail_ordered(msg_id, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.body_text, "plain body after re-fetch");
+    assert!(after.pgp_status.is_none());
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn store_message_body_with_html_keeps_existing_pgp_status() {
+    let (dir, mut store, msg_id) = setup_pgp_cache_test_store("pgp-body-keep");
+    let status = crate::pgp::PgpInboundStatus {
+        encrypted: true,
+        signature: crate::pgp::PgpSignatureState::Valid,
+        summary: "已解密 · 签名有效".to_string(),
+        ok: true,
+    };
+
+    store
+        .store_message_body_with_pgp_status(
+            msg_id,
+            "first body",
+            None,
+            &[],
+            None,
+            false,
+            None,
+            None,
+            None,
+            Some(&status),
+        )
+        .unwrap();
+
+    store
+        .store_message_body_with_html(
+            msg_id,
+            "updated body",
+            Some("<p>updated body</p>"),
+            &[],
+            None,
+            false,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+    let (detail, _, _) = store
+        .get_message_detail_ordered(msg_id, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(detail.body_text, "updated body");
+    assert_eq!(detail.pgp_status.as_ref(), Some(&status));
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -2793,6 +2793,63 @@ impl CacheStore {
         receipt: Option<&crate::receipt::ReceiptRequest>,
         sender_check: Option<&crate::verify::SenderCheck>,
     ) -> Result<(), String> {
+        self.store_message_body_inner(
+            message_id,
+            body_text,
+            body_html,
+            attachments,
+            unsubscribe_url,
+            unsubscribe_one_click,
+            auth_results,
+            receipt,
+            sender_check,
+            account_db::PgpStatusUpdate::Keep,
+        )
+    }
+
+    /// 同一事务落盘邮件正文缓存与 OpenPGP 状态；`pgp_status = None` 时显式清空旧状态。
+    #[allow(clippy::too_many_arguments)]
+    pub fn store_message_body_with_pgp_status(
+        &mut self,
+        message_id: u32,
+        body_text: &str,
+        body_html: Option<&str>,
+        attachments: &[CachedAttachmentInput],
+        unsubscribe_url: Option<&str>,
+        unsubscribe_one_click: bool,
+        auth_results: Option<&str>,
+        receipt: Option<&crate::receipt::ReceiptRequest>,
+        sender_check: Option<&crate::verify::SenderCheck>,
+        pgp_status: Option<&crate::pgp::PgpInboundStatus>,
+    ) -> Result<(), String> {
+        self.store_message_body_inner(
+            message_id,
+            body_text,
+            body_html,
+            attachments,
+            unsubscribe_url,
+            unsubscribe_one_click,
+            auth_results,
+            receipt,
+            sender_check,
+            account_db::PgpStatusUpdate::Replace(pgp_status),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn store_message_body_inner(
+        &mut self,
+        message_id: u32,
+        body_text: &str,
+        body_html: Option<&str>,
+        attachments: &[CachedAttachmentInput],
+        unsubscribe_url: Option<&str>,
+        unsubscribe_one_click: bool,
+        auth_results: Option<&str>,
+        receipt: Option<&crate::receipt::ReceiptRequest>,
+        sender_check: Option<&crate::verify::SenderCheck>,
+        pgp_status: account_db::PgpStatusUpdate<'_>,
+    ) -> Result<(), String> {
         let Some((account_id, local_msg_id)) = self.resolve_scoped_account(message_id)? else {
             return Err("无法定位邮件所属账号".to_string());
         };
@@ -2803,6 +2860,7 @@ impl CacheStore {
             auth_results,
             receipt,
             sender_check,
+            pgp_status,
         };
         db.store_message_body_with_html(local_msg_id, body_text, body_html, attachments, &meta)
     }
