@@ -16,8 +16,8 @@ use gpui_kit::component::{h_flex, v_flex, Icon, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, px, AnyElement, AnyWindowHandle, App, AppContext, Context, Entity, FocusHandle,
-    FontWeight, InteractiveElement, IntoElement, ParentElement, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, Window, WindowControlArea,
+    FontWeight, InteractiveElement, IntoElement, ParentElement, Point, Render, ScrollHandle,
+    SharedString, StatefulInteractiveElement, Styled, Window, WindowControlArea,
 };
 use kitemail_mail_core::config::{self, AccountConfig, AppPreferences};
 
@@ -29,7 +29,7 @@ use crate::ui::preferences::tabs::privacy::AppLockFormMode;
 #[cfg(test)]
 pub(crate) use crate::ui::preferences::tabs::translation::validate_translation_endpoint_url;
 use crate::ui::preferences::tabs::PreferencesTabStates;
-use crate::ui::preferences::widgets::{NARROW_BREAKPOINT, SEARCH_HIGHLIGHT_MS};
+use crate::ui::preferences::widgets::{CARD_MAX_WIDTH, NARROW_BREAKPOINT, SEARCH_HIGHLIGHT_MS};
 use crate::ui::toast::ToastKind;
 
 type FolderSummaryRow = (u32, String, String, u32, usize);
@@ -236,15 +236,15 @@ impl PrefTab {
             }
             Self::Translation => "配置阅读器与写信器一键翻译引擎及目标语言",
             Self::ContactsSources => "管理 CardDAV 远程通讯录同步源与自动收集发件人开关",
-            Self::General => "系统托盘、启动默认视图、自动同步与通知提示",
-            Self::Appearance => "明暗模式、主题配色、界面文字缩放与状态栏位置",
+            Self::General => "分页加载、自动同步、桌面通知与提示音",
+            Self::Appearance => "明暗模式、主题配色、界面文字缩放与阅读器工具栏",
             Self::FocusMode => "沉浸阅读时自动调整边栏、列表、简化视图及工具栏",
             Self::Sidebar => "控制导航区段与统一文件夹入口的显示及折叠记忆",
             Self::MessageList => "紧凑列表、头像、日期分组及搜索 / 批量操作栏位置",
             Self::Conversations => "对话线程排序方向、自动折叠策略与卡片附件",
             Self::Reading => "自动标为已读时机、阅读器布局位置、信纸主题与顶栏开关",
             Self::Composing => "默认发件人、签名位置、撤销发送秒数、回复头与附件检测",
-            Self::Privacy => "默认拦截外部图片、提示横幅及链接追踪参数清理",
+            Self::Privacy => "应用锁屏密码、远程图片拦截、链接隐私、头像与已读回执",
             Self::Mcp => "管理本地 MCP Server 开关、命名管道路径与 AI 工具权限",
             Self::DateTime => "统一配置日期年月顺序与 12 / 24 小时时间格式",
             Self::System => "查看本地配置/缓存根目录、清理缓存与版本引擎信息",
@@ -256,7 +256,7 @@ impl PrefTab {
         match self {
             Self::MailAccounts => IconName::CircleUser,
             Self::Tags => IconName::Tag,
-            Self::Filters => IconName::Search,
+            Self::Filters => IconName::ListFilter,
             Self::SmartFolders => IconName::Folder,
             Self::Senders => IconName::Users,
             Self::OpenPgp => IconName::Shield,
@@ -268,12 +268,12 @@ impl PrefTab {
             Self::FocusMode => IconName::Eye,
             Self::Sidebar => IconName::PanelLeft,
             Self::MessageList => IconName::List,
-            Self::Conversations => IconName::BookOpen,
+            Self::Conversations => IconName::BookText,
             Self::Reading => IconName::MailOpen,
             Self::Composing => IconName::Pencil,
             Self::Privacy => IconName::Ban,
             Self::Mcp => IconName::Bot,
-            Self::DateTime => IconName::Info,
+            Self::DateTime => IconName::AlarmClock,
             Self::System => IconName::HardDrive,
             Self::Backup => IconName::Archive,
         }
@@ -674,6 +674,7 @@ impl SettingsWindow {
     ) {
         if let Some(sys) = self.tabs.system.as_mut() {
             sys.confirm_clear_cache = false;
+            sys.system_feedback = None;
             if !sys.mail_dir_switching {
                 sys.pending_mail_dir_switch = None;
                 sys.mail_dir_feedback = None;
@@ -682,6 +683,33 @@ impl SettingsWindow {
         }
         // 系统页存储占用统计在每次进入时重新计算。
         self.invalidate_storage_summary();
+        if let Some(backup) = self.tabs.backup.as_mut() {
+            backup.backup_feedback = None;
+        }
+        if let Some(openpgp) = self.tabs.openpgp.as_mut() {
+            openpgp.feedback = None;
+        }
+        if let Some(cloud_storage) = self.tabs.cloud_storage.as_mut() {
+            cloud_storage.feedback = None;
+        }
+        if let Some(contacts_sources) = self.tabs.contacts_sources.as_mut() {
+            contacts_sources.feedback = None;
+        }
+        if let Some(tags) = self.tabs.tags.as_mut() {
+            tags.feedback = None;
+        }
+        if let Some(filters) = self.tabs.filters.as_mut() {
+            filters.feedback = None;
+        }
+        if let Some(smart_folders) = self.tabs.smart_folders.as_mut() {
+            smart_folders.feedback = None;
+        }
+        if let Some(translation) = self.tabs.translation.as_mut() {
+            translation.feedback = None;
+        }
+        if let Some(mcp) = self.tabs.mcp.as_mut() {
+            mcp.feedback = None;
+        }
         if let Some(senders) = self.tabs.senders.as_mut() {
             senders.feedback = None;
         }
@@ -738,6 +766,7 @@ impl SettingsWindow {
                 }
                 self.active_tab = tab;
                 self.narrow_show_content = true;
+                self.content_scroll.set_offset(Point::default());
                 self.reset_transient_tab_state_on_switch(tab, window, cx);
                 cx.notify();
             }
@@ -884,6 +913,9 @@ impl SettingsWindow {
 
     pub(crate) fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_open = true;
+        if window.viewport_size().width.as_f32() <= NARROW_BREAKPOINT {
+            self.narrow_show_content = false;
+        }
         self.search_input
             .update(cx, |state, cx| state.focus(window, cx));
         cx.notify();
@@ -912,8 +944,12 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let tab_changed = self.active_tab != item.tab;
         self.active_tab = item.tab;
-        if item.tab != PrefTab::Privacy {
+        if tab_changed {
+            self.content_scroll.set_offset(Point::default());
+            self.reset_transient_tab_state_on_switch(item.tab, window, cx);
+        } else if item.tab != PrefTab::Privacy {
             let needs_close = self
                 .tabs
                 .privacy
@@ -973,6 +1009,7 @@ impl SettingsWindow {
         width: f32,
         narrow_only_sidebar: bool,
         p: &HylkiPalette,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let results = if self.search_open && !self.search_query.trim().is_empty() {
@@ -986,8 +1023,9 @@ impl SettingsWindow {
             .h_full()
             .flex_shrink_0()
             .bg(p.sidebar)
-            .border_r_1()
-            .border_color(p.border)
+            .when(!narrow_only_sidebar, |el| {
+                el.border_r_1().border_color(p.border)
+            })
             .child(
                 h_flex()
                     .h(px(46.0))
@@ -1030,7 +1068,7 @@ impl SettingsWindow {
                             })),
                     )
                     .when(narrow_only_sidebar, |el| {
-                        el.child(self.render_window_controls(cx))
+                        el.child(self.render_window_controls(window, cx))
                     }),
             )
             .when(self.search_open, |el| {
@@ -1040,7 +1078,7 @@ impl SettingsWindow {
                         .py_2()
                         .border_b_1()
                         .border_color(p.border)
-                        .child(Input::new(&self.search_input)),
+                        .child(Input::new(&self.search_input).cleanable(true)),
                 )
             })
             .child(if let Some(hits) = results {
@@ -1089,6 +1127,7 @@ impl SettingsWindow {
                     .w_full()
                     .px_2p5()
                     .py_2()
+                    .gap_0p5()
                     .rounded(px(8.0))
                     .cursor_pointer()
                     .hover(|s| s.bg(p.surface))
@@ -1097,18 +1136,24 @@ impl SettingsWindow {
                     }))
                     .child(
                         div()
-                            .text_xs()
+                            .text_sm()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.text)
                             .truncate()
                             .child(SharedString::from(item.title)),
                     )
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.text_muted)
-                            .truncate()
-                            .child(SharedString::from(item.tab.label())),
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .child(Icon::new(item.tab.icon()).xsmall().text_color(p.text_muted))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text_muted)
+                                    .truncate()
+                                    .child(SharedString::from(item.tab.label())),
+                            ),
                     ),
             );
         }
@@ -1126,7 +1171,13 @@ impl SettingsWindow {
             .py_2p5()
             .gap_3();
 
-        for group in [NavGroup::Accounts, NavGroup::Settings] {
+        for (group_idx, group) in [NavGroup::Accounts, NavGroup::Settings]
+            .into_iter()
+            .enumerate()
+        {
+            if group_idx > 0 {
+                list = list.child(div().w_full().h(px(1.0)).bg(p.border.opacity(0.6)));
+            }
             let mut section = v_flex().w_full().gap_0p5().child(
                 div()
                     .px_2p5()
@@ -1179,7 +1230,8 @@ impl SettingsWindow {
         list.into_any_element()
     }
 
-    fn render_window_controls(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_window_controls(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let is_maximized = window.is_maximized();
         h_flex()
             .items_center()
             .gap_0p5()
@@ -1196,8 +1248,12 @@ impl SettingsWindow {
                     Button::new("pref-win-max")
                         .ghost()
                         .compact()
-                        .icon(IconName::Square)
-                        .tooltip("最大化 / 还原"),
+                        .icon(if is_maximized {
+                            IconName::Minimize2
+                        } else {
+                            IconName::Maximize
+                        })
+                        .tooltip(if is_maximized { "还原" } else { "最大化" }),
                 ),
             )
             .child(
@@ -1223,6 +1279,7 @@ impl SettingsWindow {
             .px_6()
             .py_2p5()
             .gap_3()
+            .flex_wrap()
             .items_center()
             .justify_between()
             .bg(p.accent_soft())
@@ -1231,7 +1288,7 @@ impl SettingsWindow {
             .child(
                 v_flex()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(px(180.0))
                     .gap_0p5()
                     .child(
                         div()
@@ -1250,11 +1307,13 @@ impl SettingsWindow {
             .child(
                 h_flex()
                     .gap_2()
+                    .items_center()
                     .flex_shrink_0()
                     .child(
                         Button::new("acct-leave-cancel")
                             .outline()
                             .compact()
+                            .flex_shrink_0()
                             .label("取消")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.pending_leave_action = None;
@@ -1265,6 +1324,7 @@ impl SettingsWindow {
                         Button::new("acct-leave-discard")
                             .danger()
                             .compact()
+                            .flex_shrink_0()
                             .label("放弃更改")
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.execute_leave_action(action, window, cx);
@@ -1275,6 +1335,7 @@ impl SettingsWindow {
                             Button::new("acct-leave-save")
                                 .primary()
                                 .compact()
+                                .flex_shrink_0()
                                 .label("保存")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.commit_account_editor_save(Some(action), cx);
@@ -1289,6 +1350,7 @@ impl SettingsWindow {
         &mut self,
         narrow: bool,
         p: &HylkiPalette,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let in_editor = self.active_tab == PrefTab::MailAccounts && self.is_account_editor_open(cx);
@@ -1344,7 +1406,8 @@ impl SettingsWindow {
                             Button::new("pref-narrow-back")
                                 .ghost()
                                 .compact()
-                                .label("← 返回")
+                                .icon(IconName::ArrowLeft)
+                                .label("返回")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.narrow_show_content = false;
                                     cx.notify();
@@ -1401,7 +1464,7 @@ impl SettingsWindow {
                                 })),
                         )
                     })
-                    .child(self.render_window_controls(cx)),
+                    .child(self.render_window_controls(window, cx)),
             )
             .into_any_element()
     }
@@ -1427,7 +1490,7 @@ impl Render for SettingsWindow {
             compute_sidebar_width(viewport_w)
         };
 
-        let header = self.render_content_header(narrow, &p, cx);
+        let header = self.render_content_header(narrow, &p, window, cx);
         let show_tab_subtitle = self.active_tab != PrefTab::MailAccounts;
         let show_unsaved_banner = self.active_tab == PrefTab::MailAccounts
             && self.is_account_editor_open(cx)
@@ -1513,7 +1576,7 @@ impl Render for SettingsWindow {
                 }
             }))
             .when(show_sidebar, |el| {
-                el.child(self.render_sidebar(sidebar_w, narrow && !show_content, &p, cx))
+                el.child(self.render_sidebar(sidebar_w, narrow && !show_content, &p, window, cx))
             })
             .when(show_content, |el| {
                 el.child(
@@ -1526,12 +1589,22 @@ impl Render for SettingsWindow {
                         .when_some(unsaved_banner, |el, banner| el.child(banner))
                         .when(show_tab_subtitle, |el| {
                             el.child(
-                                div()
+                                v_flex()
+                                    .w_full()
                                     .px_6()
                                     .pt_3()
-                                    .text_xs()
-                                    .text_color(p.text_muted)
-                                    .child(SharedString::from(self.active_tab.subtitle())),
+                                    .pb_3()
+                                    .items_center()
+                                    .border_b_1()
+                                    .border_color(p.border.opacity(0.6))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .max_w(px(CARD_MAX_WIDTH))
+                                            .text_xs()
+                                            .text_color(p.text_muted)
+                                            .child(SharedString::from(self.active_tab.subtitle())),
+                                    ),
                             )
                         })
                         .child(content_area),

@@ -9,13 +9,14 @@ use crate::ui::preferences::tabs::{
 };
 use crate::ui::preferences::widgets::{
     arm_search_scroll_anchor, search_scroll_anchor_consumed, take_search_scroll_pending,
+    CARD_MAX_WIDTH,
 };
 use crate::ui::preferences::{PrefTab, SettingsWindow};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::v_flex;
 use gpui_kit::{
-    div, AnyElement, Context, Entity, InteractiveElement, IntoElement, ParentElement, ScrollAnchor,
-    SharedString, StatefulInteractiveElement, Styled, Window,
+    div, px, AnyElement, Context, Entity, InteractiveElement, IntoElement, ParentElement,
+    ScrollAnchor, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 
 /// 渲染 `MailAccounts` 之外的其余 21 个偏好设置页。
@@ -87,6 +88,12 @@ pub(crate) fn render_tab(
         .px_6()
         .py_5()
         .items_center()
-        .child(v_flex().w_full().items_center().gap_5().child(body))
+        .child(
+            v_flex()
+                .w_full()
+                .max_w(px(CARD_MAX_WIDTH))
+                .gap_5()
+                .child(body),
+        )
         .into_any_element()
 }
