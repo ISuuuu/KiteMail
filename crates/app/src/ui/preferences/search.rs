@@ -882,6 +882,9 @@ pub(crate) fn filter_search_items(query: &str) -> Vec<&'static PrefSearchItem> {
         .iter()
         .enumerate()
         .filter_map(|(idx, item)| {
+            if !PrefTab::ALL.contains(&item.tab) {
+                return None;
+            }
             let title = item.title.to_lowercase();
             let subtitle = item.subtitle.to_lowercase();
             let tab_label = item.tab.label().to_lowercase();
@@ -945,6 +948,10 @@ mod tests {
             .any(|item| item.tab == PrefTab::Privacy && item.row_id == "pref-app-lock-status"));
         let pwd_hits = filter_search_items("密码");
         assert!(pwd_hits.iter().any(|item| item.tab == PrefTab::Privacy));
+
+        // 已隐藏的 MCP 标签页不应出现在搜索结果中。
+        let mcp_hits = filter_search_items("mcp");
+        assert!(!mcp_hits.iter().any(|item| item.tab == PrefTab::Mcp));
     }
 
     #[test]

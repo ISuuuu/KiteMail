@@ -175,7 +175,7 @@ impl PrefTab {
         Self::Reading,
         Self::Composing,
         Self::Privacy,
-        Self::Mcp,
+        // Self::Mcp 暂时隐藏，待后续补齐标准 MCP 协议后再开放入口。
         Self::DateTime,
         Self::System,
         Self::Backup,
@@ -1548,7 +1548,8 @@ mod tests {
 
     #[test]
     fn pref_tab_groups_and_sidebar_width_match_linux_spec() {
-        assert_eq!(PrefTab::ALL.len(), 22);
+        assert_eq!(PrefTab::ALL.len(), 21);
+        assert!(!PrefTab::ALL.contains(&PrefTab::Mcp));
         assert_eq!(
             PrefTab::ALL
                 .iter()
@@ -1561,7 +1562,7 @@ mod tests {
                 .iter()
                 .filter(|t| t.group() == NavGroup::Settings)
                 .count(),
-            13
+            12
         );
         assert_eq!(compute_sidebar_width(500.0), 180.0);
         assert!((compute_sidebar_width(920.0) - 248.4).abs() < 0.01);
