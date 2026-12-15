@@ -631,7 +631,7 @@ pub(super) fn handle_undo_outbox_item(
     token: u64,
     evt_tx: &EventSender,
 ) {
-    let result = match cache.undo_queued_outbox(account_id, outbox_id) {
+    let result = match cache.restore_outbox_to_draft(account_id, outbox_id) {
         Ok(Some(draft_id)) => match cache.load_draft(draft_id) {
             Ok(Some(draft)) => Ok(crate::UndoOutboxOutcome::Restored { draft_id, draft }),
             Ok(None) => Err("已撤销发送，但读取恢复草稿失败".to_string()),

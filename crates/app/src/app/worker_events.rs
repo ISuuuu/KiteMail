@@ -499,6 +499,9 @@ impl HylkiApp {
                     } else {
                         self.outbox_by_account.insert(account_id, items);
                     }
+                    if self.outbox_by_account.is_empty() {
+                        self.outbox_expanded = false;
+                    }
                 }
                 WorkerEvent::OutboxEnqueued {
                     token,

@@ -1209,15 +1209,42 @@ impl GlobalDb {
         account_id: u32,
         outbox_id: u32,
     ) -> Result<Option<u32>, String> {
+        self.restore_outbox_to_draft_inner(account_id, outbox_id, false)
+    }
+
+    pub(crate) fn restore_outbox_to_draft(
+        &mut self,
+        account_id: u32,
+        outbox_id: u32,
+    ) -> Result<Option<u32>, String> {
+        self.restore_outbox_to_draft_inner(account_id, outbox_id, true)
+    }
+
+    fn restore_outbox_to_draft_inner(
+        &mut self,
+        account_id: u32,
+        outbox_id: u32,
+        include_failed: bool,
+    ) -> Result<Option<u32>, String> {
+        let status_filter = if include_failed {
+            "status IN ('queued', 'failed')"
+        } else {
+            "status = 'queued'"
+        };
+        let insert_sql = format!(
+            "INSERT INTO drafts (account_id, to_addr, cc_addr, bcc_addr, subject, body_text, in_reply_to, from_addr, reply_to, body_format, attachment_paths_json, updated_at)
+             SELECT account_id, to_addr, cc_addr, bcc_addr, subject, body_text, in_reply_to, from_addr, reply_to, body_format, attachment_paths_json, ?3
+             FROM outbox WHERE id = ?1 AND account_id = ?2 AND {status_filter}"
+        );
+        let delete_sql =
+            format!("DELETE FROM outbox WHERE id = ?1 AND account_id = ?2 AND {status_filter}");
         let tx = self
             .conn
             .transaction()
             .map_err(|e| format!("撤销发送事务失败: {e}"))?;
         let inserted = tx
             .execute(
-                "INSERT INTO drafts (account_id, to_addr, cc_addr, bcc_addr, subject, body_text, in_reply_to, from_addr, reply_to, body_format, attachment_paths_json, updated_at)
-                 SELECT account_id, to_addr, cc_addr, bcc_addr, subject, body_text, in_reply_to, from_addr, reply_to, body_format, attachment_paths_json, ?3
-                 FROM outbox WHERE id = ?1 AND account_id = ?2 AND status = 'queued'",
+                &insert_sql,
                 params![outbox_id, account_id, chrono::Utc::now().timestamp()],
             )
             .map_err(|e| format!("恢复草稿失败: {e}"))?;
@@ -1225,11 +1252,8 @@ impl GlobalDb {
             return Ok(None);
         }
         let draft_id = tx.last_insert_rowid() as u32;
-        tx.execute(
-            "DELETE FROM outbox WHERE id = ?1 AND account_id = ?2 AND status = 'queued'",
-            params![outbox_id, account_id],
-        )
-        .map_err(|e| format!("撤销发件箱记录失败: {e}"))?;
+        tx.execute(&delete_sql, params![outbox_id, account_id])
+            .map_err(|e| format!("撤销发件箱记录失败: {e}"))?;
         tx.commit().map_err(|e| format!("提交撤销发送失败: {e}"))?;
         Ok(Some(draft_id))
     }
@@ -1240,6 +1264,21 @@ impl GlobalDb {
             .execute(
                 "DELETE FROM outbox WHERE id = ?1 AND status = 'queued'",
                 params![outbox_id],
+            )
+            .map_err(|e| format!("删除发件箱记录失败: {e}"))?;
+        Ok(deleted > 0)
+    }
+
+    pub(crate) fn delete_removable_outbox(
+        &mut self,
+        account_id: u32,
+        outbox_id: u32,
+    ) -> Result<bool, String> {
+        let deleted = self
+            .conn
+            .execute(
+                "DELETE FROM outbox WHERE id = ?1 AND account_id = ?2 AND status IN ('queued', 'failed', 'uncertain')",
+                params![outbox_id, account_id],
             )
             .map_err(|e| format!("删除发件箱记录失败: {e}"))?;
         Ok(deleted > 0)

@@ -2877,23 +2877,35 @@ async fn handle_local_write_cmd(ctx: &WorkerContext, cmd: LocalWriteCmd) {
             account_id,
             outbox_id,
         } => {
+            enum DeleteOutcome {
+                Updated(Vec<crate::OutboxItem>),
+                BusySending,
+            }
             match ctx
                 .main_cache
                 .run(move |cache| {
-                    let deleted = cache.delete_queued_outbox(outbox_id)?;
-                    let items = if deleted {
-                        cache.list_outbox(account_id).ok()
+                    let deleted = cache.delete_removable_outbox(account_id, outbox_id)?;
+                    if deleted {
+                        Ok(DeleteOutcome::Updated(cache.list_outbox(account_id)?))
+                    } else if cache.outbox_status(account_id, outbox_id)?
+                        == Some(OutboxStatus::Sending)
+                    {
+                        Ok(DeleteOutcome::BusySending)
                     } else {
-                        None
-                    };
-                    Ok(items)
+                        Ok(DeleteOutcome::Updated(cache.list_outbox(account_id)?))
+                    }
                 })
                 .await
             {
-                Ok(Some(items)) => {
+                Ok(DeleteOutcome::Updated(items)) => {
                     let _ = evt_tx.send(WorkerEvent::OutboxUpdated { account_id, items });
                 }
-                Ok(None) => {}
+                Ok(DeleteOutcome::BusySending) => {
+                    let _ = evt_tx.send(WorkerEvent::Error {
+                        account_id: Some(account_id),
+                        message: "邮件正在投递中，暂无法移除".to_string(),
+                    });
+                }
                 Err(e) => {
                     let _ = evt_tx.send(WorkerEvent::Error {
                         account_id: Some(account_id),

@@ -3664,9 +3664,27 @@ impl CacheStore {
         self.global.undo_queued_outbox(account_id, outbox_id)
     }
 
+    pub fn restore_outbox_to_draft(
+        &mut self,
+        account_id: u32,
+        outbox_id: u32,
+    ) -> Result<Option<u32>, String> {
+        let _lease = self.begin_global_op(StorageLeaseKind::ReadWrite)?;
+        self.global.restore_outbox_to_draft(account_id, outbox_id)
+    }
+
     pub fn delete_queued_outbox(&mut self, outbox_id: u32) -> Result<bool, String> {
         let _lease = self.begin_global_op(StorageLeaseKind::ReadWrite)?;
         self.global.delete_queued_outbox(outbox_id)
+    }
+
+    pub fn delete_removable_outbox(
+        &mut self,
+        account_id: u32,
+        outbox_id: u32,
+    ) -> Result<bool, String> {
+        let _lease = self.begin_global_op(StorageLeaseKind::ReadWrite)?;
+        self.global.delete_removable_outbox(account_id, outbox_id)
     }
 
     pub fn list_outbox(&self, account_id: u32) -> Result<Vec<OutboxItem>, String> {

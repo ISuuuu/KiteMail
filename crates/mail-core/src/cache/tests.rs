@@ -946,6 +946,108 @@ fn outbox_undo_deletes_only_queued_records() {
 }
 
 #[test]
+fn delete_removable_outbox_allows_queued_failed_uncertain_and_blocks_sending() {
+    let mut cache = CacheStore::open_in_memory().unwrap();
+    let now = 1000;
+    let queued_id = cache
+        .enqueue_outbox(1, "q@x.com", "", "", "排队", "正文", "", &[], now, None)
+        .unwrap();
+    let failed_id = cache
+        .enqueue_outbox(1, "bad", "", "", "失败", "正文", "", &[], now, None)
+        .unwrap();
+    cache
+        .update_outbox_status(failed_id, OutboxStatus::Failed, "收件人地址格式无效")
+        .unwrap();
+    let uncertain_id = cache
+        .enqueue_outbox(1, "u@x.com", "", "", "待核对", "正文", "", &[], now, None)
+        .unwrap();
+    cache
+        .update_outbox_status(uncertain_id, OutboxStatus::Uncertain, "网络中断")
+        .unwrap();
+    let sending_id = cache
+        .enqueue_outbox(1, "s@x.com", "", "", "投递中", "正文", "", &[], now, None)
+        .unwrap();
+    cache
+        .update_outbox_status(sending_id, OutboxStatus::Sending, "")
+        .unwrap();
+
+    // 错误 account_id 不允许删除。
+    assert!(!cache.delete_removable_outbox(2, failed_id).unwrap());
+    // Queued / Failed / Uncertain 均可删除，Sending 保留。
+    assert!(cache.delete_removable_outbox(1, queued_id).unwrap());
+    assert!(cache.delete_removable_outbox(1, failed_id).unwrap());
+    assert!(cache.delete_removable_outbox(1, uncertain_id).unwrap());
+    assert!(!cache.delete_removable_outbox(1, sending_id).unwrap());
+
+    let remaining = cache.list_outbox(1).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, sending_id);
+}
+
+#[test]
+fn restore_outbox_to_draft_recovers_failed_and_blocks_sending_or_uncertain() {
+    let mut cache = CacheStore::open_in_memory().unwrap();
+    let now = 1000;
+    let failed_id = cache
+        .enqueue_outbox(
+            1,
+            "随便写",
+            "cc@x.com",
+            "bcc@x.com",
+            "失败邮件",
+            "正文内容",
+            "",
+            &["a.txt".into()],
+            now,
+            None,
+        )
+        .unwrap();
+    cache
+        .update_outbox_status(failed_id, OutboxStatus::Failed, "收件人地址格式无效")
+        .unwrap();
+    let sending_id = cache
+        .enqueue_outbox(1, "s@x.com", "", "", "投递中", "正文", "", &[], now, None)
+        .unwrap();
+    cache
+        .update_outbox_status(sending_id, OutboxStatus::Sending, "")
+        .unwrap();
+    let uncertain_id = cache
+        .enqueue_outbox(1, "u@x.com", "", "", "待核对", "正文", "", &[], now, None)
+        .unwrap();
+    cache
+        .update_outbox_status(uncertain_id, OutboxStatus::Uncertain, "网络中断")
+        .unwrap();
+
+    let draft_id = cache
+        .restore_outbox_to_draft(1, failed_id)
+        .unwrap()
+        .expect("failed outbox should restore to draft");
+    let draft = cache.load_draft(draft_id).unwrap().unwrap();
+    assert_eq!(draft.to_addr, "随便写");
+    assert_eq!(draft.cc_addr, "cc@x.com");
+    assert_eq!(draft.bcc_addr, "bcc@x.com");
+    assert_eq!(draft.subject, "失败邮件");
+    assert_eq!(draft.body_text, "正文内容");
+    assert_eq!(draft.attachment_paths, vec!["a.txt"]);
+
+    assert_eq!(cache.restore_outbox_to_draft(1, sending_id).unwrap(), None);
+    assert_eq!(
+        cache.restore_outbox_to_draft(1, uncertain_id).unwrap(),
+        None
+    );
+
+    let remaining_ids: Vec<u32> = cache
+        .list_outbox(1)
+        .unwrap()
+        .into_iter()
+        .map(|i| i.id)
+        .collect();
+    assert!(remaining_ids.contains(&sending_id));
+    assert!(remaining_ids.contains(&uncertain_id));
+    assert!(!remaining_ids.contains(&failed_id));
+}
+
+#[test]
 fn legacy_db_without_cc_bcc_columns_is_migrated() {
     let dir = temp_cache_dir("legacy-db-nocc");
     let db_path = dir.join("legacy-cache.db");

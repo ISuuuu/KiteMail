@@ -548,6 +548,17 @@ fn compose_templates(app: &HylkiApp) -> &[kitemail_mail_core::MailTemplate] {
     &app.templates
 }
 
+const OUTBOX_ERROR_COLLAPSE_CHARS: usize = 48;
+
+/// 判断发件箱失败原因是否属于必须修改内容才能重发的错误（如收件人格式无效、缺附件等）。
+pub(crate) fn outbox_error_needs_edit(last_error: &str) -> bool {
+    last_error.contains("地址格式无效")
+        || last_error.contains("地址不能为空")
+        || last_error.contains("Recipient address is empty")
+        || last_error.contains("读取附件失败")
+        || last_error.contains("缺少公钥")
+}
+
 /// 统一导航行：图标 + 名称 + 右侧胶囊（34px 高、圆角 8px，柔和选中态避免与中栏撞色）。
 fn nav_row(
     id: &'static str,
@@ -2513,215 +2524,316 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                             app.outbox_expanded,
                             &p,
                         )
+                        .child(
+                            Icon::new(if app.outbox_expanded {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            })
+                            .with_size(px(14.0))
+                            .text_color(muted_fg),
+                        )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.outbox_expanded = !this.outbox_expanded;
+                            if !this.outbox_expanded {
+                                this.focused_outbox_item = None;
+                            }
                             cx.notify();
                         })),
                     )
-                    .children(outbox_items.iter().map(|item| {
-                        let outbox_id = item.id;
-                        let account_id = item.account_id;
-                        let in_active_undo = app.is_active_undo_outbox(account_id, outbox_id);
-                        let is_focused = app.focused_outbox_item == Some((account_id, outbox_id));
-                        let is_detail_open = app
-                            .expanded_outbox_errors
-                            .contains(&(account_id, outbox_id));
-                        let (label, subline) = match item.status {
-                            OutboxStatus::Uncertain => (
-                                "发送结果待确认".to_string(),
-                                Some("请先核对已发送文件夹或收件人，避免重复发送".to_string()),
-                            ),
-                            OutboxStatus::Failed => ("发送失败".to_string(), None),
-                            OutboxStatus::Sending => ("正在发送".to_string(), None),
-                            OutboxStatus::Queued => match item.send_at {
-                                Some(ts) if !in_active_undo && ts > now_utc => (
-                                    "已定时".to_string(),
-                                    Some(format!(
-                                        "计划于 {} 发送",
-                                        crate::compose_schedule::schedule_label(ts)
-                                    )),
-                                ),
-                                Some(ts) if in_active_undo && ts > now_utc => (
-                                    "等待发送".to_string(),
-                                    Some(format!("剩余 {} 秒", ts - now_utc)),
-                                ),
-                                _ => (
-                                    "等待发送".to_string(),
-                                    Some("已到投递时刻，等待后台处理".to_string()),
-                                ),
-                            },
-                        };
-                        let label_color = match item.status {
-                            OutboxStatus::Failed | OutboxStatus::Uncertain => danger,
-                            OutboxStatus::Sending => muted_fg,
-                            OutboxStatus::Queued => p.accent,
-                        };
-                        let subj_text = if item.subject.trim().is_empty() {
-                            "(无主题)".to_string()
-                        } else {
-                            item.subject.clone()
-                        };
-                        v_flex()
-                            .ml(px(28.0))
-                            .mr_2()
-                            .my_0p5()
-                            .p_2()
-                            .gap_1()
-                            .rounded(px(8.0))
-                            .border_1()
-                            .border_color(if is_focused {
-                                p.accent
-                            } else if matches!(
+                    .when(app.outbox_expanded, |el| {
+                        el.children(outbox_items.iter().map(|item| {
+                            let outbox_id = item.id;
+                            let account_id = item.account_id;
+                            let in_active_undo = app.is_active_undo_outbox(account_id, outbox_id);
+                            let is_focused =
+                                app.focused_outbox_item == Some((account_id, outbox_id));
+                            let is_detail_open = app
+                                .expanded_outbox_errors
+                                .contains(&(account_id, outbox_id));
+                            let is_long_error =
+                                item.last_error.chars().count() > OUTBOX_ERROR_COLLAPSE_CHARS;
+                            let needs_edit = outbox_error_needs_edit(&item.last_error);
+                            let can_dismiss = matches!(
                                 item.status,
                                 OutboxStatus::Failed | OutboxStatus::Uncertain
-                            ) {
-                                danger.opacity(0.35)
+                            );
+                            let (label, subline) = match item.status {
+                                OutboxStatus::Uncertain => (
+                                    "发送结果待确认".to_string(),
+                                    Some("请先核对已发送文件夹或收件人，避免重复发送".to_string()),
+                                ),
+                                OutboxStatus::Failed => ("发送失败".to_string(), None),
+                                OutboxStatus::Sending => ("正在发送".to_string(), None),
+                                OutboxStatus::Queued => match item.send_at {
+                                    Some(ts) if !in_active_undo && ts > now_utc => (
+                                        "已定时".to_string(),
+                                        Some(format!(
+                                            "计划于 {} 发送",
+                                            crate::compose_schedule::schedule_label(ts)
+                                        )),
+                                    ),
+                                    Some(ts) if in_active_undo && ts > now_utc => (
+                                        "等待发送".to_string(),
+                                        Some(format!("剩余 {} 秒", ts - now_utc)),
+                                    ),
+                                    _ => (
+                                        "等待发送".to_string(),
+                                        Some("已到投递时刻，等待后台处理".to_string()),
+                                    ),
+                                },
+                            };
+                            let label_color = match item.status {
+                                OutboxStatus::Failed | OutboxStatus::Uncertain => danger,
+                                OutboxStatus::Sending => muted_fg,
+                                OutboxStatus::Queued => p.accent,
+                            };
+                            let subj_text = if item.subject.trim().is_empty() {
+                                "(无主题)".to_string()
                             } else {
-                                p.border
-                            })
-                            .bg(if is_focused {
-                                p.accent_soft()
-                            } else {
-                                p.canvas
-                            })
-                            .child(
-                                h_flex()
-                                    .justify_between()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(
+                                item.subject.clone()
+                            };
+                            let to_text = item.to_addr.trim().to_string();
+                            v_flex()
+                                .ml_2()
+                                .mr_1()
+                                .my_0p5()
+                                .p_2()
+                                .gap_1()
+                                .rounded(px(8.0))
+                                .border_1()
+                                .border_color(if is_focused {
+                                    p.accent
+                                } else if matches!(
+                                    item.status,
+                                    OutboxStatus::Failed | OutboxStatus::Uncertain
+                                ) {
+                                    danger.opacity(0.35)
+                                } else {
+                                    p.border
+                                })
+                                .bg(if is_focused {
+                                    p.accent_soft()
+                                } else {
+                                    p.canvas
+                                })
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui_kit::FontWeight::BOLD)
+                                                .text_color(label_color)
+                                                .child(SharedString::from(label)),
+                                        )
+                                        .when(can_dismiss, |row| {
+                                            row.child(
+                                                Button::new(("dismiss-outbox-x", outbox_id))
+                                                    .ghost()
+                                                    .compact()
+                                                    .icon(IconName::X)
+                                                    .tooltip("移除此记录")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.delete_outbox_item_from_sidebar(
+                                                                account_id, outbox_id, cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text)
+                                        .truncate()
+                                        .child(SharedString::from(subj_text)),
+                                )
+                                .when(!to_text.is_empty(), |col| {
+                                    col.child(
                                         div()
                                             .text_xs()
-                                            .font_weight(gpui_kit::FontWeight::BOLD)
-                                            .text_color(label_color)
-                                            .child(SharedString::from(label)),
+                                            .text_color(muted_fg)
+                                            .truncate()
+                                            .child(SharedString::from(format!("致：{to_text}"))),
                                     )
-                                    .when(!item.last_error.is_empty(), |row| {
-                                        row.child(
-                                            Button::new(("outbox-detail-toggle", outbox_id))
-                                                .ghost()
-                                                .compact()
-                                                .text_size(px(11.0))
-                                                .label(if is_detail_open {
-                                                    "收起"
-                                                } else {
-                                                    "详情"
-                                                })
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.toggle_outbox_error_detail(
-                                                        account_id, outbox_id, cx,
-                                                    );
-                                                })),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.text)
-                                    .truncate()
-                                    .child(SharedString::from(subj_text)),
-                            )
-                            .when_some(subline, |col, s| {
-                                col.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(muted_fg)
-                                        .child(SharedString::from(s)),
-                                )
-                            })
-                            .when(!item.last_error.is_empty(), |col| {
-                                col.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(danger)
-                                        .when(!is_detail_open, |d| d.truncate())
-                                        .child(SharedString::from(item.last_error.clone())),
-                                )
-                            })
-                            .when(item.status == OutboxStatus::Queued, |col| {
-                                col.child(
-                                    h_flex()
-                                        .gap_1()
-                                        .flex_wrap()
-                                        .child(
-                                            Button::new(("undo-outbox-sidebar", outbox_id))
-                                                .outline()
-                                                .compact()
-                                                .label(if in_active_undo {
-                                                    "撤销发送"
-                                                } else {
-                                                    "恢复草稿"
-                                                })
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.undo_outbox_item_from_sidebar(
-                                                            account_id, outbox_id, window, cx,
+                                })
+                                .when_some(subline, |col, s| {
+                                    col.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted_fg)
+                                            .child(SharedString::from(s)),
+                                    )
+                                })
+                                .when(!item.last_error.is_empty(), |col| {
+                                    col.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(danger)
+                                            .when(is_long_error && !is_detail_open, |d| {
+                                                d.truncate()
+                                            })
+                                            .child(SharedString::from(item.last_error.clone())),
+                                    )
+                                    .when(
+                                        is_long_error,
+                                        |col| {
+                                            col.child(
+                                                h_flex().justify_end().child(
+                                                    Button::new((
+                                                        "outbox-detail-toggle",
+                                                        outbox_id,
+                                                    ))
+                                                    .ghost()
+                                                    .compact()
+                                                    .text_size(px(11.0))
+                                                    .label(if is_detail_open {
+                                                        "收起"
+                                                    } else {
+                                                        "展开错误"
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.toggle_outbox_error_detail(
+                                                            account_id, outbox_id, cx,
                                                         );
-                                                    },
-                                                )),
-                                        )
-                                        .child(
-                                            Button::new(("send-now-outbox-sidebar", outbox_id))
-                                                .ghost()
-                                                .compact()
-                                                .label("立即发送")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.retry_outbox_item_from_sidebar(
-                                                        account_id, outbox_id, cx,
-                                                    );
-                                                })),
-                                        ),
-                                )
-                            })
-                            .when(item.status == OutboxStatus::Failed, |col| {
-                                col.child(
-                                    h_flex()
-                                        .gap_1()
-                                        .flex_wrap()
-                                        .child(
-                                            Button::new(("retry-outbox", outbox_id))
-                                                .primary()
-                                                .compact()
-                                                .label("重试")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.retry_outbox_item_from_sidebar(
-                                                        account_id, outbox_id, cx,
-                                                    );
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new(("discard-failed-outbox", outbox_id))
-                                                .ghost()
-                                                .compact()
-                                                .label("移除记录")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.delete_outbox_item_from_sidebar(
-                                                        account_id, outbox_id, cx,
-                                                    );
-                                                })),
-                                        ),
-                                )
-                            })
-                            .when(item.status == OutboxStatus::Uncertain, |col| {
-                                col.child(
-                                    h_flex()
-                                        .gap_1()
-                                        .flex_wrap()
-                                        .child(
-                                            Button::new(("view-sent-uncertain", outbox_id))
-                                                .outline()
-                                                .compact()
-                                                .label("核对已发送")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.select_unified_view(
-                                                        crate::app::CurrentView::Sent,
-                                                        cx,
-                                                    );
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new(("dismiss-uncertain-outbox", outbox_id))
+                                                    })),
+                                                ),
+                                            )
+                                        },
+                                    )
+                                })
+                                .when(item.status == OutboxStatus::Queued, |col| {
+                                    col.child(
+                                        h_flex()
+                                            .gap_1()
+                                            .flex_wrap()
+                                            .child(
+                                                Button::new(("undo-outbox-sidebar", outbox_id))
+                                                    .outline()
+                                                    .compact()
+                                                    .label(if in_active_undo {
+                                                        "撤销发送"
+                                                    } else {
+                                                        "恢复草稿"
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.undo_outbox_item_from_sidebar(
+                                                                account_id, outbox_id, window, cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new(("send-now-outbox-sidebar", outbox_id))
+                                                    .ghost()
+                                                    .compact()
+                                                    .label("立即发送")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.retry_outbox_item_from_sidebar(
+                                                                account_id, outbox_id, cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            ),
+                                    )
+                                })
+                                .when(item.status == OutboxStatus::Failed, |col| {
+                                    col.child(
+                                        h_flex()
+                                            .gap_1()
+                                            .flex_wrap()
+                                            .when(needs_edit, |row| {
+                                                row.child(
+                                                    Button::new(("edit-failed-outbox", outbox_id))
+                                                        .primary()
+                                                        .compact()
+                                                        .label("编辑重发")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.undo_outbox_item_from_sidebar(
+                                                                    account_id, outbox_id, window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    Button::new((
+                                                        "discard-failed-outbox",
+                                                        outbox_id,
+                                                    ))
+                                                    .ghost()
+                                                    .compact()
+                                                    .label("移除")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.delete_outbox_item_from_sidebar(
+                                                            account_id, outbox_id, cx,
+                                                        );
+                                                    })),
+                                                )
+                                            })
+                                            .when(!needs_edit, |row| {
+                                                row.child(
+                                                    Button::new(("retry-outbox", outbox_id))
+                                                        .primary()
+                                                        .compact()
+                                                        .label("重试")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.retry_outbox_item_from_sidebar(
+                                                            account_id, outbox_id, cx,
+                                                        );
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    Button::new(("edit-failed-outbox", outbox_id))
+                                                        .outline()
+                                                        .compact()
+                                                        .label("编辑")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.undo_outbox_item_from_sidebar(
+                                                                    account_id, outbox_id, window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                            }),
+                                    )
+                                })
+                                .when(item.status == OutboxStatus::Uncertain, |col| {
+                                    col.child(
+                                        h_flex()
+                                            .gap_1()
+                                            .flex_wrap()
+                                            .child(
+                                                Button::new(("view-sent-uncertain", outbox_id))
+                                                    .outline()
+                                                    .compact()
+                                                    .label("核对已发送")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.select_unified_view(
+                                                                crate::app::CurrentView::Sent,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new((
+                                                    "dismiss-uncertain-outbox",
+                                                    outbox_id,
+                                                ))
                                                 .ghost()
                                                 .compact()
                                                 .label("已核对移除")
@@ -2730,10 +2842,11 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                                         account_id, outbox_id, cx,
                                                     );
                                                 })),
-                                        ),
-                                )
-                            })
-                    }))
+                                            ),
+                                    )
+                                })
+                        }))
+                    })
                 }),
         )
         .when_some(app.folder_action.as_ref(), |el, action| {
@@ -3912,5 +4025,21 @@ mod tests {
         assert_eq!(rail_btn, "rail-menu");
         assert_ne!(sb_pop, rail_pop);
         assert_ne!(sb_btn, rail_btn);
+    }
+
+    #[test]
+    fn outbox_error_needs_edit_distinguishes_content_errors_from_transient_errors() {
+        assert!(outbox_error_needs_edit(
+            "收件人地址格式无效 (随便写): invalid"
+        ));
+        assert!(outbox_error_needs_edit("收件人地址不能为空"));
+        assert!(outbox_error_needs_edit("Recipient address is empty"));
+        assert!(outbox_error_needs_edit("读取附件失败 (a.txt): not found"));
+        assert!(outbox_error_needs_edit("以下收件人缺少公钥，已按策略拦截"));
+
+        assert!(!outbox_error_needs_edit(
+            "SMTP 连接失败: connection timed out"
+        ));
+        assert!(!outbox_error_needs_edit("SMTP 认证失败: temporary error"));
     }
 }

@@ -940,12 +940,13 @@ pub enum MailRequest {
         account_id: u32,
         outbox_id: u32,
     },
-    /// 撤销发送：删除仍在排队（Queued）的发件箱记录；已被领取投递的记录不可撤销。
+    /// 移除发件箱记录：删除 `Queued` / `Failed` / `Uncertain` 状态记录；正在投递（`Sending`）的记录不可删除。
     DeleteOutboxItem {
         account_id: u32,
         outbox_id: u32,
     },
     PrepareQuit,
+    /// 将发件箱中的 `Queued` 或 `Failed` 记录恢复为草稿并从发件箱移除；`Sending` 返回 `AlreadySending`，`Uncertain` 返回 `NotFound`。
     UndoOutboxItem {
         account_id: u32,
         outbox_id: u32,

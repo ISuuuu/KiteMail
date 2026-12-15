@@ -220,6 +220,11 @@ fn parse_mailbox_list(raw: &str, label: &str) -> Result<Vec<Mailbox>, String> {
     Ok(mailboxes)
 }
 
+/// 校验逗号分隔的邮箱地址列表格式，返回解析出的有效地址数量。
+pub fn validate_mailbox_list(raw: &str, label: &str) -> Result<usize, String> {
+    parse_mailbox_list(raw, label).map(|list| list.len())
+}
+
 /// 解析发件身份：`from_addr` 非空时覆盖账号默认身份。
 fn resolve_from_mailbox(account: &AccountConfig, from_addr: &str) -> Result<Mailbox, String> {
     if from_addr.trim().is_empty() {

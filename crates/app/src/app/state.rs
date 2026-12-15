@@ -1058,6 +1058,8 @@ pub(crate) fn split_recipient_parts(text: &str) -> Vec<String> {
 pub(crate) struct ComposeFieldErrors {
     pub(crate) from_addr: Option<SharedString>,
     pub(crate) to: Option<SharedString>,
+    pub(crate) cc: Option<SharedString>,
+    pub(crate) bcc: Option<SharedString>,
     pub(crate) reply_to: Option<SharedString>,
 }
 
@@ -1065,7 +1067,17 @@ impl ComposeFieldErrors {
     pub(crate) fn clear(&mut self) {
         self.from_addr = None;
         self.to = None;
+        self.cc = None;
+        self.bcc = None;
         self.reply_to = None;
+    }
+
+    pub(crate) fn clear_address_field(&mut self, field: ComposeAddressField) {
+        match field {
+            ComposeAddressField::To => self.to = None,
+            ComposeAddressField::Cc => self.cc = None,
+            ComposeAddressField::Bcc => self.bcc = None,
+        }
     }
 }
 

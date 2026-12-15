@@ -329,6 +329,36 @@ fn looks_like_address_rejects_malformed_input() {
     assert!(!looks_like_address("a@b@c.com")); // 多个 @ 时域名段仍可解析，但本地段含 @
 }
 
+/// 发送前收件人字段校验：拦截随便写的非法地址、空必填、混写无效项，放行合法单/多地址。
+#[test]
+fn validate_recipient_field_value_catches_invalid_and_allows_valid() {
+    assert_eq!(
+        HylkiApp::validate_recipient_field_value("", "收件人", true),
+        Some("请填写收件人邮箱地址".to_string())
+    );
+    assert_eq!(
+        HylkiApp::validate_recipient_field_value("   ", "抄送", false),
+        None
+    );
+    assert!(HylkiApp::validate_recipient_field_value("随便写", "收件人", true).is_some());
+    assert!(HylkiApp::validate_recipient_field_value("bad@", "收件人", true).is_some());
+    assert!(HylkiApp::validate_recipient_field_value("a..b@example.com", "收件人", true).is_some());
+    assert!(HylkiApp::validate_recipient_field_value(
+        "Alice <alice@example.com>, 随便写",
+        "收件人",
+        true
+    )
+    .is_some());
+    assert_eq!(
+        HylkiApp::validate_recipient_field_value(
+            "张三 <zhang@example.com>；bob@example.com",
+            "收件人",
+            true
+        ),
+        None
+    );
+}
+
 /// WP-10-2：From 身份文本的三种形态（有名字、只有地址、名字为空）。
 #[test]
 fn format_identity_covers_name_and_address_combinations() {

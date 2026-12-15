@@ -1580,8 +1580,28 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                 .children(to_suggestions)
                 .when(app.compose_show_cc_bcc, |el| {
                     el.child(recipient_row(ComposeAddressField::Cc, app, &p, cx))
+                        .when_some(app.compose_field_errors.cc.clone(), |el, err| {
+                            el.child(
+                                div()
+                                    .pl(px(LABEL_WIDTH + 8.0))
+                                    .py_1()
+                                    .text_xs()
+                                    .text_color(p.danger)
+                                    .child(err),
+                            )
+                        })
                         .children(cc_suggestions)
                         .child(recipient_row(ComposeAddressField::Bcc, app, &p, cx))
+                        .when_some(app.compose_field_errors.bcc.clone(), |el, err| {
+                            el.child(
+                                div()
+                                    .pl(px(LABEL_WIDTH + 8.0))
+                                    .py_1()
+                                    .text_xs()
+                                    .text_color(p.danger)
+                                    .child(err),
+                            )
+                        })
                         .children(bcc_suggestions)
                         // WP-10-2：Reply-To 行（对应原版 `reply_to_row`，默认折叠）。
                         .child(header_row("Reply-To", &app.compose_reply_to, &p))

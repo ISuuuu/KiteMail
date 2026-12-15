@@ -357,6 +357,31 @@ impl HylkiApp {
         None
     }
 
+    /// 发送前校验某个收件人字段（To / Cc / Bcc）的地址格式。
+    pub(crate) fn validate_recipient_field_value(
+        raw: &str,
+        label: &str,
+        required: bool,
+    ) -> Option<String> {
+        let parts: Vec<String> = split_recipient_parts(raw)
+            .into_iter()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if parts.is_empty() {
+            return required.then(|| format!("请填写{label}邮箱地址"));
+        }
+        for part in parts {
+            if !RecipientPill::parse(&part).is_some_and(|pill| pill.valid) {
+                return Some(format!("{label}「{part}」不是有效的邮箱地址"));
+            }
+            if kitemail_mail_core::smtp_client::validate_mailbox_list(&part, label).is_err() {
+                return Some(format!("{label}「{part}」地址格式无效"));
+            }
+        }
+        None
+    }
+
     // ---- WP-10-1 收件人胶囊（对齐 Linux `src/ui/recipient_row.rs`） ----
 
     /// 取某个收件人字段对应的输入框实体（`Entity` 是引用计数，克隆开销极小）。
@@ -507,7 +532,12 @@ impl HylkiApp {
             .trim()
             .to_string();
         if !typed.is_empty() {
-            parts.push(typed);
+            for part in split_recipient_parts(&typed) {
+                let part = part.trim();
+                if !part.is_empty() {
+                    parts.push(part.to_string());
+                }
+            }
         }
         parts.join(", ")
     }
@@ -616,6 +646,7 @@ impl HylkiApp {
     ) {
         match event {
             InputEvent::Change => {
+                self.compose_field_errors.clear_address_field(field);
                 self.compose_autocomplete_field = Some(field);
                 self.schedule_draft_autosave(cx);
                 let handle = self.compose_window.unwrap_or(self.window_handle);
@@ -656,6 +687,7 @@ impl HylkiApp {
             return;
         }
         pills.remove(idx);
+        self.compose_field_errors.clear_address_field(field);
         self.schedule_draft_autosave(cx);
         cx.notify();
     }
@@ -683,6 +715,7 @@ impl HylkiApp {
             format!("{}, {}", existing, pill.to_field_text())
         };
         self.compose_session.compose_pill_resume = Some((field, idx));
+        self.compose_field_errors.clear_address_field(field);
         input.update(cx, |state, cx| {
             state.set_value(next, window, cx);
             state.focus(window, cx);
@@ -2280,6 +2313,7 @@ impl HylkiApp {
         cx: &mut Context<Self>,
     ) {
         self.compose_account_id = draft.account_id;
+        self.compose_field_errors.clear();
         self.compose_session.compose_draft_id = Some(draft.id);
         self.compose_session.compose_in_reply_to = draft.in_reply_to.clone();
         self.compose_attachments = draft.attachment_paths.clone();
@@ -2545,13 +2579,33 @@ impl HylkiApp {
             cx.notify();
             return;
         }
-        if !self.demo_mode && to.trim().is_empty() {
-            self.compose_field_errors.to = Some(SharedString::from("请填写收件人邮箱地址"));
-            if let Some(win) = window {
-                self.compose_to.focus_handle(cx).focus(win, cx);
+        if !self.demo_mode {
+            if let Some(problem) = Self::validate_recipient_field_value(&to, "收件人", true) {
+                self.compose_field_errors.to = Some(SharedString::from(problem));
+                if let Some(win) = window {
+                    self.compose_to.focus_handle(cx).focus(win, cx);
+                }
+                cx.notify();
+                return;
             }
-            cx.notify();
-            return;
+            if let Some(problem) = Self::validate_recipient_field_value(&cc, "抄送", false) {
+                self.compose_field_errors.cc = Some(SharedString::from(problem));
+                self.compose_show_cc_bcc = true;
+                if let Some(win) = window {
+                    self.compose_cc.focus_handle(cx).focus(win, cx);
+                }
+                cx.notify();
+                return;
+            }
+            if let Some(problem) = Self::validate_recipient_field_value(&bcc, "密送", false) {
+                self.compose_field_errors.bcc = Some(SharedString::from(problem));
+                self.compose_show_cc_bcc = true;
+                if let Some(win) = window {
+                    self.compose_bcc.focus_handle(cx).focus(win, cx);
+                }
+                cx.notify();
+                return;
+            }
         }
         if check_attachments && self.compose_attachments.is_empty() {
             if let Some(keyword) = detect_attachment_reminder(
@@ -2980,18 +3034,22 @@ impl HylkiApp {
             if origin == Some(SendOrigin::ComposeWindow) {
                 self.pop_out_compose(cx);
             }
-            self.push_toast(
-                "undo-send-restored",
-                ToastKind::Success,
-                "已撤销发送，返回编辑",
-                None,
-                cx,
-            );
+            let message = if origin.is_some() {
+                "已撤销发送，返回编辑"
+            } else {
+                "已恢复到编辑器，可修改后重新发送"
+            };
+            self.push_toast("undo-send-restored", ToastKind::Success, message, None, cx);
         } else {
+            let message = if origin.is_some() {
+                "已撤销发送，原邮件已恢复到草稿"
+            } else {
+                "原邮件已恢复到草稿箱"
+            };
             self.push_toast(
                 "undo-send-saved-draft",
                 ToastKind::Info,
-                "已撤销发送，原邮件已恢复到草稿",
+                message,
                 Some(ToastAction {
                     label: "查看草稿".into(),
                     primary: true,

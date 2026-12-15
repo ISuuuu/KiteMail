@@ -403,6 +403,95 @@ fn graceful_quit_preserves_queued_send_at_and_stops_processing_requests() {
 }
 
 #[test]
+fn worker_delete_and_undo_handle_failed_and_uncertain_outbox_items() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "hylki-outbox-failed-{}-{unique}",
+        std::process::id()
+    ));
+    let mut cache = CacheStore::open_for_data_dir(&dir).unwrap();
+    let failed_del_id = cache
+        .enqueue_outbox(1, "bad", "", "", "删掉我", "正文", "", &[], 1, None)
+        .unwrap();
+    cache
+        .update_outbox_status(failed_del_id, OutboxStatus::Failed, "收件人地址格式无效")
+        .unwrap();
+    let uncertain_del_id = cache
+        .enqueue_outbox(1, "u@x.com", "", "", "已核对", "正文", "", &[], 1, None)
+        .unwrap();
+    cache
+        .update_outbox_status(uncertain_del_id, OutboxStatus::Uncertain, "连接中断")
+        .unwrap();
+    let failed_edit_id = cache
+        .enqueue_outbox(1, "随便写", "", "", "改好重发", "正文", "", &[], 1, None)
+        .unwrap();
+    cache
+        .update_outbox_status(failed_edit_id, OutboxStatus::Failed, "收件人地址格式无效")
+        .unwrap();
+    drop(cache);
+
+    let worker = MailWorkerHandle::spawn(dir.clone()).unwrap();
+    worker.send(MailRequest::DeleteOutboxItem {
+        account_id: 1,
+        outbox_id: failed_del_id,
+    });
+    worker.send(MailRequest::DeleteOutboxItem {
+        account_id: 1,
+        outbox_id: uncertain_del_id,
+    });
+    worker.send(MailRequest::UndoOutboxItem {
+        account_id: 1,
+        outbox_id: failed_edit_id,
+        token: 42,
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut restored_ok = false;
+    let mut drafts_ok = false;
+    let mut outbox_empty = false;
+    loop {
+        for ev in worker.drain_events() {
+            match ev {
+                WorkerEvent::OutboxUndoResult {
+                    token: 42,
+                    result: Ok(crate::UndoOutboxOutcome::Restored { draft, .. }),
+                    ..
+                } => {
+                    assert_eq!(draft.subject, "改好重发");
+                    restored_ok = true;
+                }
+                WorkerEvent::DraftsUpdated { drafts }
+                    if drafts.iter().any(|d| d.subject == "改好重发") =>
+                {
+                    drafts_ok = true;
+                }
+                WorkerEvent::OutboxUpdated {
+                    account_id: 1,
+                    items,
+                } if items.is_empty() => {
+                    outbox_empty = true;
+                }
+                _ => {}
+            }
+        }
+        if restored_ok && drafts_ok && outbox_empty {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "worker 应删除 failed/uncertain 记录并将 failed 记录恢复到草稿箱"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    drop(worker);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn oauth_reauthorize_same_email_binds_editing_account() {
     // 任务二：同邮箱重授权 -> 更新原账号（忽略大小写）。
     let existing = vec![account(3, "User@Outlook.com")];
