@@ -119,6 +119,28 @@ jobs:
             throw 'NSIS not found'
           }
 
+      - name: Verify update signing keys
+        shell: pwsh
+        env:
+          KITEMAIL_UPDATE_PUBKEY: ${{ vars.KITEMAIL_UPDATE_PUBKEY || secrets.KITEMAIL_UPDATE_PUBKEY }}
+          KITEMAIL_UPDATE_SIGNING_KEY: ${{ secrets.KITEMAIL_UPDATE_SIGNING_KEY }}
+        run: |
+          $isReleaseTag = ($env:GITHUB_EVENT_NAME -eq 'push') -and ($env:GITHUB_REF -like 'refs/tags/v*')
+          $missing = @()
+          if ([string]::IsNullOrWhiteSpace($env:KITEMAIL_UPDATE_PUBKEY)) {
+            $missing += 'KITEMAIL_UPDATE_PUBKEY'
+          }
+          if ([string]::IsNullOrWhiteSpace($env:KITEMAIL_UPDATE_SIGNING_KEY)) {
+            $missing += 'KITEMAIL_UPDATE_SIGNING_KEY'
+          }
+          if ($missing.Count -gt 0) {
+            $list = $missing -join ', '
+            if ($isReleaseTag) {
+              throw "Release tag build requires non-empty update signing keys: $list"
+            }
+            Write-Output "::warning::Missing update signing keys ($list); building unsigned update manifest for $env:GITHUB_EVENT_NAME."
+          }
+
       - name: Build release binary
         shell: pwsh
         env:
@@ -301,6 +323,12 @@ jobs:
               f.write("\n")
           '@ | python -
             if ($LASTEXITCODE -ne 0) { throw "Failed to sign update manifest (exit $LASTEXITCODE)" }
+          }
+          if (($env:GITHUB_EVENT_NAME -eq 'push') -and ($env:GITHUB_REF -like 'refs/tags/v*')) {
+            $parsedManifest = Get-Content -Raw -Encoding UTF8 'dist/latest.json' | ConvertFrom-Json
+            if ([string]::IsNullOrWhiteSpace($parsedManifest.signature)) {
+              throw 'Release tag build produced an unsigned dist/latest.json (empty signature)'
+            }
           }
 
       - name: Upload Windows artifacts

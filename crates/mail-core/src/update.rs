@@ -126,6 +126,17 @@ pub fn default_manifest_verifier() -> Result<Option<Ed25519ManifestVerifier>, St
     manifest_verifier_from_env(option_env!("KITEMAIL_UPDATE_PUBKEY"))
 }
 
+/// 从可选公钥配置中强校验并构造 Ed25519 清单验签器（适用于正式发布构建或严格验签路径）。
+/// 与 [`default_manifest_verifier`] 不同，公钥缺失或仅含空白时直接返回错误，绝不静默降级。
+pub fn require_manifest_verifier_from_env(
+    pubkey_opt: Option<&str>,
+) -> Result<Ed25519ManifestVerifier, String> {
+    match manifest_verifier_from_env(pubkey_opt)? {
+        Some(verifier) => Ok(verifier),
+        None => Err("缺少更新清单 Ed25519 公钥（KITEMAIL_UPDATE_PUBKEY 未配置或为空）".into()),
+    }
+}
+
 /// 清单里比当前版本更新的一次发布。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateInfo {
@@ -2003,6 +2014,79 @@ mod tests {
                 .unwrap()
                 .unwrap();
         assert_eq!(update.version, "1.50.0");
+    }
+
+    #[test]
+    fn require_manifest_verifier_from_env_rejects_missing_or_invalid_and_accepts_valid() {
+        assert!(require_manifest_verifier_from_env(None).is_err());
+        assert!(require_manifest_verifier_from_env(Some("")).is_err());
+        assert!(require_manifest_verifier_from_env(Some("  \t\n ")).is_err());
+        assert!(require_manifest_verifier_from_env(Some("invalid-b64!")).is_err());
+        let short_key = base64::engine::general_purpose::STANDARD.encode([5u8; 16]);
+        assert!(require_manifest_verifier_from_env(Some(&short_key)).is_err());
+
+        let (pair, pubkey_b64) = test_ed25519_keypair(21);
+        let expected = Ed25519ManifestVerifier::from_base64(&pubkey_b64).unwrap();
+        assert_eq!(
+            require_manifest_verifier_from_env(Some(&pubkey_b64)).unwrap(),
+            expected
+        );
+        assert_eq!(
+            require_manifest_verifier_from_env(Some(&format!("  {pubkey_b64}\n"))).unwrap(),
+            expected
+        );
+
+        // 严格验签器传入 select_update_with_verifier 时必须拒绝缺失签名与篡改签名。
+        let mut unsigned_manifest = manifest("1.50.0");
+        unsigned_manifest.signature = None;
+        let missing_err = select_update_with_verifier(
+            unsigned_manifest,
+            "1.49.0",
+            TARGET_INSTALLER,
+            Some(&expected),
+        )
+        .unwrap_err();
+        assert!(missing_err.contains("缺少 Ed25519 签名"), "{missing_err}");
+
+        let mut blank_sig_manifest = manifest("1.50.0");
+        blank_sig_manifest.signature = Some("   ".into());
+        let blank_err = select_update_with_verifier(
+            blank_sig_manifest,
+            "1.49.0",
+            TARGET_INSTALLER,
+            Some(&expected),
+        )
+        .unwrap_err();
+        assert!(blank_err.contains("缺少 Ed25519 签名"), "{blank_err}");
+
+        let mut signed_manifest = manifest("1.50.0");
+        let payload = canonical_manifest_payload(&signed_manifest).unwrap();
+        let mut sig_bytes = pair.sign(&payload).as_ref().to_vec();
+        sig_bytes[0] ^= 0xff;
+        signed_manifest.signature =
+            Some(base64::engine::general_purpose::STANDARD.encode(&sig_bytes));
+        let tampered_err = select_update_with_verifier(
+            signed_manifest,
+            "1.49.0",
+            TARGET_INSTALLER,
+            Some(&expected),
+        )
+        .unwrap_err();
+        assert!(tampered_err.contains("验签失败"), "{tampered_err}");
+
+        let mut valid_manifest = manifest("1.50.0");
+        let valid_sig = pair.sign(&payload);
+        valid_manifest.signature =
+            Some(base64::engine::general_purpose::STANDARD.encode(valid_sig.as_ref()));
+        let selected = select_update_with_verifier(
+            valid_manifest,
+            "1.49.0",
+            TARGET_INSTALLER,
+            Some(&expected),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(selected.version, "1.50.0");
     }
 
     #[test]
