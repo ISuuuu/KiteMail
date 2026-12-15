@@ -1,13 +1,15 @@
 //! 偏好设置 — 通讯录源页（按需初始化 CardDAV 表单与同步状态）。
 
+use std::collections::BTreeMap;
+
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{h_flex, v_flex, Disableable};
+use gpui_kit::component::{h_flex, v_flex, Disableable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, AnyElement, AppContext, Context, Entity, FontWeight, IntoElement, ParentElement,
+    div, AnyElement, AppContext, Context, Entity, FontWeight, IntoElement, ParentElement,
     SharedString, Styled, Window,
 };
 use kitemail_mail_core::config::{self, ContactSourceEntry};
@@ -16,8 +18,8 @@ use kitemail_mail_core::secrets;
 use crate::app::HylkiApp;
 use crate::theme::HylkiPalette;
 use crate::ui::preferences::widgets::{
-    bool_switch, combo_button, empty_row, feedback_banner, setting_group, setting_row,
-    CARD_MAX_WIDTH,
+    bool_switch, combo_button, empty_state_row, feedback_banner_dismissible, inline_confirm_bar,
+    labeled_field, setting_group, setting_row, status_badge, BadgeTone, CARD_MAX_WIDTH,
 };
 use crate::ui::preferences::SettingsWindow;
 
@@ -32,6 +34,33 @@ fn recommended_url_for_provider(provider: &str) -> Option<&'static str> {
     match provider {
         "iCloud" => Some("https://contacts.icloud.com"),
         "Fastmail" => Some("https://carddav.fastmail.com"),
+        _ => None,
+    }
+}
+
+fn next_url_on_provider_change(current_url: &str, new_provider: &str) -> Option<&'static str> {
+    let trimmed = current_url.trim().trim_end_matches('/');
+    let is_empty_or_preset = trimmed.is_empty()
+        || CONTACT_PROVIDERS
+            .iter()
+            .filter_map(|(_, provider)| recommended_url_for_provider(provider))
+            .any(|preset| trimmed.eq_ignore_ascii_case(preset));
+    if !is_empty_or_preset {
+        return None;
+    }
+    let next = recommended_url_for_provider(new_provider).unwrap_or("");
+    if trimmed.eq_ignore_ascii_case(next) {
+        None
+    } else {
+        Some(next)
+    }
+}
+
+fn url_hint_for_provider(provider: &str) -> Option<&'static str> {
+    match provider {
+        "Nextcloud" => Some(
+            "路径格式：https://域名/remote.php/dav/ 或 .../addressbooks/users/用户名/contacts/",
+        ),
         _ => None,
     }
 }
@@ -71,6 +100,15 @@ fn validate_edit_contact_source(
     Ok((name, normalized_url, user, secret))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ContactsBusyOp {
+    TestForm,
+    TestSource(u32),
+    SyncSource(u32),
+    SaveEdit(u32),
+    DeleteSource(u32),
+}
+
 pub(crate) struct ContactsSourcesTabState {
     pub(crate) provider: String,
     pub(crate) name_input: Entity<InputState>,
@@ -82,7 +120,10 @@ pub(crate) struct ContactsSourcesTabState {
     pub(crate) edit_url_input: Entity<InputState>,
     pub(crate) edit_user_input: Entity<InputState>,
     pub(crate) edit_password_input: Entity<InputState>,
+    pub(crate) pending_delete_id: Option<u32>,
+    pub(crate) status: BTreeMap<u32, (bool, SharedString)>,
     pub(crate) busy: bool,
+    pub(crate) busy_op: Option<ContactsBusyOp>,
     pub(crate) feedback: Option<(bool, SharedString)>,
 }
 
@@ -111,7 +152,10 @@ impl ContactsSourcesTabState {
                     .masked(true)
                     .placeholder("新密码（留空则保留原密码）")
             }),
+            pending_delete_id: None,
+            status: BTreeMap::new(),
             busy: false,
+            busy_op: None,
             feedback: None,
         }
     }
@@ -128,6 +172,61 @@ impl SettingsWindow {
             .get_or_insert_with(|| ContactsSourcesTabState::new(window, cx))
     }
 
+    /// 添加前测试未保存 CardDAV 表单：只验证地址与鉴权并枚举地址簿，不落库也不写入凭据管理器。
+    pub(crate) fn test_carddav_form_connection(
+        &mut self,
+        server_url: String,
+        username: String,
+        password: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tabs.contacts_sources.as_mut() else {
+            return;
+        };
+        if tab.busy {
+            return;
+        }
+        tab.busy = true;
+        tab.busy_op = Some(ContactsBusyOp::TestForm);
+        tab.feedback = Some((true, SharedString::from("正在测试 CardDAV 连接…")));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let (normalized_url, _) =
+                        kitemail_mail_core::carddav::validate_server_url(&server_url)?;
+                    kitemail_mail_core::carddav::verify_credentials(
+                        &normalized_url,
+                        &username,
+                        &password,
+                    )?;
+                    let books = kitemail_mail_core::carddav::discover_addressbooks(
+                        &normalized_url,
+                        &username,
+                        &password,
+                    )?;
+                    Ok::<String, String>(match books.len() {
+                        0 => "凭据有效，但未发现可用的地址簿".to_string(),
+                        n => format!("连接成功：发现 {n} 个地址簿"),
+                    })
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(tab) = this.tabs.contacts_sources.as_mut() {
+                    tab.busy = false;
+                    tab.busy_op = None;
+                    tab.feedback = Some(match result {
+                        Ok(msg) => (true, SharedString::from(msg)),
+                        Err(err) => (false, SharedString::from(format!("连接失败：{err}"))),
+                    });
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn run_carddav_connection_test(
         &mut self,
         source: ContactSourceEntry,
@@ -140,8 +239,12 @@ impl SettingsWindow {
         if tab.busy {
             return;
         }
+        let source_id = source.id;
         let source_name = source.name.clone();
         tab.busy = true;
+        tab.busy_op = Some(ContactsBusyOp::TestSource(source_id));
+        tab.status
+            .insert(source_id, (true, SharedString::from("正在测试连接…")));
         tab.feedback = Some((
             true,
             SharedString::from(format!("正在测试通讯录「{}」…", source.name)),
@@ -180,16 +283,27 @@ impl SettingsWindow {
             let _ = this.update(cx, |this, cx| {
                 if let Some(tab) = this.tabs.contacts_sources.as_mut() {
                     tab.busy = false;
-                    tab.feedback = Some(match result {
-                        Ok(msg) => (
-                            true,
-                            SharedString::from(format!("通讯录「{source_name}」{msg}")),
-                        ),
-                        Err(err) => (
-                            false,
-                            SharedString::from(format!("通讯录「{source_name}」连接失败：{err}")),
-                        ),
-                    });
+                    tab.busy_op = None;
+                    match result {
+                        Ok(msg) => {
+                            tab.status
+                                .insert(source_id, (true, SharedString::from(msg.clone())));
+                            tab.feedback = Some((
+                                true,
+                                SharedString::from(format!("通讯录「{source_name}」{msg}")),
+                            ));
+                        }
+                        Err(err) => {
+                            tab.status
+                                .insert(source_id, (false, SharedString::from(err.clone())));
+                            tab.feedback = Some((
+                                false,
+                                SharedString::from(format!(
+                                    "通讯录「{source_name}」连接失败：{err}"
+                                )),
+                            ));
+                        }
+                    }
                 }
                 cx.notify();
             });
@@ -209,8 +323,12 @@ impl SettingsWindow {
         if tab.busy {
             return;
         }
+        let source_id = source.id;
         let source_name = source.name.clone();
         tab.busy = true;
+        tab.busy_op = Some(ContactsBusyOp::SyncSource(source_id));
+        tab.status
+            .insert(source_id, (true, SharedString::from("正在同步…")));
         tab.feedback = Some((
             true,
             SharedString::from(format!("正在同步通讯录「{}」…", source.name)),
@@ -236,16 +354,27 @@ impl SettingsWindow {
                 let ok = result.is_ok();
                 if let Some(tab) = this.tabs.contacts_sources.as_mut() {
                     tab.busy = false;
-                    tab.feedback = Some(match result {
-                        Ok(msg) => (
-                            true,
-                            SharedString::from(format!("通讯录「{source_name}」{msg}")),
-                        ),
-                        Err(err) => (
-                            false,
-                            SharedString::from(format!("通讯录「{source_name}」同步失败：{err}")),
-                        ),
-                    });
+                    tab.busy_op = None;
+                    match result {
+                        Ok(msg) => {
+                            tab.status
+                                .insert(source_id, (true, SharedString::from(msg.clone())));
+                            tab.feedback = Some((
+                                true,
+                                SharedString::from(format!("通讯录「{source_name}」{msg}")),
+                            ));
+                        }
+                        Err(err) => {
+                            tab.status
+                                .insert(source_id, (false, SharedString::from(err.clone())));
+                            tab.feedback = Some((
+                                false,
+                                SharedString::from(format!(
+                                    "通讯录「{source_name}」同步失败：{err}"
+                                )),
+                            ));
+                        }
+                    }
                 }
                 if ok {
                     this.app.update(cx, |app, _| {
@@ -272,6 +401,7 @@ impl SettingsWindow {
             return;
         }
         tab.editing_id = Some(source.id);
+        tab.pending_delete_id = None;
         let name_in = tab.edit_name_input.clone();
         let url_in = tab.edit_url_input.clone();
         let user_in = tab.edit_user_input.clone();
@@ -330,8 +460,10 @@ impl SettingsWindow {
         let endpoint_changed = new_url
             != kitemail_mail_core::carddav::normalize_server_url(&old_url)
             || new_user != old_user.trim();
+        let had_new_secret = new_secret.is_some();
 
         tab.busy = true;
+        tab.busy_op = Some(ContactsBusyOp::SaveEdit(source_id));
         tab.feedback = Some((
             true,
             SharedString::from(format!("正在保存通讯录「{new_name}」…")),
@@ -371,6 +503,7 @@ impl SettingsWindow {
                     if let Err(err) = secret_res {
                         if let Some(tab) = this.tabs.contacts_sources.as_mut() {
                             tab.busy = false;
+                            tab.busy_op = None;
                             tab.feedback = Some((
                                 false,
                                 SharedString::from(format!("保存通讯录源凭据失败：{err}")),
@@ -404,6 +537,7 @@ impl SettingsWindow {
                     let handle = this.window_handle;
                     let pwd_in = if let Some(tab) = this.tabs.contacts_sources.as_mut() {
                         tab.busy = false;
+                        tab.busy_op = None;
                         if let Some(err) = save_err {
                             tab.feedback = Some((
                                 false,
@@ -417,6 +551,9 @@ impl SettingsWindow {
                             tab.feedback = Some((false, "该通讯录源已被删除，无法保存修改".into()));
                         } else {
                             tab.editing_id = None;
+                            if endpoint_changed || had_new_secret {
+                                tab.status.remove(&source_id);
+                            }
                             tab.feedback = Some((
                                 true,
                                 SharedString::from(format!("已更新通讯录源「{new_name}」")),
@@ -490,7 +627,12 @@ pub(crate) fn render_contacts_sources(
 
     let mut rows: Vec<AnyElement> = Vec::new();
     if prefs.contact_sources.is_empty() {
-        rows.push(empty_row("尚未添加外部 CardDAV 通讯录源。", p));
+        rows.push(empty_state_row(
+            IconName::BookOpen,
+            "尚未添加外部 CardDAV 通讯录源",
+            Some("可在下方添加 iCloud、Nextcloud、Fastmail 或通用 CardDAV 源"),
+            p,
+        ));
     } else {
         for (idx, src) in prefs.contact_sources.iter().enumerate() {
             let app_tog = app_entity.clone();
@@ -502,50 +644,65 @@ pub(crate) fn render_contacts_sources(
             let id = src.id;
             let is_editing = tab.editing_id == Some(id);
             if is_editing {
+                let edit_url_hint = url_hint_for_provider(&src.provider);
                 rows.push(
                     v_flex()
                         .w_full()
                         .px_4()
-                        .py_3()
-                        .gap_2()
+                        .py_3p5()
+                        .gap_3()
                         .bg(p.accent.opacity(0.06))
+                        .child(h_flex().w_full().items_center().justify_between().child(
+                            status_badge(
+                                format!("正在编辑 · {}", src.provider),
+                                BadgeTone::Accent,
+                                p,
+                            ),
+                        ))
                         .child(
                             h_flex()
                                 .w_full()
-                                .gap_2()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(p.accent)
-                                        .child(SharedString::from(format!(
-                                            "编辑：{}",
-                                            src.provider
-                                        ))),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .child(Input::new(&tab.edit_name_input).cleanable(true)),
-                                ),
+                                .gap_3()
+                                .items_start()
+                                .child(labeled_field(
+                                    "通讯录名称",
+                                    None,
+                                    Input::new(&tab.edit_name_input)
+                                        .cleanable(true)
+                                        .into_any_element(),
+                                    p,
+                                ))
+                                .child(labeled_field(
+                                    "CardDAV 地址",
+                                    edit_url_hint,
+                                    Input::new(&tab.edit_url_input)
+                                        .cleanable(true)
+                                        .into_any_element(),
+                                    p,
+                                )),
                         )
                         .child(
                             h_flex()
                                 .w_full()
-                                .gap_2()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .child(Input::new(&tab.edit_url_input).cleanable(true)),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .child(Input::new(&tab.edit_user_input).cleanable(true)),
-                                )
-                                .child(div().flex_1().child(Input::new(&tab.edit_password_input))),
+                                .gap_3()
+                                .items_start()
+                                .child(labeled_field(
+                                    "用户名 / 邮箱",
+                                    None,
+                                    Input::new(&tab.edit_user_input)
+                                        .cleanable(true)
+                                        .into_any_element(),
+                                    p,
+                                ))
+                                .child(labeled_field(
+                                    "密码 / 应用密码",
+                                    Some("留空则保留原密码"),
+                                    Input::new(&tab.edit_password_input)
+                                        .mask_toggle()
+                                        .cleanable(true)
+                                        .into_any_element(),
+                                    p,
+                                )),
                         )
                         .child(
                             h_flex()
@@ -584,193 +741,348 @@ pub(crate) fn render_contacts_sources(
                 continue;
             }
             let sub = format!("{} · {} ({})", src.provider, src.server_url, src.username);
+            let status = tab.status.get(&id).cloned();
+            let is_testing_row = tab.busy && tab.busy_op == Some(ContactsBusyOp::TestSource(id));
+            let is_syncing_row = tab.busy && tab.busy_op == Some(ContactsBusyOp::SyncSource(id));
+            let is_pending_delete = tab.pending_delete_id == Some(id);
+            let src_name_del = src.name.clone();
+            let win_del_cancel = cx.entity();
+            let win_del_confirm = cx.entity();
+
             rows.push(
-                h_flex()
+                v_flex()
                     .w_full()
-                    .min_h(px(54.0))
                     .px_4()
-                    .py_2()
+                    .py_2p5()
                     .gap_2()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.text)
-                                    .truncate()
-                                    .child(SharedString::from(src.name.clone())),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.text_muted)
-                                    .truncate()
-                                    .child(SharedString::from(sub)),
-                            ),
-                    )
+                    .when(is_pending_delete, |el| el.bg(p.danger.opacity(0.03)))
                     .child(
                         h_flex()
-                            .gap_2()
-                            .flex_shrink_0()
+                            .w_full()
+                            .gap_3()
                             .items_center()
+                            .justify_between()
                             .child(
-                                Button::new(("cs-test", idx))
-                                    .ghost()
-                                    .compact()
-                                    .disabled(demo_mode || tab.busy)
-                                    .label("测试连接")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.run_carddav_connection_test(
-                                            src_for_test.clone(),
-                                            None,
-                                            cx,
-                                        );
-                                    })),
-                            )
-                            .child(
-                                Button::new(("cs-sync", idx))
-                                    .ghost()
-                                    .compact()
-                                    .disabled(demo_mode || tab.busy)
-                                    .label("立即同步")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.run_carddav_sync(src_for_sync.clone(), None, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new(("cs-edit", idx))
-                                    .ghost()
-                                    .compact()
-                                    .disabled(demo_mode || tab.busy)
-                                    .icon(IconName::Pencil)
-                                    .tooltip("编辑")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.start_edit_contact_source(
-                                            &src_for_edit,
-                                            window,
-                                            cx,
-                                        );
-                                    })),
-                            )
-                            .child(
-                                Switch::new(("cs-sw", idx))
-                                    .checked(src.enabled)
-                                    .disabled(demo_mode)
-                                    .on_click(cx.listener(move |_, checked, _, cx| {
-                                        let checked = *checked;
-                                        app_tog.update(cx, |app, cx| {
-                                            app.mutate_preferences(cx, |prefs| {
-                                                if let Some(s) = prefs
-                                                    .contact_sources
-                                                    .iter_mut()
-                                                    .find(|x| x.id == id)
-                                                {
-                                                    s.enabled = checked;
-                                                }
-                                            });
-                                            app.send_known_contacts_request(
-                                                String::new(),
-                                                app.prefs.contacts_auto_collect_senders,
-                                            );
-                                        });
-                                    })),
-                            )
-                            .child(
-                                Button::new(("cs-del", idx))
-                                    .ghost()
-                                    .compact()
-                                    .disabled(demo_mode || tab.busy)
-                                    .icon(IconName::Trash)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        let tab = this.ensure_contacts_sources_state(window, cx);
-                                        if tab.busy {
-                                            return;
-                                        }
-                                        let save_err = app_del.update(cx, |app, cx| {
-                                            app.try_mutate_preferences(cx, |prefs| {
-                                                prefs.contact_sources.retain(|x| x.id != id);
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .when(!src.enabled, |el| el.opacity(0.6))
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .min_w_0()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(if src.enabled {
+                                                        p.text
+                                                    } else {
+                                                        p.text_muted
+                                                    })
+                                                    .child(SharedString::from(src.name.clone())),
+                                            )
+                                            .child(status_badge(
+                                                if src.enabled { "已启用" } else { "已停用" },
+                                                if src.enabled {
+                                                    BadgeTone::Success
+                                                } else {
+                                                    BadgeTone::Muted
+                                                },
+                                                p,
+                                            ))
+                                            .when(is_testing_row, |row| {
+                                                row.child(status_badge(
+                                                    "测试中…",
+                                                    BadgeTone::Warning,
+                                                    p,
+                                                ))
                                             })
-                                            .err()
-                                        });
-                                        let tab = this.ensure_contacts_sources_state(window, cx);
-                                        if let Some(err) = save_err {
-                                            tab.feedback = Some((
-                                                false,
-                                                SharedString::from(format!(
-                                                    "删除通讯录源失败：{err}"
-                                                )),
-                                            ));
-                                            cx.notify();
-                                            return;
-                                        }
-                                        if tab.editing_id == Some(id) {
-                                            tab.editing_id = None;
-                                        }
-                                        tab.busy = true;
-                                        tab.feedback = Some((
-                                            true,
-                                            SharedString::from("正在删除通讯录源与本地缓存…"),
-                                        ));
-                                        cx.notify();
-                                        let app_after = app_del.clone();
-                                        cx.spawn(async move |this, cx| {
-                                            let cleanup = cx
-                                                .background_executor()
-                                                .spawn(async move {
-                                                    let secret_res =
-                                                        secrets::delete_carddav_secret(id);
-                                                    let cache_res = kitemail_mail_core::carddav::delete_source_local_cache(
-                                                        id,
-                                                        &config::data_dir(),
-                                                    );
-                                                    (secret_res, cache_res)
-                                                })
-                                                .await;
-                                            let _ = this.update(cx, |this, cx| {
-                                                if let Some(tab) =
-                                                    this.tabs.contacts_sources.as_mut()
-                                                {
-                                                    tab.busy = false;
-                                                    tab.feedback = Some(match cleanup {
-                                                        (Ok(()), Ok(_)) => (
-                                                            true,
-                                                            SharedString::from(
-                                                                "已删除 CardDAV 通讯录源及本地缓存",
-                                                            ),
-                                                        ),
-                                                        (Err(e), _) => (
-                                                            false,
-                                                            SharedString::from(format!(
-                                                                "已移除配置，但清理凭据失败：{e}"
-                                                            )),
-                                                        ),
-                                                        (_, Err(e)) => (
-                                                            false,
-                                                            SharedString::from(format!(
-                                                                "已移除配置，但清理本地缓存失败：{e}"
-                                                            )),
-                                                        ),
-                                                    });
-                                                }
-                                                app_after.update(cx, |app, _| {
-                                                    app.send_known_contacts_request(
-                                                        String::new(),
-                                                        app.prefs.contacts_auto_collect_senders,
-                                                    );
-                                                });
-                                                cx.notify();
-                                            });
-                                        })
-                                        .detach();
-                                    })),
+                                            .when(is_syncing_row, |row| {
+                                                row.child(status_badge(
+                                                    "同步中…",
+                                                    BadgeTone::Warning,
+                                                    p,
+                                                ))
+                                            })
+                                            .when_some(
+                                                if is_testing_row || is_syncing_row {
+                                                    None
+                                                } else {
+                                                    status.as_ref()
+                                                },
+                                                |row, (ok, _)| {
+                                                    row.child(status_badge(
+                                                        if *ok { "已连接" } else { "异常" },
+                                                        if *ok {
+                                                            BadgeTone::Accent
+                                                        } else {
+                                                            BadgeTone::Danger
+                                                        },
+                                                        p,
+                                                    ))
+                                                },
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(p.text_muted)
+                                            .child(SharedString::from(sub)),
+                                    )
+                                    .when_some(status, |row, (ok, msg)| {
+                                        row.child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_xs()
+                                                .text_color(if ok { p.accent } else { p.danger })
+                                                .child(msg),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_shrink_0()
+                                    .items_end()
+                                    .gap_1p5()
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                Button::new(("cs-test", idx))
+                                                    .outline()
+                                                    .compact()
+                                                    .xsmall()
+                                                    .disabled(demo_mode || tab.busy)
+                                                    .label(if is_testing_row {
+                                                        "测试中…"
+                                                    } else {
+                                                        "测试连接"
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.run_carddav_connection_test(
+                                                            src_for_test.clone(),
+                                                            None,
+                                                            cx,
+                                                        );
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new(("cs-sync", idx))
+                                                    .outline()
+                                                    .compact()
+                                                    .xsmall()
+                                                    .disabled(demo_mode || tab.busy)
+                                                    .label(if is_syncing_row {
+                                                        "同步中…"
+                                                    } else {
+                                                        "立即同步"
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.run_carddav_sync(
+                                                            src_for_sync.clone(),
+                                                            None,
+                                                            cx,
+                                                        );
+                                                    })),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                Switch::new(("cs-sw", idx))
+                                                    .checked(src.enabled)
+                                                    .disabled(demo_mode)
+                                                    .on_click(cx.listener(
+                                                        move |_, checked, _, cx| {
+                                                            let checked = *checked;
+                                                            app_tog.update(cx, |app, cx| {
+                                                                app.mutate_preferences(
+                                                                    cx,
+                                                                    |prefs| {
+                                                                        if let Some(s) = prefs
+                                                                            .contact_sources
+                                                                            .iter_mut()
+                                                                            .find(|x| x.id == id)
+                                                                        {
+                                                                            s.enabled = checked;
+                                                                        }
+                                                                    },
+                                                                );
+                                                                app.send_known_contacts_request(
+                                                                    String::new(),
+                                                                    app.prefs
+                                                                        .contacts_auto_collect_senders,
+                                                                );
+                                                            });
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new(("cs-edit", idx))
+                                                    .ghost()
+                                                    .compact()
+                                                    .xsmall()
+                                                    .disabled(demo_mode || tab.busy)
+                                                    .icon(IconName::Pencil)
+                                                    .tooltip("编辑")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.start_edit_contact_source(
+                                                                &src_for_edit,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new(("cs-del", idx))
+                                                    .ghost()
+                                                    .compact()
+                                                    .xsmall()
+                                                    .disabled(demo_mode || tab.busy)
+                                                    .icon(IconName::Trash)
+                                                    .tooltip("删除")
+                                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                                        let tab = this
+                                                            .ensure_contacts_sources_state(
+                                                                window, cx,
+                                                            );
+                                                        if tab.busy {
+                                                            return;
+                                                        }
+                                                        tab.pending_delete_id =
+                                                            if tab.pending_delete_id == Some(id) {
+                                                                None
+                                                            } else {
+                                                                Some(id)
+                                                            };
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    ),
                             ),
                     )
+                    .when(is_pending_delete, |el| {
+                        let src_name_for_msg = src_name_del.clone();
+                        el.child(inline_confirm_bar(
+                            "cs-del-confirm",
+                            format!(
+                                "确定删除通讯录源「{}」？将同时清除已保存凭据与本地同步缓存。",
+                                src_name_for_msg
+                            ),
+                            "确认删除",
+                            move |_, cx| {
+                                win_del_cancel.update(cx, |w, cx| {
+                                    if let Some(tab) = w.tabs.contacts_sources.as_mut() {
+                                        tab.pending_delete_id = None;
+                                    }
+                                    cx.notify();
+                                });
+                            },
+                            move |window, cx| {
+                                win_del_confirm.update(cx, |this, cx| {
+                                    let tab = this.ensure_contacts_sources_state(window, cx);
+                                    if tab.busy {
+                                        return;
+                                    }
+                                    tab.pending_delete_id = None;
+                                    let save_err = app_del.update(cx, |app, cx| {
+                                        app.try_mutate_preferences(cx, |prefs| {
+                                            prefs.contact_sources.retain(|x| x.id != id);
+                                        })
+                                        .err()
+                                    });
+                                    let tab = this.ensure_contacts_sources_state(window, cx);
+                                    if let Some(err) = save_err {
+                                        tab.feedback = Some((
+                                            false,
+                                            SharedString::from(format!(
+                                                "删除通讯录源失败：{err}"
+                                            )),
+                                        ));
+                                        cx.notify();
+                                        return;
+                                    }
+                                    if tab.editing_id == Some(id) {
+                                        tab.editing_id = None;
+                                    }
+                                    tab.status.remove(&id);
+                                    tab.busy = true;
+                                    tab.busy_op = Some(ContactsBusyOp::DeleteSource(id));
+                                    tab.feedback = Some((
+                                        true,
+                                        SharedString::from("正在删除通讯录源与本地缓存…"),
+                                    ));
+                                    cx.notify();
+                                    let app_after = app_del.clone();
+                                    cx.spawn(async move |this, cx| {
+                                        let cleanup = cx
+                                            .background_executor()
+                                            .spawn(async move {
+                                                let secret_res =
+                                                    secrets::delete_carddav_secret(id);
+                                                let cache_res = kitemail_mail_core::carddav::delete_source_local_cache(
+                                                    id,
+                                                    &config::data_dir(),
+                                                );
+                                                (secret_res, cache_res)
+                                            })
+                                            .await;
+                                        let _ = this.update(cx, |this, cx| {
+                                            if let Some(tab) =
+                                                this.tabs.contacts_sources.as_mut()
+                                            {
+                                                tab.busy = false;
+                                                tab.busy_op = None;
+                                                tab.feedback = Some(match cleanup {
+                                                    (Ok(()), Ok(_)) => (
+                                                        true,
+                                                        SharedString::from(
+                                                            "已删除 CardDAV 通讯录源及本地缓存",
+                                                        ),
+                                                    ),
+                                                    (Err(e), _) => (
+                                                        false,
+                                                        SharedString::from(format!(
+                                                            "已移除配置，但清理凭据失败：{e}"
+                                                        )),
+                                                    ),
+                                                    (_, Err(e)) => (
+                                                        false,
+                                                        SharedString::from(format!(
+                                                            "已移除配置，但清理本地缓存失败：{e}"
+                                                        )),
+                                                    ),
+                                                });
+                                            }
+                                            app_after.update(cx, |app, _| {
+                                                app.send_known_contacts_request(
+                                                    String::new(),
+                                                    app.prefs.contacts_auto_collect_senders,
+                                                );
+                                            });
+                                            cx.notify();
+                                        });
+                                    })
+                                    .detach();
+                                });
+                            },
+                            p,
+                        ))
+                    })
                     .into_any_element(),
             );
         }
@@ -781,20 +1093,24 @@ pub(crate) fn render_contacts_sources(
         .find(|(_, v)| *v == tab.provider)
         .copied()
         .unwrap_or(("通用 CardDAV", "CardDAV"));
+    let url_hint = url_hint_for_provider(&tab.provider);
+    let is_testing_form = tab.busy && tab.busy_op == Some(ContactsBusyOp::TestForm);
     let win_cs = cx.entity();
     let app_add = app_entity.clone();
-    rows.push(
-        v_flex()
-            .w_full()
-            .px_4()
-            .py_3()
-            .gap_2()
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap_2()
-                    .items_center()
-                    .child(combo_button(
+    let add_form = v_flex()
+        .w_full()
+        .px_4()
+        .py_3p5()
+        .gap_3()
+        .child(
+            h_flex()
+                .w_full()
+                .gap_3()
+                .items_start()
+                .child(labeled_field(
+                    "服务提供商",
+                    None,
+                    combo_button(
                         "cb-cs-provider",
                         provider_lbl,
                         CONTACT_PROVIDERS,
@@ -804,14 +1120,10 @@ pub(crate) fn render_contacts_sources(
                             let prefill = win_cs.update(cx, |w, cx| {
                                 if let Some(tab) = w.tabs.contacts_sources.as_mut() {
                                     tab.provider = val.to_string();
-                                    let is_empty = tab.url_input.read(cx).value().trim().is_empty();
-                                    let rec = if is_empty {
-                                        recommended_url_for_provider(val)
-                                    } else {
-                                        None
-                                    };
+                                    let current_url = tab.url_input.read(cx).value().to_string();
+                                    let next_url = next_url_on_provider_change(&current_url, val);
                                     cx.notify();
-                                    rec.map(|u| (tab.url_input.clone(), u))
+                                    next_url.map(|u| (tab.url_input.clone(), u))
                                 } else {
                                     None
                                 }
@@ -820,32 +1132,94 @@ pub(crate) fn render_contacts_sources(
                                 url_in.update(cx, |s, cx| s.set_value(url, window, cx));
                             }
                         },
-                    ))
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(Input::new(&tab.name_input).cleanable(true)),
                     ),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(Input::new(&tab.url_input).cleanable(true)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(Input::new(&tab.user_input).cleanable(true)),
-                    )
-                    .child(div().flex_1().child(Input::new(&tab.password_input))),
-            )
-            .child(
-                h_flex().w_full().gap_2().items_center().child(
+                    p,
+                ))
+                .child(labeled_field(
+                    "通讯录名称",
+                    None,
+                    Input::new(&tab.name_input)
+                        .cleanable(true)
+                        .into_any_element(),
+                    p,
+                )),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .gap_3()
+                .items_start()
+                .child(labeled_field(
+                    "CardDAV 地址",
+                    url_hint,
+                    Input::new(&tab.url_input)
+                        .cleanable(true)
+                        .into_any_element(),
+                    p,
+                ))
+                .child(labeled_field(
+                    "用户名 / 邮箱",
+                    None,
+                    Input::new(&tab.user_input)
+                        .cleanable(true)
+                        .into_any_element(),
+                    p,
+                )),
+        )
+        .child(
+            h_flex().w_full().gap_3().items_start().child(labeled_field(
+                "密码 / 应用密码",
+                Some("仅加密保存于系统凭据管理器"),
+                Input::new(&tab.password_input)
+                    .mask_toggle()
+                    .cleanable(true)
+                    .into_any_element(),
+                p,
+            )),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .justify_end()
+                .gap_2()
+                .items_center()
+                .child(
+                    Button::new("cs-form-test-btn")
+                        .outline()
+                        .compact()
+                        .disabled(demo_mode || tab.busy)
+                        .label(if is_testing_form {
+                            "测试中…"
+                        } else {
+                            "测试连接"
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let tab = this.ensure_contacts_sources_state(window, cx);
+                            if tab.busy {
+                                return;
+                            }
+                            let raw_url = tab.url_input.read(cx).value().trim().to_string();
+                            let user = tab.user_input.read(cx).value().trim().to_string();
+                            let password = tab.password_input.read(cx).value().trim().to_string();
+                            if raw_url.is_empty() || user.is_empty() || password.is_empty() {
+                                tab.feedback =
+                                    Some((false, "请先填写 CardDAV 地址、用户名与密码".into()));
+                                cx.notify();
+                                return;
+                            }
+                            let normalized_url =
+                                match kitemail_mail_core::carddav::validate_server_url(&raw_url) {
+                                    Ok((u, _)) => u,
+                                    Err(err) => {
+                                        tab.feedback = Some((false, SharedString::from(err)));
+                                        cx.notify();
+                                        return;
+                                    }
+                                };
+                            this.test_carddav_form_connection(normalized_url, user, password, cx);
+                        })),
+                )
+                .child(
                     Button::new("cs-add-btn")
                         .primary()
                         .compact()
@@ -921,22 +1295,42 @@ pub(crate) fn render_contacts_sources(
                             }
                         })),
                 ),
-            )
-            .into_any_element(),
-    );
+        )
+        .into_any_element();
 
+    let win_dismiss = cx.entity();
     v_flex()
         .w_full()
         .gap_5()
-        .when_some(feedback_banner(tab.feedback.as_ref(), p), |el, b| {
-            el.child(b)
-        })
+        .when_some(
+            feedback_banner_dismissible(
+                "cs-feedback-dismiss",
+                tab.feedback.as_ref(),
+                p,
+                move |_, cx| {
+                    win_dismiss.update(cx, |w, cx| {
+                        if let Some(tab) = w.tabs.contacts_sources.as_mut() {
+                            tab.feedback = None;
+                        }
+                        cx.notify();
+                    });
+                },
+            ),
+            |el, b| el.child(b),
+        )
         .child(collect_group)
         .child(setting_group(
             "远程通讯录源（CardDAV）",
             None,
             CARD_MAX_WIDTH,
             rows,
+            p,
+        ))
+        .child(setting_group(
+            "添加通讯录源",
+            Some("支持 iCloud、Nextcloud、Fastmail 及通用 CardDAV 服务"),
+            CARD_MAX_WIDTH,
+            vec![add_form],
             p,
         ))
         .into_any_element()
@@ -958,6 +1352,32 @@ mod tests {
         );
         assert_eq!(recommended_url_for_provider("Nextcloud"), None);
         assert_eq!(recommended_url_for_provider("CardDAV"), None);
+    }
+
+    #[test]
+    fn provider_switch_replaces_empty_or_preset_urls_only() {
+        assert_eq!(
+            next_url_on_provider_change("", "iCloud"),
+            Some("https://contacts.icloud.com")
+        );
+        assert_eq!(
+            next_url_on_provider_change("https://contacts.icloud.com/", "Fastmail"),
+            Some("https://carddav.fastmail.com")
+        );
+        assert_eq!(
+            next_url_on_provider_change("https://carddav.fastmail.com", "Nextcloud"),
+            Some("")
+        );
+        assert_eq!(
+            next_url_on_provider_change("https://cloud.example.com/remote.php/dav", "iCloud"),
+            None
+        );
+        assert_eq!(
+            next_url_on_provider_change("https://contacts.icloud.com", "iCloud"),
+            None
+        );
+        assert!(url_hint_for_provider("Nextcloud").is_some());
+        assert!(url_hint_for_provider("iCloud").is_none());
     }
 
     #[test]
