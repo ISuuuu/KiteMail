@@ -16,8 +16,10 @@
 //! - 底部固定区：联系人、附件入口。
 
 use std::collections::HashSet;
+use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::base::{transition, ResizeHandleRenderer, ResizeHandleState, Transition};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::{
@@ -27,7 +29,7 @@ use gpui_kit::component::popover::Popover;
 use gpui_kit::component::resizable::{resize_handle, HandleEdge};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::Icon;
-use gpui_kit::component::{h_flex, v_flex, Disableable, Selectable, Sizable};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Disableable, Selectable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, px, Anchor, AnyElement, App, AppContext, Axis, Context, Div, DragMoveEvent, Entity,
@@ -2079,6 +2081,65 @@ fn account_section(
         .into_any_element()
 }
 
+/// 侧边栏上下分区的水平分隔把手外观：常态保持清晰可见的细线与居中抓手胶囊，
+/// 悬停、按下和拖拽时平滑放大并高亮，提示用户可上下拖拽调整高度。
+fn sidebar_split_handle_appearance() -> ResizeHandleRenderer {
+    const PILL_THICKNESS: f32 = 4.0;
+    Rc::new(|handle, window, cx| {
+        let state = handle.state();
+        let (target_length, target_opacity, line_opacity, active) = match state {
+            ResizeHandleState::Idle => (px(36.0), 0.50, 0.28, false),
+            ResizeHandleState::Hovered => (px(48.0), 0.85, 0.48, false),
+            ResizeHandleState::Pressed => (px(56.0), 0.95, 0.65, true),
+            ResizeHandleState::Dragging => (px(64.0), 1.00, 0.75, true),
+        };
+        let motion = cx.theme().motion_tokens();
+        let policy = Transition::new(motion.duration_fast).easing(motion.easing_move.clone());
+        let length = transition(
+            "sidebar-split-indicator-length",
+            target_length,
+            policy.clone(),
+            window,
+            cx,
+        );
+        let opacity = transition(
+            "sidebar-split-indicator-opacity",
+            target_opacity,
+            policy,
+            window,
+            cx,
+        )
+        .clamp(0.0, 1.0);
+
+        let base_color = if active {
+            cx.theme().primary
+        } else {
+            cx.theme().muted_foreground
+        };
+        let pill = div()
+            .flex_none()
+            .rounded(cx.theme().radius_full())
+            .bg(base_color)
+            .opacity(opacity)
+            .h(px(PILL_THICKNESS))
+            .w(length)
+            .mt(px((PILL_THICKNESS - 1.0) * -0.5));
+
+        Some(
+            div()
+                .flex_none()
+                .flex()
+                .h(px(1.0))
+                .w_full()
+                .items_start()
+                .justify_center()
+                .bg(base_color.opacity(line_opacity))
+                .child(pill)
+                .into_any_element(),
+        )
+    })
+}
+
 pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::AnyElement {
     // 避坑清单第 4 条：render 开头先把语义色 Copy 出来。
     let p = theme::current(cx);
@@ -2896,12 +2957,12 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                 })
                 .when(has_lower_section, |el| {
                     el.child(
-                        // 可上下拖拽的细分隔线（不调用 `.inside(...)` 以跨越边界提供 9px 易抓热区，
-                        // 视觉保持 1px 细线 + 悬停/拖拽 pill 指示器；双击恢复自适应高度）。
+                        // 可上下拖拽的分隔线（不调用 `.inside(...)` 以跨越边界提供 9px 易抓热区，
+                        // 常态显示细线 + 居中抓手胶囊，悬停/拖拽时高亮放大；双击恢复自适应高度）。
                         div()
                             .relative()
                             .mx_2()
-                            .my_1()
+                            .my(px(6.0))
                             .h(px(1.0))
                             .flex_shrink_0()
                             .child(
@@ -2909,6 +2970,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                     "sidebar-split-handle",
                                     Axis::Vertical,
                                 )
+                                .with_appearance(sidebar_split_handle_appearance())
                                 .on_drag(SidebarSplitDrag, |_, _, _, cx| {
                                     cx.new(|_| SidebarSplitDrag)
                                 })
