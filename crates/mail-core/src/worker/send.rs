@@ -754,8 +754,9 @@ async fn deliver_outbox_item(
 
     let (outcome, sent_raw_rfc822, imap_password_for_sent) = match account.auth_backend {
         AuthBackend::MicrosoftGraphOAuth2 => {
-            // Graph 通道在触发 OpenPGP 加密/签名计划时组装标准 RFC 822 → pgp::seal_message →
-            // `sendMail` MIME 接口发送（受 Graph 4 MB 单封直发上限约束）；明文则走原 JSON 接口。
+            // Exchange Online 会在投递前把 Graph Raw MIME 的 `multipart/encrypted` 改写为
+            // `multipart/mixed` 空正文加两个附件；因此触发 OpenPGP 计划时改用纯文本内联 PGP
+            // 通过 Graph JSON 接口发送（加密时附件同步加密为 `.pgp` 后作为普通附件发送）。
             match pgp_preparation {
                 Err(e) => (SendOutcome::Failed(e), None, None),
                 Ok(prep)
@@ -776,60 +777,80 @@ async fn deliver_outbox_item(
                 }
                 Ok(prep) => match prep.plan {
                     Some(plan) => {
-                        let account_cl = account.clone();
-                        let to_addr = item.to_addr.clone();
-                        let cc_addrs = item.cc_addr.clone();
-                        let bcc_addrs = item.bcc_addr.clone();
-                        let subject = item.subject.clone();
-                        let body = item.body_text.clone();
-                        let in_reply_to = item.in_reply_to.clone();
-                        let from_addr = item.from_addr.clone();
-                        let reply_to = item.reply_to.clone();
-                        let body_html = item.body_html.clone();
+                        let body = if item.body_text.trim().is_empty() {
+                            item.body_html
+                                .as_deref()
+                                .map(crate::imap_client::html_to_readable_text)
+                                .unwrap_or_else(|| item.body_text.clone())
+                        } else {
+                            item.body_text.clone()
+                        };
                         let atts = item.attachment_paths.clone();
+                        let is_encrypt = !plan.encrypt_to.is_empty();
                         let sealed_res = tokio::task::spawn_blocking(move || {
-                            let raw_rfc822 = smtp_client::build_rfc822_message(
-                                &account_cl,
-                                &to_addr,
-                                &cc_addrs,
-                                &bcc_addrs,
-                                &subject,
-                                &body,
-                                &in_reply_to,
-                                &from_addr,
-                                &reply_to,
-                                body_html.as_deref(),
-                                &atts,
-                                true,
-                            )?;
-                            crate::pgp::seal_message(raw_rfc822, &plan)
-                                .map_err(|e| format!("OpenPGP 处理失败: {e}"))
+                            let inline_body = crate::pgp::seal_inline_text(&body, &plan)?;
+                            let mut raw_attachments = Vec::new();
+                            if is_encrypt {
+                                for path_str in &atts {
+                                    let path = Path::new(path_str);
+                                    let name = path
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("attachment.bin");
+                                    let bytes = std::fs::read(path).map_err(|e| {
+                                        format!("读取附件失败 ({}): {e}", path.display())
+                                    })?;
+                                    let encrypted =
+                                        crate::pgp::encrypt_bytes_for_plan(&bytes, &plan)?;
+                                    raw_attachments.push(graph_client::GraphRawAttachment {
+                                        filename: format!("{name}.pgp"),
+                                        bytes: encrypted,
+                                    });
+                                }
+                            }
+                            Ok::<_, String>((inline_body, raw_attachments))
                         })
                         .await
                         .unwrap_or_else(|e| Err(format!("OpenPGP 任务异常: {e}")));
                         match sealed_res {
                             Err(e) => (SendOutcome::Failed(e), None, None),
-                            Ok(sealed) => {
-                                if let Err(msg) =
-                                    graph_client::check_graph_raw_mime_size(sealed.len())
-                                {
-                                    (SendOutcome::Failed(msg), None, None)
-                                } else {
-                                    match ensure_graph_token(tokens, &account).await {
-                                        Ok(token) => {
-                                            let out = tokio::task::spawn_blocking(move || {
-                                                graph_client::send_mime_message(&token, &sealed)
-                                            })
-                                            .await
-                                            .unwrap_or_else(|e| {
-                                                SendOutcome::Uncertain(format!(
-                                                    "Graph 发信任务异常: {e}"
-                                                ))
-                                            });
-                                            (out, None, None)
-                                        }
-                                        Err(e) => (SendOutcome::Failed(e), None, None),
+                            Ok((inline_body, raw_attachments)) => {
+                                match ensure_graph_token(tokens, &account).await {
+                                    Ok(token) => {
+                                        let to_addr = item.to_addr.clone();
+                                        let cc_addrs = item.cc_addr.clone();
+                                        let bcc_addrs = item.bcc_addr.clone();
+                                        let reply_to = item.reply_to.clone();
+                                        let subject = item.subject.clone();
+                                        let plain_atts = if is_encrypt {
+                                            Vec::new()
+                                        } else {
+                                            item.attachment_paths.clone()
+                                        };
+                                        let out = tokio::task::spawn_blocking(move || {
+                                            graph_client::send_message_with_raw_attachments(
+                                                &token,
+                                                &to_addr,
+                                                &cc_addrs,
+                                                &bcc_addrs,
+                                                (!reply_to.trim().is_empty())
+                                                    .then_some(reply_to.as_str()),
+                                                &subject,
+                                                &inline_body,
+                                                None,
+                                                &plain_atts,
+                                                &raw_attachments,
+                                            )
+                                        })
+                                        .await
+                                        .unwrap_or_else(|e| {
+                                            SendOutcome::Uncertain(format!(
+                                                "Graph 发信任务异常: {e}"
+                                            ))
+                                        });
+                                        (out, None, None)
                                     }
+                                    Err(e) => (SendOutcome::Failed(e), None, None),
                                 }
                             }
                         }

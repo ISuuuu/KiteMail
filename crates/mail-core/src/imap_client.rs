@@ -1331,6 +1331,20 @@ fn plan_bodystructure_fetch(bs: &BodyStructure<'_>) -> BodyStructureFetchPlan {
         "1"
     };
     walk(bs, root_section, &mut plan);
+    if !plan.is_pgp_mime
+        && matches!(
+            bs,
+            BodyStructure::Multipart { common, .. }
+                if common.ty.ty.eq_ignore_ascii_case("multipart")
+                    && common.ty.subtype.eq_ignore_ascii_case("mixed")
+        )
+        && plan.attachments.iter().any(|a| {
+            a.mime_type
+                .eq_ignore_ascii_case("application/pgp-encrypted")
+        })
+    {
+        plan.is_pgp_mime = true;
+    }
     plan
 }
 

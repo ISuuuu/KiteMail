@@ -12,8 +12,6 @@ use crate::smtp_client::SendOutcome;
 use crate::{FetchedMessageBody, AUTO_CACHE_ATTACHMENT_MAX_BYTES};
 
 const MAX_INLINE_CID_BYTES: usize = 5 * 1024 * 1024;
-/// Microsoft Graph `sendMail` 直接发送原始 Base64 MIME 的请求体上限（4 MiB）。
-pub(crate) const GRAPH_RAW_MIME_MAX_ENCODED_BYTES: usize = 4 * 1024 * 1024;
 
 const GRAPH_BASE: &str = "https://graph.microsoft.com/v1.0/me";
 
@@ -1104,6 +1102,12 @@ pub fn move_message(
     Ok(())
 }
 
+/// 内存附件描述（用于 Graph JSON `sendMail` 直接附带已加密的 `.pgp` 附件等场景）。
+pub struct GraphRawAttachment {
+    pub filename: String,
+    pub bytes: Vec<u8>,
+}
+
 /// Send an email (with optional attachments) via Microsoft Graph `sendMail`.
 #[allow(clippy::too_many_arguments)]
 pub fn send_message(
@@ -1117,6 +1121,61 @@ pub fn send_message(
     // WP-10-3：按正文格式预先算好的 HTML；`Some` 时以 `contentType: Html` 发送。
     body_html: Option<&str>,
     attachment_paths: &[String],
+) -> SendOutcome {
+    send_message_inner(
+        access_token,
+        to_addr,
+        cc_addrs,
+        bcc_addrs,
+        reply_to,
+        subject,
+        body_text,
+        body_html,
+        attachment_paths,
+        &[],
+    )
+}
+
+/// 通过 Microsoft Graph `sendMail` 发送邮件，支持同时传入文件路径附件与内存字节附件。
+#[allow(clippy::too_many_arguments)]
+pub fn send_message_with_raw_attachments(
+    access_token: &str,
+    to_addr: &str,
+    cc_addrs: &str,
+    bcc_addrs: &str,
+    reply_to: Option<&str>,
+    subject: &str,
+    body_text: &str,
+    body_html: Option<&str>,
+    attachment_paths: &[String],
+    raw_attachments: &[GraphRawAttachment],
+) -> SendOutcome {
+    send_message_inner(
+        access_token,
+        to_addr,
+        cc_addrs,
+        bcc_addrs,
+        reply_to,
+        subject,
+        body_text,
+        body_html,
+        attachment_paths,
+        raw_attachments,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_message_inner(
+    access_token: &str,
+    to_addr: &str,
+    cc_addrs: &str,
+    bcc_addrs: &str,
+    reply_to: Option<&str>,
+    subject: &str,
+    body_text: &str,
+    body_html: Option<&str>,
+    attachment_paths: &[String],
+    raw_attachments: &[GraphRawAttachment],
 ) -> SendOutcome {
     let to_list = match graph_recipient_array(to_addr, "收件人") {
         Ok(list) => list,
@@ -1144,6 +1203,14 @@ pub fn send_message(
         graph_attachments.push(serde_json::json!({
             "@odata.type": "#microsoft.graph.fileAttachment",
             "name": name,
+            "contentBytes": b64
+        }));
+    }
+    for att in raw_attachments {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&att.bytes);
+        graph_attachments.push(serde_json::json!({
+            "@odata.type": "#microsoft.graph.fileAttachment",
+            "name": att.filename,
             "contentBytes": b64
         }));
     }
@@ -1239,30 +1306,6 @@ pub fn send_message(
 /// Microsoft Graph 的 `sendMail` 支持直接用 MIME：请求体是 Base64 编码的整封 MIME，
 /// `Content-Type` 必须是 `text/plain`（见 Graph「发送 MIME 邮件」文档）。
 pub fn send_raw_mime(access_token: &str, mime: &[u8]) -> SendOutcome {
-    send_raw_mime_with_label(access_token, mime, "回执")
-}
-
-/// 校验发送整封原始 MIME 的体积上限（Base64 编码后不超过 4 MiB），供 Graph OpenPGP 发件使用。
-pub(crate) fn check_graph_raw_mime_size(mime_len: usize) -> Result<(), String> {
-    let encoded_len = mime_len.div_ceil(3) * 4;
-    if encoded_len > GRAPH_RAW_MIME_MAX_ENCODED_BYTES {
-        return Err(
-            "OpenPGP 封装后的邮件体积超过 Microsoft Graph 4 MB 直发上限，请减小附件后重试"
-                .to_string(),
-        );
-    }
-    Ok(())
-}
-
-/// 通过 Microsoft Graph `sendMail`（MIME 模式）发送整封已封装好的邮件。
-pub fn send_mime_message(access_token: &str, mime: &[u8]) -> SendOutcome {
-    if let Err(msg) = check_graph_raw_mime_size(mime.len()) {
-        return SendOutcome::Failed(msg);
-    }
-    send_raw_mime_with_label(access_token, mime, "邮件")
-}
-
-fn send_raw_mime_with_label(access_token: &str, mime: &[u8], action_label: &str) -> SendOutcome {
     let body = base64::engine::general_purpose::STANDARD.encode(mime);
     let url = format!("{GRAPH_BASE}/sendMail");
     match graph_agent()
@@ -1275,13 +1318,13 @@ fn send_raw_mime_with_label(access_token: &str, mime: &[u8], action_label: &str)
         Ok(response) => graph_send_success(response),
         Err(ureq::Error::Status(code, _)) => {
             if code >= 500 {
-                SendOutcome::Uncertain(format!("Graph {action_label}发送结果待确认 (HTTP {code})"))
+                SendOutcome::Uncertain(format!("Graph 回执发送结果待确认 (HTTP {code})"))
             } else {
-                SendOutcome::Failed(format!("Graph 拒绝{action_label} (HTTP {code})"))
+                SendOutcome::Failed(format!("Graph 拒绝回执 (HTTP {code})"))
             }
         }
         Err(ureq::Error::Transport(t)) => SendOutcome::Uncertain(format!(
-            "Graph 网络中断，{action_label}发送结果待确认: {:?}",
+            "Graph 网络中断，回执发送结果待确认: {:?}",
             t.kind()
         )),
     }
@@ -1606,19 +1649,6 @@ mod graph_url_security_tests {
             "hello plain world",
             &[],
             &serde_json::json!([{ "name": "Content-Type", "value": "text/plain" }])
-        ));
-    }
-
-    #[test]
-    fn send_mime_message_rejects_oversized_payload_before_network() {
-        let limit_raw = (GRAPH_RAW_MIME_MAX_ENCODED_BYTES / 4) * 3;
-        assert!(check_graph_raw_mime_size(limit_raw).is_ok());
-        assert!(check_graph_raw_mime_size(limit_raw + 1).is_err());
-
-        let oversized = vec![b'a'; limit_raw + 1];
-        assert!(matches!(
-            send_mime_message("unused-token", &oversized),
-            SendOutcome::Failed(msg) if msg.contains("4 MB")
         ));
     }
 }

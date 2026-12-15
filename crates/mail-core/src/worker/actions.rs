@@ -1075,6 +1075,27 @@ pub(super) fn should_retry_cached_pgp_body(
     pgp_status.is_some_and(|s| !s.ok && s.signature != crate::pgp::PgpSignatureState::Invalid)
 }
 
+pub(super) fn should_retry_cached_exchange_pgp_body(
+    body_text: &str,
+    attachments: &[crate::AttachmentMeta],
+    pgp_status: Option<&crate::pgp::PgpInboundStatus>,
+    pgp_decrypt: bool,
+) -> bool {
+    if !pgp_decrypt || pgp_status.is_some() {
+        return false;
+    }
+    let body_trimmed = body_text.trim();
+    if !body_trimmed.is_empty() && body_trimmed != "(此邮件无可读正文)" {
+        return false;
+    }
+    attachments.len() == 2
+        && attachments.iter().any(|a| {
+            a.mime_type
+                .trim()
+                .eq_ignore_ascii_case("application/pgp-encrypted")
+        })
+}
+
 pub(super) async fn handle_load_message_body(
     ctx: &WorkerContext,
     account_id: u32,
@@ -1095,6 +1116,12 @@ pub(super) async fn handle_load_message_body(
         .unwrap_or(true);
     if body_loaded
         && !should_retry_cached_pgp_body(detail.pgp_status.as_ref(), pgp_decrypt, force_reload)
+        && !should_retry_cached_exchange_pgp_body(
+            &detail.body_text,
+            &detail.attachments,
+            detail.pgp_status.as_ref(),
+            pgp_decrypt,
+        )
     {
         let _ = ctx.evt_tx.send(WorkerEvent::MessageBodyLoaded(detail));
         return;
@@ -3259,5 +3286,50 @@ mod pgp_retry_tests {
         assert!(!should_retry_cached_pgp_body(Some(&invalid), true, false));
         assert!(should_retry_cached_pgp_body(Some(&invalid), true, true));
         assert!(!should_retry_cached_pgp_body(Some(&ok), true, false));
+    }
+
+    #[test]
+    fn cached_exchange_pgp_retry_only_triggers_for_empty_body_with_two_pgp_attachments() {
+        use super::should_retry_cached_exchange_pgp_body;
+        use crate::AttachmentMeta;
+
+        let pgp_att = AttachmentMeta {
+            id: 1,
+            filename: "Version".to_string(),
+            mime_type: "application/pgp-encrypted".to_string(),
+            size_bytes: 11,
+            downloaded: true,
+        };
+        let cipher_att = AttachmentMeta {
+            id: 2,
+            filename: "encrypted.asc".to_string(),
+            mime_type: "application/octet-stream".to_string(),
+            size_bytes: 512,
+            downloaded: true,
+        };
+
+        let both = vec![pgp_att, cipher_att.clone()];
+        assert!(should_retry_cached_exchange_pgp_body("", &both, None, true));
+        assert!(!should_retry_cached_exchange_pgp_body(
+            "", &both, None, false
+        ));
+        assert!(should_retry_cached_exchange_pgp_body(
+            "(此邮件无可读正文)",
+            &both,
+            None,
+            true
+        ));
+        assert!(!should_retry_cached_exchange_pgp_body(
+            "普通邮件正文",
+            &both,
+            None,
+            true
+        ));
+        assert!(!should_retry_cached_exchange_pgp_body(
+            "",
+            &[cipher_att],
+            None,
+            true
+        ));
     }
 }

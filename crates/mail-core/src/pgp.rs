@@ -1403,15 +1403,119 @@ fn find_multipart_signed_payload(raw: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     Some((signed_entity, sig_bytes.to_vec()))
 }
 
+fn is_empty_exchange_body_part<'a>(
+    parsed: &'a mail_parser::Message<'a>,
+    part: &'a mail_parser::MessagePart<'a>,
+) -> bool {
+    if part.is_content_type("text", "plain") {
+        let text = match &part.body {
+            mail_parser::PartType::Text(t) => t.as_ref(),
+            _ => "",
+        };
+        return text.trim().is_empty();
+    }
+    if part.is_content_type("text", "html") {
+        let html = match &part.body {
+            mail_parser::PartType::Html(h) => h.as_ref(),
+            mail_parser::PartType::Text(t) => t.as_ref(),
+            _ => "",
+        };
+        return crate::imap_client::html_to_readable_text(html)
+            .trim()
+            .is_empty();
+    }
+    if part.is_content_type("multipart", "alternative") {
+        if let mail_parser::PartType::Multipart(children) = &part.body {
+            return !children.is_empty()
+                && children.iter().all(|&cid| {
+                    parsed.part(cid).is_some_and(|child| {
+                        (child.is_content_type("text", "plain")
+                            || child.is_content_type("text", "html"))
+                            && is_empty_exchange_body_part(parsed, child)
+                    })
+                });
+        }
+    }
+    false
+}
+
+/// 兼容 Microsoft Exchange / Graph 把顶层 `multipart/encrypted` 改写为：
+/// `multipart/mixed` + 严格空的 HTML/Plain 正文（如 `<html><body></body></html>`）+
+/// 恰好 2 个子段（`application/pgp-encrypted` 版本段 + 密文段）。
+/// 只要外层存在任何非空明文、或存在第 3 个非空附件，一律拒绝，以守住防 EFAIL/伪造明文边界。
+fn find_exchange_rewritten_encrypted_payload<'a>(
+    parsed: &'a mail_parser::Message<'a>,
+) -> Option<Vec<u8>> {
+    let root = parsed.part(0)?;
+    if !root.is_content_type("multipart", "mixed") {
+        return None;
+    }
+    let mail_parser::PartType::Multipart(children) = &root.body else {
+        return None;
+    };
+
+    let mut non_body_parts = Vec::new();
+    for &cid in children {
+        let child = parsed.part(cid)?;
+        if child.is_content_type("text", "plain")
+            || child.is_content_type("text", "html")
+            || child.is_content_type("multipart", "alternative")
+        {
+            if !is_empty_exchange_body_part(parsed, child) {
+                return None;
+            }
+        } else {
+            non_body_parts.push(child);
+        }
+    }
+
+    if non_body_parts.len() != 2 {
+        return None;
+    }
+
+    let mut has_version = false;
+    let mut cipher_bytes: Option<Vec<u8>> = None;
+    for part in non_body_parts {
+        let contents = part.contents();
+        let text = String::from_utf8_lossy(contents);
+        let is_version_part = part.is_content_type("application", "pgp-encrypted")
+            && !text.contains(ARMOR_BEGIN)
+            && text.trim().eq_ignore_ascii_case("Version: 1");
+        if is_version_part && !has_version {
+            has_version = true;
+            continue;
+        }
+        let is_cipher_mime = part.is_content_type("application", "octet-stream")
+            || part.is_content_type("application", "pgp-encrypted")
+            || part.is_content_type("text", "plain");
+        if is_cipher_mime && cipher_bytes.is_none() {
+            if let Some(armor) = extract_armor(&text) {
+                cipher_bytes = Some(armor.into_bytes());
+                continue;
+            }
+        }
+        return None;
+    }
+
+    if has_version {
+        cipher_bytes
+    } else {
+        None
+    }
+}
+
 /// 从原始 MIME 字节中严格按顶层 MIME 结构检测 RFC 3156 `multipart/encrypted`
 /// （`protocol="application/pgp-encrypted"`），或在非 multipart 单段纯文本正文时识别纯内联 PGP 块；
-/// 不再对任意 RFC 822 原文全文正则抓取 armor 替换整封邮件。
+/// 另安全兼容 Exchange 将空正文 PGP/MIME 改写为 `multipart/mixed` 的情况。
 pub fn detect_mime_pgp_payload(raw: &[u8]) -> Option<Vec<u8>> {
     if raw.len() > MAX_PGP_PAYLOAD_BYTES {
         return None;
     }
     let parsed = mail_parser::MessageParser::default().parse(raw)?;
     if let Some(bytes) = find_multipart_encrypted_payload(&parsed) {
+        return Some(bytes);
+    }
+    if let Some(bytes) = find_exchange_rewritten_encrypted_payload(&parsed) {
         return Some(bytes);
     }
     let root = parsed.root_part();
@@ -2683,6 +2787,118 @@ pub(crate) fn canonicalize_crlf(input: &[u8]) -> Vec<u8> {
     out
 }
 
+fn build_gpg_encrypt_args(plan: &SealPlan, armor: bool) -> Result<Vec<String>, String> {
+    if plan.encrypt_to.is_empty() {
+        return Err("加密计划缺少收件人公钥指纹".to_string());
+    }
+    let mut args: Vec<String> = vec![
+        "--batch".into(),
+        "--no-tty".into(),
+        "--pinentry-mode".into(),
+        "loopback".into(),
+    ];
+    if armor {
+        args.push("--armor".into());
+    }
+    args.push("--trust-model".into());
+    args.push("always".into());
+    for recipient in &plan.encrypt_to {
+        if !is_full_fingerprint(recipient) {
+            return Err("加密收件人密钥必须为完整的 40 位十六进制指纹".to_string());
+        }
+        args.push("--recipient".into());
+        args.push(recipient.clone());
+    }
+    if let Some(fp) = plan.sign_fingerprint.as_deref() {
+        if !is_full_fingerprint(fp) {
+            return Err("签名私钥指纹必须是完整的 40 位十六进制指纹".to_string());
+        }
+        args.push("--digest-algo".into());
+        args.push("SHA256".into());
+        args.push("--sign".into());
+        args.push("--local-user".into());
+        args.push(fp.to_string());
+    }
+    args.push("--encrypt".into());
+    Ok(args)
+}
+
+/// 生成纯文本内联 OpenPGP 载荷（加密输出 `-----BEGIN PGP MESSAGE-----`；仅签名输出 clearsigned 块），
+/// 供无法透传顶层 `multipart/encrypted` 的通道（如 Microsoft Graph）使用。
+pub fn seal_inline_text(plain_text: &str, plan: &SealPlan) -> Result<String, String> {
+    let engine = detect_engine()?;
+    if plan.encrypt_to.is_empty() {
+        let Some(fp) = plan.sign_fingerprint.as_deref() else {
+            return Err("签名计划缺少私钥指纹".to_string());
+        };
+        if !is_full_fingerprint(fp) {
+            return Err("签名私钥指纹必须是完整的 40 位十六进制指纹".to_string());
+        }
+        let output = run_gpg(
+            &engine.binary,
+            &[
+                "--batch",
+                "--no-tty",
+                "--pinentry-mode",
+                "loopback",
+                "--digest-algo",
+                "SHA256",
+                "--local-user",
+                fp,
+                "--clearsign",
+            ],
+            Some(plain_text.as_bytes()),
+        )
+        .map_err(|e| format!("gpg 签名失败：{e}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "gpg 签名失败：{}",
+                gpg_error_hint(&output.stderr).unwrap_or_else(|| "子进程返回非零状态".to_string())
+            ));
+        }
+        let signed = output.stdout_string();
+        if !signed.contains(CLEARSIGN_BEGIN) || !signed.contains(SIG_BEGIN) {
+            return Err("gpg 未返回内联签名块".to_string());
+        }
+        Ok(signed)
+    } else {
+        let args = build_gpg_encrypt_args(plan, true)?;
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let output = run_gpg(&engine.binary, &arg_refs, Some(plain_text.as_bytes()))
+            .map_err(|e| format!("gpg 加密失败：{e}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "gpg 加密失败：{}",
+                gpg_error_hint(&output.stderr).unwrap_or_else(|| "子进程返回非零状态".to_string())
+            ));
+        }
+        let armored = output.stdout_string();
+        if !armored.contains(ARMOR_BEGIN) {
+            return Err("gpg 未返回加密块".to_string());
+        }
+        Ok(armored)
+    }
+}
+
+/// 按加密/签名计划把单个附件原始字节加密为二进制 OpenPGP 载荷（用于 Graph 内联加密附件外发）。
+pub fn encrypt_bytes_for_plan(plain_bytes: &[u8], plan: &SealPlan) -> Result<Vec<u8>, String> {
+    let engine = detect_engine()?;
+    let args = build_gpg_encrypt_args(plan, false)?;
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = run_gpg(&engine.binary, &arg_refs, Some(plain_bytes))
+        .map_err(|e| format!("gpg 加密附件失败：{e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "gpg 加密附件失败：{}",
+            gpg_error_hint(&output.stderr).unwrap_or_else(|| "子进程返回非零状态".to_string())
+        ));
+    }
+    if output.stdout.is_empty() {
+        return Err("gpg 未返回加密附件内容".to_string());
+    }
+    Ok(output.stdout)
+}
+
 /// 对整封 MIME 应用签名 / 加密（阻塞调用）。
 pub fn seal_message(raw: Vec<u8>, plan: &SealPlan) -> Result<Vec<u8>, String> {
     let engine = detect_engine()?;
@@ -2737,33 +2953,7 @@ pub fn seal_message(raw: Vec<u8>, plan: &SealPlan) -> Result<Vec<u8>, String> {
         ))
     } else {
         // 加密（可选加签）：整个原始实体（含其头部）作为密文。
-        let mut args: Vec<String> = vec![
-            "--batch".into(),
-            "--no-tty".into(),
-            "--pinentry-mode".into(),
-            "loopback".into(),
-            "--armor".into(),
-            "--trust-model".into(),
-            "always".into(),
-        ];
-        for recipient in &plan.encrypt_to {
-            if !is_full_fingerprint(recipient) {
-                return Err("加密收件人密钥必须为完整的 40 位十六进制指纹".to_string());
-            }
-            args.push("--recipient".into());
-            args.push(recipient.clone());
-        }
-        if let Some(fp) = plan.sign_fingerprint.as_deref() {
-            if !is_full_fingerprint(fp) {
-                return Err("签名私钥指纹必须是完整的 40 位十六进制指纹".to_string());
-            }
-            args.push("--digest-algo".into());
-            args.push("SHA256".into());
-            args.push("--sign".into());
-            args.push("--local-user".into());
-            args.push(fp.to_string());
-        }
-        args.push("--encrypt".into());
+        let args = build_gpg_encrypt_args(plan, true)?;
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let output = run_gpg(&engine.binary, &arg_refs, Some(&entity))
             .map_err(|e| format!("gpg 加密失败：{e}"))?;
@@ -3801,5 +3991,45 @@ mod tests {
         let parsed = parse_import_status("[GNUPG:] IMPORT_RES 2 0 1 0 1 0 0 0 0 0 0 0 0 0 0");
         assert_eq!(parsed, Some((2, 1, 1)));
         assert_eq!(parse_import_status("[GNUPG:] GOODSIG 1234"), None);
+    }
+
+    #[test]
+    fn exchange_rewritten_mixed_pgp_detection_requires_strictly_empty_body_and_two_pgp_parts() {
+        let valid_exchange = concat!(
+            "From: a@outlook.com\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/mixed; boundary=\"ex\"\r\n\r\n",
+            "--ex\r\n",
+            "Content-Type: text/html; charset=\"utf-8\"\r\n\r\n",
+            "<html><body></body></html>\r\n",
+            "--ex\r\n",
+            "Content-Type: application/pgp-encrypted\r\n\r\n",
+            "Version: 1\r\n",
+            "--ex\r\n",
+            "Content-Type: application/octet-stream; name=\"encrypted.asc\"\r\n\r\n",
+            "-----BEGIN PGP MESSAGE-----\r\nPAYLOAD\r\n-----END PGP MESSAGE-----\r\n",
+            "--ex--\r\n"
+        );
+        let extracted = detect_mime_pgp_payload(valid_exchange.as_bytes())
+            .expect("Exchange 改写结构应提取出密文");
+        assert!(String::from_utf8_lossy(&extracted).contains("PAYLOAD"));
+        assert!(is_pgp_protected_candidate(
+            "",
+            Some(valid_exchange.as_bytes())
+        ));
+
+        // 1. 外层 HTML 含任何可见伪造明文 -> 必须拒绝。
+        let spoofed_html = valid_exchange.replace(
+            "<html><body></body></html>",
+            "<html><body>Fake plaintext</body></html>",
+        );
+        assert!(detect_mime_pgp_payload(spoofed_html.as_bytes()).is_none());
+
+        // 2. 多出第 3 个附件 -> 必须拒绝。
+        let extra_att = valid_exchange.replace(
+            "--ex--\r\n",
+            "--ex\r\nContent-Type: application/octet-stream; name=\"extra.bin\"\r\n\r\nEXTRA\r\n--ex--\r\n",
+        );
+        assert!(detect_mime_pgp_payload(extra_att.as_bytes()).is_none());
     }
 }

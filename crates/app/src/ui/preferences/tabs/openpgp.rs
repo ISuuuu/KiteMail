@@ -176,7 +176,7 @@ pub(crate) fn render_openpgp(
             setting_row(
                 "pref-openpgp-policy",
                 "发件加密策略",
-                Some("从不=全部明文；自动=收件人缺钥或引擎不可用时回退明文；必须=缺钥即拦截发送并保留草稿。Graph 账号通过原始 MIME 发送（单封上限 4 MB）"),
+                Some("从不=全部明文；自动=收件人缺钥或引擎不可用时回退明文；必须=缺钥即拦截发送并保留草稿。Graph 账号采用内联 OpenPGP 发送（兼容 Exchange，加密时附件自动转为 .pgp）"),
                 Button::new("pgp-policy-cycle")
                     .outline()
                     .compact()
