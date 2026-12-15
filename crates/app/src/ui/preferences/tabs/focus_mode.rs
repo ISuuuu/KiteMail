@@ -1,25 +1,34 @@
 //! 偏好设置 — 专注模式页。
 
-use gpui_kit::component::v_flex;
-use gpui_kit::{px, AnyElement, Context, Entity, IntoElement, ParentElement, SharedString, Styled};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{h_flex, v_flex, Icon, Sizable};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::{
+    div, px, AnyElement, Context, Entity, IntoElement, ParentElement, SharedString, Styled,
+};
 
 use crate::app::HylkiApp;
 use crate::theme::HylkiPalette;
 use crate::ui::preferences::widgets::{
-    bool_switch, combo_button, is_hit, lookup_label, prefs_switch_row, setting_group, setting_row,
-    CARD_MAX_WIDTH,
+    bool_switch, combo_button, is_hit, lookup_label, prefs_switch_row, segmented_control,
+    setting_group, setting_row, CARD_MAX_WIDTH,
 };
 use crate::ui::preferences::SettingsWindow;
 
 /// 专注模式消息列表布局（对齐 Linux `ListLayout`）。
 const FOCUS_LAYOUT_OPTIONS: &[(&str, &str)] = &[
-    ("卡片双行", "cards"),
-    ("单行表格", "single_line"),
-    ("自动（宽窗单行）", "automatic"),
+    ("经典双行", "cards"),
+    ("宽表列视图", "single_line"),
+    ("自动（宽窗宽表）", "automatic"),
 ];
 
-/// 专注模式摘要行数（对齐 Linux：关闭 / 1-3 行）。
-const FOCUS_PREVIEW_OPTIONS: &[(&str, u32)] = &[("关闭", 0), ("1 行", 1), ("2 行", 2), ("3 行", 3)];
+/// 专注模式正文摘要行数（关闭 / 1-3 行）。
+const FOCUS_PREVIEW_OPTIONS: &[(&str, Option<IconName>, u32)] = &[
+    ("关闭", None, 0),
+    ("1 行", None, 1),
+    ("2 行", None, 2),
+    ("3 行", None, 3),
+];
 
 pub(crate) fn render_focus_mode(
     win: &SettingsWindow,
@@ -54,13 +63,53 @@ pub(crate) fn render_focus_mode(
         )
     };
     let sidebar_hidden = prefs.focus_hide_sidebar;
+    let rail_disabled = sidebar_hidden || !prefs.focus_rail_sidebar;
+    let accounts_disabled = sidebar_hidden || prefs.focus_hide_accounts;
     let list_hidden = prefs.focus_hide_list;
+    let focus_layout_key = match prefs.focus_layout.as_str() {
+        "single_line" => "single_line",
+        "automatic" => "automatic",
+        _ => "cards",
+    };
+    let headings_disabled = list_hidden || focus_layout_key == "cards";
+    let preview_disabled = list_hidden || focus_layout_key == "single_line";
+    let tags_below_disabled = list_hidden || prefs.focus_hide_subject;
+    let hidden_sidebar_group_desc =
+        sidebar_hidden.then_some("已开启隐藏整个侧边栏，此组选项当前不生效");
 
     v_flex()
         .w_full()
         .max_w(px(CARD_MAX_WIDTH))
         .gap_5()
-        // 分组 1：专注模式（对齐 Linux 页 "Focus Mode" 组）。
+        .when(!focus_mode_on, |el| {
+            el.child(
+                h_flex()
+                    .w_full()
+                    .px_3p5()
+                    .py_2p5()
+                    .gap_2p5()
+                    .items_center()
+                    .rounded(px(10.0))
+                    .bg(p.accent_soft())
+                    .border_1()
+                    .border_color(p.accent.opacity(0.28))
+                    .child(
+                        Icon::new(IconName::Info)
+                            .small()
+                            .flex_shrink_0()
+                            .text_color(p.accent),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(p.text)
+                            .child("当前未开启专注模式，下方配置将在开启后自动生效"),
+                    ),
+            )
+        })
+        // 分组 1：专注模式。
         .child(setting_group(
             "专注模式",
             Some("开启后由本页决定侧边栏、列表与阅读器的布局，替代其他设置页的同类项；Ctrl+Shift+F 或主菜单可随时切换"),
@@ -93,7 +142,7 @@ pub(crate) fn render_focus_mode(
             ],
             p,
         ))
-        // 分组 2：侧边栏（对齐 Linux "Sidebar" 组 + Windows 专属整栏隐藏）。
+        // 分组 2：侧边栏。
         .child(setting_group(
             "侧边栏",
             None,
@@ -101,15 +150,15 @@ pub(crate) fn render_focus_mode(
             vec![
                 sw(
                     "pref-focus-hide-sidebar",
-                    "隐藏整个侧边栏（Windows 行为）",
-                    Some("保留既有专注模式行为：整栏隐藏而非折叠为图标栏"),
+                    "隐藏整个侧边栏",
+                    Some("整栏隐藏左侧导航，而非折叠为窄图标栏"),
                     prefs.focus_hide_sidebar,
                     false,
                     |p, v| p.focus_hide_sidebar = v,
                 ),
                 sw(
                     "pref-focus-rail-sidebar",
-                    "折叠侧边栏为图标栏",
+                    "折叠侧边栏为窄图标栏",
                     None,
                     prefs.focus_rail_sidebar,
                     sidebar_hidden,
@@ -125,24 +174,24 @@ pub(crate) fn render_focus_mode(
                 ),
                 sw(
                     "pref-focus-rail-dots",
-                    "图标栏以未读圆点代替计数",
+                    "窄图标栏以未读圆点代替计数",
                     None,
                     prefs.focus_rail_dots,
-                    sidebar_hidden,
+                    rail_disabled,
                     |p, v| p.focus_rail_dots = v,
                 ),
                 sw(
                     "pref-focus-hover-expand",
-                    "悬停图标栏时滑出完整侧边栏",
+                    "悬停窄图标栏时滑出完整侧边栏",
                     None,
                     prefs.focus_hover_expand,
-                    sidebar_hidden,
+                    rail_disabled,
                     |p, v| p.focus_hover_expand = v,
                 ),
                 sw(
                     "pref-focus-hide-accounts",
                     "隐藏账号分区",
-                    Some("仅保留统一视图分区。"),
+                    Some("仅保留统一视图分区"),
                     prefs.focus_hide_accounts,
                     sidebar_hidden,
                     |p, v| p.focus_hide_accounts = v,
@@ -152,7 +201,7 @@ pub(crate) fn render_focus_mode(
                     "折叠账号为头像",
                     Some("展开的账号收起为其头像"),
                     prefs.focus_fold_accounts,
-                    sidebar_hidden,
+                    accounts_disabled,
                     |p, v| p.focus_fold_accounts = v,
                 ),
                 sw(
@@ -160,7 +209,7 @@ pub(crate) fn render_focus_mode(
                     "单击账号即折叠",
                     None,
                     prefs.focus_click_folds,
-                    sidebar_hidden,
+                    accounts_disabled,
                     |p, v| p.focus_click_folds = v,
                 ),
                 sw(
@@ -174,10 +223,10 @@ pub(crate) fn render_focus_mode(
             ],
             p,
         ))
-        // 分组 3：统一视图（对齐 Linux "Unified" 组）。
+        // 分组 3：统一视图。
         .child(setting_group(
             "统一视图",
-            None,
+            hidden_sidebar_group_desc,
             CARD_MAX_WIDTH,
             vec![
                 sw(
@@ -247,10 +296,10 @@ pub(crate) fn render_focus_mode(
             ],
             p,
         ))
-        // 分组 4：分区（对齐 Linux "Sections" 组）。
+        // 分组 4：分区。
         .child(setting_group(
             "分区",
-            None,
+            hidden_sidebar_group_desc,
             CARD_MAX_WIDTH,
             vec![
                 sw(
@@ -296,7 +345,7 @@ pub(crate) fn render_focus_mode(
             ],
             p,
         ))
-        // 分组 5：消息列表（对齐 Linux "Message List" 组）。
+        // 分组 5：消息列表。
         .child(setting_group(
             "消息列表",
             None,
@@ -304,7 +353,7 @@ pub(crate) fn render_focus_mode(
             vec![
                 sw(
                     "pref-focus-hide-list",
-                    "隐藏中间邮件列表（Windows 行为）",
+                    "隐藏中间邮件列表",
                     Some("聚焦阅读当前邮件，隐藏列表窗格"),
                     prefs.focus_hide_list,
                     false,
@@ -312,25 +361,13 @@ pub(crate) fn render_focus_mode(
                 ),
                 setting_row(
                     "pref-focus-layout",
-                    "布局",
-                    Some("卡片双行或单行表格；自动在宽窗使用单行"),
+                    "列表布局",
+                    Some("经典双行或宽表列视图；自动模式在宽窗下切换为宽表列视图"),
                     combo_button(
                         "cb-focus-layout",
-                        lookup_label(
-                            FOCUS_LAYOUT_OPTIONS,
-                            &match prefs.focus_layout.as_str() {
-                                "single_line" => "single_line",
-                                "automatic" => "automatic",
-                                _ => "cards",
-                            },
-                            "卡片双行",
-                        ),
+                        lookup_label(FOCUS_LAYOUT_OPTIONS, &focus_layout_key, "经典双行"),
                         FOCUS_LAYOUT_OPTIONS,
-                        match prefs.focus_layout.as_str() {
-                            "single_line" => "single_line",
-                            "automatic" => "automatic",
-                            _ => "cards",
-                        },
+                        focus_layout_key,
                         list_hidden,
                         move |val: &str, _, cx| {
                             a_layout.update(cx, |app, cx| {
@@ -345,39 +382,35 @@ pub(crate) fn render_focus_mode(
                 sw(
                     "pref-focus-column-headings",
                     "显示列标题",
-                    None,
+                    Some("仅在宽表列视图下显示可点击排序的列头"),
                     prefs.focus_column_headings,
-                    list_hidden,
+                    headings_disabled,
                     |p, v| p.focus_column_headings = v,
                 ),
                 setting_row(
                     "pref-focus-preview-lines",
-                    "摘要行数",
-                    Some("列表卡片显示的正文预览行数"),
-                    combo_button(
-                        "cb-focus-preview-lines",
-                        lookup_label(
-                            FOCUS_PREVIEW_OPTIONS,
-                            &prefs.focus_preview_lines.min(3),
-                            "关闭",
-                        ),
+                    "正文摘要行数",
+                    Some("经典双行卡片下显示的正文预览行数"),
+                    segmented_control(
+                        "seg-focus-preview-lines",
                         FOCUS_PREVIEW_OPTIONS,
                         prefs.focus_preview_lines.min(3),
-                        list_hidden,
+                        preview_disabled,
+                        p,
                         move |val: u32, _, cx| {
                             a_preview.update(cx, |app, cx| {
                                 app.mutate_preferences(cx, |p| p.focus_preview_lines = val);
                             });
                         },
                     ),
-                    list_hidden,
+                    preview_disabled,
                     is_hit(win, "pref-focus-preview-lines"),
                     p,
                 ),
                 sw(
                     "pref-focus-list-header",
                     "折叠列表头部",
-                    Some("除侧边栏开关外的全部收进 ⋯。"),
+                    Some("除侧边栏开关外的全部收进 ⋯"),
                     prefs.focus_list_header,
                     list_hidden,
                     |p, v| p.focus_list_header = v,
@@ -393,7 +426,7 @@ pub(crate) fn render_focus_mode(
                 sw(
                     "pref-focus-hide-subject",
                     "隐藏主题",
-                    Some("标签胶囊随之隐藏。"),
+                    Some("标签胶囊随之隐藏"),
                     prefs.focus_hide_subject,
                     list_hidden,
                     |p, v| p.focus_hide_subject = v,
@@ -403,7 +436,7 @@ pub(crate) fn render_focus_mode(
                     "标签置于文本下方",
                     None,
                     prefs.focus_tags_below,
-                    list_hidden,
+                    tags_below_disabled,
                     |p, v| p.focus_tags_below = v,
                 ),
                 sw(
@@ -425,7 +458,7 @@ pub(crate) fn render_focus_mode(
             ],
             p,
         ))
-        // 分组 6：阅读（对齐 Linux "Reading" 组；复用旧字段不丢数据）。
+        // 分组 6：阅读。
         .child(setting_group(
             "阅读",
             None,
@@ -434,7 +467,7 @@ pub(crate) fn render_focus_mode(
                 sw(
                     "pref-focus-fold-toolbar",
                     "折叠阅读器工具栏",
-                    Some("每个按钮收进其 ⋯ 菜单。"),
+                    Some("每个按钮收进其 ⋯ 菜单"),
                     prefs.focus_fold_toolbar,
                     false,
                     |p, v| p.focus_fold_toolbar = v,
@@ -442,7 +475,7 @@ pub(crate) fn render_focus_mode(
                 sw(
                     "pref-focus-reader-view",
                     "简化阅读视图",
-                    Some("打开邮件即进入简化阅读视图。"),
+                    Some("打开邮件即进入简化阅读视图"),
                     prefs.focus_reader_view,
                     false,
                     |p, v| p.focus_reader_view = v,

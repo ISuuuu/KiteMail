@@ -2,23 +2,45 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{h_flex, v_flex, Disableable};
-use gpui_kit::{px, AnyElement, Context, Entity, IntoElement, ParentElement, SharedString, Styled};
+use gpui_kit::component::{h_flex, v_flex, Disableable, Icon, Sizable};
+use gpui_kit::{
+    div, px, rgb, AnyElement, Context, Entity, FontWeight, Hsla, IntoElement, ParentElement,
+    SharedString, Styled,
+};
 use kitemail_mail_core::config::ListColumn;
 
 use crate::app::HylkiApp;
 use crate::theme::HylkiPalette;
 use crate::ui::preferences::widgets::{
-    bool_switch, combo_button, is_hit, lookup_label, prefs_switch_row, setting_group, setting_row,
-    CARD_MAX_WIDTH,
+    bool_switch, is_hit, prefs_switch_row, segmented_control, setting_group, setting_row,
+    status_badge, BadgeTone, CARD_MAX_WIDTH,
 };
 use crate::ui::preferences::SettingsWindow;
 
 /// 消息列表布局选项。
-const LIST_LAYOUT_OPTIONS: &[(&str, &str)] = &[("经典双行", "cards"), ("宽表列视图", "wide")];
+const LIST_LAYOUT_OPTIONS: &[(&str, Option<IconName>, &str)] =
+    &[("经典双行", None, "cards"), ("宽表列视图", None, "wide")];
 
 /// 消息列表摘要行数。
-const LIST_PREVIEW_OPTIONS: &[(&str, u32)] = &[("1 行", 1), ("2 行", 2), ("3 行", 3)];
+const LIST_PREVIEW_OPTIONS: &[(&str, Option<IconName>, u32)] =
+    &[("1 行", None, 1), ("2 行", None, 2), ("3 行", None, 3)];
+
+/// 搜索栏 / 批量操作栏位置选项。
+const BAR_POSITION_OPTIONS: &[(&str, Option<IconName>, bool)] =
+    &[("顶部", None, false), ("底部", None, true)];
+
+fn column_section_header(title: impl Into<SharedString>, p: &HylkiPalette) -> AnyElement {
+    div()
+        .w_full()
+        .px_4()
+        .py_1p5()
+        .bg(p.surface)
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(p.text_muted)
+        .child(title.into())
+        .into_any_element()
+}
 
 /// WP-05：把编辑后的显示列写回偏好（key 顺序表）。
 fn write_column_keys(
@@ -83,18 +105,14 @@ pub(crate) fn render_message_list(
             vec![
                 setting_row(
                     "pref-list-layout",
-                    "布局",
+                    "列表布局",
                     Some("经典双行卡片，或单行宽表列视图"),
-                    combo_button(
-                        "cb-list-layout",
-                        lookup_label(
-                            LIST_LAYOUT_OPTIONS,
-                            &if is_wide { "wide" } else { "cards" },
-                            "经典双行",
-                        ),
+                    segmented_control(
+                        "seg-list-layout",
                         LIST_LAYOUT_OPTIONS,
                         if is_wide { "wide" } else { "cards" },
                         false,
+                        p,
                         move |val: &str, _, cx| {
                             a_layout.update(cx, |app, cx| {
                                 app.mutate_preferences(cx, |p| {
@@ -109,18 +127,14 @@ pub(crate) fn render_message_list(
                 ),
                 setting_row(
                     "pref-list-preview-lines",
-                    "摘要行数",
+                    "正文摘要行数",
                     Some(preview_desc),
-                    combo_button(
-                        "cb-list-preview-lines",
-                        lookup_label(
-                            LIST_PREVIEW_OPTIONS,
-                            &prefs.list_preview_lines.clamp(1, 3),
-                            "1 行",
-                        ),
+                    segmented_control(
+                        "seg-list-preview-lines",
                         LIST_PREVIEW_OPTIONS,
                         prefs.list_preview_lines.clamp(1, 3),
                         preview_disabled,
+                        p,
                         move |val: u32, _, cx| {
                             a_preview.update(cx, |app, cx| {
                                 app.mutate_preferences(cx, |p| p.list_preview_lines = val);
@@ -221,12 +235,14 @@ pub(crate) fn render_message_list(
                 ),
                 setting_row(
                     "pref-list-search-bottom",
-                    "搜索栏放在列表底部",
-                    None,
-                    bool_switch(
-                        "sw-search-bottom",
+                    "搜索栏位置",
+                    Some("选择列表搜索与筛选栏显示在顶部或底部"),
+                    segmented_control(
+                        "seg-search-bottom",
+                        BAR_POSITION_OPTIONS,
                         prefs.list_search_bottom,
                         false,
+                        p,
                         move |val, _, cx| {
                             a5.update(cx, |app, cx| {
                                 app.mutate_preferences(cx, |p| p.list_search_bottom = val);
@@ -239,12 +255,14 @@ pub(crate) fn render_message_list(
                 ),
                 setting_row(
                     "pref-list-bulk-bottom",
-                    "多选批量操作栏放在列表底部",
-                    None,
-                    bool_switch(
-                        "sw-bulk-bottom",
+                    "批量操作栏位置",
+                    Some("选择多选邮件时批量归档 / 删除 / 标记工具条的显示位置"),
+                    segmented_control(
+                        "seg-bulk-bottom",
+                        BAR_POSITION_OPTIONS,
                         prefs.list_bulk_bar_bottom,
                         false,
+                        p,
                         move |val, _, cx| {
                             a6.update(cx, |app, cx| {
                                 app.mutate_preferences(cx, |p| p.list_bulk_bar_bottom = val);
@@ -261,35 +279,95 @@ pub(crate) fn render_message_list(
         // WP-05：列顺序与显隐编辑器（对齐 Linux `chips.rs::ColumnEditor` 的 12 列；上下移排序 + 显隐）。
         .child(setting_group(
             "列顺序与显隐",
-            Some("单行宽表模式显示的列，从左到右排序；主题列为弹性列恒在显示"),
+            Some("宽表列视图显示的列，从左到右排序；主题列为弹性主列恒在显示"),
             CARD_MAX_WIDTH,
             {
                 let mut rows: Vec<AnyElement> = Vec::new();
+                if !is_wide {
+                    let warn_color = Hsla::from(rgb(0xd9_77_06));
+                    rows.push(
+                        h_flex()
+                            .w_full()
+                            .px_4()
+                            .py_2p5()
+                            .gap_2()
+                            .items_center()
+                            .bg(warn_color.opacity(0.10))
+                            .child(
+                                Icon::new(IconName::Info)
+                                    .small()
+                                    .flex_shrink_0()
+                                    .text_color(warn_color),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text)
+                                    .child(
+                                        "当前为经典双行视图，列顺序与表头仅在「宽表列视图」下生效",
+                                    ),
+                            )
+                            .into_any_element(),
+                    );
+                }
                 rows.push(prefs_switch_row(
                     &app_entity,
                     "pref-list-show-headings",
                     "显示列标题栏",
-                    Some("宽表模式在列表顶部显示可点击排序的列头"),
+                    Some("宽表列视图在列表顶部显示可点击排序的列头"),
                     prefs.list_show_headings,
-                    false,
+                    !is_wide,
                     is_hit(win, "pref-list-show-headings"),
                     |p, v| p.list_show_headings = v,
                     p,
                 ));
                 let shown = prefs.list_columns_shown();
+                let hidden: Vec<ListColumn> = ListColumn::ALL
+                    .iter()
+                    .copied()
+                    .filter(|c| !shown.contains(c))
+                    .collect();
+                rows.push(column_section_header(
+                    format!("已显示列（{}）", shown.len()),
+                    p,
+                ));
                 for (idx, col) in shown.iter().copied().enumerate() {
                     let col_key = col.key();
                     let removable = can_remove_list_column(col);
                     let a_up = app_entity.clone();
                     let a_down = app_entity.clone();
                     let a_remove = app_entity.clone();
+                    let action_el = if removable {
+                        Button::new(SharedString::from(format!("col-remove-{col_key}")))
+                            .ghost()
+                            .compact()
+                            .disabled(!is_wide)
+                            .icon(IconName::Minus)
+                            .label("隐藏")
+                            .tooltip("从宽表隐藏此列")
+                            .on_click(move |_, _, cx| {
+                                a_remove.update(cx, |app, cx| {
+                                    app.mutate_preferences(cx, |p| {
+                                        let next = remove_list_column(&p.list_columns_shown(), col);
+                                        write_column_keys(p, &next);
+                                    });
+                                });
+                            })
+                            .into_any_element()
+                    } else {
+                        status_badge("固定列", BadgeTone::Muted, p)
+                    };
                     let controls = h_flex()
+                        .items_center()
                         .gap_1()
                         .child(
                             Button::new(SharedString::from(format!("col-up-{col_key}")))
                                 .ghost()
                                 .compact()
-                                .disabled(idx == 0)
+                                .disabled(!is_wide || idx == 0)
                                 .icon(IconName::ArrowUp)
                                 .tooltip("上移")
                                 .on_click(move |_, _, cx| {
@@ -308,7 +386,7 @@ pub(crate) fn render_message_list(
                             Button::new(SharedString::from(format!("col-down-{col_key}")))
                                 .ghost()
                                 .compact()
-                                .disabled(idx + 1 >= shown.len())
+                                .disabled(!is_wide || idx + 1 >= shown.len())
                                 .icon(IconName::ArrowDown)
                                 .tooltip("下移")
                                 .on_click(move |_, _, cx| {
@@ -323,52 +401,50 @@ pub(crate) fn render_message_list(
                                     });
                                 }),
                         )
-                        .child(
-                            Button::new(SharedString::from(format!("col-remove-{col_key}")))
-                                .ghost()
-                                .compact()
-                                .disabled(!removable)
-                                .icon(IconName::Trash)
-                                .label("移除")
-                                .tooltip(if removable {
-                                    "从宽表隐藏此列"
-                                } else {
-                                    "主题列恒在显示，不可移除"
-                                })
-                                .on_click(move |_, _, cx| {
-                                    a_remove.update(cx, |app, cx| {
-                                        app.mutate_preferences(cx, |p| {
-                                            let next =
-                                                remove_list_column(&p.list_columns_shown(), col);
-                                            write_column_keys(p, &next);
-                                        });
-                                    });
-                                }),
-                        );
+                        .child(action_el);
                     let row_id = format!("pref-list-col-{col_key}");
                     rows.push(setting_row(
                         SharedString::from(row_id.clone()),
                         col.label(),
-                        (!removable).then_some("弹性主列（恒在显示，不可移除）"),
+                        (!removable).then_some("弹性主列（恒在显示，不可隐藏）"),
                         controls.into_any_element(),
-                        false,
+                        !is_wide,
                         is_hit(win, &row_id),
                         p,
                     ));
                 }
-                for hidden_col in ListColumn::ALL
-                    .iter()
-                    .copied()
-                    .filter(|c| !shown.contains(c))
-                {
-                    let a_add = app_entity.clone();
-                    rows.push(setting_row(
-                        SharedString::from(format!("pref-list-col-hidden-{}", hidden_col.key())),
-                        hidden_col.label(),
-                        None,
-                        Button::new(SharedString::from(format!("col-add-{}", hidden_col.key())))
+                rows.push(column_section_header(
+                    format!("已隐藏列（{}）", hidden.len()),
+                    p,
+                ));
+                if hidden.is_empty() {
+                    rows.push(
+                        div()
+                            .w_full()
+                            .px_4()
+                            .py_3()
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .child("全部列均已显示")
+                            .into_any_element(),
+                    );
+                } else {
+                    for hidden_col in hidden {
+                        let a_add = app_entity.clone();
+                        let hidden_row_id = format!("pref-list-col-hidden-{}", hidden_col.key());
+                        let col_row_id = format!("pref-list-col-{}", hidden_col.key());
+                        let hit = is_hit(win, &hidden_row_id) || is_hit(win, &col_row_id);
+                        rows.push(setting_row(
+                            SharedString::from(hidden_row_id),
+                            hidden_col.label(),
+                            None,
+                            Button::new(SharedString::from(format!(
+                                "col-add-{}",
+                                hidden_col.key()
+                            )))
                             .outline()
                             .compact()
+                            .disabled(!is_wide)
                             .icon(IconName::Plus)
                             .label("显示")
                             .on_click(move |_, _, cx| {
@@ -381,10 +457,11 @@ pub(crate) fn render_message_list(
                                 });
                             })
                             .into_any_element(),
-                        false,
-                        false,
-                        p,
-                    ));
+                            !is_wide,
+                            hit,
+                            p,
+                        ));
+                    }
                 }
                 let a_restore = app_entity.clone();
                 rows.push(
@@ -396,6 +473,7 @@ pub(crate) fn render_message_list(
                             Button::new("btn-columns-restore")
                                 .outline()
                                 .compact()
+                                .disabled(!is_wide)
                                 .label("恢复默认列")
                                 .on_click(move |_, _, cx| {
                                     a_restore.update(cx, |app, cx| {
