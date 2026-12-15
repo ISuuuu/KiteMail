@@ -6,8 +6,8 @@ use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::{h_flex, v_flex, Disableable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, AnyElement, AppContext, Context, Entity, FontWeight, IntoElement, ParentElement,
-    SharedString, Styled, Window,
+    div, px, AnyElement, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, SharedString, Styled, Window,
 };
 use kitemail_mail_core::config::{AppPreferences, CustomTranslationEndpoint};
 use kitemail_mail_core::translate::{
@@ -19,7 +19,7 @@ use kitemail_mail_core::translate::{
 use crate::app::HylkiApp;
 use crate::theme::HylkiPalette;
 use crate::ui::preferences::widgets::{
-    combo_button, combo_button_dynamic, empty_row, feedback_banner, pref_switch, setting_group,
+    combo_button, combo_button_dynamic, feedback_banner, is_hit, pref_switch, setting_group,
     setting_row, CARDS_WIDE_MAX_WIDTH,
 };
 use crate::ui::preferences::SettingsWindow;
@@ -57,6 +57,8 @@ pub(crate) struct TranslationTabState {
     pub(crate) saved_key_lookup_tag: Option<(String, String)>,
     pub(crate) feedback: Option<(bool, SharedString)>,
     pub(crate) testing: bool,
+    pub(crate) confirm_delete_custom_id: Option<u32>,
+    pub(crate) confirm_clear_key: bool,
 }
 
 impl TranslationTabState {
@@ -110,6 +112,8 @@ impl TranslationTabState {
             saved_key_lookup_tag: None,
             feedback: None,
             testing: false,
+            confirm_delete_custom_id: None,
+            confirm_clear_key: false,
         }
     }
 
@@ -272,6 +276,8 @@ impl SettingsWindow {
         if let Some(tab) = self.tabs.translation.as_mut() {
             tab.editor_mode = OpenAiEditorMode::Active;
             tab.feedback = None;
+            tab.confirm_delete_custom_id = None;
+            tab.confirm_clear_key = false;
         }
         self.load_editor_inputs_from_target(window, cx);
     }
@@ -341,6 +347,7 @@ impl SettingsWindow {
             tab.fetching_models = false;
             tab.saved_key_status = None;
             tab.saved_key_lookup_tag = None;
+            tab.confirm_clear_key = false;
         }
         self.refresh_translation_key_status(cx);
     }
@@ -469,6 +476,8 @@ impl SettingsWindow {
             }
             tab.editor_mode = OpenAiEditorMode::CreatingCustom;
             tab.feedback = None;
+            tab.confirm_delete_custom_id = None;
+            tab.confirm_clear_key = false;
         }
         self.load_editor_inputs_from_target(window, cx);
         cx.notify();
@@ -486,6 +495,8 @@ impl SettingsWindow {
             }
             tab.editor_mode = OpenAiEditorMode::EditingCustom(id);
             tab.feedback = None;
+            tab.confirm_delete_custom_id = None;
+            tab.confirm_clear_key = false;
         }
         self.load_editor_inputs_from_target(window, cx);
         cx.notify();
@@ -502,6 +513,8 @@ impl SettingsWindow {
             }
             tab.editor_mode = OpenAiEditorMode::Active;
             tab.feedback = None;
+            tab.confirm_delete_custom_id = None;
+            tab.confirm_clear_key = false;
         }
         self.load_editor_inputs_from_target(window, cx);
         cx.notify();
@@ -530,6 +543,8 @@ impl SettingsWindow {
             if let Some(tab) = self.tabs.translation.as_mut() {
                 tab.editor_mode = OpenAiEditorMode::Active;
                 tab.feedback = None;
+                tab.confirm_delete_custom_id = None;
+                tab.confirm_clear_key = false;
             }
             self.load_editor_inputs_from_target(window, cx);
             cx.notify();
@@ -561,6 +576,8 @@ impl SettingsWindow {
         if let Some(tab) = self.tabs.translation.as_mut() {
             tab.editor_mode = OpenAiEditorMode::Active;
             tab.feedback = None;
+            tab.confirm_delete_custom_id = None;
+            tab.confirm_clear_key = false;
         }
         self.load_editor_inputs_from_target(window, cx);
         cx.notify();
@@ -624,6 +641,8 @@ impl SettingsWindow {
             self.load_editor_inputs_from_target(window, cx);
         }
         if let Some(tab) = self.tabs.translation.as_mut() {
+            tab.confirm_delete_custom_id = None;
+            tab.confirm_clear_key = false;
             tab.feedback = Some((
                 true,
                 SharedString::from(format!("已删除自定义接口「{deleted_name}」")),
@@ -1264,6 +1283,7 @@ fn labeled_field(
 
 fn status_pill(text: impl Into<SharedString>, accent: bool, p: &HylkiPalette) -> AnyElement {
     div()
+        .flex_shrink_0()
         .px_2()
         .py_0p5()
         .rounded(px(999.0))
@@ -1317,7 +1337,6 @@ pub(crate) fn render_translation(
         let app = app_entity.read(cx);
         (app.prefs.clone(), app.demo_mode)
     };
-    let hl = win.highlighted_row_id;
     let selected_engine = EngineKind::from_config(&prefs.translation_engine);
 
     let canonical_engine_val = selected_engine.map(EngineKind::config_key).unwrap_or("off");
@@ -1396,7 +1415,7 @@ pub(crate) fn render_translation(
             },
         ),
         demo_mode,
-        hl == Some("pref-translation-engine"),
+        is_hit(win, "pref-translation-engine"),
         p,
     )];
 
@@ -1455,7 +1474,7 @@ pub(crate) fn render_translation(
                 },
             ),
             demo_mode,
-            false,
+            is_hit(win, "pref-translation-openai-preset"),
             p,
         ));
     }
@@ -1466,38 +1485,63 @@ pub(crate) fn render_translation(
     let custom_group = if selected_engine == Some(EngineKind::OpenAiCompat) {
         let mut custom_rows: Vec<AnyElement> = Vec::new();
         let active_custom_id = custom_preset_id(&prefs.translation_openai_preset);
-        if prefs.translation_custom_endpoints.is_empty() {
-            custom_rows.push(empty_row(
-                "尚未添加自定义接口，点击下方「新建自定义接口」添加。",
-                p,
-            ));
-        } else {
-            for (idx, ep) in prefs.translation_custom_endpoints.iter().enumerate() {
-                let id = ep.id;
-                let is_active = active_custom_id == Some(id);
-                let is_editing = tab.editor_mode == OpenAiEditorMode::EditingCustom(id);
-                let subtitle = if ep.model.trim().is_empty() {
-                    ep.api_url.clone()
-                } else {
-                    format!("{} · {}", ep.model, ep.api_url)
-                };
+        for (idx, ep) in prefs.translation_custom_endpoints.iter().enumerate() {
+            let id = ep.id;
+            let is_active = active_custom_id == Some(id);
+            let is_editing = tab.editor_mode == OpenAiEditorMode::EditingCustom(id);
+            let confirming_delete = tab.confirm_delete_custom_id == Some(id);
+            let subtitle = if ep.model.trim().is_empty() {
+                ep.api_url.clone()
+            } else {
+                format!("{} · {}", ep.model, ep.api_url)
+            };
 
-                let mut title_row = h_flex().items_center().gap_1p5().child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.text)
-                        .truncate()
-                        .child(SharedString::from(ep.name.clone())),
-                );
-                if is_active {
-                    title_row = title_row.child(status_pill("使用中", true, p));
-                }
-                if is_editing {
-                    title_row = title_row.child(status_pill("编辑中", false, p));
-                }
+            let mut title_row = h_flex().w_full().min_w_0().items_center().gap_1p5().child(
+                div()
+                    .min_w_0()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.text)
+                    .truncate()
+                    .child(SharedString::from(ep.name.clone())),
+            );
+            if is_active {
+                title_row = title_row.child(status_pill("使用中", true, p));
+            }
+            if is_editing {
+                title_row = title_row.child(status_pill("编辑中", false, p));
+            }
 
-                let mut row_actions = h_flex().items_center().gap_1().flex_shrink_0();
+            let mut row_actions = h_flex().items_center().gap_1().flex_shrink_0();
+            if confirming_delete {
+                row_actions = row_actions
+                    .child(
+                        Button::new(("trans-custom-del-cancel", idx))
+                            .outline()
+                            .compact()
+                            .disabled(demo_mode || busy)
+                            .label("取消")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(tab) = this.tabs.translation.as_mut() {
+                                    tab.confirm_delete_custom_id = None;
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new(("trans-custom-del-confirm", idx))
+                            .danger()
+                            .compact()
+                            .disabled(demo_mode || busy)
+                            .label("确认删除")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if let Some(tab) = this.tabs.translation.as_mut() {
+                                    tab.confirm_delete_custom_id = None;
+                                }
+                                this.delete_custom_endpoint(id, window, cx);
+                            })),
+                    );
+            } else {
                 if !is_active {
                     row_actions = row_actions.child(
                         Button::new(("trans-custom-use", idx))
@@ -1517,7 +1561,8 @@ pub(crate) fn render_translation(
                             .ghost()
                             .compact()
                             .disabled(demo_mode || busy)
-                            .label("编辑")
+                            .icon(IconName::Pencil)
+                            .tooltip("编辑自定义接口")
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.start_edit_custom_endpoint(id, window, cx);
                             })),
@@ -1528,44 +1573,54 @@ pub(crate) fn render_translation(
                             .compact()
                             .disabled(demo_mode || busy)
                             .icon(IconName::Trash)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.delete_custom_endpoint(id, window, cx);
+                            .tooltip("删除自定义接口")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(tab) = this.tabs.translation.as_mut() {
+                                    tab.confirm_delete_custom_id = Some(id);
+                                    tab.confirm_clear_key = false;
+                                }
+                                cx.notify();
                             })),
                     );
-
-                custom_rows.push(
-                    h_flex()
-                        .w_full()
-                        .min_h(px(52.0))
-                        .px_4()
-                        .py_2p5()
-                        .gap_3()
-                        .items_center()
-                        .justify_between()
-                        .when(is_editing, |row| row.bg(p.accent.opacity(0.08)))
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_0p5()
-                                .child(title_row)
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(p.text_muted)
-                                        .truncate()
-                                        .child(SharedString::from(subtitle)),
-                                ),
-                        )
-                        .child(row_actions)
-                        .into_any_element(),
-                );
             }
+
+            let hover_bg = p.surface.opacity(0.65);
+            custom_rows.push(
+                h_flex()
+                    .id(("trans-custom-row", idx))
+                    .w_full()
+                    .min_h(px(52.0))
+                    .px_4()
+                    .py_2p5()
+                    .gap_3()
+                    .items_center()
+                    .justify_between()
+                    .when(is_editing, |row| row.bg(p.accent.opacity(0.08)))
+                    .when(!is_editing && !demo_mode, |row| {
+                        row.hover(move |s| s.bg(hover_bg))
+                    })
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(title_row)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text_muted)
+                                    .truncate()
+                                    .child(SharedString::from(subtitle)),
+                            ),
+                    )
+                    .child(row_actions)
+                    .into_any_element(),
+            );
         }
 
         let count = prefs.translation_custom_endpoints.len();
         let count_text = if count == 0 {
-            "支持添加多个自建代理、中转网关或本机模型入口".to_string()
+            "尚未添加自定义接口，支持自建代理、中转网关或本机模型入口".to_string()
         } else {
             format!("共 {count} 个自定义接口，各自独立保存密钥与提示词")
         };
@@ -1579,6 +1634,8 @@ pub(crate) fn render_translation(
                 .gap_2()
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .text_xs()
                         .text_color(p.text_muted)
                         .child(SharedString::from(count_text)),
@@ -1688,7 +1745,10 @@ pub(crate) fn render_translation(
                 tab.saved_key_status,
                 p,
             )),
-            Input::new(&tab.key_input).cleanable(true).into_any_element(),
+            Input::new(&tab.key_input)
+                .cleanable(true)
+                .mask_toggle()
+                .into_any_element(),
             p,
         ));
 
@@ -1839,6 +1899,7 @@ pub(crate) fn render_translation(
         };
 
         let left_action = h_flex()
+            .flex_wrap()
             .items_center()
             .gap_1p5()
             .when(show_cancel, |row| {
@@ -1847,28 +1908,62 @@ pub(crate) fn render_translation(
                         .ghost()
                         .compact()
                         .disabled(demo_mode || busy)
-                        .label("取消")
+                        .label("取消编辑")
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.cancel_custom_endpoint_edit(window, cx);
                         })),
                 )
             })
             .when(!creating_custom, |row| {
-                row.child(
-                    Button::new("trans-clear-key-btn")
-                        .ghost()
-                        .compact()
-                        .disabled(demo_mode || busy || tab.saved_key_status == Some(false))
-                        .label("清除密钥")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.clear_translation_api_key(cx);
-                        })),
-                )
+                if tab.confirm_clear_key {
+                    row.child(
+                        Button::new("trans-clear-key-cancel")
+                            .outline()
+                            .compact()
+                            .disabled(demo_mode || busy)
+                            .label("取消")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(tab) = this.tabs.translation.as_mut() {
+                                    tab.confirm_clear_key = false;
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("trans-clear-key-confirm")
+                            .danger()
+                            .compact()
+                            .disabled(demo_mode || busy)
+                            .label("确认清除")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(tab) = this.tabs.translation.as_mut() {
+                                    tab.confirm_clear_key = false;
+                                }
+                                this.clear_translation_api_key(cx);
+                            })),
+                    )
+                } else {
+                    row.child(
+                        Button::new("trans-clear-key-btn")
+                            .ghost()
+                            .compact()
+                            .disabled(demo_mode || busy || tab.saved_key_status == Some(false))
+                            .label("清除密钥")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(tab) = this.tabs.translation.as_mut() {
+                                    tab.confirm_clear_key = true;
+                                    tab.confirm_delete_custom_id = None;
+                                }
+                                cx.notify();
+                            })),
+                    )
+                }
             })
             .into_any_element();
 
         let action_row = h_flex()
             .w_full()
+            .flex_wrap()
             .px_4()
             .py_2p5()
             .items_center()
@@ -1916,9 +2011,11 @@ pub(crate) fn render_translation(
     });
 
     // 卡片 4：目标语言与入口
+    let engine_disabled = selected_engine.is_none();
+    let behavior_disabled = demo_mode || engine_disabled;
     let behavior_group = setting_group(
         "目标语言与入口",
-        None,
+        engine_disabled.then_some("请先在上方启用翻译引擎"),
         CARDS_WIDE_MAX_WIDTH,
         vec![
             setting_row(
@@ -1930,7 +2027,7 @@ pub(crate) fn render_translation(
                     target_lbl,
                     target_options,
                     target_cur,
-                    demo_mode,
+                    behavior_disabled,
                     move |val, _, cx| {
                         app_tgt.update(cx, |app, cx| {
                             app.mutate_preferences(cx, |prefs| {
@@ -1939,8 +2036,8 @@ pub(crate) fn render_translation(
                         });
                     },
                 ),
-                demo_mode,
-                false,
+                behavior_disabled,
+                is_hit(win, "pref-translation-target"),
                 p,
             ),
             setting_row(
@@ -1950,12 +2047,12 @@ pub(crate) fn render_translation(
                 pref_switch(
                     "sw-trans-reader",
                     prefs.translation_offer_reader,
-                    demo_mode,
+                    behavior_disabled,
                     app_entity.clone(),
                     |p, v| p.translation_offer_reader = v,
                 ),
-                demo_mode,
-                false,
+                behavior_disabled,
+                is_hit(win, "pref-translation-reader"),
                 p,
             ),
             setting_row(
@@ -1965,12 +2062,12 @@ pub(crate) fn render_translation(
                 pref_switch(
                     "sw-trans-composer",
                     prefs.translation_offer_composer,
-                    demo_mode,
+                    behavior_disabled,
                     app_entity,
                     |p, v| p.translation_offer_composer = v,
                 ),
-                demo_mode,
-                false,
+                behavior_disabled,
+                is_hit(win, "pref-translation-composer"),
                 p,
             ),
         ],
@@ -1980,12 +2077,12 @@ pub(crate) fn render_translation(
     v_flex()
         .w_full()
         .gap_5()
-        .child(service_group)
-        .when_some(custom_group, |el, g| el.child(g))
-        .when_some(config_group, |el, g| el.child(g))
         .when_some(feedback_banner(tab.feedback.as_ref(), p), |el, b| {
             el.child(b)
         })
+        .child(service_group)
+        .when_some(custom_group, |el, g| el.child(g))
+        .when_some(config_group, |el, g| el.child(g))
         .child(behavior_group)
         .into_any_element()
 }
