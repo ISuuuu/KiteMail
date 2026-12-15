@@ -1,8 +1,10 @@
 //! 偏好设置 — 隐私与锁屏密码页（按需初始化应用锁屏表单状态）。
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{h_flex, v_flex, Disableable};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, px, AnyElement, AppContext, Context, Entity, FontWeight, IntoElement, ParentElement,
     SharedString, Styled, Window,
@@ -12,16 +14,16 @@ use kitemail_mail_core::{app_lock, config, secrets};
 use crate::app::HylkiApp;
 use crate::theme::HylkiPalette;
 use crate::ui::preferences::widgets::{
-    bool_switch, combo_button, is_hit, lookup_label, prefs_switch_row, setting_group, setting_row,
-    CARD_MAX_WIDTH,
+    bool_switch, combo_button, feedback_banner_dismissible, is_hit, labeled_field, lookup_label,
+    prefs_switch_row, segmented_control, setting_group, setting_row, CARD_MAX_WIDTH,
 };
 use crate::ui::preferences::SettingsWindow;
 
-/// 已读回执策略（对齐 Linux `ReceiptPolicy`）。
-const READ_RECEIPT_OPTIONS: &[(&str, &str)] = &[
-    ("每次询问", "ask"),
-    ("总是发送", "always"),
-    ("从不发送", "never"),
+/// 已读回执策略（每次询问 / 总是发送 / 从不发送）。
+const READ_RECEIPT_OPTIONS: &[(&str, Option<IconName>, &str)] = &[
+    ("每次询问", None, "ask"),
+    ("总是发送", None, "always"),
+    ("从不发送", None, "never"),
 ];
 
 /// 前台无操作自动锁屏超时（分钟，`0` 表示从不）。
@@ -82,17 +84,50 @@ impl PrivacyTabState {
                 .masked(true)
                 .placeholder("再次输入新密码以确认")
         });
-        cx.subscribe(&current_input, |this, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::PressEnter { .. })
-                && this
-                    .tabs
-                    .privacy
-                    .as_ref()
-                    .is_some_and(|p| p.form_mode == AppLockFormMode::Disable)
-            {
-                this.submit_app_lock_form(cx);
-            }
-        })
+        cx.subscribe_in(
+            &current_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if !matches!(event, InputEvent::PressEnter { .. }) {
+                    return;
+                }
+                let Some(mode) = this.tabs.privacy.as_ref().map(|p| p.form_mode) else {
+                    return;
+                };
+                match mode {
+                    AppLockFormMode::Disable => this.submit_app_lock_form(cx),
+                    AppLockFormMode::Change => {
+                        if let Some(new_in) =
+                            this.tabs.privacy.as_ref().map(|p| p.new_input.clone())
+                        {
+                            new_in.update(cx, |s, cx| s.focus(window, cx));
+                        }
+                    }
+                    AppLockFormMode::Setup | AppLockFormMode::Closed => {}
+                }
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &new_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if !matches!(event, InputEvent::PressEnter { .. }) {
+                    return;
+                }
+                let should_advance = this.tabs.privacy.as_ref().is_some_and(|p| {
+                    matches!(
+                        p.form_mode,
+                        AppLockFormMode::Setup | AppLockFormMode::Change
+                    )
+                });
+                if should_advance {
+                    if let Some(cfm) = this.tabs.privacy.as_ref().map(|p| p.confirm_input.clone()) {
+                        cfm.update(cx, |s, cx| s.focus(window, cx));
+                    }
+                }
+            },
+        )
         .detach();
         cx.subscribe(&confirm_input, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::PressEnter { .. })
@@ -379,29 +414,36 @@ pub(crate) fn render_privacy(
 
     let status_controls: AnyElement = if has_passcode {
         h_flex()
-            .gap_1p5()
+            .items_center()
+            .gap_3()
             .child(
-                Button::new("btn-app-lock-now")
-                    .outline()
-                    .compact()
-                    .disabled(tab.busy)
-                    .label("立即锁定")
-                    .on_click(move |_, _, cx| {
-                        app_lock_now.update(cx, |app, cx| {
-                            app.lock_app(cx);
-                        });
-                    }),
+                h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        Button::new("btn-app-lock-now")
+                            .primary()
+                            .compact()
+                            .disabled(tab.busy)
+                            .label("立即锁定")
+                            .on_click(move |_, _, cx| {
+                                app_lock_now.update(cx, |app, cx| {
+                                    app.lock_app(cx);
+                                });
+                            }),
+                    )
+                    .child(
+                        Button::new("btn-app-lock-change")
+                            .outline()
+                            .compact()
+                            .disabled(tab.busy)
+                            .label("修改密码")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_app_lock_form(AppLockFormMode::Change, window, cx);
+                            })),
+                    ),
             )
-            .child(
-                Button::new("btn-app-lock-change")
-                    .outline()
-                    .compact()
-                    .disabled(tab.busy)
-                    .label("修改密码")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_app_lock_form(AppLockFormMode::Change, window, cx);
-                    })),
-            )
+            .child(div().w(px(1.0)).h(px(16.0)).bg(p.border))
             .child(
                 Button::new("btn-app-lock-disable")
                     .danger()
@@ -429,9 +471,9 @@ pub(crate) fn render_privacy(
         "pref-app-lock-status",
         "锁屏密码",
         Some(if has_passcode {
-            "已启用 · 可在空闲、切后台、系统锁屏或手动锁定后保护应用；锁定状态下重启仍需输入密码解锁"
+            "已启用本地锁屏密码，可随时立即锁定或更改密码"
         } else {
-            "未设置 · 开启后可在空闲、切后台、系统锁屏或手动锁定后保护应用；锁定状态下重启仍需输入密码解锁"
+            "尚未设置锁屏密码，点击右侧按钮启用锁定保护"
         }),
         status_controls,
         false,
@@ -483,7 +525,7 @@ pub(crate) fn render_privacy(
         let (form_title, form_hint, submit_label, danger_submit) = match mode {
             AppLockFormMode::Setup => (
                 "设置锁屏密码",
-                "密码至少需要 4 个字符；保存后将默认开启空闲 15 分钟 / 后台 5 分钟自动锁定。",
+                "密码至少需要 4 个字符，保存后将默认开启空闲 15 分钟 / 后台 5 分钟自动锁定。请妥善保管锁屏密码。",
                 if tab.busy {
                     "保存中..."
                 } else {
@@ -533,64 +575,51 @@ pub(crate) fn render_privacy(
                     .child(div().text_xs().text_color(p.text_muted).child(form_hint)),
             );
 
+        let mut fields = v_flex().w_full().max_w(px(360.0)).gap_2p5();
         if matches!(mode, AppLockFormMode::Change | AppLockFormMode::Disable) {
-            form = form.child(
-                v_flex()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.text_muted)
-                            .child("当前密码"),
-                    )
-                    .child(Input::new(&tab.current_input).mask_toggle()),
-            );
+            fields = fields.child(labeled_field(
+                "当前密码",
+                None,
+                Input::new(&tab.current_input)
+                    .mask_toggle()
+                    .into_any_element(),
+                p,
+            ));
         }
         if matches!(mode, AppLockFormMode::Setup | AppLockFormMode::Change) {
-            form = form
-                .child(
-                    v_flex()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.text_muted)
-                                .child("新密码"),
-                        )
-                        .child(Input::new(&tab.new_input).mask_toggle()),
-                )
-                .child(
-                    v_flex()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.text_muted)
-                                .child("确认新密码"),
-                        )
-                        .child(Input::new(&tab.confirm_input).mask_toggle()),
-                );
+            fields = fields
+                .child(labeled_field(
+                    "新密码",
+                    None,
+                    Input::new(&tab.new_input).mask_toggle().into_any_element(),
+                    p,
+                ))
+                .child(labeled_field(
+                    "确认新密码",
+                    None,
+                    Input::new(&tab.confirm_input)
+                        .mask_toggle()
+                        .into_any_element(),
+                    p,
+                ));
         }
+        form = form.child(fields);
 
-        if let Some((ok, ref msg)) = tab.feedback {
-            form = form.child(
-                div()
-                    .px_3()
-                    .py_2()
-                    .rounded(px(8.0))
-                    .bg(if ok {
-                        p.accent.opacity(0.12)
-                    } else {
-                        p.danger.opacity(0.12)
-                    })
-                    .text_xs()
-                    .text_color(if ok { p.accent } else { p.danger })
-                    .child(msg.clone()),
-            );
-        }
+        let win_fb_form = cx.entity();
+        let form_feedback = feedback_banner_dismissible(
+            "privacy-form-feedback-dismiss",
+            tab.feedback.as_ref(),
+            p,
+            move |_, cx| {
+                win_fb_form.update(cx, |this, cx| {
+                    if let Some(tab) = this.tabs.privacy.as_mut() {
+                        tab.feedback = None;
+                        cx.notify();
+                    }
+                });
+            },
+        );
+        form = form.when_some(form_feedback, |el, fb| el.child(fb));
 
         let submit_btn = if danger_submit {
             Button::new("btn-app-lock-submit").danger()
@@ -695,28 +724,34 @@ pub(crate) fn render_privacy(
     let mut stack = v_flex().w_full().max_w(px(CARD_MAX_WIDTH)).gap_5();
 
     if tab.form_mode == AppLockFormMode::Closed {
-        if let Some((ok, ref msg)) = tab.feedback {
-            stack = stack.child(
-                div()
-                    .px_3()
-                    .py_2()
-                    .rounded(px(8.0))
-                    .bg(if ok {
-                        p.accent.opacity(0.12)
-                    } else {
-                        p.danger.opacity(0.12)
-                    })
-                    .text_xs()
-                    .text_color(if ok { p.accent } else { p.danger })
-                    .child(msg.clone()),
-            );
-        }
+        let win_fb = cx.entity();
+        let closed_feedback = feedback_banner_dismissible(
+            "privacy-feedback-dismiss",
+            tab.feedback.as_ref(),
+            p,
+            move |_, cx| {
+                win_fb.update(cx, |this, cx| {
+                    if let Some(tab) = this.tabs.privacy.as_mut() {
+                        tab.feedback = None;
+                        cx.notify();
+                    }
+                });
+            },
+        );
+        stack = stack.when_some(closed_feedback, |el, fb| el.child(fb));
     }
+
+    let remote_banner_disabled = !prefs.block_remote_images;
+    let current_receipt = match prefs.read_receipt_policy.as_str() {
+        "always" => "always",
+        "never" => "never",
+        _ => "ask",
+    };
 
     stack
         .child(setting_group(
             "应用锁屏密码",
-            Some("开启后可在空闲、切后台、系统锁屏或手动锁定后保护应用；处于锁定状态重启时仍需输入密码解锁"),
+            Some("在空闲、切后台、系统锁屏或手动锁定后保护邮箱内容；处于锁定状态重启时仍需输入密码解锁"),
             CARD_MAX_WIDTH,
             lock_rows,
             p,
@@ -747,18 +782,22 @@ pub(crate) fn render_privacy(
                 setting_row(
                     "pref-show-remote-banner",
                     "显示已屏蔽远程图像提示横幅",
-                    Some("关闭后静默屏蔽外链图片，不再显示提示横幅"),
+                    Some(if remote_banner_disabled {
+                        "已开启自动加载远程图像，提示横幅无需显示"
+                    } else {
+                        "关闭后静默屏蔽外链图片，不再显示提示横幅"
+                    }),
                     bool_switch(
                         "sw-remote-banner",
                         prefs.show_remote_banner,
-                        false,
+                        remote_banner_disabled,
                         move |val, _, cx| {
                             a2.update(cx, |app, cx| {
                                 app.mutate_preferences(cx, |p| p.show_remote_banner = val);
                             });
                         },
                     ),
-                    false,
+                    remote_banner_disabled,
                     is_hit(win, "pref-show-remote-banner"),
                     p,
                 ),
@@ -832,20 +871,12 @@ pub(crate) fn render_privacy(
                 "pref-read-receipt",
                 "发送已读回执",
                 Some("当发件人请求阅读回执（Disposition-Notification-To）时的处理策略"),
-                combo_button(
-                    "cb-read-receipt",
-                    lookup_label(
-                        READ_RECEIPT_OPTIONS,
-                        &prefs.read_receipt_policy.as_str(),
-                        "每次询问",
-                    ),
+                segmented_control(
+                    "seg-read-receipt",
                     READ_RECEIPT_OPTIONS,
-                    match prefs.read_receipt_policy.as_str() {
-                        "always" => "always",
-                        "never" => "never",
-                        _ => "ask",
-                    },
+                    current_receipt,
                     false,
+                    p,
                     move |val: &str, _, cx| {
                         a_receipt.update(cx, |app, cx| {
                             app.mutate_preferences(cx, |p| p.read_receipt_policy = val.to_string());
