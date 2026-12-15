@@ -358,6 +358,11 @@ impl HylkiApp {
     ) {
         use crate::webview_host::WebViewAction;
 
+        if let WebViewAction::CopySelection(ref text) = action {
+            let text = text.clone();
+            self.copy_text_to_clipboard(text, cx);
+            return;
+        }
         let Some(detail) = self.selected_message.clone() else {
             return;
         };
@@ -575,6 +580,7 @@ impl HylkiApp {
                     self.dismiss_reader_translation(msg_id, cx);
                 }
             }
+            WebViewAction::CopySelection(_) => {}
             WebViewAction::ScrollAnchor { .. } => {}
         }
     }

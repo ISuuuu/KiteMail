@@ -1495,13 +1495,16 @@ mod tests {
         );
         assert!(thread_js.contains("MAX_FRAME_HEIGHT = 65536"));
         assert!(thread_js.contains("overflow-y"));
-        for js in [thread_js, scroll_js] {
+        for js in [&thread_js, &scroll_js] {
             assert!(js.contains("Document.prototype"));
             assert!(js.contains("Node.prototype"));
             assert!(js.contains("Element.prototype"));
             assert!(js.contains("docQuerySelector.call(doc"));
             assert!(js.contains("docCreateElement.call(doc"));
             assert!(js.contains("elClosest.call("));
+            assert!(js.contains("bindFrameContextMenu(frame, doc)"));
+            assert!(js.contains("contextmenu"));
+            assert!(js.contains("copy-selection:"));
         }
     }
 

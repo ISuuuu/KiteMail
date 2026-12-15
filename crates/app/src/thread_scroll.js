@@ -10,6 +10,7 @@
         docGetUrl,
         docGetReadyState,
         addListener,
+        bindFrameContextMenu,
         frameGetDoc,
         onLinkClick,
         foldReplyQuote,
@@ -28,6 +29,7 @@
             boundDocs.add(doc);
             addListener.call(doc, "click", onLinkClick, true);
             addListener.call(doc, "auxclick", onLinkClick, true);
+            bindFrameContextMenu(frame, doc);
         }
 
         const readyState = docGetReadyState.call(doc);

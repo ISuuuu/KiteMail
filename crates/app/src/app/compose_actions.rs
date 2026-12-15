@@ -3655,9 +3655,21 @@ impl HylkiApp {
                         while rx.next().await.is_some() {
                             if weak_app
                                 .update(cx, |app, cx| {
-                                    if let Some((_, ref h)) = app.compose_preview_webview {
-                                        for link in h.take_links() {
-                                            app.open_mail_link(&link, cx);
+                                    let (links, actions) =
+                                        if let Some((_, ref h)) = app.compose_preview_webview {
+                                            (h.take_links(), h.take_actions())
+                                        } else {
+                                            (Vec::new(), Vec::new())
+                                        };
+                                    for link in links {
+                                        app.open_mail_link(&link, cx);
+                                    }
+                                    for action in actions {
+                                        if let crate::webview_host::WebViewAction::CopySelection(
+                                            text,
+                                        ) = action
+                                        {
+                                            app.copy_text_to_clipboard(text, cx);
                                         }
                                     }
                                     cx.notify();

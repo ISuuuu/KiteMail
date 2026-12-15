@@ -89,20 +89,35 @@ impl MessageWindow {
             while rx.next().await.is_some() {
                 if this
                     .update(cx, |this, cx| {
-                        let Some(host) = this.webview.host.as_ref() else {
-                            return;
+                        let (links, actions) = {
+                            let Some(host) = this.webview.host.as_ref() else {
+                                return;
+                            };
+                            let status = Some(host.load_status());
+                            if status != previous {
+                                previous = status;
+                                cx.notify();
+                            }
+                            (host.take_links(), host.take_actions())
                         };
-                        let status = Some(host.load_status());
-                        if status != previous {
-                            previous = status;
-                            cx.notify();
-                        }
-                        let links = host.take_links();
                         if !this.prefer_plain && !this.find_open {
                             for link in links {
                                 let _ = this
                                     .app_entity
                                     .update(cx, |app, cx| app.open_mail_link(&link, cx));
+                            }
+                        }
+                        for action in actions {
+                            if let crate::webview_host::WebViewAction::CopySelection(text) = action
+                            {
+                                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
+                                this.push_toast(
+                                    "clipboard-copy",
+                                    ToastKind::Success,
+                                    "已复制邮件正文到剪贴板",
+                                    None,
+                                    cx,
+                                );
                             }
                         }
                     })

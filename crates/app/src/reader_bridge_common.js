@@ -26,10 +26,8 @@ var __kmBridge = (() => {
     const docCreateElement = docProto.createElement;
     const docCreateTextNode = docProto.createTextNode;
     const docGetSelection = docProto.getSelection;
-    const docExecCommand = docProto.execCommand;
     const docGetBody = getGetter(docProto, "body");
     const docGetElement = getGetter(docProto, "documentElement");
-    const docGetDefaultView = getGetter(docProto, "defaultView");
     const docGetUrl = getGetter(docProto, "URL");
     const docGetReadyState = getGetter(docProto, "readyState");
 
@@ -68,7 +66,6 @@ var __kmBridge = (() => {
     const addListener = EventTarget.prototype.addEventListener;
     const frameGetDoc = getGetter(HTMLIFrameElement.prototype, "contentDocument");
     const winGetComputedStyle = window.getComputedStyle;
-    const winFocus = Window.prototype.focus;
 
     function getElStyle(el) {
         if (!el || !htmlElGetStyle) return null;
@@ -282,13 +279,145 @@ var __kmBridge = (() => {
         });
     }
 
+    // ── 正文右键/快捷键复制（sandbox iframe 内 Chromium 默认复制不可靠，统一由外层受信文档接管）──
+    let ctxMenu = null;
+    let ctxStyleInstalled = false;
+
+    function closeContextMenu() {
+        if (ctxMenu) {
+            ctxMenu.remove();
+            ctxMenu = null;
+        }
+    }
+
+    function ensureContextMenuStyle() {
+        if (ctxStyleInstalled) return;
+        ctxStyleInstalled = true;
+        const style = docCreateElement.call(document, "style");
+        style.textContent =
+            ".km-ctx-menu{position:fixed;z-index:99999;min-width:88px;padding:4px;border-radius:8px;" +
+            "display:flex;flex-direction:column;gap:2px;background:Canvas;color:CanvasText;" +
+            "border:1px solid rgba(128,128,128,.4);box-shadow:0 6px 20px rgba(0,0,0,.22);" +
+            "font:13px/1.35 system-ui,sans-serif;}" +
+            ".km-ctx-menu button{appearance:none;border:0;background:transparent;color:inherit;" +
+            "text-align:left;padding:6px 12px;border-radius:6px;font:inherit;cursor:pointer;}" +
+            ".km-ctx-menu button:hover{background:rgba(128,128,128,.18);}";
+        (document.documentElement || document.body).appendChild(style);
+    }
+
+    function showSelectionContextMenu(frame, doc, event) {
+        let text = "";
+        try {
+            const sel = docGetSelection.call(doc);
+            if (sel && !sel.isCollapsed) {
+                text = String(sel);
+            }
+        } catch (_) {}
+        if (!text) return false;
+        event.preventDefault();
+        event.stopPropagation();
+        closeContextMenu();
+        ensureContextMenuStyle();
+
+        let baseX = event.clientX;
+        let baseY = event.clientY;
+        if (frame) {
+            try {
+                const rect = elGetRect.call(frame);
+                baseX += rect.left;
+                baseY += rect.top;
+            } catch (_) {}
+        }
+
+        const menu = docCreateElement.call(document, "div");
+        menu.className = "km-ctx-menu";
+        const btn = docCreateElement.call(document, "button");
+        btn.type = "button";
+        btn.textContent = "复制";
+        addListener.call(btn, "click", (clickEvent) => {
+            if (!clickEvent.isTrusted) return;
+            clickEvent.preventDefault();
+            clickEvent.stopPropagation();
+            closeContextMenu();
+            // WebView2 自身剪贴板写入在本应用中不可靠，交给宿主持久化写系统剪贴板。
+            sendAction("copy-selection:" + text);
+        });
+        menu.appendChild(btn);
+        document.body.appendChild(menu);
+
+        const menuRect = menu.getBoundingClientRect();
+        let left = Math.min(baseX, window.innerWidth - menuRect.width - 8);
+        left = Math.max(8, left);
+        let top = baseY + 4;
+        if (top + menuRect.height > window.innerHeight - 8) {
+            top = Math.max(8, baseY - menuRect.height - 4);
+        }
+        menu.style.left = Math.round(left) + "px";
+        menu.style.top = Math.round(top) + "px";
+        ctxMenu = menu;
+        return true;
+    }
+
+    function isCopyShortcut(event) {
+        return event.isTrusted
+            && (event.ctrlKey || event.metaKey)
+            && !event.altKey
+            && !event.shiftKey
+            && (event.key === "c" || event.key === "C");
+    }
+
+    // 选中文本经 postMessage 交给宿主写系统剪贴板（WebView2 内 JS 复制不可靠）。
+    function sendSelectionCopy(doc, event) {
+        let selected = "";
+        try {
+            const sel = docGetSelection.call(doc);
+            if (sel && !sel.isCollapsed) selected = String(sel);
+        } catch (_) {
+            return false;
+        }
+        if (!selected) return false;
+        event.preventDefault();
+        event.stopPropagation();
+        closeContextMenu();
+        sendAction("copy-selection:" + selected);
+        return true;
+    }
+
+    // 为正文 iframe 文档绑定右键复制菜单与 Ctrl+C（均走宿主剪贴板通道）。
+    function bindFrameContextMenu(frame, doc) {
+        addListener.call(doc, "contextmenu", (event) => {
+            showSelectionContextMenu(frame, doc, event);
+        }, true);
+        addListener.call(doc, "mousedown", (event) => {
+            if (event.button !== 2) closeContextMenu();
+        }, true);
+        addListener.call(doc, "keydown", (event) => {
+            if (isCopyShortcut(event)) sendSelectionCopy(doc, event);
+        }, true);
+    }
+
+    // 外层受信文档自身（如“查看原文”等纯文本）也接管有选区时的右键复制与 Ctrl+C。
+    addListener.call(document, "contextmenu", (event) => {
+        showSelectionContextMenu(null, document, event);
+    }, true);
+    addListener.call(document, "mousedown", (event) => {
+        if (ctxMenu && !ctxMenu.contains(event.target)) closeContextMenu();
+    }, true);
+    addListener.call(document, "keydown", (event) => {
+        if (event.key === "Escape") {
+            closeContextMenu();
+            return;
+        }
+        if (isCopyShortcut(event)) sendSelectionCopy(document, event);
+    }, true);
+    addListener.call(window, "scroll", closeContextMenu, true);
+
     return {
         sendAction,
+        bindFrameContextMenu,
         docGetSelection,
-        docExecCommand,
         docGetBody,
         docGetElement,
-        docGetDefaultView,
         docGetUrl,
         docGetReadyState,
         elGetRect,
@@ -298,7 +427,6 @@ var __kmBridge = (() => {
         addListener,
         frameGetDoc,
         winGetComputedStyle,
-        winFocus,
         getElStyle,
         findLinkAnchor,
         readAnchorHref,

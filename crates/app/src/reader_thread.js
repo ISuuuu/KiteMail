@@ -16,10 +16,8 @@
     const {
         sendAction,
         docGetSelection,
-        docExecCommand,
         docGetBody,
         docGetElement,
-        docGetDefaultView,
         docGetUrl,
         docGetReadyState,
         elGetRect,
@@ -27,9 +25,9 @@
         cssGetPropertyValue,
         cssSetProperty,
         addListener,
+        bindFrameContextMenu,
         frameGetDoc,
         winGetComputedStyle,
-        winFocus,
         getElStyle,
         findLinkAnchor,
         readAnchorHref,
@@ -137,6 +135,7 @@
             addListener.call(doc, "auxclick", onLinkClick, true);
             addListener.call(doc, "mousemove", onFrameHover, { passive: true });
             addListener.call(doc, "mouseleave", hideLinkPreview, { passive: true });
+            bindFrameContextMenu(frame, doc);
         }
 
         const readyState = docGetReadyState.call(doc);
@@ -390,14 +389,9 @@
                 if (!doc) continue;
                 const sel = docGetSelection.call(doc);
                 if (sel && !sel.isCollapsed && String(sel).length > 0) {
-                    try {
-                        const docView = docGetDefaultView ? docGetDefaultView.call(doc) : null;
-                        if (docView && winFocus) winFocus.call(docView);
-                        if (docExecCommand.call(doc, "copy")) {
-                            event.preventDefault();
-                            event.stopPropagation();
-                        }
-                    } catch (_) {}
+                    event.preventDefault();
+                    event.stopPropagation();
+                    sendAction("copy-selection:" + String(sel));
                     break;
                 }
             }

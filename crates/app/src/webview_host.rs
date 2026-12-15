@@ -379,7 +379,10 @@ pub(crate) enum DocumentMode {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum WebViewAction {
-    CardFold { msg_id: u32, collapsed: bool },
+    CardFold {
+        msg_id: u32,
+        collapsed: bool,
+    },
     CardReply(u32),
     CardReplyAll(u32),
     CardForward(u32),
@@ -396,12 +399,23 @@ pub(crate) enum WebViewAction {
     CardPgpRetry(u32),
     CardSaveAttachment(u32),
     CardSaveAllAttachments(u32),
-    CardIcsReply { msg_id: u32, status: &'static str },
-    CardMdn { msg_id: u32, send: bool },
+    CardIcsReply {
+        msg_id: u32,
+        status: &'static str,
+    },
+    CardMdn {
+        msg_id: u32,
+        send: bool,
+    },
     CardTranslate(u32),
     CardTranslateToggle(u32),
     CardTranslateDismiss(u32),
-    ScrollAnchor { msg_id: u32, offset_px: i32 },
+    /// 正文选区复制：由 JS 传回选中文本，交宿主用 GPUI 剪贴板写入系统剪贴板。
+    CopySelection(String),
+    ScrollAnchor {
+        msg_id: u32,
+        offset_px: i32,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -1909,6 +1923,23 @@ pub(crate) fn parse_thread_action(message: &str) -> Option<WebViewAction> {
     }
 }
 
+/// 记录正文选区复制（单封与线程模式均可用）。来源必须是当前版本文档。
+fn record_copy_selection(state: &Rc<RefCell<State>>, source: &str, text: String) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    let mut inner = state.borrow_mut();
+    if inner.closed || !inner.loaded || !allow_main_navigation(source, inner.version) {
+        return false;
+    }
+    let version = inner.version;
+    inner
+        .actions
+        .push((version, WebViewAction::CopySelection(text)));
+    inner.notify_ui();
+    true
+}
+
 fn record_thread_action(state: &Rc<RefCell<State>>, source: &str, message: &str) -> bool {
     let Some(action) = parse_thread_action(message) else {
         return false;
@@ -2042,7 +2073,9 @@ unsafe fn configure(
                 let mut source = windows::core::PWSTR::null();
                 unsafe { args.Source(&mut source)? };
                 let source = webview2_com::take_pwstr(source);
-                if let Some(url) = open_link_message(&message) {
+                if let Some(text) = message.strip_prefix("copy-selection:") {
+                    record_copy_selection(&state, &source, text.to_string());
+                } else if let Some(url) = open_link_message(&message) {
                     record_script_link(&state, &source, url);
                 } else {
                     record_thread_action(&state, &source, &message);
@@ -2749,6 +2782,59 @@ mod tests {
 
         state.borrow_mut().mode = DocumentMode::ThreadContainer;
         assert_eq!(host.take_actions(), vec![WebViewAction::CardReply(9)]);
+    }
+
+    #[test]
+    fn copy_selection_action_accepts_current_document_in_both_modes() {
+        let (tx, mut rx) = futures_mpsc::channel::<()>(8);
+        let state = Rc::new(RefCell::new(State {
+            version: 3,
+            loaded: true,
+            mode: DocumentMode::SingleBody,
+            notifier: Some(tx),
+            ..State::default()
+        }));
+        let host = WebViewHost(state.clone());
+
+        assert!(record_copy_selection(
+            &state,
+            &document_url(3),
+            "中文\n第二行".to_string()
+        ));
+        assert_eq!(rx.try_recv().ok(), Some(()));
+        assert!(record_copy_selection(
+            &state,
+            &document_url(3),
+            "y".to_string()
+        ));
+        assert_eq!(
+            host.take_actions(),
+            vec![
+                WebViewAction::CopySelection("中文\n第二行".to_string()),
+                WebViewAction::CopySelection("y".to_string()),
+            ]
+        );
+        assert!(!record_copy_selection(
+            &state,
+            &document_url(2),
+            "stale".to_string()
+        ));
+        assert!(!record_copy_selection(
+            &state,
+            &document_url(3),
+            String::new()
+        ));
+
+        state.borrow_mut().mode = DocumentMode::ThreadContainer;
+        assert!(record_copy_selection(
+            &state,
+            &document_url(3),
+            "thread".to_string()
+        ));
+        assert_eq!(
+            host.take_actions(),
+            vec![WebViewAction::CopySelection("thread".to_string())]
+        );
     }
 
     #[test]
