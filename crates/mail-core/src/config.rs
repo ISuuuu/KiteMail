@@ -418,6 +418,9 @@ pub struct CustomTranslationEndpoint {
 pub struct AppPreferences {
     /// Active theme identifier (e.g. `"default"`, `"rose"`).
     pub theme_id: String,
+    /// Active application icon variant (`"default"` / `"midnight"` / `"emerald"` / `"amber"`).
+    #[serde(default = "default_app_icon")]
+    pub app_icon: String,
     /// `None` follows the OS setting; `Some(true/false)` forces dark/light.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dark_mode: Option<bool>,
@@ -1108,6 +1111,23 @@ fn default_mcp_socket_path() -> String {
     r"\\.\pipe\kitemail-mcp".to_string()
 }
 
+/// 支持的应用图标变体标识符。
+pub const VALID_APP_ICONS: &[&str] = &["default", "midnight", "emerald", "amber"];
+
+fn default_app_icon() -> String {
+    "default".to_string()
+}
+
+/// 规范化应用图标变体 ID（去空白并转小写，未知值回落 `"default"`）。
+pub fn normalize_app_icon(id: &str) -> &'static str {
+    match id.trim().to_ascii_lowercase().as_str() {
+        "midnight" => "midnight",
+        "emerald" => "emerald",
+        "amber" => "amber",
+        _ => "default",
+    }
+}
+
 fn default_proxy_mode() -> String {
     "system".to_string()
 }
@@ -1168,6 +1188,7 @@ pub fn normalize_sender_email(sender: &str) -> String {
 impl AppPreferences {
     /// Clamp numeric preferences to safe ranges and clear non-finite or negative layout floats.
     pub fn sanitize(&mut self) {
+        self.app_icon = normalize_app_icon(&self.app_icon).to_string();
         self.page_size = self.page_size.clamp(10, 1000);
         self.reader_zoom_percent = clamp_reader_zoom(self.reader_zoom_percent);
         self.ui_text_scale_percent = clamp_ui_text_scale(self.ui_text_scale_percent);
@@ -1345,6 +1366,7 @@ impl Default for AppPreferences {
     fn default() -> Self {
         Self {
             theme_id: "system".to_string(),
+            app_icon: default_app_icon(),
             dark_mode: None,
             compact_list: false,
             page_size: 100,
@@ -3899,6 +3921,7 @@ app_icon = "default"
             toml::from_str(legacy_prefs_toml).expect("legacy app_icon toml should parse");
         assert_eq!(parsed.theme_id, "rose");
         assert_eq!(parsed.ui_text_scale_percent, 110);
+        assert_eq!(parsed.app_icon, "default");
         assert!(parsed.block_remote_images);
 
         let legacy_bundle_toml = r#"
@@ -3914,6 +3937,23 @@ app_icon = "default"
         assert_eq!(bundle.version, SETTINGS_BACKUP_VERSION);
         assert_eq!(bundle.preferences.theme_id, "rose");
         assert_eq!(bundle.preferences.ui_text_scale_percent, 110);
+        assert_eq!(bundle.preferences.app_icon, "default");
+
+        // 已知变体保留，未知或非规范写法经 sanitize() 规范化/回落 "default"。
+        for variant in VALID_APP_ICONS {
+            let mut prefs = AppPreferences {
+                app_icon: format!("  {}  ", variant.to_ascii_uppercase()),
+                ..AppPreferences::default()
+            };
+            prefs.sanitize();
+            assert_eq!(prefs.app_icon, *variant);
+        }
+        let mut unknown = AppPreferences {
+            app_icon: "nonexistent-icon".to_string(),
+            ..AppPreferences::default()
+        };
+        unknown.sanitize();
+        assert_eq!(unknown.app_icon, "default");
     }
 
     #[test]

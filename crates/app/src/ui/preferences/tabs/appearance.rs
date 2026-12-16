@@ -10,7 +10,8 @@ use gpui_kit::{
     ParentElement, SharedString, StatefulInteractiveElement, Styled,
 };
 use kitemail_mail_core::config::{
-    clamp_ui_text_scale, ReaderToolbarLayout, ToolbarItem, ToolbarSide, UI_TEXT_SCALE_STEPS,
+    clamp_ui_text_scale, normalize_app_icon, ReaderToolbarLayout, ToolbarItem, ToolbarSide,
+    UI_TEXT_SCALE_STEPS,
 };
 
 use crate::app::HylkiApp;
@@ -305,16 +306,30 @@ fn toolbar_preview_strip(
         .into_any_element()
 }
 
-/// WP-05：应用图标静态预览图形。优先渲染与窗口、任务栏、托盘同源的
-/// `APP_ICON_PNG` 位图；该资源仅在 Windows 构建打包，缺失时（其余平台）
-/// 回退为内置 Mail 图标样式卡片，如实呈现默认图标外观。
-fn app_icon_preview_graphic(p: &HylkiPalette) -> AnyElement {
-    if crate::APP_ICON_PNG.is_empty() {
+/// 可选应用图标变体元数据：`(id, 标题, 说明)`。
+const APP_ICON_VARIANTS: &[(&str, &str, &str)] = &[
+    ("default", "经典默认", "默认蓝白信封图标"),
+    ("midnight", "深海夜色", "深邃暗蓝风格"),
+    ("emerald", "翡翠青", "清新青绿风格"),
+    ("amber", "暖琥珀", "温润暖橙风格"),
+];
+
+/// 按变体 ID 渲染与窗口、任务栏、托盘同源的 40×40 应用图标图形并缓存 `Image`。
+fn app_icon_preview_graphic(variant_id: &str, p: &HylkiPalette) -> AnyElement {
+    let normalized = normalize_app_icon(variant_id);
+    let png = crate::app_icon_png(normalized);
+    if png.is_empty() {
+        let bg = match normalized {
+            "midnight" => gpui_kit::Hsla::from(gpui_kit::rgb(0x1b3668)),
+            "emerald" => gpui_kit::Hsla::from(gpui_kit::rgb(0x1b9a72)),
+            "amber" => gpui_kit::Hsla::from(gpui_kit::rgb(0xd97b1e)),
+            _ => p.accent,
+        };
         div()
             .flex()
             .size(px(40.0))
             .rounded(px(8.0))
-            .bg(p.accent)
+            .bg(bg)
             .items_center()
             .justify_center()
             .child(
@@ -324,21 +339,140 @@ fn app_icon_preview_graphic(p: &HylkiPalette) -> AnyElement {
             )
             .into_any_element()
     } else {
-        static APP_ICON_IMAGE: std::sync::OnceLock<std::sync::Arc<gpui_kit::Image>> =
-            std::sync::OnceLock::new();
-        let image = APP_ICON_IMAGE
-            .get_or_init(|| {
-                std::sync::Arc::new(gpui_kit::Image::from_bytes(
-                    gpui_kit::ImageFormat::Png,
-                    crate::APP_ICON_PNG.to_vec(),
-                ))
-            })
-            .clone();
+        static APP_ICON_IMAGES: std::sync::OnceLock<
+            std::sync::Mutex<
+                std::collections::HashMap<&'static str, std::sync::Arc<gpui_kit::Image>>,
+            >,
+        > = std::sync::OnceLock::new();
+        let cache =
+            APP_ICON_IMAGES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        let image = {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .entry(normalized)
+                .or_insert_with(|| {
+                    std::sync::Arc::new(gpui_kit::Image::from_bytes(
+                        gpui_kit::ImageFormat::Png,
+                        png.to_vec(),
+                    ))
+                })
+                .clone()
+        };
         img(gpui_kit::ImageSource::Image(image))
             .size(px(40.0))
             .rounded(px(8.0))
             .into_any_element()
     }
+}
+
+/// 应用图标变体卡片网格：点击立即生效并同步刷新窗口、任务栏与托盘图标。
+fn app_icon_selector(
+    active_icon: &str,
+    highlighted: bool,
+    app_entity: Entity<HylkiApp>,
+    p: &HylkiPalette,
+) -> AnyElement {
+    let normalized_active = normalize_app_icon(active_icon);
+    let mut rows = v_flex()
+        .id("pref-app-icon")
+        .w_full()
+        .p_3()
+        .gap_2p5()
+        .when(highlighted, |el| {
+            el.anchor_scroll(take_search_scroll_anchor())
+                .bg(p.accent.opacity(0.18))
+        });
+
+    for chunk in APP_ICON_VARIANTS.chunks(2) {
+        let mut row = h_flex().w_full().gap_2p5();
+        for &(variant_id, title, subtitle) in chunk {
+            let selected = normalized_active == variant_id;
+            let app_for_click = app_entity.clone();
+            let card_bg = if selected {
+                p.accent.opacity(0.10)
+            } else {
+                p.surface
+            };
+            let border_color = if selected {
+                p.accent
+            } else {
+                p.border.opacity(0.6)
+            };
+            let hover_bg = p.surface.opacity(0.75);
+
+            row = row.child(
+                h_flex()
+                    .id(SharedString::from(format!("app-icon-card-{variant_id}")))
+                    .flex_1()
+                    .min_w_0()
+                    .p_3()
+                    .gap_3()
+                    .items_center()
+                    .rounded(px(10.0))
+                    .bg(card_bg)
+                    .border_2()
+                    .border_color(border_color)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_click(move |_, _, cx| {
+                        app_for_click.update(cx, |app, cx| {
+                            app.mutate_preferences(cx, |prefs| {
+                                prefs.app_icon = variant_id.to_string();
+                            });
+                        });
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_shrink_0()
+                            .p_1()
+                            .rounded(px(10.0))
+                            .bg(p.surface_raised)
+                            .border_1()
+                            .border_color(p.border)
+                            .child(app_icon_preview_graphic(variant_id, p)),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(if selected {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .text_color(if selected { p.accent } else { p.text })
+                                            .truncate()
+                                            .child(title),
+                                    )
+                                    .when(selected, |el| {
+                                        el.child(status_badge("当前", BadgeTone::Accent, p))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text_muted)
+                                    .truncate()
+                                    .child(subtitle),
+                            ),
+                    ),
+            );
+        }
+        rows = rows.child(row);
+    }
+
+    rows.into_any_element()
 }
 
 pub(crate) fn render_appearance(
@@ -466,59 +600,14 @@ pub(crate) fn render_appearance(
         ))
         .child(setting_group(
             "应用图标",
-            None,
+            Some("选择应用窗口、任务栏与系统托盘图标样式，点击卡片立即生效"),
             CARD_MAX_WIDTH,
-            vec![h_flex()
-                .id("pref-app-icon")
-                .w_full()
-                .px_4()
-                .py_3()
-                .gap_3()
-                .items_center()
-                .justify_between()
-                .when(is_hit(win, "pref-app-icon"), |el| {
-                    el.anchor_scroll(take_search_scroll_anchor())
-                        .bg(p.accent.opacity(0.18))
-                })
-                .child(
-                    h_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_3()
-                        .items_center()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_shrink_0()
-                                .p_1p5()
-                                .rounded(px(10.0))
-                                .bg(p.surface)
-                                .border_1()
-                                .border_color(p.border)
-                                .child(app_icon_preview_graphic(p)),
-                        )
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_0p5()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(p.text)
-                                        .child("KiteMail 默认图标"),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(p.text_muted)
-                                        .child("窗口、任务栏与托盘共用；暂不支持切换其他图标"),
-                                ),
-                        ),
-                )
-                .child(status_badge("仅预览", BadgeTone::Muted, p))
-                .into_any_element()],
+            vec![app_icon_selector(
+                &prefs.app_icon,
+                is_hit(win, "pref-app-icon"),
+                app_entity.clone(),
+                p,
+            )],
             p,
         ))
         .child(setting_group(

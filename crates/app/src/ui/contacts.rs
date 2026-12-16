@@ -134,6 +134,10 @@ pub struct ContactsState {
     confirm_delete: Option<(u32, String, String)>,
     /// 导入/导出及局部操作反馈。
     feedback: Option<ContactsFeedback>,
+    /// 联系人自定义照片操作反馈 `(成功与否, 提示文本)`。
+    photo_feedback: Option<(bool, SharedString)>,
+    /// 正在打开照片文件选择器或执行保存/删除，防止重复弹出对话框。
+    photo_busy: bool,
 }
 
 impl EventEmitter<ContactsEvent> for ContactsState {}
@@ -169,6 +173,8 @@ impl ContactsState {
             editor: None,
             confirm_delete: None,
             feedback: None,
+            photo_feedback: None,
+            photo_busy: false,
         }
     }
 
@@ -384,13 +390,20 @@ impl ContactsState {
     }
 
     fn select_index(&mut self, ix: usize) {
+        let prev_identity = self.selected_identity();
         self.confirm_delete = None;
         if self.cached_rows.is_empty() {
             self.selected = 0;
+            if prev_identity.is_some() {
+                self.photo_feedback = None;
+            }
             return;
         }
         let clamped = ix.min(self.cached_rows.len() - 1);
         self.selected = clamped;
+        if self.selected_identity() != prev_identity {
+            self.photo_feedback = None;
+        }
         self.scroll_handle
             .scroll_to_item(clamped, ScrollStrategy::Nearest);
     }
@@ -685,9 +698,9 @@ impl Render for ContactsState {
                 )
             });
 
-        let detail_card =
-            match selected_contact {
-                None => v_flex()
+        let detail_card = match selected_contact {
+            None => {
+                v_flex()
                     .flex_1()
                     .items_center()
                     .justify_center()
@@ -703,31 +716,42 @@ impl Render for ContactsState {
                         } else {
                             "无匹配的联系人"
                         },
-                    )),
-                Some(contact) => {
-                    let name = contact.name.clone();
-                    let email = contact.email.clone();
-                    let count = contact.message_count;
-                    let sent_count = contact.sent_count;
-                    let notes = contact.notes.clone();
-                    let phone = contact.phone.clone();
-                    let organization = contact.organization.clone();
-                    let job_title = contact.job_title.clone();
-                    let birthday = contact.birthday.clone();
-                    let groups = contact.groups.clone();
-                    let is_custom = contact.custom && contact.id > 0;
-                    let compose_email = email.clone();
-                    let edit_contact = contact.clone();
-                    let delete_id = contact.id;
-                    let delete_name = contact.name.clone();
-                    let delete_email = contact.email.clone();
-                    let org_line = match (organization.is_empty(), job_title.is_empty()) {
-                        (false, false) => format!("{organization} · {job_title}"),
-                        (false, true) => organization,
-                        (true, false) => job_title,
-                        (true, true) => String::new(),
-                    };
-                    v_flex()
+                    ))
+            }
+            Some(contact) => {
+                let name = contact.name.clone();
+                let email = contact.email.clone();
+                let count = contact.message_count;
+                let sent_count = contact.sent_count;
+                let notes = contact.notes.clone();
+                let phone = contact.phone.clone();
+                let organization = contact.organization.clone();
+                let job_title = contact.job_title.clone();
+                let birthday = contact.birthday.clone();
+                let groups = contact.groups.clone();
+                let is_custom = contact.custom && contact.id > 0;
+                let compose_email = email.clone();
+                let edit_contact = contact.clone();
+                let delete_id = contact.id;
+                let delete_name = contact.name.clone();
+                let delete_email = contact.email.clone();
+                let has_custom_photo = kitemail_mail_core::avatar::contact_photo_path(
+                    &kitemail_mail_core::config::data_dir(),
+                    &email,
+                )
+                .is_some();
+                let photo_email_set = email.clone();
+                let photo_email_clear = email.clone();
+                let valid_photo_email =
+                    kitemail_mail_core::avatar::contact_photo_hash(&email).is_some();
+                let photo_feedback = self.photo_feedback.clone();
+                let org_line = match (organization.is_empty(), job_title.is_empty()) {
+                    (false, false) => format!("{organization} · {job_title}"),
+                    (false, true) => organization,
+                    (true, false) => job_title,
+                    (true, true) => String::new(),
+                };
+                v_flex()
                         .w(px(440.0))
                         .px_5()
                         .py_5()
@@ -738,6 +762,169 @@ impl Render for ContactsState {
                         .border_color(border)
                         .items_center()
                         .child(avatar::avatar(&name, &email, 56.0))
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    Button::new("contact-set-photo")
+                                        .outline()
+                                        .compact()
+                                        .label("设置照片")
+                                        .icon(IconName::Image)
+                                        .disabled(self.photo_busy || !valid_photo_email)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if this.photo_busy {
+                                                return;
+                                            }
+                                            this.photo_busy = true;
+                                            this.photo_feedback = None;
+                                            let target_email = photo_email_set.clone();
+                                            cx.notify();
+                                            cx.spawn(async move |this, cx| {
+                                                let data_dir =
+                                                    kitemail_mail_core::config::data_dir();
+                                                let email_bg = target_email.clone();
+                                                let outcome = cx
+                                                    .background_executor()
+                                                    .spawn(async move {
+                                                        let path = rfd::FileDialog::new()
+                                                            .set_title("选择联系人照片")
+                                                            .add_filter(
+                                                                "图片文件",
+                                                                &[
+                                                                    "png", "jpg", "jpeg", "webp",
+                                                                    "gif", "bmp",
+                                                                ],
+                                                            )
+                                                            .pick_file()?;
+                                                        Some(
+                                                            kitemail_mail_core::avatar::save_contact_photo_from_file(
+                                                                &data_dir,
+                                                                &email_bg,
+                                                                &path,
+                                                            ),
+                                                        )
+                                                    })
+                                                    .await;
+                                                let _ = this.update(cx, |this, cx| {
+                                                    this.photo_busy = false;
+                                                    if let Some(res) = outcome {
+                                                        let same_contact = this
+                                                            .selected_identity()
+                                                            .is_some_and(|id| {
+                                                                id.email.eq_ignore_ascii_case(
+                                                                    &target_email,
+                                                                )
+                                                            });
+                                                        match res {
+                                                            Ok(_) => {
+                                                                avatar::invalidate_contact_photo(
+                                                                    &target_email,
+                                                                );
+                                                                if same_contact {
+                                                                    this.photo_feedback = Some((
+                                                                        true,
+                                                                        SharedString::from(
+                                                                            "已更新联系人照片",
+                                                                        ),
+                                                                    ));
+                                                                }
+                                                            }
+                                                            Err(err) => {
+                                                                if same_contact {
+                                                                    this.photo_feedback = Some((
+                                                                        false,
+                                                                        SharedString::from(err),
+                                                                    ));
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            })
+                                            .detach();
+                                        })),
+                                )
+                                .when(has_custom_photo, |el| {
+                                    el.child(
+                                        Button::new("contact-clear-photo")
+                                            .ghost()
+                                            .compact()
+                                            .label("清除照片")
+                                            .icon(IconName::Trash)
+                                            .disabled(self.photo_busy)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if this.photo_busy {
+                                                    return;
+                                                }
+                                                this.photo_busy = true;
+                                                this.photo_feedback = None;
+                                                let target_email = photo_email_clear.clone();
+                                                cx.notify();
+                                                cx.spawn(async move |this, cx| {
+                                                    let data_dir =
+                                                        kitemail_mail_core::config::data_dir();
+                                                    let email_bg = target_email.clone();
+                                                    let res = cx
+                                                        .background_executor()
+                                                        .spawn(async move {
+                                                            kitemail_mail_core::avatar::delete_contact_photo(
+                                                                &data_dir,
+                                                                &email_bg,
+                                                            )
+                                                        })
+                                                        .await;
+                                                    let _ = this.update(cx, |this, cx| {
+                                                        this.photo_busy = false;
+                                                        let same_contact = this
+                                                            .selected_identity()
+                                                            .is_some_and(|id| {
+                                                                id.email.eq_ignore_ascii_case(
+                                                                    &target_email,
+                                                                )
+                                                            });
+                                                        match res {
+                                                            Ok(_) => {
+                                                                avatar::invalidate_contact_photo(
+                                                                    &target_email,
+                                                                );
+                                                                if same_contact {
+                                                                    this.photo_feedback = Some((
+                                                                        true,
+                                                                        SharedString::from(
+                                                                            "已清除联系人照片",
+                                                                        ),
+                                                                    ));
+                                                                }
+                                                            }
+                                                            Err(err) => {
+                                                                if same_contact {
+                                                                    this.photo_feedback = Some((
+                                                                        false,
+                                                                        SharedString::from(err),
+                                                                    ));
+                                                                }
+                                                            }
+                                                        }
+                                                        cx.notify();
+                                                    });
+                                                })
+                                                .detach();
+                                            })),
+                                    )
+                                }),
+                        )
+                        .when_some(photo_feedback, |el, (ok, msg)| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if ok { muted_fg } else { p.danger })
+                                    .child(msg),
+                            )
+                        })
                         .child(
                             div()
                                 .text_base()
@@ -973,8 +1160,8 @@ impl Render for ContactsState {
                                 action_bar
                             })
                         })
-                }
-            };
+            }
+        };
 
         // F-5：新建 / 编辑联系人表单浮层（遮罩 + 居中卡片，Esc 语义由全局
         // CloseOverlay 处理；这里通过遮罩点击关闭）。

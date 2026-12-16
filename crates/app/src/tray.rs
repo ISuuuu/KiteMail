@@ -212,6 +212,7 @@ mod win {
     const WM_TRAYICON: u32 = WM_APP + 1;
     const WM_TRAY_BALLOON: u32 = WM_APP + 2;
     const WM_TRAY_TOOLTIP: u32 = WM_APP + 3;
+    const WM_TRAY_ICON_CHANGE: u32 = WM_APP + 4;
 
     const TRAY_ICON_ID: u32 = 1;
 
@@ -324,6 +325,7 @@ mod win {
         tray_hwnd: Arc<Mutex<TrayWindowSlot>>,
         pending_balloon: Arc<Mutex<VecDeque<Notice>>>,
         pending_tooltip: Arc<Mutex<Option<String>>>,
+        pending_icon_png: Arc<Mutex<Option<&'static [u8]>>>,
         lock_enabled: Arc<AtomicBool>,
         tooltip: String,
         /// WinRT 系统通知（toast）管理器；创建失败时为 `None`，全部走气泡。
@@ -348,6 +350,13 @@ mod win {
         let mut nid = new_notify_icon_data(hwnd);
         nid.uFlags = NIF_TIP;
         write_wide_truncated(&mut nid.szTip, tip);
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+
+    unsafe fn update_tray_icon(hwnd: HWND, hicon: HICON) {
+        let mut nid = new_notify_icon_data(hwnd);
+        nid.uFlags = NIF_ICON;
+        nid.hIcon = hicon;
         let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
     }
 
@@ -552,6 +561,37 @@ mod win {
                     }
                     return LRESULT(0);
                 }
+                WM_TRAY_ICON_CHANGE => {
+                    let pending_icon_png = Arc::clone(&state.borrow().pending_icon_png);
+                    let next = pending_icon_png
+                        .lock()
+                        .ok()
+                        .and_then(|mut guard| guard.take());
+                    if let Some(icon_png) = next {
+                        let new_hicon = CreateIconFromResourceEx(
+                            icon_png,
+                            true,
+                            0x0003_0000,
+                            32,
+                            32,
+                            LR_DEFAULTCOLOR,
+                        )
+                        .unwrap_or_default();
+                        if !new_hicon.is_invalid() {
+                            update_tray_icon(hwnd, new_hicon);
+                            let old_hicon = {
+                                let mut s = state.borrow_mut();
+                                let prev = s.hicon;
+                                s.hicon = new_hicon;
+                                prev
+                            };
+                            if !old_hicon.is_invalid() {
+                                let _ = DestroyIcon(old_hicon);
+                            }
+                        }
+                    }
+                    return LRESULT(0);
+                }
                 WM_WTSSESSION_CHANGE => {
                     if matches!(
                         wparam.0 as u32,
@@ -643,6 +683,7 @@ mod win {
         minimize_event_pending: Arc<AtomicBool>,
         pending_balloon: Arc<Mutex<VecDeque<Notice>>>,
         pending_tooltip: Arc<Mutex<Option<String>>>,
+        pending_icon_png: Arc<Mutex<Option<&'static [u8]>>>,
         lock_enabled: Arc<AtomicBool>,
         wakeup: TrayWakeupHub,
         thread: Mutex<Option<JoinHandle<()>>>,
@@ -661,6 +702,8 @@ mod win {
             let pending_balloon_bg = Arc::clone(&pending_balloon);
             let pending_tooltip = Arc::new(Mutex::new(None));
             let pending_tooltip_bg = Arc::clone(&pending_tooltip);
+            let pending_icon_png = Arc::new(Mutex::new(None));
+            let pending_icon_png_bg = Arc::clone(&pending_icon_png);
             let lock_enabled = Arc::new(AtomicBool::new(false));
             let lock_enabled_bg = Arc::clone(&lock_enabled);
             let wakeup = TrayWakeupHub::default();
@@ -742,6 +785,7 @@ mod win {
                         tray_hwnd: Arc::clone(&tray_hwnd_bg),
                         pending_balloon: pending_balloon_bg,
                         pending_tooltip: pending_tooltip_bg,
+                        pending_icon_png: pending_icon_png_bg,
                         lock_enabled: lock_enabled_bg,
                         tooltip: "KiteMail".to_string(),
                         toast,
@@ -805,6 +849,7 @@ mod win {
                 minimize_event_pending,
                 pending_balloon,
                 pending_tooltip,
+                pending_icon_png,
                 lock_enabled,
                 wakeup,
                 thread: Mutex::new(Some(thread)),
@@ -938,6 +983,25 @@ mod win {
                 let _ = PostMessageW(
                     Some(HWND(hwnd as *mut c_void)),
                     WM_TRAY_TOOLTIP,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+
+        /// 运行时切换托盘图标 PNG 资源。
+        pub(crate) fn set_icon_png(&self, icon_png: &'static [u8]) {
+            let guard = self.tray_hwnd.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(hwnd) = guard.hwnd else {
+                return;
+            };
+            if let Ok(mut pending) = self.pending_icon_png.lock() {
+                *pending = Some(icon_png);
+            }
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd as *mut c_void)),
+                    WM_TRAY_ICON_CHANGE,
                     WPARAM(0),
                     LPARAM(0),
                 );
@@ -1087,6 +1151,7 @@ mod stub {
             self.show_notification(title, body, silent);
         }
         pub(crate) fn set_tooltip(&self, _tooltip: String) {}
+        pub(crate) fn set_icon_png(&self, _icon_png: &'static [u8]) {}
         pub(crate) fn set_lock_enabled(&self, _enabled: bool) {}
         pub(crate) fn drain_commands(&self) -> Vec<TrayCommand> {
             Vec::new()

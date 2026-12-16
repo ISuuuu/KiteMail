@@ -130,8 +130,32 @@ const OUTSIDE_TEXT_INPUT: Option<&str> = Some("!Input");
 #[cfg(target_os = "windows")]
 pub(crate) const APP_ICON_PNG: &[u8] =
     include_bytes!("../../../data/icons/hicolor/256x256/apps/co.hyprlab.Hylki.png");
+#[cfg(target_os = "windows")]
+const APP_ICON_MIDNIGHT_PNG: &[u8] = include_bytes!("../../../data/icons/variants/midnight.png");
+#[cfg(target_os = "windows")]
+const APP_ICON_EMERALD_PNG: &[u8] = include_bytes!("../../../data/icons/variants/emerald.png");
+#[cfg(target_os = "windows")]
+const APP_ICON_AMBER_PNG: &[u8] = include_bytes!("../../../data/icons/variants/amber.png");
 #[cfg(not(target_os = "windows"))]
 pub(crate) const APP_ICON_PNG: &[u8] = &[];
+
+/// 按变体 ID 返回嵌入的应用图标 PNG 字节切片（非 Windows 返回空切片）。
+pub(crate) fn app_icon_png(icon_id: &str) -> &'static [u8] {
+    #[cfg(target_os = "windows")]
+    {
+        match kitemail_mail_core::config::normalize_app_icon(icon_id) {
+            "midnight" => APP_ICON_MIDNIGHT_PNG,
+            "emerald" => APP_ICON_EMERALD_PNG,
+            "amber" => APP_ICON_AMBER_PNG,
+            _ => APP_ICON_PNG,
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = icon_id;
+        &[]
+    }
+}
 
 const DEFAULT_WINDOW_WIDTH: f32 = 1280.0;
 const DEFAULT_WINDOW_HEIGHT: f32 = 800.0;
@@ -192,10 +216,15 @@ impl AssetSource for HylkiAssets {
     }
 }
 
-/// 在 Windows 运行时把嵌入的 256×256 PNG 图标直接设置给当前 UI 线程的顶层窗口，
+#[cfg(target_os = "windows")]
+static ACTIVE_APP_ICON: std::sync::Mutex<&'static str> = std::sync::Mutex::new("default");
+
+/// 在 Windows 运行时把指定变体的 256×256 PNG 图标直接设置给当前 UI 线程的顶层窗口，
 /// 覆盖窗口左上角标题栏、任务栏与 Alt+Tab 图标（Vista+ CreateIconFromResourceEx 原生支持 PNG）。
 #[cfg(target_os = "windows")]
-pub(crate) fn apply_window_icon() {
+pub(crate) fn apply_window_icon_for(icon_id: &str) {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
     use windows::core::BOOL;
     use windows::Win32::Foundation::{HWND, LPARAM, TRUE, WPARAM};
     use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -209,7 +238,7 @@ pub(crate) fn apply_window_icon() {
         small: HICON,
     }
 
-    static CACHED_ICONS: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+    static CACHED_ICONS: OnceLock<Mutex<HashMap<&'static str, (usize, usize)>>> = OnceLock::new();
 
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let icons = &*(lparam.0 as *const Icons);
@@ -232,16 +261,32 @@ pub(crate) fn apply_window_icon() {
         TRUE
     }
 
+    let normalized = kitemail_mail_core::config::normalize_app_icon(icon_id);
+    if let Ok(mut active) = ACTIVE_APP_ICON.lock() {
+        *active = normalized;
+    }
+
+    let cache = CACHED_ICONS.get_or_init(|| Mutex::new(HashMap::new()));
+    let (big, small) = {
+        let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(&pair) = guard.get(normalized) {
+            pair
+        } else {
+            let png = app_icon_png(normalized);
+            let pair = unsafe {
+                let big = CreateIconFromResourceEx(png, true, 0x0003_0000, 64, 64, LR_DEFAULTCOLOR)
+                    .unwrap_or_default();
+                let small =
+                    CreateIconFromResourceEx(png, true, 0x0003_0000, 32, 32, LR_DEFAULTCOLOR)
+                        .unwrap_or_default();
+                (big.0 as usize, small.0 as usize)
+            };
+            guard.insert(normalized, pair);
+            pair
+        }
+    };
+
     unsafe {
-        let &(big, small) = CACHED_ICONS.get_or_init(|| {
-            let big =
-                CreateIconFromResourceEx(APP_ICON_PNG, true, 0x0003_0000, 64, 64, LR_DEFAULTCOLOR)
-                    .unwrap_or_default();
-            let small =
-                CreateIconFromResourceEx(APP_ICON_PNG, true, 0x0003_0000, 32, 32, LR_DEFAULTCOLOR)
-                    .unwrap_or_default();
-            (big.0 as usize, small.0 as usize)
-        });
         let icons = Icons {
             big: HICON(big as *mut core::ffi::c_void),
             small: HICON(small as *mut core::ffi::c_void),
@@ -252,6 +297,13 @@ pub(crate) fn apply_window_icon() {
             LPARAM((&icons as *const Icons) as isize),
         );
     }
+}
+
+/// 使用当前激活的应用图标变体刷新当前 UI 线程全部顶层窗口图标。
+#[cfg(target_os = "windows")]
+pub(crate) fn apply_window_icon() {
+    let active = *ACTIVE_APP_ICON.lock().unwrap_or_else(|p| p.into_inner());
+    apply_window_icon_for(active);
 }
 
 struct HylkiHttpClient;
@@ -431,6 +483,7 @@ fn main() {
                 ..Default::default()
             };
             let start_fullscreen = prefs.start_fullscreen;
+            let initial_app_icon = prefs.app_icon.clone();
             let (_window_handle, app_entity) =
                 gpui_kit::open_window(options, cx, move |window, cx| {
                     if start_fullscreen {
@@ -441,7 +494,7 @@ fn main() {
                 .expect("failed to open KiteMail Windows window");
 
             #[cfg(target_os = "windows")]
-            apply_window_icon();
+            apply_window_icon_for(&initial_app_icon);
 
             let main_hwnd = tray::find_current_thread_main_hwnd();
             app_entity.read(cx).attach_main_hwnd(main_hwnd);
