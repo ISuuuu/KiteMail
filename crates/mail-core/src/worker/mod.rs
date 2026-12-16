@@ -28,10 +28,13 @@ mod tests;
 #[cfg(test)]
 use actions::needs_target_credential_check;
 use actions::{
-    handle_change_mail_data_dir, handle_create_folder, handle_delete_account, handle_delete_folder,
-    handle_empty_folder, handle_export_forward_attachments, handle_fetch_attachment_bytes,
-    handle_fetch_raw_message, handle_load_all_cached, handle_load_message_body,
-    handle_mark_folder_all_read, handle_rename_folder, handle_save_all_attachments,
+    handle_change_mail_data_dir, handle_create_folder, handle_create_local_archive_folder,
+    handle_delete_account, handle_delete_folder, handle_delete_local_archive_message,
+    handle_empty_folder, handle_export_archive, handle_export_forward_attachments,
+    handle_fetch_attachment_bytes, handle_fetch_raw_message, handle_import_mbox_to_local_archive,
+    handle_list_local_archive_folders, handle_list_local_archive_messages, handle_load_all_cached,
+    handle_load_local_archive_message, handle_load_message_body, handle_mark_folder_all_read,
+    handle_move_local_archive_message, handle_rename_folder, handle_save_all_attachments,
     handle_save_and_sync_account, handle_save_attachment, handle_set_account_enabled,
     handle_start_microsoft_oauth, handle_strip_attachment, handle_undo_message_move,
     handle_verify_account, merge_filter_options, move_message_inner, scope_search_account_ids,
@@ -2636,6 +2639,83 @@ fn dispatch_request(ctx: &WorkerContext, req: MailRequest) {
 
         MailRequest::ChangeMailDataDir { .. } => {
             unreachable!("邮件存储目录切换由 worker_loop 主循环处理")
+        }
+
+        MailRequest::ListLocalArchiveFolders => {
+            let ctx = ctx.clone();
+            ctx.tasks.clone().spawn(async move {
+                handle_list_local_archive_folders(&ctx).await;
+            });
+        }
+
+        MailRequest::ListLocalArchiveMessages {
+            folder_path,
+            offset,
+            limit,
+        } => {
+            let ctx = ctx.clone();
+            ctx.tasks.clone().spawn(async move {
+                handle_list_local_archive_messages(&ctx, folder_path, offset, limit).await;
+            });
+        }
+
+        MailRequest::LoadLocalArchiveMessage {
+            folder_path,
+            filename,
+        } => {
+            let ctx = ctx.clone();
+            ctx.tasks.clone().spawn(async move {
+                handle_load_local_archive_message(&ctx, folder_path, filename).await;
+            });
+        }
+
+        MailRequest::CreateLocalArchiveFolder { folder_path } => {
+            let ctx = ctx.clone();
+            ctx.tasks.clone().spawn(async move {
+                handle_create_local_archive_folder(&ctx, folder_path).await;
+            });
+        }
+
+        MailRequest::DeleteLocalArchiveMessage {
+            folder_path,
+            filename,
+        } => {
+            let ctx = ctx.clone();
+            ctx.tasks.clone().spawn(async move {
+                handle_delete_local_archive_message(&ctx, folder_path, filename).await;
+            });
+        }
+
+        MailRequest::MoveLocalArchiveMessage {
+            src_folder,
+            filename,
+            dest_folder,
+        } => {
+            let ctx = ctx.clone();
+            ctx.tasks.clone().spawn(async move {
+                handle_move_local_archive_message(&ctx, src_folder, filename, dest_folder).await;
+            });
+        }
+
+        MailRequest::ImportMboxToLocalArchive {
+            mbox_path,
+            target_folder,
+        } => {
+            let ctx = ctx.clone();
+            ctx.tasks.clone().spawn(async move {
+                handle_import_mbox_to_local_archive(&ctx, mbox_path, target_folder).await;
+            });
+        }
+
+        MailRequest::ExportArchive {
+            source,
+            format,
+            dest_path,
+        } => {
+            let ctx = ctx.clone();
+            ctx.tasks.clone().spawn(async move {
+                handle_export_archive(&ctx, source, format, dest_path).await;
+            });
         }
     }
 }

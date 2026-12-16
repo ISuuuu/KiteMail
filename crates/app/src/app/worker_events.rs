@@ -1884,6 +1884,81 @@ impl HylkiApp {
                         win.on_mail_data_dir_changed(ok, &dir_for_win, &msg_for_win, cx);
                     });
                 }
+                WorkerEvent::LocalArchiveFoldersLoaded { .. }
+                | WorkerEvent::LocalArchiveMessagesLoaded { .. }
+                | WorkerEvent::LocalArchiveMessageLoaded { .. } => {}
+                WorkerEvent::LocalArchiveMessageDeleted { .. } => {
+                    self.push_toast(
+                        "local-archive-deleted",
+                        ToastKind::Success,
+                        "已从本机归档移除邮件",
+                        None,
+                        cx,
+                    );
+                }
+                WorkerEvent::LocalArchiveMessageMoved { dest_folder, .. } => {
+                    self.push_toast(
+                        "local-archive-moved",
+                        ToastKind::Success,
+                        format!("已将本机归档邮件移至「{dest_folder}」"),
+                        None,
+                        cx,
+                    );
+                }
+                WorkerEvent::MboxImported {
+                    target_folder,
+                    imported,
+                    skipped,
+                } => {
+                    self.clear_transient_status_line();
+                    let msg = if skipped > 0 {
+                        format!(
+                            "已导入 {imported} 封邮件至本机归档「{target_folder}」（跳过 {skipped} 封空条目）"
+                        )
+                    } else {
+                        format!("已导入 {imported} 封邮件至本机归档「{target_folder}」")
+                    };
+                    self.push_toast("mbox-imported", ToastKind::Success, msg, None, cx);
+                }
+                WorkerEvent::ArchiveExported {
+                    format,
+                    dest_path,
+                    exported,
+                    failed,
+                    errors,
+                } => {
+                    self.clear_transient_status_line();
+                    let format_label = match format {
+                        kitemail_mail_core::ArchiveExportFormat::Mbox => "Mbox",
+                        kitemail_mail_core::ArchiveExportFormat::Maildir => "Maildir",
+                    };
+                    if failed == 0 {
+                        self.push_toast(
+                            "archive-exported",
+                            ToastKind::Success,
+                            format!(
+                                "已导出 {exported} 封邮件（{format_label}）：{}",
+                                dest_path.display()
+                            ),
+                            None,
+                            cx,
+                        );
+                    } else {
+                        let detail =
+                            (!errors.is_empty()).then(|| SharedString::from(errors.join("\n")));
+                        self.push_recovery_toast(
+                            "archive-exported",
+                            ToastKind::Warning,
+                            format!(
+                                "导出完成（{format_label}）：成功 {exported} 封，失败 {failed} 封：{}",
+                                dest_path.display()
+                            ),
+                            detail,
+                            None,
+                            cx,
+                        );
+                    }
+                }
             }
         }
         if folders_updated {

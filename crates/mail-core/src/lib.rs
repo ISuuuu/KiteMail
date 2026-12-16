@@ -25,8 +25,7 @@ pub mod invite;
 #[cfg(any(test, feature = "experimental-protocols"))]
 pub mod jmap;
 pub mod link_clean;
-/// 预留本机 Maildir / Mbox 归档存储（默认发布构建隐藏；需启用 `experimental-protocols` 特性或测试构建）。
-#[cfg(any(test, feature = "experimental-protocols"))]
+/// 本机 Maildir / Mbox 归档存储（"On This Computer"）。
 pub mod local;
 pub mod markup;
 pub mod mcp;
@@ -754,6 +753,87 @@ pub fn background_task_allowed(
     !network_metered
 }
 
+/// Summary of a folder inside the local "On This Computer" Maildir archive.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalArchiveFolder {
+    pub path: String,
+    pub name: String,
+    pub unread_count: u32,
+    pub total_count: usize,
+}
+
+/// Lightweight message row for a local Maildir archive folder.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalArchiveMessageSummary {
+    pub folder_path: String,
+    pub filename: String,
+    pub sender: String,
+    pub recipients: String,
+    pub subject: String,
+    pub preview: String,
+    pub date_ts: i64,
+    pub date_display: String,
+    pub unread: bool,
+    pub flagged: bool,
+    pub has_attachment: bool,
+    pub size_bytes: u64,
+}
+
+/// One page of local archive message summaries.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalArchivePage {
+    pub folder_path: String,
+    pub offset: usize,
+    pub total: usize,
+    pub items: Vec<LocalArchiveMessageSummary>,
+}
+
+/// Attachment metadata extracted from a local archive RFC 822 message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalArchiveAttachment {
+    pub index: usize,
+    pub filename: String,
+    pub mime_type: String,
+    pub size_bytes: usize,
+}
+
+/// Full parsed content of one local Maildir archive message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalArchiveMessageDetail {
+    pub folder_path: String,
+    pub filename: String,
+    pub rfc_message_id: String,
+    pub sender: String,
+    pub recipients: String,
+    pub cc: String,
+    pub subject: String,
+    pub date_ts: i64,
+    pub date_display: String,
+    pub body_text: String,
+    pub body_html: Option<String>,
+    pub unread: bool,
+    pub flagged: bool,
+    pub attachments: Vec<LocalArchiveAttachment>,
+}
+
+/// Source selection for exporting messages to `.mbox` or Maildir.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ArchiveExportSource {
+    /// Export all cached messages in a specific account folder.
+    AccountFolder { account_id: u32, folder_id: u32 },
+    /// Export selected cached messages by their scoped `message_id`s.
+    Messages { message_ids: Vec<u32> },
+    /// Export all messages in a local Maildir archive folder.
+    LocalArchiveFolder { folder_path: String },
+}
+
+/// Target format for archive export.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ArchiveExportFormat {
+    Mbox,
+    Maildir,
+}
+
 /// Commands sent from the GPUI frontend to the mail worker.
 #[derive(Clone, Debug)]
 pub enum MailRequest {
@@ -1134,6 +1214,45 @@ pub enum MailRequest {
         pref_enabled: bool,
         metered: bool,
     },
+    /// 列出本机归档（`local_archive` Maildir）中的所有文件夹及统计信息。
+    ListLocalArchiveFolders,
+    /// 分页列出指定本机归档文件夹中的邮件摘要。
+    ListLocalArchiveMessages {
+        folder_path: String,
+        offset: usize,
+        limit: usize,
+    },
+    /// 读取本机归档单封邮件的解析后正文与附件元数据。
+    LoadLocalArchiveMessage {
+        folder_path: String,
+        filename: String,
+    },
+    /// 在本机归档中新建（或确保存在）文件夹。
+    CreateLocalArchiveFolder {
+        folder_path: String,
+    },
+    /// 从本机归档文件夹中删除指定邮件条目。
+    DeleteLocalArchiveMessage {
+        folder_path: String,
+        filename: String,
+    },
+    /// 将本机归档中的一封邮件移动到另一个本机归档文件夹。
+    MoveLocalArchiveMessage {
+        src_folder: String,
+        filename: String,
+        dest_folder: String,
+    },
+    /// 流式导入 `.mbox` 文件到本机归档指定文件夹。
+    ImportMboxToLocalArchive {
+        mbox_path: std::path::PathBuf,
+        target_folder: String,
+    },
+    /// 将账号缓存文件夹、选中邮件或本机归档文件夹导出为 `.mbox` 文件或 Maildir 目录。
+    ExportArchive {
+        source: ArchiveExportSource,
+        format: ArchiveExportFormat,
+        dest_path: std::path::PathBuf,
+    },
 }
 
 /// Events emitted from the mail worker back to the GPUI frontend.
@@ -1441,6 +1560,43 @@ pub enum WorkerEvent {
         ok: bool,
         mail_data_dir: std::path::PathBuf,
         message: String,
+    },
+    /// 本机归档文件夹列表加载完成。
+    LocalArchiveFoldersLoaded {
+        folders: Vec<LocalArchiveFolder>,
+    },
+    /// 本机归档文件夹邮件摘要分页加载完成。
+    LocalArchiveMessagesLoaded {
+        page: LocalArchivePage,
+    },
+    /// 本机归档单封邮件详情加载完成。
+    LocalArchiveMessageLoaded {
+        detail: LocalArchiveMessageDetail,
+    },
+    /// 本机归档邮件条目已删除。
+    LocalArchiveMessageDeleted {
+        folder_path: String,
+        filename: String,
+    },
+    /// 本机归档邮件条目已移动。
+    LocalArchiveMessageMoved {
+        src_folder: String,
+        filename: String,
+        dest_folder: String,
+    },
+    /// `.mbox` 文件流式导入本机归档完成。
+    MboxImported {
+        target_folder: String,
+        imported: usize,
+        skipped: usize,
+    },
+    /// 邮件导出为 `.mbox` 或 Maildir 完成（含成功/失败计数与错误摘要）。
+    ArchiveExported {
+        format: ArchiveExportFormat,
+        dest_path: std::path::PathBuf,
+        exported: usize,
+        failed: usize,
+        errors: Vec<String>,
     },
     Status {
         account_id: Option<u32>,

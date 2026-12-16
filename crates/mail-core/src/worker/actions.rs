@@ -1308,6 +1308,54 @@ pub(super) async fn handle_load_message_body(
     }
 }
 
+pub(super) async fn fetch_raw_message_bytes(
+    data_dir: &Path,
+    main_cache: &CacheHandle,
+    tokens: &SharedTokenCache,
+    account: &AccountConfig,
+    message_id: u32,
+    uid: u32,
+    folder_path: &str,
+) -> Result<Vec<u8>, String> {
+    match account.auth_backend {
+        AuthBackend::MicrosoftGraphOAuth2 => {
+            match main_cache
+                .run(move |cache| cache.get_message_remote_id(message_id))
+                .await
+            {
+                Ok(Some(remote_id)) => match ensure_graph_token(tokens, account).await {
+                    Ok(token) => tokio::task::spawn_blocking(move || {
+                        graph_client::fetch_raw_message(&token, &remote_id)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("Graph 任务异常: {e}"))),
+                    Err(e) => Err(e),
+                },
+                Ok(None) => Err("本地缓存中缺少该邮件的远端 ID，无法导出原文".to_string()),
+                Err(e) => Err(e),
+            }
+        }
+        AuthBackend::Password => {
+            let fp_cl = folder_path.to_string();
+            let account_id = account.id;
+            let expected_uid_validity = main_cache
+                .run(move |cache| Ok(cached_folder_uid_validity(cache, account_id, &fp_cl)))
+                .await
+                .ok()
+                .flatten();
+            let sec = load_account_secrets_async(data_dir, account).await?;
+            imap_client::fetch_raw_message(
+                account,
+                &sec.imap_password,
+                folder_path,
+                uid,
+                expected_uid_validity,
+            )
+            .await
+        }
+    }
+}
+
 pub(super) async fn handle_fetch_raw_message(
     ctx: &WorkerContext,
     account_id: u32,
@@ -1327,48 +1375,16 @@ pub(super) async fn handle_fetch_raw_message(
         account_id: Some(account_id),
         text: format!("[{}] 正在获取邮件原文...", account.email),
     });
-    let res = match account.auth_backend {
-        AuthBackend::MicrosoftGraphOAuth2 => {
-            match ctx
-                .main_cache
-                .run(move |cache| cache.get_message_remote_id(message_id))
-                .await
-            {
-                Ok(Some(remote_id)) => match ensure_graph_token(&ctx.tokens, &account).await {
-                    Ok(token) => tokio::task::spawn_blocking(move || {
-                        graph_client::fetch_raw_message(&token, &remote_id)
-                    })
-                    .await
-                    .unwrap_or_else(|e| Err(format!("Graph 任务异常: {e}"))),
-                    Err(e) => Err(e),
-                },
-                Ok(None) => Err("本地缓存中缺少该邮件的远端 ID，无法导出原文".to_string()),
-                Err(e) => Err(e),
-            }
-        }
-        AuthBackend::Password => {
-            let fp_cl = folder_path.clone();
-            let expected_uid_validity = ctx
-                .main_cache
-                .run(move |cache| Ok(cached_folder_uid_validity(cache, account_id, &fp_cl)))
-                .await
-                .ok()
-                .flatten();
-            match load_account_secrets_async(&ctx.data_dir, &account).await {
-                Ok(sec) => {
-                    imap_client::fetch_raw_message(
-                        &account,
-                        &sec.imap_password,
-                        &folder_path,
-                        uid,
-                        expected_uid_validity,
-                    )
-                    .await
-                }
-                Err(e) => Err(e),
-            }
-        }
-    };
+    let res = fetch_raw_message_bytes(
+        &ctx.data_dir,
+        &ctx.main_cache,
+        &ctx.tokens,
+        &account,
+        message_id,
+        uid,
+        &folder_path,
+    )
+    .await;
     match res {
         Ok(bytes) => {
             let _ = ctx
@@ -3405,5 +3421,1239 @@ mod pgp_retry_tests {
             None,
             true
         ));
+    }
+}
+
+const EXPORT_REMOTE_FETCH_DELAY: Duration = Duration::from_millis(30);
+const MAX_RECORDED_EXPORT_ERRORS: usize = 20;
+
+fn local_archive_lock_for(data_dir: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
+    > = std::sync::OnceLock::new();
+    let root = crate::local::local_archive_root_in(data_dir);
+    let map = LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(root)
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+fn local_archive_folder_display_name(path: &str) -> String {
+    if path.eq_ignore_ascii_case("INBOX") {
+        "收件箱".to_string()
+    } else {
+        path.rsplit('/').next().unwrap_or(path).to_string()
+    }
+}
+
+fn collect_local_archive_folders(
+    maildir: &crate::local::Maildir,
+) -> Result<Vec<crate::LocalArchiveFolder>, String> {
+    let paths = maildir
+        .list_folders()
+        .map_err(|e| format!("读取本机归档文件夹列表失败: {e}"))?;
+    let mut folders = Vec::with_capacity(paths.len());
+    for path in paths {
+        let stats = maildir
+            .folder_stats(&path)
+            .map_err(|e| format!("统计本机归档文件夹「{path}」失败: {e}"))?;
+        folders.push(crate::LocalArchiveFolder {
+            name: local_archive_folder_display_name(&path),
+            path,
+            unread_count: stats.unread_count,
+            total_count: stats.total_count,
+        });
+    }
+    Ok(folders)
+}
+
+pub(super) async fn handle_list_local_archive_folders(ctx: &WorkerContext) {
+    let data_dir = ctx.data_dir.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let root = crate::local::local_archive_root_in(&data_dir);
+        let maildir = crate::local::Maildir::open(&root)
+            .map_err(|e| format!("打开本机归档目录失败 ({}): {e}", root.display()))?;
+        collect_local_archive_folders(&maildir)
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("读取本机归档文件夹任务异常: {e}")));
+
+    match res {
+        Ok(folders) => {
+            let _ = ctx
+                .evt_tx
+                .send(WorkerEvent::LocalArchiveFoldersLoaded { folders });
+        }
+        Err(message) => {
+            let _ = ctx.evt_tx.send(WorkerEvent::Error {
+                account_id: None,
+                message,
+            });
+        }
+    }
+}
+
+pub(super) async fn handle_list_local_archive_messages(
+    ctx: &WorkerContext,
+    folder_path: String,
+    offset: usize,
+    limit: usize,
+) {
+    let data_dir = ctx.data_dir.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let root = crate::local::local_archive_root_in(&data_dir);
+        let maildir = crate::local::Maildir::open(&root)
+            .map_err(|e| format!("打开本机归档目录失败 ({}): {e}", root.display()))?;
+        let mut entries = maildir
+            .list_entries(&folder_path)
+            .map_err(|e| format!("列出本机归档文件夹「{folder_path}」邮件失败: {e}"))?;
+
+        // Sort newest-first using file modification time (fallback filename descending)
+        // before slicing so only the requested page needs full RFC 822 parsing.
+        let mut keyed: Vec<(u128, crate::local::MaildirEntry, u64)> = entries
+            .drain(..)
+            .map(|entry| {
+                let meta = std::fs::metadata(&entry.path).ok();
+                let mtime_nanos = meta
+                    .as_ref()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                (mtime_nanos, entry, size_bytes)
+            })
+            .collect();
+        keyed.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.filename.cmp(&a.1.filename)));
+
+        let total = keyed.len();
+        let effective_limit = if limit == 0 { total } else { limit };
+        let mut items = Vec::new();
+        for (_, entry, size_bytes) in keyed.into_iter().skip(offset).take(effective_limit) {
+            let raw = maildir
+                .read_entry(&folder_path, &entry.filename)
+                .map_err(|e| format!("读取本机归档邮件 {} 失败: {e}", entry.filename))?;
+            items.push(crate::local::parse_local_message_summary(
+                &folder_path,
+                &entry,
+                &raw,
+                size_bytes,
+            ));
+        }
+
+        Ok::<_, String>(crate::LocalArchivePage {
+            folder_path,
+            offset,
+            total,
+            items,
+        })
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("读取本机归档邮件列表任务异常: {e}")));
+
+    match res {
+        Ok(page) => {
+            let _ = ctx
+                .evt_tx
+                .send(WorkerEvent::LocalArchiveMessagesLoaded { page });
+        }
+        Err(message) => {
+            let _ = ctx.evt_tx.send(WorkerEvent::Error {
+                account_id: None,
+                message,
+            });
+        }
+    }
+}
+
+pub(super) async fn handle_load_local_archive_message(
+    ctx: &WorkerContext,
+    folder_path: String,
+    filename: String,
+) {
+    let data_dir = ctx.data_dir.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let root = crate::local::local_archive_root_in(&data_dir);
+        let maildir = crate::local::Maildir::open(&root)
+            .map_err(|e| format!("打开本机归档目录失败 ({}): {e}", root.display()))?;
+        let entry = maildir
+            .find_entry(&folder_path, &filename)
+            .map_err(|e| format!("定位本机归档邮件失败: {e}"))?
+            .ok_or_else(|| format!("本机归档邮件不存在：{folder_path}/{filename}"))?;
+        let raw = maildir
+            .read_entry(&folder_path, &filename)
+            .map_err(|e| format!("读取本机归档邮件失败: {e}"))?;
+        crate::local::parse_local_message_detail(&folder_path, &entry, &raw)
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("读取本机归档邮件详情任务异常: {e}")));
+
+    match res {
+        Ok(detail) => {
+            let _ = ctx
+                .evt_tx
+                .send(WorkerEvent::LocalArchiveMessageLoaded { detail });
+        }
+        Err(message) => {
+            let _ = ctx.evt_tx.send(WorkerEvent::Error {
+                account_id: None,
+                message,
+            });
+        }
+    }
+}
+
+pub(super) async fn handle_create_local_archive_folder(ctx: &WorkerContext, folder_path: String) {
+    let trimmed = folder_path.trim().to_string();
+    if trimmed.is_empty() {
+        let _ = ctx.evt_tx.send(WorkerEvent::Error {
+            account_id: None,
+            message: "本机归档文件夹名称不能为空".to_string(),
+        });
+        return;
+    }
+    let archive_lock = local_archive_lock_for(&ctx.data_dir);
+    let _guard = archive_lock.lock().await;
+    let data_dir = ctx.data_dir.clone();
+    let folder_cl = trimmed.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let root = crate::local::local_archive_root_in(&data_dir);
+        let maildir = crate::local::Maildir::open(&root)
+            .map_err(|e| format!("打开本机归档目录失败 ({}): {e}", root.display()))?;
+        maildir
+            .ensure_folder(&folder_cl)
+            .map_err(|e| format!("创建本机归档文件夹「{folder_cl}」失败: {e}"))?;
+        collect_local_archive_folders(&maildir)
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("创建本机归档文件夹任务异常: {e}")));
+
+    match res {
+        Ok(folders) => {
+            let _ = ctx
+                .evt_tx
+                .send(WorkerEvent::LocalArchiveFoldersLoaded { folders });
+            let _ = ctx.evt_tx.send(WorkerEvent::Status {
+                account_id: None,
+                text: format!("已创建本机归档文件夹「{trimmed}」"),
+            });
+        }
+        Err(message) => {
+            let _ = ctx.evt_tx.send(WorkerEvent::Error {
+                account_id: None,
+                message,
+            });
+        }
+    }
+}
+
+pub(super) async fn handle_delete_local_archive_message(
+    ctx: &WorkerContext,
+    folder_path: String,
+    filename: String,
+) {
+    let archive_lock = local_archive_lock_for(&ctx.data_dir);
+    let _guard = archive_lock.lock().await;
+    let data_dir = ctx.data_dir.clone();
+    let fp_cl = folder_path.clone();
+    let fn_cl = filename.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let root = crate::local::local_archive_root_in(&data_dir);
+        let maildir = crate::local::Maildir::open(&root)
+            .map_err(|e| format!("打开本机归档目录失败 ({}): {e}", root.display()))?;
+        let removed = maildir
+            .delete_entry(&fp_cl, &fn_cl)
+            .map_err(|e| format!("删除本机归档邮件失败: {e}"))?;
+        if !removed {
+            return Err(format!("本机归档邮件不存在：{fp_cl}/{fn_cl}"));
+        }
+        collect_local_archive_folders(&maildir)
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("删除本机归档邮件任务异常: {e}")));
+
+    match res {
+        Ok(folders) => {
+            let _ = ctx
+                .evt_tx
+                .send(WorkerEvent::LocalArchiveFoldersLoaded { folders });
+            let _ = ctx.evt_tx.send(WorkerEvent::LocalArchiveMessageDeleted {
+                folder_path,
+                filename,
+            });
+        }
+        Err(message) => {
+            let _ = ctx.evt_tx.send(WorkerEvent::Error {
+                account_id: None,
+                message,
+            });
+        }
+    }
+}
+
+pub(super) async fn handle_move_local_archive_message(
+    ctx: &WorkerContext,
+    src_folder: String,
+    filename: String,
+    dest_folder: String,
+) {
+    if dest_folder.trim().is_empty() {
+        let _ = ctx.evt_tx.send(WorkerEvent::Error {
+            account_id: None,
+            message: "目标本机归档文件夹不能为空".to_string(),
+        });
+        return;
+    }
+    let archive_lock = local_archive_lock_for(&ctx.data_dir);
+    let _guard = archive_lock.lock().await;
+    let data_dir = ctx.data_dir.clone();
+    let src_cl = src_folder.clone();
+    let fn_cl = filename.clone();
+    let dst_cl = dest_folder.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let root = crate::local::local_archive_root_in(&data_dir);
+        let maildir = crate::local::Maildir::open(&root)
+            .map_err(|e| format!("打开本机归档目录失败 ({}): {e}", root.display()))?;
+        maildir
+            .move_entry(&src_cl, &fn_cl, &dst_cl)
+            .map_err(|e| format!("移动本机归档邮件失败: {e}"))?;
+        collect_local_archive_folders(&maildir)
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("移动本机归档邮件任务异常: {e}")));
+
+    match res {
+        Ok(folders) => {
+            let _ = ctx
+                .evt_tx
+                .send(WorkerEvent::LocalArchiveFoldersLoaded { folders });
+            let _ = ctx.evt_tx.send(WorkerEvent::LocalArchiveMessageMoved {
+                src_folder,
+                filename,
+                dest_folder,
+            });
+        }
+        Err(message) => {
+            let _ = ctx.evt_tx.send(WorkerEvent::Error {
+                account_id: None,
+                message,
+            });
+        }
+    }
+}
+
+pub(super) async fn handle_import_mbox_to_local_archive(
+    ctx: &WorkerContext,
+    mbox_path: PathBuf,
+    target_folder: String,
+) {
+    let target = if target_folder.trim().is_empty() {
+        "INBOX".to_string()
+    } else {
+        target_folder.trim().to_string()
+    };
+    let _ = ctx.evt_tx.send(WorkerEvent::Status {
+        account_id: None,
+        text: format!("正在导入 Mbox 到本机归档「{target}」..."),
+    });
+    let archive_lock = local_archive_lock_for(&ctx.data_dir);
+    let _guard = archive_lock.lock().await;
+    let data_dir = ctx.data_dir.clone();
+    let target_cl = target.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let root = crate::local::local_archive_root_in(&data_dir);
+        let maildir = crate::local::Maildir::open(&root)
+            .map_err(|e| format!("打开本机归档目录失败 ({}): {e}", root.display()))?;
+        let report = crate::local::import_mbox_to_maildir(
+            &maildir,
+            &target_cl,
+            &mbox_path,
+            crate::local::MboxLimits::default(),
+        )?;
+        let folders = collect_local_archive_folders(&maildir)?;
+        Ok::<_, String>((report, folders))
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("导入 Mbox 任务异常: {e}")));
+
+    match res {
+        Ok((report, folders)) => {
+            let _ = ctx
+                .evt_tx
+                .send(WorkerEvent::LocalArchiveFoldersLoaded { folders });
+            let _ = ctx.evt_tx.send(WorkerEvent::MboxImported {
+                target_folder: target,
+                imported: report.imported,
+                skipped: report.skipped,
+            });
+        }
+        Err(e) => {
+            let _ = ctx.evt_tx.send(WorkerEvent::Error {
+                account_id: None,
+                message: format!("导入 Mbox 失败：{e}"),
+            });
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ExportCacheTarget {
+    message_id: u32,
+    account_id: u32,
+    folder_path: String,
+    uid: u32,
+    seen: bool,
+}
+
+enum ExportWriterSink {
+    Mbox {
+        tmp_path: PathBuf,
+        dest_path: PathBuf,
+        writer: std::io::BufWriter<std::fs::File>,
+    },
+    Maildir {
+        maildir: crate::local::Maildir,
+        folder: String,
+    },
+}
+
+impl ExportWriterSink {
+    fn open(
+        format: crate::ArchiveExportFormat,
+        dest_path: &Path,
+        maildir_folder: &str,
+    ) -> Result<Self, String> {
+        match format {
+            crate::ArchiveExportFormat::Mbox => {
+                if dest_path.is_dir() {
+                    return Err(format!(
+                        "目标路径是目录而非 .mbox 文件 ({})",
+                        dest_path.display()
+                    ));
+                }
+                let parent = dest_path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("创建导出目录失败 ({}): {e}", parent.display()))?;
+                let (tmp_path, file) =
+                    crate::local::create_sibling_temp_file(parent, "archive-export")?;
+                Ok(Self::Mbox {
+                    tmp_path,
+                    dest_path: dest_path.to_path_buf(),
+                    writer: std::io::BufWriter::new(file),
+                })
+            }
+            crate::ArchiveExportFormat::Maildir => {
+                if dest_path.is_file() {
+                    return Err(format!(
+                        "目标路径是文件而非 Maildir 目录 ({})",
+                        dest_path.display()
+                    ));
+                }
+                let maildir = crate::local::Maildir::open(dest_path)
+                    .map_err(|e| format!("初始化导出 Maildir 目录失败: {e}"))?;
+                let folder = if maildir_folder.trim().is_empty() {
+                    "INBOX".to_string()
+                } else {
+                    maildir_folder.trim().to_string()
+                };
+                maildir
+                    .ensure_folder(&folder)
+                    .map_err(|e| format!("创建导出 Maildir 文件夹「{folder}」失败: {e}"))?;
+                Ok(Self::Maildir { maildir, folder })
+            }
+        }
+    }
+
+    fn write_message(&mut self, raw: &[u8], seen: bool) -> Result<(), String> {
+        match self {
+            Self::Mbox { writer, .. } => crate::local::export_mbox_message_to_writer(writer, raw)
+                .map_err(|e| format!("写入 .mbox 导出文件失败: {e}")),
+            Self::Maildir { maildir, folder } => maildir
+                .deliver(folder, raw, seen)
+                .map(|_| ())
+                .map_err(|e| format!("写入 Maildir 导出文件失败: {e}")),
+        }
+    }
+
+    fn commit(self) -> Result<(), String> {
+        match self {
+            Self::Mbox {
+                tmp_path,
+                dest_path,
+                mut writer,
+            } => {
+                use std::io::Write;
+                if let Err(e) = writer.flush() {
+                    drop(writer);
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(format!("刷新导出缓冲失败: {e}"));
+                }
+                let file = match writer.into_inner() {
+                    Ok(f) => f,
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&tmp_path);
+                        return Err(format!("完成导出缓冲失败: {e}"));
+                    }
+                };
+                if let Err(e) = file.sync_all() {
+                    drop(file);
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(format!("同步导出文件到磁盘失败: {e}"));
+                }
+                drop(file);
+                crate::local::atomic_replace_file(&tmp_path, &dest_path)
+                    .map_err(|e| format!("写入导出文件失败 ({}): {e}", dest_path.display()))
+            }
+            Self::Maildir { .. } => Ok(()),
+        }
+    }
+
+    fn abort(self) {
+        if let Self::Mbox {
+            tmp_path, writer, ..
+        } = self
+        {
+            drop(writer);
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+    }
+}
+
+struct ExportBatchOptions<'a> {
+    format: crate::ArchiveExportFormat,
+    dest_path: &'a Path,
+    maildir_folder: &'a str,
+    limits: crate::local::MboxLimits,
+    throttle_delay: Duration,
+}
+
+async fn export_cached_messages_with_fetcher<F, Fut>(
+    targets: Vec<ExportCacheTarget>,
+    opts: ExportBatchOptions<'_>,
+    mut initial_errors: Vec<String>,
+    mut fetch_raw: F,
+) -> Result<(usize, usize, Vec<String>), String>
+where
+    F: FnMut(ExportCacheTarget) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<u8>, String>>,
+{
+    let ExportBatchOptions {
+        format,
+        dest_path,
+        maildir_folder,
+        limits,
+        throttle_delay,
+    } = opts;
+    if targets.len() > limits.max_messages {
+        return Err(format!(
+            "待导出邮件数（{} 封）超过单次导出上限（{} 封）",
+            targets.len(),
+            limits.max_messages
+        ));
+    }
+
+    let mut sink = ExportWriterSink::open(format, dest_path, maildir_folder)?;
+    let mut exported = 0usize;
+    let mut failed = initial_errors.len();
+    let mut errors: Vec<String> = initial_errors
+        .drain(..)
+        .take(MAX_RECORDED_EXPORT_ERRORS)
+        .collect();
+    let mut total_bytes = 0u64;
+
+    for (idx, target) in targets.into_iter().enumerate() {
+        if idx > 0 && !throttle_delay.is_zero() {
+            tokio::time::sleep(throttle_delay).await;
+        }
+        let msg_id = target.message_id;
+        let seen = target.seen;
+        let raw = match fetch_raw(target).await {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                failed += 1;
+                if errors.len() < MAX_RECORDED_EXPORT_ERRORS {
+                    errors.push(format!("邮件 #{msg_id}: {e}"));
+                }
+                continue;
+            }
+        };
+        if raw.len() > limits.max_message_bytes {
+            failed += 1;
+            if errors.len() < MAX_RECORDED_EXPORT_ERRORS {
+                errors.push(format!(
+                    "邮件 #{msg_id} 体积（{} 字节）超过单封导出上限（{} 字节）",
+                    raw.len(),
+                    limits.max_message_bytes
+                ));
+            }
+            continue;
+        }
+        let next_total = total_bytes.saturating_add(raw.len() as u64);
+        if next_total > limits.max_total_bytes {
+            sink.abort();
+            return Err(format!(
+                "导出总大小超过上限（{} 字节），已中止导出",
+                limits.max_total_bytes
+            ));
+        }
+        if let Err(e) = sink.write_message(&raw, seen) {
+            sink.abort();
+            return Err(e);
+        }
+        total_bytes = next_total;
+        exported += 1;
+    }
+
+    if exported == 0 {
+        sink.abort();
+        let detail = errors
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "未能成功获取任何可导出的邮件原文".to_string());
+        return Err(format!("导出失败：{detail}"));
+    }
+
+    sink.commit()?;
+    Ok((exported, failed, errors))
+}
+
+fn export_local_archive_folder_blocking(
+    data_dir: &Path,
+    folder_path: &str,
+    format: crate::ArchiveExportFormat,
+    dest_path: &Path,
+    limits: crate::local::MboxLimits,
+) -> Result<usize, String> {
+    let root = crate::local::local_archive_root_in(data_dir);
+    let src_md = crate::local::Maildir::open(&root)
+        .map_err(|e| format!("打开本机归档目录失败 ({}): {e}", root.display()))?;
+    match format {
+        crate::ArchiveExportFormat::Mbox => src_md.export_folder_to_mbox(folder_path, dest_path),
+        crate::ArchiveExportFormat::Maildir => {
+            let entries = src_md
+                .list_entries(folder_path)
+                .map_err(|e| format!("列出归档文件夹「{folder_path}」邮件失败: {e}"))?;
+            if entries.is_empty() {
+                return Err(format!("归档文件夹「{folder_path}」中没有可导出的邮件"));
+            }
+            if entries.len() > limits.max_messages {
+                return Err(format!(
+                    "待导出邮件数（{} 封）超过单次导出上限（{} 封）",
+                    entries.len(),
+                    limits.max_messages
+                ));
+            }
+            if dest_path.is_file() {
+                return Err(format!(
+                    "目标路径是文件而非 Maildir 目录 ({})",
+                    dest_path.display()
+                ));
+            }
+            let dst_md = crate::local::Maildir::open(dest_path)
+                .map_err(|e| format!("初始化导出 Maildir 目录失败: {e}"))?;
+            dst_md
+                .ensure_folder(folder_path)
+                .map_err(|e| format!("创建目标 Maildir 文件夹「{folder_path}」失败: {e}"))?;
+            let mut total_bytes = 0u64;
+            let mut exported = 0usize;
+            for entry in entries {
+                let raw = src_md
+                    .read_entry(folder_path, &entry.filename)
+                    .map_err(|e| format!("读取归档邮件 {} 失败: {e}", entry.filename))?;
+                if raw.len() > limits.max_message_bytes {
+                    return Err(format!(
+                        "邮件 {} 体积（{} 字节）超过单封导出上限（{} 字节）",
+                        entry.filename,
+                        raw.len(),
+                        limits.max_message_bytes
+                    ));
+                }
+                total_bytes = total_bytes.saturating_add(raw.len() as u64);
+                if total_bytes > limits.max_total_bytes {
+                    return Err(format!(
+                        "导出总大小超过上限（{} 字节），已中止导出",
+                        limits.max_total_bytes
+                    ));
+                }
+                dst_md
+                    .deliver(folder_path, &raw, !entry.unread)
+                    .map_err(|e| format!("写入 Maildir 导出条目失败: {e}"))?;
+                exported += 1;
+            }
+            Ok(exported)
+        }
+    }
+}
+
+pub(super) async fn handle_export_archive(
+    ctx: &WorkerContext,
+    source: crate::ArchiveExportSource,
+    format: crate::ArchiveExportFormat,
+    dest_path: PathBuf,
+) {
+    let _ = ctx.evt_tx.send(WorkerEvent::Status {
+        account_id: None,
+        text: "正在准备导出邮件归档...".to_string(),
+    });
+
+    if let crate::ArchiveExportSource::LocalArchiveFolder { folder_path } = source {
+        let data_dir = ctx.data_dir.clone();
+        let dest_cl = dest_path.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            export_local_archive_folder_blocking(
+                &data_dir,
+                &folder_path,
+                format,
+                &dest_cl,
+                crate::local::MboxLimits::default(),
+            )
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("导出本机归档任务异常: {e}")));
+        match res {
+            Ok(exported) => {
+                let _ = ctx.evt_tx.send(WorkerEvent::ArchiveExported {
+                    format,
+                    dest_path,
+                    exported,
+                    failed: 0,
+                    errors: Vec::new(),
+                });
+            }
+            Err(message) => {
+                let _ = ctx.evt_tx.send(WorkerEvent::Error {
+                    account_id: None,
+                    message,
+                });
+            }
+        }
+        return;
+    }
+
+    let (targets, target_folder_name, initial_errors) = match source {
+        crate::ArchiveExportSource::AccountFolder {
+            account_id,
+            folder_id,
+        } => {
+            let res = ctx
+                .main_cache
+                .run(move |cache| {
+                    let folders = cache.list_folders(account_id)?;
+                    let Some(folder) = folders.into_iter().find(|f| f.id == folder_id) else {
+                        return Err(format!("未找到账号 #{account_id} 下的文件夹 #{folder_id}"));
+                    };
+                    let rows = cache.folder_filter_candidates(folder_id)?;
+                    let targets: Vec<ExportCacheTarget> = rows
+                        .into_iter()
+                        .map(|r| ExportCacheTarget {
+                            message_id: r.message_id,
+                            account_id,
+                            folder_path: r.folder_path,
+                            uid: r.uid,
+                            seen: !r.unread,
+                        })
+                        .collect();
+                    Ok((targets, folder.path, Vec::<String>::new()))
+                })
+                .await;
+            match res {
+                Ok(tuple) => tuple,
+                Err(message) => {
+                    let _ = ctx.evt_tx.send(WorkerEvent::Error {
+                        account_id: Some(account_id),
+                        message,
+                    });
+                    return;
+                }
+            }
+        }
+        crate::ArchiveExportSource::Messages { message_ids } => {
+            let mut deduped = Vec::new();
+            let mut seen_ids = HashSet::new();
+            for id in message_ids {
+                if seen_ids.insert(id) {
+                    deduped.push(id);
+                }
+            }
+            if deduped.is_empty() {
+                let _ = ctx.evt_tx.send(WorkerEvent::Error {
+                    account_id: None,
+                    message: "请先选择要导出的邮件".to_string(),
+                });
+                return;
+            }
+            let res = ctx
+                .main_cache
+                .run(move |cache| {
+                    let mut targets = Vec::new();
+                    let mut missing = Vec::new();
+                    for msg_id in deduped {
+                        match cache.get_message_detail(msg_id)? {
+                            Some((detail, uid, _)) => {
+                                targets.push(ExportCacheTarget {
+                                    message_id: msg_id,
+                                    account_id: detail.account_id,
+                                    folder_path: detail.folder_path,
+                                    uid,
+                                    seen: true,
+                                });
+                            }
+                            None => missing.push(format!("邮件 #{msg_id}: 本地缓存中不存在")),
+                        }
+                    }
+                    Ok((targets, "INBOX".to_string(), missing))
+                })
+                .await;
+            match res {
+                Ok(tuple) => tuple,
+                Err(message) => {
+                    let _ = ctx.evt_tx.send(WorkerEvent::Error {
+                        account_id: None,
+                        message,
+                    });
+                    return;
+                }
+            }
+        }
+        crate::ArchiveExportSource::LocalArchiveFolder { .. } => unreachable!(),
+    };
+
+    if targets.is_empty() {
+        let message = initial_errors
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| "所选文件夹或邮件列表中没有可导出的已缓存邮件".to_string());
+        let _ = ctx.evt_tx.send(WorkerEvent::Error {
+            account_id: None,
+            message,
+        });
+        return;
+    }
+
+    let accounts = match load_accounts_async(&ctx.data_dir).await {
+        Ok(list) => list,
+        Err(message) => {
+            let _ = ctx.evt_tx.send(WorkerEvent::Error {
+                account_id: None,
+                message,
+            });
+            return;
+        }
+    };
+    let account_map: HashMap<u32, AccountConfig> =
+        accounts.into_iter().map(|a| (a.id, a)).collect();
+
+    let data_dir = ctx.data_dir.clone();
+    let main_cache = ctx.main_cache.clone();
+    let tokens = ctx.tokens.clone();
+    let res = export_cached_messages_with_fetcher(
+        targets,
+        ExportBatchOptions {
+            format,
+            dest_path: &dest_path,
+            maildir_folder: &target_folder_name,
+            limits: crate::local::MboxLimits::default(),
+            throttle_delay: EXPORT_REMOTE_FETCH_DELAY,
+        },
+        initial_errors,
+        move |target| {
+            let account_opt = account_map.get(&target.account_id).cloned();
+            let data_dir = data_dir.clone();
+            let main_cache = main_cache.clone();
+            let tokens = tokens.clone();
+            async move {
+                let Some(account) = account_opt else {
+                    return Err(format!("账号 #{} 未找到配置", target.account_id));
+                };
+                fetch_raw_message_bytes(
+                    &data_dir,
+                    &main_cache,
+                    &tokens,
+                    &account,
+                    target.message_id,
+                    target.uid,
+                    &target.folder_path,
+                )
+                .await
+            }
+        },
+    )
+    .await;
+
+    match res {
+        Ok((exported, failed, errors)) => {
+            let _ = ctx.evt_tx.send(WorkerEvent::ArchiveExported {
+                format,
+                dest_path,
+                exported,
+                failed,
+                errors,
+            });
+        }
+        Err(message) => {
+            let _ = ctx.evt_tx.send(WorkerEvent::Error {
+                account_id: None,
+                message,
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod local_archive_tests {
+    use super::*;
+    use crate::cache::{CacheStore, CachedHeaderInput, RemoteFolder};
+    use crate::{ArchiveExportFormat, ArchiveExportSource};
+
+    fn test_worker_ctx(
+        data_dir: &Path,
+    ) -> (WorkerContext, tokio::sync::mpsc::Receiver<WorkerEvent>) {
+        std::fs::create_dir_all(data_dir).unwrap();
+        let cache = CacheStore::open_for_data_dir(data_dir).unwrap();
+        let main_cache = CacheHandle::new(data_dir.to_path_buf(), Some(cache));
+        let tokens = SharedTokenCache::for_data_dir(data_dir.to_path_buf());
+        let tasks = TaskRegistry::default();
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let (raw_evt_tx, evt_rx) = tokio::sync::mpsc::channel(64);
+        let evt_tx = EventSender::new(raw_evt_tx, None);
+        let (internal_tx, _internal_rx) = tokio::sync::mpsc::channel(16);
+        let (local_write_tx, _local_write_rx) = tokio::sync::mpsc::unbounded_channel();
+        let background = BackgroundTasks::new(
+            data_dir.to_path_buf(),
+            tokens.clone(),
+            tasks.clone(),
+            shutdown_rx.clone(),
+            evt_tx.clone(),
+        );
+        let imap_sessions =
+            ShortLivedImapPool::new(Duration::from_secs(5), tasks.clone(), shutdown_rx);
+        let ctx = WorkerContext {
+            data_dir: data_dir.to_path_buf(),
+            main_cache,
+            tokens,
+            imap_sessions,
+            in_flight_bodies: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            outbox_pgp_overrides: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            outbox_pgp_passphrases: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            account_slots: SlotLocks::default(),
+            outbox_slots: SlotLocks::default(),
+            tasks,
+            background,
+            internal_tx,
+            local_write_tx,
+            evt_tx,
+        };
+        (ctx, evt_rx)
+    }
+
+    fn drain_events(rx: &mut tokio::sync::mpsc::Receiver<WorkerEvent>) -> Vec<WorkerEvent> {
+        let mut out = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            out.push(ev);
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn worker_local_archive_import_list_read_move_delete_and_export_roundtrip() {
+        let temp_root =
+            std::env::temp_dir().join(format!("hylki-worker-local-archive-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_root);
+        let (ctx, mut evt_rx) = test_worker_ctx(&temp_root);
+
+        let raw1 = b"From: Alice <alice@example.com>\r\nTo: Bob <bob@example.com>\r\nSubject: Worker Roundtrip 1\r\nMessage-ID: <w1@example.com>\r\n\r\nHello local archive!\r\n";
+        let raw2 = b"From: Carol <carol@example.com>\r\nSubject: Worker Roundtrip 2\r\n\r\nFrom body line\r\n";
+        let mbox_src = temp_root.join("input.mbox");
+        std::fs::write(&mbox_src, crate::local::export_mbox(&[raw1, raw2])).unwrap();
+
+        handle_import_mbox_to_local_archive(&ctx, mbox_src, "Imported/2026".to_string()).await;
+        let events = drain_events(&mut evt_rx);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            WorkerEvent::MboxImported {
+                target_folder,
+                imported: 2,
+                skipped: 0
+            } if target_folder == "Imported/2026"
+        )));
+
+        handle_list_local_archive_folders(&ctx).await;
+        let events = drain_events(&mut evt_rx);
+        let folders = events
+            .iter()
+            .find_map(|e| match e {
+                WorkerEvent::LocalArchiveFoldersLoaded { folders } => Some(folders.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let imported_folder = folders
+            .iter()
+            .find(|f| f.path == "Imported/2026")
+            .expect("Imported/2026 folder present");
+        assert_eq!(imported_folder.total_count, 2);
+
+        handle_list_local_archive_messages(&ctx, "Imported/2026".to_string(), 0, 50).await;
+        let events = drain_events(&mut evt_rx);
+        let page = events
+            .iter()
+            .find_map(|e| match e {
+                WorkerEvent::LocalArchiveMessagesLoaded { page } => Some(page.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(page.total, 2);
+        let target_entry = page
+            .items
+            .iter()
+            .find(|m| m.subject == "Worker Roundtrip 1")
+            .unwrap()
+            .clone();
+
+        handle_load_local_archive_message(
+            &ctx,
+            "Imported/2026".to_string(),
+            target_entry.filename.clone(),
+        )
+        .await;
+        let events = drain_events(&mut evt_rx);
+        let detail = events
+            .iter()
+            .find_map(|e| match e {
+                WorkerEvent::LocalArchiveMessageLoaded { detail } => Some(detail.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(detail.rfc_message_id, "w1@example.com");
+        assert!(detail.body_text.contains("Hello local archive!"));
+
+        // Export local archive folder -> .mbox, then re-import into AnotherFolder.
+        let mbox_out = temp_root.join("exported.mbox");
+        handle_export_archive(
+            &ctx,
+            ArchiveExportSource::LocalArchiveFolder {
+                folder_path: "Imported/2026".to_string(),
+            },
+            ArchiveExportFormat::Mbox,
+            mbox_out.clone(),
+        )
+        .await;
+        let events = drain_events(&mut evt_rx);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            WorkerEvent::ArchiveExported {
+                format: ArchiveExportFormat::Mbox,
+                exported: 2,
+                failed: 0,
+                ..
+            }
+        )));
+
+        handle_import_mbox_to_local_archive(&ctx, mbox_out, "Reimported".to_string()).await;
+        let events = drain_events(&mut evt_rx);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            WorkerEvent::MboxImported {
+                target_folder,
+                imported: 2,
+                skipped: 0
+            } if target_folder == "Reimported"
+        )));
+
+        // Move one entry and delete it from destination.
+        handle_move_local_archive_message(
+            &ctx,
+            "Imported/2026".to_string(),
+            target_entry.filename.clone(),
+            "MovedBox".to_string(),
+        )
+        .await;
+        let events = drain_events(&mut evt_rx);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            WorkerEvent::LocalArchiveMessageMoved { dest_folder, .. } if dest_folder == "MovedBox"
+        )));
+
+        handle_delete_local_archive_message(&ctx, "MovedBox".to_string(), target_entry.filename)
+            .await;
+        let events = drain_events(&mut evt_rx);
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, WorkerEvent::LocalArchiveMessageDeleted { .. })));
+
+        ctx.main_cache.checkpoint_and_close(true, true).await;
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[tokio::test]
+    async fn cached_export_with_fetcher_handles_mbox_maildir_partial_failures_and_limits() {
+        let temp_root =
+            std::env::temp_dir().join(format!("hylki-worker-cache-export-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_root);
+        std::fs::create_dir_all(&temp_root).unwrap();
+
+        let mut cache = CacheStore::open_in_memory().unwrap();
+        let folders = cache
+            .sync_folders(
+                1,
+                &[RemoteFolder {
+                    name: "收件箱".to_string(),
+                    path: "INBOX".to_string(),
+                    unread_count: 1,
+                    total_count: 2,
+                }],
+            )
+            .unwrap();
+        let inbox_id = folders[0].id;
+        cache
+            .commit_folder_headers(
+                1,
+                inbox_id,
+                1,
+                &[
+                    CachedHeaderInput {
+                        uid: 101,
+                        message_id: "<c1@example.com>".into(),
+                        in_reply_to: String::new(),
+                        references_header: String::new(),
+                        sender: "a@example.com".into(),
+                        recipients: "u@example.com".into(),
+                        cc: String::new(),
+                        subject: "Cached One".into(),
+                        preview: "one".into(),
+                        date_ts: 1_700_000_001,
+                        date_display: "11-14 00:00".into(),
+                        unread: false,
+                        flagged: false,
+                        has_attachment: false,
+                    },
+                    CachedHeaderInput {
+                        uid: 102,
+                        message_id: "<c2@example.com>".into(),
+                        in_reply_to: String::new(),
+                        references_header: String::new(),
+                        sender: "b@example.com".into(),
+                        recipients: "u@example.com".into(),
+                        cc: String::new(),
+                        subject: "Cached Two".into(),
+                        preview: "two".into(),
+                        date_ts: 1_700_000_002,
+                        date_display: "11-14 00:01".into(),
+                        unread: true,
+                        flagged: false,
+                        has_attachment: false,
+                    },
+                ],
+                None,
+            )
+            .unwrap();
+
+        let rows = cache.folder_filter_candidates(inbox_id).unwrap();
+        let targets: Vec<ExportCacheTarget> = rows
+            .into_iter()
+            .map(|r| ExportCacheTarget {
+                message_id: r.message_id,
+                account_id: 1,
+                folder_path: r.folder_path,
+                uid: r.uid,
+                seen: !r.unread,
+            })
+            .collect();
+        assert_eq!(targets.len(), 2);
+
+        // 1) Partial failure is explicitly reported (never swallowed) while valid item exports to .mbox.
+        let mbox_out = temp_root.join("partial.mbox");
+        let (exported, failed, errors) = export_cached_messages_with_fetcher(
+            targets.clone(),
+            ExportBatchOptions {
+                format: ArchiveExportFormat::Mbox,
+                dest_path: &mbox_out,
+                maildir_folder: "INBOX",
+                limits: crate::local::MboxLimits::default(),
+                throttle_delay: Duration::ZERO,
+            },
+            Vec::new(),
+            |t| async move {
+                if t.uid == 101 {
+                    Ok(b"From: a@example.com\r\nSubject: Cached One\r\n\r\nPayload 1\r\n".to_vec())
+                } else {
+                    Err("模拟网络中断".to_string())
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(exported, 1);
+        assert_eq!(failed, 1);
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("模拟网络中断"));
+
+        // Re-import the exported .mbox to verify roundtrip.
+        let verify_md = crate::local::Maildir::open(temp_root.join("verify_md")).unwrap();
+        let imp = crate::local::import_mbox_to_maildir(
+            &verify_md,
+            "INBOX",
+            &mbox_out,
+            crate::local::MboxLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(imp.imported, 1);
+
+        // 2) Full Maildir export preserves both messages.
+        let maildir_out = temp_root.join("exported_maildir");
+        let (exported, failed, errors) = export_cached_messages_with_fetcher(
+            targets.clone(),
+            ExportBatchOptions {
+                format: ArchiveExportFormat::Maildir,
+                dest_path: &maildir_out,
+                maildir_folder: "INBOX",
+                limits: crate::local::MboxLimits::default(),
+                throttle_delay: Duration::ZERO,
+            },
+            Vec::new(),
+            |t| async move {
+                Ok(format!("Subject: UID {}\r\n\r\nBody {}\r\n", t.uid, t.uid).into_bytes())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(exported, 2);
+        assert_eq!(failed, 0);
+        assert!(errors.is_empty());
+        let exported_md = crate::local::Maildir::open(&maildir_out).unwrap();
+        let stats = exported_md.folder_stats("INBOX").unwrap();
+        assert_eq!(stats.total_count, 2);
+        assert_eq!(stats.unread_count, 1);
+
+        // 3) Total size limit aborts cleanly without creating target .mbox file.
+        let blocked_out = temp_root.join("blocked.mbox");
+        let err = export_cached_messages_with_fetcher(
+            targets,
+            ExportBatchOptions {
+                format: ArchiveExportFormat::Mbox,
+                dest_path: &blocked_out,
+                maildir_folder: "INBOX",
+                limits: crate::local::MboxLimits {
+                    max_total_bytes: 10,
+                    max_message_bytes: 1024,
+                    max_messages: 10,
+                },
+                throttle_delay: Duration::ZERO,
+            },
+            Vec::new(),
+            |t| async move {
+                Ok(format!("Subject: UID {}\r\n\r\n0123456789abcdef\r\n", t.uid).into_bytes())
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("超过上限"), "{err}");
+        assert!(!blocked_out.exists());
+
+        let _ = std::fs::remove_dir_all(&temp_root);
     }
 }
