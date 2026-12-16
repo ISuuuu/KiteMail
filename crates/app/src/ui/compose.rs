@@ -1201,7 +1201,10 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                 .prefs
                 .cloud_accounts
                 .iter()
-                .find(|a| a.enabled && a.provider == "Nextcloud");
+                .find(|a| {
+                    a.enabled
+                        && kitemail_mail_core::cloud_storage::is_cloud_account_configured(a)
+                });
             let account_name = account
                 .map(|a| a.name.clone())
                 .unwrap_or_else(|| "云盘".to_string());

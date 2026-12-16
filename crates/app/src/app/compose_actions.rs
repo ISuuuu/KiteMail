@@ -1023,21 +1023,36 @@ impl HylkiApp {
         }
     }
 
-    // ---- 审计第 18 项：超大附件转存 Nextcloud 并插入分享链接 ----
+    // ---- 审计第 18 项：超大附件转存云盘（Nextcloud / WebDAV / S3 / Dropbox）并插入分享链接 ----
 
-    /// 当前可用的云盘账号：已启用的 Nextcloud（其他提供商本阶段暂未开放）。
+    /// 读取云盘账号凭据：Dropbox 走 OAuth Refresh Token，其余走按地址与用户名绑定的系统凭据。
+    pub(super) fn load_cloud_account_secret(
+        account: &config::CloudStorageAccount,
+    ) -> Result<Option<String>, String> {
+        if kitemail_mail_core::cloud_storage::CloudProviderKind::parse(&account.provider)
+            == Some(kitemail_mail_core::cloud_storage::CloudProviderKind::Dropbox)
+        {
+            secrets::load_cloud_oauth_refresh_token(account.id)
+        } else {
+            secrets::load_cloud_secret_bound(account.id, &account.server_url, &account.username)
+        }
+    }
+
+    /// 当前可用的云盘账号：首个已启用且关键字段配置完整的云存储账号。
     pub(super) fn ready_cloud_account(&self) -> Option<config::CloudStorageAccount> {
         self.prefs
             .cloud_accounts
             .iter()
-            .find(|a| a.enabled && a.provider == "Nextcloud")
+            .find(|a| {
+                a.enabled && kitemail_mail_core::cloud_storage::is_cloud_account_configured(a)
+            })
             .cloned()
     }
 
     /// 附件统一入口的超阈值判断：本次新增附件合计体积超过自动上传阈值，
-    /// 且配置了可用的 Nextcloud 账号（含本地绑定密码）时，只挂出确认横幅
+    /// 且配置了可用的云盘账号（含本地凭据）时，只挂出确认横幅
     /// （中文说明将上传并替换为分享链接），用户确认前不改动任何附件；
-    /// 若账号缺少本地密码，则提示前往云存储设置补全密码，不弹确认横幅。
+    /// 若账号缺少本地凭据，则提示前往云存储设置补全后再上传，不弹确认横幅。
     pub(crate) fn maybe_prompt_cloud_upload(
         &mut self,
         added_paths: &[String],
@@ -1058,9 +1073,7 @@ impl HylkiApp {
         let generation = self.compose_session.compose_session_generation;
         cx.spawn(async move |this, cx| {
             let paths_bg = paths.clone();
-            let account_id = account.id;
-            let account_url = account.server_url.clone();
-            let account_user = account.username.clone();
+            let account_bg = account.clone();
             let (added_total_bytes, size_by_path, secret_res) = cx
                 .background_executor()
                 .spawn(async move {
@@ -1074,11 +1087,7 @@ impl HylkiApp {
                         .iter()
                         .map(|p| size_by_path.get(p).copied().unwrap_or(0))
                         .fold(0u64, u64::saturating_add);
-                    let secret_res = secrets::load_cloud_secret_bound(
-                        account_id,
-                        &account_url,
-                        &account_user,
-                    );
+                    let secret_res = Self::load_cloud_account_secret(&account_bg);
                     (added_total, size_by_path, secret_res)
                 })
                 .await;
@@ -1106,13 +1115,27 @@ impl HylkiApp {
                             cx.notify();
                         }
                         Ok(None) => {
+                            let is_dropbox =
+                                kitemail_mail_core::cloud_storage::CloudProviderKind::parse(
+                                    &account.provider,
+                                ) == Some(
+                                    kitemail_mail_core::cloud_storage::CloudProviderKind::Dropbox,
+                                );
+                            let msg = if is_dropbox {
+                                format!(
+                                    "云盘「{}」尚未完成 OAuth 授权，请前往「设置 → 云存储」完成授权后再上传",
+                                    account.name
+                                )
+                            } else {
+                                format!(
+                                    "云盘「{}」尚未配置凭据，请前往「设置 → 云存储」补全凭据后再上传",
+                                    account.name
+                                )
+                            };
                             app.push_compose_or_main_toast(
                                 "compose-cloud-missing-secret",
                                 ToastKind::Warning,
-                                format!(
-                                    "云盘「{}」尚未配置密码，请前往「设置 → 云存储」补全密码后再上传",
-                                    account.name
-                                ),
+                                msg,
                                 None,
                                 cx,
                             );
@@ -1172,25 +1195,28 @@ impl HylkiApp {
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    let uploaded = secrets::load_cloud_secret_bound(
-                        account.id,
-                        &account.server_url,
-                        &account.username,
-                    )
-                    .and_then(|secret| {
-                        secret.ok_or_else(|| {
-                            "云账号尚未配置密码（应用密码），请到设置中补填".to_string()
+                    let uploaded = Self::load_cloud_account_secret(&account)
+                        .and_then(|secret| {
+                            secret.ok_or_else(|| {
+                                if kitemail_mail_core::cloud_storage::CloudProviderKind::parse(
+                                    &account.provider,
+                                ) == Some(
+                                    kitemail_mail_core::cloud_storage::CloudProviderKind::Dropbox,
+                                ) {
+                                    "Dropbox 账号尚未完成 OAuth 授权，请到设置中重新授权"
+                                        .to_string()
+                                } else {
+                                    "云账号尚未配置凭据，请到设置中补填".to_string()
+                                }
+                            })
                         })
-                    })
-                    .and_then(|secret| {
-                        cloud_nextcloud::upload_and_share(
-                            &account.server_url,
-                            &account.username,
-                            &account.bucket_or_path,
-                            &secret,
-                            std::path::Path::new(&path),
-                        )
-                    });
+                        .and_then(|secret| {
+                            kitemail_mail_core::cloud_storage::upload_and_share_cloud_account(
+                                &account,
+                                &secret,
+                                std::path::Path::new(&path),
+                            )
+                        });
                     (path, uploaded)
                 })
                 .await;
@@ -1223,7 +1249,7 @@ impl HylkiApp {
                             if app.compose_attachments.len() < before_len {
                                 let line = cloud_nextcloud::compose_link_line(
                                     &share.file_name,
-                                    &share.url,
+                                    &share.share_url,
                                     share.size_bytes,
                                 );
                                 let current = app.compose_body.read(cx).value().to_string();
@@ -4272,5 +4298,72 @@ mod compose_translate_tests {
             ),
             1
         );
+    }
+
+    #[test]
+    fn ready_cloud_account_predicate_supports_all_four_providers() {
+        use kitemail_mail_core::cloud_storage::is_cloud_account_configured;
+
+        let nextcloud = config::CloudStorageAccount {
+            id: 1,
+            provider: "Nextcloud".to_string(),
+            name: "NC".to_string(),
+            server_url: "https://cloud.example.com".to_string(),
+            username: "alice".to_string(),
+            bucket_or_path: "/Mail".to_string(),
+            enabled: true,
+        };
+        let webdav = config::CloudStorageAccount {
+            id: 2,
+            provider: "WebDAV".to_string(),
+            name: "DAV".to_string(),
+            server_url: "https://dav.example.com".to_string(),
+            username: "alice".to_string(),
+            bucket_or_path: "/Mail|https://dl.example.com".to_string(),
+            enabled: true,
+        };
+        let s3 = config::CloudStorageAccount {
+            id: 3,
+            provider: "S3".to_string(),
+            name: "S3".to_string(),
+            server_url: "https://s3.example.com".to_string(),
+            username: "AKIAEXAMPLE".to_string(),
+            bucket_or_path: "my-bucket@us-east-1/mail".to_string(),
+            enabled: true,
+        };
+        let dropbox = config::CloudStorageAccount {
+            id: 4,
+            provider: "Dropbox".to_string(),
+            name: "Dropbox".to_string(),
+            server_url: String::new(),
+            username: "dbx_app_key".to_string(),
+            bucket_or_path: "/Mail".to_string(),
+            enabled: true,
+        };
+
+        assert!(is_cloud_account_configured(&nextcloud));
+        assert!(is_cloud_account_configured(&webdav));
+        assert!(is_cloud_account_configured(&s3));
+        assert!(is_cloud_account_configured(&dropbox));
+
+        let mut s3_missing_bucket = s3.clone();
+        s3_missing_bucket.bucket_or_path.clear();
+        assert!(!is_cloud_account_configured(&s3_missing_bucket));
+
+        let mut dropbox_missing_app_key = dropbox.clone();
+        dropbox_missing_app_key.username.clear();
+        assert!(!is_cloud_account_configured(&dropbox_missing_app_key));
+
+        let mut webdav_bad_url = webdav.clone();
+        webdav_bad_url.server_url = "http://dav.example.com".to_string();
+        assert!(!is_cloud_account_configured(&webdav_bad_url));
+
+        let mut disabled_nextcloud = nextcloud.clone();
+        disabled_nextcloud.enabled = false;
+        let accounts = [disabled_nextcloud, webdav, s3, dropbox];
+        let selected = accounts
+            .iter()
+            .find(|a| a.enabled && is_cloud_account_configured(a));
+        assert_eq!(selected.map(|a| a.id), Some(2));
     }
 }
