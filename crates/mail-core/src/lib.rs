@@ -10,6 +10,7 @@ pub mod avatar;
 pub mod cache;
 pub mod carddav;
 pub mod cloud_nextcloud;
+pub mod cloud_storage;
 pub mod config;
 pub mod contacts_io;
 pub mod demo;
