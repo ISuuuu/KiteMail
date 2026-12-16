@@ -51,7 +51,6 @@ pub use prefs::{
 #[cfg(test)]
 use storage::atomic_write_file;
 pub(crate) use storage::normalized_path_key;
-#[cfg(any(test, feature = "experimental-protocols"))]
 pub(crate) use storage::sanitize_windows_component;
 pub use storage::{
     account_mail_dir_in, accounts_file_in, app_storage_summary_in, avatar_path_in, avatars_dir_in,
