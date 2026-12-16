@@ -41,6 +41,13 @@ pub(crate) struct AccountFormState {
     pub(crate) imap_tls: bool,
     pub(crate) imap_user: Entity<InputState>,
     pub(crate) imap_pass: Entity<InputState>,
+    pub(crate) pop3_host: Entity<InputState>,
+    pub(crate) pop3_port: Entity<InputState>,
+    pub(crate) pop3_tls: bool,
+    pub(crate) pop3_user: Entity<InputState>,
+    pub(crate) pop3_pass: Entity<InputState>,
+    pub(crate) pop3_leave_on_server: bool,
+    pub(crate) pop3_delete_after_days: Option<u32>,
     pub(crate) smtp_host: Entity<InputState>,
     pub(crate) smtp_port: Entity<InputState>,
     pub(crate) smtp_tls: bool,
@@ -99,6 +106,91 @@ pub(super) fn linked_port_for_security(
         (false, false) if matches!(trimmed, "" | "465") => Some("587"),
         _ => None,
     }
+}
+
+/// 切换 POP3 加密协议时自动联动标准默认端口（995 ↔ 110，自定义端口保持不变）。
+pub(super) fn linked_pop3_port_for_security(
+    current_port: &str,
+    next_tls: bool,
+) -> Option<&'static str> {
+    let trimmed = current_port.trim();
+    match next_tls {
+        true if matches!(trimmed, "" | "110") => Some("995"),
+        false if matches!(trimmed, "" | "995") => Some("110"),
+        _ => None,
+    }
+}
+
+/// POP3 表单保存前纯字段校验（供 UI 表单与单元测试共用）。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn validate_pop3_form_fields(
+    email: &str,
+    pop3_host: &str,
+    pop3_port: &str,
+    pop3_user: &str,
+    smtp_host: &str,
+    smtp_port: &str,
+    is_new: bool,
+    pop3_pass: &str,
+) -> Result<(), String> {
+    let email = email.trim();
+    if email.is_empty() || !email.contains('@') {
+        return Err("请输入有效的邮箱地址".to_string());
+    }
+    if pop3_host.trim().is_empty() {
+        return Err("请填写 POP3 服务器地址".to_string());
+    }
+    let pop3_port = pop3_port.trim().parse::<u16>();
+    if pop3_port.map(|p| p == 0).unwrap_or(true) {
+        return Err("POP3 端口需为 1–65535 的有效整数".to_string());
+    }
+    if pop3_user.trim().is_empty() {
+        return Err("请填写 POP3 用户名".to_string());
+    }
+    if smtp_host.trim().is_empty() {
+        return Err("请填写 SMTP 服务器地址".to_string());
+    }
+    let smtp_port = smtp_port.trim().parse::<u16>();
+    if smtp_port.map(|p| p == 0).unwrap_or(true) {
+        return Err("SMTP 端口需为 1–65535 的有效整数".to_string());
+    }
+    if is_new && pop3_pass.is_empty() {
+        return Err("新增 POP3 账号时请填写密码或应用专用密码".to_string());
+    }
+    Ok(())
+}
+
+pub(super) struct Pop3ConfigFields<'a> {
+    pub pop3_host: &'a str,
+    pub pop3_port: &'a str,
+    pub pop3_tls: bool,
+    pub pop3_user: &'a str,
+    pub pop3_leave_on_server: bool,
+    pub pop3_delete_after_days: Option<u32>,
+}
+
+/// 将 POP3 表单字段写入 [`AccountConfig`]（清空不适用字段与关闭保留副本时的过期删除天数）。
+pub(super) fn apply_pop3_fields_to_config(cfg: &mut AccountConfig, fields: Pop3ConfigFields<'_>) {
+    cfg.auth_backend = AuthBackend::Pop3Smtp;
+    cfg.oauth_client_id.clear();
+    cfg.imap_host.clear();
+    cfg.imap_port = 993;
+    cfg.imap_security = SecurityMode::Tls;
+    cfg.imap_username.clear();
+    cfg.pop3_host = fields.pop3_host.trim().to_string();
+    cfg.pop3_port = fields.pop3_port.trim().parse::<u16>().unwrap_or(995);
+    cfg.pop3_security = if fields.pop3_tls {
+        SecurityMode::Tls
+    } else {
+        SecurityMode::StartTls
+    };
+    cfg.pop3_username = fields.pop3_user.trim().to_string();
+    cfg.pop3_leave_on_server = fields.pop3_leave_on_server;
+    cfg.pop3_delete_after_days = if fields.pop3_leave_on_server {
+        fields.pop3_delete_after_days
+    } else {
+        None
+    };
 }
 
 pub(super) fn normalize_initial_label(label: Option<&str>, email: &str) -> (String, bool) {
@@ -211,6 +303,26 @@ impl AccountFormState {
                 .default_value(cfg.imap_username.clone())
         });
         let imap_pass = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("密码或应用专用密码（存入 Windows 凭据管理器）")
+        });
+        let pop3_host = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("POP3 服务器（如：pop.example.com）")
+                .default_value(cfg.pop3_host.clone())
+        });
+        let pop3_port = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("995")
+                .default_value(cfg.pop3_port.to_string())
+        });
+        let pop3_user = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("POP3 登录用户名（通常为完整邮箱地址）")
+                .default_value(cfg.pop3_username.clone())
+        });
+        let pop3_pass = cx.new(|cx| {
             InputState::new(window, cx)
                 .masked(true)
                 .placeholder("密码或应用专用密码（存入 Windows 凭据管理器）")
@@ -339,6 +451,10 @@ impl AccountFormState {
             &imap_host,
             &imap_port,
             &imap_pass,
+            &pop3_host,
+            &pop3_port,
+            &pop3_user,
+            &pop3_pass,
             &smtp_host,
             &smtp_port,
             &alias_email_input,
@@ -398,6 +514,13 @@ impl AccountFormState {
             imap_tls: cfg.imap_security == SecurityMode::Tls,
             imap_user,
             imap_pass,
+            pop3_host,
+            pop3_port,
+            pop3_tls: cfg.pop3_security == SecurityMode::Tls,
+            pop3_user,
+            pop3_pass,
+            pop3_leave_on_server: cfg.pop3_leave_on_server,
+            pop3_delete_after_days: cfg.pop3_delete_after_days,
             smtp_host,
             smtp_port,
             smtp_tls: cfg.smtp_security == SecurityMode::Tls,
@@ -474,6 +597,17 @@ impl AccountFormState {
             .update(cx, |s, cx| s.set_value(c.imap_username, window, cx));
         self.imap_pass
             .update(cx, |s, cx| s.set_value("", window, cx));
+        self.pop3_host
+            .update(cx, |s, cx| s.set_value(c.pop3_host, window, cx));
+        self.pop3_port
+            .update(cx, |s, cx| s.set_value(c.pop3_port.to_string(), window, cx));
+        self.pop3_tls = c.pop3_security == SecurityMode::Tls;
+        self.pop3_user
+            .update(cx, |s, cx| s.set_value(c.pop3_username, window, cx));
+        self.pop3_pass
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.pop3_leave_on_server = c.pop3_leave_on_server;
+        self.pop3_delete_after_days = c.pop3_delete_after_days;
         self.smtp_host
             .update(cx, |s, cx| s.set_value(c.smtp_host, window, cx));
         self.smtp_port
@@ -588,6 +722,20 @@ impl AccountFormState {
                 s.set_value(provider.smtp_port.to_string(), window, cx)
             });
             self.smtp_tls = provider.smtp_tls;
+        } else if provider.kind == ProviderKind::Pop3
+            && (self.editing_account_id.is_none()
+                || self.pop3_host.read(cx).value().trim().is_empty())
+        {
+            self.pop3_port.update(cx, |s, cx| {
+                s.set_value(provider.pop3_port.to_string(), window, cx)
+            });
+            self.pop3_tls = provider.pop3_tls;
+            if self.smtp_host.read(cx).value().trim().is_empty() {
+                self.smtp_port.update(cx, |s, cx| {
+                    s.set_value(provider.smtp_port.to_string(), window, cx)
+                });
+                self.smtp_tls = provider.smtp_tls;
+            }
         }
         if self.editing_account_id.is_none() && !self.server_saves_sent_user_touched {
             let email_val = self.email.read(cx).value().to_string();
@@ -669,6 +817,16 @@ impl AccountFormState {
         }
     }
 
+    /// 切换 POP3 加密协议并在端口为标准默认值（995 / 110）时自动联动。
+    pub(crate) fn set_pop3_security(&mut self, next_tls: bool, window: &mut Window, cx: &mut App) {
+        self.pop3_tls = next_tls;
+        let current_port = self.pop3_port.read(cx).value().to_string();
+        if let Some(next_port) = linked_pop3_port_for_security(&current_port, next_tls) {
+            self.pop3_port
+                .update(cx, |s, cx| s.set_value(next_port, window, cx));
+        }
+    }
+
     /// 切换 SMTP 加密协议并在端口为标准默认值（465 / 587）时自动联动。
     pub(crate) fn set_smtp_security(&mut self, next_tls: bool, window: &mut Window, cx: &mut App) {
         self.smtp_tls = next_tls;
@@ -681,7 +839,7 @@ impl AccountFormState {
 
     fn fingerprint(&self, cx: &App) -> String {
         format!(
-            "{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}|{}|{:?}|{:?}|{}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{:?}",
+            "{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}|{}|{:?}|{:?}|{}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{:?}",
             self.editing_account_id,
             self.provider_idx,
             self.original_enabled,
@@ -693,6 +851,15 @@ impl AccountFormState {
             self.imap_tls,
             self.imap_user.read(cx).value().trim(),
             self.imap_pass.read(cx).value(),
+            self.pop3_host.read(cx).value().trim(),
+            self.pop3_port.read(cx).value().trim(),
+            self.pop3_tls,
+            self.pop3_user.read(cx).value().trim(),
+            self.pop3_pass.read(cx).value(),
+            self.pop3_leave_on_server,
+            self.pop3_delete_after_days
+                .map(|d| d.to_string())
+                .unwrap_or_default(),
             self.smtp_host.read(cx).value().trim(),
             self.smtp_port.read(cx).value().trim(),
             self.smtp_tls,
@@ -748,6 +915,25 @@ impl AccountFormState {
         }
         if provider.kind == ProviderKind::Microsoft {
             return Ok(());
+        }
+        if provider.kind == ProviderKind::Pop3 {
+            let email = self.email.read(cx).value().to_string();
+            let pop3_host = self.pop3_host.read(cx).value().to_string();
+            let pop3_port = self.pop3_port.read(cx).value().to_string();
+            let pop3_user = self.pop3_user.read(cx).value().to_string();
+            let smtp_host = self.smtp_host.read(cx).value().to_string();
+            let smtp_port = self.smtp_port.read(cx).value().to_string();
+            let pop3_pass = self.pop3_pass.read(cx).value().to_string();
+            return validate_pop3_form_fields(
+                &email,
+                &pop3_host,
+                &pop3_port,
+                &pop3_user,
+                &smtp_host,
+                &smtp_port,
+                self.editing_account_id.is_none(),
+                &pop3_pass,
+            );
         }
 
         let email = self.email.read(cx).value().trim().to_string();
@@ -901,9 +1087,14 @@ impl AccountFormState {
             .parse::<u16>()
             .unwrap_or(465);
 
-        let cfg = AccountConfig {
+        let is_pop3 = self.current_provider().kind == ProviderKind::Pop3;
+        let mut cfg = AccountConfig {
             id,
-            auth_backend: AuthBackend::Password,
+            auth_backend: if is_pop3 {
+                AuthBackend::Pop3Smtp
+            } else {
+                AuthBackend::Password
+            },
             oauth_client_id: String::new(),
             label,
             enabled: self.original_enabled,
@@ -952,7 +1143,25 @@ impl AccountFormState {
             storage_dir: existing_acc.and_then(|a| a.storage_dir.clone()),
             ..Default::default()
         };
-        let imap_pwd = self.imap_pass.read(cx).value().to_string();
+        let inbound_pwd = if is_pop3 {
+            let pop3_host = self.pop3_host.read(cx).value().to_string();
+            let pop3_port = self.pop3_port.read(cx).value().to_string();
+            let pop3_user = self.pop3_user.read(cx).value().to_string();
+            apply_pop3_fields_to_config(
+                &mut cfg,
+                Pop3ConfigFields {
+                    pop3_host: &pop3_host,
+                    pop3_port: &pop3_port,
+                    pop3_tls: self.pop3_tls,
+                    pop3_user: &pop3_user,
+                    pop3_leave_on_server: self.pop3_leave_on_server,
+                    pop3_delete_after_days: self.pop3_delete_after_days,
+                },
+            );
+            self.pop3_pass.read(cx).value().to_string()
+        } else {
+            self.imap_pass.read(cx).value().to_string()
+        };
         let smtp_pwd = if self.smtp_separate {
             let v = self.smtp_pass.read(cx).value().to_string();
             if v.is_empty() {
@@ -963,6 +1172,6 @@ impl AccountFormState {
         } else {
             None
         };
-        (cfg, imap_pwd, smtp_pwd)
+        (cfg, inbound_pwd, smtp_pwd)
     }
 }

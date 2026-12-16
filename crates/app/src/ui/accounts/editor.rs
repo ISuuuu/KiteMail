@@ -24,12 +24,14 @@ use crate::ui::preferences::widgets::{combo_button, combo_button_dynamic, settin
 
 use super::form::{adjust_default_sig_after_remove, signature_preview_html, AvatarDisplayMode};
 use super::providers::{
-    brand_for_account, brand_for_account_fields, render_brand_mark, ProviderKind, ACCOUNT_PROVIDERS,
+    brand_for_account, brand_for_account_fields, render_brand_mark_for_protocol, ProviderKind,
+    ACCOUNT_PROVIDERS,
 };
 use super::{
     form_entry_row, form_entry_row_top, render_feedback_banner, render_security_segmented,
-    AccountsPanel, FeedbackCloseCallback, ACCOUNTS_CARD_MAX_WIDTH, ACCOUNT_SYNC_INTERVAL_OPTIONS,
-    AUTO_EMPTY_DAYS_OPTIONS, DOWNLOAD_WINDOW_OPTIONS, PUSH_OVERRIDE_OPTIONS, QUICK_EMOJIS,
+    render_security_segmented_with_labels, AccountsPanel, FeedbackCloseCallback,
+    ACCOUNTS_CARD_MAX_WIDTH, ACCOUNT_SYNC_INTERVAL_OPTIONS, AUTO_EMPTY_DAYS_OPTIONS,
+    DOWNLOAD_WINDOW_OPTIONS, POP3_DELETE_AFTER_OPTIONS, PUSH_OVERRIDE_OPTIONS, QUICK_EMOJIS,
 };
 
 /// 第二层：账号添加 / 编辑页（顶栏由外层设置窗口提供返回 / 移除 / 保存）。
@@ -42,6 +44,7 @@ pub(crate) fn render_editor_page(
     let form = &panel.form;
     let provider = form.current_provider();
     let is_microsoft = provider.kind == ProviderKind::Microsoft;
+    let is_pop3 = provider.kind == ProviderKind::Pop3;
     let editing_id = form.editing_account_id;
 
     let (existing_accounts, demo_mode, cfg_feedback, folders_by_account) = {
@@ -68,9 +71,10 @@ pub(crate) fn render_editor_page(
         p.border,
         p.surface,
     );
-    let is_verifying = cfg_feedback
-        .as_ref()
-        .is_some_and(|(ok, msg)| *ok && msg.as_ref() == "正在验证 IMAP / SMTP 连接...");
+    let is_verifying = cfg_feedback.as_ref().is_some_and(|(ok, msg)| {
+        *ok && (msg.as_ref() == "正在验证 IMAP / SMTP 连接..."
+            || msg.as_ref() == "正在验证 POP3 / SMTP 连接...")
+    });
     let is_saving = cfg_feedback
         .as_ref()
         .is_some_and(|(ok, msg)| *ok && msg.as_ref() == "正在保存凭据并启动同步...");
@@ -277,87 +281,270 @@ pub(crate) fn render_editor_page(
             muted_fg,
         ));
 
-        let win_for_imap_sec = cx.entity();
-        account_rows.push(form_entry_row_top(
-            "IMAP 服务器",
-            v_flex()
-                .w_full()
-                .gap_2()
-                .child(div().w_full().child(Input::new(&form.imap_host)))
-                .child(
-                    h_flex()
-                        .w_full()
-                        .gap_3()
-                        .items_center()
-                        .flex_wrap()
-                        .child(
-                            h_flex()
-                                .gap_1p5()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(muted_fg)
-                                        .flex_shrink_0()
-                                        .child("端口"),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(84.0))
-                                        .flex_shrink_0()
-                                        .child(Input::new(&form.imap_port)),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_1p5()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(muted_fg)
-                                        .flex_shrink_0()
-                                        .child("加密"),
-                                )
-                                .child(render_security_segmented(
-                                    "acct-imap-sec",
-                                    form.imap_tls,
-                                    demo_mode,
-                                    p,
-                                    move |tls, window, cx| {
-                                        win_for_imap_sec.update(cx, |win, cx| {
-                                            win.form.set_imap_security(tls, window, cx);
-                                            cx.notify();
-                                        });
-                                    },
-                                )),
-                        ),
-                )
-                .into_any_element(),
-            muted_fg,
-        ));
-        account_rows.push(form_entry_row(
-            "IMAP 用户名",
-            Input::new(&form.imap_user).into_any_element(),
-            muted_fg,
-        ));
-        if editing_id.is_some() {
+        if is_pop3 {
+            let win_for_pop3_sec = cx.entity();
             account_rows.push(form_entry_row_top(
-                "密码 / 授权码",
+                "POP3 服务器",
                 v_flex()
                     .w_full()
-                    .gap_1()
-                    .child(Input::new(&form.imap_pass).mask_toggle())
-                    .child(div().text_xs().text_color(muted_fg).child("留空保留原密码"))
+                    .gap_2()
+                    .child(div().w_full().child(Input::new(&form.pop3_host)))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_3()
+                            .items_center()
+                            .flex_wrap()
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted_fg)
+                                            .flex_shrink_0()
+                                            .child("端口"),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(84.0))
+                                            .flex_shrink_0()
+                                            .child(Input::new(&form.pop3_port)),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted_fg)
+                                            .flex_shrink_0()
+                                            .child("加密"),
+                                    )
+                                    .child(render_security_segmented_with_labels(
+                                        "acct-pop3-sec",
+                                        form.pop3_tls,
+                                        demo_mode,
+                                        "TLS (995)",
+                                        "STARTTLS (110)",
+                                        p,
+                                        move |tls, window, cx| {
+                                            win_for_pop3_sec.update(cx, |win, cx| {
+                                                win.form.set_pop3_security(tls, window, cx);
+                                                cx.notify();
+                                            });
+                                        },
+                                    )),
+                            ),
+                    )
                     .into_any_element(),
                 muted_fg,
             ));
-        } else {
             account_rows.push(form_entry_row(
-                "密码 / 授权码",
-                Input::new(&form.imap_pass).mask_toggle().into_any_element(),
+                "POP3 用户名",
+                Input::new(&form.pop3_user).into_any_element(),
                 muted_fg,
             ));
+            if editing_id.is_some() {
+                account_rows.push(form_entry_row_top(
+                    "密码 / 授权码",
+                    v_flex()
+                        .w_full()
+                        .gap_1()
+                        .child(Input::new(&form.pop3_pass).mask_toggle())
+                        .child(div().text_xs().text_color(muted_fg).child("留空保留原密码"))
+                        .into_any_element(),
+                    muted_fg,
+                ));
+            } else {
+                account_rows.push(form_entry_row(
+                    "密码 / 授权码",
+                    Input::new(&form.pop3_pass).mask_toggle().into_any_element(),
+                    muted_fg,
+                ));
+            }
+
+            account_rows.push(
+                h_flex()
+                    .id("acct-pop3-leave-row")
+                    .w_full()
+                    .min_h(px(52.0))
+                    .px_4()
+                    .py_2()
+                    .gap_3()
+                    .items_center()
+                    .justify_between()
+                    .when(!demo_mode, |el| {
+                        el.hover(move |s| s.bg(surface.opacity(0.65)))
+                    })
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if demo_mode { muted_fg } else { text })
+                                    .child("在服务器保留邮件副本"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted_fg)
+                                    .child("开启后保留服务端邮件；关闭后同步完成即从服务器删除"),
+                            ),
+                    )
+                    .child(
+                        Switch::new("acct-pop3-leave")
+                            .checked(form.pop3_leave_on_server)
+                            .disabled(demo_mode)
+                            .on_click(cx.listener(|this, next: &bool, _, cx| {
+                                this.form.pop3_leave_on_server = *next;
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element(),
+            );
+
+            if form.pop3_leave_on_server {
+                let delete_after_label = POP3_DELETE_AFTER_OPTIONS
+                    .iter()
+                    .find(|(_, v)| *v == form.pop3_delete_after_days)
+                    .map(|(l, _)| *l)
+                    .unwrap_or("不自动删除");
+                let win_for_pop3_del = cx.entity();
+                account_rows.push(
+                    h_flex()
+                        .w_full()
+                        .min_h(px(54.0))
+                        .px_4()
+                        .py_2()
+                        .gap_3()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(text)
+                                        .child("自动从服务器删除"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted_fg)
+                                        .child("首次同步超过设定天数后自动清理服务端邮件副本"),
+                                ),
+                        )
+                        .child(combo_button(
+                            "acct-pop3-delete-after",
+                            delete_after_label,
+                            POP3_DELETE_AFTER_OPTIONS,
+                            form.pop3_delete_after_days,
+                            demo_mode,
+                            move |val, _, cx| {
+                                win_for_pop3_del.update(cx, |win, cx| {
+                                    win.form.pop3_delete_after_days = val;
+                                    cx.notify();
+                                });
+                            },
+                        ))
+                        .into_any_element(),
+                );
+            }
+        } else {
+            let win_for_imap_sec = cx.entity();
+            account_rows.push(form_entry_row_top(
+                "IMAP 服务器",
+                v_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(div().w_full().child(Input::new(&form.imap_host)))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_3()
+                            .items_center()
+                            .flex_wrap()
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted_fg)
+                                            .flex_shrink_0()
+                                            .child("端口"),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(84.0))
+                                            .flex_shrink_0()
+                                            .child(Input::new(&form.imap_port)),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted_fg)
+                                            .flex_shrink_0()
+                                            .child("加密"),
+                                    )
+                                    .child(render_security_segmented(
+                                        "acct-imap-sec",
+                                        form.imap_tls,
+                                        demo_mode,
+                                        p,
+                                        move |tls, window, cx| {
+                                            win_for_imap_sec.update(cx, |win, cx| {
+                                                win.form.set_imap_security(tls, window, cx);
+                                                cx.notify();
+                                            });
+                                        },
+                                    )),
+                            ),
+                    )
+                    .into_any_element(),
+                muted_fg,
+            ));
+            account_rows.push(form_entry_row(
+                "IMAP 用户名",
+                Input::new(&form.imap_user).into_any_element(),
+                muted_fg,
+            ));
+            if editing_id.is_some() {
+                account_rows.push(form_entry_row_top(
+                    "密码 / 授权码",
+                    v_flex()
+                        .w_full()
+                        .gap_1()
+                        .child(Input::new(&form.imap_pass).mask_toggle())
+                        .child(div().text_xs().text_color(muted_fg).child("留空保留原密码"))
+                        .into_any_element(),
+                    muted_fg,
+                ));
+            } else {
+                account_rows.push(form_entry_row(
+                    "密码 / 授权码",
+                    Input::new(&form.imap_pass).mask_toggle().into_any_element(),
+                    muted_fg,
+                ));
+            }
         }
 
         let win_for_smtp_sec = cx.entity();
@@ -486,12 +673,11 @@ pub(crate) fn render_editor_page(
                 .py_2()
                 .items_center()
                 .justify_between()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(muted_fg)
-                        .child("保存前可测试 IMAP / SMTP 服务器连通性与凭据"),
-                )
+                .child(div().text_xs().text_color(muted_fg).child(if is_pop3 {
+                    "保存前可测试 POP3 / SMTP 服务器连通性与凭据"
+                } else {
+                    "保存前可测试 IMAP / SMTP 服务器连通性与凭据"
+                }))
                 .child(
                     Button::new("acct-verify-btn")
                         .outline()
@@ -506,7 +692,8 @@ pub(crate) fn render_editor_page(
                             let is_busy =
                                 app_for_verify.read(cx).cfg_feedback.as_ref().is_some_and(
                                     |(ok, msg)| {
-                                        *ok && msg.as_ref() == "正在验证 IMAP / SMTP 连接..."
+                                        *ok && (msg.as_ref() == "正在验证 IMAP / SMTP 连接..."
+                                            || msg.as_ref() == "正在验证 POP3 / SMTP 连接...")
                                     },
                                 );
                             if app_for_verify.read(cx).demo_mode || is_busy {
@@ -582,26 +769,41 @@ pub(crate) fn render_editor_page(
             }
         }
     };
-    let preview_imap_host = form.imap_host.read(cx).value().trim().to_string();
-    let preview_imap_port = form
-        .imap_port
-        .read(cx)
-        .value()
-        .trim()
-        .parse::<u16>()
-        .unwrap_or(993);
     let preview_auth_backend = if oauth_locked || provider.kind == ProviderKind::Microsoft {
         AuthBackend::MicrosoftGraphOAuth2
+    } else if is_pop3 {
+        AuthBackend::Pop3Smtp
     } else {
         AuthBackend::Password
+    };
+    let (preview_inbound_host, preview_inbound_port) = if is_pop3 {
+        (
+            form.pop3_host.read(cx).value().trim().to_string(),
+            form.pop3_port
+                .read(cx)
+                .value()
+                .trim()
+                .parse::<u16>()
+                .unwrap_or(995),
+        )
+    } else {
+        (
+            form.imap_host.read(cx).value().trim().to_string(),
+            form.imap_port
+                .read(cx)
+                .value()
+                .trim()
+                .parse::<u16>()
+                .unwrap_or(993),
+        )
     };
     let preview_brand = provider
         .brand
         .or_else(|| {
             brand_for_account_fields(
                 preview_auth_backend,
-                &preview_imap_host,
-                preview_imap_port,
+                &preview_inbound_host,
+                preview_inbound_port,
                 &preview_email,
             )
         })
@@ -999,8 +1201,8 @@ pub(crate) fn render_editor_page(
         }
     }
 
-    // ---- WP-06 分组 0：存储配额（Storage） ----
-    let storage_group: Option<AnyElement> = if editing_id.is_some() {
+    // ---- WP-06 分组 0：存储配额（Storage，POP3 无远端配额概念，隐藏） ----
+    let storage_group: Option<AnyElement> = if editing_id.is_some() && !is_pop3 {
         let live_account = editing_id.and_then(|id| existing_accounts.iter().find(|a| a.id == id));
         let quota_used = live_account
             .and_then(|a| a.quota_used_bytes)
@@ -1858,48 +2060,53 @@ pub(crate) fn render_editor_page(
     let win_for_trash_days = cx.entity();
     let win_for_junk_days = cx.entity();
 
-    let mut sync_rows: Vec<AnyElement> = vec![
-        h_flex()
-            .w_full()
-            .min_h(px(54.0))
-            .px_4()
-            .py_2()
-            .gap_3()
-            .items_center()
-            .justify_between()
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_0p5()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(text)
-                            .child("实时推送（IMAP IDLE）"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted_fg)
-                            .child("为此账号单独开启或关闭实时新邮件推送"),
-                    ),
-            )
-            .child(combo_button(
-                "acct-push-override",
-                push_label,
-                PUSH_OVERRIDE_OPTIONS,
-                form.push_override,
-                demo_mode,
-                move |val, _, cx| {
-                    win_for_push.update(cx, |win, cx| {
-                        win.form.push_override = val;
-                        cx.notify();
-                    });
-                },
-            ))
-            .into_any_element(),
+    let mut sync_rows: Vec<AnyElement> = Vec::new();
+    if !is_pop3 {
+        sync_rows.push(
+            h_flex()
+                .w_full()
+                .min_h(px(54.0))
+                .px_4()
+                .py_2()
+                .gap_3()
+                .items_center()
+                .justify_between()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(text)
+                                .child("实时推送（IMAP IDLE）"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted_fg)
+                                .child("为此账号单独开启或关闭实时新邮件推送"),
+                        ),
+                )
+                .child(combo_button(
+                    "acct-push-override",
+                    push_label,
+                    PUSH_OVERRIDE_OPTIONS,
+                    form.push_override,
+                    demo_mode,
+                    move |val, _, cx| {
+                        win_for_push.update(cx, |win, cx| {
+                            win.form.push_override = val;
+                            cx.notify();
+                        });
+                    },
+                ))
+                .into_any_element(),
+        );
+    }
+    sync_rows.push(
         h_flex()
             .w_full()
             .min_h(px(54.0))
@@ -1941,47 +2148,53 @@ pub(crate) fn render_editor_page(
                 },
             ))
             .into_any_element(),
-        h_flex()
-            .w_full()
-            .min_h(px(54.0))
-            .px_4()
-            .py_2()
-            .gap_3()
-            .items_center()
-            .justify_between()
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_0p5()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(text)
-                            .child("下载邮件时间范围"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted_fg)
-                            .child("控制本地缓存同步的历史时间跨度"),
-                    ),
-            )
-            .child(combo_button(
-                "acct-download-window",
-                download_window_label,
-                DOWNLOAD_WINDOW_OPTIONS,
-                form.download_window_days,
-                demo_mode,
-                move |val, _, cx| {
-                    win_for_dl_win.update(cx, |win, cx| {
-                        win.form.download_window_days = val;
-                        cx.notify();
-                    });
-                },
-            ))
-            .into_any_element(),
+    );
+    if !is_pop3 {
+        sync_rows.push(
+            h_flex()
+                .w_full()
+                .min_h(px(54.0))
+                .px_4()
+                .py_2()
+                .gap_3()
+                .items_center()
+                .justify_between()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(text)
+                                .child("下载邮件时间范围"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted_fg)
+                                .child("控制本地缓存同步的历史时间跨度"),
+                        ),
+                )
+                .child(combo_button(
+                    "acct-download-window",
+                    download_window_label,
+                    DOWNLOAD_WINDOW_OPTIONS,
+                    form.download_window_days,
+                    demo_mode,
+                    move |val, _, cx| {
+                        win_for_dl_win.update(cx, |win, cx| {
+                            win.form.download_window_days = val;
+                            cx.notify();
+                        });
+                    },
+                ))
+                .into_any_element(),
+        );
+    }
+    sync_rows.extend([
         h_flex()
             .w_full()
             .min_h(px(52.0))
@@ -2040,7 +2253,7 @@ pub(crate) fn render_editor_page(
                 },
             ))
             .into_any_element(),
-    ];
+    ]);
 
     // 审计第 5 项：自动清空是永久删除，而历史配置里的非零天数过去从未生效过，
     // 因此第一次真正启用前必须由用户看清处理范围并明确确认（偏好开关）。
@@ -2301,7 +2514,11 @@ pub(crate) fn render_editor_page(
                         .items_center()
                         .justify_center()
                         .gap_2()
-                        .child(render_brand_mark(top_brand, 56.0))
+                        .child(render_brand_mark_for_protocol(
+                            top_brand,
+                            if is_pop3 { "POP3" } else { "IMAP" },
+                            56.0,
+                        ))
                         .when_some(existing_account.map(|a| a.display_label()), |el, lbl| {
                             el.child(
                                 div()
@@ -2462,7 +2679,11 @@ pub(crate) fn render_editor_page(
                                         div()
                                             .text_xs()
                                             .text_color(muted_fg)
-                                            .child("发信别名、邮件签名、特殊文件夹映射、同步策略与隐藏文件夹"),
+                                            .child(if is_pop3 {
+                                                "发信别名、邮件签名与同步策略"
+                                            } else {
+                                                "发信别名、邮件签名、特殊文件夹映射、同步策略与隐藏文件夹"
+                                            }),
                                     ),
                             )
                             .child(
@@ -2479,9 +2700,9 @@ pub(crate) fn render_editor_page(
                 .when(!is_new_mode || new_adv_expanded, |el| {
                     el.child(aliases_group)
                         .child(signature_group)
-                        .child(special_folders_group)
+                        .when(!is_pop3, |el| el.child(special_folders_group))
                         .child(sync_group)
-                        .child(hidden_folders_group)
+                        .when(!is_pop3, |el| el.child(hidden_folders_group))
                 })
                 .when_some(form.validation_error.as_ref(), |el, err| {
                     let win_close = win_for_bottom_err_close.clone();
