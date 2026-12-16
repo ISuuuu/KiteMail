@@ -695,6 +695,20 @@ pub(crate) const SEARCH_ITEMS: &[PrefSearchItem] = &[
     },
     PrefSearchItem {
         tab: PrefTab::System,
+        row_id: "pref-proxy-mode",
+        title: "网络代理模式",
+        subtitle: "切换跟随系统、手动配置（HTTP / SOCKS5）或直连模式",
+        keywords: "proxy network http socks5 manual system direct 代理 网络 手动 直连",
+    },
+    PrefSearchItem {
+        tab: PrefTab::System,
+        row_id: "pref-network-proxy",
+        title: "手动代理服务器与当前状态",
+        subtitle: "查看当前代理生效状态并配置 HTTP / SOCKS5 主机、端口、认证与绕过列表",
+        keywords: "proxy host port socks5 http auth bypass 代理 服务器 端口 绕过",
+    },
+    PrefSearchItem {
+        tab: PrefTab::System,
         row_id: "pref-link-open-mode",
         title: "邮件内链接打开方式",
         subtitle: "选择系统默认浏览器或指定 Edge / Chrome / Firefox 打开链接",
@@ -952,6 +966,22 @@ mod tests {
         // 已隐藏的 MCP 标签页不应出现在搜索结果中。
         let mcp_hits = filter_search_items("mcp");
         assert!(!mcp_hits.iter().any(|item| item.tab == PrefTab::Mcp));
+
+        let proxy_hits = filter_search_items("代理");
+        assert!(proxy_hits
+            .iter()
+            .any(|item| item.tab == PrefTab::System && item.row_id == "pref-proxy-mode"));
+        assert!(proxy_hits
+            .iter()
+            .any(|item| item.tab == PrefTab::System && item.row_id == "pref-network-proxy"));
+
+        let socks_hits = filter_search_items("socks5");
+        assert!(socks_hits
+            .iter()
+            .any(|item| item.tab == PrefTab::System && item.row_id == "pref-proxy-mode"));
+        assert!(socks_hits
+            .iter()
+            .any(|item| item.tab == PrefTab::System && item.row_id == "pref-network-proxy"));
     }
 
     #[test]

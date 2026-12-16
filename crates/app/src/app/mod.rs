@@ -106,6 +106,9 @@ fn resolve_system_appearance_update(
     (next_dark_mode, should_apply)
 }
 
+/// 防止手动代理异步凭据读取乱序覆盖的全局单调序号。
+static PROXY_SYNC_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl HylkiApp {
     pub(crate) fn new(
         demo_mode: bool,
@@ -264,6 +267,16 @@ impl HylkiApp {
         crate::ui::avatar::set_source_prefs(prefs.use_gravatar, prefs.sender_logos);
         crate::compose_schedule::set_datetime_style(&prefs.date_style, &prefs.clock_style);
         crate::webview_host::set_clean_links_enabled(prefs.clean_links);
+        // 启动初始化即应用持久化代理配置（在启动 MailWorkerHandle / 发起网络请求之前，且在 demo_mode 提前返回之前）。
+        let initial_proxy_pw =
+            if !demo_mode && prefs.proxy_mode.trim().eq_ignore_ascii_case("manual") {
+                secrets::load_manual_proxy_password().ok().flatten()
+            } else {
+                None
+            };
+        kitemail_mail_core::proxy::set_manual_proxy_override(
+            kitemail_mail_core::proxy::build_manual_proxy_override(&prefs, initial_proxy_pw),
+        );
         let existing_accounts = if demo_mode {
             Vec::new()
         } else {
@@ -2728,6 +2741,61 @@ impl HylkiApp {
         {
             self.sync_mcp_server(cx);
         }
+        if self.prefs.proxy_mode != prev.proxy_mode
+            || self.prefs.manual_proxy_scheme != prev.manual_proxy_scheme
+            || self.prefs.manual_proxy_host != prev.manual_proxy_host
+            || self.prefs.manual_proxy_port != prev.manual_proxy_port
+            || self.prefs.manual_proxy_username != prev.manual_proxy_username
+            || self.prefs.manual_proxy_bypass != prev.manual_proxy_bypass
+        {
+            self.sync_manual_proxy_runtime(cx);
+        }
+        cx.notify();
+    }
+
+    /// 同步手动代理运行时覆盖：非手动模式或演示模式直接同步生效，手动模式在后台读取凭据后校验序号再热更新。
+    pub(crate) fn sync_manual_proxy_runtime(&self, cx: &mut Context<Self>) {
+        use std::sync::atomic::Ordering;
+
+        let seq = PROXY_SYNC_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+        if !self.prefs.proxy_mode.trim().eq_ignore_ascii_case("manual") || self.demo_mode {
+            kitemail_mail_core::proxy::set_manual_proxy_override(
+                kitemail_mail_core::proxy::build_manual_proxy_override(&self.prefs, None),
+            );
+            return;
+        }
+
+        cx.spawn(async move |this, cx| {
+            let password = cx
+                .background_executor()
+                .spawn(async move { secrets::load_manual_proxy_password().ok().flatten() })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if PROXY_SYNC_SEQ.load(Ordering::SeqCst) != seq {
+                    return;
+                }
+                let mode =
+                    kitemail_mail_core::proxy::build_manual_proxy_override(&app.prefs, password);
+                kitemail_mail_core::proxy::set_manual_proxy_override(mode);
+                app.with_settings_window(cx, |_, _, cx| cx.notify());
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 凭据落盘或清除完成后立即同步运行时代理覆盖，并使挂起的异步凭据读取失效。
+    pub(crate) fn apply_manual_proxy_override_now(
+        &self,
+        password: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        use std::sync::atomic::Ordering;
+
+        let _ = PROXY_SYNC_SEQ.fetch_add(1, Ordering::SeqCst);
+        let mode = kitemail_mail_core::proxy::build_manual_proxy_override(&self.prefs, password);
+        kitemail_mail_core::proxy::set_manual_proxy_override(mode);
+        self.with_settings_window(cx, |_, _, cx| cx.notify());
         cx.notify();
     }
 

@@ -4,14 +4,15 @@ use std::path::PathBuf;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, Disableable, Icon, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    black, div, px, AnyElement, ClipboardItem, Context, Entity, FontWeight, InteractiveElement,
-    IntoElement, MouseButton, ParentElement, SharedString, StatefulInteractiveElement, Styled,
-    Window,
+    black, div, px, AnyElement, AppContext, ClipboardItem, Context, Entity, FontWeight,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window,
 };
 use kitemail_mail_core::cache::{self, MailDirInspection, MailDirSwitchMode};
 use kitemail_mail_core::config::{self, AccountConfig};
@@ -20,8 +21,8 @@ use crate::app::HylkiApp;
 use crate::theme::HylkiPalette;
 use crate::ui::preferences::widgets::{
     bool_switch, combo_button, feedback_banner_dismissible, info_row, inline_confirm_bar, is_hit,
-    lookup_label, prefs_switch_row, setting_group, setting_row, status_badge,
-    take_search_scroll_anchor, BadgeTone, CARD_MAX_WIDTH,
+    labeled_field, lookup_label, prefs_switch_row, segmented_control, setting_group, setting_row,
+    status_badge, take_search_scroll_anchor, BadgeTone, CARD_MAX_WIDTH,
 };
 use crate::ui::preferences::SettingsWindow;
 
@@ -36,6 +37,117 @@ const LINK_OPEN_OPTIONS: &[(&str, &str)] = &[
     ("Google Chrome", "chrome"),
     ("Mozilla Firefox", "firefox"),
 ];
+
+/// 网络代理模式分段选项。
+const PROXY_MODE_OPTIONS: &[(&str, Option<IconName>, &str)] = &[
+    ("跟随系统", None, "system"),
+    ("手动配置", None, "manual"),
+    ("直连", None, "direct"),
+];
+
+/// 手动代理协议分段选项。
+const PROXY_SCHEME_OPTIONS: &[(&str, Option<IconName>, &str)] =
+    &[("HTTP", None, "http"), ("SOCKS5", None, "socks5")];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ProxyPasswordAction {
+    KeepExisting,
+    SaveNew(String),
+    None,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ValidatedManualProxyForm {
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub bypass: String,
+    pub password_action: ProxyPasswordAction,
+}
+
+pub(crate) fn validate_manual_proxy_form(
+    scheme: &str,
+    host: &str,
+    port_text: &str,
+    username: &str,
+    password_input: &str,
+    bypass: &str,
+    has_saved_password: bool,
+) -> Result<ValidatedManualProxyForm, String> {
+    let scheme = match scheme.trim().to_ascii_lowercase().as_str() {
+        "http" => "http".to_string(),
+        "socks5" => "socks5".to_string(),
+        _ => return Err("请选择代理协议（HTTP 或 SOCKS5）".to_string()),
+    };
+
+    if host.chars().any(char::is_control) {
+        return Err("代理主机名不能包含控制字符".to_string());
+    }
+    let trimmed_host = host.trim();
+    if trimmed_host.is_empty() {
+        return Err("请填写代理服务器主机名或 IP 地址".to_string());
+    }
+    if trimmed_host.contains("://")
+        || trimmed_host
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '/' | '@' | '?' | '#' | '\\' | ':'))
+    {
+        return Err(
+            "代理主机名格式无效，请仅填写域名或 IP（不要包含协议前缀、端口、用户名或路径）"
+                .to_string(),
+        );
+    }
+
+    let trimmed_port = port_text.trim();
+    if trimmed_port.is_empty() {
+        return Err("请填写代理端口（1 ~ 65535）".to_string());
+    }
+    let port = trimmed_port
+        .parse::<u16>()
+        .map_err(|_| "代理端口必须为 1 ~ 65535 的整数".to_string())?;
+    if port == 0 {
+        return Err("代理端口不能为 0，请填写 1 ~ 65535 的整数".to_string());
+    }
+
+    let password_action = if !password_input.is_empty() {
+        ProxyPasswordAction::SaveNew(password_input.to_string())
+    } else if has_saved_password {
+        ProxyPasswordAction::KeepExisting
+    } else {
+        ProxyPasswordAction::None
+    };
+
+    Ok(ValidatedManualProxyForm {
+        scheme,
+        host: trimmed_host.to_string(),
+        port,
+        username: username.trim().to_string(),
+        bypass: bypass.trim().to_string(),
+        password_action,
+    })
+}
+
+fn proxy_password_placeholder(has_saved_password: Option<bool>) -> &'static str {
+    if has_saved_password == Some(true) {
+        "已保存密码，留空保持不变"
+    } else {
+        "无密码可留空"
+    }
+}
+
+pub(crate) struct ManualProxyFormState {
+    pub(crate) scheme: String,
+    pub(crate) host_input: Entity<InputState>,
+    pub(crate) port_input: Entity<InputState>,
+    pub(crate) username_input: Entity<InputState>,
+    pub(crate) password_input: Entity<InputState>,
+    pub(crate) bypass_input: Entity<InputState>,
+    pub(crate) has_saved_password: Option<bool>,
+    pub(crate) password_status_loading: bool,
+    pub(crate) saving: bool,
+    pub(crate) feedback: Option<(bool, SharedString)>,
+}
 
 /// 系统页按需初始化状态（切至系统页或目录切换事件到达时才分配）。
 #[derive(Default)]
@@ -56,6 +168,7 @@ pub(crate) struct SystemTabState {
     pub(crate) current_mail_dir_importable: Vec<AccountConfig>,
     pub(crate) importing_mail_dir_accounts: bool,
     pub(crate) system_feedback: Option<(bool, SharedString)>,
+    pub(crate) proxy_form: Option<ManualProxyFormState>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1101,6 +1214,330 @@ impl SettingsWindow {
                 .into_any_element(),
         )
     }
+
+    pub(crate) fn ensure_proxy_form_initialized(
+        &mut self,
+        prefs: &config::AppPreferences,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let demo_mode = self.app.read(cx).demo_mode;
+        let sys = self.tabs.system_mut();
+        if sys.proxy_form.is_none() {
+            let scheme = if prefs
+                .manual_proxy_scheme
+                .trim()
+                .eq_ignore_ascii_case("socks5")
+            {
+                "socks5".to_string()
+            } else {
+                "http".to_string()
+            };
+            let host_val = prefs.manual_proxy_host.clone();
+            let port_val = if prefs.manual_proxy_port > 0 {
+                prefs.manual_proxy_port.to_string()
+            } else {
+                String::new()
+            };
+            let user_val = prefs.manual_proxy_username.clone();
+            let bypass_val = prefs.manual_proxy_bypass.clone();
+            let initial_has_saved = if demo_mode { Some(false) } else { None };
+            sys.proxy_form = Some(ManualProxyFormState {
+                scheme,
+                host_input: cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder("例如：127.0.0.1 或 proxy.corp.local")
+                        .default_value(host_val)
+                }),
+                port_input: cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder("1 ~ 65535，例如 7890")
+                        .default_value(port_val)
+                }),
+                username_input: cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder("可选，无认证可留空")
+                        .default_value(user_val)
+                }),
+                password_input: cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .masked(true)
+                        .placeholder(proxy_password_placeholder(initial_has_saved))
+                }),
+                bypass_input: cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder("localhost, 127.0.0.1, *.internal, <local>")
+                        .default_value(bypass_val)
+                }),
+                has_saved_password: initial_has_saved,
+                password_status_loading: false,
+                saving: false,
+                feedback: None,
+            });
+        }
+        let sys = self.tabs.system_mut();
+        if let Some(form) = sys.proxy_form.as_mut() {
+            if !demo_mode && form.has_saved_password.is_none() && !form.password_status_loading {
+                form.password_status_loading = true;
+                let pwd_in = form.password_input.clone();
+                let handle = self.window_handle;
+                cx.spawn(async move |this, cx| {
+                    let has_pwd = cx
+                        .background_executor()
+                        .spawn(async move {
+                            kitemail_mail_core::secrets::load_manual_proxy_password()
+                                .map(|opt| opt.is_some())
+                                .ok()
+                        })
+                        .await;
+                    let _ = this.update(cx, |win, cx| {
+                        if let Some(form) = win.tabs.system_mut().proxy_form.as_mut() {
+                            form.password_status_loading = false;
+                            if form.has_saved_password.is_none() {
+                                form.has_saved_password = Some(has_pwd.unwrap_or(false));
+                            }
+                        }
+                        let resolved = win
+                            .tabs
+                            .system_ref()
+                            .and_then(|s| s.proxy_form.as_ref())
+                            .and_then(|f| f.has_saved_password);
+                        let _ = handle.update(cx, |_, window, cx| {
+                            pwd_in.update(cx, |s, cx| {
+                                s.set_placeholder(proxy_password_placeholder(resolved), window, cx);
+                            });
+                        });
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    pub(crate) fn save_manual_proxy_form(
+        &mut self,
+        app_entity: &Entity<HylkiApp>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let demo_mode = app_entity.read(cx).demo_mode;
+        let snapshot = {
+            let Some(form) = self.tabs.system_ref().and_then(|s| s.proxy_form.as_ref()) else {
+                return;
+            };
+            if form.saving {
+                return;
+            }
+            (
+                form.scheme.clone(),
+                form.host_input.read(cx).value().to_string(),
+                form.port_input.read(cx).value().to_string(),
+                form.username_input.read(cx).value().to_string(),
+                form.password_input.read(cx).value().to_string(),
+                form.bypass_input.read(cx).value().to_string(),
+                form.has_saved_password.unwrap_or(false),
+            )
+        };
+        let (scheme, host, port_text, username, password_input, bypass, has_saved_password) =
+            snapshot;
+        let validated = match validate_manual_proxy_form(
+            &scheme,
+            &host,
+            &port_text,
+            &username,
+            &password_input,
+            &bypass,
+            has_saved_password,
+        ) {
+            Ok(v) => v,
+            Err(msg) => {
+                if let Some(form) = self.tabs.system_mut().proxy_form.as_mut() {
+                    form.feedback = Some((false, SharedString::from(msg)));
+                }
+                cx.notify();
+                return;
+            }
+        };
+
+        let pwd_in = if let Some(form) = self.tabs.system_mut().proxy_form.as_mut() {
+            form.saving = true;
+            form.feedback = None;
+            form.password_input.clone()
+        } else {
+            return;
+        };
+        cx.notify();
+
+        let handle = self.window_handle;
+        let app_entity = app_entity.clone();
+        let action = validated.password_action.clone();
+        cx.spawn(async move |this, cx| {
+            let secret_outcome: Result<(Option<String>, bool), String> = cx
+                .background_executor()
+                .spawn(async move {
+                    if demo_mode {
+                        return Ok(match action {
+                            ProxyPasswordAction::SaveNew(pwd) => (Some(pwd), false),
+                            ProxyPasswordAction::KeepExisting | ProxyPasswordAction::None => {
+                                (None, false)
+                            }
+                        });
+                    }
+                    match action {
+                        ProxyPasswordAction::SaveNew(pwd) => {
+                            kitemail_mail_core::secrets::save_manual_proxy_password(&pwd)?;
+                            Ok((Some(pwd), true))
+                        }
+                        ProxyPasswordAction::KeepExisting => {
+                            let existing =
+                                kitemail_mail_core::secrets::load_manual_proxy_password()?;
+                            let exists = existing.is_some();
+                            Ok((existing, exists))
+                        }
+                        ProxyPasswordAction::None => Ok((None, false)),
+                    }
+                })
+                .await;
+
+            let _ = this.update(cx, |win, cx| {
+                let (effective_password, next_has_saved) = match secret_outcome {
+                    Ok(v) => v,
+                    Err(err) => {
+                        if let Some(form) = win.tabs.system_mut().proxy_form.as_mut() {
+                            form.saving = false;
+                            form.feedback = Some((
+                                false,
+                                SharedString::from(format!("保存代理凭据失败：{err}")),
+                            ));
+                        }
+                        cx.notify();
+                        return;
+                    }
+                };
+
+                let save_res = app_entity.update(cx, |app, cx| {
+                    app.try_mutate_preferences(cx, |prefs| {
+                        prefs.proxy_mode = "manual".to_string();
+                        prefs.manual_proxy_scheme = validated.scheme.clone();
+                        prefs.manual_proxy_host = validated.host.clone();
+                        prefs.manual_proxy_port = validated.port;
+                        prefs.manual_proxy_username = validated.username.clone();
+                        prefs.manual_proxy_bypass = validated.bypass.clone();
+                    })
+                });
+                if let Err(err) = save_res {
+                    if let Some(form) = win.tabs.system_mut().proxy_form.as_mut() {
+                        form.saving = false;
+                        form.feedback = Some((
+                            false,
+                            SharedString::from(format!("保存代理配置失败：{err}")),
+                        ));
+                    }
+                    cx.notify();
+                    return;
+                }
+
+                app_entity.update(cx, |app, cx| {
+                    app.apply_manual_proxy_override_now(effective_password, cx);
+                });
+
+                if let Some(form) = win.tabs.system_mut().proxy_form.as_mut() {
+                    form.saving = false;
+                    form.scheme = validated.scheme.clone();
+                    form.has_saved_password = Some(next_has_saved);
+                    form.feedback = Some((
+                        true,
+                        SharedString::from(format!(
+                            "已保存并应用手动代理：{}://{}:{}",
+                            validated.scheme, validated.host, validated.port
+                        )),
+                    ));
+                }
+                let _ = handle.update(cx, |_, window, cx| {
+                    pwd_in.update(cx, |s, cx| {
+                        s.set_value("", window, cx);
+                        s.set_placeholder(
+                            proxy_password_placeholder(Some(next_has_saved)),
+                            window,
+                            cx,
+                        );
+                    });
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn clear_manual_proxy_password(
+        &mut self,
+        app_entity: &Entity<HylkiApp>,
+        cx: &mut Context<Self>,
+    ) {
+        let demo_mode = app_entity.read(cx).demo_mode;
+        if demo_mode {
+            return;
+        }
+        let pwd_in = {
+            let Some(form) = self.tabs.system_mut().proxy_form.as_mut() else {
+                return;
+            };
+            if form.saving {
+                return;
+            }
+            form.saving = true;
+            form.feedback = None;
+            form.password_input.clone()
+        };
+        cx.notify();
+
+        let handle = self.window_handle;
+        let app_entity = app_entity.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { kitemail_mail_core::secrets::delete_manual_proxy_password() })
+                .await;
+            let _ = this.update(cx, |win, cx| {
+                if let Some(form) = win.tabs.system_mut().proxy_form.as_mut() {
+                    form.saving = false;
+                }
+                match res {
+                    Ok(()) => {
+                        if let Some(form) = win.tabs.system_mut().proxy_form.as_mut() {
+                            form.has_saved_password = Some(false);
+                            form.feedback =
+                                Some((true, SharedString::from("已清除保存的代理密码")));
+                        }
+                        let _ = handle.update(cx, |_, window, cx| {
+                            pwd_in.update(cx, |s, cx| {
+                                s.set_value("", window, cx);
+                                s.set_placeholder(
+                                    proxy_password_placeholder(Some(false)),
+                                    window,
+                                    cx,
+                                );
+                            });
+                        });
+                        app_entity.update(cx, |app, cx| {
+                            app.apply_manual_proxy_override_now(None, cx);
+                        });
+                    }
+                    Err(err) => {
+                        if let Some(form) = win.tabs.system_mut().proxy_form.as_mut() {
+                            form.feedback = Some((
+                                false,
+                                SharedString::from(format!("清除代理密码失败：{err}")),
+                            ));
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1217,14 +1654,14 @@ pub(crate) fn render_system(
     win: &mut SettingsWindow,
     app_entity: Entity<HylkiApp>,
     p: &HylkiPalette,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<SettingsWindow>,
 ) -> AnyElement {
-    win.ensure_system_data_loaded(cx);
-    let tab = win.tabs.system_ref().expect("system tab state initialized");
-
     let demo_mode = app_entity.read(cx).demo_mode;
     let prefs = app_entity.read(cx).prefs.clone();
+    win.ensure_system_data_loaded(cx);
+    win.ensure_proxy_form_initialized(&prefs, window, cx);
+    let tab = win.tabs.system_ref().expect("system tab state initialized");
     let summary_opt = tab.storage_summary.as_ref();
     let app_dir_path = summary_opt
         .map(|s| s.app_data_dir.clone())
@@ -1460,6 +1897,253 @@ pub(crate) fn render_system(
             ],
             p,
         ))
+        .child({
+            let current_proxy_mode = match prefs.proxy_mode.trim().to_ascii_lowercase().as_str() {
+                "manual" => "manual",
+                "direct" => "direct",
+                _ => "system",
+            };
+            let proxy_summary = kitemail_mail_core::proxy::current_proxy_override_summary();
+            let (proxy_badge_label, proxy_badge_tone) = if proxy_summary == "跟随系统" {
+                ("跟随系统", BadgeTone::Muted)
+            } else if proxy_summary.starts_with("直连") {
+                ("直连", BadgeTone::Muted)
+            } else if proxy_summary.contains("未生效") {
+                ("未生效", BadgeTone::Warning)
+            } else {
+                ("已生效", BadgeTone::Success)
+            };
+
+            let app_proxy_mode = app_entity.clone();
+            let win_weak_proxy_fb = cx.entity().downgrade();
+            let win_weak_proxy_mode = cx.entity().downgrade();
+            let win_weak_proxy_scheme = cx.entity().downgrade();
+            let proxy_form = tab.proxy_form.as_ref();
+            let proxy_saving = proxy_form.is_some_and(|f| f.saving);
+
+            let mut proxy_rows: Vec<AnyElement> = Vec::new();
+            if let Some(banner) = feedback_banner_dismissible(
+                "btn-dismiss-proxy-feedback",
+                proxy_form.and_then(|f| f.feedback.as_ref()),
+                p,
+                move |_, cx| {
+                    let _ = win_weak_proxy_fb.update(cx, |this, cx| {
+                        if let Some(form) = this.tabs.system_mut().proxy_form.as_mut() {
+                            form.feedback = None;
+                        }
+                        cx.notify();
+                    });
+                },
+            ) {
+                proxy_rows.push(
+                    div()
+                        .id("pref-proxy-feedback")
+                        .w_full()
+                        .px_4()
+                        .py_2()
+                        .child(banner)
+                        .into_any_element(),
+                );
+            }
+
+            proxy_rows.push(setting_row(
+                "pref-proxy-mode",
+                "代理模式",
+                Some("控制邮件同步、发信、头像、翻译与更新检查的网络代理方式"),
+                segmented_control(
+                    "seg-proxy-mode",
+                    PROXY_MODE_OPTIONS,
+                    current_proxy_mode,
+                    proxy_saving,
+                    p,
+                    move |val: &str, _, cx| {
+                        let next_mode = val.to_string();
+                        app_proxy_mode.update(cx, |app, cx| {
+                            app.mutate_preferences(cx, |p| p.proxy_mode = next_mode);
+                        });
+                        let _ = win_weak_proxy_mode.update(cx, |this, cx| {
+                            if let Some(form) = this.tabs.system_mut().proxy_form.as_mut() {
+                                form.feedback = None;
+                            }
+                            cx.notify();
+                        });
+                    },
+                ),
+                proxy_saving,
+                is_hit(win, "pref-proxy-mode"),
+                p,
+            ));
+
+            proxy_rows.push(setting_row(
+                "pref-network-proxy",
+                "当前生效代理",
+                Some(proxy_summary.as_str()),
+                status_badge(proxy_badge_label, proxy_badge_tone, p),
+                false,
+                is_hit(win, "pref-network-proxy"),
+                p,
+            ));
+
+            if current_proxy_mode == "manual" {
+                if let Some(form) = proxy_form {
+                    let current_scheme =
+                        if form.scheme.trim().eq_ignore_ascii_case("socks5") {
+                            "socks5"
+                        } else {
+                            "http"
+                        };
+                    let can_clear_password =
+                        form.has_saved_password == Some(true) && !form.saving && !demo_mode;
+                    let app_save_proxy = app_entity.clone();
+                    let app_clear_proxy = app_entity.clone();
+
+                    proxy_rows.push(
+                        v_flex()
+                            .id("pref-manual-proxy-form")
+                            .w_full()
+                            .px_4()
+                            .py_3p5()
+                            .gap_3()
+                            .bg(p.surface.opacity(0.45))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text_muted)
+                                            .child("代理协议"),
+                                    )
+                                    .child(segmented_control(
+                                        "seg-proxy-scheme",
+                                        PROXY_SCHEME_OPTIONS,
+                                        current_scheme,
+                                        form.saving,
+                                        p,
+                                        move |val: &str, _, cx| {
+                                            let next_scheme = val.to_string();
+                                            let _ = win_weak_proxy_scheme.update(cx, |this, cx| {
+                                                if let Some(form) =
+                                                    this.tabs.system_mut().proxy_form.as_mut()
+                                                {
+                                                    form.scheme = next_scheme;
+                                                }
+                                                cx.notify();
+                                            });
+                                        },
+                                    )),
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .gap_3()
+                                    .items_start()
+                                    .child(labeled_field(
+                                        "主机地址",
+                                        None,
+                                        Input::new(&form.host_input)
+                                            .cleanable(true)
+                                            .into_any_element(),
+                                        p,
+                                    ))
+                                    .child(
+                                        div()
+                                            .w(px(160.0))
+                                            .flex_shrink_0()
+                                            .child(labeled_field(
+                                                "端口",
+                                                None,
+                                                Input::new(&form.port_input).into_any_element(),
+                                                p,
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .gap_3()
+                                    .items_start()
+                                    .child(labeled_field(
+                                        "用户名（可选）",
+                                        None,
+                                        Input::new(&form.username_input)
+                                            .cleanable(true)
+                                            .into_any_element(),
+                                        p,
+                                    ))
+                                    .child(labeled_field(
+                                        "密码（可选）",
+                                        None,
+                                        Input::new(&form.password_input)
+                                            .mask_toggle()
+                                            .into_any_element(),
+                                        p,
+                                    )),
+                            )
+                            .child(labeled_field(
+                                "绕过列表（可选）",
+                                Some("多个地址或通配符用逗号或分号分隔，支持 <local>"),
+                                Input::new(&form.bypass_input)
+                                    .cleanable(true)
+                                    .into_any_element(),
+                                p,
+                            ))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .justify_end()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("btn-proxy-clear-password")
+                                            .outline()
+                                            .compact()
+                                            .disabled(!can_clear_password)
+                                            .label("清除密码")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.clear_manual_proxy_password(
+                                                    &app_clear_proxy,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("btn-proxy-save")
+                                            .primary()
+                                            .compact()
+                                            .disabled(form.saving)
+                                            .icon(IconName::Check)
+                                            .label(if form.saving {
+                                                "正在应用..."
+                                            } else {
+                                                "保存并应用"
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.save_manual_proxy_form(
+                                                    &app_save_proxy,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
+                            )
+                            .into_any_element(),
+                    );
+                }
+            }
+
+            setting_group(
+                "网络代理",
+                Some("密码仅保存在 Windows 凭据管理器中，不在界面回显或写入明文配置文件"),
+                CARD_MAX_WIDTH,
+                proxy_rows,
+                p,
+            )
+        })
         .child({
             let mut mail_dir_actions = vec![
                 Button::new("btn-pick-mail-dir")
@@ -1999,4 +2683,106 @@ pub(crate) fn render_system(
             p,
         ))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_manual_proxy_form_rejects_empty_and_invalid_hosts() {
+        assert!(validate_manual_proxy_form("http", "   ", "7890", "", "", "", false).is_err());
+        assert!(
+            validate_manual_proxy_form("http", "http://127.0.0.1", "7890", "", "", "", false)
+                .is_err()
+        );
+        assert!(
+            validate_manual_proxy_form("http", "127.0.0.1/path", "7890", "", "", "", false)
+                .is_err()
+        );
+        assert!(
+            validate_manual_proxy_form("http", "user@127.0.0.1", "7890", "", "", "", false)
+                .is_err()
+        );
+        assert!(
+            validate_manual_proxy_form("http", "127.0.0.1?q=1", "7890", "", "", "", false).is_err()
+        );
+        assert!(
+            validate_manual_proxy_form("http", "127.0.0.1#frag", "7890", "", "", "", false)
+                .is_err()
+        );
+        assert!(
+            validate_manual_proxy_form("http", "127.0.0.1:8080", "7890", "", "", "", false)
+                .is_err()
+        );
+        assert!(
+            validate_manual_proxy_form("http", "127.0.0.1\n", "7890", "", "", "", false).is_err()
+        );
+        assert!(
+            validate_manual_proxy_form("http", "127.0 .0.1", "7890", "", "", "", false).is_err()
+        );
+    }
+
+    #[test]
+    fn validate_manual_proxy_form_rejects_invalid_ports() {
+        for bad_port in ["", "   ", "0", "65536", "-1", "abc", "7890a"] {
+            assert!(
+                validate_manual_proxy_form("http", "127.0.0.1", bad_port, "", "", "", false)
+                    .is_err(),
+                "expected port {bad_port:?} to fail"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_manual_proxy_form_accepts_http_and_socks5_and_handles_passwords() {
+        let http_ok = validate_manual_proxy_form(
+            " HTTP ",
+            " 127.0.0.1 ",
+            " 7890 ",
+            " alice ",
+            "",
+            " localhost, <local> ",
+            true,
+        )
+        .expect("valid http proxy");
+        assert_eq!(
+            http_ok,
+            ValidatedManualProxyForm {
+                scheme: "http".to_string(),
+                host: "127.0.0.1".to_string(),
+                port: 7890,
+                username: "alice".to_string(),
+                bypass: "localhost, <local>".to_string(),
+                password_action: ProxyPasswordAction::KeepExisting,
+            }
+        );
+
+        let socks_new_pwd = validate_manual_proxy_form(
+            "SoCkS5",
+            "proxy.corp.local",
+            "1080",
+            "bob",
+            "  s3cret pass  ",
+            "",
+            true,
+        )
+        .expect("valid socks5 proxy with spaces in password");
+        assert_eq!(
+            socks_new_pwd,
+            ValidatedManualProxyForm {
+                scheme: "socks5".to_string(),
+                host: "proxy.corp.local".to_string(),
+                port: 1080,
+                username: "bob".to_string(),
+                bypass: String::new(),
+                password_action: ProxyPasswordAction::SaveNew("  s3cret pass  ".to_string()),
+            }
+        );
+
+        let no_pwd = validate_manual_proxy_form("socks5", "127.0.0.1", "65535", "", "", "", false)
+            .expect("valid socks5 without password");
+        assert_eq!(no_pwd.port, 65535);
+        assert_eq!(no_pwd.password_action, ProxyPasswordAction::None);
+    }
 }
