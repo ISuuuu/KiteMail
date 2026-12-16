@@ -36,7 +36,7 @@ pub mod pgp;
 /// 预留 POP3 客户端（默认发布构建隐藏；需启用 `experimental-protocols` 特性或测试构建）。
 #[cfg(any(test, feature = "experimental-protocols"))]
 pub mod pop3;
-mod proxy;
+pub mod proxy;
 pub mod receipt;
 pub mod remote_http;
 pub mod search_query;

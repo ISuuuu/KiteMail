@@ -1107,6 +1107,7 @@ pub fn load_oauth_refresh_token(account_id: u32) -> Result<String, String> {
 }
 
 const APP_LOCK_PASSCODE_KEY: &str = "app-lock-passcode-hash";
+const MANUAL_PROXY_PASSWORD_KEY: &str = "manual-proxy-password";
 
 /// 云存储账号（审计第 18 项）凭据键名：按云账号 ID 独立存取，
 /// 与邮箱账号键空间隔离，删除云账号时同步删除。
@@ -1478,6 +1479,46 @@ pub fn load_app_lock_hash() -> Result<Option<String>, String> {
 pub fn delete_app_lock_hash() -> Result<(), String> {
     let service_name = current_service_name();
     run_on_keyring_thread(move || delete_entry(&service_name, APP_LOCK_PASSCODE_KEY))
+}
+
+/// 将手动代理密码保存到 Windows 凭据管理器（空串视为幂等清除；非空时不裁剪首尾空白）。
+pub fn save_manual_proxy_password(password: &str) -> Result<(), String> {
+    let service_name = current_service_name();
+    let mut password_owned = password.to_string();
+    run_on_keyring_thread(move || {
+        let res = if password_owned.is_empty() {
+            delete_entry(&service_name, MANUAL_PROXY_PASSWORD_KEY)
+        } else {
+            write_entry(
+                &service_name,
+                MANUAL_PROXY_PASSWORD_KEY,
+                &password_owned,
+                "手动代理",
+                "保存手动代理密码失败",
+            )
+        };
+        zeroize_string(&mut password_owned);
+        res
+    })
+}
+
+/// 从 Windows 凭据管理器读取手动代理密码；未配置时返回 `Ok(None)`。
+pub fn load_manual_proxy_password() -> Result<Option<String>, String> {
+    let service_name = current_service_name();
+    run_on_keyring_thread(move || {
+        read_entry_optional(
+            &service_name,
+            MANUAL_PROXY_PASSWORD_KEY,
+            "手动代理",
+            "读取手动代理密码失败",
+        )
+    })
+}
+
+/// 从 Windows 凭据管理器删除手动代理密码（不存在时幂等返回 `Ok(())`）。
+pub fn delete_manual_proxy_password() -> Result<(), String> {
+    let service_name = current_service_name();
+    run_on_keyring_thread(move || delete_entry(&service_name, MANUAL_PROXY_PASSWORD_KEY))
 }
 
 fn app_lock_state_key(data_dir: &Path) -> String {
@@ -2473,5 +2514,60 @@ mod tests {
                 .unwrap();
             assert_entry_eq_eventually(&service, key, "密码", secret);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn manual_proxy_password_roundtrip_empty_clear_and_delete() {
+        let _guard = keyring_test_guard();
+        struct Cleanup;
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = delete_manual_proxy_password();
+            }
+        }
+        let _cleanup = Cleanup;
+
+        delete_manual_proxy_password().expect("initial idempotent delete");
+        assert_eq!(
+            retry_until(load_manual_proxy_password, |r| matches!(r, Ok(None))).expect("load empty"),
+            None
+        );
+
+        // 保留首尾合法空格与特殊字符。
+        let secret_with_spaces = " p@ss:word/@123 ";
+        save_manual_proxy_password(secret_with_spaces).expect("save manual proxy password");
+        assert_eq!(
+            retry_until(load_manual_proxy_password, |r| {
+                matches!(r, Ok(Some(val)) if val == secret_with_spaces)
+            })
+            .expect("load saved manual proxy password"),
+            Some(secret_with_spaces.to_string())
+        );
+
+        // 空串视为清除。
+        save_manual_proxy_password("").expect("empty string clears manual proxy password");
+        assert_eq!(
+            retry_until(load_manual_proxy_password, |r| matches!(r, Ok(None)))
+                .expect("load after empty clear"),
+            None
+        );
+
+        // 再次写入后调用 delete_manual_proxy_password 清除。
+        save_manual_proxy_password("another-secret").expect("save again");
+        assert_eq!(
+            retry_until(load_manual_proxy_password, |r| {
+                matches!(r, Ok(Some(val)) if val == "another-secret")
+            })
+            .expect("load saved again"),
+            Some("another-secret".to_string())
+        );
+
+        delete_manual_proxy_password().expect("delete manual proxy password");
+        assert_eq!(
+            retry_until(load_manual_proxy_password, |r| matches!(r, Ok(None)))
+                .expect("load after delete"),
+            None
+        );
     }
 }

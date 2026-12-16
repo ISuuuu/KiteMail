@@ -5,10 +5,135 @@
 //! 每次构造请求都实时读取，不静态缓存，确保用户开关或切换代理端口后立即生效。
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
+
+/// 运行时代理覆盖模式（高于环境变量与系统代理）。
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum ProxyOverrideMode {
+    #[default]
+    System,
+    Direct,
+    Manual(ManualProxyConfig),
+}
+
+/// 用户配置的手动代理参数（密码通过 `Drop` 在内存中清零，不在 `Debug` 输出）。
+#[derive(Clone, PartialEq, Eq)]
+pub struct ManualProxyConfig {
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub bypass: String,
+}
+
+impl std::fmt::Debug for ManualProxyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ManualProxyConfig")
+            .field("scheme", &self.scheme)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username.as_ref().map(|_| "[REDACTED]"))
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("bypass", &self.bypass)
+            .finish()
+    }
+}
+
+impl Drop for ManualProxyConfig {
+    fn drop(&mut self) {
+        if let Some(ref mut password) = self.password {
+            crate::secrets::zeroize_string(password);
+        }
+    }
+}
+
+static PROXY_OVERRIDE: OnceLock<RwLock<ProxyOverrideMode>> = OnceLock::new();
+
+fn proxy_override_lock() -> &'static RwLock<ProxyOverrideMode> {
+    PROXY_OVERRIDE.get_or_init(|| RwLock::new(ProxyOverrideMode::System))
+}
+
+/// 更新全局运行时代理覆盖模式，立即作用于后续所有网络请求。
+pub fn set_manual_proxy_override(mode: ProxyOverrideMode) {
+    let mut guard = proxy_override_lock()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = mode;
+}
+
+/// 返回脱敏的当前代理模式摘要（绝不包含用户名或密码）。
+pub fn current_proxy_override_summary() -> String {
+    let guard = proxy_override_lock()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match &*guard {
+        ProxyOverrideMode::System => "跟随系统".to_string(),
+        ProxyOverrideMode::Direct => "直连（不使用代理）".to_string(),
+        ProxyOverrideMode::Manual(cfg) => match validate_manual_proxy_parts(cfg) {
+            Some((scheme, host, port)) => format!("手动代理: {scheme}://{host}:{port}"),
+            None => "手动代理（配置不完整或无效，未生效）".to_string(),
+        },
+    }
+}
+
+/// 根据持久化偏好设置与可选密码构造运行时代理覆盖配置；非手动模式时忽略并擦除密码。
+pub fn build_manual_proxy_override(
+    prefs: &crate::config::AppPreferences,
+    mut password: Option<String>,
+) -> ProxyOverrideMode {
+    match prefs.proxy_mode.trim().to_ascii_lowercase().as_str() {
+        "direct" => {
+            if let Some(ref mut pwd) = password {
+                crate::secrets::zeroize_string(pwd);
+            }
+            ProxyOverrideMode::Direct
+        }
+        "manual" => {
+            let scheme = match prefs
+                .manual_proxy_scheme
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "socks5" => "socks5".to_string(),
+                _ => "http".to_string(),
+            };
+            let username = {
+                let trimmed = prefs.manual_proxy_username.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            };
+            let clean_password = match password.take() {
+                Some(mut pwd) => {
+                    if pwd.is_empty() {
+                        crate::secrets::zeroize_string(&mut pwd);
+                        None
+                    } else {
+                        Some(pwd)
+                    }
+                }
+                None => None,
+            };
+            ProxyOverrideMode::Manual(ManualProxyConfig {
+                scheme,
+                host: prefs.manual_proxy_host.trim().to_string(),
+                port: prefs.manual_proxy_port,
+                username,
+                password: clean_password,
+                bypass: prefs.manual_proxy_bypass.trim().to_string(),
+            })
+        }
+        _ => {
+            if let Some(ref mut pwd) = password {
+                crate::secrets::zeroize_string(pwd);
+            }
+            ProxyOverrideMode::System
+        }
+    }
+}
 
 const HTTPS_ENV_KEYS: [&str; 6] = [
     "HTTPS_PROXY",
@@ -59,9 +184,18 @@ pub(crate) struct ResolvedProxy {
     pub endpoint: ProxyEndpoint,
 }
 
-/// 实时探测目标 URL 应走的代理（环境变量优先，其次系统代理）。
+/// 实时探测目标 URL 应走的代理（运行时覆盖优先，其次环境变量，最后系统代理）。
 pub(crate) fn resolve(target_url: &str) -> Option<ResolvedProxy> {
-    resolve_with(target_url, |key| std::env::var(key).ok(), platform)
+    let override_mode = proxy_override_lock()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    resolve_with_override(
+        target_url,
+        &override_mode,
+        |key| std::env::var(key).ok(),
+        platform,
+    )
 }
 
 /// 构造更新请求用的 `AgentBuilder`，同时返回脱敏代理地址（直连时为 `None`）。
@@ -527,6 +661,131 @@ fn build_agent(resolved: Option<ResolvedProxy>) -> (ureq::AgentBuilder, Option<S
     }
 }
 
+fn resolve_with_override(
+    target_url: &str,
+    override_mode: &ProxyOverrideMode,
+    env: impl Fn(&str) -> Option<String>,
+    platform_fn: impl Fn(&str) -> Option<ResolvedProxy>,
+) -> Option<ResolvedProxy> {
+    match override_mode {
+        ProxyOverrideMode::Direct => None,
+        ProxyOverrideMode::Manual(cfg) => resolve_manual(target_url, cfg),
+        ProxyOverrideMode::System => resolve_with(target_url, env, platform_fn),
+    }
+}
+
+fn resolve_manual(target_url: &str, cfg: &ManualProxyConfig) -> Option<ResolvedProxy> {
+    let (_, target_host, target_port) = parse_target(target_url);
+    if !cfg.bypass.trim().is_empty() {
+        if let Some(host) = target_host.as_deref() {
+            let normalized = cfg.bypass.replace([';', '\r', '\n'], ",");
+            // 与 Windows ProxyOverride 保持一致，允许手动绕过列表中使用 `<local>` 匹配单标签内网主机。
+            if matches_bypass(&normalized, ',', host, target_port, true) {
+                return None;
+            }
+        }
+    }
+    manual_config_to_resolved(cfg)
+}
+
+fn validate_manual_proxy_parts(cfg: &ManualProxyConfig) -> Option<(&'static str, String, u16)> {
+    let scheme = match cfg.scheme.trim().to_ascii_lowercase().as_str() {
+        "http" => "http",
+        "socks5" => "socks5",
+        _ => return None,
+    };
+    if cfg.port == 0 {
+        return None;
+    }
+    if cfg.host.chars().any(char::is_control) {
+        return None;
+    }
+    let host = cfg.host.trim();
+    if host.is_empty()
+        || host
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '/' | '@' | '?' | '#' | '\\' | ':'))
+    {
+        return None;
+    }
+    let parsed = url::Url::parse(&format!("{scheme}://{host}:{}", cfg.port)).ok()?;
+    if !matches!(parsed.path(), "" | "/") || parsed.query().is_some() || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    let host_str = match parsed.host()? {
+        url::Host::Domain(domain) if !domain.is_empty() => domain.to_string(),
+        url::Host::Ipv4(ip) => ip.to_string(),
+        _ => return None,
+    };
+    Some((scheme, host_str, cfg.port))
+}
+
+fn percent_encode_userinfo(input: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if matches!(
+            byte,
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~'
+        ) {
+            out.push(byte as char);
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+fn manual_config_to_resolved(cfg: &ManualProxyConfig) -> Option<ResolvedProxy> {
+    let (scheme, host, port) = validate_manual_proxy_parts(cfg)?;
+    let raw_user = cfg
+        .username
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty());
+    let raw_pass = cfg.password.as_deref().filter(|p| !p.is_empty());
+
+    let display = format!("{scheme}://{host}:{port}");
+    let mut ureq_spec = if raw_user.is_some() || raw_pass.is_some() {
+        let mut enc_user = percent_encode_userinfo(raw_user.unwrap_or(""));
+        let mut enc_pass = percent_encode_userinfo(raw_pass.unwrap_or(""));
+        let spec = format!("{scheme}://{enc_user}:{enc_pass}@{host}:{port}");
+        crate::secrets::zeroize_string(&mut enc_user);
+        crate::secrets::zeroize_string(&mut enc_pass);
+        spec
+    } else {
+        display.clone()
+    };
+
+    let proxy = ureq::Proxy::new(&ureq_spec).ok();
+    let cache_key: String = Sha256::digest(ureq_spec.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    crate::secrets::zeroize_string(&mut ureq_spec);
+    let proxy = proxy?;
+
+    let protocol = match scheme {
+        "http" => ProxyProtocol::Http,
+        "socks5" => ProxyProtocol::Socks5,
+        _ => return None,
+    };
+    let endpoint = ProxyEndpoint {
+        protocol,
+        host,
+        port,
+        username: raw_user.map(str::to_string),
+        password: raw_pass.map(str::to_string),
+    };
+    Some(ResolvedProxy {
+        proxy,
+        display,
+        cache_key,
+        endpoint,
+    })
+}
+
 fn resolve_with(
     target_url: &str,
     env: impl Fn(&str) -> Option<String>,
@@ -835,7 +1094,11 @@ fn matches_bypass(
             return true;
         }
         if allow_local_token && raw.eq_ignore_ascii_case("<local>") {
-            if !normalized_host.contains('.') {
+            let is_single_label_or_loopback = match normalized_host.parse::<IpAddr>() {
+                Ok(ip) => ip.is_loopback(),
+                Err(_) => !normalized_host.contains('.'),
+            };
+            if is_single_label_or_loopback {
                 return true;
             }
             continue;
@@ -869,6 +1132,12 @@ fn matches_bypass(
             }
             continue;
         }
+        if let Some((net_str, prefix_str)) = host_pat.split_once('/') {
+            if matches_cidr(net_str, prefix_str, &normalized_host) {
+                return true;
+            }
+            continue;
+        }
         if host_pat.parse::<IpAddr>().is_ok() {
             if normalized_host == host_pat {
                 return true;
@@ -883,6 +1152,37 @@ fn matches_bypass(
     false
 }
 
+fn matches_cidr(net_str: &str, prefix_str: &str, normalized_host: &str) -> bool {
+    let Ok(host_ip) = normalized_host.parse::<IpAddr>() else {
+        return false;
+    };
+    let Ok(net_ip) = net_str.parse::<IpAddr>() else {
+        return false;
+    };
+    let Ok(prefix) = prefix_str.parse::<u8>() else {
+        return false;
+    };
+    match (net_ip, host_ip) {
+        (IpAddr::V4(net_v4), IpAddr::V4(host_v4)) if prefix <= 32 => {
+            let mask = if prefix == 0 {
+                0u32
+            } else {
+                u32::MAX << (32 - prefix)
+            };
+            (u32::from(net_v4) & mask) == (u32::from(host_v4) & mask)
+        }
+        (IpAddr::V6(net_v6), IpAddr::V6(host_v6)) if prefix <= 128 => {
+            let mask = if prefix == 0 {
+                0u128
+            } else {
+                u128::MAX << (128 - prefix)
+            };
+            (u128::from(net_v6) & mask) == (u128::from(host_v6) & mask)
+        }
+        _ => false,
+    }
+}
+
 fn split_bypass_host_port(raw: &str) -> (&str, Option<u16>) {
     if let Some(rest) = raw.strip_prefix('[') {
         if let Some((host, after)) = rest.split_once(']') {
@@ -891,7 +1191,10 @@ fn split_bypass_host_port(raw: &str) -> (&str, Option<u16>) {
                     return (host, Some(port));
                 }
             }
-            return (host, None);
+            if after.is_empty() {
+                return (host, None);
+            }
+            return (raw, None);
         }
     }
     if let Some((left, right)) = raw.rsplit_once(':') {
@@ -1899,5 +2202,273 @@ mod tests {
         .await
         .expect_err("SOCKS4 should return clear error");
         assert!(s4_err.contains("SOCKS4"), "unexpected error: {s4_err}");
+    }
+
+    fn make_manual_cfg(scheme: &str, host: &str, port: u16) -> ManualProxyConfig {
+        ManualProxyConfig {
+            scheme: scheme.to_string(),
+            host: host.to_string(),
+            port,
+            username: None,
+            password: None,
+            bypass: String::new(),
+        }
+    }
+
+    #[test]
+    fn resolve_with_override_direct_ignores_env_and_platform() {
+        let lookup_env = |key: &str| match key {
+            "HTTPS_PROXY" | "HTTP_PROXY" | "ALL_PROXY" => Some("http://127.0.0.1:7890".to_string()),
+            _ => None,
+        };
+        let lookup_platform = |_url: &str| parse("http://127.0.0.1:8888");
+
+        assert!(resolve_with_override(
+            "https://example.com/mail",
+            &ProxyOverrideMode::Direct,
+            lookup_env,
+            lookup_platform,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn resolve_with_override_system_preserves_env_and_platform_behavior() {
+        let lookup_env = |key: &str| match key {
+            "HTTPS_PROXY" => Some("http://127.0.0.1:7890".to_string()),
+            _ => None,
+        };
+        let lookup_platform = |_url: &str| parse("http://127.0.0.1:8888");
+
+        let from_env = resolve_with_override(
+            "https://example.com/mail",
+            &ProxyOverrideMode::System,
+            lookup_env,
+            lookup_platform,
+        )
+        .unwrap();
+        assert_eq!(from_env.display, "http://127.0.0.1:7890");
+
+        let from_platform = resolve_with_override(
+            "https://example.com/mail",
+            &ProxyOverrideMode::System,
+            |_| None,
+            lookup_platform,
+        )
+        .unwrap();
+        assert_eq!(from_platform.display, "http://127.0.0.1:8888");
+    }
+
+    #[test]
+    fn resolve_with_override_manual_http_socks5_and_special_char_credentials() {
+        let lookup_env = |_: &str| Some("http://127.0.0.1:9999".to_string());
+        let lookup_platform = |_: &str| parse("http://127.0.0.1:8888");
+
+        let http_cfg = ManualProxyConfig {
+            scheme: "HTTP".to_string(),
+            host: " 127.0.0.1 ".to_string(),
+            port: 7890,
+            username: Some(" user@corp:1 ".to_string()),
+            password: Some(" p@ss:w/ord%#? 123 ".to_string()),
+            bypass: String::new(),
+        };
+        let resolved_http = resolve_with_override(
+            "https://imap.example.com",
+            &ProxyOverrideMode::Manual(http_cfg.clone()),
+            lookup_env,
+            lookup_platform,
+        )
+        .expect("manual http proxy with special-char password should resolve");
+        assert_eq!(resolved_http.display, "http://127.0.0.1:7890");
+        assert_eq!(resolved_http.endpoint.protocol, ProxyProtocol::Http);
+        assert_eq!(resolved_http.endpoint.host, "127.0.0.1");
+        assert_eq!(resolved_http.endpoint.port, 7890);
+        assert_eq!(
+            resolved_http.endpoint.username.as_deref(),
+            Some("user@corp:1")
+        );
+        assert_eq!(
+            resolved_http.endpoint.password.as_deref(),
+            Some(" p@ss:w/ord%#? 123 ")
+        );
+        assert!(!resolved_http.display.contains("user@corp"));
+        assert!(!resolved_http.display.contains("p@ss"));
+        assert_eq!(resolved_http.cache_key.len(), 64);
+
+        let socks_cfg = ManualProxyConfig {
+            scheme: "socks5".to_string(),
+            host: "proxy.example.com".to_string(),
+            port: 1080,
+            username: Some("alice".to_string()),
+            password: Some("a@b:c/d%e".to_string()),
+            bypass: String::new(),
+        };
+        let resolved_socks = resolve_with_override(
+            "https://smtp.example.com",
+            &ProxyOverrideMode::Manual(socks_cfg),
+            lookup_env,
+            lookup_platform,
+        )
+        .expect("manual socks5 proxy should resolve");
+        assert_eq!(resolved_socks.display, "socks5://proxy.example.com:1080");
+        assert_eq!(resolved_socks.endpoint.protocol, ProxyProtocol::Socks5);
+        assert_eq!(resolved_socks.endpoint.username.as_deref(), Some("alice"));
+        assert_eq!(
+            resolved_socks.endpoint.password.as_deref(),
+            Some("a@b:c/d%e")
+        );
+        assert!(!resolved_socks.display.contains("alice"));
+        assert!(!resolved_socks.display.contains("a@b"));
+        assert_ne!(resolved_http.cache_key, resolved_socks.cache_key);
+    }
+
+    #[test]
+    fn manual_proxy_config_debug_redacts_credentials() {
+        let cfg = ManualProxyConfig {
+            scheme: "http".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 7890,
+            username: Some("secret-user".to_string()),
+            password: Some("super-secret-pass".to_string()),
+            bypass: "localhost".to_string(),
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains("secret-user"));
+        assert!(!dbg.contains("super-secret-pass"));
+    }
+
+    #[test]
+    fn resolve_with_override_manual_bypass_rules() {
+        let mut cfg = make_manual_cfg("http", "127.0.0.1", 7890);
+        cfg.bypass = "localhost, .internal.example; 10.0.0.0/8; fc00::/7\n<local>".to_string();
+        let mode = ProxyOverrideMode::Manual(cfg);
+
+        // 逗号/分号/换行分隔、域名后缀、CIDR、<local> 均应绕过返回 None。
+        for bypassed in [
+            "http://localhost:8080/health",
+            "https://mail.internal.example/api",
+            "https://internal.example/api",
+            "https://10.24.5.8:993/",
+            "https://[fc00::1234]:443/",
+            "http://intranet/portal",
+        ] {
+            assert!(
+                resolve_with_override(bypassed, &mode, |_| None, |_| None).is_none(),
+                "expected {bypassed} to bypass manual proxy"
+            );
+        }
+
+        // 未命中绕过列表的目标应走手动代理。
+        for proxied in [
+            "https://11.0.0.1:443/",
+            "https://api.example.com/v1",
+            "https://[2606:4700:4700::1111]/",
+        ] {
+            assert_eq!(
+                resolve_with_override(proxied, &mode, |_| None, |_| None)
+                    .map(|p| p.display)
+                    .as_deref(),
+                Some("http://127.0.0.1:7890"),
+                "expected {proxied} to use manual proxy"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_with_override_manual_invalid_config_returns_none_without_fallback() {
+        let lookup_env = |_: &str| Some("http://127.0.0.1:9999".to_string());
+        let lookup_platform = |_: &str| parse("http://127.0.0.1:8888");
+
+        let invalid_cases = [
+            make_manual_cfg("http", "127.0.0.1", 0),
+            make_manual_cfg("http", "", 7890),
+            make_manual_cfg("http", "   ", 7890),
+            make_manual_cfg("http", "127.0.0.1 8080", 7890),
+            make_manual_cfg("http", "127.0.0.1\n", 7890),
+            make_manual_cfg("http", "127.0.0.1/path", 7890),
+            make_manual_cfg("http", "user@127.0.0.1", 7890),
+            make_manual_cfg("http", "127.0.0.1?a=1", 7890),
+            make_manual_cfg("http", "127.0.0.1#frag", 7890),
+            make_manual_cfg("http", "127.0.0.1:7890", 7890),
+            make_manual_cfg("socks4", "127.0.0.1", 1080),
+            make_manual_cfg("", "127.0.0.1", 7890),
+        ];
+        for invalid in invalid_cases {
+            assert!(
+                resolve_with_override(
+                    "https://example.com",
+                    &ProxyOverrideMode::Manual(invalid),
+                    lookup_env,
+                    lookup_platform,
+                )
+                .is_none(),
+                "invalid manual config must return None without falling back"
+            );
+        }
+    }
+
+    #[test]
+    fn build_override_and_global_summary_and_setter() {
+        static OVERRIDE_TEST_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = OVERRIDE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        struct ResetOverride;
+        impl Drop for ResetOverride {
+            fn drop(&mut self) {
+                set_manual_proxy_override(ProxyOverrideMode::System);
+            }
+        }
+        let _reset = ResetOverride;
+
+        // 1. 非手动模式忽略传入的密码。
+        let sys_prefs = crate::config::AppPreferences {
+            proxy_mode: "system".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_manual_proxy_override(&sys_prefs, Some("ignored-secret".to_string())),
+            ProxyOverrideMode::System
+        );
+        let direct_prefs = crate::config::AppPreferences {
+            proxy_mode: "DIRECT".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_manual_proxy_override(&direct_prefs, Some("ignored-secret".to_string())),
+            ProxyOverrideMode::Direct
+        );
+
+        // 2. 全局 setter 与摘要脱敏输出。
+        set_manual_proxy_override(ProxyOverrideMode::System);
+        assert_eq!(current_proxy_override_summary(), "跟随系统");
+
+        set_manual_proxy_override(ProxyOverrideMode::Direct);
+        assert_eq!(current_proxy_override_summary(), "直连（不使用代理）");
+
+        let manual_prefs = crate::config::AppPreferences {
+            proxy_mode: "manual".to_string(),
+            manual_proxy_scheme: "http".to_string(),
+            manual_proxy_host: " 127.0.0.1 ".to_string(),
+            manual_proxy_port: 7890,
+            manual_proxy_username: " alice ".to_string(),
+            manual_proxy_bypass: " localhost ".to_string(),
+            ..Default::default()
+        };
+        let manual_mode = build_manual_proxy_override(&manual_prefs, Some(" s3cret ".to_string()));
+        set_manual_proxy_override(manual_mode);
+        let summary = current_proxy_override_summary();
+        assert_eq!(summary, "手动代理: http://127.0.0.1:7890");
+        assert!(!summary.contains("alice"));
+        assert!(!summary.contains("s3cret"));
+        assert_eq!(
+            resolve("https://example.com").map(|p| p.display).as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+
+        // 不完整的手动配置返回未生效说明。
+        set_manual_proxy_override(ProxyOverrideMode::Manual(make_manual_cfg("http", "", 0)));
+        assert!(current_proxy_override_summary().contains("未生效"));
     }
 }
