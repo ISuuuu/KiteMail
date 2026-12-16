@@ -615,7 +615,7 @@ impl MessageWindow {
                 });
                 self.close_window(window, cx);
             }
-            // 「移动到」「标签」由子菜单处理；「稍后处理」尚未实现。
+            // 「移动到」「标签」「稍后处理」均由工具栏子菜单处理。
             T::MoveTo | T::Tags | T::Snooze => {}
             T::Find => self.toggle_find(window, cx),
             T::Print => {

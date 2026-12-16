@@ -5,7 +5,7 @@ else), so security reports are welcome and taken seriously.
 
 The [Windows security and performance audit (中文, 2026-11-26)](security-performance-audit-2026-11-26.html)
 is an earlier baseline snapshot documenting network destinations, credential handling, fixes, benchmarks, and remaining risks as of that date.
-Subsequent releases (`0.3.3` and `0.3.4`) completed key hardening from that baseline, including `html5ever` DOM sanitization, the `StorageCoordinator` SQLite storage barrier, WebView2 crash/suspend recovery and popup occlusion isolation, dedicated credential-thread handling, and hardening for system proxy, MCP named-pipe permissions, and OpenPGP (GnuPG) boundaries.
+Subsequent releases (`0.3.3`–`0.3.7`) completed key hardening from that baseline, including `html5ever` DOM sanitization with bypass corpus and mutation regression tests, the `StorageCoordinator` SQLite storage barrier, WebView2 crash/suspend recovery and popup occlusion isolation, dedicated credential-thread handling, TLS 1.2 minimum enforcement and OAuth log redaction, IMAP/SMTP system proxy tunneling, Ed25519 offline update manifest verification with release-tag enforcement, fail-closed app lock handling, backup import security sanitization, and hardening for MCP named-pipe permissions and OpenPGP (GnuPG) boundaries.
 
 ## Reporting a vulnerability
 

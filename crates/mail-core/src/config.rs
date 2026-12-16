@@ -780,9 +780,6 @@ pub struct AppPreferences {
     /// 阅读器工具栏右组按钮（窄窗折叠进 ⋯ 菜单）。
     #[serde(default = "default_toolbar_right")]
     pub reader_toolbar_right: Vec<String>,
-    /// 应用图标变体 id（当前资源库仅内置默认图标，其余选择回退默认）。
-    #[serde(default = "default_app_icon")]
-    pub app_icon: String,
     // ---- WP-05：常规 ----
     /// 按流量计费的网络连接下省流：仅收取新邮件，不预取其余内容。
     #[serde(default = "default_true")]
@@ -1027,10 +1024,6 @@ fn default_toolbar_right() -> Vec<String> {
         .iter()
         .map(|i| i.key().to_string())
         .collect()
-}
-
-fn default_app_icon() -> String {
-    "default".to_string()
 }
 
 fn default_notification_sound() -> String {
@@ -1419,7 +1412,6 @@ impl Default for AppPreferences {
             list_show_headings: true,
             reader_toolbar_left: default_toolbar_left(),
             reader_toolbar_right: default_toolbar_right(),
-            app_icon: default_app_icon(),
             metered_save_data: true,
             notification_sound_enabled: false,
             notification_sound: default_notification_sound(),
@@ -3833,6 +3825,34 @@ allowed_remote_senders = ["legacy@example.com"]
         assert_eq!(bundle.preferences.undo_send_secs, 12);
         assert!(bundle.preferences.block_remote_images);
         assert_eq!(bundle.preferences.reader_zoom_percent, 100);
+    }
+
+    #[test]
+    fn legacy_app_icon_toml_is_ignored_compatibly() {
+        let legacy_prefs_toml = r#"
+theme_id = "rose"
+ui_text_scale_percent = 110
+app_icon = "default"
+"#;
+        let parsed: AppPreferences =
+            toml::from_str(legacy_prefs_toml).expect("legacy app_icon toml should parse");
+        assert_eq!(parsed.theme_id, "rose");
+        assert_eq!(parsed.ui_text_scale_percent, 110);
+        assert!(parsed.block_remote_images);
+
+        let legacy_bundle_toml = r#"
+version = 1
+
+[preferences]
+theme_id = "rose"
+ui_text_scale_percent = 110
+app_icon = "default"
+"#;
+        let bundle = parse_settings_bundle(legacy_bundle_toml)
+            .expect("legacy settings bundle with app_icon should parse");
+        assert_eq!(bundle.version, SETTINGS_BACKUP_VERSION);
+        assert_eq!(bundle.preferences.theme_id, "rose");
+        assert_eq!(bundle.preferences.ui_text_scale_percent, 110);
     }
 
     #[test]
