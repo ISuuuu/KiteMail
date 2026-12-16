@@ -120,6 +120,53 @@ fn sender_avatar_cache() -> &'static Mutex<HashMap<(PathBuf, String), CachedSend
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn contact_photo_cache() -> &'static Mutex<HashMap<(PathBuf, String), CachedSenderAvatar>> {
+    static CACHE: OnceLock<Mutex<HashMap<(PathBuf, String), CachedSenderAvatar>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 清除指定邮箱本地联系人照片的内存缓存（上传或清除照片后调用以立即刷新界面）。
+pub(crate) fn invalidate_contact_photo(email: &str) {
+    let Some(hash) = kitemail_mail_core::avatar::contact_photo_hash(email) else {
+        return;
+    };
+    if let Ok(mut cache) = contact_photo_cache().lock() {
+        cache.retain(|(_, k), _| k != &hash);
+    }
+}
+
+/// 按 `(data_dir, email_hash)` 缓存读取本地联系人自定义照片，供 [`avatar_badge_spec`] 与 [`avatar`] 复用。
+fn lookup_contact_photo(data_dir: &Path, email: &str) -> Option<CachedSenderAvatar> {
+    let hash = kitemail_mail_core::avatar::contact_photo_hash(email)?;
+    let cache_key = (data_dir.to_path_buf(), hash);
+    let now = Instant::now();
+    if let Ok(cache) = contact_photo_cache().lock() {
+        if let Some(entry) = cache.get(&cache_key) {
+            if now.duration_since(entry.checked_at) < entry_ttl(entry) {
+                return Some(entry.clone());
+            }
+        }
+    }
+    let (image, data_uri) = kitemail_mail_core::avatar::contact_photo_path(data_dir, email)
+        .map(|path| decode_sender_avatar_from_path(&path))
+        .unwrap_or((None, None));
+    let entry = CachedSenderAvatar {
+        checked_at: now,
+        image,
+        data_uri,
+    };
+    if let Ok(mut cache) = contact_photo_cache().lock() {
+        if cache.len() >= SENDER_AVATAR_CACHE_MAX_ENTRIES {
+            cache.retain(|_, v| now.duration_since(v.checked_at) < entry_ttl(v));
+            if cache.len() >= SENDER_AVATAR_CACHE_MAX_ENTRIES {
+                cache.clear();
+            }
+        }
+        cache.insert(cache_key, entry.clone());
+    }
+    Some(entry)
+}
+
 /// 当前生效的两个远程头像来源开关：启动与偏好变更时由 `HylkiApp` 写入，
 /// 渲染路径只读，避免每次重绘都读一遍偏好文件。
 fn source_prefs_cell() -> &'static Mutex<Option<kitemail_mail_core::avatar::AvatarSourcePrefs>> {
@@ -698,7 +745,14 @@ pub(crate) fn avatar_badge_spec(name: &str, email: &str) -> AvatarBadgeSpec {
     let now = Instant::now();
     for source in kitemail_mail_core::avatar::avatar_source_ladder(source_prefs(), trimmed_email) {
         match source {
-            AvatarSource::ContactPhoto => {}
+            AvatarSource::ContactPhoto => {
+                if let Some(hit) = lookup_contact_photo(&data_dir, trimmed_email) {
+                    if let Some(uri) = hit.data_uri {
+                        spec.image_uri = Some(uri);
+                        return spec;
+                    }
+                }
+            }
             AvatarSource::BuiltinBrand => {
                 if let Some(brand) = kitemail_mail_core::avatar::lookup_builtin_brand(trimmed_email)
                 {
@@ -722,13 +776,36 @@ pub(crate) fn avatar_badge_spec(name: &str, email: &str) -> AvatarBadgeSpec {
     spec
 }
 
+fn render_avatar_image(image: Arc<Image>, size: f32) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .rounded_full()
+        .overflow_hidden()
+        .size(px(size))
+        .child(
+            img(image)
+                .size_full()
+                .rounded_full()
+                .object_fit(ObjectFit::Cover),
+        )
+}
+
 /// 圆形头像：`size` x `size`（如 36.0 列表 / 34.0 阅读卡片）。
 ///
-/// 层级与 [`avatar_badge_spec`] 一致：内置品牌占位 → 公司徽标缓存 → Gravatar 缓存，
+/// 层级与 [`avatar_badge_spec`] 一致：本地联系人照片 → 内置品牌占位 → 公司徽标缓存 → Gravatar 缓存，
 /// 两个远程来源各自的开关关闭时一律跳过；远程都没命中则回退到发件人双字母彩色头像。
 pub fn avatar(name: &str, email: &str, size: f32) -> Div {
     let trimmed_email = email.trim();
     if !trimmed_email.is_empty() {
+        let data_dir = config::data_dir();
+        if let Some(hit) = lookup_contact_photo(&data_dir, trimmed_email) {
+            if let Some(image) = hit.image {
+                return render_avatar_image(image, size);
+            }
+        }
         if let Some(brand) = kitemail_mail_core::avatar::lookup_builtin_brand(trimmed_email) {
             let bg = parse_hex_color(brand.color).unwrap_or_else(|| avatar_bg_color(trimmed_email));
             return div()
@@ -745,20 +822,7 @@ pub fn avatar(name: &str, email: &str, size: f32) -> Div {
                 .child(SharedString::from(brand.short));
         }
         if let Some(image) = cached_sender_avatar_image(trimmed_email) {
-            return div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .flex_shrink_0()
-                .rounded_full()
-                .overflow_hidden()
-                .size(px(size))
-                .child(
-                    img(image)
-                        .size_full()
-                        .rounded_full()
-                        .object_fit(ObjectFit::Cover),
-                );
+            return render_avatar_image(image, size);
         }
     }
 
@@ -1054,5 +1118,41 @@ mod tests {
         assert!(rx.try_recv().is_ok());
 
         sender_avatar_cache().lock().unwrap().remove(&cache_key);
+    }
+
+    #[test]
+    fn contact_photo_cache_loads_and_invalidates() {
+        let dir =
+            std::env::temp_dir().join(format!("hylki-contact-photo-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let email = "notifications@mail.github.com";
+
+        // 尚未设置联系人照片时返回负缓存占位。
+        let miss = lookup_contact_photo(&dir, email).unwrap();
+        assert!(miss.image.is_none());
+        assert!(miss.data_uri.is_none());
+
+        // 落盘有效 PNG 后，在未失效前仍命中负缓存；调用 invalidate_contact_photo 后立刻读到新图。
+        let mut png = Vec::from(&b"\x89PNG\r\n\x1a\n"[..]);
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&64u32.to_be_bytes());
+        png.extend_from_slice(&64u32.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0]);
+        kitemail_mail_core::avatar::save_contact_photo(&dir, email, &png).unwrap();
+
+        let still_cached = lookup_contact_photo(&dir, email).unwrap();
+        assert!(still_cached.data_uri.is_none());
+
+        invalidate_contact_photo(" NOTIFICATIONS@mail.github.com ");
+        let hit = lookup_contact_photo(&dir, email).unwrap();
+        assert!(hit.image.is_some());
+        assert!(hit
+            .data_uri
+            .as_deref()
+            .is_some_and(|u| u.starts_with("data:image/png;base64,")));
+
+        invalidate_contact_photo(email);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -398,8 +398,275 @@ pub fn raster_data_uri(bytes: &[u8]) -> Option<String> {
 }
 
 const MAX_AVATAR_BYTES: usize = 512 * 1024;
+/// 本地联系人自定义照片最大文件体积（2 MiB）。
+pub const MAX_CONTACT_PHOTO_BYTES: usize = 2 * 1024 * 1024;
+/// 本地联系人自定义照片最大宽高像素（4096×4096）。
+pub const MAX_CONTACT_PHOTO_DIMENSION: u32 = 4096;
 const MISS_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
 const MAX_SAFE_REDIRECTS: usize = 3;
+
+static CONTACT_PHOTO_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 计算规范化邮箱（去空白转小写，须含 `@` 且局部名与域名非空）的 SHA-256 64 位小写 hex 哈希。
+pub fn contact_photo_hash(email: &str) -> Option<String> {
+    let normalized = email.trim().to_ascii_lowercase();
+    let (local, domain) = normalized.split_once('@')?;
+    if local.is_empty() || domain.is_empty() || domain.contains('@') {
+        return None;
+    }
+    let digest = Sha256::digest(normalized.as_bytes());
+    Some(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// 返回本地联系人自定义照片的目标落盘路径：`<data_dir>/avatars/contacts/<sha256>.img`。
+pub fn contact_photo_target_path(data_dir: &Path, email: &str) -> Option<PathBuf> {
+    let hash = contact_photo_hash(email)?;
+    Some(
+        data_dir
+            .join("avatars")
+            .join("contacts")
+            .join(format!("{hash}.img")),
+    )
+}
+
+/// 若本地联系人自定义照片文件真实存在，返回其路径。
+pub fn contact_photo_path(data_dir: &Path, email: &str) -> Option<PathBuf> {
+    let path = contact_photo_target_path(data_dir, email)?;
+    path.is_file().then_some(path)
+}
+
+fn parse_png_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
+    if bytes.len() < 24 || &bytes[12..16] != b"IHDR" {
+        return Err("PNG 图片缺少有效的 IHDR 文件头".to_string());
+    }
+    let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    Ok((w, h))
+}
+
+fn parse_gif_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
+    if bytes.len() < 10 {
+        return Err("GIF 图片文件头不完整".to_string());
+    }
+    let w = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
+    let h = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
+    Ok((w, h))
+}
+
+fn parse_bmp_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
+    if bytes.len() < 22 {
+        return Err("BMP 图片文件头不完整".to_string());
+    }
+    let dib_size = u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]);
+    if dib_size == 12 {
+        let w = u16::from_le_bytes([bytes[18], bytes[19]]) as u32;
+        let h = u16::from_le_bytes([bytes[20], bytes[21]]) as u32;
+        return Ok((w, h));
+    }
+    if dib_size >= 40 && bytes.len() >= 26 {
+        let raw_w = i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]);
+        let raw_h = i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]);
+        if raw_w <= 0 {
+            return Err("BMP 图片宽度无效".to_string());
+        }
+        return Ok((raw_w as u32, raw_h.unsigned_abs()));
+    }
+    Err("BMP 图片 DIB 头无效或不完整".to_string())
+}
+
+fn parse_jpeg_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
+    let mut i = 2usize;
+    while i < bytes.len() {
+        if bytes[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        while i < bytes.len() && bytes[i] == 0xFF {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let marker = bytes[i];
+        i += 1;
+        if marker == 0x00 || marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+            continue;
+        }
+        if marker == 0xD9 || marker == 0xDA {
+            break;
+        }
+        if i + 2 > bytes.len() {
+            return Err("JPEG 图片分段头不完整".to_string());
+        }
+        let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+        if seg_len < 2 || i + seg_len > bytes.len() {
+            return Err("JPEG 图片分段长度无效".to_string());
+        }
+        if matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF) {
+            if seg_len < 7 {
+                return Err("JPEG 帧头长度不足".to_string());
+            }
+            let h = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
+            let w = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+            return Ok((w, h));
+        }
+        i += seg_len;
+    }
+    Err("JPEG 图片缺少有效的尺寸帧头".to_string())
+}
+
+fn parse_webp_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
+    if bytes.len() < 20 {
+        return Err("WebP 图片文件头不完整".to_string());
+    }
+    match &bytes[12..16] {
+        b"VP8 " => {
+            if bytes.len() < 30 || bytes[23..26] != [0x9D, 0x01, 0x2A] {
+                return Err("WebP (VP8) 关键帧头无效".to_string());
+            }
+            let w = (u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF) as u32;
+            let h = (u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF) as u32;
+            Ok((w, h))
+        }
+        b"VP8L" => {
+            if bytes.len() < 25 || bytes[20] != 0x2F {
+                return Err("WebP (VP8L) 文件头无效".to_string());
+            }
+            let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
+            let w = (bits & 0x3FFF) + 1;
+            let h = ((bits >> 14) & 0x3FFF) + 1;
+            Ok((w, h))
+        }
+        b"VP8X" => {
+            if bytes.len() < 30 {
+                return Err("WebP (VP8X) 文件头不完整".to_string());
+            }
+            let w = 1 + (bytes[24] as u32 | ((bytes[25] as u32) << 8) | ((bytes[26] as u32) << 16));
+            let h = 1 + (bytes[27] as u32 | ((bytes[28] as u32) << 8) | ((bytes[29] as u32) << 16));
+            Ok((w, h))
+        }
+        _ => Err("不支持的 WebP 子格式".to_string()),
+    }
+}
+
+/// 校验本地联系人照片字节：非空、不超过 2 MiB、合法栅格魔数，且宽高在 `1..=4096` 范围内。
+pub fn validate_contact_photo_bytes(bytes: &[u8]) -> Result<&'static str, String> {
+    if bytes.is_empty() {
+        return Err("照片文件为空".to_string());
+    }
+    if bytes.len() > MAX_CONTACT_PHOTO_BYTES {
+        return Err(format!(
+            "照片体积超过 {} MiB 上限",
+            MAX_CONTACT_PHOTO_BYTES / (1024 * 1024)
+        ));
+    }
+    let mime = raster_mime(bytes)
+        .ok_or_else(|| "不支持的图片格式（仅支持 PNG / JPEG / GIF / BMP / WebP）".to_string())?;
+    let (width, height) = match mime {
+        "image/png" => parse_png_dimensions(bytes)?,
+        "image/gif" => parse_gif_dimensions(bytes)?,
+        "image/bmp" => parse_bmp_dimensions(bytes)?,
+        "image/jpeg" => parse_jpeg_dimensions(bytes)?,
+        "image/webp" => parse_webp_dimensions(bytes)?,
+        _ => return Err("不支持的图片格式".to_string()),
+    };
+    if width == 0
+        || height == 0
+        || width > MAX_CONTACT_PHOTO_DIMENSION
+        || height > MAX_CONTACT_PHOTO_DIMENSION
+    {
+        return Err(format!(
+            "图片尺寸 {width}x{height} 超出 1..={MAX_CONTACT_PHOTO_DIMENSION} 像素限制"
+        ));
+    }
+    Ok(mime)
+}
+
+/// 校验并原子保存联系人照片到 `<data_dir>/avatars/contacts/<sha256>.img`。
+pub fn save_contact_photo(data_dir: &Path, email: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    validate_contact_photo_bytes(bytes)?;
+    let target = contact_photo_target_path(data_dir, email)
+        .ok_or_else(|| "联系人邮箱地址无效，无法保存照片".to_string())?;
+    let parent = target
+        .parent()
+        .ok_or_else(|| "联系人照片目录路径无效".to_string())?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("创建联系人照片目录失败: {e}"))?;
+
+    let seq = CONTACT_PHOTO_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".tmp-{}-{seq}.img", std::process::id()));
+    std::fs::write(&tmp_path, bytes).map_err(|e| format!("写入临时照片文件失败: {e}"))?;
+
+    #[cfg(windows)]
+    {
+        const ERROR_SHARING_VIOLATION: u32 = 32;
+        const ERROR_ACCESS_DENIED: u32 = 5;
+        let mut last_err = None;
+        for attempt in 0..8 {
+            match std::fs::rename(&tmp_path, &target) {
+                Ok(()) => {
+                    last_err = None;
+                    break;
+                }
+                Err(err) => {
+                    let raw = err.raw_os_error().unwrap_or_default() as u32;
+                    if (raw == ERROR_SHARING_VIOLATION || raw == ERROR_ACCESS_DENIED) && attempt < 7
+                    {
+                        last_err = Some(err);
+                        std::thread::sleep(Duration::from_millis(10 * (attempt as u64 + 1)));
+                        continue;
+                    }
+                    last_err = Some(err);
+                    break;
+                }
+            }
+        }
+        if let Some(err) = last_err {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("保存联系人照片失败: {err}"));
+        }
+    }
+
+    #[cfg(not(windows))]
+    if let Err(err) = std::fs::rename(&tmp_path, &target) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("保存联系人照片失败: {err}"));
+    }
+
+    Ok(target)
+}
+
+/// 限量读取本地图片文件并校验保存为联系人照片（防止超大文件 OOM）。
+pub fn save_contact_photo_from_file(
+    data_dir: &Path,
+    email: &str,
+    src_path: &Path,
+) -> Result<PathBuf, String> {
+    use std::io::Read;
+    let file = std::fs::File::open(src_path).map_err(|e| format!("无法打开图片文件: {e}"))?;
+    let mut bytes = Vec::new();
+    file.take((MAX_CONTACT_PHOTO_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("读取图片文件失败: {e}"))?;
+    if bytes.len() > MAX_CONTACT_PHOTO_BYTES {
+        return Err(format!(
+            "照片体积超过 {} MiB 上限",
+            MAX_CONTACT_PHOTO_BYTES / (1024 * 1024)
+        ));
+    }
+    save_contact_photo(data_dir, email, &bytes)
+}
+
+/// 幂等删除本地联系人自定义照片，返回删除前文件是否真实存在。
+pub fn delete_contact_photo(data_dir: &Path, email: &str) -> Result<bool, String> {
+    let Some(target) = contact_photo_target_path(data_dir, email) else {
+        return Ok(false);
+    };
+    match std::fs::remove_file(&target) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("删除联系人照片失败: {e}")),
+    }
+}
 
 /// 判断 `.miss` 缓存标记是否在 TTL 内有效；超期则尝试清理并返回 `false` 以便重新抓取。
 fn is_fresh_miss(miss_path: &Path, ttl: Duration) -> bool {
@@ -774,6 +1041,190 @@ mod tests {
             ),
             None
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_png_header(w: u32, h: u32) -> Vec<u8> {
+        let mut bytes = Vec::from(&b"\x89PNG\r\n\x1a\n"[..]);
+        bytes.extend_from_slice(&13u32.to_be_bytes());
+        bytes.extend_from_slice(b"IHDR");
+        bytes.extend_from_slice(&w.to_be_bytes());
+        bytes.extend_from_slice(&h.to_be_bytes());
+        bytes.extend_from_slice(&[8, 6, 0, 0, 0]);
+        bytes
+    }
+
+    fn make_gif_header(w: u16, h: u16) -> Vec<u8> {
+        let mut bytes = Vec::from(&b"GIF89a"[..]);
+        bytes.extend_from_slice(&w.to_le_bytes());
+        bytes.extend_from_slice(&h.to_le_bytes());
+        bytes
+    }
+
+    fn make_bmp_header(w: i32, h: i32) -> Vec<u8> {
+        let mut bytes = vec![0u8; 26];
+        bytes[0..2].copy_from_slice(b"BM");
+        bytes[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bytes[18..22].copy_from_slice(&w.to_le_bytes());
+        bytes[22..26].copy_from_slice(&h.to_le_bytes());
+        bytes
+    }
+
+    fn make_jpeg_header(w: u16, h: u16) -> Vec<u8> {
+        let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, 0xFF, 0xC0];
+        bytes.extend_from_slice(&11u16.to_be_bytes());
+        bytes.push(8);
+        bytes.extend_from_slice(&h.to_be_bytes());
+        bytes.extend_from_slice(&w.to_be_bytes());
+        bytes.extend_from_slice(&[3, 1, 0x11, 0]);
+        bytes
+    }
+
+    fn make_webp_vp8_header(w: u16, h: u16) -> Vec<u8> {
+        let mut bytes = vec![0u8; 30];
+        bytes[0..4].copy_from_slice(b"RIFF");
+        bytes[8..12].copy_from_slice(b"WEBP");
+        bytes[12..16].copy_from_slice(b"VP8 ");
+        bytes[23..26].copy_from_slice(&[0x9D, 0x01, 0x2A]);
+        bytes[26..28].copy_from_slice(&w.to_le_bytes());
+        bytes[28..30].copy_from_slice(&h.to_le_bytes());
+        bytes
+    }
+
+    fn make_webp_vp8l_header(w: u32, h: u32) -> Vec<u8> {
+        let mut bytes = vec![0u8; 25];
+        bytes[0..4].copy_from_slice(b"RIFF");
+        bytes[8..12].copy_from_slice(b"WEBP");
+        bytes[12..16].copy_from_slice(b"VP8L");
+        bytes[20] = 0x2F;
+        let bits = (w - 1) | ((h - 1) << 14);
+        bytes[21..25].copy_from_slice(&bits.to_le_bytes());
+        bytes
+    }
+
+    fn make_webp_vp8x_header(w: u32, h: u32) -> Vec<u8> {
+        let mut bytes = vec![0u8; 30];
+        bytes[0..4].copy_from_slice(b"RIFF");
+        bytes[8..12].copy_from_slice(b"WEBP");
+        bytes[12..16].copy_from_slice(b"VP8X");
+        let wm1 = w - 1;
+        let hm1 = h - 1;
+        bytes[24] = (wm1 & 0xFF) as u8;
+        bytes[25] = ((wm1 >> 8) & 0xFF) as u8;
+        bytes[26] = ((wm1 >> 16) & 0xFF) as u8;
+        bytes[27] = (hm1 & 0xFF) as u8;
+        bytes[28] = ((hm1 >> 8) & 0xFF) as u8;
+        bytes[29] = ((hm1 >> 16) & 0xFF) as u8;
+        bytes
+    }
+
+    #[test]
+    fn contact_photo_hash_normalizes_and_rejects_invalid_emails() {
+        let h1 = contact_photo_hash("Alice@Example.COM").unwrap();
+        let h2 = contact_photo_hash("  alice@example.com  ").unwrap();
+        assert_eq!(h1, h2);
+        assert_eq!(h1.len(), 64);
+        assert!(h1
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+
+        assert!(contact_photo_hash("").is_none());
+        assert!(contact_photo_hash("   ").is_none());
+        assert!(contact_photo_hash("no-at-sign").is_none());
+        assert!(contact_photo_hash("@example.com").is_none());
+        assert!(contact_photo_hash("alice@").is_none());
+        assert!(contact_photo_hash("a@b@c.com").is_none());
+    }
+
+    #[test]
+    fn contact_photo_validation_accepts_valid_headers_and_rejects_oversized_or_invalid() {
+        assert_eq!(
+            validate_contact_photo_bytes(&make_png_header(256, 256)),
+            Ok("image/png")
+        );
+        assert_eq!(
+            validate_contact_photo_bytes(&make_gif_header(128, 128)),
+            Ok("image/gif")
+        );
+        assert_eq!(
+            validate_contact_photo_bytes(&make_bmp_header(64, -64)),
+            Ok("image/bmp")
+        );
+        assert_eq!(
+            validate_contact_photo_bytes(&make_jpeg_header(512, 384)),
+            Ok("image/jpeg")
+        );
+        assert_eq!(
+            validate_contact_photo_bytes(&make_webp_vp8_header(200, 200)),
+            Ok("image/webp")
+        );
+        assert_eq!(
+            validate_contact_photo_bytes(&make_webp_vp8l_header(320, 240)),
+            Ok("image/webp")
+        );
+        assert_eq!(
+            validate_contact_photo_bytes(&make_webp_vp8x_header(1024, 768)),
+            Ok("image/webp")
+        );
+
+        // 超大尺寸（8000x8000 伪造 PNG IHDR）拦截。
+        let huge_dim = make_png_header(8000, 8000);
+        assert!(validate_contact_photo_bytes(&huge_dim).is_err());
+
+        // 零尺寸拦截。
+        assert!(validate_contact_photo_bytes(&make_png_header(0, 128)).is_err());
+
+        // 超过 2 MiB 拦截。
+        let mut too_big = make_png_header(128, 128);
+        too_big.resize(MAX_CONTACT_PHOTO_BYTES + 1, 0);
+        assert!(validate_contact_photo_bytes(&too_big).is_err());
+
+        // 空数据与非法魔数拦截。
+        assert!(validate_contact_photo_bytes(&[]).is_err());
+        assert!(validate_contact_photo_bytes(b"<html>not an image</html>").is_err());
+    }
+
+    #[test]
+    fn contact_photo_save_read_delete_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "kitemail-contact-photo-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let email = "Alice@Example.com";
+
+        assert!(contact_photo_path(&dir, email).is_none());
+        assert!(!delete_contact_photo(&dir, email).unwrap());
+
+        let png1 = make_png_header(128, 128);
+        let saved = save_contact_photo(&dir, email, &png1).unwrap();
+        assert!(saved.is_file());
+        assert_eq!(
+            contact_photo_path(&dir, "  alice@example.com ").as_deref(),
+            Some(saved.as_path())
+        );
+
+        // 通过文件导入并覆盖已有照片。
+        let src_file = dir.join("upload.webp");
+        let webp = make_webp_vp8l_header(256, 256);
+        std::fs::write(&src_file, &webp).unwrap();
+        let overwritten = save_contact_photo_from_file(&dir, email, &src_file).unwrap();
+        assert_eq!(overwritten, saved);
+        assert_eq!(std::fs::read(&saved).unwrap(), webp);
+
+        // 超大源文件的限量读取拒绝写入且不覆盖原文件。
+        let huge_src = dir.join("huge.png");
+        let mut huge_bytes = make_png_header(64, 64);
+        huge_bytes.resize(MAX_CONTACT_PHOTO_BYTES + 16, 0xAA);
+        std::fs::write(&huge_src, &huge_bytes).unwrap();
+        assert!(save_contact_photo_from_file(&dir, email, &huge_src).is_err());
+        assert_eq!(std::fs::read(&saved).unwrap(), webp);
+
+        // 幂等删除。
+        assert!(delete_contact_photo(&dir, email).unwrap());
+        assert!(contact_photo_path(&dir, email).is_none());
+        assert!(!delete_contact_photo(&dir, email).unwrap());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

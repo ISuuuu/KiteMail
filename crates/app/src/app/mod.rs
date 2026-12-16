@@ -122,7 +122,7 @@ impl HylkiApp {
         let window_handle = window.window_handle();
         let app_weak_global = cx.entity().downgrade();
         cx.set_global(HylkiAppHandle(app_weak_global));
-        let tray = TrayHandle::start(crate::APP_ICON_PNG).map(Arc::new);
+        let tray = TrayHandle::start(crate::app_icon_png(&prefs.app_icon)).map(Arc::new);
         window.set_window_title("KiteMail");
         // 点右上角关闭按钮时先保存窗口尺寸，再按偏好隐藏到系统托盘（不直接退出），
         // 真正退出由菜单或托盘右键「退出 KiteMail」触发。
@@ -2648,6 +2648,13 @@ impl HylkiApp {
             self.theme_id = theme::static_theme_id(&self.prefs.theme_id);
             self.dark_mode = self.prefs.dark_mode.unwrap_or(self.system_dark_mode);
             theme::apply(self.theme_id, self.dark_mode, cx);
+        }
+        if self.prefs.app_icon != prev.app_icon {
+            #[cfg(target_os = "windows")]
+            crate::apply_window_icon_for(&self.prefs.app_icon);
+            if let Some(ref tray) = self.tray {
+                tray.set_icon_png(crate::app_icon_png(&self.prefs.app_icon));
+            }
         }
         if sync_changed {
             // 全局轮询间隔改了：各账号的到期时间按新间隔重算（保留已有同步时刻）。
