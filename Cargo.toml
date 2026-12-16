@@ -34,13 +34,36 @@ ring = "0.17.14"
 url = "2"
 whatlang = "0.18"
 
-# Keep workspace incremental builds fast while optimizing heavy UI/layout/HTML
-# dependencies (gpui-kit, taffy, html5ever, etc.) so `cargo run` stays smooth.
-[profile.dev.package."*"]
-opt-level = 2
+# Keep dev builds light on CPU and disk: workspace crates stay at opt-level 0
+# with debug = 1, third-party dependencies compile at opt-level 1 without debug
+# info, and only the hot GPUI rendering/layout crates stay at opt-level 2 so
+# `cargo run` stays smooth.
+[profile.dev]
+debug = 1
 
-[profile.dev.package.kitemail-mail-core]
+[profile.dev.package."*"]
+opt-level = 1
+debug = 0
+
+[profile.dev.package.gpui-kit]
 opt-level = 2
+debug = 0
+
+[profile.dev.package.gpui-base]
+opt-level = 2
+debug = 0
+
+[profile.dev.package.gpui-pre]
+opt-level = 2
+debug = 0
+
+[profile.dev.package.gpui-component]
+opt-level = 2
+debug = 0
+
+[profile.dev.package.taffy]
+opt-level = 2
+debug = 0
 
 [profile.release]
 lto = "thin"
