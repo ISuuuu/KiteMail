@@ -775,8 +775,8 @@ pub(crate) const SEARCH_ITEMS: &[PrefSearchItem] = &[
         tab: PrefTab::CloudStorage,
         row_id: "pref-cloud-threshold",
         title: "云存储与超大附件自动上传",
-        subtitle: "配置 Nextcloud 云盘账号及自动上传阈值（WebDAV / S3 / Dropbox 暂未开放）",
-        keywords: "cloud storage nextcloud webdav s3 dropbox attachment 云存储 云盘 超大附件",
+        subtitle: "配置 Nextcloud / WebDAV / Amazon S3 / Dropbox 云盘账号及自动上传阈值",
+        keywords: "cloud storage nextcloud webdav s3 dropbox attachment amazon 云存储 云盘 超大附件 对象存储",
     },
     PrefSearchItem {
         tab: PrefTab::ContactsSources,
@@ -1012,7 +1012,11 @@ mod tests {
             .iter()
             .find(|item| item.row_id == "pref-cloud-threshold")
             .unwrap();
-        assert!(cloud.subtitle.contains("暂未开放"));
+        assert!(cloud.subtitle.contains("Nextcloud"));
+        assert!(cloud.subtitle.contains("WebDAV"));
+        assert!(cloud.subtitle.contains("S3"));
+        assert!(cloud.subtitle.contains("Dropbox"));
+        assert!(!cloud.subtitle.contains("暂未开放"));
         let trans = SEARCH_ITEMS
             .iter()
             .find(|item| item.row_id == "pref-translation-engine")
