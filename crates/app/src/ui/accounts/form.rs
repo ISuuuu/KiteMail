@@ -879,6 +879,7 @@ impl AccountFormState {
                 auto_empty_junk_days: self.auto_empty_junk_days,
                 hidden_folders: self.hidden_folders.clone(),
                 storage_dir: base.storage_dir,
+                ..Default::default()
             };
             return (cfg, String::new(), None);
         }
@@ -949,6 +950,7 @@ impl AccountFormState {
             auto_empty_junk_days: self.auto_empty_junk_days,
             hidden_folders: self.hidden_folders.clone(),
             storage_dir: existing_acc.and_then(|a| a.storage_dir.clone()),
+            ..Default::default()
         };
         let imap_pwd = self.imap_pass.read(cx).value().to_string();
         let smtp_pwd = if self.smtp_separate {

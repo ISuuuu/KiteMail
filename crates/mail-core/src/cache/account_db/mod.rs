@@ -7,16 +7,19 @@
 //! allowing installed and portable Hylki instances to mount the exact same account folder seamlessly.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rusqlite::Connection;
 
+use super::id_codec::decode_scoped_id;
+use super::types::CachedHeaderInput;
 use crate::cache::id_codec::encode_scoped_id;
 use crate::cache::merge::ContactAgg;
 use crate::cache::StorageCoordinator;
 use crate::search_query::SearchQuery;
-use crate::{MessageSort, MessageSummary, QuickFilterSet};
+use crate::{FetchedMessageBody, FolderSummary, MessageSort, MessageSummary, QuickFilterSet};
 
 mod attachments;
 mod bodies;
@@ -426,5 +429,128 @@ impl crate::cache::CacheStore {
         }
         let mut db = self.open_or_get_account_for_write(account_id)?;
         db.record_pending_tag_transfer_from_message(local_msg_id, dest_folder_path)
+    }
+
+    pub fn ensure_pop3_standard_folders(
+        &mut self,
+        account_id: u32,
+    ) -> Result<Vec<FolderSummary>, String> {
+        let mut db = self.open_or_get_account_for_write(account_id)?;
+        db.ensure_pop3_standard_folders()
+    }
+
+    pub fn create_local_folder(
+        &mut self,
+        account_id: u32,
+        folder_path: &str,
+    ) -> Result<Vec<FolderSummary>, String> {
+        let mut db = self.open_or_get_account_for_write(account_id)?;
+        db.create_local_folder(folder_path)
+    }
+
+    pub fn list_seen_pop3_uidls(&self, account_id: u32) -> Result<HashSet<String>, String> {
+        let Some(db) = self.open_existing_account_for_read(account_id)? else {
+            return Ok(HashSet::new());
+        };
+        db.list_seen_pop3_uidls()
+    }
+
+    pub fn list_pending_delete_pop3_uidls(
+        &self,
+        account_id: u32,
+    ) -> Result<HashSet<String>, String> {
+        let Some(db) = self.open_existing_account_for_read(account_id)? else {
+            return Ok(HashSet::new());
+        };
+        db.list_pending_delete_pop3_uidls()
+    }
+
+    pub fn record_pop3_uidls(
+        &mut self,
+        account_id: u32,
+        uidls: &[&str],
+        first_seen_ts: i64,
+        deleted_on_server: bool,
+    ) -> Result<(), String> {
+        let mut db = self.open_or_get_account_for_write(account_id)?;
+        db.record_pop3_uidls(uidls, first_seen_ts, deleted_on_server)
+    }
+
+    pub fn list_pop3_uidls_due_for_delete(
+        &self,
+        account_id: u32,
+        cutoff_ts: i64,
+    ) -> Result<Vec<String>, String> {
+        let Some(db) = self.open_existing_account_for_read(account_id)? else {
+            return Ok(Vec::new());
+        };
+        db.list_pop3_uidls_due_for_delete(cutoff_ts)
+    }
+
+    pub fn mark_pop3_uidls_deleted_on_server(
+        &mut self,
+        account_id: u32,
+        uidls: &[String],
+    ) -> Result<(), String> {
+        if uidls.is_empty() {
+            return Ok(());
+        }
+        let mut db = self.open_or_get_account_for_write(account_id)?;
+        db.mark_pop3_uidls_deleted_on_server(uidls)
+    }
+
+    pub fn commit_pop3_message(
+        &mut self,
+        account_id: u32,
+        folder_id: u32,
+        header: CachedHeaderInput,
+        body: &FetchedMessageBody,
+        pop3_uidl: &str,
+        first_seen_ts: i64,
+    ) -> Result<u32, String> {
+        let Some((_, local_fid)) = decode_scoped_id(folder_id) else {
+            return Err("无效的文件夹 ID".to_string());
+        };
+        let mut db = self.open_or_get_account_for_write(account_id)?;
+        db.commit_pop3_message(local_fid, header, body, pop3_uidl, first_seen_ts)
+    }
+
+    pub fn save_local_sent_message(
+        &mut self,
+        account_id: u32,
+        folder_id: u32,
+        header: CachedHeaderInput,
+        body: &FetchedMessageBody,
+        entered_at: i64,
+    ) -> Result<u32, String> {
+        let Some((_, local_fid)) = decode_scoped_id(folder_id) else {
+            return Err("无效的文件夹 ID".to_string());
+        };
+        let mut db = self.open_or_get_account_for_write(account_id)?;
+        db.save_local_sent_message(local_fid, header, body, entered_at)
+    }
+
+    pub fn move_message_within_account(
+        &mut self,
+        message_id: u32,
+        target_folder_path: &str,
+    ) -> Result<(), String> {
+        let Some((account_id, local_msg_id)) = self.resolve_scoped_account(message_id)? else {
+            return Err("本地缓存中未找到该邮件，无法移动或删除".to_string());
+        };
+        let mut db = self.open_or_get_account_for_write(account_id)?;
+        db.move_message_within_account(local_msg_id, target_folder_path)
+    }
+
+    pub fn find_message_by_rfc_id_in_folder(
+        &self,
+        account_id: u32,
+        folder_path: &str,
+        rfc_message_id: &str,
+    ) -> Result<Option<u32>, String> {
+        let Some(db) = self.open_existing_account_for_read(account_id)? else {
+            return Ok(None);
+        };
+        db.find_message_by_rfc_id_in_folder(folder_path, rfc_message_id)
     }
 }

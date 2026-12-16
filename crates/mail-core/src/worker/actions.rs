@@ -2,8 +2,8 @@ use super::*;
 
 use super::send::{is_plain_directory, send_outbox_item};
 use super::sync::{
-    refresh_account_watcher, resolve_move_dest_folder_id, sync_account_inner, sync_folder_inner,
-    BackfillIndexState,
+    build_pop3_client_config, refresh_account_watcher, resolve_move_dest_folder_id,
+    sync_account_inner, sync_folder_inner, BackfillIndexState,
 };
 
 pub(super) async fn handle_change_mail_data_dir(
@@ -422,6 +422,14 @@ fn check_new_account_credential_conflict(
     Ok(())
 }
 
+async fn verify_pop3_login(config: &AccountConfig, password: &str) -> Result<(), String> {
+    let pop3_cfg = build_pop3_client_config(config, password.to_string());
+    let mut client = crate::pop3::Pop3Client::connect(&pop3_cfg).await?;
+    let _ = client.stat().await?;
+    let _ = client.quit().await;
+    Ok(())
+}
+
 pub(super) async fn handle_verify_account(
     ctx: &WorkerContext,
     config: AccountConfig,
@@ -434,7 +442,7 @@ pub(super) async fn handle_verify_account(
         if let Err(message) = config::validate_shared_credential_endpoint(&dir, &cfg_cl) {
             return Ok(Err((true, message)));
         }
-        if cfg_cl.auth_backend != AuthBackend::Password {
+        if cfg_cl.auth_backend == AuthBackend::MicrosoftGraphOAuth2 {
             return Ok(Err((
                 false,
                 "当前账号使用 OAuth2 浏览器授权，无需测试 IMAP/SMTP 密码".to_string(),
@@ -505,15 +513,28 @@ pub(super) async fn handle_verify_account(
         }
     };
 
-    let (imap_res, smtp_res) = tokio::join!(
-        imap_client::verify_login(&config, &effective_imap),
-        smtp_client::verify_login(&config, &effective_smtp),
-    );
-    match (imap_res, smtp_res) {
+    let smtp_cfg = effective_smtp_account(&config);
+    let is_pop3 = config.auth_backend == AuthBackend::Pop3Smtp;
+    let (inbound_res, smtp_res) = if is_pop3 {
+        tokio::join!(
+            verify_pop3_login(&config, &effective_imap),
+            smtp_client::verify_login(&smtp_cfg, &effective_smtp),
+        )
+    } else {
+        tokio::join!(
+            imap_client::verify_login(&config, &effective_imap),
+            smtp_client::verify_login(&smtp_cfg, &effective_smtp),
+        )
+    };
+    match (inbound_res, smtp_res) {
         (Ok(()), Ok(())) => {
             let _ = ctx.evt_tx.send(WorkerEvent::AccountVerified {
                 ok: true,
-                message: "IMAP 与 SMTP 验证均通过".to_string(),
+                message: if is_pop3 {
+                    "POP3 与 SMTP 验证均通过".to_string()
+                } else {
+                    "IMAP 与 SMTP 验证均通过".to_string()
+                },
             });
         }
         (Err(e), _) | (_, Err(e)) => {
@@ -539,7 +560,10 @@ pub(super) async fn handle_save_and_sync_account(
         let check_target = needs_target_credential_check(&cfg_cl, &existing_accounts);
         check_new_account_credential_conflict(&cfg_cl, check_target).map_err(|m| (false, m))?;
 
-        if cfg_cl.auth_backend == AuthBackend::Password {
+        if matches!(
+            cfg_cl.auth_backend,
+            AuthBackend::Password | AuthBackend::Pop3Smtp
+        ) {
             let stored = if imap_password.is_empty()
                 || (cfg_cl.smtp_separate_credentials
                     && smtp_password.as_deref().is_none_or(str::is_empty))
@@ -846,6 +870,7 @@ pub(super) async fn handle_start_microsoft_oauth(
         auto_empty_junk_days: prev.map(|p| p.auto_empty_junk_days).unwrap_or(0),
         hidden_folders: prev.map(|p| p.hidden_folders.clone()).unwrap_or_default(),
         storage_dir: prev.and_then(|p| p.storage_dir.clone()),
+        ..Default::default()
     };
     let is_new = prev.is_none();
 
@@ -1156,10 +1181,23 @@ pub(super) async fn handle_load_message_body(
         return;
     };
 
+    if account.auth_backend == AuthBackend::Pop3Smtp {
+        if body_loaded {
+            let _ = ctx.evt_tx.send(WorkerEvent::MessageBodyLoaded(detail));
+        } else {
+            let _ = ctx.evt_tx.send(WorkerEvent::MessageBodyLoadFailed {
+                account_id,
+                message_id,
+                message: "POP3 邮件正文未缓存在本地".to_string(),
+            });
+        }
+        return;
+    }
+
     let meta_res = ctx
         .main_cache
         .run(move |cache| match account.auth_backend {
-            AuthBackend::MicrosoftGraphOAuth2 => Ok((
+            AuthBackend::MicrosoftGraphOAuth2 | AuthBackend::Pop3Smtp => Ok((
                 cache.get_message_remote_id(message_id).ok().flatten(),
                 None,
                 None,
@@ -1270,6 +1308,7 @@ pub(super) async fn handle_load_message_body(
                 Err(e) => Err(e),
             }
         }
+        AuthBackend::Pop3Smtp => Err("POP3 邮件正文未缓存在本地".to_string()),
     };
 
     match fetch_res {
@@ -1335,6 +1374,7 @@ pub(super) async fn fetch_raw_message_bytes(
                 Err(e) => Err(e),
             }
         }
+        AuthBackend::Pop3Smtp => Err("POP3 账号暂不支持导出原始邮件报文（.eml）".to_string()),
         AuthBackend::Password => {
             let fp_cl = folder_path.to_string();
             let account_id = account.id;
@@ -1466,6 +1506,7 @@ pub(super) async fn handle_mark_folder_all_read(
                 Err(e) => Err(e),
             }
         }
+        AuthBackend::Pop3Smtp => Ok(()),
         AuthBackend::Password => match load_account_secrets_async(&ctx.data_dir, &account).await {
             Ok(sec) => {
                 imap_client::mark_folder_all_read(&account, &sec.imap_password, &folder_path).await
@@ -1512,9 +1553,13 @@ pub(super) async fn handle_empty_folder(
         });
         return;
     }
-    let res = match load_account_secrets_async(&ctx.data_dir, &account).await {
-        Ok(sec) => imap_client::empty_folder(&account, &sec.imap_password, &folder_path).await,
-        Err(e) => Err(e),
+    let res = if account.auth_backend == AuthBackend::Pop3Smtp {
+        Ok(())
+    } else {
+        match load_account_secrets_async(&ctx.data_dir, &account).await {
+            Ok(sec) => imap_client::empty_folder(&account, &sec.imap_password, &folder_path).await,
+            Err(e) => Err(e),
+        }
     };
     match res {
         Ok(()) => {
@@ -1638,6 +1683,21 @@ pub(super) async fn handle_undo_message_move(
                 Err(e) => Err(e),
             }
         }
+        AuthBackend::Pop3Smtp => {
+            let cur = current_folder_path.clone();
+            let rfc = rfc_message_id.clone();
+            let orig = original_folder_path.clone();
+            ctx.main_cache
+                .run(move |c| {
+                    let Some(msg_id) =
+                        c.find_message_by_rfc_id_in_folder(account_id, &cur, &rfc)?
+                    else {
+                        return Err("本地缓存中未找到待撤销移动的邮件".to_string());
+                    };
+                    c.move_message_within_account(msg_id, &orig)
+                })
+                .await
+        }
         AuthBackend::Password => match load_account_secrets_async(&ctx.data_dir, &account).await {
             Ok(sec) => {
                 imap_client::undo_move_by_message_id(
@@ -1663,29 +1723,31 @@ pub(super) async fn handle_undo_message_move(
                     account_id,
                     folders: folders.clone(),
                 });
-                if let Some(folder) = folders.iter().find(|f| f.path == original_folder_path) {
-                    let page_size = pref_page_size_async(&ctx.data_dir).await;
-                    if sync_folder_inner(
-                        &ctx.data_dir,
-                        &ctx.main_cache,
-                        &ctx.tokens,
-                        &account,
-                        folder.id,
-                        &folder.path.clone(),
-                        page_size,
-                        false,
-                        &ctx.evt_tx,
-                    )
-                    .await
-                    .is_ok()
-                    {
-                        ctx.background.record_folder_synced(folder.id);
+                if account.auth_backend != AuthBackend::Pop3Smtp {
+                    if let Some(folder) = folders.iter().find(|f| f.path == original_folder_path) {
+                        let page_size = pref_page_size_async(&ctx.data_dir).await;
+                        if sync_folder_inner(
+                            &ctx.data_dir,
+                            &ctx.main_cache,
+                            &ctx.tokens,
+                            &account,
+                            folder.id,
+                            &folder.path.clone(),
+                            page_size,
+                            false,
+                            &ctx.evt_tx,
+                        )
+                        .await
+                        .is_ok()
+                        {
+                            ctx.background.record_folder_synced(folder.id);
+                        }
                     }
-                }
-                if let Some(cur_folder_id) =
-                    resolve_move_dest_folder_id(&folders, &account, &current_folder_path, None)
-                {
-                    ctx.background.mark_folder_dirty(cur_folder_id);
+                    if let Some(cur_folder_id) =
+                        resolve_move_dest_folder_id(&folders, &account, &current_folder_path, None)
+                    {
+                        ctx.background.mark_folder_dirty(cur_folder_id);
+                    }
                 }
             }
             let _ = ctx.evt_tx.send(WorkerEvent::Status {
@@ -2028,6 +2090,37 @@ pub(super) async fn handle_strip_attachment(
         });
         return;
     }
+    if account.auth_backend == AuthBackend::Pop3Smtp {
+        match ctx
+            .main_cache
+            .run(move |cache| {
+                cache.delete_attachment_and_update_uid(message_id, attachment_id, None)
+            })
+            .await
+        {
+            Ok(attachments) => {
+                let _ = ctx.evt_tx.send(WorkerEvent::AttachmentStripped {
+                    account_id,
+                    message_id,
+                    attachment_id,
+                    attachments,
+                });
+                let _ = ctx.evt_tx.send(WorkerEvent::Status {
+                    account_id: Some(account_id),
+                    text: format!("已从本地缓存剥离附件：{attachment_name}"),
+                });
+            }
+            Err(e) => {
+                let _ = ctx.evt_tx.send(WorkerEvent::AttachmentStripFailed {
+                    account_id,
+                    message_id,
+                    attachment_id,
+                    message: e,
+                });
+            }
+        }
+        return;
+    }
     let loc_res = ctx
         .main_cache
         .run(move |cache| {
@@ -2265,6 +2358,32 @@ pub(super) async fn handle_create_folder(
         });
         return;
     }
+    if account.auth_backend == AuthBackend::Pop3Smtp {
+        let path_cl = trimmed.clone();
+        match ctx
+            .main_cache
+            .run(move |cache| cache.create_local_folder(account_id, &path_cl))
+            .await
+        {
+            Ok(folders) => {
+                let _ = ctx.evt_tx.send(WorkerEvent::FoldersLoaded {
+                    account_id,
+                    folders,
+                });
+                let _ = ctx.evt_tx.send(WorkerEvent::Status {
+                    account_id: Some(account_id),
+                    text: format!("已创建文件夹「{trimmed}」"),
+                });
+            }
+            Err(e) => {
+                let _ = ctx.evt_tx.send(WorkerEvent::Error {
+                    account_id: Some(account_id),
+                    message: e,
+                });
+            }
+        }
+        return;
+    }
     let res = match load_account_secrets_async(&ctx.data_dir, &account).await {
         Ok(sec) => imap_client::create_folder(&account, &sec.imap_password, &trimmed).await,
         Err(e) => Err(e),
@@ -2325,6 +2444,63 @@ pub(super) async fn handle_rename_folder(
             account_id: Some(account_id),
             message: "Microsoft Graph 账号暂不支持远端重命名文件夹".to_string(),
         });
+        return;
+    }
+    if account.auth_backend == AuthBackend::Pop3Smtp {
+        if old_path.eq_ignore_ascii_case("INBOX") {
+            let _ = ctx.evt_tx.send(WorkerEvent::Error {
+                account_id: Some(account_id),
+                message: "收件箱不支持重命名".to_string(),
+            });
+            return;
+        }
+        let delim = if old_path.contains('/') {
+            Some("/")
+        } else if old_path.contains('.') {
+            Some(".")
+        } else {
+            None
+        };
+        let new_path = match delim.and_then(|d| old_path.rfind(d).map(|idx| (d, idx))) {
+            Some((d, idx)) => format!("{}{}{}", &old_path[..idx], d, trimmed),
+            None => trimmed.clone(),
+        };
+        if new_path == old_path {
+            return;
+        }
+        let leaf_cl = trimmed.clone();
+        let delim_owned = delim.map(str::to_string);
+        match ctx
+            .main_cache
+            .run(move |cache| {
+                cache.rename_folder_entry(
+                    account_id,
+                    folder_id,
+                    &old_path,
+                    &new_path,
+                    &leaf_cl,
+                    delim_owned.as_deref(),
+                )
+            })
+            .await
+        {
+            Ok(folders) => {
+                let _ = ctx.evt_tx.send(WorkerEvent::FoldersLoaded {
+                    account_id,
+                    folders,
+                });
+                let _ = ctx.evt_tx.send(WorkerEvent::Status {
+                    account_id: Some(account_id),
+                    text: format!("已将文件夹重命名为「{trimmed}」"),
+                });
+            }
+            Err(e) => {
+                let _ = ctx.evt_tx.send(WorkerEvent::Error {
+                    account_id: Some(account_id),
+                    message: e,
+                });
+            }
+        }
         return;
     }
     let res = match load_account_secrets_async(&ctx.data_dir, &account).await {
@@ -2401,6 +2577,38 @@ pub(super) async fn handle_delete_folder(
             account_id: Some(account_id),
             message: "Microsoft Graph 账号暂不支持远端删除文件夹".to_string(),
         });
+        return;
+    }
+    if account.auth_backend == AuthBackend::Pop3Smtp {
+        if folder_path.eq_ignore_ascii_case("INBOX") {
+            let _ = ctx.evt_tx.send(WorkerEvent::Error {
+                account_id: Some(account_id),
+                message: "收件箱不支持删除".to_string(),
+            });
+            return;
+        }
+        match ctx
+            .main_cache
+            .run(move |cache| cache.delete_folder_entry(account_id, folder_id))
+            .await
+        {
+            Ok(folders) => {
+                let _ = ctx.evt_tx.send(WorkerEvent::FoldersLoaded {
+                    account_id,
+                    folders,
+                });
+                let _ = ctx.evt_tx.send(WorkerEvent::Status {
+                    account_id: Some(account_id),
+                    text: format!("已删除文件夹「{folder_path}」"),
+                });
+            }
+            Err(e) => {
+                let _ = ctx.evt_tx.send(WorkerEvent::Error {
+                    account_id: Some(account_id),
+                    message: e,
+                });
+            }
+        }
         return;
     }
     let res = match load_account_secrets_async(&ctx.data_dir, &account).await {
@@ -2594,6 +2802,51 @@ pub(super) async fn move_message_inner(
                 Ok(Err(Some(e))) | Err(e) => Err(e),
             }
         }
+        AuthBackend::Pop3Smtp => {
+            let target_cl = target.clone();
+            let special_cl = account.special_folders.clone();
+            let cur_path = detail.folder_path.clone();
+            match cache
+                .run(move |c| {
+                    let dest_opt =
+                        resolve_move_target_path(c, account_id, &special_cl, &target_cl, false)?;
+                    match dest_opt {
+                        Some(dest) => {
+                            if target_cl == MoveTarget::Trash
+                                && cur_path.eq_ignore_ascii_case(&dest)
+                            {
+                                let _ = c.remove_message(message_id)?;
+                                Ok(Ok(None))
+                            } else if cur_path.eq_ignore_ascii_case(&dest) {
+                                Ok(Err(true))
+                            } else {
+                                c.move_message_within_account(message_id, &dest)?;
+                                Ok(Ok(Some(dest)))
+                            }
+                        }
+                        None if target_cl == MoveTarget::Trash => {
+                            let _ = c.remove_message(message_id)?;
+                            Ok(Ok(None))
+                        }
+                        None => Err("未找到目标文件夹".to_string()),
+                    }
+                })
+                .await
+            {
+                Ok(Ok(dest_opt)) => {
+                    dest_for_undo = dest_opt;
+                    Ok(())
+                }
+                Ok(Err(_already_in_dest)) => {
+                    let _ = evt_tx.send(WorkerEvent::Status {
+                        account_id: Some(account_id),
+                        text: "邮件已在目标文件夹中".to_string(),
+                    });
+                    return;
+                }
+                Err(e) => Err(e),
+            }
+        }
         AuthBackend::Password => {
             let folder_id = detail.folder_id;
             let target_cl = target.clone();
@@ -2685,34 +2938,38 @@ pub(super) async fn move_message_inner(
             // its lists when it receives the completion event.
             if let Ok(folders) = cache
                 .run(move |c| {
-                    if let Some(dest) = dest_for_tags.as_deref() {
-                        let resolved_dest = c
-                            .list_folders(account_id)
-                            .ok()
-                            .and_then(|folders| {
-                                resolve_move_dest_folder_id(
-                                    &folders,
-                                    &account_for_tags,
-                                    dest,
-                                    target_hint,
-                                )
-                                .and_then(|fid| {
-                                    folders.into_iter().find(|f| f.id == fid).map(|f| f.path)
+                    if account_for_tags.auth_backend != AuthBackend::Pop3Smtp {
+                        if let Some(dest) = dest_for_tags.as_deref() {
+                            let resolved_dest = c
+                                .list_folders(account_id)
+                                .ok()
+                                .and_then(|folders| {
+                                    resolve_move_dest_folder_id(
+                                        &folders,
+                                        &account_for_tags,
+                                        dest,
+                                        target_hint,
+                                    )
+                                    .and_then(|fid| {
+                                        folders.into_iter().find(|f| f.id == fid).map(|f| f.path)
+                                    })
                                 })
-                            })
-                            .unwrap_or_else(|| dest.to_string());
-                        let _ = c.preserve_message_tags_for_move(message_id, &resolved_dest);
+                                .unwrap_or_else(|| dest.to_string());
+                            let _ = c.preserve_message_tags_for_move(message_id, &resolved_dest);
+                        }
+                        let _ = c.remove_message(message_id);
                     }
-                    let _ = c.remove_message(message_id);
                     c.list_folders(account_id)
                 })
                 .await
             {
-                if let (Some(bg), Some(dest)) = (background, dest_for_undo.as_deref()) {
-                    if let Some(dest_folder_id) =
-                        resolve_move_dest_folder_id(&folders, &account, dest, target_hint)
-                    {
-                        bg.mark_folder_dirty(dest_folder_id);
+                if account.auth_backend != AuthBackend::Pop3Smtp {
+                    if let (Some(bg), Some(dest)) = (background, dest_for_undo.as_deref()) {
+                        if let Some(dest_folder_id) =
+                            resolve_move_dest_folder_id(&folders, &account, dest, target_hint)
+                        {
+                            bg.mark_folder_dirty(dest_folder_id);
+                        }
                     }
                 }
                 let _ = evt_tx.send(WorkerEvent::FoldersLoaded {
@@ -2803,6 +3060,9 @@ async fn download_and_cache_pending_attachment(
             })
             .await
             .map_err(|e| format!("下载 Graph 附件任务异常: {e}"))??
+        }
+        AuthBackend::Pop3Smtp => {
+            return Err(format!("POP3 附件 ({filename}) 仅支持从本地缓存读取"));
         }
         AuthBackend::Password => {
             let folder_path_cl = folder_path.clone();
@@ -3154,6 +3414,7 @@ pub(super) async fn search_server_inner(
                         .await
                         .unwrap_or_default()
                 }
+                AuthBackend::Pop3Smtp => Vec::new(),
                 AuthBackend::Password => {
                     let Ok(sec) = load_account_secrets_async(data_dir, &account).await else {
                         return Vec::new();

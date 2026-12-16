@@ -5,12 +5,13 @@ use rusqlite::{params, Connection, OptionalExtension};
 use super::tags_rules::{merge_tags_csv, normalize_pending_rfc_id, PENDING_TAG_TRANSFER_TTL_SECS};
 use super::{
     decode_pgp_status, decode_receipt_request, decode_sender_check, delete_attachment_files,
-    AccountDb, SqliteOpError,
+    AccountDb, MessageBodyMeta, PgpStatusUpdate, SqliteOpError,
 };
 use crate::cache::{
-    collect_attachment_paths, normalize_thread_subject, sync_message_rfc_refs, CachedHeaderInput,
+    collect_attachment_paths, extract_rfc_message_ids, normalize_thread_subject,
+    sync_message_rfc_refs, CachedHeaderInput,
 };
-use crate::{MessageDetail, MessageSummary};
+use crate::{FetchedMessageBody, FolderSummary, MessageDetail, MessageSummary};
 
 impl AccountDb {
     /// 该文件夹已缓存邮件里最早的 `date_ts`（Unix 秒）。历史下载窗口（审计
@@ -794,6 +795,354 @@ impl AccountDb {
                 .map_err(|e| format!("提交跨账号复制正文标记事务失败: {e}"))?;
         }
         Ok(())
+    }
+
+    /// 为 POP3 账号幂等初始化标准本地文件夹（不删除用户已有文件夹，也不将 `uid_validity` 留为 0 以免触发历史拉取）。
+    pub(crate) fn ensure_pop3_standard_folders(&mut self) -> Result<Vec<FolderSummary>, String> {
+        const STANDARD_FOLDERS: [(&str, &str, i32); 6] = [
+            ("收件箱", "INBOX", 1),
+            ("已发送", "Sent", 0),
+            ("草稿箱", "Drafts", 0),
+            ("已删除", "Trash", 0),
+            ("垃圾邮件", "Junk", 0),
+            ("归档", "Archive", 0),
+        ];
+        let tx = self
+            .mail_conn
+            .transaction()
+            .map_err(|e| format!("开启初始化 POP3 标准文件夹事务失败: {e}"))?;
+        for (name, path, is_inbox) in STANDARD_FOLDERS {
+            tx.execute(
+                "
+                INSERT INTO folders (name, path, uid_validity, unread_count, total_count, is_inbox, has_more_remote, remote_next_link)
+                VALUES (?1, ?2, 1, 0, 0, ?3, 0, '')
+                ON CONFLICT(path) DO UPDATE SET
+                    is_inbox = CASE WHEN excluded.is_inbox = 1 THEN 1 ELSE folders.is_inbox END,
+                    uid_validity = CASE WHEN folders.uid_validity = 0 THEN 1 ELSE folders.uid_validity END,
+                    has_more_remote = 0
+                ",
+                params![name, path, is_inbox],
+            )
+            .map_err(|e| format!("初始化 POP3 标准文件夹失败 ({path}): {e}"))?;
+        }
+        tx.commit()
+            .map_err(|e| format!("提交初始化 POP3 标准文件夹事务失败: {e}"))?;
+        self.list_folders()
+    }
+
+    pub(crate) fn create_local_folder(
+        &mut self,
+        folder_path: &str,
+    ) -> Result<Vec<FolderSummary>, String> {
+        let trimmed = folder_path.trim();
+        if trimmed.is_empty() {
+            return Err("文件夹名称不能为空".to_string());
+        }
+        if self.resolve_folder_path_ci(trimmed)?.is_some() {
+            return Err(format!("文件夹「{trimmed}」已存在"));
+        }
+        let leaf = trimmed.rsplit(['/', '.']).next().unwrap_or(trimmed).trim();
+        let display = if leaf.is_empty() { trimmed } else { leaf };
+        let is_inbox = i32::from(trimmed.eq_ignore_ascii_case("INBOX"));
+        self.mail_conn
+            .execute(
+                "
+                INSERT INTO folders (name, path, uid_validity, unread_count, total_count, is_inbox, has_more_remote, remote_next_link)
+                VALUES (?1, ?2, 1, 0, 0, ?3, 0, '')
+                ",
+                params![display, trimmed, is_inbox],
+            )
+            .map_err(|e| format!("创建本地文件夹失败 ({trimmed}): {e}"))?;
+        self.list_folders()
+    }
+
+    pub(crate) fn list_seen_pop3_uidls(&self) -> Result<HashSet<String>, String> {
+        let mut stmt = self
+            .mail_conn
+            .prepare("SELECT pop3_uidl FROM pop3_uidls")
+            .map_err(|e| format!("查询 POP3 已同步 UIDL 失败: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| format!("读取 POP3 已同步 UIDL 失败: {e}"))?;
+        rows.collect::<Result<HashSet<String>, _>>()
+            .map_err(|e| format!("解析 POP3 已同步 UIDL 失败: {e}"))
+    }
+
+    pub(crate) fn list_pending_delete_pop3_uidls(&self) -> Result<HashSet<String>, String> {
+        let mut stmt = self
+            .mail_conn
+            .prepare("SELECT pop3_uidl FROM pop3_uidls WHERE deleted_on_server = 0")
+            .map_err(|e| format!("查询 POP3 待删 UIDL 失败: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| format!("读取 POP3 待删 UIDL 失败: {e}"))?;
+        rows.collect::<Result<HashSet<String>, _>>()
+            .map_err(|e| format!("解析 POP3 待删 UIDL 失败: {e}"))
+    }
+
+    pub(crate) fn record_pop3_uidls(
+        &mut self,
+        uidls: &[&str],
+        first_seen_ts: i64,
+        deleted_on_server: bool,
+    ) -> Result<(), String> {
+        if uidls.is_empty() {
+            return Ok(());
+        }
+        let tx = self
+            .mail_conn
+            .transaction()
+            .map_err(|e| format!("开启写入 POP3 UIDL 游标事务失败: {e}"))?;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "
+                    INSERT INTO pop3_uidls (pop3_uidl, first_seen_ts, deleted_on_server)
+                    VALUES (?1, ?2, ?3)
+                    ON CONFLICT(pop3_uidl) DO UPDATE SET
+                        deleted_on_server = MAX(pop3_uidls.deleted_on_server, excluded.deleted_on_server)
+                    ",
+                )
+                .map_err(|e| format!("准备写入 POP3 UIDL 语句失败: {e}"))?;
+            let deleted_flag = i32::from(deleted_on_server);
+            for &uidl in uidls {
+                if uidl.trim().is_empty() {
+                    continue;
+                }
+                stmt.execute(params![uidl, first_seen_ts, deleted_flag])
+                    .map_err(|e| format!("写入 POP3 UIDL 失败 ({uidl}): {e}"))?;
+            }
+        }
+        tx.commit()
+            .map_err(|e| format!("提交 POP3 UIDL 游标事务失败: {e}"))
+    }
+
+    pub(crate) fn list_pop3_uidls_due_for_delete(
+        &self,
+        cutoff_ts: i64,
+    ) -> Result<Vec<String>, String> {
+        let mut stmt = self
+            .mail_conn
+            .prepare(
+                "
+                SELECT pop3_uidl
+                FROM pop3_uidls
+                WHERE deleted_on_server = 0 AND first_seen_ts <= ?1
+                ORDER BY first_seen_ts ASC, pop3_uidl ASC
+                ",
+            )
+            .map_err(|e| format!("查询 POP3 到期清理 UIDL 失败: {e}"))?;
+        let rows = stmt
+            .query_map(params![cutoff_ts], |row| row.get::<_, String>(0))
+            .map_err(|e| format!("读取 POP3 到期清理 UIDL 失败: {e}"))?;
+        rows.collect::<Result<Vec<String>, _>>()
+            .map_err(|e| format!("解析 POP3 到期清理 UIDL 失败: {e}"))
+    }
+
+    pub(crate) fn mark_pop3_uidls_deleted_on_server(
+        &mut self,
+        uidls: &[String],
+    ) -> Result<(), String> {
+        if uidls.is_empty() {
+            return Ok(());
+        }
+        let tx = self
+            .mail_conn
+            .transaction()
+            .map_err(|e| format!("开启更新 POP3 UIDL 删除状态事务失败: {e}"))?;
+        {
+            let mut stmt = tx
+                .prepare_cached("UPDATE pop3_uidls SET deleted_on_server = 1 WHERE pop3_uidl = ?1")
+                .map_err(|e| format!("准备更新 POP3 UIDL 删除状态语句失败: {e}"))?;
+            for uidl in uidls {
+                stmt.execute(params![uidl])
+                    .map_err(|e| format!("更新 POP3 UIDL 删除状态失败 ({uidl}): {e}"))?;
+            }
+        }
+        tx.commit()
+            .map_err(|e| format!("提交更新 POP3 UIDL 删除状态事务失败: {e}"))
+    }
+
+    fn insert_full_local_message(
+        &mut self,
+        local_folder_id: u32,
+        mut header: CachedHeaderInput,
+        body: &FetchedMessageBody,
+        entered_at: i64,
+    ) -> Result<u32, String> {
+        let next_uid: u32 = self
+            .mail_conn
+            .query_row(
+                "SELECT COALESCE(MAX(uid), 0) + 1 FROM messages WHERE folder_id = ?1",
+                params![local_folder_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("分配本地邮件 UID 失败: {e}"))?;
+        header.uid = next_uid;
+        self.commit_folder_headers_with_remote_at(
+            local_folder_id,
+            1,
+            &[(header, String::new())],
+            None,
+            entered_at,
+        )?;
+        let local_msg_id: u32 = self
+            .mail_conn
+            .query_row(
+                "SELECT id FROM messages WHERE folder_id = ?1 AND uid = ?2",
+                params![local_folder_id, next_uid],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("定位新入库 POP3 邮件失败: {e}"))?;
+        let meta = MessageBodyMeta {
+            unsubscribe_url: body.unsubscribe_url.as_deref(),
+            unsubscribe_one_click: body.unsubscribe_one_click,
+            auth_results: body.auth_results.as_deref(),
+            receipt: body.receipt.as_ref(),
+            sender_check: body.sender_check.as_ref(),
+            pgp_status: PgpStatusUpdate::Replace(body.pgp_status.as_ref()),
+        };
+        if let Err(err) = self.store_message_body_with_html(
+            local_msg_id,
+            &body.body_text,
+            body.body_html.as_deref(),
+            &body.attachments,
+            &meta,
+        ) {
+            let _ = self.remove_message(local_msg_id);
+            return Err(err);
+        }
+        Ok(local_msg_id)
+    }
+
+    pub(crate) fn commit_pop3_message(
+        &mut self,
+        local_folder_id: u32,
+        header: CachedHeaderInput,
+        body: &FetchedMessageBody,
+        pop3_uidl: &str,
+        first_seen_ts: i64,
+    ) -> Result<u32, String> {
+        let local_msg_id =
+            self.insert_full_local_message(local_folder_id, header, body, first_seen_ts)?;
+        if let Err(err) = self.record_pop3_uidls(&[pop3_uidl], first_seen_ts, false) {
+            let _ = self.remove_message(local_msg_id);
+            return Err(err);
+        }
+        self.encode(local_msg_id)
+    }
+
+    pub(crate) fn save_local_sent_message(
+        &mut self,
+        local_folder_id: u32,
+        header: CachedHeaderInput,
+        body: &FetchedMessageBody,
+        entered_at: i64,
+    ) -> Result<u32, String> {
+        let local_msg_id =
+            self.insert_full_local_message(local_folder_id, header, body, entered_at)?;
+        self.encode(local_msg_id)
+    }
+
+    pub(crate) fn move_message_within_account(
+        &mut self,
+        local_msg_id: u32,
+        target_folder_path: &str,
+    ) -> Result<(), String> {
+        let resolved_path = self
+            .resolve_folder_path_ci(target_folder_path)?
+            .ok_or_else(|| format!("未找到目标文件夹 {target_folder_path}"))?;
+        let tx = self
+            .mail_conn
+            .transaction()
+            .map_err(|e| format!("开启本地移动邮件事务失败: {e}"))?;
+        let old_folder_id: u32 = tx
+            .query_row(
+                "SELECT folder_id FROM messages WHERE id = ?1",
+                params![local_msg_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("查询待移动邮件所在文件夹失败: {e}"))?
+            .ok_or_else(|| "本地缓存中未找到该邮件，无法移动或删除".to_string())?;
+        let target_folder_id: u32 = tx
+            .query_row(
+                "SELECT id FROM folders WHERE path = ?1",
+                params![resolved_path],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("未找到目标文件夹 {target_folder_path}: {e}"))?;
+        if old_folder_id == target_folder_id {
+            return Ok(());
+        }
+        let next_uid: u32 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(uid), 0) + 1 FROM messages WHERE folder_id = ?1",
+                params![target_folder_id],
+                |row| row.get(0),
+            )
+            .unwrap_or(1);
+        let entered_at = chrono::Utc::now().timestamp().max(1);
+        tx.execute(
+            "UPDATE messages SET folder_id = ?1, uid = ?2, entered_folder_at = ?3 WHERE id = ?4",
+            params![target_folder_id, next_uid, entered_at, local_msg_id],
+        )
+        .map_err(|e| format!("本地移动邮件失败: {e}"))?;
+        for fid in [old_folder_id, target_folder_id] {
+            tx.execute(
+                "
+                UPDATE folders
+                SET unread_count = (SELECT COUNT(*) FROM messages WHERE folder_id = ?1 AND unread = 1),
+                    total_count = (SELECT COUNT(*) FROM messages WHERE folder_id = ?1)
+                WHERE id = ?1
+                ",
+                params![fid],
+            )
+            .map_err(|e| format!("更新文件夹计数失败: {e}"))?;
+        }
+        tx.commit()
+            .map_err(|e| format!("提交本地移动邮件事务失败: {e}"))
+    }
+
+    pub(crate) fn find_message_by_rfc_id_in_folder(
+        &self,
+        folder_path: &str,
+        rfc_message_id: &str,
+    ) -> Result<Option<u32>, String> {
+        let Some(resolved) = self.resolve_folder_path_ci(folder_path)? else {
+            return Ok(None);
+        };
+        let target_norm = extract_rfc_message_ids(rfc_message_id);
+        let mut stmt = self
+            .mail_conn
+            .prepare(
+                "
+                SELECT m.id, m.message_id
+                FROM messages m
+                JOIN folders f ON f.id = m.folder_id
+                WHERE f.path = ?1
+                ORDER BY m.id DESC
+                ",
+            )
+            .map_err(|e| format!("查询文件夹内邮件 Message-ID 失败: {e}"))?;
+        let rows = stmt
+            .query_map(params![resolved], |row| {
+                Ok((row.get::<_, u32>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|e| format!("遍历文件夹内邮件 Message-ID 失败: {e}"))?;
+        for row in rows {
+            let (local_id, mid) =
+                row.map_err(|e| format!("解析文件夹内邮件 Message-ID 失败: {e}"))?;
+            if mid.trim().eq_ignore_ascii_case(rfc_message_id.trim())
+                || (!target_norm.is_empty()
+                    && extract_rfc_message_ids(&mid)
+                        .iter()
+                        .any(|id| target_norm.contains(id)))
+            {
+                return Ok(Some(self.encode(local_id)?));
+            }
+        }
+        Ok(None)
     }
 }
 

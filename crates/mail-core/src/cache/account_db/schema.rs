@@ -8,6 +8,22 @@ use crate::cache::global_db::ensure_column;
 
 const CURRENT_MAIL_SCHEMA_VERSION: i32 = 3;
 
+pub(super) fn ensure_pop3_uidls_schema(mail_conn: &Connection) -> Result<(), String> {
+    mail_conn
+        .execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS pop3_uidls (
+                pop3_uidl TEXT PRIMARY KEY,
+                first_seen_ts INTEGER NOT NULL,
+                deleted_on_server INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_pop3_uidls_pending_delete
+                ON pop3_uidls(deleted_on_server, first_seen_ts);
+            ",
+        )
+        .map_err(|e| format!("初始化 POP3 UIDL 游标表失败: {e}"))
+}
+
 pub(super) fn ensure_pending_tag_transfers_schema(mail_conn: &Connection) -> Result<(), String> {
     mail_conn
         .execute_batch(
@@ -50,6 +66,7 @@ impl AccountDb {
     /// 幂等创建与升级账号 `mail.db` 的表结构、新增列、索引与 FTS5 触发器。
     pub(super) fn migrate_mail_schema(mail_conn: &Connection) -> Result<(), String> {
         ensure_pending_tag_transfers_schema(mail_conn)?;
+        ensure_pop3_uidls_schema(mail_conn)?;
         let schema_version: i32 = mail_conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap_or(0);

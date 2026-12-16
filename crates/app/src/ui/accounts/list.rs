@@ -52,6 +52,7 @@ pub(super) fn account_protocol_badge(auth_backend: AuthBackend) -> (&'static str
     match auth_backend {
         AuthBackend::MicrosoftGraphOAuth2 => ("OAuth2", true),
         AuthBackend::Password => ("IMAP", false),
+        AuthBackend::Pop3Smtp => ("POP3", false),
     }
 }
 

@@ -1,6 +1,8 @@
 use super::*;
 
-use super::sync::{resolve_account_role_folder, SERVER_SAVES_SENT_SYNC_DELAY};
+use super::sync::{
+    parse_rfc822_for_local_cache, resolve_account_role_folder, SERVER_SAVES_SENT_SYNC_DELAY,
+};
 
 pub(super) fn prune_forward_copies(data_dir: &Path, cache: &CacheStore) -> Result<(), String> {
     prune_forward_copies_at(data_dir, cache, std::time::SystemTime::now())
@@ -504,21 +506,25 @@ pub(super) async fn answer_read_receipt(
             }
             Err(e) => SendOutcome::Failed(e),
         },
-        AuthBackend::Password => match load_account_secrets_async(data_dir, &account).await {
-            Ok(secrets) => {
-                let smtp_pwd = if account.smtp_separate_credentials {
-                    secrets
-                        .smtp_password
-                        .as_deref()
-                        .filter(|password| !password.is_empty())
-                        .unwrap_or("")
-                } else {
-                    secrets.imap_password.as_str()
-                };
-                smtp_client::send_raw_message(&account, smtp_pwd, &from, &request.to, &raw).await
+        AuthBackend::Password | AuthBackend::Pop3Smtp => {
+            match load_account_secrets_async(data_dir, &account).await {
+                Ok(secrets) => {
+                    let smtp_pwd = if account.smtp_separate_credentials {
+                        secrets
+                            .smtp_password
+                            .as_deref()
+                            .filter(|password| !password.is_empty())
+                            .unwrap_or("")
+                    } else {
+                        secrets.imap_password.as_str()
+                    };
+                    let smtp_acc = effective_smtp_account(&account);
+                    smtp_client::send_raw_message(&smtp_acc, smtp_pwd, &from, &request.to, &raw)
+                        .await
+                }
+                Err(e) => SendOutcome::Failed(e),
             }
-            Err(e) => SendOutcome::Failed(e),
-        },
+        }
     };
 
     match outcome {
@@ -972,7 +978,7 @@ async fn deliver_outbox_item(
                 },
             }
         }
-        AuthBackend::Password => match pgp_preparation {
+        AuthBackend::Password | AuthBackend::Pop3Smtp => match pgp_preparation {
             Err(e) => (SendOutcome::Failed(e), None, None),
             Ok(prep) => match load_account_secrets_async(data_dir, &account).await {
                 Ok(secrets) => {
@@ -985,8 +991,9 @@ async fn deliver_outbox_item(
                     } else {
                         secrets.imap_password.as_str()
                     };
+                    let smtp_acc = effective_smtp_account(&account);
                     let (out, raw) = smtp_client::send_message_with_raw_and_passphrase(
-                        &account,
+                        &smtp_acc,
                         smtp_pwd,
                         &item.to_addr,
                         &item.cc_addr,
@@ -1042,45 +1049,104 @@ async fn deliver_outbox_item(
             // 若 APPEND 失败发独立的副本失败事件，绝不将已发邮件标记为失败或重发。
             let mut appended_path: Option<String> = None;
             let mut append_failed = false;
-            if let (Some(raw), Some(imap_pwd)) = (sent_raw_rfc822, imap_password_for_sent) {
-                if let Some(sent_path) = resolve_imap_sent_append_target(&account, discovered_sent)
-                {
-                    if let Err(e) =
-                        imap_client::append_sent_message(&account, &imap_pwd, &sent_path, &raw)
-                            .await
-                    {
-                        append_failed = true;
-                        let _ = evt_tx.send(WorkerEvent::SentCopySaveFailed {
-                            account_id,
-                            outbox_id,
-                            subject: item.subject,
-                            message: e,
-                        });
-                    } else {
-                        appended_path = Some(sent_path);
+            if account.auth_backend == AuthBackend::Pop3Smtp {
+                if !account.special_folders.server_saves_sent {
+                    if let Some(raw) = sent_raw_rfc822.as_deref() {
+                        let now_ts = chrono::Utc::now().timestamp().max(1);
+                        let save_res = match parse_rfc822_for_local_cache(
+                            raw,
+                            &[],
+                            false,
+                            now_ts,
+                            false,
+                        )
+                        .await
+                        {
+                            Ok((header, body)) => {
+                                let acc_cl = account.clone();
+                                cache
+                                    .run(move |c| {
+                                        let current_folders =
+                                            c.ensure_pop3_standard_folders(account_id)?;
+                                        let (sent_fid, _) = resolve_account_role_folder(
+                                            &acc_cl,
+                                            &current_folders,
+                                            Some(UnifiedView::Sent),
+                                        )
+                                        .ok_or_else(|| "未找到本地已发送文件夹".to_string())?;
+                                        c.save_local_sent_message(
+                                            account_id, sent_fid, header, &body, now_ts,
+                                        )?;
+                                        c.list_folders(account_id)
+                                    })
+                                    .await
+                            }
+                            Err(e) => Err(e),
+                        };
+                        match save_res {
+                            Ok(updated_folders) => {
+                                let _ = evt_tx.send(WorkerEvent::FoldersLoaded {
+                                    account_id,
+                                    folders: updated_folders,
+                                });
+                            }
+                            Err(e) => {
+                                let _ = evt_tx.send(WorkerEvent::SentCopySaveFailed {
+                                    account_id,
+                                    outbox_id,
+                                    subject: item.subject,
+                                    message: e,
+                                });
+                            }
+                        }
                     }
                 }
-            }
-            if !append_failed {
-                if let (Some(bg), Some(folders)) = (background, folders) {
-                    let sent_target = appended_path
-                        .as_deref()
-                        .and_then(|p| {
-                            folders
-                                .iter()
-                                .find(|f| f.path.eq_ignore_ascii_case(p))
-                                .map(|f| (f.id, f.path.clone()))
-                        })
-                        .or_else(|| {
-                            resolve_account_role_folder(&account, &folders, Some(UnifiedView::Sent))
-                        });
-                    if let Some((sent_fid, sent_path)) = sent_target {
-                        let delay = if appended_path.is_some() {
-                            None
+            } else {
+                if let (Some(raw), Some(imap_pwd)) = (sent_raw_rfc822, imap_password_for_sent) {
+                    if let Some(sent_path) =
+                        resolve_imap_sent_append_target(&account, discovered_sent)
+                    {
+                        if let Err(e) =
+                            imap_client::append_sent_message(&account, &imap_pwd, &sent_path, &raw)
+                                .await
+                        {
+                            append_failed = true;
+                            let _ = evt_tx.send(WorkerEvent::SentCopySaveFailed {
+                                account_id,
+                                outbox_id,
+                                subject: item.subject,
+                                message: e,
+                            });
                         } else {
-                            Some(SERVER_SAVES_SENT_SYNC_DELAY)
-                        };
-                        bg.schedule_sent_sync(account_id, sent_fid, sent_path, delay);
+                            appended_path = Some(sent_path);
+                        }
+                    }
+                }
+                if !append_failed {
+                    if let (Some(bg), Some(folders)) = (background, folders) {
+                        let sent_target = appended_path
+                            .as_deref()
+                            .and_then(|p| {
+                                folders
+                                    .iter()
+                                    .find(|f| f.path.eq_ignore_ascii_case(p))
+                                    .map(|f| (f.id, f.path.clone()))
+                            })
+                            .or_else(|| {
+                                resolve_account_role_folder(
+                                    &account,
+                                    &folders,
+                                    Some(UnifiedView::Sent),
+                                )
+                            });
+                        if let Some((sent_fid, sent_path)) = sent_target {
+                            let delay = if appended_path.is_some() {
+                                None
+                            } else {
+                                Some(SERVER_SAVES_SENT_SYNC_DELAY)
+                            };
+                            bg.schedule_sent_sync(account_id, sent_fid, sent_path, delay);
+                        }
                     }
                 }
             }
