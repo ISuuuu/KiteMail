@@ -1124,6 +1124,7 @@ pub(super) async fn handle_load_message_body(
     account_id: u32,
     message_id: u32,
     force_reload: bool,
+    pgp_passphrase: Option<crate::pgp::TransientPassphrase>,
 ) {
     let newest_first = pref_thread_newest_first_async(&ctx.data_dir).await;
     let Ok(Some((detail, uid, body_loaded))) = ctx
@@ -1136,7 +1137,8 @@ pub(super) async fn handle_load_message_body(
     let pgp_decrypt = load_preferences_async(&ctx.data_dir)
         .await
         .map(|prefs| prefs.openpgp_inbound_decrypt)
-        .unwrap_or(true);
+        .unwrap_or(true)
+        || pgp_passphrase.is_some();
     if body_loaded
         && !should_retry_cached_pgp_body(detail.pgp_status.as_ref(), pgp_decrypt, force_reload)
         && !should_retry_cached_exchange_pgp_body(
@@ -1233,11 +1235,14 @@ pub(super) async fn handle_load_message_body(
             };
             match graph_res {
                 Ok((mut fetched, raw_mime)) => {
-                    crate::pgp::apply_inbound_with_sender_async(
+                    crate::pgp::apply_inbound_with_sender_and_passphrase_async(
                         &mut fetched,
                         raw_mime.as_deref(),
                         Some(&detail.sender),
                         pgp_decrypt,
+                        pgp_passphrase
+                            .as_ref()
+                            .map(crate::pgp::TransientPassphrase::as_str),
                     )
                     .await;
                     Ok(fetched)
@@ -1249,13 +1254,16 @@ pub(super) async fn handle_load_message_body(
             let folder_path = folder_path_opt.unwrap_or_default();
             match load_account_secrets_async(&ctx.data_dir, &account).await {
                 Ok(sec) => {
-                    imap_client::fetch_message_body(
+                    imap_client::fetch_message_body_with_passphrase(
                         &account,
                         &sec.imap_password,
                         &folder_path,
                         uid,
                         pgp_decrypt,
                         expected_uid_validity,
+                        pgp_passphrase
+                            .as_ref()
+                            .map(crate::pgp::TransientPassphrase::as_str),
                     )
                     .await
                 }
@@ -2162,6 +2170,8 @@ pub(super) async fn handle_set_account_enabled(
                             account_id,
                             outbox_id,
                             Some(&ctx_cl.background),
+                            Some(&ctx_cl.outbox_pgp_overrides),
+                            Some(&ctx_cl.outbox_pgp_passphrases),
                             &ctx_cl.evt_tx,
                         )
                         .await;
@@ -3287,12 +3297,14 @@ mod pgp_retry_tests {
             signature: PgpSignatureState::Unknown,
             summary: "OpenPGP 内容未能处理：未找到可用的 GnuPG 引擎".to_string(),
             ok: false,
+            error_kind: None,
         };
         let missing_secret_key = PgpInboundStatus {
             encrypted: true,
             signature: PgpSignatureState::Unknown,
             summary: "OpenPGP 内容未能处理：gpg: decryption failed: No secret key".to_string(),
             ok: false,
+            error_kind: None,
         };
         let passphrase_required = PgpInboundStatus {
             encrypted: true,
@@ -3300,30 +3312,35 @@ mod pgp_retry_tests {
             summary: "OpenPGP 内容未能处理：gpg: decryption failed: Operation cancelled"
                 .to_string(),
             ok: false,
+            error_kind: None,
         };
         let missing_pubkey = PgpInboundStatus {
             encrypted: false,
             signature: PgpSignatureState::MissingKey,
             summary: "缺少发件人公钥，无法验签".to_string(),
             ok: false,
+            error_kind: None,
         };
         let untrusted = PgpInboundStatus {
             encrypted: false,
             signature: PgpSignatureState::Untrusted,
             summary: "签名来自未验证公钥（OpenPGP 信任度未知）".to_string(),
             ok: false,
+            error_kind: None,
         };
         let invalid = PgpInboundStatus {
             encrypted: false,
             signature: PgpSignatureState::Invalid,
             summary: "签名无效（内容可能被篡改）".to_string(),
             ok: false,
+            error_kind: None,
         };
         let ok = PgpInboundStatus {
             encrypted: true,
             signature: PgpSignatureState::Valid,
             summary: "已解密 · 签名有效".to_string(),
             ok: true,
+            error_kind: None,
         };
 
         assert!(!should_retry_cached_pgp_body(None, true, false));

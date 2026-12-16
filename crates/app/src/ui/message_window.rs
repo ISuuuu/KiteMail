@@ -1401,19 +1401,21 @@ impl Render for MessageWindow {
                     .when_some(d.pgp_status.clone(), |el, pgp_status| {
                         let pgp_account_id = d.account_id;
                         let pgp_msg_id = d.id;
+                        let status_for_retry = pgp_status.clone();
                         el.child(render_pgp_status_banner(
                             ("popout-pgp-retry", pgp_msg_id),
                             &pgp_status,
                             &p,
                             move |this: &mut MessageWindow, _, cx| {
                                 let _ = this.app_entity.update(cx, |app, cx| {
-                                    app.reader_session.pending_body_message_id = None;
-                                    if let Some(ref w) = app.worker {
-                                        w.send(kitemail_mail_core::MailRequest::ReloadMessageBody {
-                                            account_id: pgp_account_id,
-                                            message_id: pgp_msg_id,
-                                        });
-                                        cx.notify();
+                                    app.trigger_pgp_decrypt_retry(
+                                        pgp_account_id,
+                                        pgp_msg_id,
+                                        Some(&status_for_retry),
+                                        cx,
+                                    );
+                                    if app.pgp_passphrase_prompt.is_some() {
+                                        app.activate_main_window(cx);
                                     }
                                 });
                             },

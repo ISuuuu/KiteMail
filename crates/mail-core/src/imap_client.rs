@@ -1574,6 +1574,28 @@ pub async fn fetch_message_body(
     pgp_decrypt: bool,
     expected_uid_validity: Option<u32>,
 ) -> Result<FetchedMessageBody, String> {
+    fetch_message_body_with_passphrase(
+        account,
+        password,
+        folder_path,
+        uid,
+        pgp_decrypt,
+        expected_uid_validity,
+        None,
+    )
+    .await
+}
+
+/// 带瞬时 OpenPGP 私钥口令的正文与自动附件抓取（使用 `BODY.PEEK`）。
+pub async fn fetch_message_body_with_passphrase(
+    account: &AccountConfig,
+    password: &str,
+    folder_path: &str,
+    uid: u32,
+    pgp_decrypt: bool,
+    expected_uid_validity: Option<u32>,
+    pgp_passphrase: Option<&str>,
+) -> Result<FetchedMessageBody, String> {
     let trusted_receivers =
         crate::verify::trusted_receiver_domains(&crate::verify::account_receiver_domains(account));
     let mut session = connect_imap(account, password).await?;
@@ -1782,11 +1804,12 @@ pub async fn fetch_message_body(
                         pgp_status: None,
                     };
                     // 按段拉取拿不到完整原文，传入信头提取的发件人地址供内联 PGP 校验身份。
-                    crate::pgp::apply_inbound_with_sender_async(
+                    crate::pgp::apply_inbound_with_sender_and_passphrase_async(
                         &mut fetched,
                         None,
                         fallback_from.as_deref(),
                         pgp_decrypt,
+                        pgp_passphrase,
                     )
                     .await;
                     return Ok(fetched);
@@ -1819,7 +1842,14 @@ pub async fn fetch_message_body(
     let bytes = raw_body.ok_or_else(|| format!("服务器未返回 UID {uid} 的邮件内容"))?;
     let mut fetched = parse_rfc822_message(&bytes, &trusted_receivers)?;
     // 有完整原文：PGP/MIME（multipart/encrypted）与内联 armor 都能检测。
-    crate::pgp::apply_inbound_async(&mut fetched, Some(&bytes), pgp_decrypt).await;
+    crate::pgp::apply_inbound_with_sender_and_passphrase_async(
+        &mut fetched,
+        Some(&bytes),
+        None,
+        pgp_decrypt,
+        pgp_passphrase,
+    )
+    .await;
     Ok(fetched)
 }
 

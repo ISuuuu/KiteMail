@@ -101,7 +101,7 @@ pub(crate) fn render_openpgp(
 
     let policy_group = setting_group(
         "OpenPGP 引擎与发件策略",
-        Some("收发加解密由本机 GnuPG（gpg）执行；WKD / 密钥服务器查找仅在开关开启时发起外部请求"),
+        Some("收发加解密由本机 GnuPG（gpg）执行；支持在写信页按单封邮件切换签名/加密覆盖，带口令私钥在签名或解密时按需弹窗输入（经 --pinentry-mode loopback 瞬时传递，绝不落盘，支持配合 gpg-agent 缓存）；WKD / 密钥服务器查找仅在开关开启时发起外部请求"),
         CARD_MAX_WIDTH,
         vec![
             setting_row(
@@ -176,7 +176,7 @@ pub(crate) fn render_openpgp(
             setting_row(
                 "pref-openpgp-policy",
                 "发件加密策略",
-                Some("从不=全部明文；自动=收件人缺钥或引擎不可用时回退明文；必须=缺钥即拦截发送并保留草稿。Graph 账号采用内联 OpenPGP 发送（兼容 Exchange，加密时附件自动转为 .pgp）"),
+                Some("从不=全部明文；自动=收件人缺钥或引擎不可用时回退明文（可在写信页按单封切换签名/加密覆盖）；必须=缺钥即拦截发送并保留草稿（加密不可单封关闭）。Graph 账号采用内联 OpenPGP 发送（兼容 Exchange，加密时附件自动转为 .pgp）"),
                 Button::new("pgp-policy-cycle")
                     .outline()
                     .compact()

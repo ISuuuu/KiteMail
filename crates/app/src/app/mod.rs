@@ -447,6 +447,31 @@ impl HylkiApp {
         )
         .detach();
 
+        let pgp_passphrase_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("输入 OpenPGP 私钥口令")
+        });
+        cx.subscribe(
+            &pgp_passphrase_input,
+            |this, _, event: &InputEvent, cx| match event {
+                InputEvent::PressEnter { .. } => {
+                    if this.pgp_passphrase_prompt.is_some() {
+                        this.submit_pgp_passphrase(cx);
+                    }
+                }
+                InputEvent::Change => {
+                    if let Some(prompt) = this.pgp_passphrase_prompt.as_mut() {
+                        if prompt.error.take().is_some() {
+                            cx.notify();
+                        }
+                    }
+                }
+                _ => {}
+            },
+        )
+        .detach();
+
         let initial_rem_scale = config::clamp_ui_text_scale(prefs.ui_text_scale_percent);
         window.set_rem_size(px(16.0 * initial_rem_scale as f32 / 100.0));
         let initial_show_accounts = prefs.show_accounts;
@@ -927,6 +952,9 @@ impl HylkiApp {
             lock_verifying: false,
             lock_cooldown_until: None,
             lock_input_needs_focus: initial_lock_input_needs_focus,
+            pgp_passphrase_prompt: None,
+            pgp_passphrase_input,
+            pgp_prompted_failures: HashSet::new(),
             toast_hub: ToastHub {
                 status_line,
                 toasts: WindowToastQueue::default(),
@@ -980,6 +1008,8 @@ impl HylkiApp {
                 next_send_token: 1,
                 compose_translation_generation: 0,
                 last_compose_translate_target: None,
+                pgp_sign_override: None,
+                pgp_encrypt_override: None,
             },
             reader_session: ReaderSession {
                 selected_detail_rev: 0,

@@ -3081,6 +3081,7 @@ fn non_anchor_decrypted_thread_card_stays_encrypted_and_keeps_pgp_status() {
         signature: PgpSignatureState::Valid,
         summary: "已解密 · 签名有效".to_string(),
         ok: true,
+        error_kind: None,
     };
     let tm1 = kitemail_mail_core::ThreadMessage {
         id: 101,
@@ -3172,4 +3173,183 @@ fn card_pgp_retry_clears_pending_body_only_when_message_id_matches() {
     let mut empty = None;
     clear_pending_body_if_matches(&mut empty, 42);
     assert_eq!(empty, None);
+}
+
+#[test]
+fn compose_outbound_encrypted_respects_per_message_override_and_policy() {
+    use super::compose_actions::compose_outbound_encrypted;
+    use kitemail_mail_core::config::{AppPreferences, PgpKeyEntry};
+    use kitemail_mail_core::pgp::OutboundPgpOverride;
+
+    let prefs_with = |policy: &str, encrypt_by_default: bool| {
+        let mut prefs = AppPreferences {
+            openpgp_outbound_policy: policy.to_string(),
+            ..Default::default()
+        };
+        prefs.pgp_keys.push(PgpKeyEntry {
+            id: 1,
+            name: "Alice".to_string(),
+            email: "alice@example.com".to_string(),
+            fingerprint: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string(),
+            has_secret: true,
+            trusted: true,
+            sign_by_default: false,
+            encrypt_by_default,
+            created_at: String::new(),
+        });
+        prefs
+    };
+
+    // Auto 策略：默认关闭时可通过逐封覆盖开启；默认开启时可通过逐封覆盖关闭。
+    let auto_off = prefs_with("auto", false);
+    assert!(!compose_outbound_encrypted(
+        &auto_off,
+        "alice@example.com",
+        OutboundPgpOverride::default()
+    ));
+    assert!(compose_outbound_encrypted(
+        &auto_off,
+        "alice@example.com",
+        OutboundPgpOverride {
+            sign: None,
+            encrypt: Some(true),
+        }
+    ));
+
+    let auto_on = prefs_with("auto", true);
+    assert!(compose_outbound_encrypted(
+        &auto_on,
+        "alice@example.com",
+        OutboundPgpOverride::default()
+    ));
+    assert!(!compose_outbound_encrypted(
+        &auto_on,
+        "alice@example.com",
+        OutboundPgpOverride {
+            sign: None,
+            encrypt: Some(false),
+        }
+    ));
+
+    // Never 策略：即使逐封覆盖设为 Some(true) 也强制关闭。
+    let never_on = prefs_with("never", true);
+    assert!(!compose_outbound_encrypted(
+        &never_on,
+        "alice@example.com",
+        OutboundPgpOverride {
+            sign: Some(true),
+            encrypt: Some(true),
+        }
+    ));
+
+    // Require 策略：即使逐封覆盖设为 Some(false) 也强制开启。
+    let require_off = prefs_with("require", false);
+    assert!(compose_outbound_encrypted(
+        &require_off,
+        "alice@example.com",
+        OutboundPgpOverride {
+            sign: Some(false),
+            encrypt: Some(false),
+        }
+    ));
+}
+
+#[test]
+fn pgp_passphrase_prompt_triggers_and_deduplicates_correctly() {
+    use super::worker_events::{
+        find_outbox_passphrase_prompt_target, should_auto_prompt_decrypt_passphrase,
+    };
+    use super::PgpPassphrasePurpose;
+    use kitemail_mail_core::pgp::{PgpErrorKind, PgpInboundStatus, PgpSignatureState};
+    use kitemail_mail_core::{OutboxItem, OutboxStatus};
+    use std::collections::HashSet;
+
+    let need_pw = PgpInboundStatus {
+        encrypted: true,
+        signature: PgpSignatureState::Unknown,
+        summary: "私钥受口令保护，请输入口令解锁解密".to_string(),
+        ok: false,
+        error_kind: Some(PgpErrorKind::PassphraseRequired),
+    };
+    let bad_pw = PgpInboundStatus {
+        error_kind: Some(PgpErrorKind::BadPassphrase),
+        ..need_pw.clone()
+    };
+    let missing_key = PgpInboundStatus {
+        error_kind: Some(PgpErrorKind::MissingKey),
+        ..need_pw.clone()
+    };
+
+    assert_eq!(
+        should_auto_prompt_decrypt_passphrase(Some(&need_pw), false, false),
+        Some(PgpErrorKind::PassphraseRequired)
+    );
+    assert_eq!(
+        should_auto_prompt_decrypt_passphrase(Some(&bad_pw), false, false),
+        Some(PgpErrorKind::BadPassphrase)
+    );
+    assert_eq!(
+        should_auto_prompt_decrypt_passphrase(Some(&need_pw), true, false),
+        None
+    );
+    assert_eq!(
+        should_auto_prompt_decrypt_passphrase(Some(&need_pw), false, true),
+        None
+    );
+    assert_eq!(
+        should_auto_prompt_decrypt_passphrase(Some(&missing_key), false, false),
+        None
+    );
+
+    let make_outbox = |id: u32, status: OutboxStatus, last_error: &str| OutboxItem {
+        id,
+        account_id: 1,
+        to_addr: "bob@example.com".to_string(),
+        cc_addr: String::new(),
+        bcc_addr: String::new(),
+        subject: format!("主题 {id}"),
+        body_text: "hello".to_string(),
+        in_reply_to: String::new(),
+        from_addr: "alice@example.com".to_string(),
+        reply_to: String::new(),
+        body_format: "plain".to_string(),
+        body_html: None,
+        attachment_paths: Vec::new(),
+        status,
+        last_error: last_error.to_string(),
+        send_at: None,
+    };
+
+    let items = vec![
+        make_outbox(1, OutboxStatus::Failed, "SMTP 网络超时"),
+        make_outbox(
+            2,
+            OutboxStatus::Failed,
+            "OpenPGP 处理失败: 需要私钥口令才能完成 OpenPGP 签名",
+        ),
+        make_outbox(
+            3,
+            OutboxStatus::Queued,
+            "OpenPGP 处理失败: OpenPGP 私钥口令错误，请重试",
+        ),
+    ];
+
+    let mut prompted = HashSet::new();
+    assert_eq!(
+        find_outbox_passphrase_prompt_target(1, &items, &prompted, false),
+        Some((2, "主题 2".to_string(), PgpErrorKind::PassphraseRequired))
+    );
+    assert_eq!(
+        find_outbox_passphrase_prompt_target(1, &items, &prompted, true),
+        None
+    );
+
+    prompted.insert(PgpPassphrasePurpose::RetryOutbox {
+        account_id: 1,
+        outbox_id: 2,
+    });
+    assert_eq!(
+        find_outbox_passphrase_prompt_target(1, &items, &prompted, false),
+        None
+    );
 }

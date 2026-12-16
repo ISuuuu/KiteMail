@@ -150,6 +150,7 @@ impl HylkiApp {
             && self.reader_session.drawer_image_preview.is_none()
             && !self.mail_dir_switching
             && !self.app_locked
+            && self.pgp_passphrase_prompt.is_none()
     }
 
     #[cfg(windows)]
@@ -158,6 +159,44 @@ impl HylkiApp {
             .reader_webview
             .as_ref()
             .is_some_and(|host| host.popup_settled())
+    }
+
+    /// 点击「重新解密 / 验签」或「输入口令解锁」时：若失败原因为缺口令或口令错误则弹出解锁弹窗，否则直接重载正文。
+    pub(crate) fn trigger_pgp_decrypt_retry(
+        &mut self,
+        account_id: u32,
+        message_id: u32,
+        status: Option<&kitemail_mail_core::pgp::PgpInboundStatus>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(
+            kind @ (kitemail_mail_core::pgp::PgpErrorKind::PassphraseRequired
+            | kitemail_mail_core::pgp::PgpErrorKind::BadPassphrase),
+        ) = status.and_then(|s| s.error_kind)
+        {
+            let err = (kind == kitemail_mail_core::pgp::PgpErrorKind::BadPassphrase)
+                .then_some(SharedString::from("私钥口令错误，请重新输入"));
+            self.open_pgp_passphrase_prompt(
+                PgpPassphrasePurpose::DecryptMessage {
+                    account_id,
+                    message_id,
+                },
+                "输入 OpenPGP 私钥口令",
+                "该邮件使用受口令保护的私钥加密，请输入口令以解锁解密。",
+                err,
+                cx,
+            );
+            return;
+        }
+        clear_pending_body_if_matches(&mut self.reader_session.pending_body_message_id, message_id);
+        if let Some(ref w) = self.worker {
+            w.send(MailRequest::ReloadMessageBody {
+                account_id,
+                message_id,
+                pgp_passphrase: None,
+            });
+            cx.notify();
+        }
     }
 
     pub(super) fn load_cached_message_detail_in(
@@ -494,18 +533,17 @@ impl HylkiApp {
                 }
             }
             WebViewAction::CardPgpRetry(msg_id) => {
-                if find_tm(msg_id).is_some() {
-                    clear_pending_body_if_matches(
-                        &mut self.reader_session.pending_body_message_id,
-                        msg_id,
-                    );
-                    if let Some(ref w) = self.worker {
-                        w.send(MailRequest::ReloadMessageBody {
-                            account_id: detail.account_id,
-                            message_id: msg_id,
-                        });
-                        cx.notify();
-                    }
+                if let Some(tm) = find_tm(msg_id) {
+                    let status = tm
+                        .pgp_status
+                        .as_ref()
+                        .or_else(|| {
+                            (tm.id == detail.id)
+                                .then_some(detail.pgp_status.as_ref())
+                                .flatten()
+                        })
+                        .cloned();
+                    self.trigger_pgp_decrypt_retry(detail.account_id, msg_id, status.as_ref(), cx);
                 }
             }
             WebViewAction::CardSaveAttachment(att_id) => {
@@ -1620,6 +1658,8 @@ impl HylkiApp {
                     local_draft_id: None,
                     undo_token: token,
                     timing: SendTiming::Immediate,
+                    pgp_override: kitemail_mail_core::pgp::OutboundPgpOverride::default(),
+                    pgp_passphrase: None,
                 };
                 let result = app
                     .worker
