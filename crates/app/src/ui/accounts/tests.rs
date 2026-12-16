@@ -1,21 +1,28 @@
 use std::collections::HashSet;
 
-use kitemail_mail_core::config::{AccountConfig, AuthBackend};
+use kitemail_mail_core::config::{AccountConfig, AuthBackend, SecurityMode};
 
 use super::form::{
-    adjust_default_sig_after_remove, linked_port_for_security, signature_preview_html,
+    adjust_default_sig_after_remove, apply_pop3_fields_to_config, linked_pop3_port_for_security,
+    linked_port_for_security, signature_preview_html, validate_pop3_form_fields, Pop3ConfigFields,
 };
 use super::list::account_protocol_badge;
 use super::providers::provider_index_for_account;
 use super::*;
 
 #[test]
-fn account_providers_has_seventeen_unique_entries() {
-    assert_eq!(ACCOUNT_PROVIDERS.len(), 17);
+fn account_providers_has_eighteen_unique_entries() {
+    assert_eq!(ACCOUNT_PROVIDERS.len(), 18);
     let ids: HashSet<&str> = ACCOUNT_PROVIDERS.iter().map(|p| p.id).collect();
-    assert_eq!(ids.len(), 17);
+    assert_eq!(ids.len(), 18);
     assert_eq!(ACCOUNT_PROVIDERS[0].kind, ProviderKind::Manual);
     assert_eq!(ACCOUNT_PROVIDERS[1].kind, ProviderKind::Microsoft);
+    assert_eq!(ACCOUNT_PROVIDERS[2].kind, ProviderKind::Pop3);
+    assert_eq!(ACCOUNT_PROVIDERS[2].pop3_port, 995);
+    assert!(ACCOUNT_PROVIDERS[2].pop3_tls);
+    assert_eq!(ACCOUNT_PROVIDERS[2].smtp_port, 465);
+    assert!(ACCOUNT_PROVIDERS[2].smtp_tls);
+    assert!(!ACCOUNT_PROVIDERS[2].featured_on_welcome);
     assert_eq!(
         ACCOUNT_PROVIDERS
             .iter()
@@ -101,6 +108,12 @@ fn provider_index_for_account_roundtrips_all_providers() {
                 auth_backend: AuthBackend::MicrosoftGraphOAuth2,
                 ..Default::default()
             },
+            ProviderKind::Pop3 => AccountConfig {
+                auth_backend: AuthBackend::Pop3Smtp,
+                pop3_host: "pop.example.com".to_string(),
+                pop3_port: 995,
+                ..Default::default()
+            },
             ProviderKind::Preset => AccountConfig {
                 imap_host: provider.imap_host.to_string(),
                 imap_port: provider.imap_port,
@@ -136,7 +149,7 @@ fn removing_signature_clears_matching_default_and_shifts_later_indices() {
 }
 
 #[test]
-fn account_protocol_badge_distinguishes_oauth2_and_imap() {
+fn account_protocol_badge_distinguishes_oauth2_imap_and_pop3() {
     assert_eq!(
         account_protocol_badge(AuthBackend::MicrosoftGraphOAuth2),
         ("OAuth2", true)
@@ -144,6 +157,10 @@ fn account_protocol_badge_distinguishes_oauth2_and_imap() {
     assert_eq!(
         account_protocol_badge(AuthBackend::Password),
         ("IMAP", false)
+    );
+    assert_eq!(
+        account_protocol_badge(AuthBackend::Pop3Smtp),
+        ("POP3", false)
     );
 }
 
@@ -159,4 +176,198 @@ fn linked_port_for_security_updates_defaults_and_preserves_custom_ports() {
     assert_eq!(linked_port_for_security("587", false, true), Some("465"));
     assert_eq!(linked_port_for_security("", false, true), Some("465"));
     assert_eq!(linked_port_for_security("1025", false, true), None);
+}
+
+#[test]
+fn linked_pop3_port_for_security_updates_defaults_and_preserves_custom_ports() {
+    assert_eq!(linked_pop3_port_for_security("995", false), Some("110"));
+    assert_eq!(linked_pop3_port_for_security("110", true), Some("995"));
+    assert_eq!(linked_pop3_port_for_security(" 110 ", true), Some("995"));
+    assert_eq!(linked_pop3_port_for_security(" 995 ", false), Some("110"));
+    assert_eq!(linked_pop3_port_for_security("", true), Some("995"));
+    assert_eq!(linked_pop3_port_for_security("", false), Some("110"));
+    assert_eq!(linked_pop3_port_for_security("1995", false), None);
+    assert_eq!(linked_pop3_port_for_security("2110", true), None);
+}
+
+#[test]
+fn brand_and_provider_index_for_pop3_account_fallback_to_domain_and_match_pop3() {
+    let pop3_qq = AccountConfig {
+        auth_backend: AuthBackend::Pop3Smtp,
+        pop3_host: "pop.qq.com".to_string(),
+        pop3_port: 995,
+        email: "user@custom.example".to_string(),
+        ..Default::default()
+    };
+    assert_eq!(brand_for_account(&pop3_qq), Some("qq"));
+    assert_eq!(
+        ACCOUNT_PROVIDERS[provider_index_for_account(&pop3_qq)].kind,
+        ProviderKind::Pop3
+    );
+
+    let pop3_domain_fallback = AccountConfig {
+        auth_backend: AuthBackend::Pop3Smtp,
+        pop3_host: "mail.example.org".to_string(),
+        pop3_port: 110,
+        email: "someone@163.com".to_string(),
+        ..Default::default()
+    };
+    assert_eq!(brand_for_account(&pop3_domain_fallback), Some("netease163"));
+    assert_eq!(
+        ACCOUNT_PROVIDERS[provider_index_for_account(&pop3_domain_fallback)].kind,
+        ProviderKind::Pop3
+    );
+}
+
+#[test]
+fn apply_pop3_fields_builds_expected_account_config() {
+    let mut cfg = AccountConfig {
+        email: "user@example.com".to_string(),
+        imap_host: "imap.stale.com".to_string(),
+        imap_username: "stale".to_string(),
+        ..Default::default()
+    };
+    apply_pop3_fields_to_config(
+        &mut cfg,
+        Pop3ConfigFields {
+            pop3_host: " pop.example.com ",
+            pop3_port: "110",
+            pop3_tls: false,
+            pop3_user: " user@example.com ",
+            pop3_leave_on_server: true,
+            pop3_delete_after_days: Some(30),
+        },
+    );
+    assert_eq!(cfg.auth_backend, AuthBackend::Pop3Smtp);
+    assert_eq!(cfg.pop3_host, "pop.example.com");
+    assert_eq!(cfg.pop3_port, 110);
+    assert_eq!(cfg.pop3_security, SecurityMode::StartTls);
+    assert_eq!(cfg.pop3_username, "user@example.com");
+    assert!(cfg.pop3_leave_on_server);
+    assert_eq!(cfg.pop3_delete_after_days, Some(30));
+    assert!(cfg.imap_host.is_empty());
+    assert!(cfg.imap_username.is_empty());
+
+    // 关闭「在服务器保留邮件副本」时应清除 pop3_delete_after_days。
+    apply_pop3_fields_to_config(
+        &mut cfg,
+        Pop3ConfigFields {
+            pop3_host: "pop.example.com",
+            pop3_port: "995",
+            pop3_tls: true,
+            pop3_user: "user@example.com",
+            pop3_leave_on_server: false,
+            pop3_delete_after_days: Some(30),
+        },
+    );
+    assert_eq!(cfg.pop3_port, 995);
+    assert_eq!(cfg.pop3_security, SecurityMode::Tls);
+    assert!(!cfg.pop3_leave_on_server);
+    assert_eq!(cfg.pop3_delete_after_days, None);
+}
+
+#[test]
+fn validate_pop3_form_fields_checks_required_inputs_and_ports() {
+    assert!(validate_pop3_form_fields(
+        "user@example.com",
+        "pop.example.com",
+        "995",
+        "user@example.com",
+        "smtp.example.com",
+        "465",
+        true,
+        "secret",
+    )
+    .is_ok());
+
+    // 编辑已有账号允许密码留空以保留旧凭据。
+    assert!(validate_pop3_form_fields(
+        "user@example.com",
+        "pop.example.com",
+        "995",
+        "user@example.com",
+        "smtp.example.com",
+        "465",
+        false,
+        "",
+    )
+    .is_ok());
+
+    assert!(validate_pop3_form_fields(
+        "invalid",
+        "pop.example.com",
+        "995",
+        "user@example.com",
+        "smtp.example.com",
+        "465",
+        true,
+        "secret",
+    )
+    .is_err());
+    assert!(validate_pop3_form_fields(
+        "user@example.com",
+        "   ",
+        "995",
+        "user@example.com",
+        "smtp.example.com",
+        "465",
+        true,
+        "secret",
+    )
+    .is_err());
+    assert!(validate_pop3_form_fields(
+        "user@example.com",
+        "pop.example.com",
+        "0",
+        "user@example.com",
+        "smtp.example.com",
+        "465",
+        true,
+        "secret",
+    )
+    .is_err());
+    assert!(validate_pop3_form_fields(
+        "user@example.com",
+        "pop.example.com",
+        "995",
+        "",
+        "smtp.example.com",
+        "465",
+        true,
+        "secret",
+    )
+    .is_err());
+    assert!(validate_pop3_form_fields(
+        "user@example.com",
+        "pop.example.com",
+        "995",
+        "user@example.com",
+        "",
+        "465",
+        true,
+        "secret",
+    )
+    .is_err());
+    assert!(validate_pop3_form_fields(
+        "user@example.com",
+        "pop.example.com",
+        "995",
+        "user@example.com",
+        "smtp.example.com",
+        "70000",
+        true,
+        "secret",
+    )
+    .is_err());
+    assert!(validate_pop3_form_fields(
+        "user@example.com",
+        "pop.example.com",
+        "995",
+        "user@example.com",
+        "smtp.example.com",
+        "465",
+        true,
+        "",
+    )
+    .is_err());
 }

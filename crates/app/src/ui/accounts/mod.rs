@@ -75,6 +75,15 @@ pub(super) const AUTO_EMPTY_DAYS_OPTIONS: &[(&str, u32)] = &[
     ("超过 30 天", 30),
 ];
 
+/// POP3 服务端保留副本的自动删除周期选项。
+pub(super) const POP3_DELETE_AFTER_OPTIONS: &[(&str, Option<u32>)] = &[
+    ("不自动删除", None),
+    ("7 天后", Some(7)),
+    ("14 天后", Some(14)),
+    ("30 天后", Some(30)),
+    ("90 天后", Some(90)),
+];
+
 pub(crate) type NewAccountCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 pub(crate) type EditAccountCallback = Rc<dyn Fn(u32, &mut Window, &mut App)>;
 
@@ -284,6 +293,27 @@ pub(super) fn render_security_segmented(
     p: &HylkiPalette,
     on_change: impl Fn(bool, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    render_security_segmented_with_labels(
+        id_prefix,
+        tls_selected,
+        demo_mode,
+        "SSL/TLS",
+        "STARTTLS",
+        p,
+        on_change,
+    )
+}
+
+/// 自定义标签的 2 项加密协议分段切换。
+pub(super) fn render_security_segmented_with_labels(
+    id_prefix: &'static str,
+    tls_selected: bool,
+    demo_mode: bool,
+    tls_label: &'static str,
+    starttls_label: &'static str,
+    p: &HylkiPalette,
+    on_change: impl Fn(bool, &mut Window, &mut App) + 'static,
+) -> AnyElement {
     let cb = Rc::new(on_change);
     let cb_starttls = Rc::clone(&cb);
     h_flex()
@@ -299,7 +329,7 @@ pub(super) fn render_security_segmented(
                 .compact()
                 .disabled(demo_mode)
                 .selected(tls_selected)
-                .label("SSL/TLS")
+                .label(tls_label)
                 .on_click(move |_, window, cx| {
                     cb(true, window, cx);
                 }),
@@ -310,7 +340,7 @@ pub(super) fn render_security_segmented(
                 .compact()
                 .disabled(demo_mode)
                 .selected(!tls_selected)
-                .label("STARTTLS")
+                .label(starttls_label)
                 .on_click(move |_, window, cx| {
                     cb_starttls(false, window, cx);
                 }),
