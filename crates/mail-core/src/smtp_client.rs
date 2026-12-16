@@ -551,6 +551,43 @@ pub async fn send_message_with_raw(
     attachment_paths: &[String],
     pgp_plan: Option<crate::pgp::SealPlan>,
 ) -> (SendOutcome, Option<Vec<u8>>) {
+    send_message_with_raw_and_passphrase(
+        account,
+        password,
+        to_addr,
+        cc_addrs,
+        bcc_addrs,
+        subject,
+        body_text,
+        in_reply_to,
+        from_addr,
+        reply_to,
+        body_html,
+        attachment_paths,
+        pgp_plan,
+        None,
+    )
+    .await
+}
+
+/// 带瞬时 OpenPGP 私钥口令的 SMTP 发信（返回发信结果与实际发出的原始 RFC822 字节）。
+#[allow(clippy::too_many_arguments)]
+pub async fn send_message_with_raw_and_passphrase(
+    account: &AccountConfig,
+    password: &str,
+    to_addr: &str,
+    cc_addrs: &str,
+    bcc_addrs: &str,
+    subject: &str,
+    body_text: &str,
+    in_reply_to: &str,
+    from_addr: &str,
+    reply_to: &str,
+    body_html: Option<&str>,
+    attachment_paths: &[String],
+    pgp_plan: Option<crate::pgp::SealPlan>,
+    pgp_passphrase: Option<&str>,
+) -> (SendOutcome, Option<Vec<u8>>) {
     let builder = match build_envelope(
         account,
         to_addr,
@@ -572,14 +609,23 @@ pub async fn send_message_with_raw(
 
     if let Some(plan) = pgp_plan {
         let raw_rfc822 = email.formatted();
-        let sealed =
-            match tokio::task::spawn_blocking(move || crate::pgp::seal_message(raw_rfc822, &plan))
-                .await
-            {
-                Ok(Ok(sealed)) => sealed,
-                Ok(Err(e)) => return (SendOutcome::Failed(format!("OpenPGP 处理失败: {e}")), None),
-                Err(e) => return (SendOutcome::Failed(format!("OpenPGP 任务异常: {e}")), None),
-            };
+        let transient_pw =
+            pgp_passphrase.map(|s| crate::pgp::TransientPassphrase::new(s.to_string()));
+        let sealed = match tokio::task::spawn_blocking(move || {
+            crate::pgp::seal_message_with_passphrase(
+                raw_rfc822,
+                &plan,
+                transient_pw
+                    .as_ref()
+                    .map(crate::pgp::TransientPassphrase::as_str),
+            )
+        })
+        .await
+        {
+            Ok(Ok(sealed)) => sealed,
+            Ok(Err(e)) => return (SendOutcome::Failed(format!("OpenPGP 处理失败: {e}")), None),
+            Err(e) => return (SendOutcome::Failed(format!("OpenPGP 任务异常: {e}")), None),
+        };
         let envelope = match build_smtp_envelope(account, to_addr, cc_addrs, bcc_addrs, from_addr) {
             Ok(envelope) => envelope,
             Err(e) => return (SendOutcome::Failed(e), None),

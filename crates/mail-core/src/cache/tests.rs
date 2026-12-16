@@ -7306,6 +7306,7 @@ fn thread_messages_include_stored_pgp_status() {
         signature: crate::pgp::PgpSignatureState::Valid,
         summary: "已解密 · 签名有效".to_string(),
         ok: true,
+        error_kind: None,
     };
     store.store_message_pgp_status(m1, &status1).unwrap();
 
@@ -7352,6 +7353,7 @@ fn store_message_body_with_pgp_status_persists_status_atomically() {
         signature: crate::pgp::PgpSignatureState::Valid,
         summary: "已解密 · 签名有效".to_string(),
         ok: true,
+        error_kind: None,
     };
 
     store
@@ -7389,6 +7391,7 @@ fn store_message_body_with_pgp_status_none_clears_previous_status() {
         signature: crate::pgp::PgpSignatureState::MissingKey,
         summary: "解密失败：缺少私钥".to_string(),
         ok: false,
+        error_kind: None,
     };
 
     store
@@ -7445,6 +7448,7 @@ fn store_message_body_with_html_keeps_existing_pgp_status() {
         signature: crate::pgp::PgpSignatureState::Valid,
         summary: "已解密 · 签名有效".to_string(),
         ok: true,
+        error_kind: None,
     };
 
     store

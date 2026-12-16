@@ -364,6 +364,34 @@ impl HylkiApp {
                     if mark_thread_seen && self.is_collapsed_thread_head(detail.id) {
                         self.mark_thread_same_folder_unread_seen(&detail);
                     }
+                    let decrypt_purpose = PgpPassphrasePurpose::DecryptMessage {
+                        account_id: detail.account_id,
+                        message_id: detail.id,
+                    };
+                    if let Some(kind) = should_auto_prompt_decrypt_passphrase(
+                        detail.pgp_status.as_ref(),
+                        self.pgp_prompted_failures.contains(&decrypt_purpose),
+                        self.pgp_passphrase_prompt.is_some(),
+                    ) {
+                        self.pgp_prompted_failures.insert(decrypt_purpose.clone());
+                        let err = (kind == kitemail_mail_core::pgp::PgpErrorKind::BadPassphrase)
+                            .then_some(SharedString::from("私钥口令错误，请重新输入"));
+                        self.open_pgp_passphrase_prompt(
+                            decrypt_purpose,
+                            "输入 OpenPGP 私钥口令",
+                            "该邮件使用受口令保护的私钥加密，请输入口令以解锁解密。",
+                            err,
+                            cx,
+                        );
+                    } else if !matches!(
+                        detail.pgp_status.as_ref().and_then(|s| s.error_kind),
+                        Some(
+                            kitemail_mail_core::pgp::PgpErrorKind::PassphraseRequired
+                                | kitemail_mail_core::pgp::PgpErrorKind::BadPassphrase
+                        )
+                    ) {
+                        self.pgp_prompted_failures.remove(&decrypt_purpose);
+                    }
                     // B-2：行菜单挂起的动作（回复 / 复制正文 / 查看原文）在正文就绪后执行。
                     if let Some((msg_id, action)) = pending {
                         if msg_id == detail.id {
@@ -493,6 +521,45 @@ impl HylkiApp {
                         if aid == account_id && !items.iter().any(|item| item.id == oid) {
                             self.focused_outbox_item = None;
                         }
+                    }
+                    self.pgp_prompted_failures.retain(|p| {
+                        !matches!(
+                            p,
+                            PgpPassphrasePurpose::RetryOutbox {
+                                account_id: aid,
+                                outbox_id: oid
+                            } if *aid == account_id
+                                && !items.iter().any(|item| {
+                                    item.id == *oid
+                                        && item.status == kitemail_mail_core::OutboxStatus::Failed
+                                })
+                        )
+                    });
+                    if let Some((outbox_id, subject, kind)) = find_outbox_passphrase_prompt_target(
+                        account_id,
+                        &items,
+                        &self.pgp_prompted_failures,
+                        self.pgp_passphrase_prompt.is_some(),
+                    ) {
+                        let purpose = PgpPassphrasePurpose::RetryOutbox {
+                            account_id,
+                            outbox_id,
+                        };
+                        self.pgp_prompted_failures.insert(purpose.clone());
+                        let subj = if subject.trim().is_empty() {
+                            "(无主题)".to_string()
+                        } else {
+                            subject
+                        };
+                        let err = (kind == kitemail_mail_core::pgp::PgpErrorKind::BadPassphrase)
+                            .then_some(SharedString::from("OpenPGP 私钥口令错误，请重试"));
+                        self.open_pgp_passphrase_prompt(
+                            purpose,
+                            "输入 OpenPGP 私钥口令",
+                            format!("发送邮件「{subj}」需要解锁签名私钥，请输入口令重试发送。"),
+                            err,
+                            cx,
+                        );
                     }
                     if items.is_empty() {
                         self.outbox_by_account.remove(&account_id);
@@ -2395,4 +2462,49 @@ impl BackfillDriveState {
     pub(super) fn on_scope_refresh(&mut self) {
         self.exhausted = false;
     }
+}
+
+/// D-04：判定当前选中邮件正文加载后是否自动弹出 OpenPGP 私钥口令解锁弹窗（纯函数）。
+pub(crate) fn should_auto_prompt_decrypt_passphrase(
+    status: Option<&kitemail_mail_core::pgp::PgpInboundStatus>,
+    already_prompted: bool,
+    prompt_currently_open: bool,
+) -> Option<kitemail_mail_core::pgp::PgpErrorKind> {
+    if already_prompted || prompt_currently_open {
+        return None;
+    }
+    match status.and_then(|s| s.error_kind) {
+        Some(
+            kind @ (kitemail_mail_core::pgp::PgpErrorKind::PassphraseRequired
+            | kitemail_mail_core::pgp::PgpErrorKind::BadPassphrase),
+        ) => Some(kind),
+        _ => None,
+    }
+}
+
+/// D-04：从发件箱列表中筛选尚未弹窗提示过的口令错误失败项（纯函数）。
+pub(crate) fn find_outbox_passphrase_prompt_target(
+    account_id: u32,
+    items: &[kitemail_mail_core::OutboxItem],
+    already_prompted: &HashSet<PgpPassphrasePurpose>,
+    prompt_currently_open: bool,
+) -> Option<(u32, String, kitemail_mail_core::pgp::PgpErrorKind)> {
+    if prompt_currently_open {
+        return None;
+    }
+    for item in items {
+        if item.status != kitemail_mail_core::OutboxStatus::Failed {
+            continue;
+        }
+        if let Some(kind) = kitemail_mail_core::pgp::error_requires_passphrase(&item.last_error) {
+            let purpose = PgpPassphrasePurpose::RetryOutbox {
+                account_id,
+                outbox_id: item.id,
+            };
+            if !already_prompted.contains(&purpose) {
+                return Some((item.id, item.subject.clone(), kind));
+            }
+        }
+    }
+    None
 }

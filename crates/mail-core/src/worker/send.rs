@@ -231,11 +231,17 @@ pub(super) async fn start_filter_forward(
     let outbox_id = match prep {
         FilterForwardPrep::AlreadyDone => return Ok(()),
         FilterForwardPrep::ReuseExisting(id) => {
-            retry_outbox_item(data_dir, cache, tokens, account_id, id, None, evt_tx).await;
+            retry_outbox_item(
+                data_dir, cache, tokens, account_id, id, None, None, None, evt_tx,
+            )
+            .await;
             id
         }
         FilterForwardPrep::NewEnqueued(id) => {
-            send_outbox_item(data_dir, cache, tokens, account_id, id, None, evt_tx).await;
+            send_outbox_item(
+                data_dir, cache, tokens, account_id, id, None, None, None, evt_tx,
+            )
+            .await;
             id
         }
     };
@@ -270,6 +276,7 @@ pub(super) fn next_outbox_wait(cache: &CacheStore) -> Duration {
 
 /// WP-10-5：主循环每次醒来做一次到期巡检。只有确实存在到期记录时才读账号配置
 /// 并异步派发投递，避免每 30 秒白读一次磁盘或阻塞写入通道。
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn deliver_due_outbox_tick(
     data_dir: &Path,
     cache: &CacheHandle,
@@ -277,6 +284,8 @@ pub(super) async fn deliver_due_outbox_tick(
     outbox_slots: &SlotLocks,
     tasks: &TaskRegistry,
     background: Option<&BackgroundTasks>,
+    outbox_pgp_overrides: Option<&OutboxPgpOverrides>,
+    outbox_pgp_passphrases: Option<&OutboxPgpPassphrases>,
     evt_tx: &EventSender,
 ) {
     let now = chrono::Utc::now().timestamp();
@@ -300,6 +309,8 @@ pub(super) async fn deliver_due_outbox_tick(
         outbox_slots,
         tasks,
         background,
+        outbox_pgp_overrides,
+        outbox_pgp_passphrases,
         evt_tx,
     )
     .await;
@@ -314,6 +325,8 @@ pub(super) async fn deliver_due_outbox(
     outbox_slots: &SlotLocks,
     tasks: &TaskRegistry,
     background: Option<&BackgroundTasks>,
+    outbox_pgp_overrides: Option<&OutboxPgpOverrides>,
+    outbox_pgp_passphrases: Option<&OutboxPgpPassphrases>,
     evt_tx: &EventSender,
 ) {
     let now = chrono::Utc::now().timestamp();
@@ -335,6 +348,8 @@ pub(super) async fn deliver_due_outbox(
         let cache = cache.clone();
         let tokens = tokens.clone();
         let bg = background.cloned();
+        let overrides = outbox_pgp_overrides.cloned();
+        let passphrases = outbox_pgp_passphrases.cloned();
         let evt_tx = evt_tx.clone();
         tasks.spawn(async move {
             let _guard = slot.lock().await;
@@ -345,6 +360,8 @@ pub(super) async fn deliver_due_outbox(
                 account_id,
                 outbox_id,
                 bg.as_ref(),
+                overrides.as_ref(),
+                passphrases.as_ref(),
                 &evt_tx,
             )
             .await;
@@ -528,8 +545,16 @@ pub(super) async fn answer_read_receipt(
     }
 }
 
+fn take_outbox_passphrase(
+    outbox_pgp_passphrases: Option<&OutboxPgpPassphrases>,
+    outbox_id: u32,
+) -> Option<crate::pgp::TransientPassphrase> {
+    outbox_pgp_passphrases.and_then(|map| map.lock().ok().and_then(|mut g| g.remove(&outbox_id)))
+}
+
 /// 自动投递路径（SendDraft 立即发送 / 启动恢复 / 重新启用账号续发）：
 /// 仅领取仍处于 Queued 且已到期的记录，已被领取或未到期则静默跳过。
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn send_outbox_item(
     data_dir: &Path,
     cache: &CacheHandle,
@@ -537,6 +562,8 @@ pub(super) async fn send_outbox_item(
     account_id: u32,
     outbox_id: u32,
     background: Option<&BackgroundTasks>,
+    outbox_pgp_overrides: Option<&OutboxPgpOverrides>,
+    outbox_pgp_passphrases: Option<&OutboxPgpPassphrases>,
     evt_tx: &EventSender,
 ) {
     let now = chrono::Utc::now().timestamp();
@@ -545,8 +572,12 @@ pub(super) async fn send_outbox_item(
         .await
     {
         Ok(Some(item)) => item,
-        Ok(None) => return,
+        Ok(None) => {
+            let _ = take_outbox_passphrase(outbox_pgp_passphrases, outbox_id);
+            return;
+        }
         Err(e) => {
+            let _ = take_outbox_passphrase(outbox_pgp_passphrases, outbox_id);
             let _ = evt_tx.send(WorkerEvent::Error {
                 account_id: Some(account_id),
                 message: e,
@@ -555,13 +586,23 @@ pub(super) async fn send_outbox_item(
         }
     };
     deliver_outbox_item(
-        data_dir, cache, tokens, account_id, outbox_id, item, background, evt_tx,
+        data_dir,
+        cache,
+        tokens,
+        account_id,
+        outbox_id,
+        item,
+        background,
+        outbox_pgp_overrides,
+        outbox_pgp_passphrases,
+        evt_tx,
     )
     .await;
 }
 
 /// 用户显式触发路径（手动重发 / 撤销倒计时到期的立即发送）：
 /// Queued / Failed 均可领取，绕过到期检查。
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn retry_outbox_item(
     data_dir: &Path,
     cache: &CacheHandle,
@@ -569,11 +610,14 @@ pub(super) async fn retry_outbox_item(
     account_id: u32,
     outbox_id: u32,
     background: Option<&BackgroundTasks>,
+    outbox_pgp_overrides: Option<&OutboxPgpOverrides>,
+    outbox_pgp_passphrases: Option<&OutboxPgpPassphrases>,
     evt_tx: &EventSender,
 ) {
     match load_account_config_async(data_dir, account_id).await {
         Ok(account) if account.enabled => {}
         Ok(_) => {
+            let _ = take_outbox_passphrase(outbox_pgp_passphrases, outbox_id);
             let _ = evt_tx.send(WorkerEvent::Error {
                 account_id: Some(account_id),
                 message: "账号已停用，无法重试发送".to_string(),
@@ -581,6 +625,7 @@ pub(super) async fn retry_outbox_item(
             return;
         }
         Err(e) => {
+            let _ = take_outbox_passphrase(outbox_pgp_passphrases, outbox_id);
             let _ = evt_tx.send(WorkerEvent::Error {
                 account_id: Some(account_id),
                 message: e,
@@ -593,8 +638,12 @@ pub(super) async fn retry_outbox_item(
         .await
     {
         Ok(Some(item)) => item,
-        Ok(None) => return,
+        Ok(None) => {
+            let _ = take_outbox_passphrase(outbox_pgp_passphrases, outbox_id);
+            return;
+        }
         Err(e) => {
+            let _ = take_outbox_passphrase(outbox_pgp_passphrases, outbox_id);
             let _ = evt_tx.send(WorkerEvent::Error {
                 account_id: Some(account_id),
                 message: e,
@@ -603,7 +652,16 @@ pub(super) async fn retry_outbox_item(
         }
     };
     deliver_outbox_item(
-        data_dir, cache, tokens, account_id, outbox_id, item, background, evt_tx,
+        data_dir,
+        cache,
+        tokens,
+        account_id,
+        outbox_id,
+        item,
+        background,
+        outbox_pgp_overrides,
+        outbox_pgp_passphrases,
+        evt_tx,
     )
     .await;
 }
@@ -629,6 +687,8 @@ pub(super) fn handle_undo_outbox_item(
     account_id: u32,
     outbox_id: u32,
     token: u64,
+    outbox_pgp_overrides: Option<&OutboxPgpOverrides>,
+    outbox_pgp_passphrases: Option<&OutboxPgpPassphrases>,
     evt_tx: &EventSender,
 ) {
     let result = match cache.restore_outbox_to_draft(account_id, outbox_id) {
@@ -645,6 +705,14 @@ pub(super) fn handle_undo_outbox_item(
         Err(e) => Err(e),
     };
     let success = matches!(result, Ok(crate::UndoOutboxOutcome::Restored { .. }));
+    if success {
+        if let Some(map) = outbox_pgp_overrides {
+            if let Ok(mut g) = map.lock() {
+                g.remove(&outbox_id);
+            }
+        }
+        let _ = take_outbox_passphrase(outbox_pgp_passphrases, outbox_id);
+    }
     let _ = evt_tx.send(WorkerEvent::OutboxUndoResult {
         token,
         account_id,
@@ -687,8 +755,16 @@ async fn deliver_outbox_item(
     outbox_id: u32,
     item: OutboxItem,
     background: Option<&BackgroundTasks>,
+    outbox_pgp_overrides: Option<&OutboxPgpOverrides>,
+    outbox_pgp_passphrases: Option<&OutboxPgpPassphrases>,
     evt_tx: &EventSender,
 ) {
+    // 一次性取出瞬时口令（随本函数结束自然 Drop 擦零，绝不落盘或留存）。
+    let pgp_passphrase = take_outbox_passphrase(outbox_pgp_passphrases, outbox_id);
+    let pgp_override = outbox_pgp_overrides
+        .and_then(|map| map.lock().ok().and_then(|g| g.get(&outbox_id).copied()))
+        .unwrap_or_default();
+
     let Ok(account) = load_account_config_async(data_dir, account_id).await else {
         let _ = cache
             .run(move |c| c.update_outbox_status(outbox_id, OutboxStatus::Failed, "缺少账号配置"))
@@ -740,7 +816,7 @@ async fn deliver_outbox_item(
         }
         tokio::task::spawn_blocking(move || {
             let prefs = config::load_preferences_in(&data_dir_pgp).unwrap_or_default();
-            crate::pgp::plan_outbound(&prefs, &from_email, &recipients)
+            crate::pgp::plan_outbound_with_override(&prefs, &from_email, &recipients, pgp_override)
         })
         .await
         .unwrap_or_else(|e| Err(format!("OpenPGP 准备任务异常: {e}")))
@@ -787,8 +863,13 @@ async fn deliver_outbox_item(
                         };
                         let atts = item.attachment_paths.clone();
                         let is_encrypt = !plan.encrypt_to.is_empty();
+                        let pw_for_graph = pgp_passphrase.clone();
                         let sealed_res = tokio::task::spawn_blocking(move || {
-                            let inline_body = crate::pgp::seal_inline_text(&body, &plan)?;
+                            let pw_ref = pw_for_graph
+                                .as_ref()
+                                .map(crate::pgp::TransientPassphrase::as_str);
+                            let inline_body =
+                                crate::pgp::seal_inline_text_with_passphrase(&body, &plan, pw_ref)?;
                             let mut raw_attachments = Vec::new();
                             if is_encrypt {
                                 for path_str in &atts {
@@ -801,7 +882,9 @@ async fn deliver_outbox_item(
                                         format!("读取附件失败 ({}): {e}", path.display())
                                     })?;
                                     let encrypted =
-                                        crate::pgp::encrypt_bytes_for_plan(&bytes, &plan)?;
+                                        crate::pgp::encrypt_bytes_for_plan_with_passphrase(
+                                            &bytes, &plan, pw_ref,
+                                        )?;
                                     raw_attachments.push(graph_client::GraphRawAttachment {
                                         filename: format!("{name}.pgp"),
                                         bytes: encrypted,
@@ -902,7 +985,7 @@ async fn deliver_outbox_item(
                     } else {
                         secrets.imap_password.as_str()
                     };
-                    let (out, raw) = smtp_client::send_message_with_raw(
+                    let (out, raw) = smtp_client::send_message_with_raw_and_passphrase(
                         &account,
                         smtp_pwd,
                         &item.to_addr,
@@ -916,6 +999,9 @@ async fn deliver_outbox_item(
                         item.body_html.as_deref(),
                         &item.attachment_paths,
                         prep.plan,
+                        pgp_passphrase
+                            .as_ref()
+                            .map(crate::pgp::TransientPassphrase::as_str),
                     )
                     .await;
                     (out, raw, Some(secrets.imap_password.clone()))
@@ -927,6 +1013,11 @@ async fn deliver_outbox_item(
 
     match outcome {
         SendOutcome::Accepted => {
+            if let Some(map) = outbox_pgp_overrides {
+                if let Ok(mut g) = map.lock() {
+                    g.remove(&outbox_id);
+                }
+            }
             let (discovered_sent, folders) = cache
                 .run(move |c| {
                     let _ = c.delete_outbox(outbox_id);

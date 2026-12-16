@@ -969,34 +969,59 @@ fn compose_editor(app: &HylkiApp, cx: &Context<HylkiApp>) -> gpui_kit::AnyElemen
 }
 
 /// 发件人行旁展示的 OpenPGP 策略状态徽标：返回 `(文案, 是否强调加密)`。
+#[cfg_attr(not(test), allow(dead_code))]
 fn compose_openpgp_badge(
     prefs: &kitemail_mail_core::config::AppPreferences,
     sender_email: &str,
 ) -> Option<(&'static str, bool)> {
-    use kitemail_mail_core::pgp::{parse_outbound_policy, PgpOutboundPolicy};
+    compose_openpgp_badge_with_override(
+        prefs,
+        sender_email,
+        kitemail_mail_core::pgp::OutboundPgpOverride::default(),
+    )
+}
 
-    let policy = parse_outbound_policy(&prefs.openpgp_outbound_policy);
+/// 结合逐封覆盖后在发件人行旁展示的 OpenPGP 状态徽标：返回 `(文案, 是否强调加密)`。
+fn compose_openpgp_badge_with_override(
+    prefs: &kitemail_mail_core::config::AppPreferences,
+    sender_email: &str,
+    override_opts: kitemail_mail_core::pgp::OutboundPgpOverride,
+) -> Option<(&'static str, bool)> {
+    use kitemail_mail_core::pgp::{resolve_outbound_intent, PgpOutboundPolicy};
+
+    let (sign_on, encrypt_on, policy) = resolve_outbound_intent(prefs, sender_email, override_opts);
     if policy == PgpOutboundPolicy::Never {
         return None;
     }
-    let sender_norm = sender_email.trim().to_ascii_lowercase();
-    let sign_on = !sender_norm.is_empty()
-        && prefs
-            .pgp_keys
-            .iter()
-            .any(|k| k.sign_by_default && k.email.trim().to_ascii_lowercase() == sender_norm);
-    let encrypt_on = !sender_norm.is_empty()
-        && prefs
-            .pgp_keys
-            .iter()
-            .any(|k| k.encrypt_by_default && k.email.trim().to_ascii_lowercase() == sender_norm);
+    let overridden = override_opts.sign.is_some() || override_opts.encrypt.is_some();
 
     match (policy, sign_on, encrypt_on) {
         (PgpOutboundPolicy::Require, true, _) => Some(("🔐 OpenPGP: 签名+必须加密", true)),
         (PgpOutboundPolicy::Require, false, _) => Some(("🔐 OpenPGP: 必须加密", true)),
-        (PgpOutboundPolicy::Auto, true, true) => Some(("🔐 OpenPGP: 自动签名+加密", true)),
-        (PgpOutboundPolicy::Auto, false, true) => Some(("🔐 OpenPGP: 自动加密", true)),
-        (PgpOutboundPolicy::Auto, true, false) => Some(("✒ OpenPGP: 默认签名", false)),
+        (PgpOutboundPolicy::Auto, true, true) => Some((
+            if overridden {
+                "🔐 OpenPGP: 签名+加密"
+            } else {
+                "🔐 OpenPGP: 自动签名+加密"
+            },
+            true,
+        )),
+        (PgpOutboundPolicy::Auto, false, true) => Some((
+            if overridden {
+                "🔐 OpenPGP: 仅加密"
+            } else {
+                "🔐 OpenPGP: 自动加密"
+            },
+            true,
+        )),
+        (PgpOutboundPolicy::Auto, true, false) => Some((
+            if overridden {
+                "✒ OpenPGP: 仅签名"
+            } else {
+                "✒ OpenPGP: 默认签名"
+            },
+            false,
+        )),
         _ => None,
     }
 }
@@ -1511,7 +1536,49 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                     let from_email = RecipientPill::parse(&from_display)
                         .map(|pill| pill.address)
                         .unwrap_or(from_display);
-                    let openpgp_badge = compose_openpgp_badge(&app.prefs, &from_email);
+                    let pgp_override = app.compose_pgp_override();
+                    let openpgp_badge = compose_openpgp_badge_with_override(
+                        &app.prefs,
+                        &from_email,
+                        pgp_override,
+                    );
+                    let (pgp_sign_on, pgp_encrypt_on, pgp_policy) =
+                        app.compose_effective_pgp_state();
+                    let sign_disabled =
+                        pgp_policy == kitemail_mail_core::pgp::PgpOutboundPolicy::Never;
+                    let encrypt_disabled =
+                        pgp_policy != kitemail_mail_core::pgp::PgpOutboundPolicy::Auto;
+                    let sign_tooltip = match (pgp_policy, pgp_sign_on) {
+                        (kitemail_mail_core::pgp::PgpOutboundPolicy::Never, _) => {
+                            "全局策略为「从不」，签名已强制禁用（可在设置中修改全局策略）"
+                        }
+                        (kitemail_mail_core::pgp::PgpOutboundPolicy::Require, true) => {
+                            "全局策略为「必须加密」；本封已开启签名（点击可单封关闭）"
+                        }
+                        (kitemail_mail_core::pgp::PgpOutboundPolicy::Require, false) => {
+                            "全局策略为「必须加密」；本封未开启签名（点击可单封开启）"
+                        }
+                        (kitemail_mail_core::pgp::PgpOutboundPolicy::Auto, true) => {
+                            "全局策略为「自动」；本封将执行 OpenPGP 签名（点击可单封关闭）"
+                        }
+                        (kitemail_mail_core::pgp::PgpOutboundPolicy::Auto, false) => {
+                            "全局策略为「自动」；本封不进行 OpenPGP 签名（点击可单封开启）"
+                        }
+                    };
+                    let encrypt_tooltip = match (pgp_policy, pgp_encrypt_on) {
+                        (kitemail_mail_core::pgp::PgpOutboundPolicy::Never, _) => {
+                            "全局策略为「从不」，加密已强制禁用（可在设置中修改全局策略）"
+                        }
+                        (kitemail_mail_core::pgp::PgpOutboundPolicy::Require, _) => {
+                            "全局策略为「必须加密」，加密已强制开启且不可单封关闭"
+                        }
+                        (kitemail_mail_core::pgp::PgpOutboundPolicy::Auto, true) => {
+                            "全局策略为「自动」；本封将尝试 OpenPGP 加密（收件人缺公钥时按自动策略回退；点击可单封关闭）"
+                        }
+                        (kitemail_mail_core::pgp::PgpOutboundPolicy::Auto, false) => {
+                            "全局策略为「自动」；本封不进行 OpenPGP 加密（点击可单封开启）"
+                        }
+                    };
                     form.child(
                         h_flex()
                             .items_center()
@@ -1534,6 +1601,46 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                     .flex_wrap()
                                     .gap_1()
                                     .children(account_pills),
+                            )
+                            .child(
+                                Button::new("compose-pgp-toggle-sign")
+                                    .outline()
+                                    .compact()
+                                    .text_size(px(12.0))
+                                    .selected(pgp_sign_on)
+                                    .disabled(sign_disabled)
+                                    .when(pgp_sign_on && !sign_disabled, |b| b.text_color(p.accent))
+                                    .tooltip(sign_tooltip)
+                                    .label(if sign_disabled {
+                                        "✒ 签名(已禁用)"
+                                    } else if pgp_sign_on {
+                                        "✒ 签名 ✓"
+                                    } else {
+                                        "✒ 签名"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_compose_pgp_sign(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("compose-pgp-toggle-encrypt")
+                                    .outline()
+                                    .compact()
+                                    .text_size(px(12.0))
+                                    .selected(pgp_encrypt_on)
+                                    .disabled(encrypt_disabled)
+                                    .when(pgp_encrypt_on, |b| b.text_color(p.accent))
+                                    .tooltip(encrypt_tooltip)
+                                    .label(if sign_disabled {
+                                        "🔐 加密(已禁用)"
+                                    } else if pgp_encrypt_on {
+                                        "🔐 加密 ✓"
+                                    } else {
+                                        "🔐 加密"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_compose_pgp_encrypt(cx);
+                                    })),
                             )
                             .when_some(openpgp_badge, |row, (label, is_encrypt)| {
                                 row.child(
@@ -1804,8 +1911,9 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
 
 #[cfg(test)]
 mod tests {
-    use super::compose_openpgp_badge;
+    use super::{compose_openpgp_badge, compose_openpgp_badge_with_override};
     use kitemail_mail_core::config::{AppPreferences, PgpKeyEntry};
+    use kitemail_mail_core::pgp::OutboundPgpOverride;
 
     fn prefs_with(policy: &str, sign: bool, encrypt: bool) -> AppPreferences {
         let mut prefs = AppPreferences {
@@ -1856,6 +1964,39 @@ mod tests {
         );
         assert_eq!(
             compose_openpgp_badge(&prefs_with("auto", true, true), "other@example.com"),
+            None
+        );
+        assert_eq!(
+            compose_openpgp_badge_with_override(
+                &prefs_with("auto", false, false),
+                "alice@example.com",
+                OutboundPgpOverride {
+                    sign: Some(true),
+                    encrypt: Some(true),
+                },
+            ),
+            Some(("🔐 OpenPGP: 签名+加密", true))
+        );
+        assert_eq!(
+            compose_openpgp_badge_with_override(
+                &prefs_with("auto", true, true),
+                "alice@example.com",
+                OutboundPgpOverride {
+                    sign: Some(false),
+                    encrypt: Some(false),
+                },
+            ),
+            None
+        );
+        assert_eq!(
+            compose_openpgp_badge_with_override(
+                &prefs_with("never", true, true),
+                "alice@example.com",
+                OutboundPgpOverride {
+                    sign: Some(true),
+                    encrypt: Some(true),
+                },
+            ),
             None
         );
     }

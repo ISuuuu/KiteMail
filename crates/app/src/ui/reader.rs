@@ -698,19 +698,18 @@ fn render_message_card(
                 card_pgp_status
             },
             |card, pgp_status| {
+                let status_for_retry = pgp_status.clone();
                 card.child(render_pgp_status_banner(
                     ("pgp-retry-card", msg_id),
                     &pgp_status,
                     p,
                     move |this: &mut HylkiApp, _, cx| {
-                        this.reader_session.pending_body_message_id = None;
-                        if let Some(ref w) = this.worker {
-                            w.send(MailRequest::ReloadMessageBody {
-                                account_id,
-                                message_id: msg_id,
-                            });
-                            cx.notify();
-                        }
+                        this.trigger_pgp_decrypt_retry(
+                            account_id,
+                            msg_id,
+                            Some(&status_for_retry),
+                            cx,
+                        );
                     },
                     cx,
                 ))
@@ -1109,6 +1108,7 @@ pub(crate) fn render_with_pane_top(
     // 浮层打开期间正文由 WebView2 快照顶替（见 WebViewHost::set_popup_open），
     // 这里只管其它会盖住正文或被正文盖住的界面状态。
     let unobscured = app.active_modal == crate::app::ActiveModal::None
+        && app.pgp_passphrase_prompt.is_none()
         && app.print_preview.is_none()
         && !app.reader_session.reader_find_open
         && !app.compose_session.compose_split

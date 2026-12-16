@@ -12,6 +12,7 @@ impl HylkiApp {
             && self.compose_cloud_prompt.is_none()
             && !self.mail_dir_switching
             && !self.app_locked
+            && self.pgp_passphrase_prompt.is_none()
             && if self.compose_detached {
                 self.compose_window.is_some_and(|w| {
                     self.compose_preview_webview
@@ -80,6 +81,8 @@ impl HylkiApp {
             pending_forward_msg_id: self.compose_session.pending_forward_msg_id,
             compose_session_generation: self.compose_session.compose_session_generation,
             compose_autosave_generation: self.compose_session.compose_autosave_generation,
+            pgp_sign_override: self.compose_session.pgp_sign_override,
+            pgp_encrypt_override: self.compose_session.pgp_encrypt_override,
             reader_popup_open: self.reader_popup_open,
             compose_toasts,
         }
@@ -221,6 +224,8 @@ impl HylkiApp {
 
     /// 新写信 / 回复 / 转发入口复位发件身份与 Reply-To；若当前账号配置了默认别名则预填。
     pub(super) fn reset_compose_identity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.compose_session.pgp_sign_override = None;
+        self.compose_session.pgp_encrypt_override = None;
         let default_alias = self
             .accounts
             .iter()
@@ -1292,26 +1297,54 @@ impl HylkiApp {
 
     // ---- 写信端翻译（全引擎 + 选目标语言 + 主题同步 + PGP 拦截） ----
 
-    /// 判断当前写信是否将按 OpenPGP 策略加密发送（加密草稿严禁外发给第三方翻译服务）。
-    fn is_compose_outbound_encrypted(&self) -> bool {
-        let policy =
-            kitemail_mail_core::pgp::parse_outbound_policy(&self.prefs.openpgp_outbound_policy);
-        if policy == kitemail_mail_core::pgp::PgpOutboundPolicy::Never {
-            return false;
+    /// 当前写信逐封 OpenPGP 覆盖配置。
+    pub(crate) fn compose_pgp_override(&self) -> kitemail_mail_core::pgp::OutboundPgpOverride {
+        kitemail_mail_core::pgp::OutboundPgpOverride {
+            sign: self.compose_session.pgp_sign_override,
+            encrypt: self.compose_session.pgp_encrypt_override,
         }
-        if policy == kitemail_mail_core::pgp::PgpOutboundPolicy::Require {
-            return true;
-        }
+    }
+
+    /// 结合全局策略、当前发件人与逐封覆盖，解析实际生效的 `(签名, 加密, 策略)`。
+    pub(crate) fn compose_effective_pgp_state(
+        &self,
+    ) -> (bool, bool, kitemail_mail_core::pgp::PgpOutboundPolicy) {
         let sender_email = RecipientPill::parse(&self.compose_from_display())
             .map(|p| p.address)
             .unwrap_or_else(|| self.compose_from_display());
-        let sender_norm = sender_email.trim().to_ascii_lowercase();
-        !sender_norm.is_empty()
-            && self
-                .prefs
-                .pgp_keys
-                .iter()
-                .any(|k| k.encrypt_by_default && k.email.trim().to_ascii_lowercase() == sender_norm)
+        kitemail_mail_core::pgp::resolve_outbound_intent(
+            &self.prefs,
+            &sender_email,
+            self.compose_pgp_override(),
+        )
+    }
+
+    /// 切换本封邮件的 OpenPGP 签名覆盖开关（`Never` 策略下不可切换）。
+    pub(crate) fn toggle_compose_pgp_sign(&mut self, cx: &mut Context<Self>) {
+        let (current_sign, _, policy) = self.compose_effective_pgp_state();
+        if policy == kitemail_mail_core::pgp::PgpOutboundPolicy::Never {
+            return;
+        }
+        self.compose_session.pgp_sign_override = Some(!current_sign);
+        cx.notify();
+    }
+
+    /// 切换本封邮件的 OpenPGP 加密覆盖开关（仅 `Auto` 策略下可自由切换）。
+    pub(crate) fn toggle_compose_pgp_encrypt(&mut self, cx: &mut Context<Self>) {
+        let (_, current_encrypt, policy) = self.compose_effective_pgp_state();
+        if policy != kitemail_mail_core::pgp::PgpOutboundPolicy::Auto {
+            return;
+        }
+        self.compose_session.pgp_encrypt_override = Some(!current_encrypt);
+        cx.notify();
+    }
+
+    /// 判断当前写信是否将按 OpenPGP 策略加密发送（加密草稿严禁外发给第三方翻译服务）。
+    fn is_compose_outbound_encrypted(&self) -> bool {
+        let sender_email = RecipientPill::parse(&self.compose_from_display())
+            .map(|p| p.address)
+            .unwrap_or_else(|| self.compose_from_display());
+        compose_outbound_encrypted(&self.prefs, &sender_email, self.compose_pgp_override())
     }
 
     fn compose_is_fresh_message(&self, subject: &str) -> bool {
@@ -1667,6 +1700,8 @@ impl HylkiApp {
         self.compose_session.compose_session_generation += 1;
         self.compose_cloud_busy = 0;
         self.compose_preview = false;
+        self.compose_session.pgp_sign_override = None;
+        self.compose_session.pgp_encrypt_override = None;
         if self.compose_detached {
             self.close_compose_window(cx);
         }
@@ -2885,6 +2920,8 @@ impl HylkiApp {
                 local_draft_id: pending.local_draft_id,
                 undo_token: token,
                 timing,
+                pgp_override: self.compose_pgp_override(),
+                pgp_passphrase: None,
             };
             let result = self
                 .worker
@@ -3074,6 +3111,7 @@ impl HylkiApp {
             w.send(MailRequest::RetryOutboxItem {
                 account_id,
                 outbox_id: oid,
+                pgp_passphrase: None,
             });
         }
         cx.notify();
@@ -3342,6 +3380,7 @@ impl HylkiApp {
             w.send(MailRequest::RetryOutboxItem {
                 account_id,
                 outbox_id,
+                pgp_passphrase: None,
             });
             self.push_toast(
                 format!("outbox-retry-{account_id}-{outbox_id}"),
@@ -3836,6 +3875,17 @@ pub(super) fn swap_signature_in_body(
         return format!("\n\n{new_sig_block}\n\n{}", body.trim_start_matches('\n'));
     }
     format!("{}\n\n{new_sig_block}", body.trim_end_matches('\n'))
+}
+
+/// D-04：判定指定发件人 + 逐封覆盖后是否将按 OpenPGP 加密外发（供写信端翻译拦截与单测共用）。
+pub(crate) fn compose_outbound_encrypted(
+    prefs: &kitemail_mail_core::config::AppPreferences,
+    sender_email: &str,
+    override_opts: kitemail_mail_core::pgp::OutboundPgpOverride,
+) -> bool {
+    let (_, encrypt, _) =
+        kitemail_mail_core::pgp::resolve_outbound_intent(prefs, sender_email, override_opts);
+    encrypt
 }
 
 /// 若账号配置了非空签名，则使用标准 `-- \n` 分隔符将其插入正文末尾。

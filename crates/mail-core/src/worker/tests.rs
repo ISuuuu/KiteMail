@@ -2872,6 +2872,8 @@ impl PgpLoadTestHarness {
             tokens,
             imap_sessions,
             in_flight_bodies: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            outbox_pgp_overrides: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            outbox_pgp_passphrases: Arc::new(std::sync::Mutex::new(HashMap::new())),
             account_slots: SlotLocks::default(),
             outbox_slots: SlotLocks::default(),
             tasks,
@@ -2917,12 +2919,14 @@ async fn pgp_cached_permanent_failure_does_not_retry_on_normal_load() {
             signature: PgpSignatureState::Unknown,
             summary: "OpenPGP 内容未能处理：未找到可用的 GnuPG 引擎".to_string(),
             ok: false,
+            error_kind: None,
         },
         PgpInboundStatus {
             encrypted: true,
             signature: PgpSignatureState::Unknown,
             summary: "OpenPGP 内容未能处理：gpg: decryption failed: No secret key".to_string(),
             ok: false,
+            error_kind: None,
         },
         PgpInboundStatus {
             encrypted: true,
@@ -2930,12 +2934,14 @@ async fn pgp_cached_permanent_failure_does_not_retry_on_normal_load() {
             summary: "OpenPGP 内容未能处理：gpg: decryption failed: Operation cancelled"
                 .to_string(),
             ok: false,
+            error_kind: None,
         },
         PgpInboundStatus {
             encrypted: false,
             signature: PgpSignatureState::Invalid,
             summary: "签名无效（内容可能被篡改）".to_string(),
             ok: false,
+            error_kind: None,
         },
     ];
 
@@ -2945,7 +2951,7 @@ async fn pgp_cached_permanent_failure_does_not_retry_on_normal_load() {
             "cached cipher placeholder",
             Some(status),
         );
-        handle_load_message_body(&harness.ctx, 1, harness.msg_id, false).await;
+        handle_load_message_body(&harness.ctx, 1, harness.msg_id, false, None).await;
         let events = harness.drain_events();
         assert_eq!(
             events.len(),
@@ -2973,11 +2979,12 @@ async fn pgp_force_reload_attempts_fetch_and_falls_back_to_cached_detail_on_fail
         signature: PgpSignatureState::Unknown,
         summary: "OpenPGP 内容未能处理：未找到可用的 GnuPG 引擎".to_string(),
         ok: false,
+        error_kind: None,
     };
     let mut harness =
         PgpLoadTestHarness::new("pgp-force-fallback", "cached body", Some(&failed_status));
 
-    handle_load_message_body(&harness.ctx, 1, harness.msg_id, true).await;
+    handle_load_message_body(&harness.ctx, 1, harness.msg_id, true, None).await;
     let events = harness.drain_events();
     assert_eq!(
         events.len(),
@@ -3016,6 +3023,7 @@ async fn persist_fetched_message_body_replaces_old_pgp_status_with_none() {
         signature: PgpSignatureState::Unknown,
         summary: "OpenPGP 内容未能处理：gpg: decryption failed: No secret key".to_string(),
         ok: false,
+        error_kind: None,
     };
     let harness =
         PgpLoadTestHarness::new("pgp-replace-none", "old cached body", Some(&failed_status));

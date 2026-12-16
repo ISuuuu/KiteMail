@@ -679,6 +679,8 @@ enum LocalWriteCmd {
         local_draft_id: Option<u32>,
         undo_token: u64,
         timing: crate::SendTiming,
+        pgp_override: crate::pgp::OutboundPgpOverride,
+        pgp_passphrase: Option<crate::pgp::TransientPassphrase>,
     },
     DeleteOutboxItem {
         account_id: u32,
@@ -1354,6 +1356,11 @@ impl Drop for MailWorkerHandle {
     }
 }
 
+pub(super) type OutboxPgpOverrides =
+    Arc<std::sync::Mutex<HashMap<u32, crate::pgp::OutboundPgpOverride>>>;
+pub(super) type OutboxPgpPassphrases =
+    Arc<std::sync::Mutex<HashMap<u32, crate::pgp::TransientPassphrase>>>;
+
 #[derive(Clone)]
 struct WorkerContext {
     data_dir: PathBuf,
@@ -1361,6 +1368,8 @@ struct WorkerContext {
     tokens: SharedTokenCache,
     imap_sessions: ShortLivedImapPool,
     in_flight_bodies: Arc<std::sync::Mutex<HashSet<u32>>>,
+    outbox_pgp_overrides: OutboxPgpOverrides,
+    outbox_pgp_passphrases: OutboxPgpPassphrases,
     account_slots: SlotLocks,
     outbox_slots: SlotLocks,
     tasks: TaskRegistry,
@@ -1410,6 +1419,9 @@ async fn worker_loop(
     let tokens = SharedTokenCache::for_data_dir(data_dir.clone());
     let in_flight_bodies: Arc<std::sync::Mutex<HashSet<u32>>> =
         Arc::new(std::sync::Mutex::new(HashSet::new()));
+    let outbox_pgp_overrides: OutboxPgpOverrides = Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let outbox_pgp_passphrases: OutboxPgpPassphrases =
+        Arc::new(std::sync::Mutex::new(HashMap::new()));
     let mut watchers: IdleWatchers = HashMap::new();
     let tasks = TaskRegistry::default();
     let account_slots = SlotLocks::default();
@@ -1451,6 +1463,8 @@ async fn worker_loop(
         tokens: tokens.clone(),
         imap_sessions: imap_sessions.clone(),
         in_flight_bodies,
+        outbox_pgp_overrides: outbox_pgp_overrides.clone(),
+        outbox_pgp_passphrases: outbox_pgp_passphrases.clone(),
         account_slots: account_slots.clone(),
         outbox_slots: outbox_slots.clone(),
         tasks: tasks.clone(),
@@ -1496,6 +1510,8 @@ async fn worker_loop(
             &outbox_slots,
             &tasks,
             Some(&background),
+            Some(&outbox_pgp_overrides),
+            Some(&outbox_pgp_passphrases),
             &evt_tx,
         )
         .await;
@@ -1880,17 +1896,18 @@ fn dispatch_request(ctx: &WorkerContext, req: MailRequest) {
         } => {
             let ctx = ctx.clone();
             ctx.tasks.clone().spawn(async move {
-                handle_load_message_body(&ctx, account_id, message_id, false).await;
+                handle_load_message_body(&ctx, account_id, message_id, false, None).await;
             });
         }
 
         MailRequest::ReloadMessageBody {
             account_id,
             message_id,
+            pgp_passphrase,
         } => {
             let ctx = ctx.clone();
             ctx.tasks.clone().spawn(async move {
-                handle_load_message_body(&ctx, account_id, message_id, true).await;
+                handle_load_message_body(&ctx, account_id, message_id, true, pgp_passphrase).await;
             });
         }
 
@@ -2210,6 +2227,8 @@ fn dispatch_request(ctx: &WorkerContext, req: MailRequest) {
             local_draft_id,
             undo_token,
             timing,
+            pgp_override,
+            pgp_passphrase,
         } => {
             dispatch_local_write(
                 ctx,
@@ -2219,6 +2238,8 @@ fn dispatch_request(ctx: &WorkerContext, req: MailRequest) {
                     local_draft_id,
                     undo_token,
                     timing,
+                    pgp_override,
+                    pgp_passphrase,
                 },
             );
         }
@@ -2226,7 +2247,13 @@ fn dispatch_request(ctx: &WorkerContext, req: MailRequest) {
         MailRequest::RetryOutboxItem {
             account_id,
             outbox_id,
+            pgp_passphrase,
         } => {
+            if let Some(pw) = pgp_passphrase {
+                if let Ok(mut guard) = ctx.outbox_pgp_passphrases.lock() {
+                    guard.insert(outbox_id, pw);
+                }
+            }
             let ctx = ctx.clone();
             let slot = ctx.outbox_slots.for_key(account_id);
             ctx.tasks.spawn(async move {
@@ -2238,6 +2265,8 @@ fn dispatch_request(ctx: &WorkerContext, req: MailRequest) {
                     account_id,
                     outbox_id,
                     Some(&ctx.background),
+                    Some(&ctx.outbox_pgp_overrides),
+                    Some(&ctx.outbox_pgp_passphrases),
                     &ctx.evt_tx,
                 )
                 .await;
@@ -2761,6 +2790,8 @@ async fn handle_local_write_cmd(ctx: &WorkerContext, cmd: LocalWriteCmd) {
             local_draft_id,
             undo_token,
             timing,
+            pgp_override,
+            pgp_passphrase,
         } => {
             let now_dt = chrono::Utc::now();
             let now = now_dt.timestamp();
@@ -2821,6 +2852,16 @@ async fn handle_local_write_cmd(ctx: &WorkerContext, cmd: LocalWriteCmd) {
 
             match enqueue_res {
                 Ok(Ok((outbox_id, drafts, outbox))) => {
+                    if pgp_override.sign.is_some() || pgp_override.encrypt.is_some() {
+                        if let Ok(mut guard) = ctx.outbox_pgp_overrides.lock() {
+                            guard.insert(outbox_id, pgp_override);
+                        }
+                    }
+                    if let Some(pw) = pgp_passphrase {
+                        if let Ok(mut guard) = ctx.outbox_pgp_passphrases.lock() {
+                            guard.insert(outbox_id, pw);
+                        }
+                    }
                     if let Some(drafts) = drafts {
                         let _ = evt_tx.send(WorkerEvent::DraftsUpdated { drafts });
                     }
@@ -2846,6 +2887,8 @@ async fn handle_local_write_cmd(ctx: &WorkerContext, cmd: LocalWriteCmd) {
                                 account_id,
                                 outbox_id,
                                 Some(&ctx_cl.background),
+                                Some(&ctx_cl.outbox_pgp_overrides),
+                                Some(&ctx_cl.outbox_pgp_passphrases),
                                 &ctx_cl.evt_tx,
                             )
                             .await;
@@ -2898,6 +2941,14 @@ async fn handle_local_write_cmd(ctx: &WorkerContext, cmd: LocalWriteCmd) {
                 .await
             {
                 Ok(DeleteOutcome::Updated(items)) => {
+                    if !items.iter().any(|item| item.id == outbox_id) {
+                        if let Ok(mut guard) = ctx.outbox_pgp_overrides.lock() {
+                            guard.remove(&outbox_id);
+                        }
+                        if let Ok(mut guard) = ctx.outbox_pgp_passphrases.lock() {
+                            guard.remove(&outbox_id);
+                        }
+                    }
                     let _ = evt_tx.send(WorkerEvent::OutboxUpdated { account_id, items });
                 }
                 Ok(DeleteOutcome::BusySending) => {
@@ -2920,10 +2971,20 @@ async fn handle_local_write_cmd(ctx: &WorkerContext, cmd: LocalWriteCmd) {
             token,
         } => {
             let evt_cl = evt_tx.clone();
+            let overrides_cl = ctx.outbox_pgp_overrides.clone();
+            let passphrases_cl = ctx.outbox_pgp_passphrases.clone();
             let _ = ctx
                 .main_cache
                 .run(move |cache| {
-                    handle_undo_outbox_item(cache, account_id, outbox_id, token, &evt_cl);
+                    handle_undo_outbox_item(
+                        cache,
+                        account_id,
+                        outbox_id,
+                        token,
+                        Some(&overrides_cl),
+                        Some(&passphrases_cl),
+                        &evt_cl,
+                    );
                     Ok(())
                 })
                 .await;
@@ -2936,6 +2997,8 @@ async fn handle_local_write_cmd(ctx: &WorkerContext, cmd: LocalWriteCmd) {
                 &ctx.outbox_slots,
                 &ctx.tasks,
                 Some(&ctx.background),
+                Some(&ctx.outbox_pgp_overrides),
+                Some(&ctx.outbox_pgp_passphrases),
                 &ctx.evt_tx,
             )
             .await;

@@ -771,6 +771,7 @@ impl HylkiApp {
         self.lock_error = None;
         self.lock_verifying = false;
         self.lock_input_needs_focus = true;
+        self.pgp_passphrase_prompt = None;
         self.active_modal = ActiveModal::None;
         self.palette = None;
         self.palette_sub = None;
@@ -807,9 +808,11 @@ impl HylkiApp {
 
         let handle = self.window_handle;
         let input = self.lock_passcode_input.clone();
+        let pgp_input = self.pgp_passphrase_input.clone();
         cx.defer(move |cx| {
             let _ = handle.update(cx, |_, window, cx| {
                 input.update(cx, |s, cx| s.set_value("", window, cx));
+                pgp_input.update(cx, |s, cx| s.set_value("", window, cx));
             });
         });
         cx.notify();
@@ -1335,6 +1338,106 @@ impl HylkiApp {
         cx.notify();
     }
 
+    fn clear_pgp_passphrase_input(&self, focus: bool, cx: &mut Context<Self>) {
+        let handle = self.window_handle;
+        let input = self.pgp_passphrase_input.clone();
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, cx| {
+                input.update(cx, |s, cx| s.set_value("", window, cx));
+                if focus {
+                    input.focus_handle(cx).focus(window, cx);
+                }
+            });
+        });
+    }
+
+    /// 打开 OpenPGP 私钥口令解锁弹窗（读信解密 / 发件重试共用）。
+    pub(crate) fn activate_main_window(&self, cx: &mut Context<Self>) {
+        let handle = self.window_handle;
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, win, _| {
+                win.activate_window();
+            });
+        });
+    }
+
+    pub(crate) fn open_pgp_passphrase_prompt(
+        &mut self,
+        purpose: PgpPassphrasePurpose,
+        title: impl Into<SharedString>,
+        detail: impl Into<SharedString>,
+        error: Option<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        self.pgp_passphrase_prompt = Some(PgpPassphrasePrompt {
+            purpose,
+            title: title.into(),
+            detail: detail.into(),
+            error,
+        });
+        self.clear_pgp_passphrase_input(true, cx);
+        cx.notify();
+    }
+
+    /// 提交瞬时 OpenPGP 私钥口令并立即清空输入框。
+    pub(crate) fn submit_pgp_passphrase(&mut self, cx: &mut Context<Self>) {
+        let Some(prompt) = self.pgp_passphrase_prompt.clone() else {
+            return;
+        };
+        let raw = self.pgp_passphrase_input.read(cx).value().to_string();
+        if raw.is_empty() {
+            if let Some(p) = self.pgp_passphrase_prompt.as_mut() {
+                p.error = Some(SharedString::from("请输入 OpenPGP 私钥口令"));
+            }
+            self.clear_pgp_passphrase_input(true, cx);
+            cx.notify();
+            return;
+        }
+        let passphrase = kitemail_mail_core::pgp::TransientPassphrase::new(raw);
+        self.clear_pgp_passphrase_input(false, cx);
+        self.pgp_prompted_failures.remove(&prompt.purpose);
+        self.pgp_passphrase_prompt = None;
+
+        if let Some(ref w) = self.worker {
+            match prompt.purpose {
+                PgpPassphrasePurpose::DecryptMessage {
+                    account_id,
+                    message_id,
+                } => {
+                    super::reader_actions::clear_pending_body_if_matches(
+                        &mut self.reader_session.pending_body_message_id,
+                        message_id,
+                    );
+                    w.send(MailRequest::ReloadMessageBody {
+                        account_id,
+                        message_id,
+                        pgp_passphrase: Some(passphrase),
+                    });
+                }
+                PgpPassphrasePurpose::RetryOutbox {
+                    account_id,
+                    outbox_id,
+                } => {
+                    w.send(MailRequest::RetryOutboxItem {
+                        account_id,
+                        outbox_id,
+                        pgp_passphrase: Some(passphrase),
+                    });
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// 取消 OpenPGP 口令解锁弹窗并立即清空输入框。
+    pub(crate) fn cancel_pgp_passphrase_prompt(&mut self, cx: &mut Context<Self>) {
+        if let Some(prompt) = self.pgp_passphrase_prompt.take() {
+            self.pgp_prompted_failures.insert(prompt.purpose);
+        }
+        self.clear_pgp_passphrase_input(false, cx);
+        cx.notify();
+    }
+
     /// 检查 GitHub 最新发布；`manual` 为 true 时在关于浮层展示进度与结论。
     pub(crate) fn is_text_input_focused(&self, window: &Window, cx: &Context<Self>) -> bool {
         self.search_input.focus_handle(cx).is_focused(window)
@@ -1352,6 +1455,10 @@ impl HylkiApp {
                 .is_focused(window)
             || self.folder_action_input.focus_handle(cx).is_focused(window)
             || self.lock_passcode_input.focus_handle(cx).is_focused(window)
+            || self
+                .pgp_passphrase_input
+                .focus_handle(cx)
+                .is_focused(window)
     }
 
     /// 键盘方向键切换中栏下一封 (`delta = 1`) / 上一封 (`delta = -1`) 邮件。
@@ -1761,6 +1868,7 @@ impl Render for HylkiApp {
                     && self.compose_cloud_prompt.is_none()
                     && !self.mail_dir_switching
                     && !self.app_locked
+                    && self.pgp_passphrase_prompt.is_none()
                     && if self.compose_detached {
                         self.compose_window == Some(host_window)
                     } else {
@@ -2591,6 +2699,10 @@ impl Render for HylkiApp {
                 this.handle_tag_shortcut(9, window, cx);
             }))
             .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
+                if this.pgp_passphrase_prompt.is_some() {
+                    this.cancel_pgp_passphrase_prompt(cx);
+                    return;
+                }
                 if this.print_preview.is_some() {
                     this.close_print_preview(cx);
                     return;
@@ -2764,6 +2876,109 @@ impl Render for HylkiApp {
                 );
             }
             ActiveModal::None => {}
+        }
+        if let Some(prompt) = self.pgp_passphrase_prompt.as_ref() {
+            let title = prompt.title.clone();
+            let detail = prompt.detail.clone();
+            let err_opt = prompt.error.clone();
+            root = root.child(
+                div()
+                    .id("pgp-passphrase-modal-backdrop")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .bg(black().opacity(0.42))
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.cancel_pgp_passphrase_prompt(cx);
+                        }),
+                    )
+                    .child(
+                        h_flex()
+                            .size_full()
+                            .items_center()
+                            .justify_center()
+                            .p_4()
+                            .child(
+                                v_flex()
+                                    .w(px(440.0))
+                                    .max_w_full()
+                                    .p_5()
+                                    .gap_3()
+                                    .bg(p.surface_raised)
+                                    .rounded(px(14.0))
+                                    .border_1()
+                                    .border_color(border)
+                                    .shadow_xl()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|_, _, _, cx| {
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(p.text)
+                                            .child(title),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.text_muted)
+                                            .child(detail),
+                                    )
+                                    .child(
+                                        gpui_kit::component::input::Input::new(
+                                            &self.pgp_passphrase_input,
+                                        )
+                                        .mask_toggle(),
+                                    )
+                                    .when_some(err_opt, |el, err| {
+                                        el.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.danger)
+                                                .child(err),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.text_muted)
+                                            .child("口令仅经 --pinentry-mode loopback 瞬时传入本机 gpg，绝不落盘；也可交由系统 gpg-agent 缓存"),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .pt_1()
+                                            .gap_2()
+                                            .justify_end()
+                                            .child(
+                                                Button::new("pgp-passphrase-cancel")
+                                                    .outline()
+                                                    .compact()
+                                                    .label("取消")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.cancel_pgp_passphrase_prompt(cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("pgp-passphrase-submit")
+                                                    .primary()
+                                                    .compact()
+                                                    .label("解锁并继续")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.submit_pgp_passphrase(cx);
+                                                    })),
+                                            ),
+                                    ),
+                            ),
+                    ),
+            );
         }
         if let Some(ref pp) = self.print_preview {
             root = root.child(print_preview::render_modal(

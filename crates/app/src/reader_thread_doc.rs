@@ -746,9 +746,20 @@ pub(crate) fn build_thread_document(ctx: &ThreadDocContext<'_>) -> (Vec<u8>, boo
                 "km-banner km-banner-accent"
             };
             if !pgp_status.ok {
+                let retry_label = if matches!(
+                    pgp_status.error_kind,
+                    Some(
+                        kitemail_mail_core::pgp::PgpErrorKind::PassphraseRequired
+                            | kitemail_mail_core::pgp::PgpErrorKind::BadPassphrase
+                    )
+                ) {
+                    "输入口令解锁"
+                } else {
+                    "重新解密 / 验签"
+                };
                 let _ = write!(
                     cards_html,
-                    "<div class=\"{banner_class}\"><span>🔐 {}</span><div class=\"km-btn-group\"><button type=\"button\" class=\"km-btn ghost\" data-action=\"pgp-retry\" data-msg-id=\"{}\">重新解密 / 验签</button></div></div>",
+                    "<div class=\"{banner_class}\"><span>🔐 {}</span><div class=\"km-btn-group\"><button type=\"button\" class=\"km-btn ghost\" data-action=\"pgp-retry\" data-msg-id=\"{}\">{retry_label}</button></div></div>",
                     escape_html(&pgp_status.summary),
                     tm.id
                 );
@@ -1615,6 +1626,7 @@ mod tests {
             signature: PgpSignatureState::Valid,
             summary: "已解密 · 签名有效".to_string(),
             ok: true,
+            error_kind: None,
         });
         let inputs = vec![
             ThreadCardRenderInput {
@@ -1684,6 +1696,7 @@ mod tests {
             signature: PgpSignatureState::Invalid,
             summary: "已解密 · 签名无效（内容可能被篡改）".to_string(),
             ok: true,
+            error_kind: None,
         });
         let html_invalid = render_with_detail(&detail);
         assert!(html_invalid.contains("<div class=\"km-banner km-banner-danger\"><span>🔐 已解密 · 签名无效（内容可能被篡改）</span></div>"));
@@ -1694,6 +1707,7 @@ mod tests {
             signature: PgpSignatureState::Unknown,
             summary: "OpenPGP 内容未能处理：解密失败".to_string(),
             ok: false,
+            error_kind: None,
         });
         let html_fail = render_with_detail(&detail);
         assert!(html_fail.contains("<div class=\"km-banner km-banner-danger\"><span>🔐 OpenPGP 内容未能处理：解密失败</span><div class=\"km-btn-group\"><button type=\"button\" class=\"km-btn ghost\" data-action=\"pgp-retry\" data-msg-id=\"2\">重新解密 / 验签</button></div></div>"));
@@ -1708,6 +1722,7 @@ mod tests {
             signature: PgpSignatureState::Valid,
             summary: "已解密 · 签名有效".to_string(),
             ok: true,
+            error_kind: None,
         });
         let mut detail_tm = sample_detail(msgs_with_tm_pgp.clone());
         detail_tm.pgp_status = None;

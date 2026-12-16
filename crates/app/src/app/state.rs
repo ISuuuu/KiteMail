@@ -1268,6 +1268,22 @@ pub(crate) enum PendingRowAction {
     ViewSource,
 }
 
+/// OpenPGP 口令解锁弹窗用途（读信解密 / 发件箱重试签名）。
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum PgpPassphrasePurpose {
+    DecryptMessage { account_id: u32, message_id: u32 },
+    RetryOutbox { account_id: u32, outbox_id: u32 },
+}
+
+/// 居中模态 OpenPGP 口令解锁弹窗状态（纯内存瞬态）。
+#[derive(Clone, Debug)]
+pub(crate) struct PgpPassphrasePrompt {
+    pub(crate) purpose: PgpPassphrasePurpose,
+    pub(crate) title: SharedString,
+    pub(crate) detail: SharedString,
+    pub(crate) error: Option<SharedString>,
+}
+
 #[derive(PartialEq)]
 pub(crate) struct ComposeWindowSnapshot {
     pub(super) ui_text_scale_percent: u32,
@@ -1307,6 +1323,8 @@ pub(crate) struct ComposeWindowSnapshot {
     pub(super) pending_forward_msg_id: Option<u32>,
     pub(super) compose_session_generation: u64,
     pub(super) compose_autosave_generation: u64,
+    pub(super) pgp_sign_override: Option<bool>,
+    pub(super) pgp_encrypt_override: Option<bool>,
     pub(super) reader_popup_open: bool,
     pub(super) compose_toasts: Vec<(String, ToastKind, SharedString, Option<SharedString>)>,
 }
@@ -1440,6 +1458,9 @@ pub(crate) struct ComposeSession {
     pub(super) compose_translation_generation: u64,
     /// 本次会话上次写信翻译选用的目标语言（供翻译菜单置顶推荐）。
     pub(crate) last_compose_translate_target: Option<String>,
+    /// D-04：逐封 OpenPGP 覆盖开关（`None` 沿用账号默认与全局策略；新会话/切换账号时重置）。
+    pub(crate) pgp_sign_override: Option<bool>,
+    pub(crate) pgp_encrypt_override: Option<bool>,
 }
 
 /// 阅读器详情缓存、页内查找、附件抽屉与回执追踪状态。
@@ -1831,6 +1852,9 @@ pub(crate) struct HylkiApp {
     pub(crate) lock_verifying: bool,
     pub(crate) lock_cooldown_until: Option<Instant>,
     pub(crate) lock_input_needs_focus: bool,
+    pub(crate) pgp_passphrase_prompt: Option<PgpPassphrasePrompt>,
+    pub(crate) pgp_passphrase_input: Entity<InputState>,
+    pub(crate) pgp_prompted_failures: HashSet<PgpPassphrasePurpose>,
     pub(crate) toast_hub: ToastHub,
     pub(crate) app_lock: AppLockSession,
     pub(crate) webview: WebViewCoordinator,

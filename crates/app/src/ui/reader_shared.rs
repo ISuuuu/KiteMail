@@ -699,11 +699,22 @@ pub(crate) fn render_pgp_status_banner<V: 'static>(
                 .child(SharedString::from(format!("🔐 {}", status.summary))),
         )
         .when(!status.ok, |row| {
+            let retry_label = if matches!(
+                status.error_kind,
+                Some(
+                    kitemail_mail_core::pgp::PgpErrorKind::PassphraseRequired
+                        | kitemail_mail_core::pgp::PgpErrorKind::BadPassphrase
+                )
+            ) {
+                "输入口令解锁"
+            } else {
+                "重新解密 / 验签"
+            };
             row.child(
                 Button::new(retry_id)
                     .ghost()
                     .compact()
-                    .label("重新解密 / 验签")
+                    .label(retry_label)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         on_retry(this, window, cx);
                     })),

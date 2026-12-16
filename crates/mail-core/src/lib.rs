@@ -841,6 +841,7 @@ pub enum MailRequest {
     ReloadMessageBody {
         account_id: u32,
         message_id: u32,
+        pgp_passphrase: Option<crate::pgp::TransientPassphrase>,
     },
     /// Fetch the complete raw RFC 822 message bytes for .eml export
     /// (IMAP `UID FETCH (BODY.PEEK[])` / Graph `/$value`).
@@ -934,10 +935,13 @@ pub enum MailRequest {
         undo_token: u64,
         /// 发送时机（立即 / 缓冲秒数 / 定时发送绝对 UTC 时间戳）。
         timing: SendTiming,
+        pgp_override: crate::pgp::OutboundPgpOverride,
+        pgp_passphrase: Option<crate::pgp::TransientPassphrase>,
     },
     RetryOutboxItem {
         account_id: u32,
         outbox_id: u32,
+        pgp_passphrase: Option<crate::pgp::TransientPassphrase>,
     },
     /// 移除发件箱记录：删除 `Queued` / `Failed` / `Uncertain` 状态记录；正在投递（`Sending`）的记录不可删除。
     DeleteOutboxItem {
