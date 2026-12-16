@@ -942,6 +942,25 @@ pub struct AppPreferences {
     /// WP-06 MCP 服务：允许 AI 助手标记已读/星标/标签。
     #[serde(default)]
     pub mcp_allow_modify_flags: bool,
+    // ---- 手动代理配置（非敏感字段；代理密码托管在 Windows 凭据管理器）----
+    /// 代理模式：`"system"` 跟随系统 / `"manual"` 手动代理 / `"direct"` 直连。
+    #[serde(default = "default_proxy_mode")]
+    pub proxy_mode: String,
+    /// 手动代理协议：`"http"` / `"socks5"`。
+    #[serde(default = "default_manual_proxy_scheme")]
+    pub manual_proxy_scheme: String,
+    /// 手动代理服务器主机名或 IPv4 地址。
+    #[serde(default)]
+    pub manual_proxy_host: String,
+    /// 手动代理服务器端口（`0` 表示未设置，有效范围 `1..=65535`）。
+    #[serde(default)]
+    pub manual_proxy_port: u16,
+    /// 手动代理用户名（可选）。
+    #[serde(default)]
+    pub manual_proxy_username: String,
+    /// 手动代理绕过列表（支持逗号/分号/换行分隔）。
+    #[serde(default)]
+    pub manual_proxy_bypass: String,
 }
 
 fn default_true() -> bool {
@@ -1089,6 +1108,14 @@ fn default_mcp_socket_path() -> String {
     r"\\.\pipe\kitemail-mcp".to_string()
 }
 
+fn default_proxy_mode() -> String {
+    "system".to_string()
+}
+
+fn default_manual_proxy_scheme() -> String {
+    "http".to_string()
+}
+
 /// Clamp reader zoom percentage to the supported `50..=250` range.
 pub fn clamp_reader_zoom(percent: u32) -> u32 {
     percent.clamp(50, 250)
@@ -1155,6 +1182,34 @@ impl AppPreferences {
             if dim.is_some_and(|v| !v.is_finite() || v <= 0.0) {
                 *dim = None;
             }
+        }
+        self.proxy_mode = match self.proxy_mode.trim().to_ascii_lowercase().as_str() {
+            "system" => "system".to_string(),
+            "manual" => "manual".to_string(),
+            "direct" => "direct".to_string(),
+            _ => default_proxy_mode(),
+        };
+        self.manual_proxy_scheme = match self
+            .manual_proxy_scheme
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "http" => "http".to_string(),
+            "socks5" => "socks5".to_string(),
+            _ => default_manual_proxy_scheme(),
+        };
+        let trimmed_proxy_host = self.manual_proxy_host.trim();
+        if trimmed_proxy_host.len() != self.manual_proxy_host.len() {
+            self.manual_proxy_host = trimmed_proxy_host.to_string();
+        }
+        let trimmed_proxy_user = self.manual_proxy_username.trim();
+        if trimmed_proxy_user.len() != self.manual_proxy_username.len() {
+            self.manual_proxy_username = trimmed_proxy_user.to_string();
+        }
+        let trimmed_proxy_bypass = self.manual_proxy_bypass.trim();
+        if trimmed_proxy_bypass.len() != self.manual_proxy_bypass.len() {
+            self.manual_proxy_bypass = trimmed_proxy_bypass.to_string();
         }
     }
 
@@ -1461,6 +1516,12 @@ impl Default for AppPreferences {
             mcp_allow_search: true,
             mcp_allow_draft: false,
             mcp_allow_modify_flags: false,
+            proxy_mode: default_proxy_mode(),
+            manual_proxy_scheme: default_manual_proxy_scheme(),
+            manual_proxy_host: String::new(),
+            manual_proxy_port: 0,
+            manual_proxy_username: String::new(),
+            manual_proxy_bypass: String::new(),
         }
     }
 }
@@ -5009,5 +5070,74 @@ app_icon = "default"
         };
         valid_prefs.sanitize();
         assert_eq!(valid_prefs.sidebar_unified_height, Some(216.0));
+    }
+
+    #[test]
+    fn manual_proxy_preferences_defaults_legacy_toml_and_sanitize() {
+        let defaults = AppPreferences::default();
+        assert_eq!(defaults.proxy_mode, "system");
+        assert_eq!(defaults.manual_proxy_scheme, "http");
+        assert_eq!(defaults.manual_proxy_host, "");
+        assert_eq!(defaults.manual_proxy_port, 0);
+        assert_eq!(defaults.manual_proxy_username, "");
+        assert_eq!(defaults.manual_proxy_bypass, "");
+
+        // 旧 TOML 缺少手动代理字段时应平滑回落到默认值。
+        let legacy: AppPreferences = toml::from_str("theme_id = \"system\"\npage_size = 50\n")
+            .expect("legacy toml should parse");
+        assert_eq!(legacy.proxy_mode, "system");
+        assert_eq!(legacy.manual_proxy_scheme, "http");
+        assert_eq!(legacy.manual_proxy_host, "");
+        assert_eq!(legacy.manual_proxy_port, 0);
+        assert_eq!(legacy.manual_proxy_username, "");
+        assert_eq!(legacy.manual_proxy_bypass, "");
+
+        // sanitize() 对大小写、空白与非法模式/协议的归一化。
+        let mut prefs = AppPreferences {
+            proxy_mode: "  MANUAL  ".to_string(),
+            manual_proxy_scheme: "  SoCkS5 ".to_string(),
+            manual_proxy_host: "  127.0.0.1 \t".to_string(),
+            manual_proxy_port: 7890,
+            manual_proxy_username: " alice ".to_string(),
+            manual_proxy_bypass: " localhost;10.0.0.0/8 ".to_string(),
+            ..AppPreferences::default()
+        };
+        prefs.sanitize();
+        assert_eq!(prefs.proxy_mode, "manual");
+        assert_eq!(prefs.manual_proxy_scheme, "socks5");
+        assert_eq!(prefs.manual_proxy_host, "127.0.0.1");
+        assert_eq!(prefs.manual_proxy_port, 7890);
+        assert_eq!(prefs.manual_proxy_username, "alice");
+        assert_eq!(prefs.manual_proxy_bypass, "localhost;10.0.0.0/8");
+
+        let mut direct_prefs = AppPreferences {
+            proxy_mode: " Direct ".to_string(),
+            manual_proxy_scheme: "HTTP".to_string(),
+            ..AppPreferences::default()
+        };
+        direct_prefs.sanitize();
+        assert_eq!(direct_prefs.proxy_mode, "direct");
+        assert_eq!(direct_prefs.manual_proxy_scheme, "http");
+
+        let mut invalid_prefs = AppPreferences {
+            proxy_mode: "pac-invalid".to_string(),
+            manual_proxy_scheme: "socks4".to_string(),
+            manual_proxy_host: "  proxy.local ".to_string(),
+            manual_proxy_username: " bob ".to_string(),
+            manual_proxy_bypass: "\n*.corp.local\r\n".to_string(),
+            mcp_enabled: true,
+            ..AppPreferences::default()
+        };
+        let imported = sanitize_imported_preferences(&invalid_prefs);
+        assert_eq!(imported.proxy_mode, "system");
+        assert_eq!(imported.manual_proxy_scheme, "http");
+        assert_eq!(imported.manual_proxy_host, "proxy.local");
+        assert_eq!(imported.manual_proxy_username, "bob");
+        assert_eq!(imported.manual_proxy_bypass, "*.corp.local");
+        assert!(!imported.mcp_enabled);
+
+        invalid_prefs.sanitize();
+        assert_eq!(invalid_prefs.proxy_mode, "system");
+        assert_eq!(invalid_prefs.manual_proxy_scheme, "http");
     }
 }
