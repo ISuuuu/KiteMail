@@ -241,6 +241,15 @@ Section "MainSection" SecMain
     WriteRegStr HKLM "${UNINST_KEY}" "DisplayIcon" '"$INSTDIR\${APP_EXE}",0'
     WriteRegDWORD HKLM "${UNINST_KEY}" "NoModify" 1
     WriteRegDWORD HKLM "${UNINST_KEY}" "NoRepair" 1
+    WriteRegStr HKLM "Software\Clients\Mail\KiteMail" "" "${PRODUCT_NAME}"
+    WriteRegStr HKLM "Software\Clients\Mail\KiteMail\Capabilities" "ApplicationName" "${PRODUCT_NAME}"
+    WriteRegStr HKLM "Software\Clients\Mail\KiteMail\Capabilities" "ApplicationDescription" "KiteMail 桌面邮件客户端"
+    WriteRegStr HKLM "Software\Clients\Mail\KiteMail\Capabilities\URLAssociations" "mailto" "KiteMail.Url.mailto"
+    WriteRegStr HKLM "Software\RegisteredApplications" "KiteMail" "Software\Clients\Mail\KiteMail\Capabilities"
+    WriteRegStr HKLM "Software\Classes\KiteMail.Url.mailto" "" "URL:MailTo Protocol"
+    WriteRegStr HKLM "Software\Classes\KiteMail.Url.mailto" "URL Protocol" ""
+    WriteRegStr HKLM "Software\Classes\KiteMail.Url.mailto\DefaultIcon" "" '"$INSTDIR\${APP_EXE}",0'
+    WriteRegStr HKLM "Software\Classes\KiteMail.Url.mailto\shell\open\command" "" '"$INSTDIR\${APP_EXE}" "%1"'
   ${Else}
     SetShellVarContext current
     WriteRegStr HKCU "${REG_KEY}" "" "$INSTDIR"
@@ -252,7 +261,17 @@ Section "MainSection" SecMain
     WriteRegStr HKCU "${UNINST_KEY}" "DisplayIcon" '"$INSTDIR\${APP_EXE}",0'
     WriteRegDWORD HKCU "${UNINST_KEY}" "NoModify" 1
     WriteRegDWORD HKCU "${UNINST_KEY}" "NoRepair" 1
+    WriteRegStr HKCU "Software\Clients\Mail\KiteMail" "" "${PRODUCT_NAME}"
+    WriteRegStr HKCU "Software\Clients\Mail\KiteMail\Capabilities" "ApplicationName" "${PRODUCT_NAME}"
+    WriteRegStr HKCU "Software\Clients\Mail\KiteMail\Capabilities" "ApplicationDescription" "KiteMail 桌面邮件客户端"
+    WriteRegStr HKCU "Software\Clients\Mail\KiteMail\Capabilities\URLAssociations" "mailto" "KiteMail.Url.mailto"
+    WriteRegStr HKCU "Software\RegisteredApplications" "KiteMail" "Software\Clients\Mail\KiteMail\Capabilities"
+    WriteRegStr HKCU "Software\Classes\KiteMail.Url.mailto" "" "URL:MailTo Protocol"
+    WriteRegStr HKCU "Software\Classes\KiteMail.Url.mailto" "URL Protocol" ""
+    WriteRegStr HKCU "Software\Classes\KiteMail.Url.mailto\DefaultIcon" "" '"$INSTDIR\${APP_EXE}",0'
+    WriteRegStr HKCU "Software\Classes\KiteMail.Url.mailto\shell\open\command" "" '"$INSTDIR\${APP_EXE}" "%1"'
   ${EndIf}
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
 
   CreateShortCut "$SMPROGRAMS\${PRODUCT_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
   CreateShortCut "$DESKTOP\${PRODUCT_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
@@ -332,6 +351,9 @@ Section "Uninstall"
 
   DeleteRegKey HKCU "${UNINST_KEY}"
   DeleteRegKey HKCU "${REG_KEY}"
+  DeleteRegKey HKCU "Software\Clients\Mail\KiteMail"
+  DeleteRegValue HKCU "Software\RegisteredApplications" "KiteMail"
+  DeleteRegKey HKCU "Software\Classes\KiteMail.Url.mailto"
 
   ${If} $Elevated == 1
     SetShellVarContext all
@@ -339,7 +361,12 @@ Section "Uninstall"
     Delete "$DESKTOP\${PRODUCT_NAME}.lnk"
     DeleteRegKey HKLM "${UNINST_KEY}"
     DeleteRegKey HKLM "${REG_KEY}"
+    DeleteRegKey HKLM "Software\Clients\Mail\KiteMail"
+    DeleteRegValue HKLM "Software\RegisteredApplications" "KiteMail"
+    DeleteRegKey HKLM "Software\Classes\KiteMail.Url.mailto"
   ${EndIf}
+
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
 
   RMDir "$INSTDIR"
 SectionEnd

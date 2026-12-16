@@ -215,6 +215,50 @@ impl HylkiApp {
         })
         .detach();
 
+        // 事件驱动消费待处理的 mailto: 写信激活请求（冷启动参数或次实例 WM_COPYDATA 转发）。
+        {
+            let mut activation_rx = crate::single_instance::subscribe_activation_wakeup();
+            cx.spawn(async move |this, cx| {
+                use futures::StreamExt as _;
+                loop {
+                    if crate::single_instance::has_pending_mailto() {
+                        let res = this.update(cx, |app, cx| {
+                            if let Some(ref tray) = app.tray {
+                                tray.show_main_window();
+                            }
+                            if app.app_locked {
+                                app.lock_input_needs_focus = true;
+                                cx.notify();
+                                return;
+                            }
+                            let handle = app.window_handle;
+                            let entity = cx.entity();
+                            cx.defer(move |cx| {
+                                let _ = handle.update(cx, |_, window, cx| {
+                                    entity.update(cx, |this, cx| {
+                                        if let Some(draft) =
+                                            crate::single_instance::take_pending_mailto_if_unlocked(
+                                                this.app_locked,
+                                            )
+                                        {
+                                            this.start_compose_from_mailto(draft, window, cx);
+                                        }
+                                    });
+                                });
+                            });
+                        });
+                        if res.is_err() {
+                            break;
+                        }
+                    }
+                    if activation_rx.next().await.is_none() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+
         let data_dir = config::data_dir();
         // 头像来源开关、日期时间格式与链接净化开关先交给渲染层，避免首帧使用默认值。
         crate::ui::avatar::set_source_prefs(prefs.use_gravatar, prefs.sender_logos);
@@ -2851,6 +2895,9 @@ impl HylkiApp {
     pub(crate) fn sync_mcp_lock(&self) {
         if let Some(ref srv) = self.mcp {
             srv.set_locked(self.app_locked);
+        }
+        if !self.app_locked && crate::single_instance::has_pending_mailto() {
+            crate::single_instance::notify_activation_wakeup();
         }
     }
 

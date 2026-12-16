@@ -1892,6 +1892,61 @@ impl HylkiApp {
         cx.notify();
     }
 
+    pub(crate) fn start_compose_from_mailto(
+        &mut self,
+        mailto: crate::single_instance::MailtoDraft,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_modal = ActiveModal::None;
+        self.main_view = MainContentView::Mail;
+        self.start_new_compose(window, cx);
+        if !mailto.to.is_empty() {
+            self.set_recipient_field_text(
+                ComposeAddressField::To,
+                &mailto.to.join(", "),
+                window,
+                cx,
+            );
+        }
+        if !mailto.cc.is_empty() {
+            self.set_recipient_field_text(
+                ComposeAddressField::Cc,
+                &mailto.cc.join(", "),
+                window,
+                cx,
+            );
+            self.compose_show_cc_bcc = true;
+        }
+        if !mailto.bcc.is_empty() {
+            self.set_recipient_field_text(
+                ComposeAddressField::Bcc,
+                &mailto.bcc.join(", "),
+                window,
+                cx,
+            );
+            self.compose_show_cc_bcc = true;
+        }
+        if !mailto.subject.is_empty() {
+            self.compose_subject
+                .update(cx, |s, cx| s.set_value(mailto.subject, window, cx));
+        }
+        if !mailto.body.is_empty() {
+            let (signature_body, signature_is_html) =
+                self.account_signature(self.compose_account_id);
+            let initial_body = append_signature_with_dashes(
+                &mailto.body,
+                &signature_body,
+                signature_is_html,
+                self.prefs.signature_dashes,
+                self.compose_format,
+            );
+            self.compose_body
+                .update(cx, |s, cx| s.set_value(initial_body, window, cx));
+        }
+        cx.notify();
+    }
+
     // ---- F-4 写信草稿 5 秒防抖自动保存 ----
 
     /// 进入写信页（新写信 / 回复 / 转发 / 打开草稿）时重置自动保存跟踪。
