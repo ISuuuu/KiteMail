@@ -20,9 +20,9 @@ use serde_json::Value;
 const MB: u64 = 1024 * 1024;
 
 /// 单次 HTTP 请求超时；大文件上传放宽到 30 分钟。
-const HTTP_TIMEOUT_SECS: u64 = 30 * 60;
+pub(crate) const HTTP_TIMEOUT_SECS: u64 = 30 * 60;
 /// 探测/建目录等小请求超时。
-const PROBE_TIMEOUT_SECS: u64 = 30;
+pub(crate) const PROBE_TIMEOUT_SECS: u64 = 30;
 
 /// 写信页超阈值附件的处置决策（纯函数 [`cloud_prompt_decision`] 的结果）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -295,7 +295,7 @@ pub struct ShareOutcome {
     pub url: String,
 }
 
-fn http_agent(target_url: &str, timeout_secs: u64) -> ureq::Agent {
+pub(crate) fn http_agent(target_url: &str, timeout_secs: u64) -> ureq::Agent {
     let (builder, _) = crate::proxy::agent_builder(target_url);
     builder
         .timeout(Duration::from_secs(timeout_secs))
@@ -303,14 +303,14 @@ fn http_agent(target_url: &str, timeout_secs: u64) -> ureq::Agent {
         .build()
 }
 
-fn http_err(what: &str, err: ureq::Error) -> String {
+pub(crate) fn http_err(what: &str, err: ureq::Error) -> String {
     match err {
         ureq::Error::Status(code, _) => format!("{what}失败（HTTP {code}）"),
         ureq::Error::Transport(t) => format!("{what}失败：{}", t),
     }
 }
 
-fn ensure_2xx(what: &str, resp: ureq::Response) -> Result<ureq::Response, String> {
+pub(crate) fn ensure_2xx(what: &str, resp: ureq::Response) -> Result<ureq::Response, String> {
     if (200..300).contains(&resp.status()) {
         Ok(resp)
     } else {
@@ -342,7 +342,9 @@ pub fn verify_nextcloud(base: &str, username: &str, password: &str) -> Result<St
 }
 
 /// 先打开本地文件句柄再读取其元信息并校验为普通文件，消除 `metadata` 与 `open` 之间的 TOCTOU。
-fn open_local_file_with_meta(path: &Path) -> Result<(std::fs::File, String, u64), String> {
+pub(crate) fn open_local_file_with_meta(
+    path: &Path,
+) -> Result<(std::fs::File, String, u64), String> {
     let name = path
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
@@ -446,7 +448,12 @@ pub fn upload_and_share(
 }
 
 /// 逐级 `MKCOL` 建目录（405 = 已存在，视为成功）。
-fn make_folders(agent: &ureq::Agent, root: &str, dir: &str, authz: &str) -> Result<(), String> {
+pub(crate) fn make_folders(
+    agent: &ureq::Agent,
+    root: &str,
+    dir: &str,
+    authz: &str,
+) -> Result<(), String> {
     let mut built = String::new();
     for part in dir.split('/').filter(|p| !p.is_empty()) {
         built.push('/');

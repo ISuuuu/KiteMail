@@ -1119,6 +1119,10 @@ fn cloud_bound_entry_name(cloud_account_id: u32) -> String {
     format!("cloud-{cloud_account_id}-bound-v1")
 }
 
+fn cloud_oauth_refresh_entry_name(cloud_account_id: u32) -> String {
+    format!("cloud-{cloud_account_id}-oauth-refresh")
+}
+
 fn normalize_service_url_for_binding(server_url: &str) -> String {
     let trimmed = server_url.trim().trim_end_matches('/');
     if let Ok(parsed) = url::Url::parse(trimmed) {
@@ -1287,15 +1291,63 @@ pub fn load_cloud_secret_bound(
     })
 }
 
-/// 删除云存储账号密码/应用密码（不存在时幂等返回 `Ok(())`）。
+/// 删除云存储账号密码/应用密码及 OAuth 刷新令牌（不存在时幂等返回 `Ok(())`）。
 pub fn delete_cloud_secret(cloud_account_id: u32) -> Result<(), String> {
     let service_name = current_service_name();
     let key = cloud_entry_name(cloud_account_id);
     let bound_key = cloud_bound_entry_name(cloud_account_id);
+    let oauth_key = cloud_oauth_refresh_entry_name(cloud_account_id);
     run_on_keyring_thread(move || {
         delete_entry(&service_name, &bound_key)?;
-        delete_entry(&service_name, &key)
+        delete_entry(&service_name, &key)?;
+        delete_entry(&service_name, &oauth_key)
     })
+}
+
+/// 保存云存储账号的 OAuth 刷新令牌（空串视为幂等删除）。
+pub fn save_cloud_oauth_refresh_token(
+    cloud_account_id: u32,
+    refresh_token: &str,
+) -> Result<(), String> {
+    let service_name = current_service_name();
+    let key = cloud_oauth_refresh_entry_name(cloud_account_id);
+    let mut token_owned = refresh_token.to_string();
+    run_on_keyring_thread(move || {
+        let res = if token_owned.is_empty() {
+            delete_entry(&service_name, &key)
+        } else {
+            write_entry(
+                &service_name,
+                &key,
+                &token_owned,
+                "云盘 OAuth",
+                "保存云盘 OAuth 刷新令牌失败",
+            )
+        };
+        zeroize_string(&mut token_owned);
+        res
+    })
+}
+
+/// 读取云存储账号的 OAuth 刷新令牌；未配置时返回 `Ok(None)`。
+pub fn load_cloud_oauth_refresh_token(cloud_account_id: u32) -> Result<Option<String>, String> {
+    let service_name = current_service_name();
+    let key = cloud_oauth_refresh_entry_name(cloud_account_id);
+    run_on_keyring_thread(move || {
+        read_entry_optional(
+            &service_name,
+            &key,
+            "云盘 OAuth",
+            "读取云盘 OAuth 刷新令牌失败",
+        )
+    })
+}
+
+/// 删除云存储账号的 OAuth 刷新令牌（不存在时幂等返回 `Ok(())`）。
+pub fn delete_cloud_oauth_refresh_token(cloud_account_id: u32) -> Result<(), String> {
+    let service_name = current_service_name();
+    let key = cloud_oauth_refresh_entry_name(cloud_account_id);
+    run_on_keyring_thread(move || delete_entry(&service_name, &key))
 }
 
 /// CardDAV 通讯录源（审计第 20 项）凭据键名：按来源 ID 独立存取，
@@ -2567,6 +2619,106 @@ mod tests {
         assert_eq!(
             retry_until(load_manual_proxy_password, |r| matches!(r, Ok(None)))
                 .expect("load after delete"),
+            None
+        );
+    }
+
+    #[test]
+    fn cloud_oauth_refresh_entry_key_is_namespaced_by_account_id() {
+        assert_eq!(cloud_oauth_refresh_entry_name(7), "cloud-7-oauth-refresh");
+        assert_ne!(
+            cloud_oauth_refresh_entry_name(7),
+            cloud_oauth_refresh_entry_name(8)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cloud_oauth_refresh_token_roundtrip_and_delete_cloud_secret_cleanup() {
+        let _guard = keyring_test_guard();
+        let cloud_id = 987_654;
+        struct Cleanup(u32);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = delete_cloud_secret(self.0);
+            }
+        }
+        let _cleanup = Cleanup(cloud_id);
+
+        delete_cloud_oauth_refresh_token(cloud_id).expect("initial idempotent delete");
+        assert_eq!(
+            retry_until(
+                || load_cloud_oauth_refresh_token(cloud_id),
+                |r| matches!(r, Ok(None)),
+            )
+            .expect("load empty"),
+            None
+        );
+
+        save_cloud_oauth_refresh_token(cloud_id, "dbx-refresh-token-1").expect("save token");
+        assert_eq!(
+            retry_until(
+                || load_cloud_oauth_refresh_token(cloud_id),
+                |r| matches!(r, Ok(Some(v)) if v == "dbx-refresh-token-1"),
+            )
+            .expect("load saved token"),
+            Some("dbx-refresh-token-1".to_string())
+        );
+
+        // 空串视为幂等删除。
+        save_cloud_oauth_refresh_token(cloud_id, "").expect("empty string clears token");
+        assert_eq!(
+            retry_until(
+                || load_cloud_oauth_refresh_token(cloud_id),
+                |r| matches!(r, Ok(None)),
+            )
+            .expect("load after empty clear"),
+            None
+        );
+
+        // 写入后通过 delete_cloud_oauth_refresh_token 清除。
+        save_cloud_oauth_refresh_token(cloud_id, "dbx-refresh-token-2").expect("save token 2");
+        assert_eq!(
+            retry_until(
+                || load_cloud_oauth_refresh_token(cloud_id),
+                |r| matches!(r, Ok(Some(v)) if v == "dbx-refresh-token-2"),
+            )
+            .expect("load token 2"),
+            Some("dbx-refresh-token-2".to_string())
+        );
+        delete_cloud_oauth_refresh_token(cloud_id).expect("delete token 2");
+        assert_eq!(
+            retry_until(
+                || load_cloud_oauth_refresh_token(cloud_id),
+                |r| matches!(r, Ok(None)),
+            )
+            .expect("load after explicit delete"),
+            None
+        );
+
+        // delete_cloud_secret 应联动清理云盘密码及 OAuth 刷新令牌。
+        save_cloud_secret(cloud_id, "cloud-pass").expect("save cloud secret");
+        save_cloud_oauth_refresh_token(cloud_id, "dbx-refresh-token-3").expect("save token 3");
+        assert_eq!(
+            retry_until(
+                || load_cloud_oauth_refresh_token(cloud_id),
+                |r| matches!(r, Ok(Some(v)) if v == "dbx-refresh-token-3"),
+            )
+            .expect("load token 3"),
+            Some("dbx-refresh-token-3".to_string())
+        );
+        delete_cloud_secret(cloud_id).expect("delete_cloud_secret");
+        assert_eq!(
+            retry_until(
+                || load_cloud_oauth_refresh_token(cloud_id),
+                |r| matches!(r, Ok(None)),
+            )
+            .expect("oauth token cleared by delete_cloud_secret"),
+            None
+        );
+        assert_eq!(
+            retry_until(|| load_cloud_secret(cloud_id), |r| matches!(r, Ok(None)),)
+                .expect("cloud secret cleared by delete_cloud_secret"),
             None
         );
     }

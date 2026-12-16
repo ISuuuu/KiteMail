@@ -592,6 +592,197 @@ pub fn refresh_google_token(
     refresh_custom_token(&cfg, refresh_token)
 }
 
+const DROPBOX_AUTH_URL: &str = "https://www.dropbox.com/oauth2/authorize";
+const DROPBOX_TOKEN_URL: &str = "https://api.dropboxapi.com/oauth2/token";
+const DROPBOX_ACCOUNT_URL: &str = "https://api.dropboxapi.com/2/users/get_current_account";
+const DROPBOX_SCOPES: &str =
+    "files.content.write files.content.read sharing.write sharing.read account_info.read";
+
+/// Result of an interactive Dropbox OAuth2 (PKCE) sign-in.
+#[derive(Clone)]
+pub struct DropboxOAuthResult {
+    pub app_key: String,
+    pub account_id: String,
+    pub display_name: String,
+    pub email: String,
+    pub access_token: String,
+    pub refresh_token: String,
+    pub expires_in_secs: u64,
+}
+
+impl std::fmt::Debug for DropboxOAuthResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DropboxOAuthResult")
+            .field("app_key", &self.app_key)
+            .field("account_id", &self.account_id)
+            .field("display_name", &self.display_name)
+            .field("email", &self.email)
+            .field("access_token", &"[REDACTED]")
+            .field("refresh_token", &"[REDACTED]")
+            .field("expires_in_secs", &self.expires_in_secs)
+            .finish()
+    }
+}
+
+/// Build the Dropbox OAuth2 PKCE authorization URL.
+pub fn build_dropbox_auth_url(
+    app_key: &str,
+    redirect_uri: &str,
+    challenge: &str,
+    state: &str,
+) -> Result<String, String> {
+    let app_key = app_key.trim();
+    if app_key.is_empty() {
+        return Err("请先填写 Dropbox App Key".to_string());
+    }
+    let mut url =
+        url::Url::parse(DROPBOX_AUTH_URL).map_err(|e| format!("构造 Dropbox 授权地址失败: {e}"))?;
+    url.query_pairs_mut()
+        .append_pair("client_id", app_key)
+        .append_pair("response_type", "code")
+        .append_pair("redirect_uri", redirect_uri)
+        .append_pair("token_access_type", "offline")
+        .append_pair("code_challenge", challenge)
+        .append_pair("code_challenge_method", "S256")
+        .append_pair("state", state)
+        .append_pair("scope", DROPBOX_SCOPES);
+    Ok(url.into())
+}
+
+fn fetch_dropbox_account_profile(access_token: &str) -> Result<(String, String, String), String> {
+    let resp = oauth_agent(DROPBOX_ACCOUNT_URL)
+        .post(DROPBOX_ACCOUNT_URL)
+        .set("Authorization", &format!("Bearer {access_token}"))
+        .call()
+        .map_err(format_ureq_error)
+        .and_then(require_oauth_success)?;
+    let json: serde_json::Value = resp
+        .into_json()
+        .map_err(|e| format!("解析 Dropbox 账号信息失败: {e}"))?;
+    let account_id = json["account_id"].as_str().unwrap_or("").trim().to_string();
+    let email = json["email"].as_str().unwrap_or("").trim().to_string();
+    let display_name = json["name"]["display_name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if !email.is_empty() {
+                email.clone()
+            } else {
+                account_id.clone()
+            }
+        });
+    Ok((account_id, display_name, email))
+}
+
+/// Run interactive Dropbox OAuth2 PKCE login in the user's system browser.
+pub fn run_dropbox_oauth_login(app_key: &str) -> Result<DropboxOAuthResult, String> {
+    let app_key = app_key.trim().to_string();
+    if app_key.is_empty() {
+        return Err("请先填写 Dropbox App Key".to_string());
+    }
+
+    let verifier = random_base64url(32)?;
+    let challenge = pkce_challenge(&verifier);
+    let state = random_base64url(16)?;
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("启动本地 OAuth 回调端口失败: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("读取回调端口失败: {e}"))?
+        .port();
+    let redirect_uri = format!("http://127.0.0.1:{port}/");
+
+    let auth_url = build_dropbox_auth_url(&app_key, &redirect_uri, &challenge, &state)?;
+    open_system_browser(&auth_url)?;
+
+    let code = wait_for_oauth_callback(&listener, &state, Duration::from_secs(180))?;
+
+    let token_resp = oauth_agent(DROPBOX_TOKEN_URL)
+        .post(DROPBOX_TOKEN_URL)
+        .send_form(&[
+            ("code", code.as_str()),
+            ("grant_type", "authorization_code"),
+            ("client_id", app_key.as_str()),
+            ("redirect_uri", redirect_uri.as_str()),
+            ("code_verifier", verifier.as_str()),
+        ])
+        .map_err(format_ureq_error)
+        .and_then(require_oauth_success)?;
+
+    let json: serde_json::Value = token_resp
+        .into_json()
+        .map_err(|e| format!("解析 Dropbox Token 响应失败: {e}"))?;
+    let access_token = json["access_token"]
+        .as_str()
+        .ok_or_else(|| "Dropbox 未返回 access_token".to_string())?
+        .to_string();
+    let refresh_token = json["refresh_token"]
+        .as_str()
+        .ok_or_else(|| "Dropbox 未返回 refresh_token（请确认已启用离线访问权限）".to_string())?
+        .to_string();
+    let expires_in_secs = json["expires_in"].as_u64().unwrap_or(14400);
+    let token_account_id = json["account_id"].as_str().unwrap_or("").trim().to_string();
+
+    let (profile_account_id, display_name, email) = fetch_dropbox_account_profile(&access_token)?;
+    let account_id = if profile_account_id.is_empty() {
+        token_account_id
+    } else {
+        profile_account_id
+    };
+
+    Ok(DropboxOAuthResult {
+        app_key,
+        account_id,
+        display_name,
+        email,
+        access_token,
+        refresh_token,
+        expires_in_secs,
+    })
+}
+
+/// Exchange a saved Dropbox `refresh_token` for a fresh access token.
+pub fn refresh_dropbox_access_token(
+    app_key: &str,
+    refresh_token: &str,
+) -> Result<RefreshedTokens, String> {
+    let app_key = app_key.trim();
+    if app_key.is_empty() {
+        return Err("Dropbox App Key 不能为空".to_string());
+    }
+    if refresh_token.trim().is_empty() {
+        return Err("Dropbox Refresh Token 不能为空".to_string());
+    }
+    let resp = oauth_agent(DROPBOX_TOKEN_URL)
+        .post(DROPBOX_TOKEN_URL)
+        .send_form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token),
+            ("client_id", app_key),
+        ])
+        .map_err(format_ureq_error)
+        .and_then(require_oauth_success)?;
+
+    let json: serde_json::Value = resp
+        .into_json()
+        .map_err(|e| format!("解析 Dropbox 刷新令牌响应失败: {e}"))?;
+    let access_token = json["access_token"]
+        .as_str()
+        .ok_or_else(|| "Dropbox 刷新响应缺少 access_token".to_string())?
+        .to_string();
+    let new_refresh = json["refresh_token"].as_str().map(str::to_string);
+    let expires_in_secs = json["expires_in"].as_u64().unwrap_or(14400);
+
+    Ok(RefreshedTokens {
+        access_token,
+        refresh_token: new_refresh,
+        expires_in_secs,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -745,5 +936,82 @@ mod tests {
             .to_string_lossy()
             .to_ascii_lowercase()
             .ends_with(r"\system32\rundll32.exe"));
+    }
+
+    #[test]
+    fn dropbox_auth_url_contains_pkce_params_and_rejects_empty_app_key() {
+        assert!(build_dropbox_auth_url("", "http://127.0.0.1:1234/", "chal", "st").is_err());
+        assert!(build_dropbox_auth_url("   ", "http://127.0.0.1:1234/", "chal", "st").is_err());
+
+        let raw = build_dropbox_auth_url(
+            " dbx_app_key_123 ",
+            "http://127.0.0.1:55555/",
+            "challenge_val",
+            "state_val",
+        )
+        .unwrap();
+        assert!(raw.starts_with(DROPBOX_AUTH_URL));
+        let parsed = url::Url::parse(&raw).unwrap();
+        let params: std::collections::HashMap<String, String> = parsed
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert_eq!(
+            params.get("client_id").map(String::as_str),
+            Some("dbx_app_key_123")
+        );
+        assert_eq!(
+            params.get("response_type").map(String::as_str),
+            Some("code")
+        );
+        assert_eq!(
+            params.get("redirect_uri").map(String::as_str),
+            Some("http://127.0.0.1:55555/")
+        );
+        assert_eq!(
+            params.get("token_access_type").map(String::as_str),
+            Some("offline")
+        );
+        assert_eq!(
+            params.get("code_challenge").map(String::as_str),
+            Some("challenge_val")
+        );
+        assert_eq!(
+            params.get("code_challenge_method").map(String::as_str),
+            Some("S256")
+        );
+        assert_eq!(params.get("state").map(String::as_str), Some("state_val"));
+        assert_eq!(
+            params.get("scope").map(String::as_str),
+            Some("files.content.write files.content.read sharing.write sharing.read account_info.read")
+        );
+    }
+
+    #[test]
+    fn dropbox_oauth_result_debug_redacts_tokens() {
+        let res = DropboxOAuthResult {
+            app_key: "dbx-app-key".into(),
+            account_id: "dbid:AAH4f99T0taONIb-OurWxbNQ6ywGRopQngc".into(),
+            display_name: "Alice".into(),
+            email: "alice@example.com".into(),
+            access_token: "sl.secret-access-token".into(),
+            refresh_token: "secret-refresh-token".into(),
+            expires_in_secs: 14400,
+        };
+        let dbg = format!("{res:?}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains("sl.secret-access-token"));
+        assert!(!dbg.contains("secret-refresh-token"));
+        assert!(dbg.contains("dbx-app-key"));
+        assert!(dbg.contains("alice@example.com"));
+        assert!(dbg.contains("Alice"));
+    }
+
+    #[test]
+    fn refresh_dropbox_access_token_rejects_empty_inputs() {
+        assert!(refresh_dropbox_access_token("", "rt").is_err());
+        assert!(refresh_dropbox_access_token("   ", "rt").is_err());
+        assert!(refresh_dropbox_access_token("app_key", "").is_err());
+        assert!(refresh_dropbox_access_token("app_key", "   ").is_err());
     }
 }
