@@ -2558,6 +2558,143 @@ impl HylkiApp {
         cx.notify();
     }
 
+    /// 通用归档导出入口：弹出文件/目录选择框，确认后派发 `MailRequest::ExportArchive` 并置状态栏提示。
+    pub(crate) fn export_archive_with_dialog(
+        &mut self,
+        source: kitemail_mail_core::ArchiveExportSource,
+        format: kitemail_mail_core::ArchiveExportFormat,
+        suggested_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.demo_mode {
+            self.push_toast(
+                "archive-export-demo",
+                ToastKind::Warning,
+                "演示模式下不支持导出真实归档文件",
+                None,
+                cx,
+            );
+            return;
+        }
+        if self.file_dialog_open {
+            return;
+        }
+        self.file_dialog_open = true;
+        let default_file = default_mbox_export_filename(&suggested_name);
+        cx.spawn(async move |this, cx| {
+            let dest = cx
+                .background_executor()
+                .spawn(async move {
+                    match format {
+                        kitemail_mail_core::ArchiveExportFormat::Mbox => rfd::FileDialog::new()
+                            .set_title("导出为 .mbox 归档")
+                            .set_file_name(&default_file)
+                            .add_filter("Mbox 邮件归档 (*.mbox)", &["mbox", "mbx"])
+                            .save_file(),
+                        kitemail_mail_core::ArchiveExportFormat::Maildir => rfd::FileDialog::new()
+                            .set_title("选择导出 Maildir 目标文件夹")
+                            .pick_folder(),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.file_dialog_open = false;
+                let Some(dest_path) = dest else {
+                    cx.notify();
+                    return;
+                };
+                if let Some(ref w) = app.worker {
+                    app.toast_hub.status_line = SharedString::from("正在导出归档...");
+                    w.send(MailRequest::ExportArchive {
+                        source,
+                        format,
+                        dest_path,
+                    });
+                } else {
+                    app.push_toast(
+                        "archive-export-no-worker",
+                        ToastKind::Error,
+                        "后台邮件服务未就绪，无法导出归档",
+                        None,
+                        cx,
+                    );
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 从侧边栏账号文件夹右键菜单触发：导出指定文件夹为 `.mbox` 或 `Maildir`。
+    pub(crate) fn export_folder_archive(
+        &mut self,
+        account_id: u32,
+        folder_id: u32,
+        folder_name: &str,
+        format: kitemail_mail_core::ArchiveExportFormat,
+        cx: &mut Context<Self>,
+    ) {
+        self.export_archive_with_dialog(
+            kitemail_mail_core::ArchiveExportSource::AccountFolder {
+                account_id,
+                folder_id,
+            },
+            format,
+            folder_name.to_string(),
+            cx,
+        );
+    }
+
+    /// 导出当前选中的多封（或单封）邮件为 `.mbox` 归档文件。
+    pub(crate) fn export_selected_messages_as_mbox(&mut self, cx: &mut Context<Self>) {
+        if self.demo_mode {
+            self.push_toast(
+                "archive-export-demo",
+                ToastKind::Warning,
+                "演示模式下不支持导出真实归档文件",
+                None,
+                cx,
+            );
+            return;
+        }
+        if self.current_view == CurrentView::Drafts {
+            self.push_toast(
+                "archive-export-drafts",
+                ToastKind::Warning,
+                "草稿箱暂不支持直接导出为 .mbox 归档",
+                None,
+                cx,
+            );
+            return;
+        }
+        let ids = collect_export_selected_message_ids(
+            &self.selected_message_ids,
+            self.selected_message.as_ref().map(|m| m.id),
+            &self.current_page.items,
+        );
+        if ids.is_empty() {
+            self.push_toast(
+                "archive-export-empty",
+                ToastKind::Warning,
+                "请先选择要导出的邮件",
+                None,
+                cx,
+            );
+            return;
+        }
+        let suggested = selected_messages_export_filename(
+            &ids,
+            &self.current_page.items,
+            self.selected_message.as_deref(),
+        );
+        self.export_archive_with_dialog(
+            kitemail_mail_core::ArchiveExportSource::Messages { message_ids: ids },
+            kitemail_mail_core::ArchiveExportFormat::Mbox,
+            suggested,
+            cx,
+        );
+    }
+
     /// 切换视图 / 文件夹时把「上次位置」写入偏好并落盘（切换频率低，同步写可接受）。
     pub(super) fn remember_last_location(&mut self, folder_account_id: Option<u32>) {
         if self.demo_mode {
@@ -3029,5 +3166,147 @@ pub(crate) fn compose_effective_list_query(search_query: &str, active_tag: Optio
         tag_token
     } else {
         format!("{tag_token} {trimmed_search}")
+    }
+}
+
+/// 生成安全的 `.mbox` 导出默认文件名（去除非法字符并确保以 `.mbox` 结尾）。
+pub(crate) fn default_mbox_export_filename(name_hint: &str) -> String {
+    let trimmed = name_hint.trim();
+    let stem = trimmed
+        .strip_suffix(".mbox")
+        .or_else(|| trimmed.strip_suffix(".MBOX"))
+        .or_else(|| trimmed.strip_suffix(".mbx"))
+        .or_else(|| trimmed.strip_suffix(".MBX"))
+        .unwrap_or(trimmed);
+    let safe = config::sanitize_windows_filename(stem, "archive-export");
+    format!("{safe}.mbox")
+}
+
+/// 按当前列表显示顺序收集待导出的选中邮件 ID；若未多选则回退为当前激活阅读邮件。
+pub(crate) fn collect_export_selected_message_ids(
+    selected_ids: &HashSet<u32>,
+    active_message_id: Option<u32>,
+    page_items: &[MessageSummary],
+) -> Vec<u32> {
+    if selected_ids.is_empty() {
+        return active_message_id.into_iter().collect();
+    }
+    let mut ordered = Vec::with_capacity(selected_ids.len());
+    let mut seen = HashSet::with_capacity(selected_ids.len());
+    for item in page_items {
+        if selected_ids.contains(&item.id) && seen.insert(item.id) {
+            ordered.push(item.id);
+        }
+    }
+    let mut extra: Vec<u32> = selected_ids
+        .iter()
+        .copied()
+        .filter(|id| !seen.contains(id))
+        .collect();
+    extra.sort_unstable();
+    ordered.extend(extra);
+    ordered
+}
+
+/// 为「导出选中邮件」生成默认文件名基干：单封取主题，多封取数量摘要。
+pub(crate) fn selected_messages_export_filename(
+    ids: &[u32],
+    page_items: &[MessageSummary],
+    selected_detail: Option<&MessageDetail>,
+) -> String {
+    if ids.len() == 1 {
+        let target_id = ids[0];
+        if let Some(subject) = page_items
+            .iter()
+            .find(|m| m.id == target_id)
+            .map(|m| m.subject.as_str())
+            .or_else(|| {
+                selected_detail
+                    .filter(|d| d.id == target_id)
+                    .map(|d| d.subject.as_str())
+            })
+        {
+            if !subject.trim().is_empty() {
+                return subject.trim().to_string();
+            }
+        }
+    }
+    if ids.is_empty() {
+        "archive-export".to_string()
+    } else {
+        format!("selected-{}-messages", ids.len())
+    }
+}
+
+#[cfg(test)]
+mod archive_export_tests {
+    use super::*;
+
+    fn msg(id: u32, subject: &str) -> MessageSummary {
+        MessageSummary {
+            id,
+            account_id: 1,
+            folder_id: 10,
+            folder_path: "INBOX".to_string(),
+            uid: id,
+            sender: "a@example.com".to_string(),
+            recipients: "b@example.com".to_string(),
+            subject: subject.to_string(),
+            preview: String::new(),
+            date_ts: 1000,
+            date_display: "10:00".to_string(),
+            unread: false,
+            flagged: false,
+            has_attachment: false,
+            thread_count: 1,
+            importance: 0,
+            tags: Vec::new(),
+            answered: false,
+            forwarded: false,
+            snoozed_until_ts: 0,
+        }
+    }
+
+    #[test]
+    fn default_mbox_export_filename_sanitizes_and_avoids_double_extension() {
+        assert_eq!(default_mbox_export_filename("收件箱"), "收件箱.mbox");
+        assert_eq!(
+            default_mbox_export_filename("Work/2026:Q1?.mbox"),
+            "Work_2026_Q1_.mbox"
+        );
+        assert_eq!(default_mbox_export_filename("   "), "archive-export.mbox");
+        assert_eq!(default_mbox_export_filename("CON"), "_CON.mbox");
+    }
+
+    #[test]
+    fn collect_export_selected_message_ids_preserves_page_order_and_falls_back_to_active() {
+        let page = vec![msg(30, "C"), msg(10, "A"), msg(20, "B")];
+        let selected = HashSet::from([20, 30, 5]);
+        assert_eq!(
+            collect_export_selected_message_ids(&selected, Some(10), &page),
+            vec![30, 20, 5]
+        );
+        assert_eq!(
+            collect_export_selected_message_ids(&HashSet::new(), Some(10), &page),
+            vec![10]
+        );
+        assert!(collect_export_selected_message_ids(&HashSet::new(), None, &page).is_empty());
+    }
+
+    #[test]
+    fn selected_messages_export_filename_uses_subject_for_single_and_count_for_multi() {
+        let page = vec![msg(10, "季度报表: 2026"), msg(20, "第二封")];
+        assert_eq!(
+            selected_messages_export_filename(&[10], &page, None),
+            "季度报表: 2026"
+        );
+        assert_eq!(
+            selected_messages_export_filename(&[10, 20], &page, None),
+            "selected-2-messages"
+        );
+        assert_eq!(
+            selected_messages_export_filename(&[], &page, None),
+            "archive-export"
+        );
     }
 }

@@ -11,7 +11,7 @@ use gpui_kit::{
 use kitemail_mail_core::config::{
     self, AccountConfig, AuthBackend, SidebarFolderRef, SidebarFolderRole,
 };
-use kitemail_mail_core::FolderSummary;
+use kitemail_mail_core::{ArchiveExportFormat, FolderSummary};
 
 use crate::app::{CurrentView, FolderActionPrompt, HylkiApp};
 use crate::theme;
@@ -196,6 +196,73 @@ fn assign_sidebar_special_role(
     }
 }
 
+/// 文件夹右键菜单导出项可见性与可用性规格（供渲染与单元测试共用）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FolderExportMenuSpec {
+    pub(super) show_export_actions: bool,
+    pub(super) export_actions_enabled: bool,
+}
+
+/// 根据文件夹 ID 与当前运行模式计算右键菜单导出项的可见性与可用性。
+pub(super) fn folder_export_menu_spec(demo_mode: bool, folder_id: u32) -> FolderExportMenuSpec {
+    let show_export_actions = folder_id > 0;
+    FolderExportMenuSpec {
+        show_export_actions,
+        export_actions_enabled: show_export_actions && !demo_mode,
+    }
+}
+
+/// 向文件夹右键菜单追加「导出为 .mbox 归档…」与「导出为 Maildir 文件夹…」。
+pub(super) fn append_folder_export_menu_items(
+    mut menu: PopupMenu,
+    app_entity: Entity<HylkiApp>,
+    demo_mode: bool,
+    acc_id: u32,
+    folder_id: u32,
+    folder_name: String,
+) -> PopupMenu {
+    let spec = folder_export_menu_spec(demo_mode, folder_id);
+    if !spec.show_export_actions {
+        return menu;
+    }
+    menu = menu.separator();
+    if !spec.export_actions_enabled {
+        return menu
+            .item(PopupMenuItem::new("导出为 .mbox 归档…").disabled(true))
+            .item(PopupMenuItem::new("导出为 Maildir 文件夹…").disabled(true));
+    }
+    let name_mbox = folder_name.clone();
+    let e_mbox = app_entity.clone();
+    let name_maildir = folder_name;
+    let e_maildir = app_entity;
+    menu.item(
+        PopupMenuItem::new("导出为 .mbox 归档…").on_click(move |_, _, cx| {
+            e_mbox.update(cx, |this, cx| {
+                this.export_folder_archive(
+                    acc_id,
+                    folder_id,
+                    &name_mbox,
+                    ArchiveExportFormat::Mbox,
+                    cx,
+                );
+            });
+        }),
+    )
+    .item(
+        PopupMenuItem::new("导出为 Maildir 文件夹…").on_click(move |_, _, cx| {
+            e_maildir.update(cx, |this, cx| {
+                this.export_folder_archive(
+                    acc_id,
+                    folder_id,
+                    &name_maildir,
+                    ArchiveExportFormat::Maildir,
+                    cx,
+                );
+            });
+        }),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn folder_context_menu(
     menu: PopupMenu,
@@ -215,10 +282,18 @@ fn folder_context_menu(
 ) -> PopupMenu {
     if demo_mode {
         // 演示模式：均为真实账号动作，全部禁用（与行内按钮惯例一致）。
-        return menu
+        let menu = menu
             .item(PopupMenuItem::new("全部标为已读").disabled(true))
             .item(PopupMenuItem::new("刷新此文件夹").disabled(true))
             .item(PopupMenuItem::new(if favorite { "移出收藏" } else { "收藏" }).disabled(true));
+        return append_folder_export_menu_items(
+            menu,
+            app_entity,
+            true,
+            acc_id,
+            folder_id,
+            folder_name,
+        );
     }
     let mut menu = menu
         .item(PopupMenuItem::new("全部标为已读").on_click({
@@ -260,6 +335,14 @@ fn folder_context_menu(
                 }
             }),
         );
+    menu = append_folder_export_menu_items(
+        menu,
+        app_entity.clone(),
+        false,
+        acc_id,
+        folder_id,
+        folder_name.clone(),
+    );
     if is_custom {
         let delimiter = if folder_path.contains('.') && !folder_path.contains('/') {
             '.'

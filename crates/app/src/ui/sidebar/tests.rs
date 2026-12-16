@@ -6,8 +6,8 @@ use kitemail_mail_core::config::{
 use kitemail_mail_core::FolderSummary;
 
 use super::folders::{
-    account_context_menu_spec, folder_row_left_padding, tree_parent_row_left_padding,
-    TREE_CHEVRON_GAP, TREE_CHEVRON_WIDTH,
+    account_context_menu_spec, folder_export_menu_spec, folder_row_left_padding,
+    tree_parent_row_left_padding, TREE_CHEVRON_GAP, TREE_CHEVRON_WIDTH,
 };
 use super::menu::main_menu_button_ids;
 use super::state::hidden_by_collapsed_ancestors;
@@ -406,4 +406,19 @@ fn outbox_error_needs_edit_distinguishes_content_errors_from_transient_errors() 
         "SMTP 连接失败: connection timed out"
     ));
     assert!(!outbox_error_needs_edit("SMTP 认证失败: temporary error"));
+}
+
+#[test]
+fn folder_export_menu_spec_controls_visibility_and_demo_mode() {
+    let real_folder = folder_export_menu_spec(false, 42);
+    assert!(real_folder.show_export_actions);
+    assert!(real_folder.export_actions_enabled);
+
+    let demo_folder = folder_export_menu_spec(true, 42);
+    assert!(demo_folder.show_export_actions);
+    assert!(!demo_folder.export_actions_enabled);
+
+    let virtual_or_invalid = folder_export_menu_spec(false, 0);
+    assert!(!virtual_or_invalid.show_export_actions);
+    assert!(!virtual_or_invalid.export_actions_enabled);
 }
