@@ -552,6 +552,27 @@ pub(crate) const SEARCH_ITEMS: &[PrefSearchItem] = &[
         subtitle: "校验 TOML 备份文件版本与结构并在确认后恢复设置与账号配置",
         keywords: "backup import restore toml config 备份 导入 恢复",
     },
+    PrefSearchItem {
+        tab: PrefTab::Backup,
+        row_id: "pref-archive-mbox",
+        title: "导入 .mbox 到本机归档",
+        subtitle: "选择本地 .mbox / .mbx 文件并导入至指定本机 Maildir 归档文件夹",
+        keywords: "archive mbox mbx maildir import local 本机 归档 导入 邮件",
+    },
+    PrefSearchItem {
+        tab: PrefTab::Backup,
+        row_id: "pref-archive-export",
+        title: "导出文件夹为 .mbox 或 Maildir",
+        subtitle: "将已缓存账号文件夹或本机归档文件夹导出为 .mbox 单文件或 Maildir 目录",
+        keywords: "archive export mbox maildir folder local 导出 归档 文件夹 邮件",
+    },
+    PrefSearchItem {
+        tab: PrefTab::Backup,
+        row_id: "pref-archive-overview",
+        title: "本机归档概览",
+        subtitle: "查看本机 Maildir 归档文件夹邮件数、未读数并一键导出为 .mbox",
+        keywords: "archive local maildir folders list stats 本机 归档 概览 统计",
+    },
     // ---- WP-05 新增设置项索引 ----
     PrefSearchItem {
         tab: PrefTab::Senders,
@@ -1002,6 +1023,9 @@ mod tests {
             "pref-openpgp-policy",
             "pref-openpgp-inbound",
             "pref-filters-forward-confirm",
+            "pref-archive-mbox",
+            "pref-archive-export",
+            "pref-archive-overview",
         ] {
             assert!(
                 SEARCH_ITEMS.iter().any(|item| item.row_id == expected_id),

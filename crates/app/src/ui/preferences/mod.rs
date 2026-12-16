@@ -248,7 +248,7 @@ impl PrefTab {
             Self::Mcp => "管理本地 MCP Server 开关、命名管道路径与 AI 工具权限",
             Self::DateTime => "统一配置日期年月顺序与 12 / 24 小时时间格式",
             Self::System => "查看本地配置/缓存根目录、清理缓存与版本引擎信息",
-            Self::Backup => "导出或导入便携 TOML 配置与账号服务器参数备份",
+            Self::Backup => "导出或导入便携 TOML 配置备份，以及管理本机 Mbox / Maildir 邮件归档",
         }
     }
 
@@ -685,6 +685,11 @@ impl SettingsWindow {
         self.invalidate_storage_summary();
         if let Some(backup) = self.tabs.backup.as_mut() {
             backup.backup_feedback = None;
+            backup.archive_feedback = None;
+            if !backup.importing_mbox && !backup.exporting_archive {
+                backup.archive_loaded = false;
+                backup.archive_loading = false;
+            }
         }
         if let Some(openpgp) = self.tabs.openpgp.as_mut() {
             openpgp.feedback = None;

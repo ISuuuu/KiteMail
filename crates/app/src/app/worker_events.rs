@@ -1280,7 +1280,11 @@ impl HylkiApp {
                         self.folder_action_busy = false;
                         self.folder_action_error = Some(SharedString::from(message.clone()));
                     }
-                    self.with_settings_window(cx, |win, _, cx| win.on_account_save_failed(cx));
+                    let err_for_win = message.clone();
+                    self.with_settings_window(cx, move |win, _, cx| {
+                        win.on_account_save_failed(cx);
+                        win.on_local_archive_worker_error(&err_for_win, cx);
+                    });
                     if self.main_view == MainContentView::Contacts {
                         if let Some(ref c) = self.contacts {
                             let msg = message.clone();
@@ -1329,7 +1333,11 @@ impl HylkiApp {
                         "微软授权返回了不同的邮箱（{returned_email}），已保留原账号不变。请重新授权并选择原邮箱，或通过「添加账号」接入新邮箱。"
                     );
                     self.cfg_feedback = Some((false, SharedString::from(message.clone())));
-                    self.with_settings_window(cx, |win, _, cx| win.on_account_save_failed(cx));
+                    let err_for_win = message.clone();
+                    self.with_settings_window(cx, move |win, _, cx| {
+                        win.on_account_save_failed(cx);
+                        win.on_local_archive_worker_error(&err_for_win, cx);
+                    });
                     self.push_settings_or_main_toast(
                         "oauth-rebind-rejected",
                         ToastKind::Warning,
@@ -1884,8 +1892,12 @@ impl HylkiApp {
                         win.on_mail_data_dir_changed(ok, &dir_for_win, &msg_for_win, cx);
                     });
                 }
-                WorkerEvent::LocalArchiveFoldersLoaded { .. }
-                | WorkerEvent::LocalArchiveMessagesLoaded { .. }
+                WorkerEvent::LocalArchiveFoldersLoaded { folders } => {
+                    self.with_settings_window(cx, move |win, _, cx| {
+                        win.on_local_archive_folders_loaded(folders, cx);
+                    });
+                }
+                WorkerEvent::LocalArchiveMessagesLoaded { .. }
                 | WorkerEvent::LocalArchiveMessageLoaded { .. } => {}
                 WorkerEvent::LocalArchiveMessageDeleted { .. } => {
                     self.push_toast(
@@ -1918,7 +1930,12 @@ impl HylkiApp {
                     } else {
                         format!("已导入 {imported} 封邮件至本机归档「{target_folder}」")
                     };
-                    self.push_toast("mbox-imported", ToastKind::Success, msg, None, cx);
+                    self.push_toast("mbox-imported", ToastKind::Success, msg.clone(), None, cx);
+                    let folder_for_win = target_folder;
+                    let msg_for_win = msg;
+                    self.with_settings_window(cx, move |win, _, cx| {
+                        win.on_mbox_imported(&folder_for_win, &msg_for_win, cx);
+                    });
                 }
                 WorkerEvent::ArchiveExported {
                     format,
@@ -1932,14 +1949,23 @@ impl HylkiApp {
                         kitemail_mail_core::ArchiveExportFormat::Mbox => "Mbox",
                         kitemail_mail_core::ArchiveExportFormat::Maildir => "Maildir",
                     };
-                    if failed == 0 {
+                    let ok = failed == 0;
+                    let msg = if ok {
+                        format!(
+                            "已导出 {exported} 封邮件（{format_label}）：{}",
+                            dest_path.display()
+                        )
+                    } else {
+                        format!(
+                            "导出完成（{format_label}）：成功 {exported} 封，失败 {failed} 封：{}",
+                            dest_path.display()
+                        )
+                    };
+                    if ok {
                         self.push_toast(
                             "archive-exported",
                             ToastKind::Success,
-                            format!(
-                                "已导出 {exported} 封邮件（{format_label}）：{}",
-                                dest_path.display()
-                            ),
+                            msg.clone(),
                             None,
                             cx,
                         );
@@ -1949,15 +1975,24 @@ impl HylkiApp {
                         self.push_recovery_toast(
                             "archive-exported",
                             ToastKind::Warning,
-                            format!(
-                                "导出完成（{format_label}）：成功 {exported} 封，失败 {failed} 封：{}",
-                                dest_path.display()
-                            ),
+                            msg.clone(),
                             detail,
                             None,
                             cx,
                         );
                     }
+                    let dest_for_win = dest_path;
+                    let msg_for_win = msg;
+                    let first_err = errors.into_iter().next();
+                    self.with_settings_window(cx, move |win, _, cx| {
+                        win.on_archive_exported(
+                            ok,
+                            &dest_for_win,
+                            &msg_for_win,
+                            first_err.as_deref(),
+                            cx,
+                        );
+                    });
                 }
             }
         }

@@ -9,7 +9,7 @@ use gpui_kit::{
     ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, Window,
 };
 
-use crate::app::{HylkiApp, ReaderPosition};
+use crate::app::{CurrentView, HylkiApp, ReaderPosition};
 use crate::theme;
 
 pub(super) fn main_menu_button_ids(id_prefix: &str) -> (String, String) {
@@ -37,6 +37,15 @@ pub(super) fn main_menu_button(
     let theme_id = app.theme_id;
     let dark_pref = app.prefs.dark_mode;
     let dark = app.dark_mode;
+    let selected_export_count = if app.current_view == CurrentView::Drafts && !demo_mode {
+        0
+    } else if !app.selected_message_ids.is_empty() {
+        app.selected_message_ids.len()
+    } else if app.selected_message.is_some() {
+        1
+    } else {
+        0
+    };
     let entity = cx.entity();
     let entity_for_open = entity.clone();
     let (popover_id, button_id) = main_menu_button_ids(id_prefix);
@@ -61,6 +70,7 @@ pub(super) fn main_menu_button(
                     theme_id,
                     dark_pref,
                     dark,
+                    selected_export_count,
                 },
                 entity.clone(),
                 window,
@@ -86,6 +96,7 @@ struct MenuPanelState {
     theme_id: &'static str,
     dark_pref: Option<bool>,
     dark: bool,
+    selected_export_count: usize,
 }
 
 /// 弹层面板：区块与 Tauri 版对齐 —— 账号区 → 阅读布局（分段 + 专注 / 全屏）
@@ -134,6 +145,18 @@ fn main_menu_panel(s: MenuPanelState, entity: Entity<HylkiApp>, window: &mut Win
             Some(IconName::Settings2),
             move |app, window, cx| app.open_preferences(window, cx),
         ))
+        .when(s.selected_export_count > 0, |col| {
+            col.child(menu_row(
+                &s,
+                &entity,
+                "mm-export-selected-mbox",
+                "导出选中邮件为 .mbox…",
+                None,
+                if s.demo_mode { None } else { Some(()) },
+                Some(IconName::Download),
+                move |app, _, cx| app.export_selected_messages_as_mbox(cx),
+            ))
+        })
         .child(menu_divider(&s.p))
         .child(menu_section_label(&s.p, "阅读布局"))
         .child(menu_segmented(

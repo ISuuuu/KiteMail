@@ -13,6 +13,7 @@ use crate::app::{CurrentView, HylkiApp};
 use crate::theme;
 use crate::ui::avatar;
 
+use super::folders::append_folder_export_menu_items;
 use super::state::{mutate_sidebar_ui_state, SidebarUiState};
 use super::{count_pill, nav_row, NAV_ROW_HEIGHT};
 
@@ -248,6 +249,7 @@ pub(super) fn favorites_section(
                 let is_selected = app.current_view == CurrentView::AccountFolder
                     && app.selected_folder_id == folder_id;
                 let menu_entity = entity.clone();
+                let folder_name = name.clone();
                 h_flex()
                     .id(SharedString::from(format!("fav-{acc_id}-{folder_id}")))
                     .h(px(NAV_ROW_HEIGHT))
@@ -286,42 +288,64 @@ pub(super) fn favorites_section(
                     .context_menu(move |menu, _, _| {
                         let menu_entity = menu_entity.clone();
                         if demo_mode {
-                            return menu
+                            let menu = menu
                                 .item(PopupMenuItem::new("全部标为已读").disabled(true))
                                 .item(PopupMenuItem::new("刷新此文件夹").disabled(true))
                                 .item(PopupMenuItem::new("移出收藏").disabled(true));
+                            return append_folder_export_menu_items(
+                                menu,
+                                menu_entity,
+                                true,
+                                acc_id,
+                                folder_id,
+                                folder_name.clone(),
+                            );
                         }
-                        menu.item(PopupMenuItem::new("全部标为已读").on_click({
-                            let e = menu_entity.clone();
-                            let path = path.clone();
-                            move |_, _, cx| {
-                                e.update(cx, |this, cx| {
-                                    this.mark_folder_all_read(acc_id, folder_id, path.clone(), cx);
-                                });
-                            }
-                        }))
-                        .item(PopupMenuItem::new("刷新此文件夹").on_click({
-                            let e = menu_entity.clone();
-                            let path = path.clone();
-                            move |_, _, cx| {
-                                e.update(cx, |this, cx| {
-                                    this.refresh_folder(acc_id, folder_id, path.clone(), cx);
-                                });
-                            }
-                        }))
-                        .item(PopupMenuItem::new("移出收藏").on_click({
-                            let e = menu_entity.clone();
-                            let path = path.clone();
-                            move |_, _, cx| {
-                                e.update(cx, |this, cx| {
-                                    this.mutate_preferences(cx, |prefs| {
-                                        prefs.sidebar_favorite_folders.retain(|r| {
-                                            !(r.account_id == acc_id && r.path == path)
+                        let menu = menu
+                            .item(PopupMenuItem::new("全部标为已读").on_click({
+                                let e = menu_entity.clone();
+                                let path = path.clone();
+                                move |_, _, cx| {
+                                    e.update(cx, |this, cx| {
+                                        this.mark_folder_all_read(
+                                            acc_id,
+                                            folder_id,
+                                            path.clone(),
+                                            cx,
+                                        );
+                                    });
+                                }
+                            }))
+                            .item(PopupMenuItem::new("刷新此文件夹").on_click({
+                                let e = menu_entity.clone();
+                                let path = path.clone();
+                                move |_, _, cx| {
+                                    e.update(cx, |this, cx| {
+                                        this.refresh_folder(acc_id, folder_id, path.clone(), cx);
+                                    });
+                                }
+                            }))
+                            .item(PopupMenuItem::new("移出收藏").on_click({
+                                let e = menu_entity.clone();
+                                let path = path.clone();
+                                move |_, _, cx| {
+                                    e.update(cx, |this, cx| {
+                                        this.mutate_preferences(cx, |prefs| {
+                                            prefs.sidebar_favorite_folders.retain(|r| {
+                                                !(r.account_id == acc_id && r.path == path)
+                                            });
                                         });
                                     });
-                                });
-                            }
-                        }))
+                                }
+                            }));
+                        append_folder_export_menu_items(
+                            menu,
+                            menu_entity,
+                            false,
+                            acc_id,
+                            folder_id,
+                            folder_name.clone(),
+                        )
                     })
             }))
         })
