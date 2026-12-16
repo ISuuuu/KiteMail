@@ -3060,3 +3060,775 @@ async fn persist_fetched_message_body_replaces_old_pgp_status_with_none() {
 
     harness.cleanup().await;
 }
+
+mod pop3_worker_tests {
+    use super::*;
+    use crate::config::SecurityMode;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{TcpListener, TcpStream};
+
+    #[derive(Clone)]
+    struct MockPop3Mail {
+        uid: String,
+        raw: Vec<u8>,
+    }
+
+    #[derive(Default)]
+    struct MockPop3State {
+        mails: Vec<MockPop3Mail>,
+        commands: Vec<String>,
+        deleted_uids_committed: Vec<String>,
+    }
+
+    async fn spawn_mock_pop3_server(
+        state: Arc<std::sync::Mutex<MockPop3State>>,
+    ) -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let state_conn = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut reader = BufReader::new(r);
+                    let _ = w.write_all(b"+OK mock POP3 ready\r\n").await;
+                    let mut pending_dele_indices: Vec<usize> = Vec::new();
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        let Ok(n) = reader.read_line(&mut line).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        let cmd = line.trim_end_matches(['\r', '\n']).to_string();
+                        state_conn.lock().unwrap().commands.push(cmd.clone());
+                        let upper = cmd.to_ascii_uppercase();
+                        if upper.starts_with("USER ") || upper.starts_with("PASS ") {
+                            let _ = w.write_all(b"+OK\r\n").await;
+                        } else if upper == "STAT" {
+                            let resp = {
+                                let st = state_conn.lock().unwrap();
+                                let total_bytes: usize = st.mails.iter().map(|m| m.raw.len()).sum();
+                                format!("+OK {} {}\r\n", st.mails.len(), total_bytes)
+                            };
+                            let _ = w.write_all(resp.as_bytes()).await;
+                        } else if upper == "UIDL" {
+                            let body = {
+                                let st = state_conn.lock().unwrap();
+                                let mut s = String::from("+OK\r\n");
+                                for (idx, mail) in st.mails.iter().enumerate() {
+                                    s.push_str(&format!("{} {}\r\n", idx + 1, mail.uid));
+                                }
+                                s.push_str(".\r\n");
+                                s
+                            };
+                            let _ = w.write_all(body.as_bytes()).await;
+                        } else if let Some(seq_str) = upper.strip_prefix("RETR ") {
+                            let seq = seq_str.trim().parse::<usize>().unwrap_or(0);
+                            let raw_opt = {
+                                let st = state_conn.lock().unwrap();
+                                seq.checked_sub(1)
+                                    .and_then(|i| st.mails.get(i))
+                                    .map(|m| m.raw.clone())
+                            };
+                            if let Some(raw) = raw_opt {
+                                let _ = w.write_all(b"+OK message follows\r\n").await;
+                                let text = String::from_utf8_lossy(&raw);
+                                for raw_line in text.split('\n') {
+                                    let trimmed = raw_line.trim_end_matches('\r');
+                                    if trimmed.starts_with('.') {
+                                        let _ = w.write_all(b".").await;
+                                    }
+                                    let _ = w.write_all(trimmed.as_bytes()).await;
+                                    let _ = w.write_all(b"\r\n").await;
+                                }
+                                let _ = w.write_all(b".\r\n").await;
+                            } else {
+                                let _ = w.write_all(b"-ERR no such message\r\n").await;
+                            }
+                        } else if let Some(seq_str) = upper.strip_prefix("DELE ") {
+                            let seq = seq_str.trim().parse::<usize>().unwrap_or(0);
+                            let valid = {
+                                let st = state_conn.lock().unwrap();
+                                seq >= 1 && seq <= st.mails.len()
+                            };
+                            if valid {
+                                pending_dele_indices.push(seq - 1);
+                                let _ = w.write_all(b"+OK marked deleted\r\n").await;
+                            } else {
+                                let _ = w.write_all(b"-ERR invalid seq\r\n").await;
+                            }
+                        } else if upper == "QUIT" {
+                            {
+                                let mut st = state_conn.lock().unwrap();
+                                pending_dele_indices.sort_unstable();
+                                pending_dele_indices.dedup();
+                                for idx in pending_dele_indices.drain(..).rev() {
+                                    if idx < st.mails.len() {
+                                        let removed = st.mails.remove(idx);
+                                        st.deleted_uids_committed.push(removed.uid);
+                                    }
+                                }
+                            }
+                            let _ = w.write_all(b"+OK bye\r\n").await;
+                            break;
+                        } else {
+                            let _ = w.write_all(b"-ERR unknown command\r\n").await;
+                        }
+                    }
+                });
+            }
+        });
+        (port, handle)
+    }
+
+    struct PlainTcpPop3Client {
+        reader: BufReader<TcpStream>,
+    }
+
+    impl PlainTcpPop3Client {
+        async fn connect(port: u16, user: &str, pass: &str) -> Result<Self, String> {
+            let stream = TcpStream::connect(("127.0.0.1", port))
+                .await
+                .map_err(|e| format!("connect failed: {e}"))?;
+            let mut client = Self {
+                reader: BufReader::new(stream),
+            };
+            let greeting = client.read_line_trimmed().await?;
+            if !greeting.starts_with("+OK") {
+                return Err(format!("bad greeting: {greeting}"));
+            }
+            client.cmd(&format!("USER {user}")).await?;
+            client.cmd(&format!("PASS {pass}")).await?;
+            Ok(client)
+        }
+
+        async fn read_line_trimmed(&mut self) -> Result<String, String> {
+            let mut line = String::new();
+            let n = self
+                .reader
+                .read_line(&mut line)
+                .await
+                .map_err(|e| format!("read error: {e}"))?;
+            if n == 0 {
+                return Err("eof".to_string());
+            }
+            Ok(line.trim_end_matches(['\r', '\n']).to_string())
+        }
+
+        async fn cmd(&mut self, command: &str) -> Result<String, String> {
+            self.reader
+                .get_mut()
+                .write_all(format!("{command}\r\n").as_bytes())
+                .await
+                .map_err(|e| format!("write error: {e}"))?;
+            self.reader
+                .get_mut()
+                .flush()
+                .await
+                .map_err(|e| format!("flush error: {e}"))?;
+            let line = self.read_line_trimmed().await?;
+            if !line.starts_with("+OK") {
+                return Err(format!("ERR {command}: {line}"));
+            }
+            Ok(line)
+        }
+
+        async fn read_multiline(&mut self) -> Result<Vec<u8>, String> {
+            let mut out = Vec::new();
+            loop {
+                let mut buf = Vec::new();
+                let n = self
+                    .reader
+                    .read_until(b'\n', &mut buf)
+                    .await
+                    .map_err(|e| format!("multiline read error: {e}"))?;
+                if n == 0 {
+                    return Err("multiline eof".to_string());
+                }
+                let trimmed = buf
+                    .strip_suffix(b"\n")
+                    .unwrap_or(&buf)
+                    .strip_suffix(b"\r")
+                    .unwrap_or(buf.strip_suffix(b"\n").unwrap_or(&buf));
+                if trimmed == b"." {
+                    break;
+                }
+                let unstuffed = trimmed.strip_prefix(b".").unwrap_or(trimmed);
+                out.extend_from_slice(unstuffed);
+                out.extend_from_slice(b"\r\n");
+            }
+            Ok(out)
+        }
+    }
+
+    impl Pop3SessionOps for PlainTcpPop3Client {
+        async fn uidl(&mut self) -> Result<Vec<crate::pop3::Pop3Uidl>, String> {
+            self.cmd("UIDL").await?;
+            let raw = self.read_multiline().await?;
+            let text = String::from_utf8_lossy(&raw);
+            let mut out = Vec::new();
+            for line in text.lines() {
+                let mut parts = line.split_whitespace();
+                if let (Some(seq_s), Some(uid)) = (parts.next(), parts.next()) {
+                    if let Ok(seq) = seq_s.parse::<usize>() {
+                        out.push(crate::pop3::Pop3Uidl {
+                            seq,
+                            uid: uid.to_string(),
+                        });
+                    }
+                }
+            }
+            Ok(out)
+        }
+
+        async fn retr(&mut self, seq: usize) -> Result<Vec<u8>, String> {
+            self.cmd(&format!("RETR {seq}")).await?;
+            self.read_multiline().await
+        }
+
+        async fn dele(&mut self, seq: usize) -> Result<(), String> {
+            self.cmd(&format!("DELE {seq}")).await?;
+            Ok(())
+        }
+
+        async fn quit(&mut self) -> Result<(), String> {
+            self.cmd("QUIT").await?;
+            Ok(())
+        }
+    }
+
+    fn make_pop3_account(
+        id: u32,
+        port: u16,
+        leave: bool,
+        delete_days: Option<u32>,
+    ) -> AccountConfig {
+        AccountConfig {
+            id,
+            auth_backend: AuthBackend::Pop3Smtp,
+            display_name: "POP3 Test".to_string(),
+            email: "pop@example.com".to_string(),
+            pop3_host: "127.0.0.1".to_string(),
+            pop3_port: port,
+            pop3_security: SecurityMode::StartTls,
+            pop3_username: "popuser".to_string(),
+            pop3_leave_on_server: leave,
+            pop3_delete_after_days: delete_days,
+            smtp_host: "127.0.0.1".to_string(),
+            smtp_port: 587,
+            smtp_security: SecurityMode::StartTls,
+            ..Default::default()
+        }
+    }
+
+    fn setup_pop3_ctx(
+        tag: &str,
+    ) -> (
+        PathBuf,
+        WorkerContext,
+        tokio::sync::mpsc::Receiver<WorkerEvent>,
+    ) {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("hylki-{tag}-{}-{unique}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let cache = CacheStore::open_for_data_dir(&root).unwrap();
+        let main_cache = CacheHandle::new(root.clone(), Some(cache));
+        let tokens = SharedTokenCache::for_data_dir(root.clone());
+        let tasks = TaskRegistry::default();
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let evt_tx = EventSender::new(tx, None);
+        let (internal_tx, _internal_rx) = tokio::sync::mpsc::channel(16);
+        let (local_write_tx, _local_write_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let background = BackgroundTasks::new(
+            root.clone(),
+            tokens.clone(),
+            tasks.clone(),
+            shutdown_rx.clone(),
+            evt_tx.clone(),
+        );
+        let imap_sessions =
+            ShortLivedImapPool::new(Duration::from_secs(5), tasks.clone(), shutdown_rx);
+        let ctx = WorkerContext {
+            data_dir: root.clone(),
+            main_cache,
+            tokens,
+            imap_sessions,
+            in_flight_bodies: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            outbox_pgp_overrides: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            outbox_pgp_passphrases: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            account_slots: SlotLocks::default(),
+            outbox_slots: SlotLocks::default(),
+            tasks,
+            background,
+            internal_tx,
+            local_write_tx,
+            evt_tx,
+        };
+        (root, ctx, rx)
+    }
+
+    #[tokio::test]
+    async fn pop3_sync_downloads_dedups_and_deletes_only_after_persist() {
+        let raw_with_att = concat!(
+            "From: Alice <alice@example.com>\r\n",
+            "To: pop@example.com\r\n",
+            "Subject: POP3 Attachment Mail\r\n",
+            "Message-ID: <pop3-1@example.com>\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/mixed; boundary=\"B1\"\r\n\r\n",
+            "--B1\r\n",
+            "Content-Type: text/plain; charset=\"utf-8\"\r\n\r\n",
+            "Hello from POP3!\r\n",
+            "--B1\r\n",
+            "Content-Type: text/plain; name=\"hello.txt\"\r\n",
+            "Content-Disposition: attachment; filename=\"hello.txt\"\r\n\r\n",
+            "att-payload\r\n",
+            "--B1--\r\n"
+        )
+        .as_bytes()
+        .to_vec();
+        let raw_two = b"From: Bob <bob@example.com>\r\nTo: pop@example.com\r\nSubject: Second\r\nMessage-ID: <pop3-2@example.com>\r\n\r\nBody two\r\n".to_vec();
+
+        let srv_state = Arc::new(std::sync::Mutex::new(MockPop3State {
+            mails: vec![
+                MockPop3Mail {
+                    uid: "uid-1".to_string(),
+                    raw: raw_with_att,
+                },
+                MockPop3Mail {
+                    uid: "uid-2".to_string(),
+                    raw: raw_two,
+                },
+            ],
+            ..Default::default()
+        }));
+        let (port, srv_handle) = spawn_mock_pop3_server(Arc::clone(&srv_state)).await;
+        let (root, ctx, _rx) = setup_pop3_ctx("pop3-sync-dedup");
+
+        let mut account = make_pop3_account(1, port, true, None);
+        config::save_accounts_in(&root, std::slice::from_ref(&account)).unwrap();
+        let acc_cl = account.clone();
+        let folders = ctx
+            .main_cache
+            .run(move |c| {
+                c.sync_account_registry(&[acc_cl])?;
+                c.ensure_pop3_standard_folders(1)
+            })
+            .await
+            .unwrap();
+        let inbox_id = folders.iter().find(|f| f.path == "INBOX").unwrap().id;
+        assert!(folders.iter().any(|f| f.path == "Sent"));
+        assert!(folders.iter().any(|f| f.path == "Drafts"));
+        assert!(folders.iter().any(|f| f.path == "Trash"));
+        assert!(folders.iter().any(|f| f.path == "Junk"));
+        assert!(folders.iter().any(|f| f.path == "Archive"));
+
+        // 1. 首次同步：leave_on_server = true，下载 2 封、入库正文与附件、不发 DELE。
+        let mut client1 = PlainTcpPop3Client::connect(port, "popuser", "pw")
+            .await
+            .unwrap();
+        let count1 = sync_pop3_inbox_with_session(
+            &root,
+            &ctx.main_cache,
+            &account,
+            inbox_id,
+            1_700_000_000,
+            &mut client1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(count1, 2);
+        assert!(srv_state.lock().unwrap().deleted_uids_committed.is_empty());
+
+        let page1 = ctx
+            .main_cache
+            .run(move |c| c.list_messages_page(inbox_id, "", 0, 20))
+            .await
+            .unwrap();
+        assert_eq!(page1.total, 2);
+        let att_msg_id = page1
+            .items
+            .iter()
+            .find(|m| m.subject == "POP3 Attachment Mail")
+            .unwrap()
+            .id;
+        let (detail, _, body_loaded) = ctx
+            .main_cache
+            .run(move |c| c.get_message_detail_ordered(att_msg_id, true))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(body_loaded);
+        assert!(detail.body_text.contains("Hello from POP3!"));
+        assert_eq!(detail.attachments.len(), 1);
+        assert_eq!(detail.attachments[0].filename, "hello.txt");
+
+        // 2. 服务端新增第 3 封，重复同步不得重复入库 uid-1 / uid-2。
+        srv_state.lock().unwrap().mails.push(MockPop3Mail {
+            uid: "uid-3".to_string(),
+            raw: b"From: Carol <carol@example.com>\r\nSubject: Third\r\nMessage-ID: <pop3-3@example.com>\r\n\r\nBody three\r\n".to_vec(),
+        });
+        srv_state.lock().unwrap().commands.clear();
+        let mut client2 = PlainTcpPop3Client::connect(port, "popuser", "pw")
+            .await
+            .unwrap();
+        let count2 = sync_pop3_inbox_with_session(
+            &root,
+            &ctx.main_cache,
+            &account,
+            inbox_id,
+            1_700_000_100,
+            &mut client2,
+        )
+        .await
+        .unwrap();
+        assert_eq!(count2, 1);
+        let retr_cmds: Vec<String> = srv_state
+            .lock()
+            .unwrap()
+            .commands
+            .iter()
+            .filter(|c| c.starts_with("RETR"))
+            .cloned()
+            .collect();
+        assert_eq!(retr_cmds, vec!["RETR 3".to_string()]);
+        let page2 = ctx
+            .main_cache
+            .run(move |c| c.list_messages_page(inbox_id, "", 0, 20))
+            .await
+            .unwrap();
+        assert_eq!(page2.total, 3);
+
+        // 3. 若本地落盘失败（例如传入不存在的 folder_id），绝不发送 DELE。
+        srv_state.lock().unwrap().mails.push(MockPop3Mail {
+            uid: "uid-4-fail".to_string(),
+            raw: b"From: Dave <dave@example.com>\r\nSubject: Fail\r\n\r\nBody\r\n".to_vec(),
+        });
+        account.pop3_leave_on_server = false;
+        let mut client_fail = PlainTcpPop3Client::connect(port, "popuser", "pw")
+            .await
+            .unwrap();
+        let fail_res = sync_pop3_inbox_with_session(
+            &root,
+            &ctx.main_cache,
+            &account,
+            999_999,
+            1_700_000_200,
+            &mut client_fail,
+        )
+        .await;
+        assert!(fail_res.is_err());
+        assert!(srv_state.lock().unwrap().deleted_uids_committed.is_empty());
+
+        // 4. 正常同步且 pop3_leave_on_server = false：落盘后再 DELE + QUIT，本地缓存全部保留。
+        let mut client3 = PlainTcpPop3Client::connect(port, "popuser", "pw")
+            .await
+            .unwrap();
+        let count3 = sync_pop3_inbox_with_session(
+            &root,
+            &ctx.main_cache,
+            &account,
+            inbox_id,
+            1_700_000_300,
+            &mut client3,
+        )
+        .await
+        .unwrap();
+        assert_eq!(count3, 1);
+        {
+            let st = srv_state.lock().unwrap();
+            assert!(
+                st.mails.is_empty(),
+                "server mails should be deleted on QUIT"
+            );
+            assert_eq!(st.deleted_uids_committed.len(), 4);
+        }
+
+        let page3 = ctx
+            .main_cache
+            .run(move |c| c.list_messages_page(inbox_id, "", 0, 20))
+            .await
+            .unwrap();
+        assert_eq!(page3.total, 4);
+
+        srv_handle.abort();
+        ctx.main_cache.checkpoint_and_close(true, true).await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn pop3_delete_after_days_cleans_only_expired_uidls() {
+        let srv_state = Arc::new(std::sync::Mutex::new(MockPop3State {
+            mails: vec![
+                MockPop3Mail {
+                    uid: "uid-old".to_string(),
+                    raw: b"From: a@example.com\r\nSubject: Old\r\n\r\nold\r\n".to_vec(),
+                },
+                MockPop3Mail {
+                    uid: "uid-fresh".to_string(),
+                    raw: b"From: b@example.com\r\nSubject: Fresh\r\n\r\nfresh\r\n".to_vec(),
+                },
+            ],
+            ..Default::default()
+        }));
+        let (port, srv_handle) = spawn_mock_pop3_server(Arc::clone(&srv_state)).await;
+        let (root, ctx, _rx) = setup_pop3_ctx("pop3-expire");
+
+        let account = make_pop3_account(1, port, true, Some(7));
+        let acc_cl = account.clone();
+        let folders = ctx
+            .main_cache
+            .run(move |c| {
+                c.sync_account_registry(&[acc_cl])?;
+                c.ensure_pop3_standard_folders(1)
+            })
+            .await
+            .unwrap();
+        let inbox_id = folders.iter().find(|f| f.path == "INBOX").unwrap().id;
+
+        // 预先将 uid-old 记在 10 天前、uid-fresh 记在 2 天前。
+        let now_ts = 1_700_000_000i64;
+        ctx.main_cache
+            .run(move |c| {
+                c.record_pop3_uidls(1, &["uid-old"], now_ts - 10 * 86_400, false)?;
+                c.record_pop3_uidls(1, &["uid-fresh"], now_ts - 2 * 86_400, false)
+            })
+            .await
+            .unwrap();
+
+        let mut client = PlainTcpPop3Client::connect(port, "popuser", "pw")
+            .await
+            .unwrap();
+        let imported = sync_pop3_inbox_with_session(
+            &root,
+            &ctx.main_cache,
+            &account,
+            inbox_id,
+            now_ts,
+            &mut client,
+        )
+        .await
+        .unwrap();
+        assert_eq!(imported, 0);
+
+        {
+            let st = srv_state.lock().unwrap();
+            assert_eq!(st.deleted_uids_committed, vec!["uid-old".to_string()]);
+            assert_eq!(st.mails.len(), 1);
+            assert_eq!(st.mails[0].uid, "uid-fresh");
+        }
+        let pending_del = ctx
+            .main_cache
+            .run(|c| c.list_pending_delete_pop3_uidls(1))
+            .await
+            .unwrap();
+        assert!(!pending_del.contains("uid-old"));
+        assert!(pending_del.contains("uid-fresh"));
+
+        srv_handle.abort();
+        ctx.main_cache.checkpoint_and_close(true, true).await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn pop3_local_interactions_sent_save_and_watcher_disabled() {
+        let (root, ctx, mut rx) = setup_pop3_ctx("pop3-local-ops");
+        let account = make_pop3_account(1, 995, true, None);
+        config::save_accounts_in(&root, std::slice::from_ref(&account)).unwrap();
+        let acc_cl = account.clone();
+        let folders = ctx
+            .main_cache
+            .run(move |c| {
+                c.sync_account_registry(&[acc_cl])?;
+                c.ensure_pop3_standard_folders(1)
+            })
+            .await
+            .unwrap();
+        let inbox_id = folders.iter().find(|f| f.path == "INBOX").unwrap().id;
+        let sent_id = folders.iter().find(|f| f.path == "Sent").unwrap().id;
+
+        // 1. 不启用 POP3 IDLE watcher。
+        let mut watchers = HashMap::new();
+        let (_sh_tx, sh_rx) = tokio::sync::watch::channel(false);
+        refresh_account_watcher(
+            &mut watchers,
+            &root,
+            &ctx.tokens,
+            &account,
+            &ctx.internal_tx,
+            &sh_rx,
+        )
+        .await;
+        assert!(
+            watchers.is_empty(),
+            "POP3 account must not spawn IDLE watcher"
+        );
+
+        // 2. 跳过 IMAP Sent APPEND，并直接保存发件到本地 Sent 文件夹。
+        assert_eq!(
+            resolve_imap_sent_append_target(&account, Some("Sent".to_string())),
+            None
+        );
+        let sent_raw = b"From: pop@example.com\r\nTo: peer@example.com\r\nSubject: Outgoing POP3\r\nMessage-ID: <sent-pop3@example.com>\r\n\r\nSent body\r\n";
+        let (sent_hdr, sent_body) =
+            parse_rfc822_for_local_cache(sent_raw, &[], false, 1_700_000_050, false)
+                .await
+                .unwrap();
+        ctx.main_cache
+            .run(move |c| {
+                c.save_local_sent_message(1, sent_id, sent_hdr, &sent_body, 1_700_000_050)
+            })
+            .await
+            .unwrap();
+        let sent_page = ctx
+            .main_cache
+            .run(move |c| c.list_messages_page(sent_id, "", 0, 20))
+            .await
+            .unwrap();
+        assert_eq!(sent_page.total, 1);
+        assert!(!sent_page.items[0].unread);
+
+        // 3. 入库一封收件箱邮件，测试本地标记已读/星标、移动/归档/删除、撤销移动、清空文件夹均不报错。
+        let in_raw = b"From: sender@example.com\r\nTo: pop@example.com\r\nSubject: Local Ops\r\nMessage-ID: <local-ops@example.com>\r\n\r\nLocal body\r\n";
+        let (in_hdr, in_body) =
+            parse_rfc822_for_local_cache(in_raw, &[], true, 1_700_000_060, false)
+                .await
+                .unwrap();
+        let msg_id = ctx
+            .main_cache
+            .run(move |c| {
+                c.commit_pop3_message(1, inbox_id, in_hdr, &in_body, "uid-local", 1_700_000_060)
+            })
+            .await
+            .unwrap();
+
+        handle_local_write_cmd(
+            &ctx,
+            LocalWriteCmd::SetSeen {
+                account_id: 1,
+                folder_path: "INBOX".to_string(),
+                message_id: msg_id,
+                uid: 1,
+                seen: true,
+            },
+        )
+        .await;
+        handle_local_write_cmd(
+            &ctx,
+            LocalWriteCmd::SetFlagged {
+                account_id: 1,
+                folder_path: "INBOX".to_string(),
+                message_id: msg_id,
+                uid: 1,
+                flagged: true,
+            },
+        )
+        .await;
+        let (detail, _, _) = ctx
+            .main_cache
+            .run(move |c| c.get_message_detail_ordered(msg_id, true))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(detail.flagged);
+
+        move_message_inner(
+            &ctx.data_dir,
+            &ctx.main_cache,
+            &ctx.tokens,
+            1,
+            msg_id,
+            MoveTarget::Archive,
+            Some(&ctx.background),
+            None,
+            &ctx.evt_tx,
+        )
+        .await;
+        let (detail_arch, _, _) = ctx
+            .main_cache
+            .run(move |c| c.get_message_detail_ordered(msg_id, true))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(detail_arch.folder_path, "Archive");
+
+        handle_undo_message_move(
+            &ctx,
+            1,
+            "<local-ops@example.com>".to_string(),
+            "Archive".to_string(),
+            "INBOX".to_string(),
+        )
+        .await;
+        let (detail_undo, _, _) = ctx
+            .main_cache
+            .run(move |c| c.get_message_detail_ordered(msg_id, true))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(detail_undo.folder_path, "INBOX");
+
+        // 移入 Trash，再次删除则永久清理。
+        move_message_inner(
+            &ctx.data_dir,
+            &ctx.main_cache,
+            &ctx.tokens,
+            1,
+            msg_id,
+            MoveTarget::Trash,
+            Some(&ctx.background),
+            None,
+            &ctx.evt_tx,
+        )
+        .await;
+        move_message_inner(
+            &ctx.data_dir,
+            &ctx.main_cache,
+            &ctx.tokens,
+            1,
+            msg_id,
+            MoveTarget::Trash,
+            Some(&ctx.background),
+            None,
+            &ctx.evt_tx,
+        )
+        .await;
+        let gone = ctx
+            .main_cache
+            .run(move |c| c.get_message_detail_ordered(msg_id, true))
+            .await
+            .unwrap();
+        assert!(gone.is_none());
+
+        handle_mark_folder_all_read(&ctx, 1, sent_id, "Sent".to_string()).await;
+        handle_empty_folder(&ctx, 1, sent_id, "Sent".to_string()).await;
+        let sent_after_empty = ctx
+            .main_cache
+            .run(move |c| c.list_messages_page(sent_id, "", 0, 20))
+            .await
+            .unwrap();
+        assert_eq!(sent_after_empty.total, 0);
+
+        let mut errs = Vec::new();
+        while let Ok(evt) = rx.try_recv() {
+            if let WorkerEvent::Error { message, .. } = evt {
+                errs.push(message);
+            }
+        }
+        assert!(errs.is_empty(), "POP3 local ops produced errors: {errs:?}");
+
+        ctx.imap_sessions.close_all().await;
+        ctx.tasks.abort_all();
+        ctx.main_cache.checkpoint_and_close(true, true).await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

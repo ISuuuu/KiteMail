@@ -485,3 +485,78 @@ fn clear_message_bodies_and_prune_vacuum_reclaim_space() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn pop3_uidls_cursor_migration_and_local_move_preserve_body_and_attachments() {
+    let mut db = AccountDb::open_in_memory(1, 1).unwrap();
+    // 模拟旧库版本 3（未建 pop3_uidls 表）再执行迁移。
+    db.mail_conn
+        .execute_batch("DROP TABLE IF EXISTS pop3_uidls; PRAGMA user_version = 3;")
+        .unwrap();
+    AccountDb::migrate_mail_schema(&db.mail_conn).unwrap();
+
+    // 标准文件夹初始化幂等且保留 uid_validity = 1。
+    let folders = db.ensure_pop3_standard_folders().unwrap();
+    let paths: Vec<&str> = folders.iter().map(|f| f.path.as_str()).collect();
+    for required in ["INBOX", "Sent", "Drafts", "Trash", "Junk", "Archive"] {
+        assert!(paths.contains(&required), "missing folder {required}");
+    }
+    let (_, inbox_local_id) = decode_scoped_id(folders[0].id).unwrap();
+
+    // POP3 UIDL 游标读写与到期清理查询。
+    db.record_pop3_uidls(&["uid-old", "uid-recent"], 1_000, false)
+        .unwrap();
+    db.record_pop3_uidls(&["uid-recent"], 2_000, false).unwrap();
+    let seen = db.list_seen_pop3_uidls().unwrap();
+    assert_eq!(seen.len(), 2);
+    // first_seen_ts 应保持首次记录的 1_000（不被后续重复写入覆盖）。
+    assert_eq!(
+        db.list_pop3_uidls_due_for_delete(1_500).unwrap(),
+        vec!["uid-old".to_string(), "uid-recent".to_string()]
+    );
+    db.mark_pop3_uidls_deleted_on_server(&["uid-old".to_string()])
+        .unwrap();
+    assert_eq!(
+        db.list_pop3_uidls_due_for_delete(1_500).unwrap(),
+        vec!["uid-recent".to_string()]
+    );
+
+    // 写入带正文与附件的 POP3 邮件，再本地移动到 Archive，正文/附件应完整保留。
+    let header = mk_header(0, "<pop3-move@example.com>", "POP3 Move");
+    let body = crate::FetchedMessageBody {
+        body_text: "Full POP3 body".to_string(),
+        body_html: Some("<p>Full POP3 body</p>".to_string()),
+        attachments: vec![crate::cache::CachedAttachmentInput::downloaded(
+            "note.txt",
+            "text/plain",
+            b"hello-pop3".to_vec(),
+        )],
+        ..Default::default()
+    };
+    let ext_msg_id = db
+        .commit_pop3_message(inbox_local_id, header, &body, "uid-move", 3_000)
+        .unwrap();
+    let (_, local_msg_id) = decode_scoped_id(ext_msg_id).unwrap();
+    assert!(db.list_seen_pop3_uidls().unwrap().contains("uid-move"));
+
+    db.move_message_within_account(local_msg_id, "Archive")
+        .unwrap();
+    let (detail, _, body_loaded) = db
+        .get_message_detail_ordered(local_msg_id, true)
+        .unwrap()
+        .unwrap();
+    assert!(body_loaded);
+    assert_eq!(detail.folder_path, "Archive");
+    assert_eq!(detail.body_text, "Full POP3 body");
+    assert_eq!(detail.attachments.len(), 1);
+    assert_eq!(detail.attachments[0].filename, "note.txt");
+    let (_, att_local_id) = decode_scoped_id(detail.attachments[0].id).unwrap();
+    let (_, _, att_bytes) = db.get_attachment_bytes(att_local_id).unwrap().unwrap();
+    assert_eq!(att_bytes, b"hello-pop3");
+
+    let folders_after = db.list_folders().unwrap();
+    let inbox_after = folders_after.iter().find(|f| f.path == "INBOX").unwrap();
+    let archive_after = folders_after.iter().find(|f| f.path == "Archive").unwrap();
+    assert_eq!(inbox_after.total_count, 0);
+    assert_eq!(archive_after.total_count, 1);
+}

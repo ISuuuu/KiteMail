@@ -1889,3 +1889,89 @@ fn manual_proxy_preferences_defaults_legacy_toml_and_sanitize() {
     assert_eq!(invalid_prefs.proxy_mode, "system");
     assert_eq!(invalid_prefs.manual_proxy_scheme, "http");
 }
+
+#[test]
+fn pop3_account_legacy_deserialization_and_roundtrip() {
+    let base = std::env::temp_dir().join(format!("hylki-pop3-cfg-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+
+    // 旧版 accounts.toml 缺少 POP3 字段时应平滑反序列化并填充默认值。
+    let legacy_toml = r#"
+[[accounts]]
+id = 1
+display_name = "Legacy"
+email = "legacy@example.com"
+imap_host = "imap.example.com"
+imap_port = 993
+imap_security = "Tls"
+imap_username = "legacy@example.com"
+smtp_host = "smtp.example.com"
+smtp_port = 465
+smtp_security = "Tls"
+smtp_username = "legacy@example.com"
+smtp_separate_credentials = false
+"#;
+    fs::write(accounts_file_in(&base), legacy_toml).unwrap();
+    let loaded = load_accounts_in(&base).expect("load legacy account without pop3 fields");
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].auth_backend, AuthBackend::Password);
+    assert_eq!(loaded[0].pop3_host, "");
+    assert_eq!(loaded[0].pop3_port, 995);
+    assert_eq!(loaded[0].pop3_security, SecurityMode::Tls);
+    assert_eq!(loaded[0].pop3_username, "");
+    assert!(loaded[0].pop3_leave_on_server);
+    assert_eq!(loaded[0].pop3_delete_after_days, None);
+
+    // Pop3Smtp 新字段完整往返序列化与反序列化。
+    let pop3_acc = AccountConfig {
+        id: 2,
+        auth_backend: AuthBackend::Pop3Smtp,
+        display_name: "POP3 User".to_string(),
+        email: "popuser@example.com".to_string(),
+        pop3_host: "pop.example.com".to_string(),
+        pop3_port: 110,
+        pop3_security: SecurityMode::StartTls,
+        pop3_username: "popuser".to_string(),
+        pop3_leave_on_server: false,
+        pop3_delete_after_days: Some(14),
+        smtp_host: "smtp.example.com".to_string(),
+        smtp_port: 587,
+        smtp_security: SecurityMode::StartTls,
+        smtp_username: "smtpuser".to_string(),
+        smtp_separate_credentials: true,
+        ..Default::default()
+    };
+    save_accounts_in(&base, std::slice::from_ref(&pop3_acc)).expect("save pop3 account");
+    let reloaded = load_accounts_in(&base).expect("reload pop3 account");
+    assert_eq!(reloaded, vec![pop3_acc.clone()]);
+
+    // Pop3Smtp 按 POP3 端点 + 用户名判重（忽略大小写与前后空白）。
+    let mut same = pop3_acc.clone();
+    same.pop3_host = " POP.EXAMPLE.COM ".to_string();
+    same.pop3_username = " popuser ".to_string();
+    assert!(same_server_endpoints(&pop3_acc, &same));
+    assert!(same_credential_endpoint(&pop3_acc, &same));
+
+    let mut diff_host = pop3_acc.clone();
+    diff_host.pop3_host = "pop2.example.com".to_string();
+    assert!(!same_server_endpoints(&pop3_acc, &diff_host));
+
+    let mut diff_port = pop3_acc.clone();
+    diff_port.pop3_port = 995;
+    assert!(!same_server_endpoints(&pop3_acc, &diff_port));
+
+    let mut diff_sec = pop3_acc.clone();
+    diff_sec.pop3_security = SecurityMode::Tls;
+    assert!(!same_server_endpoints(&pop3_acc, &diff_sec));
+
+    let mut diff_user = pop3_acc.clone();
+    diff_user.pop3_username = "otheruser".to_string();
+    assert!(!same_server_endpoints(&pop3_acc, &diff_user));
+
+    let mut diff_backend = pop3_acc.clone();
+    diff_backend.auth_backend = AuthBackend::Password;
+    assert!(!same_server_endpoints(&pop3_acc, &diff_backend));
+
+    let _ = fs::remove_dir_all(&base);
+}

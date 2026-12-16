@@ -3109,41 +3109,44 @@ async fn handle_local_write_cmd(ctx: &WorkerContext, cmd: LocalWriteCmd) {
                     });
                 }
                 if let Ok(account) = load_account_config_async(&ctx.data_dir, account_id).await {
-                    let remote_id = if account.auth_backend == AuthBackend::MicrosoftGraphOAuth2 {
-                        remote_id_opt
-                    } else {
-                        None
-                    };
-                    let uid_validity = if account.auth_backend == AuthBackend::Password {
-                        expected_uid_validity
-                    } else {
-                        None
-                    };
-                    let data_dir_cl = ctx.data_dir.clone();
-                    let tokens_cl = ctx.tokens.clone();
-                    let imap_sessions_cl = ctx.imap_sessions.clone();
-                    let evt_tx_cl = ctx.evt_tx.clone();
-                    spawn_in_account_slot(ctx, account_id, move |_ctx| async move {
-                        if let Err(e) = push_message_flag_to_server(
-                            &data_dir_cl,
-                            &tokens_cl,
-                            &account,
-                            remote_id,
-                            &folder_path,
-                            uid,
-                            MessageFlagKind::Seen,
-                            seen,
-                            uid_validity,
-                            Some(ImapSessionTarget::Pool(&imap_sessions_cl)),
-                        )
-                        .await
+                    if account.auth_backend != AuthBackend::Pop3Smtp {
+                        let remote_id = if account.auth_backend == AuthBackend::MicrosoftGraphOAuth2
                         {
-                            let _ = evt_tx_cl.send(WorkerEvent::Error {
-                                account_id: Some(account_id),
-                                message: format!("[{}] {e}", account.email),
-                            });
-                        }
-                    });
+                            remote_id_opt
+                        } else {
+                            None
+                        };
+                        let uid_validity = if account.auth_backend == AuthBackend::Password {
+                            expected_uid_validity
+                        } else {
+                            None
+                        };
+                        let data_dir_cl = ctx.data_dir.clone();
+                        let tokens_cl = ctx.tokens.clone();
+                        let imap_sessions_cl = ctx.imap_sessions.clone();
+                        let evt_tx_cl = ctx.evt_tx.clone();
+                        spawn_in_account_slot(ctx, account_id, move |_ctx| async move {
+                            if let Err(e) = push_message_flag_to_server(
+                                &data_dir_cl,
+                                &tokens_cl,
+                                &account,
+                                remote_id,
+                                &folder_path,
+                                uid,
+                                MessageFlagKind::Seen,
+                                seen,
+                                uid_validity,
+                                Some(ImapSessionTarget::Pool(&imap_sessions_cl)),
+                            )
+                            .await
+                            {
+                                let _ = evt_tx_cl.send(WorkerEvent::Error {
+                                    account_id: Some(account_id),
+                                    message: format!("[{}] {e}", account.email),
+                                });
+                            }
+                        });
+                    }
                 }
             }
         }
@@ -3175,41 +3178,44 @@ async fn handle_local_write_cmd(ctx: &WorkerContext, cmd: LocalWriteCmd) {
                     let _ = evt_tx.send(WorkerEvent::MessageBodyLoaded(updated));
                 }
                 if let Ok(account) = load_account_config_async(&ctx.data_dir, account_id).await {
-                    let remote_id = if account.auth_backend == AuthBackend::MicrosoftGraphOAuth2 {
-                        remote_id_opt
-                    } else {
-                        None
-                    };
-                    let uid_validity = if account.auth_backend == AuthBackend::Password {
-                        expected_uid_validity
-                    } else {
-                        None
-                    };
-                    let data_dir_cl = ctx.data_dir.clone();
-                    let tokens_cl = ctx.tokens.clone();
-                    let imap_sessions_cl = ctx.imap_sessions.clone();
-                    let evt_tx_cl = ctx.evt_tx.clone();
-                    spawn_in_account_slot(ctx, account_id, move |_ctx| async move {
-                        if let Err(e) = push_message_flag_to_server(
-                            &data_dir_cl,
-                            &tokens_cl,
-                            &account,
-                            remote_id,
-                            &folder_path,
-                            uid,
-                            MessageFlagKind::Flagged,
-                            flagged,
-                            uid_validity,
-                            Some(ImapSessionTarget::Pool(&imap_sessions_cl)),
-                        )
-                        .await
+                    if account.auth_backend != AuthBackend::Pop3Smtp {
+                        let remote_id = if account.auth_backend == AuthBackend::MicrosoftGraphOAuth2
                         {
-                            let _ = evt_tx_cl.send(WorkerEvent::Error {
-                                account_id: Some(account_id),
-                                message: format!("[{}] {e}", account.email),
-                            });
-                        }
-                    });
+                            remote_id_opt
+                        } else {
+                            None
+                        };
+                        let uid_validity = if account.auth_backend == AuthBackend::Password {
+                            expected_uid_validity
+                        } else {
+                            None
+                        };
+                        let data_dir_cl = ctx.data_dir.clone();
+                        let tokens_cl = ctx.tokens.clone();
+                        let imap_sessions_cl = ctx.imap_sessions.clone();
+                        let evt_tx_cl = ctx.evt_tx.clone();
+                        spawn_in_account_slot(ctx, account_id, move |_ctx| async move {
+                            if let Err(e) = push_message_flag_to_server(
+                                &data_dir_cl,
+                                &tokens_cl,
+                                &account,
+                                remote_id,
+                                &folder_path,
+                                uid,
+                                MessageFlagKind::Flagged,
+                                flagged,
+                                uid_validity,
+                                Some(ImapSessionTarget::Pool(&imap_sessions_cl)),
+                            )
+                            .await
+                            {
+                                let _ = evt_tx_cl.send(WorkerEvent::Error {
+                                    account_id: Some(account_id),
+                                    message: format!("[{}] {e}", account.email),
+                                });
+                            }
+                        });
+                    }
                 }
             }
         }
@@ -3459,4 +3465,19 @@ fn load_account_config(data_dir: &Path, account_id: u32) -> Result<AccountConfig
         .into_iter()
         .find(|a| a.id == account_id)
         .ok_or_else(|| format!("找不到账号 ID {account_id}"))
+}
+
+pub(super) fn effective_smtp_account(account: &AccountConfig) -> AccountConfig {
+    let mut cfg = account.clone();
+    if cfg.auth_backend == AuthBackend::Pop3Smtp
+        && !cfg.smtp_separate_credentials
+        && cfg.imap_username.trim().is_empty()
+    {
+        cfg.imap_username = if cfg.pop3_username.trim().is_empty() {
+            cfg.email.clone()
+        } else {
+            cfg.pop3_username.clone()
+        };
+    }
+    cfg
 }

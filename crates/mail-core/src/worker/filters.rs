@@ -369,6 +369,7 @@ pub(super) async fn push_message_flag_to_server(
             .await
             .unwrap_or_else(|e| Err(format!("Graph 任务异常: {e}")))
         }
+        AuthBackend::Pop3Smtp => Ok(()),
         AuthBackend::Password => {
             let sec = load_account_secrets_async(data_dir, account).await?;
             let keyword = match kind {

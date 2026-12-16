@@ -24,6 +24,23 @@ pub enum AuthBackend {
     #[default]
     Password,
     MicrosoftGraphOAuth2,
+    Pop3Smtp,
+}
+
+fn default_pop3_port() -> u16 {
+    995
+}
+
+fn is_default_pop3_port(port: &u16) -> bool {
+    *port == 995
+}
+
+fn is_default_tls(mode: &SecurityMode) -> bool {
+    *mode == SecurityMode::Tls
+}
+
+fn is_true(val: &bool) -> bool {
+    *val
 }
 
 /// 发信别名配置。
@@ -118,6 +135,27 @@ pub struct AccountConfig {
     pub imap_port: u16,
     pub imap_security: SecurityMode,
     pub imap_username: String,
+    /// POP3 入站服务器主机名（`auth_backend == Pop3Smtp` 时使用）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pop3_host: String,
+    /// POP3 入站端口（默认 `995`）。
+    #[serde(
+        default = "default_pop3_port",
+        skip_serializing_if = "is_default_pop3_port"
+    )]
+    pub pop3_port: u16,
+    /// POP3 传输加密模式（默认 `SecurityMode::Tls`）。
+    #[serde(default, skip_serializing_if = "is_default_tls")]
+    pub pop3_security: SecurityMode,
+    /// POP3 登录用户名。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pop3_username: String,
+    /// POP3 收信后是否在服务端保留副本（默认 `true`）。
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub pop3_leave_on_server: bool,
+    /// POP3 在服务端保留副本的天数；`Some(n)` 表示在首次同步 `n` 天后自动从服务器删除。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pop3_delete_after_days: Option<u32>,
     pub smtp_host: String,
     pub smtp_port: u16,
     pub smtp_security: SecurityMode,
@@ -257,6 +295,12 @@ impl Default for AccountConfig {
             imap_port: 993,
             imap_security: SecurityMode::Tls,
             imap_username: String::new(),
+            pop3_host: String::new(),
+            pop3_port: 995,
+            pop3_security: SecurityMode::Tls,
+            pop3_username: String::new(),
+            pop3_leave_on_server: true,
+            pop3_delete_after_days: None,
             smtp_host: String::new(),
             smtp_port: 465,
             smtp_security: SecurityMode::Tls,
@@ -406,13 +450,24 @@ pub fn same_credential_endpoint(a: &AccountConfig, b: &AccountConfig) -> bool {
 }
 
 pub fn same_server_endpoints(a: &AccountConfig, b: &AccountConfig) -> bool {
+    let inbound_same = match a.auth_backend {
+        AuthBackend::Pop3Smtp => {
+            a.pop3_host.trim().eq_ignore_ascii_case(b.pop3_host.trim())
+                && a.pop3_port == b.pop3_port
+                && a.pop3_security == b.pop3_security
+                && a.pop3_username.trim() == b.pop3_username.trim()
+        }
+        AuthBackend::Password | AuthBackend::MicrosoftGraphOAuth2 => {
+            a.imap_host.trim().eq_ignore_ascii_case(b.imap_host.trim())
+                && a.imap_port == b.imap_port
+                && a.imap_security == b.imap_security
+                && a.imap_username.trim() == b.imap_username.trim()
+        }
+    };
     a.email.trim().eq_ignore_ascii_case(b.email.trim())
         && a.auth_backend == b.auth_backend
         && normalized_oauth_client_id(a) == normalized_oauth_client_id(b)
-        && a.imap_host.trim().eq_ignore_ascii_case(b.imap_host.trim())
-        && a.imap_port == b.imap_port
-        && a.imap_security == b.imap_security
-        && a.imap_username.trim() == b.imap_username.trim()
+        && inbound_same
         && a.smtp_host.trim().eq_ignore_ascii_case(b.smtp_host.trim())
         && a.smtp_port == b.smtp_port
         && a.smtp_security == b.smtp_security

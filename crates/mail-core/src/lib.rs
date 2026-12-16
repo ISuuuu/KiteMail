@@ -33,8 +33,7 @@ pub mod merge;
 pub mod mime;
 pub mod oauth;
 pub mod pgp;
-/// 预留 POP3 客户端（默认发布构建隐藏；需启用 `experimental-protocols` 特性或测试构建）。
-#[cfg(any(test, feature = "experimental-protocols"))]
+/// POP3 客户端。
 pub mod pop3;
 pub mod proxy;
 pub mod receipt;

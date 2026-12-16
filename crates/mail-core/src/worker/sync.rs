@@ -813,7 +813,10 @@ pub(super) async fn refresh_account_watcher(
         .await
         .map(|p| p.push_enabled)
         .unwrap_or(true);
-    if account.enabled && account.effective_push(global_push) {
+    if account.enabled
+        && account.auth_backend != AuthBackend::Pop3Smtp
+        && account.effective_push(global_push)
+    {
         spawn_account_idle_watcher(
             watchers,
             data_dir.to_path_buf(),
@@ -974,6 +977,7 @@ async fn run_account_push_watcher(
                 run_graph_fast_poll_fallback(&tokens, &account, &internal_tx, &mut shutdown_rx)
                     .await;
             }
+            AuthBackend::Pop3Smtp => break,
         }
 
         if !sleep_or_shutdown(backoff, &mut shutdown_rx).await {
@@ -1075,6 +1079,7 @@ async fn sync_folder_headers_quietly(
                 })
                 .await
         }
+        AuthBackend::Pop3Smtp => Ok(()),
         AuthBackend::Password => {
             let sec = load_account_secrets_async(data_dir, account).await?;
             let (cached_validity, cached_uids) = cache
@@ -1209,6 +1214,7 @@ async fn auto_empty_after_sync(
                 Ok(token) => graph_auto_empty(&token, &plan).await,
                 Err(e) => (Vec::new(), Some(e)),
             },
+            AuthBackend::Pop3Smtp => (plan.uids(), None),
             AuthBackend::Password => match load_account_secrets_async(data_dir, account).await {
                 Ok(sec) => {
                     let target_uids = plan.uids();
@@ -1409,6 +1415,21 @@ pub(super) async fn sync_account_inner(
                         return;
                     }
                 },
+                Err(e) => {
+                    let _ = evt_tx.send(WorkerEvent::Error {
+                        account_id: Some(account_id),
+                        message: format!("[{}] {e}", account.email),
+                    });
+                    return;
+                }
+            }
+        }
+        AuthBackend::Pop3Smtp => {
+            match cache
+                .run(move |c| c.ensure_pop3_standard_folders(account_id))
+                .await
+            {
+                Ok(f) => f,
                 Err(e) => {
                     let _ = evt_tx.send(WorkerEvent::Error {
                         account_id: Some(account_id),
@@ -1734,6 +1755,13 @@ pub(super) async fn sync_folder_inner(
                 Err(e) => Err(e),
             }
         }
+        AuthBackend::Pop3Smtp => {
+            if !is_inbox_folder(folder_path, &folder_name) {
+                Ok(())
+            } else {
+                sync_pop3_inbox(data_dir, cache, account, folder_id).await
+            }
+        }
         AuthBackend::Password => match load_account_secrets_async(data_dir, account).await {
             Ok(sec) => {
                 let (cached_validity, cached_uids) = cache
@@ -2013,6 +2041,15 @@ async fn fetch_older_batch_for_folder(
             }
             Err(e) => Err(e),
         },
+        AuthBackend::Pop3Smtp => {
+            let _ = cache
+                .run(move |c| {
+                    let _ = c.set_folder_remote_cursor(fid, false, "");
+                    Ok(())
+                })
+                .await;
+            Ok((0, false))
+        }
         AuthBackend::Password => match min_cached_uid {
             None => {
                 let _ = cache
@@ -2438,6 +2475,10 @@ async fn backfill_history_batch_inner(
         );
         type IndexFetchResult = (u32, Result<(String, Option<FetchedMessageBody>), String>);
         let results: Vec<IndexFetchResult> = match account.auth_backend {
+            AuthBackend::Pop3Smtp => missing
+                .into_iter()
+                .map(|(message_id, _, _)| (message_id, Ok((String::new(), None))))
+                .collect(),
             AuthBackend::Password => match load_account_secrets_async(data_dir, account).await {
                 Ok(sec) => {
                     let uids: Vec<u32> = missing.iter().map(|(_, uid, _)| *uid).collect();
@@ -2684,4 +2725,350 @@ async fn backfill_history_batch_inner(
         body_only: false,
         has_more_remote,
     });
+}
+
+pub(super) trait Pop3SessionOps {
+    fn uidl(
+        &mut self,
+    ) -> impl std::future::Future<Output = Result<Vec<crate::pop3::Pop3Uidl>, String>> + Send;
+    fn retr(
+        &mut self,
+        seq: usize,
+    ) -> impl std::future::Future<Output = Result<Vec<u8>, String>> + Send;
+    fn dele(&mut self, seq: usize) -> impl std::future::Future<Output = Result<(), String>> + Send;
+    fn quit(&mut self) -> impl std::future::Future<Output = Result<(), String>> + Send;
+}
+
+impl Pop3SessionOps for crate::pop3::Pop3Client {
+    async fn uidl(&mut self) -> Result<Vec<crate::pop3::Pop3Uidl>, String> {
+        crate::pop3::Pop3Client::uidl(self).await
+    }
+
+    async fn retr(&mut self, seq: usize) -> Result<Vec<u8>, String> {
+        crate::pop3::Pop3Client::retr(self, seq).await
+    }
+
+    async fn dele(&mut self, seq: usize) -> Result<(), String> {
+        crate::pop3::Pop3Client::dele(self, seq).await
+    }
+
+    async fn quit(&mut self) -> Result<(), String> {
+        crate::pop3::Pop3Client::quit(self).await
+    }
+}
+
+pub(super) fn build_pop3_client_config(
+    account: &AccountConfig,
+    password: String,
+) -> crate::pop3::Pop3Config {
+    let username = if account.pop3_username.trim().is_empty() {
+        account.email.trim().to_string()
+    } else {
+        account.pop3_username.trim().to_string()
+    };
+    let port = if account.pop3_port == 0 {
+        crate::pop3::Pop3Config::default_port(account.pop3_security)
+    } else {
+        account.pop3_port
+    };
+    crate::pop3::Pop3Config::new(
+        account.pop3_host.trim(),
+        port,
+        account.pop3_security,
+        username,
+        password,
+    )
+}
+
+fn format_pop3_address(addr: &mail_parser::Addr<'_>) -> String {
+    match (addr.name(), addr.address()) {
+        (Some(name), Some(email)) if !name.trim().is_empty() => {
+            format!("{} <{}>", name.trim(), email)
+        }
+        (_, Some(email)) => email.to_string(),
+        (Some(name), None) => name.to_string(),
+        _ => "(未知)".to_string(),
+    }
+}
+
+fn header_value_to_ids_pop3(val: &mail_parser::HeaderValue<'_>) -> String {
+    match val {
+        mail_parser::HeaderValue::Text(s) => s.trim().to_string(),
+        mail_parser::HeaderValue::TextList(list) => list
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" "),
+        _ => String::new(),
+    }
+}
+
+fn raw_header_value_pop3(raw: &str) -> Option<&str> {
+    let idx = raw.find(':')?;
+    Some(raw[idx + 1..].trim())
+}
+
+pub(super) async fn parse_rfc822_for_local_cache(
+    raw: &[u8],
+    trusted_receivers: &[String],
+    unread: bool,
+    fallback_ts: i64,
+    pgp_decrypt: bool,
+) -> Result<(crate::cache::CachedHeaderInput, FetchedMessageBody), String> {
+    use mail_parser::{MessageParser, MimeHeaders};
+
+    let parsed = MessageParser::default()
+        .parse(raw)
+        .ok_or_else(|| "解析邮件 MIME 内容失败".to_string())?;
+
+    let body_html = parsed
+        .body_html(0)
+        .map(|h| crate::mime::resolve_cid_inline_images(&parsed, h.into_owned()));
+    let body_text = if let Some(text) = parsed.body_text(0) {
+        text.into_owned()
+    } else if let Some(ref html) = body_html {
+        imap_client::html_to_readable_text(html)
+    } else {
+        "(此邮件无可读正文)".to_string()
+    };
+
+    let mut attachments = Vec::new();
+    for att in parsed.attachments() {
+        let filename = att
+            .attachment_name()
+            .unwrap_or("attachment.bin")
+            .to_string();
+        let mime_type = att
+            .content_type()
+            .map(|ct| match ct.subtype() {
+                Some(sub) => format!("{}/{}", ct.ctype(), sub),
+                None => ct.ctype().to_string(),
+            })
+            .unwrap_or_else(|| "application/octet-stream".to_string());
+        attachments.push(crate::cache::CachedAttachmentInput::downloaded(
+            filename,
+            mime_type,
+            att.contents().to_vec(),
+        ));
+    }
+
+    let unsubscribe_url =
+        raw_header_value_pop3(parsed.header_raw("List-Unsubscribe").unwrap_or_default())
+            .and_then(crate::cache::extract_unsubscribe_url);
+    let unsubscribe_one_click = raw_header_value_pop3(
+        parsed
+            .header_raw("List-Unsubscribe-Post")
+            .unwrap_or_default(),
+    )
+    .map(crate::cache::is_one_click_post)
+    .unwrap_or(false);
+    let auth_results = raw_header_value_pop3(
+        parsed
+            .header_raw("Authentication-Results")
+            .unwrap_or_default(),
+    )
+    .map(str::to_string)
+    .filter(|v| !v.is_empty());
+    let receipt = crate::receipt::detect(&parsed);
+    let sender_check = Some(crate::verify::check_headers(
+        &crate::verify::headers_from_message(&parsed),
+        trusted_receivers,
+    ));
+
+    let sender = parsed
+        .from()
+        .and_then(|addr| addr.first())
+        .map(format_pop3_address)
+        .unwrap_or_else(|| "(未知发件人)".to_string());
+    let recipients = parsed
+        .to()
+        .map(|list| {
+            list.iter()
+                .map(format_pop3_address)
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+    let cc = parsed
+        .cc()
+        .map(|list| {
+            list.iter()
+                .map(format_pop3_address)
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+    let subject = parsed
+        .subject()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("(无主题)")
+        .to_string();
+    let message_id = parsed.message_id().unwrap_or_default().to_string();
+    let in_reply_to = header_value_to_ids_pop3(parsed.in_reply_to());
+    let references_header = header_value_to_ids_pop3(parsed.references());
+    let ts = parsed
+        .date()
+        .map(|dt| dt.to_timestamp())
+        .unwrap_or(fallback_ts);
+    let date_display = chrono::DateTime::from_timestamp(ts, 0)
+        .map(|utc| {
+            utc.with_timezone(&chrono::Local)
+                .format("%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_default();
+
+    let mut body = FetchedMessageBody {
+        body_text,
+        body_html,
+        attachments,
+        unsubscribe_url,
+        unsubscribe_one_click,
+        auth_results,
+        receipt,
+        sender_check,
+        pgp_status: None,
+    };
+    if pgp_decrypt {
+        crate::pgp::apply_inbound_with_sender_and_passphrase_async(
+            &mut body,
+            Some(raw),
+            None,
+            true,
+            None,
+        )
+        .await;
+    }
+
+    const PREVIEW_MAX_CHARS: usize = 200;
+    let preview_source =
+        if !body.body_text.trim().is_empty() && body.body_text != "(此邮件无可读正文)" {
+            body.body_text.trim().to_string()
+        } else if let Some(ref html) = body.body_html {
+            imap_client::html_to_readable_text(html)
+        } else {
+            String::new()
+        };
+    let preview = preview_source
+        .trim()
+        .chars()
+        .take(PREVIEW_MAX_CHARS)
+        .collect::<String>();
+
+    let header = crate::cache::CachedHeaderInput {
+        uid: 0,
+        message_id,
+        in_reply_to,
+        references_header,
+        sender,
+        recipients,
+        cc,
+        subject,
+        preview,
+        date_ts: ts,
+        date_display,
+        unread,
+        flagged: false,
+        has_attachment: !body.attachments.is_empty(),
+    };
+    Ok((header, body))
+}
+
+pub(super) async fn sync_pop3_inbox_with_session<S: Pop3SessionOps>(
+    data_dir: &Path,
+    cache: &CacheHandle,
+    account: &AccountConfig,
+    folder_id: u32,
+    now_ts: i64,
+    session: &mut S,
+) -> Result<usize, String> {
+    let account_id = account.id;
+    let pgp_decrypt = load_preferences_async(data_dir)
+        .await
+        .map(|p| p.openpgp_inbound_decrypt)
+        .unwrap_or(true);
+    let (seen_uidls, pending_delete_uidls) = cache
+        .run(move |c| {
+            let seen = c.list_seen_pop3_uidls(account_id)?;
+            let pending_del = c.list_pending_delete_pop3_uidls(account_id)?;
+            Ok((seen, pending_del))
+        })
+        .await?;
+
+    let server_uidls = session.uidl().await?;
+    let pending = crate::pop3::select_pending_uidls(&server_uidls, &seen_uidls);
+    let trusted_receivers =
+        crate::verify::trusted_receiver_domains(&crate::verify::account_receiver_domains(account));
+
+    let mut persisted_uids: HashSet<String> = HashSet::new();
+    let mut imported_count = 0usize;
+    for item in &pending {
+        let raw = session.retr(item.seq).await?;
+        let (header, body) =
+            parse_rfc822_for_local_cache(&raw, &trusted_receivers, true, now_ts, pgp_decrypt)
+                .await?;
+        let uidl = item.uid.clone();
+        cache
+            .run(move |c| {
+                c.commit_pop3_message(account_id, folder_id, header, &body, &uidl, now_ts)?;
+                let _ = c.set_folder_remote_cursor(folder_id, false, "");
+                Ok(())
+            })
+            .await?;
+        persisted_uids.insert(item.uid.clone());
+        imported_count += 1;
+    }
+
+    let due_uid_set: HashSet<String> = if !account.pop3_leave_on_server {
+        let mut set = pending_delete_uidls;
+        set.extend(persisted_uids);
+        set
+    } else if let Some(days) = account.pop3_delete_after_days {
+        let cutoff_ts = now_ts.saturating_sub(i64::from(days) * 86_400);
+        cache
+            .run(move |c| c.list_pop3_uidls_due_for_delete(account_id, cutoff_ts))
+            .await?
+            .into_iter()
+            .collect()
+    } else {
+        HashSet::new()
+    };
+
+    let mut deleted_uids = Vec::new();
+    if !due_uid_set.is_empty() {
+        for item in &server_uidls {
+            if !item.uid.is_empty() && due_uid_set.contains(&item.uid) {
+                session.dele(item.seq).await?;
+                deleted_uids.push(item.uid.clone());
+            }
+        }
+    }
+
+    if !deleted_uids.is_empty() {
+        session.quit().await?;
+        cache
+            .run(move |c| c.mark_pop3_uidls_deleted_on_server(account_id, &deleted_uids))
+            .await?;
+    } else {
+        let _ = session.quit().await;
+    }
+
+    Ok(imported_count)
+}
+
+async fn sync_pop3_inbox(
+    data_dir: &Path,
+    cache: &CacheHandle,
+    account: &AccountConfig,
+    folder_id: u32,
+) -> Result<(), String> {
+    let sec = load_account_secrets_async(data_dir, account).await?;
+    let pop3_cfg = build_pop3_client_config(account, sec.imap_password.clone());
+    let mut client = crate::pop3::Pop3Client::connect(&pop3_cfg).await?;
+    let now_ts = chrono::Utc::now().timestamp().max(1);
+    sync_pop3_inbox_with_session(data_dir, cache, account, folder_id, now_ts, &mut client)
+        .await
+        .map(|_| ())
 }
