@@ -19,8 +19,8 @@ pub(crate) const SEARCH_ITEMS: &[PrefSearchItem] = &[
         tab: PrefTab::MailAccounts,
         row_id: "pref-accounts-card",
         title: "邮箱账号管理与添加",
-        subtitle: "QQ/163/126/企业邮/Gmail/Outlook 等服务商预设、账号昵称/强调色/头像、推送覆盖、统一收件箱与拖拽排序",
-        keywords: "account mail provider imap smtp oauth outlook qq 163 126 exmail aliyun gmail icloud yahoo proton fastmail aol zoho gmx yandex nickname label color emoji avatar unified push reorder 邮箱 账号 服务商 网易 腾讯企业邮 阿里企业邮 登录 密码 签名 昵称 颜色 强调色 头像 推送 排序 统一收件箱",
+        subtitle: "QQ/163/126/企业邮/Gmail/Outlook/POP3/JMAP 等服务商、账号昵称/强调色/头像、推送覆盖、统一收件箱与拖拽排序",
+        keywords: "account mail provider imap pop3 jmap smtp oauth outlook qq 163 126 exmail aliyun gmail icloud yahoo proton fastmail stalwart aol zoho gmx yandex nickname label color emoji avatar unified push reorder 邮箱 账号 服务商 网易 腾讯企业邮 阿里企业邮 登录 密码 签名 昵称 颜色 强调色 头像 推送 排序 统一收件箱",
     },
     // ---- 常规 ----
     PrefSearchItem {
@@ -76,9 +76,9 @@ pub(crate) const SEARCH_ITEMS: &[PrefSearchItem] = &[
     PrefSearchItem {
         tab: PrefTab::Appearance,
         row_id: "pref-app-icon",
-        title: "应用图标预览",
-        subtitle: "当前仅内置一套应用图标；窗口、任务栏与托盘使用同一图标，多图标选择将在图标资源就绪后开放",
-        keywords: "app icon taskbar tray dock 应用 图标 任务栏 托盘 预览",
+        title: "应用图标",
+        subtitle: "选择应用窗口、任务栏与系统托盘图标样式（经典默认、深海夜色、翡翠青、暖琥珀）",
+        keywords: "app icon taskbar tray dock variant default midnight emerald amber 应用 图标 任务栏 托盘 变体",
     },
     PrefSearchItem {
         tab: PrefTab::Appearance,
@@ -1049,6 +1049,19 @@ mod tests {
         assert!(trans.subtitle.contains("DeepL"));
         assert!(trans.subtitle.contains("Microsoft"));
         assert!(trans.subtitle.contains("LibreTranslate"));
+
+        let app_icon = SEARCH_ITEMS
+            .iter()
+            .find(|item| item.row_id == "pref-app-icon")
+            .unwrap();
+        assert!(!app_icon.subtitle.contains("仅内置一套"));
+        assert!(!app_icon.subtitle.contains("就绪后开放"));
+        assert!(filter_search_items("jmap")
+            .iter()
+            .any(|item| item.tab == PrefTab::MailAccounts));
+        assert!(filter_search_items("pop3")
+            .iter()
+            .any(|item| item.tab == PrefTab::MailAccounts));
     }
 
     #[test]
