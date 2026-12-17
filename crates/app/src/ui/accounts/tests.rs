@@ -3,18 +3,19 @@ use std::collections::HashSet;
 use kitemail_mail_core::config::{AccountConfig, AuthBackend, SecurityMode};
 
 use super::form::{
-    adjust_default_sig_after_remove, apply_pop3_fields_to_config, linked_pop3_port_for_security,
-    linked_port_for_security, signature_preview_html, validate_pop3_form_fields, Pop3ConfigFields,
+    adjust_default_sig_after_remove, apply_jmap_fields_to_config, apply_pop3_fields_to_config,
+    linked_pop3_port_for_security, linked_port_for_security, signature_preview_html,
+    validate_jmap_form_fields, validate_pop3_form_fields, Pop3ConfigFields,
 };
 use super::list::account_protocol_badge;
 use super::providers::provider_index_for_account;
 use super::*;
 
 #[test]
-fn account_providers_has_eighteen_unique_entries() {
-    assert_eq!(ACCOUNT_PROVIDERS.len(), 18);
+fn account_providers_has_nineteen_unique_entries() {
+    assert_eq!(ACCOUNT_PROVIDERS.len(), 19);
     let ids: HashSet<&str> = ACCOUNT_PROVIDERS.iter().map(|p| p.id).collect();
-    assert_eq!(ids.len(), 18);
+    assert_eq!(ids.len(), 19);
     assert_eq!(ACCOUNT_PROVIDERS[0].kind, ProviderKind::Manual);
     assert_eq!(ACCOUNT_PROVIDERS[1].kind, ProviderKind::Microsoft);
     assert_eq!(ACCOUNT_PROVIDERS[2].kind, ProviderKind::Pop3);
@@ -23,6 +24,8 @@ fn account_providers_has_eighteen_unique_entries() {
     assert_eq!(ACCOUNT_PROVIDERS[2].smtp_port, 465);
     assert!(ACCOUNT_PROVIDERS[2].smtp_tls);
     assert!(!ACCOUNT_PROVIDERS[2].featured_on_welcome);
+    assert_eq!(ACCOUNT_PROVIDERS[3].kind, ProviderKind::Jmap);
+    assert!(!ACCOUNT_PROVIDERS[3].featured_on_welcome);
     assert_eq!(
         ACCOUNT_PROVIDERS
             .iter()
@@ -114,6 +117,11 @@ fn provider_index_for_account_roundtrips_all_providers() {
                 pop3_port: 995,
                 ..Default::default()
             },
+            ProviderKind::Jmap => AccountConfig {
+                auth_backend: AuthBackend::Jmap,
+                jmap_url: "https://api.fastmail.com".to_string(),
+                ..Default::default()
+            },
             ProviderKind::Preset => AccountConfig {
                 imap_host: provider.imap_host.to_string(),
                 imap_port: provider.imap_port,
@@ -162,6 +170,7 @@ fn account_protocol_badge_distinguishes_oauth2_imap_and_pop3() {
         account_protocol_badge(AuthBackend::Pop3Smtp),
         ("POP3", false)
     );
+    assert_eq!(account_protocol_badge(AuthBackend::Jmap), ("JMAP", false));
 }
 
 #[test]
@@ -366,6 +375,93 @@ fn validate_pop3_form_fields_checks_required_inputs_and_ports() {
         "user@example.com",
         "smtp.example.com",
         "465",
+        true,
+        "",
+    )
+    .is_err());
+}
+
+#[test]
+fn brand_and_fields_for_jmap_account_work_as_expected() {
+    let jmap_fastmail = AccountConfig {
+        auth_backend: AuthBackend::Jmap,
+        jmap_url: "https://api.fastmail.com".to_string(),
+        email: "user@fastmail.com".to_string(),
+        ..Default::default()
+    };
+    assert_eq!(brand_for_account(&jmap_fastmail), Some("fastmail"));
+    assert_eq!(
+        ACCOUNT_PROVIDERS[provider_index_for_account(&jmap_fastmail)].kind,
+        ProviderKind::Jmap
+    );
+
+    let jmap_stalwart = AccountConfig {
+        auth_backend: AuthBackend::Jmap,
+        jmap_url: "https://jmap.stalwart.example".to_string(),
+        email: "user@example.org".to_string(),
+        ..Default::default()
+    };
+    assert_eq!(brand_for_account(&jmap_stalwart), Some("stalwart"));
+
+    let mut cfg = AccountConfig {
+        imap_host: "imap.stale.com".to_string(),
+        smtp_host: "smtp.stale.com".to_string(),
+        smtp_separate_credentials: true,
+        ..Default::default()
+    };
+    apply_jmap_fields_to_config(&mut cfg, " https://api.fastmail.com ", true, "ignored");
+    assert_eq!(cfg.auth_backend, AuthBackend::Jmap);
+    assert_eq!(cfg.jmap_url, "https://api.fastmail.com");
+    assert_eq!(cfg.jmap_username, "");
+    assert!(cfg.imap_host.is_empty());
+    assert!(cfg.smtp_host.is_empty());
+    assert!(!cfg.smtp_separate_credentials);
+    assert!(cfg.special_folders.server_saves_sent);
+
+    apply_jmap_fields_to_config(&mut cfg, "https://mail.example.com", false, " alice ");
+    assert_eq!(cfg.jmap_username, "alice");
+
+    assert!(validate_jmap_form_fields(
+        "alice@example.com",
+        "https://api.fastmail.com",
+        true,
+        "",
+        true,
+        "fmu1-token",
+    )
+    .is_ok());
+    assert!(validate_jmap_form_fields(
+        "alice@example.com",
+        "http://127.0.0.1:8080",
+        false,
+        "alice",
+        false,
+        "",
+    )
+    .is_ok());
+    assert!(validate_jmap_form_fields(
+        "alice@example.com",
+        "http://remote.example.com",
+        true,
+        "",
+        true,
+        "tok",
+    )
+    .is_err());
+    assert!(validate_jmap_form_fields(
+        "alice@example.com",
+        "https://mail.example.com",
+        false,
+        "   ",
+        true,
+        "pass",
+    )
+    .is_err());
+    assert!(validate_jmap_form_fields(
+        "alice@example.com",
+        "https://api.fastmail.com",
+        true,
+        "",
         true,
         "",
     )

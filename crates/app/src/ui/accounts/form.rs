@@ -48,6 +48,10 @@ pub(crate) struct AccountFormState {
     pub(crate) pop3_pass: Entity<InputState>,
     pub(crate) pop3_leave_on_server: bool,
     pub(crate) pop3_delete_after_days: Option<u32>,
+    pub(crate) jmap_url: Entity<InputState>,
+    pub(crate) jmap_use_bearer: bool,
+    pub(crate) jmap_user: Entity<InputState>,
+    pub(crate) jmap_pass: Entity<InputState>,
     pub(crate) smtp_host: Entity<InputState>,
     pub(crate) smtp_port: Entity<InputState>,
     pub(crate) smtp_tls: bool,
@@ -193,6 +197,65 @@ pub(super) fn apply_pop3_fields_to_config(cfg: &mut AccountConfig, fields: Pop3C
     };
 }
 
+/// JMAP 表单保存前纯字段校验（供 UI 表单与单元测试共用）。
+pub(super) fn validate_jmap_form_fields(
+    email: &str,
+    jmap_url: &str,
+    use_bearer: bool,
+    jmap_user: &str,
+    is_new: bool,
+    jmap_pass: &str,
+) -> Result<(), String> {
+    let email = email.trim();
+    if email.is_empty() || !email.contains('@') {
+        return Err("请输入有效的邮箱地址".to_string());
+    }
+    if jmap_url.trim().is_empty() {
+        return Err("请填写 JMAP 服务器地址（例如 https://api.fastmail.com）".to_string());
+    }
+    kitemail_mail_core::jmap::validate_jmap_url(jmap_url)?;
+    if !use_bearer && jmap_user.trim().is_empty() {
+        return Err("使用账号密码认证时请填写 JMAP 用户名".to_string());
+    }
+    if is_new && jmap_pass.trim().is_empty() {
+        return Err("新增 JMAP 账号时请填写 API Token 或密码".to_string());
+    }
+    Ok(())
+}
+
+/// 将 JMAP 表单字段写入 [`AccountConfig`]（清空不适用的 IMAP/POP3/SMTP 字段）。
+pub(super) fn apply_jmap_fields_to_config(
+    cfg: &mut AccountConfig,
+    jmap_url: &str,
+    use_bearer: bool,
+    jmap_user: &str,
+) {
+    cfg.auth_backend = AuthBackend::Jmap;
+    cfg.oauth_client_id.clear();
+    cfg.imap_host.clear();
+    cfg.imap_port = 993;
+    cfg.imap_security = SecurityMode::Tls;
+    cfg.imap_username.clear();
+    cfg.pop3_host.clear();
+    cfg.pop3_port = 995;
+    cfg.pop3_security = SecurityMode::Tls;
+    cfg.pop3_username.clear();
+    cfg.pop3_leave_on_server = true;
+    cfg.pop3_delete_after_days = None;
+    cfg.smtp_host.clear();
+    cfg.smtp_port = 465;
+    cfg.smtp_security = SecurityMode::Tls;
+    cfg.smtp_username.clear();
+    cfg.smtp_separate_credentials = false;
+    cfg.jmap_url = jmap_url.trim().to_string();
+    cfg.jmap_username = if use_bearer {
+        String::new()
+    } else {
+        jmap_user.trim().to_string()
+    };
+    cfg.special_folders.server_saves_sent = true;
+}
+
 pub(super) fn normalize_initial_label(label: Option<&str>, email: &str) -> (String, bool) {
     let trimmed_email = email.trim();
     let trimmed_label = label.map(str::trim).unwrap_or("");
@@ -327,6 +390,22 @@ impl AccountFormState {
                 .masked(true)
                 .placeholder("密码或应用专用密码（存入 Windows 凭据管理器）")
         });
+        let jmap_url = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("https://api.fastmail.com 或自建 JMAP 地址")
+                .default_value(cfg.jmap_url.clone())
+        });
+        let jmap_use_bearer = cfg.jmap_username.trim().is_empty();
+        let jmap_user = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("JMAP 登录用户名（Basic 认证时填写）")
+                .default_value(cfg.jmap_username.clone())
+        });
+        let jmap_pass = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("API Token 或密码（存入 Windows 凭据管理器）")
+        });
         let smtp_host = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("SMTP 服务器（如：smtp.example.com）")
@@ -405,7 +484,11 @@ impl AccountFormState {
                         && !this.form.server_saves_sent_user_touched
                     {
                         this.form.special_folders.server_saves_sent =
-                            config::default_server_saves_sent_for_email(&email_val);
+                            if this.form.current_provider().kind == ProviderKind::Jmap {
+                                true
+                            } else {
+                                config::default_server_saves_sent_for_email(&email_val)
+                            };
                     }
                     if this.form.label_synced {
                         this.form
@@ -455,6 +538,9 @@ impl AccountFormState {
             &pop3_port,
             &pop3_user,
             &pop3_pass,
+            &jmap_url,
+            &jmap_user,
+            &jmap_pass,
             &smtp_host,
             &smtp_port,
             &alias_email_input,
@@ -521,6 +607,10 @@ impl AccountFormState {
             pop3_pass,
             pop3_leave_on_server: cfg.pop3_leave_on_server,
             pop3_delete_after_days: cfg.pop3_delete_after_days,
+            jmap_url,
+            jmap_use_bearer,
+            jmap_user,
+            jmap_pass,
             smtp_host,
             smtp_port,
             smtp_tls: cfg.smtp_security == SecurityMode::Tls,
@@ -608,6 +698,13 @@ impl AccountFormState {
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.pop3_leave_on_server = c.pop3_leave_on_server;
         self.pop3_delete_after_days = c.pop3_delete_after_days;
+        self.jmap_url
+            .update(cx, |s, cx| s.set_value(c.jmap_url, window, cx));
+        self.jmap_use_bearer = c.jmap_username.trim().is_empty();
+        self.jmap_user
+            .update(cx, |s, cx| s.set_value(c.jmap_username, window, cx));
+        self.jmap_pass
+            .update(cx, |s, cx| s.set_value("", window, cx));
         self.smtp_host
             .update(cx, |s, cx| s.set_value(c.smtp_host, window, cx));
         self.smtp_port
@@ -736,10 +833,14 @@ impl AccountFormState {
                 });
                 self.smtp_tls = provider.smtp_tls;
             }
+        } else if provider.kind == ProviderKind::Jmap && self.editing_account_id.is_none() {
+            self.jmap_use_bearer = true;
         }
         if self.editing_account_id.is_none() && !self.server_saves_sent_user_touched {
             let email_val = self.email.read(cx).value().to_string();
-            self.special_folders.server_saves_sent = if !email_val.trim().is_empty() {
+            self.special_folders.server_saves_sent = if provider.kind == ProviderKind::Jmap {
+                true
+            } else if !email_val.trim().is_empty() {
                 config::default_server_saves_sent_for_email(&email_val)
             } else {
                 matches!(provider.id, "gmail" | "microsoft" | "icloud")
@@ -839,7 +940,7 @@ impl AccountFormState {
 
     fn fingerprint(&self, cx: &App) -> String {
         format!(
-            "{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}|{}|{:?}|{:?}|{}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{:?}",
+            "{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}|{}|{:?}|{:?}|{}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{:?}",
             self.editing_account_id,
             self.provider_idx,
             self.original_enabled,
@@ -860,6 +961,10 @@ impl AccountFormState {
             self.pop3_delete_after_days
                 .map(|d| d.to_string())
                 .unwrap_or_default(),
+            self.jmap_url.read(cx).value().trim(),
+            self.jmap_use_bearer,
+            self.jmap_user.read(cx).value().trim(),
+            self.jmap_pass.read(cx).value(),
             self.smtp_host.read(cx).value().trim(),
             self.smtp_port.read(cx).value().trim(),
             self.smtp_tls,
@@ -915,6 +1020,20 @@ impl AccountFormState {
         }
         if provider.kind == ProviderKind::Microsoft {
             return Ok(());
+        }
+        if provider.kind == ProviderKind::Jmap {
+            let email = self.email.read(cx).value().to_string();
+            let jmap_url = self.jmap_url.read(cx).value().to_string();
+            let jmap_user = self.jmap_user.read(cx).value().to_string();
+            let jmap_pass = self.jmap_pass.read(cx).value().to_string();
+            return validate_jmap_form_fields(
+                &email,
+                &jmap_url,
+                self.jmap_use_bearer,
+                &jmap_user,
+                self.editing_account_id.is_none(),
+                &jmap_pass,
+            );
         }
         if provider.kind == ProviderKind::Pop3 {
             let email = self.email.read(cx).value().to_string();
@@ -1088,9 +1207,12 @@ impl AccountFormState {
             .unwrap_or(465);
 
         let is_pop3 = self.current_provider().kind == ProviderKind::Pop3;
+        let is_jmap = self.current_provider().kind == ProviderKind::Jmap;
         let mut cfg = AccountConfig {
             id,
-            auth_backend: if is_pop3 {
+            auth_backend: if is_jmap {
+                AuthBackend::Jmap
+            } else if is_pop3 {
                 AuthBackend::Pop3Smtp
             } else {
                 AuthBackend::Password
@@ -1143,7 +1265,12 @@ impl AccountFormState {
             storage_dir: existing_acc.and_then(|a| a.storage_dir.clone()),
             ..Default::default()
         };
-        let inbound_pwd = if is_pop3 {
+        let inbound_pwd = if is_jmap {
+            let jmap_url = self.jmap_url.read(cx).value().to_string();
+            let jmap_user = self.jmap_user.read(cx).value().to_string();
+            apply_jmap_fields_to_config(&mut cfg, &jmap_url, self.jmap_use_bearer, &jmap_user);
+            self.jmap_pass.read(cx).value().to_string()
+        } else if is_pop3 {
             let pop3_host = self.pop3_host.read(cx).value().to_string();
             let pop3_port = self.pop3_port.read(cx).value().to_string();
             let pop3_user = self.pop3_user.read(cx).value().to_string();
@@ -1162,15 +1289,15 @@ impl AccountFormState {
         } else {
             self.imap_pass.read(cx).value().to_string()
         };
-        let smtp_pwd = if self.smtp_separate {
+        let smtp_pwd = if is_jmap || !self.smtp_separate {
+            None
+        } else {
             let v = self.smtp_pass.read(cx).value().to_string();
             if v.is_empty() {
                 None
             } else {
                 Some(v)
             }
-        } else {
-            None
         };
         (cfg, inbound_pwd, smtp_pwd)
     }

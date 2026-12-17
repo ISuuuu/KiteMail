@@ -506,6 +506,33 @@ pub(super) async fn answer_read_receipt(
             }
             Err(e) => SendOutcome::Failed(e),
         },
+        AuthBackend::Jmap => match load_jmap_session_and_auth(data_dir, &account, false).await {
+            Ok((session, auth)) => {
+                let subject = format!("已读回执：{}", detail.subject);
+                let to = request.to.clone();
+                let from_cl = from.clone();
+                let body = format!("收件人 {from_cl} 已阅读邮件「{}」。", detail.subject);
+                tokio::task::spawn_blocking(move || {
+                    submit_jmap_message_blocking(
+                        &session,
+                        &auth,
+                        &from_cl,
+                        &to,
+                        "",
+                        "",
+                        "",
+                        &subject,
+                        &body,
+                        None,
+                        &[],
+                        &[],
+                    )
+                })
+                .await
+                .unwrap_or_else(|e| SendOutcome::Uncertain(format!("JMAP 回执发送任务异常: {e}")))
+            }
+            Err(e) => SendOutcome::Failed(e),
+        },
         AuthBackend::Password | AuthBackend::Pop3Smtp => {
             match load_account_secrets_async(data_dir, &account).await {
                 Ok(secrets) => {
@@ -978,6 +1005,138 @@ async fn deliver_outbox_item(
                 },
             }
         }
+        AuthBackend::Jmap => match pgp_preparation {
+            Err(e) => (SendOutcome::Failed(e), None, None),
+            Ok(prep) => match load_jmap_session_and_auth(data_dir, &account, false).await {
+                Ok((session, auth)) => {
+                    let from_raw = if item.from_addr.trim().is_empty() {
+                        if account.display_name.trim().is_empty() {
+                            account.email.clone()
+                        } else {
+                            format!("{} <{}>", account.display_name.trim(), account.email.trim())
+                        }
+                    } else {
+                        item.from_addr.clone()
+                    };
+                    let out = match prep.plan {
+                        Some(plan) => {
+                            let body = if item.body_text.trim().is_empty() {
+                                item.body_html
+                                    .as_deref()
+                                    .map(crate::imap_client::html_to_readable_text)
+                                    .unwrap_or_else(|| item.body_text.clone())
+                            } else {
+                                item.body_text.clone()
+                            };
+                            let atts = item.attachment_paths.clone();
+                            let is_encrypt = !plan.encrypt_to.is_empty();
+                            let pw_for_jmap = pgp_passphrase.clone();
+                            let sealed_res = tokio::task::spawn_blocking(move || {
+                                let pw_ref = pw_for_jmap
+                                    .as_ref()
+                                    .map(crate::pgp::TransientPassphrase::as_str);
+                                let inline_body = crate::pgp::seal_inline_text_with_passphrase(
+                                    &body, &plan, pw_ref,
+                                )?;
+                                let mut raw_attachments: Vec<(String, String, Vec<u8>)> =
+                                    Vec::new();
+                                if is_encrypt {
+                                    for path_str in &atts {
+                                        let path = Path::new(path_str);
+                                        let name = path
+                                            .file_name()
+                                            .and_then(|n| n.to_str())
+                                            .unwrap_or("attachment.bin");
+                                        let bytes = std::fs::read(path).map_err(|e| {
+                                            format!("读取附件失败 ({}): {e}", path.display())
+                                        })?;
+                                        let encrypted =
+                                            crate::pgp::encrypt_bytes_for_plan_with_passphrase(
+                                                &bytes, &plan, pw_ref,
+                                            )?;
+                                        raw_attachments.push((
+                                            format!("{name}.pgp"),
+                                            "application/pgp-encrypted".to_string(),
+                                            encrypted,
+                                        ));
+                                    }
+                                }
+                                Ok::<_, String>((inline_body, raw_attachments))
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(format!("OpenPGP 任务异常: {e}")));
+                            match sealed_res {
+                                Err(e) => SendOutcome::Failed(e),
+                                Ok((inline_body, raw_attachments)) => {
+                                    let to_addr = item.to_addr.clone();
+                                    let cc_addr = item.cc_addr.clone();
+                                    let bcc_addr = item.bcc_addr.clone();
+                                    let reply_to = item.reply_to.clone();
+                                    let subject = item.subject.clone();
+                                    let plain_atts = if is_encrypt {
+                                        Vec::new()
+                                    } else {
+                                        item.attachment_paths.clone()
+                                    };
+                                    tokio::task::spawn_blocking(move || {
+                                        submit_jmap_message_blocking(
+                                            &session,
+                                            &auth,
+                                            &from_raw,
+                                            &to_addr,
+                                            &cc_addr,
+                                            &bcc_addr,
+                                            &reply_to,
+                                            &subject,
+                                            &inline_body,
+                                            None,
+                                            &plain_atts,
+                                            &raw_attachments,
+                                        )
+                                    })
+                                    .await
+                                    .unwrap_or_else(|e| {
+                                        SendOutcome::Uncertain(format!("JMAP 发信任务异常: {e}"))
+                                    })
+                                }
+                            }
+                        }
+                        None => {
+                            let to_addr = item.to_addr.clone();
+                            let cc_addr = item.cc_addr.clone();
+                            let bcc_addr = item.bcc_addr.clone();
+                            let reply_to = item.reply_to.clone();
+                            let subject = item.subject.clone();
+                            let body = item.body_text.clone();
+                            let body_html = item.body_html.clone();
+                            let atts = item.attachment_paths.clone();
+                            tokio::task::spawn_blocking(move || {
+                                submit_jmap_message_blocking(
+                                    &session,
+                                    &auth,
+                                    &from_raw,
+                                    &to_addr,
+                                    &cc_addr,
+                                    &bcc_addr,
+                                    &reply_to,
+                                    &subject,
+                                    &body,
+                                    body_html.as_deref(),
+                                    &atts,
+                                    &[],
+                                )
+                            })
+                            .await
+                            .unwrap_or_else(|e| {
+                                SendOutcome::Uncertain(format!("JMAP 发信任务异常: {e}"))
+                            })
+                        }
+                    };
+                    (out, None, None)
+                }
+                Err(e) => (SendOutcome::Failed(e), None, None),
+            },
+        },
         AuthBackend::Password | AuthBackend::Pop3Smtp => match pgp_preparation {
             Err(e) => (SendOutcome::Failed(e), None, None),
             Ok(prep) => match load_account_secrets_async(data_dir, &account).await {
@@ -1200,6 +1359,154 @@ fn build_receipt_mdn_raw(
         trimmed
     };
     crate::receipt::build_mdn_raw(from, subject, request, automatic)
+}
+
+fn parse_jmap_addresses(raw: &str, label: &str) -> Result<Vec<jmap::JmapEmailAddress>, String> {
+    let mut out = Vec::new();
+    for part in smtp_client::split_address_list(raw) {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mailbox: lettre::message::Mailbox = trimmed
+            .parse()
+            .map_err(|e| format!("{label}地址格式无效 ({trimmed}): {e}"))?;
+        out.push(jmap::JmapEmailAddress {
+            name: mailbox.name,
+            email: mailbox.email.to_string(),
+        });
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn submit_jmap_message_blocking(
+    session: &jmap::JmapSession,
+    auth: &str,
+    from_raw: &str,
+    to_raw: &str,
+    cc_raw: &str,
+    bcc_raw: &str,
+    reply_to_raw: &str,
+    subject: &str,
+    text_body: &str,
+    html_body: Option<&str>,
+    attachment_paths: &[String],
+    raw_attachments: &[(String, String, Vec<u8>)],
+) -> SendOutcome {
+    let from = match parse_jmap_addresses(from_raw, "发件人") {
+        Ok(list) if !list.is_empty() => list,
+        Ok(_) => return SendOutcome::Failed("发件人地址不能为空".to_string()),
+        Err(e) => return SendOutcome::Failed(e),
+    };
+    let to = match parse_jmap_addresses(to_raw, "收件人") {
+        Ok(list) => list,
+        Err(e) => return SendOutcome::Failed(e),
+    };
+    let cc = match parse_jmap_addresses(cc_raw, "抄送") {
+        Ok(list) => list,
+        Err(e) => return SendOutcome::Failed(e),
+    };
+    let bcc = match parse_jmap_addresses(bcc_raw, "密送") {
+        Ok(list) => list,
+        Err(e) => return SendOutcome::Failed(e),
+    };
+    let reply_to = match parse_jmap_addresses(reply_to_raw, "回复") {
+        Ok(list) => list,
+        Err(e) => return SendOutcome::Failed(e),
+    };
+    if to.is_empty() && cc.is_empty() && bcc.is_empty() {
+        return SendOutcome::Failed("收件人不能为空".to_string());
+    }
+
+    let mailboxes = match jmap::get_mailboxes(session, auth) {
+        Ok(mbs) => mbs,
+        Err(e) => return SendOutcome::Failed(e),
+    };
+    let find_role = |role_name: &str| -> Option<String> {
+        mailboxes
+            .iter()
+            .find(|m| {
+                m.role
+                    .as_deref()
+                    .is_some_and(|r| r.eq_ignore_ascii_case(role_name))
+            })
+            .map(|m| m.id.clone())
+    };
+    let sent_mailbox_id = find_role("sent");
+    let drafts_mailbox_id = find_role("drafts");
+    let Some(mailbox_id) = drafts_mailbox_id
+        .or_else(|| sent_mailbox_id.clone())
+        .or_else(|| mailboxes.first().map(|m| m.id.clone()))
+    else {
+        return SendOutcome::Failed("JMAP 账号未发现可用邮箱文件夹".to_string());
+    };
+
+    let identity_id = jmap::get_identities(session, auth).ok().and_then(|ids| {
+        let sender_email = &from[0].email;
+        ids.iter()
+            .find(|id| id.email.eq_ignore_ascii_case(sender_email))
+            .or_else(|| ids.first())
+            .map(|id| id.id.clone())
+    });
+
+    let mut uploaded = Vec::with_capacity(attachment_paths.len() + raw_attachments.len());
+    for path_str in attachment_paths {
+        let path = Path::new(path_str);
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("attachment.bin")
+            .to_string();
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) => {
+                return SendOutcome::Failed(format!("读取附件失败 ({}): {e}", path.display()))
+            }
+        };
+        let mime = jmap::guess_mime_type(path).to_string();
+        let res = match jmap::upload_blob(session, auth, &mime, &bytes) {
+            Ok(r) => r,
+            Err(e) => return SendOutcome::Failed(e),
+        };
+        uploaded.push(jmap::JmapOutgoingAttachment {
+            blob_id: res.blob_id,
+            mime_type: mime,
+            name,
+            disposition: Some("attachment".to_string()),
+        });
+    }
+    for (name, mime, bytes) in raw_attachments {
+        let res = match jmap::upload_blob(session, auth, mime, bytes) {
+            Ok(r) => r,
+            Err(e) => return SendOutcome::Failed(e),
+        };
+        uploaded.push(jmap::JmapOutgoingAttachment {
+            blob_id: res.blob_id,
+            mime_type: mime.clone(),
+            name: name.clone(),
+            disposition: Some("attachment".to_string()),
+        });
+    }
+
+    let req = jmap::JmapSubmitEmailRequest {
+        mailbox_id,
+        sent_mailbox_id,
+        identity_id,
+        from,
+        to,
+        cc,
+        bcc,
+        reply_to,
+        subject: subject.to_string(),
+        text_body: text_body.to_string(),
+        html_body: html_body.map(str::to_string),
+        attachments: uploaded,
+    };
+    match jmap::submit_email(session, auth, &req) {
+        Ok(_) => SendOutcome::Accepted,
+        Err(e) => SendOutcome::Failed(e),
+    }
 }
 
 #[cfg(test)]

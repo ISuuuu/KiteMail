@@ -977,6 +977,9 @@ async fn run_account_push_watcher(
                 run_graph_fast_poll_fallback(&tokens, &account, &internal_tx, &mut shutdown_rx)
                     .await;
             }
+            AuthBackend::Jmap => {
+                run_jmap_fast_poll(&data_dir, &account, &internal_tx, &mut shutdown_rx).await;
+            }
             AuthBackend::Pop3Smtp => break,
         }
 
@@ -984,6 +987,56 @@ async fn run_account_push_watcher(
             break;
         }
         backoff = (backoff * 2).min(Duration::from_secs(300));
+    }
+}
+
+async fn run_jmap_fast_poll(
+    data_dir: &Path,
+    account: &AccountConfig,
+    internal_tx: &tokio::sync::mpsc::Sender<InternalCmd>,
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+) {
+    let mut last_sig: Option<Vec<(String, u64, u64)>> = None;
+
+    for _ in 0..30 {
+        if !sleep_or_shutdown(Duration::from_secs(20), shutdown_rx).await {
+            return;
+        }
+        let Ok((session, auth)) = load_jmap_session_and_auth(data_dir, account, false).await else {
+            return;
+        };
+        let sig_res = tokio::task::spawn_blocking(move || {
+            jmap::get_mailboxes(&session, &auth).map(|mbs| {
+                let mut sig: Vec<(String, u64, u64)> = mbs
+                    .into_iter()
+                    .map(|m| (m.id, m.unread_emails, m.total_emails))
+                    .collect();
+                sig.sort_by(|a, b| a.0.cmp(&b.0));
+                sig
+            })
+        })
+        .await;
+
+        let sig = match sig_res {
+            Ok(Ok(sig)) => sig,
+            Ok(Err(e)) => {
+                if is_http_auth_error(&e) {
+                    invalidate_jmap_session(account.id);
+                    return;
+                }
+                continue;
+            }
+            Err(_) => continue,
+        };
+
+        if let Some(prev) = &last_sig {
+            if &sig != prev {
+                let _ = internal_tx.try_send(InternalCmd::TriggerAutoSync {
+                    account_id: account.id,
+                });
+            }
+        }
+        last_sig = Some(sig);
     }
 }
 
@@ -1073,6 +1126,20 @@ async fn sync_folder_headers_quietly(
             })
             .await
             .map_err(|e| format!("Graph 同步目标文件夹任务异常: {e}"))??;
+            cache
+                .run(move |c| {
+                    c.commit_folder_headers_with_remote(account_id, folder_id, 1, &items, None)
+                })
+                .await
+        }
+        AuthBackend::Jmap => {
+            let (session, auth) = load_jmap_session_and_auth(data_dir, account, false).await?;
+            let fp = folder_path.to_string();
+            let (items, _) = tokio::task::spawn_blocking(move || {
+                jmap::fetch_folder_headers(&session, &auth, &fp, None, None, 0, 100)
+            })
+            .await
+            .map_err(|e| format!("JMAP 同步目标文件夹任务异常: {e}"))??;
             cache
                 .run(move |c| {
                     c.commit_folder_headers_with_remote(account_id, folder_id, 1, &items, None)
@@ -1214,6 +1281,10 @@ async fn auto_empty_after_sync(
                 Ok(token) => graph_auto_empty(&token, &plan).await,
                 Err(e) => (Vec::new(), Some(e)),
             },
+            AuthBackend::Jmap => match load_jmap_session_and_auth(data_dir, account, false).await {
+                Ok((session, auth)) => jmap_auto_empty(&session, &auth, &plan).await,
+                Err(e) => (Vec::new(), Some(e)),
+            },
             AuthBackend::Pop3Smtp => (plan.uids(), None),
             AuthBackend::Password => match load_account_secrets_async(data_dir, account).await {
                 Ok(sec) => {
@@ -1336,6 +1407,52 @@ async fn graph_auto_empty(
     (confirmed, first_err)
 }
 
+async fn jmap_auto_empty(
+    session: &jmap::JmapSession,
+    auth: &str,
+    plan: &auto_empty::AutoEmptyPlan,
+) -> (Vec<u32>, Option<String>) {
+    let mut confirmed = Vec::new();
+    let mut first_err: Option<String> = None;
+    let items: Vec<(u32, String)> = plan
+        .due
+        .iter()
+        .take(AUTO_EMPTY_GRAPH_BATCH)
+        .filter(|c| !c.remote_id.trim().is_empty())
+        .map(|c| (c.uid, c.remote_id.clone()))
+        .collect();
+    for chunk in items.chunks(50) {
+        let ids: Vec<String> = chunk.iter().map(|(_, rid)| rid.clone()).collect();
+        let sess_cl = session.clone();
+        let auth_cl = auth.to_string();
+        let res = tokio::task::spawn_blocking(move || {
+            jmap::set_emails(&sess_cl, &auth_cl, None, &HashMap::new(), &ids)
+        })
+        .await;
+        match res {
+            Ok(Ok(set_res)) => {
+                let destroyed: std::collections::HashSet<&str> =
+                    set_res.destroyed.iter().map(String::as_str).collect();
+                for (uid, rid) in chunk {
+                    if destroyed.contains(rid.as_str()) {
+                        confirmed.push(*uid);
+                    }
+                }
+                if let Err(e) = set_res.ensure_all_succeeded() {
+                    first_err.get_or_insert(e);
+                }
+            }
+            Ok(Err(e)) => {
+                first_err.get_or_insert(e);
+            }
+            Err(e) => {
+                first_err.get_or_insert_with(|| format!("JMAP 自动清空任务异常: {e}"));
+            }
+        }
+    }
+    (confirmed, first_err)
+}
+
 /// 服务端确认之后才动本地缓存：只移除确认过、且此刻仍在目标文件夹里的邮件，
 /// `remove_message` 会顺带重算所在文件夹的未读与总数。返回实际移除的条数。
 ///
@@ -1401,6 +1518,46 @@ pub(super) async fn sync_account_inner(
             let remote = tokio::task::spawn_blocking(move || graph_client::fetch_folders(&token))
                 .await
                 .unwrap_or_else(|e| Err(format!("Graph 文件夹任务异常: {e}")));
+            match remote {
+                Ok(list) => match cache
+                    .run(move |c| c.sync_folders_with_flags(account_id, &list))
+                    .await
+                {
+                    Ok(f) => f,
+                    Err(e) => {
+                        let _ = evt_tx.send(WorkerEvent::Error {
+                            account_id: Some(account_id),
+                            message: format!("[{}] {e}", account.email),
+                        });
+                        return;
+                    }
+                },
+                Err(e) => {
+                    let _ = evt_tx.send(WorkerEvent::Error {
+                        account_id: Some(account_id),
+                        message: format!("[{}] {e}", account.email),
+                    });
+                    return;
+                }
+            }
+        }
+        AuthBackend::Jmap => {
+            let (session, auth) = match load_jmap_session_and_auth(data_dir, &account, true).await {
+                Ok(pair) => pair,
+                Err(e) => {
+                    let _ = evt_tx.send(WorkerEvent::Error {
+                        account_id: Some(account_id),
+                        message: format!("[{}] {e}", account.email),
+                    });
+                    return;
+                }
+            };
+            let remote = tokio::task::spawn_blocking(move || {
+                let mbs = jmap::get_mailboxes(&session, &auth)?;
+                Ok::<_, String>(jmap::mailboxes_to_remote_folders(&mbs))
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("JMAP 文件夹任务异常: {e}")));
             match remote {
                 Ok(list) => match cache
                     .run(move |c| c.sync_folders_with_flags(account_id, &list))
@@ -1755,6 +1912,102 @@ pub(super) async fn sync_folder_inner(
                 Err(e) => Err(e),
             }
         }
+        AuthBackend::Jmap => {
+            let (session, auth) = match load_jmap_session_and_auth(data_dir, account, false).await {
+                Ok(pair) => pair,
+                Err(e) => {
+                    let _ = evt_tx.send(WorkerEvent::FolderSyncFailed {
+                        account_id: account.id,
+                        folder_id,
+                        folder_path: folder_path.to_string(),
+                        folder_name,
+                        user_initiated,
+                        removed_from_server: false,
+                        message: format!("[{}] {e}", account.email),
+                    });
+                    return Err(e);
+                }
+            };
+            let prev_cursor = cache
+                .run(move |c| Ok(c.folder_remote_cursor(folder_id).ok().flatten()))
+                .await
+                .ok()
+                .flatten();
+            let prev_cached = prev_cursor
+                .as_ref()
+                .map(|(_, _, _, _, _, cnt)| *cnt)
+                .unwrap_or(0);
+            let prev_has_more = prev_cursor
+                .as_ref()
+                .is_some_and(|(_, _, more, _, _, _)| *more);
+            let prev_next_link = prev_cursor
+                .map(|(_, _, _, link, _, _)| link)
+                .unwrap_or_default();
+            let fp = folder_path.to_string();
+            let jmap_window = graph_window.clone();
+            let limit = page_size.clamp(50, 100) as u64;
+            let fetched = tokio::task::spawn_blocking(move || {
+                jmap::fetch_folder_headers(
+                    &session,
+                    &auth,
+                    &fp,
+                    jmap_window.as_deref(),
+                    None,
+                    0,
+                    limit,
+                )
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("JMAP 拉取邮件头任务异常: {e}")));
+            match fetched {
+                Ok((items, next_pos)) => {
+                    let has_jmap_window = graph_window.is_some();
+                    cache
+                        .run(move |c| {
+                            let commit_res = c.commit_folder_headers_with_remote(
+                                account_id, folder_id, 1, &items, None,
+                            );
+                            if commit_res.is_ok() {
+                                let total_count = c
+                                    .list_folders(account_id)
+                                    .ok()
+                                    .and_then(|list| {
+                                        list.into_iter()
+                                            .find(|f| f.id == folder_id)
+                                            .map(|f| f.total_count)
+                                    })
+                                    .unwrap_or(0);
+                                let cached_count = c
+                                    .folder_remote_cursor(folder_id)
+                                    .ok()
+                                    .flatten()
+                                    .map(|(_, _, _, _, _, cnt)| cnt)
+                                    .unwrap_or(prev_cached);
+                                let more_outside_window = has_jmap_window
+                                    && next_pos.is_none()
+                                    && total_count > cached_count;
+                                if prev_cached <= 100 {
+                                    let has_more = next_pos.is_some() || more_outside_window;
+                                    let cursor_str =
+                                        next_pos.map(|pos| pos.to_string()).unwrap_or_default();
+                                    let _ = c.set_folder_remote_cursor(
+                                        folder_id,
+                                        has_more,
+                                        &cursor_str,
+                                    );
+                                } else if more_outside_window
+                                    && (!prev_has_more || prev_next_link.is_empty())
+                                {
+                                    let _ = c.set_folder_remote_cursor(folder_id, true, "");
+                                }
+                            }
+                            commit_res
+                        })
+                        .await
+                }
+                Err(e) => Err(e),
+            }
+        }
         AuthBackend::Pop3Smtp => {
             if !is_inbox_folder(folder_path, &folder_name) {
                 Ok(())
@@ -2032,6 +2285,62 @@ async fn fetch_older_batch_for_folder(
                                     more,
                                     new_next.as_deref().unwrap_or(""),
                                 );
+                                Ok((count, more))
+                            })
+                            .await
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            Err(e) => Err(e),
+        },
+        AuthBackend::Jmap => match load_jmap_session_and_auth(data_dir, &account, false).await {
+            Ok((session, auth)) => {
+                let fp = folder_path.clone();
+                let limit = batch.clamp(1, 100) as u64;
+                let parsed_pos = next_link.trim().parse::<u64>().ok();
+                let fetched = if let Some(pos) = parsed_pos {
+                    tokio::task::spawn_blocking(move || {
+                        jmap::fetch_folder_headers(&session, &auth, &fp, None, None, pos, limit)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("JMAP 拉取历史邮件任务异常: {e}")))
+                } else {
+                    let oldest_ts = cache
+                        .run(move |c| Ok(c.folder_oldest_received_ts(fid).ok().flatten()))
+                        .await
+                        .ok()
+                        .flatten();
+                    tokio::task::spawn_blocking(move || match oldest_ts {
+                        Some(ts) => {
+                            let before = auto_empty::rfc3339(ts);
+                            jmap::fetch_folder_headers(
+                                &session,
+                                &auth,
+                                &fp,
+                                None,
+                                Some(&before),
+                                0,
+                                limit,
+                            )
+                        }
+                        None => {
+                            jmap::fetch_folder_headers(&session, &auth, &fp, None, None, 0, limit)
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("JMAP 拉取历史邮件任务异常: {e}")))
+                };
+                match fetched {
+                    Ok((items, next_pos)) => {
+                        let count = items.len();
+                        let more = next_pos.is_some();
+                        let next_cursor = next_pos.map(|p| p.to_string()).unwrap_or_default();
+                        let acc_id = account.id;
+                        cache
+                            .run(move |c| {
+                                c.commit_folder_headers_with_remote(acc_id, fid, 1, &items, None)?;
+                                let _ = c.set_folder_remote_cursor(fid, more, &next_cursor);
                                 Ok((count, more))
                             })
                             .await
@@ -2475,6 +2784,31 @@ async fn backfill_history_batch_inner(
         );
         type IndexFetchResult = (u32, Result<(String, Option<FetchedMessageBody>), String>);
         let results: Vec<IndexFetchResult> = match account.auth_backend {
+            AuthBackend::Jmap => match load_jmap_session_and_auth(data_dir, account, false).await {
+                Ok((session, auth)) => {
+                    let mut out = Vec::new();
+                    for (message_id, _uid, remote_id) in missing {
+                        if remote_id.is_empty() {
+                            out.push((message_id, Err("缺少 JMAP 邮件标识".to_string())));
+                            continue;
+                        }
+                        let sess = session.clone();
+                        let auth_cl = auth.clone();
+                        let trusted = trusted_receivers.clone();
+                        let result = tokio::task::spawn_blocking(move || {
+                            jmap::fetch_index_text(&sess, &auth_cl, &remote_id, &trusted)
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("JMAP 索引任务异常: {e}")));
+                        out.push((message_id, result));
+                    }
+                    out
+                }
+                Err(e) => missing
+                    .into_iter()
+                    .map(|(message_id, _, _)| (message_id, Err(e.clone())))
+                    .collect(),
+            },
             AuthBackend::Pop3Smtp => missing
                 .into_iter()
                 .map(|(message_id, _, _)| (message_id, Ok((String::new(), None))))

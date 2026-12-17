@@ -45,6 +45,7 @@ pub(crate) fn render_editor_page(
     let provider = form.current_provider();
     let is_microsoft = provider.kind == ProviderKind::Microsoft;
     let is_pop3 = provider.kind == ProviderKind::Pop3;
+    let is_jmap = provider.kind == ProviderKind::Jmap;
     let editing_id = form.editing_account_id;
 
     let (existing_accounts, demo_mode, cfg_feedback, folders_by_account) = {
@@ -73,7 +74,8 @@ pub(crate) fn render_editor_page(
     );
     let is_verifying = cfg_feedback.as_ref().is_some_and(|(ok, msg)| {
         *ok && (msg.as_ref() == "正在验证 IMAP / SMTP 连接..."
-            || msg.as_ref() == "正在验证 POP3 / SMTP 连接...")
+            || msg.as_ref() == "正在验证 POP3 / SMTP 连接..."
+            || msg.as_ref() == "正在验证 JMAP 连接...")
     });
     let is_saving = cfg_feedback
         .as_ref()
@@ -281,7 +283,78 @@ pub(crate) fn render_editor_page(
             muted_fg,
         ));
 
-        if is_pop3 {
+        if is_jmap {
+            let win_for_jmap_auth = cx.entity();
+            account_rows.push(form_entry_row_top(
+                "JMAP 服务器地址",
+                v_flex()
+                    .w_full()
+                    .gap_1()
+                    .child(Input::new(&form.jmap_url))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted_fg)
+                            .child("支持 Fastmail (https://api.fastmail.com)、Stalwart 等，自动请求 /.well-known/jmap"),
+                    )
+                    .into_any_element(),
+                muted_fg,
+            ));
+            account_rows.push(form_entry_row(
+                "认证方式",
+                render_security_segmented_with_labels(
+                    "acct-jmap-auth",
+                    form.jmap_use_bearer,
+                    demo_mode,
+                    "API Token (Bearer)",
+                    "账号密码 (Basic)",
+                    p,
+                    move |use_bearer, _, cx| {
+                        win_for_jmap_auth.update(cx, |win, cx| {
+                            win.form.jmap_use_bearer = use_bearer;
+                            win.form.validation_error = None;
+                            cx.notify();
+                        });
+                    },
+                ),
+                muted_fg,
+            ));
+            if !form.jmap_use_bearer {
+                account_rows.push(form_entry_row(
+                    "JMAP 用户名",
+                    Input::new(&form.jmap_user).into_any_element(),
+                    muted_fg,
+                ));
+            }
+            let secret_label = if form.jmap_use_bearer {
+                "API Token"
+            } else {
+                "密码 / 应用密码"
+            };
+            if editing_id.is_some() {
+                account_rows.push(form_entry_row_top(
+                    secret_label,
+                    v_flex()
+                        .w_full()
+                        .gap_1()
+                        .child(Input::new(&form.jmap_pass).mask_toggle())
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted_fg)
+                                .child("留空保留原令牌/密码"),
+                        )
+                        .into_any_element(),
+                    muted_fg,
+                ));
+            } else {
+                account_rows.push(form_entry_row(
+                    secret_label,
+                    Input::new(&form.jmap_pass).mask_toggle().into_any_element(),
+                    muted_fg,
+                ));
+            }
+        } else if is_pop3 {
             let win_for_pop3_sec = cx.entity();
             account_rows.push(form_entry_row_top(
                 "POP3 服务器",
@@ -547,120 +620,122 @@ pub(crate) fn render_editor_page(
             }
         }
 
-        let win_for_smtp_sec = cx.entity();
-        account_rows.push(form_entry_row_top(
-            "SMTP 服务器",
-            v_flex()
-                .w_full()
-                .gap_2()
-                .child(div().w_full().child(Input::new(&form.smtp_host)))
-                .child(
-                    h_flex()
-                        .w_full()
-                        .gap_3()
-                        .items_center()
-                        .flex_wrap()
-                        .child(
-                            h_flex()
-                                .gap_1p5()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(muted_fg)
-                                        .flex_shrink_0()
-                                        .child("端口"),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(84.0))
-                                        .flex_shrink_0()
-                                        .child(Input::new(&form.smtp_port)),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_1p5()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(muted_fg)
-                                        .flex_shrink_0()
-                                        .child("加密"),
-                                )
-                                .child(render_security_segmented(
-                                    "acct-smtp-sec",
-                                    form.smtp_tls,
-                                    demo_mode,
-                                    p,
-                                    move |tls, window, cx| {
-                                        win_for_smtp_sec.update(cx, |win, cx| {
-                                            win.form.set_smtp_security(tls, window, cx);
-                                            cx.notify();
-                                        });
-                                    },
-                                )),
-                        ),
-                )
-                .into_any_element(),
-            muted_fg,
-        ));
-
-        account_rows.push(
-            h_flex()
-                .id("acct-smtp-separate-row")
-                .w_full()
-                .min_h(px(48.0))
-                .px_4()
-                .py_2()
-                .items_center()
-                .justify_between()
-                .when(!demo_mode, |el| {
-                    el.hover(move |s| s.bg(surface.opacity(0.65)))
-                })
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if demo_mode { muted_fg } else { text })
-                        .child("SMTP 使用独立用户名与授权码"),
-                )
-                .child(
-                    Switch::new("acct-smtp-separate")
-                        .checked(form.smtp_separate)
-                        .disabled(demo_mode)
-                        .on_click(cx.listener(|this, next: &bool, _, cx| {
-                            this.form.smtp_separate = *next;
-                            cx.notify();
-                        })),
-                )
-                .into_any_element(),
-        );
-
-        if form.smtp_separate {
-            account_rows.push(form_entry_row(
-                "SMTP 用户名",
-                Input::new(&form.smtp_user).into_any_element(),
+        if !is_jmap {
+            let win_for_smtp_sec = cx.entity();
+            account_rows.push(form_entry_row_top(
+                "SMTP 服务器",
+                v_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(div().w_full().child(Input::new(&form.smtp_host)))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_3()
+                            .items_center()
+                            .flex_wrap()
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted_fg)
+                                            .flex_shrink_0()
+                                            .child("端口"),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(84.0))
+                                            .flex_shrink_0()
+                                            .child(Input::new(&form.smtp_port)),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted_fg)
+                                            .flex_shrink_0()
+                                            .child("加密"),
+                                    )
+                                    .child(render_security_segmented(
+                                        "acct-smtp-sec",
+                                        form.smtp_tls,
+                                        demo_mode,
+                                        p,
+                                        move |tls, window, cx| {
+                                            win_for_smtp_sec.update(cx, |win, cx| {
+                                                win.form.set_smtp_security(tls, window, cx);
+                                                cx.notify();
+                                            });
+                                        },
+                                    )),
+                            ),
+                    )
+                    .into_any_element(),
                 muted_fg,
             ));
-            if editing_id.is_some() {
-                account_rows.push(form_entry_row_top(
-                    "SMTP 授权码",
-                    v_flex()
-                        .w_full()
-                        .gap_1()
-                        .child(Input::new(&form.smtp_pass).mask_toggle())
-                        .child(div().text_xs().text_color(muted_fg).child("留空保留原密码"))
-                        .into_any_element(),
-                    muted_fg,
-                ));
-            } else {
+
+            account_rows.push(
+                h_flex()
+                    .id("acct-smtp-separate-row")
+                    .w_full()
+                    .min_h(px(48.0))
+                    .px_4()
+                    .py_2()
+                    .items_center()
+                    .justify_between()
+                    .when(!demo_mode, |el| {
+                        el.hover(move |s| s.bg(surface.opacity(0.65)))
+                    })
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if demo_mode { muted_fg } else { text })
+                            .child("SMTP 使用独立用户名与授权码"),
+                    )
+                    .child(
+                        Switch::new("acct-smtp-separate")
+                            .checked(form.smtp_separate)
+                            .disabled(demo_mode)
+                            .on_click(cx.listener(|this, next: &bool, _, cx| {
+                                this.form.smtp_separate = *next;
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element(),
+            );
+
+            if form.smtp_separate {
                 account_rows.push(form_entry_row(
-                    "SMTP 授权码",
-                    Input::new(&form.smtp_pass).mask_toggle().into_any_element(),
+                    "SMTP 用户名",
+                    Input::new(&form.smtp_user).into_any_element(),
                     muted_fg,
                 ));
+                if editing_id.is_some() {
+                    account_rows.push(form_entry_row_top(
+                        "SMTP 授权码",
+                        v_flex()
+                            .w_full()
+                            .gap_1()
+                            .child(Input::new(&form.smtp_pass).mask_toggle())
+                            .child(div().text_xs().text_color(muted_fg).child("留空保留原密码"))
+                            .into_any_element(),
+                        muted_fg,
+                    ));
+                } else {
+                    account_rows.push(form_entry_row(
+                        "SMTP 授权码",
+                        Input::new(&form.smtp_pass).mask_toggle().into_any_element(),
+                        muted_fg,
+                    ));
+                }
             }
         }
 
@@ -673,7 +748,9 @@ pub(crate) fn render_editor_page(
                 .py_2()
                 .items_center()
                 .justify_between()
-                .child(div().text_xs().text_color(muted_fg).child(if is_pop3 {
+                .child(div().text_xs().text_color(muted_fg).child(if is_jmap {
+                    "保存前可测试 .well-known/jmap 会话发现与凭据"
+                } else if is_pop3 {
                     "保存前可测试 POP3 / SMTP 服务器连通性与凭据"
                 } else {
                     "保存前可测试 IMAP / SMTP 服务器连通性与凭据"
@@ -693,7 +770,8 @@ pub(crate) fn render_editor_page(
                                 app_for_verify.read(cx).cfg_feedback.as_ref().is_some_and(
                                     |(ok, msg)| {
                                         *ok && (msg.as_ref() == "正在验证 IMAP / SMTP 连接..."
-                                            || msg.as_ref() == "正在验证 POP3 / SMTP 连接...")
+                                            || msg.as_ref() == "正在验证 POP3 / SMTP 连接..."
+                                            || msg.as_ref() == "正在验证 JMAP 连接...")
                                     },
                                 );
                             if app_for_verify.read(cx).demo_mode || is_busy {
@@ -771,12 +849,16 @@ pub(crate) fn render_editor_page(
     };
     let preview_auth_backend = if oauth_locked || provider.kind == ProviderKind::Microsoft {
         AuthBackend::MicrosoftGraphOAuth2
+    } else if is_jmap {
+        AuthBackend::Jmap
     } else if is_pop3 {
         AuthBackend::Pop3Smtp
     } else {
         AuthBackend::Password
     };
-    let (preview_inbound_host, preview_inbound_port) = if is_pop3 {
+    let (preview_inbound_host, preview_inbound_port) = if is_jmap {
+        (form.jmap_url.read(cx).value().trim().to_string(), 443)
+    } else if is_pop3 {
         (
             form.pop3_host.read(cx).value().trim().to_string(),
             form.pop3_port
@@ -1201,8 +1283,8 @@ pub(crate) fn render_editor_page(
         }
     }
 
-    // ---- WP-06 分组 0：存储配额（Storage，POP3 无远端配额概念，隐藏） ----
-    let storage_group: Option<AnyElement> = if editing_id.is_some() && !is_pop3 {
+    // ---- WP-06 分组 0：存储配额（Storage，POP3/JMAP 无 IMAP 配额，隐藏） ----
+    let storage_group: Option<AnyElement> = if editing_id.is_some() && !is_pop3 && !is_jmap {
         let live_account = editing_id.and_then(|id| existing_accounts.iter().find(|a| a.id == id));
         let quota_used = live_account
             .and_then(|a| a.quota_used_bytes)
@@ -2081,7 +2163,11 @@ pub(crate) fn render_editor_page(
                                 .text_sm()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(text)
-                                .child("实时推送（IMAP IDLE）"),
+                                .child(if is_jmap {
+                                    "实时推送（JMAP 轮询）"
+                                } else {
+                                    "实时推送（IMAP IDLE）"
+                                }),
                         )
                         .child(
                             div()
@@ -2516,7 +2602,13 @@ pub(crate) fn render_editor_page(
                         .gap_2()
                         .child(render_brand_mark_for_protocol(
                             top_brand,
-                            if is_pop3 { "POP3" } else { "IMAP" },
+                            if is_jmap {
+                                "JMAP"
+                            } else if is_pop3 {
+                                "POP3"
+                            } else {
+                                "IMAP"
+                            },
                             56.0,
                         ))
                         .when_some(existing_account.map(|a| a.display_label()), |el, lbl| {

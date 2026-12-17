@@ -13,7 +13,7 @@ use crate::search_query::SearchQuery;
 use crate::secrets::{self, AccountSecrets};
 use crate::smtp_client::SendOutcome;
 use crate::{
-    graph_client, imap_client, oauth, smtp_client, FetchedMessageBody, FilterRunReport,
+    graph_client, imap_client, jmap, oauth, smtp_client, FetchedMessageBody, FilterRunReport,
     FolderSummary, MailRequest, MessageDetail, MessageFilter, MessageSort, MessageSummary,
     OutboxItem, OutboxStatus, QuickFilterSet, UnifiedView, WorkerEvent,
 };
@@ -3110,8 +3110,10 @@ async fn handle_local_write_cmd(ctx: &WorkerContext, cmd: LocalWriteCmd) {
                 }
                 if let Ok(account) = load_account_config_async(&ctx.data_dir, account_id).await {
                     if account.auth_backend != AuthBackend::Pop3Smtp {
-                        let remote_id = if account.auth_backend == AuthBackend::MicrosoftGraphOAuth2
-                        {
+                        let remote_id = if matches!(
+                            account.auth_backend,
+                            AuthBackend::MicrosoftGraphOAuth2 | AuthBackend::Jmap
+                        ) {
                             remote_id_opt
                         } else {
                             None
@@ -3179,8 +3181,10 @@ async fn handle_local_write_cmd(ctx: &WorkerContext, cmd: LocalWriteCmd) {
                 }
                 if let Ok(account) = load_account_config_async(&ctx.data_dir, account_id).await {
                     if account.auth_backend != AuthBackend::Pop3Smtp {
-                        let remote_id = if account.auth_backend == AuthBackend::MicrosoftGraphOAuth2
-                        {
+                        let remote_id = if matches!(
+                            account.auth_backend,
+                            AuthBackend::MicrosoftGraphOAuth2 | AuthBackend::Jmap
+                        ) {
                             remote_id_opt
                         } else {
                             None
@@ -3480,4 +3484,57 @@ pub(super) fn effective_smtp_account(account: &AccountConfig) -> AccountConfig {
         };
     }
     cfg
+}
+
+type JmapSessionCacheMap = HashMap<u32, (String, String, jmap::JmapSession, Instant)>;
+
+fn jmap_session_cache() -> &'static std::sync::Mutex<JmapSessionCacheMap> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<JmapSessionCacheMap>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+pub(super) fn invalidate_jmap_session(account_id: u32) {
+    if let Ok(mut guard) = jmap_session_cache().lock() {
+        guard.remove(&account_id);
+    }
+}
+
+/// 加载 JMAP 凭据并获取（或短暂缓存）[`jmap::JmapSession`] 与 HTTP `Authorization` 头。
+pub(super) async fn load_jmap_session_and_auth(
+    data_dir: &Path,
+    account: &AccountConfig,
+    force_refresh: bool,
+) -> Result<(jmap::JmapSession, String), String> {
+    let sec = load_account_secrets_async(data_dir, account).await?;
+    let auth = jmap::build_auth_header(&account.jmap_username, &sec.imap_password)?;
+    let url_key = account.jmap_url.trim().to_string();
+    let user_key = account.jmap_username.trim().to_string();
+
+    if !force_refresh {
+        if let Ok(guard) = jmap_session_cache().lock() {
+            if let Some((cached_url, cached_user, sess, at)) = guard.get(&account.id) {
+                if cached_url == &url_key
+                    && cached_user == &user_key
+                    && at.elapsed() < Duration::from_secs(120)
+                {
+                    return Ok((sess.clone(), auth));
+                }
+            }
+        }
+    }
+
+    let auth_cl = auth.clone();
+    let url_cl = url_key.clone();
+    let session = tokio::task::spawn_blocking(move || jmap::discover_session(&url_cl, &auth_cl))
+        .await
+        .map_err(|e| format!("JMAP 会话发现任务异常: {e}"))??;
+
+    if let Ok(mut guard) = jmap_session_cache().lock() {
+        guard.insert(
+            account.id,
+            (url_key, user_key, session.clone(), Instant::now()),
+        );
+    }
+    Ok((session, auth))
 }

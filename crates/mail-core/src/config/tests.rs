@@ -1973,5 +1973,31 @@ smtp_separate_credentials = false
     diff_backend.auth_backend = AuthBackend::Password;
     assert!(!same_server_endpoints(&pop3_acc, &diff_backend));
 
+    // Jmap 新字段往返序列化与端点判重。
+    let jmap_acc = AccountConfig {
+        id: 3,
+        auth_backend: AuthBackend::Jmap,
+        display_name: "JMAP User".to_string(),
+        email: "jmap@fastmail.com".to_string(),
+        jmap_url: "https://api.fastmail.com".to_string(),
+        jmap_username: String::new(),
+        ..Default::default()
+    };
+    save_accounts_in(&base, std::slice::from_ref(&jmap_acc)).expect("save jmap account");
+    let reloaded_jmap = load_accounts_in(&base).expect("reload jmap account");
+    assert_eq!(reloaded_jmap, vec![jmap_acc.clone()]);
+
+    let mut jmap_same = jmap_acc.clone();
+    jmap_same.jmap_url = " HTTPS://API.FASTMAIL.COM ".to_string();
+    assert!(same_server_endpoints(&jmap_acc, &jmap_same));
+
+    let mut jmap_diff_url = jmap_acc.clone();
+    jmap_diff_url.jmap_url = "https://jmap.stalwart.example".to_string();
+    assert!(!same_server_endpoints(&jmap_acc, &jmap_diff_url));
+
+    let mut jmap_diff_user = jmap_acc.clone();
+    jmap_diff_user.jmap_username = "alice".to_string();
+    assert!(!same_server_endpoints(&jmap_acc, &jmap_diff_user));
+
     let _ = fs::remove_dir_all(&base);
 }

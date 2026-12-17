@@ -1,8 +1,7 @@
 //! JMAP client (RFC 8620 / RFC 8621) over HTTPS (`ureq` + `serde_json`).
 //!
 //! # 模块接线状态与边界说明
-//! - **特性门控**：受 `kitemail-mail-core` 的 `experimental-protocols` Cargo 特性门控保护（默认发布构建不暴露；单元测试与开启 `--features experimental-protocols` 时编译可用）。
-//! - **当前状态**：实验性 / 未接入主流程（`worker` 与账号 UI 尚未接入 JMAP 传输后端）。
+//! - **当前状态**：已开放并接入 `worker` 与账号向导 UI（支持会话发现、同步、读写操作与发信投递）。
 //! - **安全与代理边界**：
 //!   - 全部 HTTP 请求经 [`crate::proxy::agent_builder`] 路由系统/手动代理，强制 `.redirects(0)` 禁止跨源重定向泄露凭据；
 //!   - `apiUrl`、`downloadUrl`、`uploadUrl` 统一校验同源且禁止内嵌凭据与非回环明文 `http://`；
@@ -14,8 +13,17 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::time::Duration;
 
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+
+use crate::cache::{CachedAttachmentInput, CachedHeaderInput, RemoteFolder};
+use crate::{FetchedMessageBody, AUTO_CACHE_ATTACHMENT_MAX_BYTES};
+
+/// 内联 `cid:` 图片自动内嵌大小上限（2 MiB）。
+const MAX_INLINE_CID_BYTES: usize = 2 * 1024 * 1024;
+/// 搜索索引正文抓取上限（128 KiB）。
+const MAX_INDEX_TEXT_BYTES: usize = 128 * 1024;
 
 /// JMAP JSON 响应（会话发现与 RPC）读取上限：16 MiB。
 pub const MAX_JMAP_JSON_BYTES: usize = 16 * 1024 * 1024;
@@ -82,6 +90,23 @@ pub struct JmapBodyValue {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JmapHeader {
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JmapIdentity {
+    pub id: String,
+    pub name: String,
+    pub email: String,
+    #[serde(default)]
+    pub reply_to: Vec<JmapEmailAddress>,
+    #[serde(default)]
+    pub may_delete: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JmapEmail {
     pub id: String,
     pub blob_id: String,
@@ -95,10 +120,18 @@ pub struct JmapEmail {
     pub received_at: String,
     pub preview: String,
     pub has_attachment: bool,
+    #[serde(default)]
+    pub message_id: Vec<String>,
+    #[serde(default)]
+    pub in_reply_to: Vec<String>,
+    #[serde(default)]
+    pub references: Vec<String>,
     pub text_body: Vec<JmapBodyPart>,
     pub html_body: Vec<JmapBodyPart>,
     pub attachments: Vec<JmapBodyPart>,
     pub body_values: HashMap<String, JmapBodyValue>,
+    #[serde(default)]
+    pub headers: Vec<JmapHeader>,
 }
 
 impl JmapEmail {
@@ -271,6 +304,51 @@ fn validate_header_value<'a>(value: &'a str, label: &str) -> Result<&'a str, Str
         return Err(format!("JMAP {label} 包含非法控制字符"));
     }
     Ok(trimmed)
+}
+
+/// 校验 JMAP 服务器 URL（允许 `https://`，仅回环允许 `http://`，禁止内嵌凭据与空白控制字符）。
+pub fn validate_jmap_url(raw_url: &str) -> Result<String, String> {
+    validate_jmap_endpoint(raw_url).map(|u| u.to_string())
+}
+
+/// 构造 JMAP HTTP `Authorization` 头：
+/// - `username` 为空时按 Bearer Token 处理（自动剥离多余的 `Bearer ` 前缀）；
+/// - `username` 非空时按 HTTP Basic Auth（`username:secret`）处理。
+pub fn build_auth_header(username: &str, secret: &str) -> Result<String, String> {
+    let trimmed_secret = secret.trim();
+    if trimmed_secret.is_empty() {
+        return Err("请输入 JMAP 访问令牌或密码".to_string());
+    }
+    if secret
+        .chars()
+        .any(|c| matches!(c, '\r' | '\n' | '\0') || c.is_control())
+    {
+        return Err("JMAP 凭据包含非法控制字符".to_string());
+    }
+    let trimmed_user = username.trim();
+    if trimmed_user.is_empty() {
+        let token = if trimmed_secret
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("bearer "))
+        {
+            trimmed_secret[7..].trim()
+        } else {
+            trimmed_secret
+        };
+        if token.is_empty() {
+            return Err("请输入有效的 JMAP Bearer Token".to_string());
+        }
+        return Ok(format!("Bearer {token}"));
+    }
+    if trimmed_user
+        .chars()
+        .any(|c| matches!(c, '\r' | '\n' | '\0' | ':') || c.is_control())
+    {
+        return Err("JMAP 用户名包含非法字符".to_string());
+    }
+    let encoded =
+        base64::engine::general_purpose::STANDARD.encode(format!("{trimmed_user}:{secret}"));
+    Ok(format!("Basic {encoded}"))
 }
 
 fn validate_jmap_endpoint(raw_url: &str) -> Result<url::Url, String> {
@@ -552,7 +630,16 @@ fn read_json_bounded(
 pub fn discover_session(base_url: &str, bearer_or_basic_auth: &str) -> Result<JmapSession, String> {
     let auth = validate_auth_header(bearer_or_basic_auth)?;
     let base = validate_jmap_endpoint(base_url)?;
-    let url = format!("{}/.well-known/jmap", base.as_str().trim_end_matches('/'));
+    let trimmed = base.as_str().trim_end_matches('/');
+    let url = if base
+        .path()
+        .trim_end_matches('/')
+        .ends_with("/.well-known/jmap")
+    {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/.well-known/jmap")
+    };
     let agent = jmap_agent(&url, Duration::from_secs(15))?;
     let resp = agent
         .get(&url)
@@ -861,28 +948,31 @@ pub fn build_email_get_call(
     let mut args = serde_json::Map::new();
     args.insert("accountId".to_string(), json!(account_id));
     args.insert("ids".to_string(), json!(ids));
-    args.insert(
-        "properties".to_string(),
-        json!([
-            "id",
-            "blobId",
-            "threadId",
-            "mailboxIds",
-            "keywords",
-            "subject",
-            "from",
-            "to",
-            "cc",
-            "receivedAt",
-            "preview",
-            "hasAttachment",
+    let mut props = vec![
+        "id",
+        "blobId",
+        "threadId",
+        "mailboxIds",
+        "keywords",
+        "subject",
+        "from",
+        "to",
+        "cc",
+        "receivedAt",
+        "preview",
+        "hasAttachment",
+        "messageId",
+        "inReplyTo",
+        "references",
+    ];
+    if fetch_body_values {
+        props.extend([
             "textBody",
             "htmlBody",
             "attachments",
-            "bodyValues"
-        ]),
-    );
-    if fetch_body_values {
+            "bodyValues",
+            "headers",
+        ]);
         args.insert("fetchTextBodyValues".to_string(), json!(true));
         args.insert("fetchHTMLBodyValues".to_string(), json!(true));
         args.insert(
@@ -890,6 +980,7 @@ pub fn build_email_get_call(
             json!(MAX_JMAP_BODY_VALUE_BYTES),
         );
     }
+    args.insert("properties".to_string(), json!(props));
     json!(["Email/get", Value::Object(args), call_id])
 }
 
@@ -1542,10 +1633,14 @@ fn parse_single_email(item: &Value) -> Option<JmapEmail> {
         .get("hasAttachment")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let message_id = parse_string_array(item.get("messageId"));
+    let in_reply_to = parse_string_array(item.get("inReplyTo"));
+    let references = parse_string_array(item.get("references"));
     let text_body = parse_body_parts(item.get("textBody"));
     let html_body = parse_body_parts(item.get("htmlBody"));
     let attachments = parse_body_parts(item.get("attachments"));
     let body_values = parse_body_values(item.get("bodyValues"));
+    let headers = parse_headers(item.get("headers"));
     Some(JmapEmail {
         id,
         blob_id,
@@ -1559,10 +1654,14 @@ fn parse_single_email(item: &Value) -> Option<JmapEmail> {
         received_at,
         preview,
         has_attachment,
+        message_id,
+        in_reply_to,
+        references,
         text_body,
         html_body,
         attachments,
         body_values,
+        headers,
     })
 }
 
@@ -1741,6 +1840,758 @@ fn parse_string_array(val: Option<&Value>) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn parse_headers(val: Option<&Value>) -> Vec<JmapHeader> {
+    val.and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let name = item.get("name")?.as_str()?.trim().to_string();
+                    let value = item.get("value")?.as_str()?.trim().to_string();
+                    (!name.is_empty()).then_some(JmapHeader { name, value })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 验证 JMAP 会话发现与基础邮箱读取是否成功。
+pub fn verify_connection(
+    base_url: &str,
+    username: &str,
+    secret: &str,
+) -> Result<JmapSession, String> {
+    let auth = build_auth_header(username, secret)?;
+    let session = discover_session(base_url, &auth)?;
+    let _ = get_mailboxes(&session, &auth)?;
+    Ok(session)
+}
+
+/// 解析 `Identity/get` 响应列表。
+pub fn parse_identities(response: &Value) -> Result<Vec<JmapIdentity>, String> {
+    let args = find_method_response(response, "Identity/get", None)?;
+    let list = args
+        .get("list")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "Identity/get 响应缺少 list 数组".to_string())?;
+    Ok(list
+        .iter()
+        .filter_map(|item| {
+            let id = item.get("id")?.as_str()?.to_string();
+            let email = item.get("email")?.as_str()?.trim().to_string();
+            if email.is_empty() {
+                return None;
+            }
+            let name = item
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let reply_to = parse_email_addresses(item.get("replyTo"));
+            let may_delete = item
+                .get("mayDelete")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            Some(JmapIdentity {
+                id,
+                name,
+                email,
+                reply_to,
+                may_delete,
+            })
+        })
+        .collect())
+}
+
+/// 获取账号在 JMAP 服务端配置的发信身份列表（`Identity/get`）。
+pub fn get_identities(
+    session: &JmapSession,
+    auth_header: &str,
+) -> Result<Vec<JmapIdentity>, String> {
+    let resp = jmap_call(
+        session,
+        auth_header,
+        vec![json!(["Identity/get", { "accountId": session.account_id }, "id0"])],
+    )?;
+    parse_identities(&resp)
+}
+
+/// 将 JMAP 邮箱列表映射为本地缓存 `RemoteFolder` 与 `is_inbox` 标记。
+pub fn mailboxes_to_remote_folders(mailboxes: &[JmapMailbox]) -> Vec<(RemoteFolder, bool)> {
+    let has_explicit_inbox = mailboxes.iter().any(|m| {
+        m.role
+            .as_deref()
+            .is_some_and(|r| r.eq_ignore_ascii_case("inbox"))
+    });
+    mailboxes
+        .iter()
+        .map(|mb| {
+            let role = mb.role.as_deref().map(|r| r.trim().to_ascii_lowercase());
+            let (name, is_inbox) = match role.as_deref() {
+                Some("inbox") => ("收件箱".to_string(), true),
+                Some("sent") => ("已发送".to_string(), false),
+                Some("drafts") => ("草稿箱".to_string(), false),
+                Some("trash") => ("已删除".to_string(), false),
+                Some("junk") => ("垃圾邮件".to_string(), false),
+                Some("archive") => ("归档".to_string(), false),
+                _ => {
+                    let fallback_inbox =
+                        !has_explicit_inbox && mb.name.trim().eq_ignore_ascii_case("INBOX");
+                    let display = if fallback_inbox {
+                        "收件箱".to_string()
+                    } else {
+                        mb.name.clone()
+                    };
+                    (display, fallback_inbox)
+                }
+            };
+            (
+                RemoteFolder {
+                    name,
+                    path: mb.id.clone(),
+                    unread_count: mb.unread_emails.min(u32::MAX as u64) as u32,
+                    total_count: mb.total_emails as usize,
+                },
+                is_inbox,
+            )
+        })
+        .collect()
+}
+
+/// 通过 `Mailbox/set` 在服务端新建邮箱文件夹，返回新建邮箱 ID。
+pub fn create_mailbox(
+    session: &JmapSession,
+    auth_header: &str,
+    name: &str,
+    parent_id: Option<&str>,
+) -> Result<String, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("文件夹名称不能为空".to_string());
+    }
+    let mut obj = serde_json::Map::new();
+    obj.insert("name".to_string(), json!(trimmed));
+    if let Some(pid) = parent_id.map(str::trim).filter(|s| !s.is_empty()) {
+        obj.insert("parentId".to_string(), json!(pid));
+    }
+    let resp = jmap_call(
+        session,
+        auth_header,
+        vec![json!([
+            "Mailbox/set",
+            {
+                "accountId": session.account_id,
+                "create": { "mb0": Value::Object(obj) }
+            },
+            "mc0"
+        ])],
+    )?;
+    let set_res = parse_set_response(&resp, "Mailbox/set", Some("mc0"))?;
+    set_res.ensure_all_succeeded()?;
+    set_res
+        .created
+        .get("mb0")
+        .and_then(|v| v.get("id"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| "Mailbox/set 创建成功但未返回邮箱 ID".to_string())
+}
+
+/// 通过 `Mailbox/set` 重命名服务端邮箱文件夹。
+pub fn rename_mailbox(
+    session: &JmapSession,
+    auth_header: &str,
+    mailbox_id: &str,
+    new_name: &str,
+) -> Result<(), String> {
+    let trimmed_id = mailbox_id.trim();
+    let trimmed_name = new_name.trim();
+    if trimmed_id.is_empty() || trimmed_name.is_empty() {
+        return Err("邮箱 ID 与新名称不能为空".to_string());
+    }
+    let mut updates = serde_json::Map::new();
+    updates.insert(trimmed_id.to_string(), json!({ "name": trimmed_name }));
+    let resp = jmap_call(
+        session,
+        auth_header,
+        vec![json!([
+            "Mailbox/set",
+            {
+                "accountId": session.account_id,
+                "update": Value::Object(updates)
+            },
+            "mu0"
+        ])],
+    )?;
+    let set_res = parse_set_response(&resp, "Mailbox/set", Some("mu0"))?;
+    set_res.ensure_all_succeeded()
+}
+
+/// 通过 `Mailbox/set` 删除服务端邮箱文件夹。
+pub fn delete_mailbox(
+    session: &JmapSession,
+    auth_header: &str,
+    mailbox_id: &str,
+) -> Result<(), String> {
+    let trimmed_id = mailbox_id.trim();
+    if trimmed_id.is_empty() {
+        return Err("邮箱 ID 不能为空".to_string());
+    }
+    let resp = jmap_call(
+        session,
+        auth_header,
+        vec![json!([
+            "Mailbox/set",
+            {
+                "accountId": session.account_id,
+                "destroy": [trimmed_id],
+                "onDestroyRemoveEmails": false
+            },
+            "md0"
+        ])],
+    )?;
+    let set_res = parse_set_response(&resp, "Mailbox/set", Some("md0"))?;
+    set_res.ensure_all_succeeded()
+}
+
+/// 为 JMAP 字符串 ID 生成稳定的非零 31 位局部 UID（碰撞由 `AccountDb` 探测处理）。
+fn stable_uid_for_jmap_id(id: &str) -> u32 {
+    let mut hash: u32 = 2_166_136_261;
+    for b in id.as_bytes() {
+        hash ^= u32::from(*b);
+        hash = hash.wrapping_mul(16_777_619);
+    }
+    (hash & 0x7fff_ffff).max(1)
+}
+
+fn format_rfc_message_id_bracketed(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.starts_with('<') && trimmed.ends_with('>') {
+        trimmed.to_string()
+    } else {
+        format!("<{trimmed}>")
+    }
+}
+
+/// 将 `JmapEmail` 转换为本地缓存 `CachedHeaderInput` 与远端 `remote_id`。
+pub fn email_to_cached_header(email: &JmapEmail) -> (CachedHeaderInput, String) {
+    let uid = stable_uid_for_jmap_id(&email.id);
+    let (unread, flagged) = parse_keywords(&email.keywords);
+    let (date_ts, date_display) = chrono::DateTime::parse_from_rfc3339(email.received_at.trim())
+        .map(|dt| {
+            let ts = dt.timestamp();
+            let disp = dt
+                .with_timezone(&chrono::Local)
+                .format("%m-%d %H:%M")
+                .to_string();
+            (ts, disp)
+        })
+        .unwrap_or((uid as i64, String::new()));
+
+    let message_id = email
+        .message_id
+        .first()
+        .map(|s| format_rfc_message_id_bracketed(s))
+        .unwrap_or_default();
+    let in_reply_to = email
+        .in_reply_to
+        .first()
+        .map(|s| format_rfc_message_id_bracketed(s))
+        .unwrap_or_default();
+    let references_header = if !email.references.is_empty() {
+        email
+            .references
+            .iter()
+            .map(|s| format_rfc_message_id_bracketed(s))
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else {
+        email.thread_id.clone()
+    };
+
+    let header = CachedHeaderInput {
+        uid,
+        message_id,
+        in_reply_to,
+        references_header,
+        sender: format_email_addresses(&email.from),
+        recipients: format_email_addresses(&email.to),
+        cc: format_email_addresses(&email.cc),
+        subject: email.subject.clone(),
+        preview: email.preview.replace(['\r', '\n'], " "),
+        date_ts,
+        date_display,
+        unread,
+        flagged,
+        has_attachment: email.has_attachment,
+    };
+    (header, email.id.clone())
+}
+
+/// 构造带过滤条件的 `Email/query` 与回引 `Email/get` 管道调用序列。
+#[allow(clippy::too_many_arguments)]
+pub fn build_query_and_get_calls(
+    account_id: &str,
+    mailbox_id: Option<&str>,
+    after_rfc3339: Option<&str>,
+    before_rfc3339: Option<&str>,
+    text_query: Option<&str>,
+    position: u64,
+    limit: u64,
+    fetch_body_values: bool,
+) -> Result<Vec<Value>, String> {
+    if account_id.trim().is_empty() {
+        return Err("JMAP accountId 不能为空".to_string());
+    }
+    if limit == 0 {
+        return Err("Email/query 分页 limit 必须大于 0".to_string());
+    }
+    let mut filter = serde_json::Map::new();
+    if let Some(mb) = mailbox_id.map(str::trim).filter(|s| !s.is_empty()) {
+        filter.insert("inMailbox".to_string(), json!(mb));
+    }
+    if let Some(after) = after_rfc3339.map(str::trim).filter(|s| !s.is_empty()) {
+        filter.insert("after".to_string(), json!(after));
+    }
+    if let Some(before) = before_rfc3339.map(str::trim).filter(|s| !s.is_empty()) {
+        filter.insert("before".to_string(), json!(before));
+    }
+    if let Some(text) = text_query.map(str::trim).filter(|s| !s.is_empty()) {
+        filter.insert("text".to_string(), json!(text));
+    }
+
+    let mut q_args = serde_json::Map::new();
+    q_args.insert("accountId".to_string(), json!(account_id));
+    if !filter.is_empty() {
+        q_args.insert("filter".to_string(), Value::Object(filter));
+    }
+    q_args.insert(
+        "sort".to_string(),
+        json!([{ "property": "receivedAt", "isAscending": false }]),
+    );
+    q_args.insert("position".to_string(), json!(position));
+    q_args.insert("limit".to_string(), json!(limit));
+    q_args.insert("calculateTotal".to_string(), json!(true));
+    let query_call = json!(["Email/query", Value::Object(q_args), "q0"]);
+
+    let mut get_call = build_email_get_call(account_id, &[], fetch_body_values, "g0");
+    if let Some(args) = get_call.get_mut(1).and_then(|v| v.as_object_mut()) {
+        args.remove("ids");
+        args.insert(
+            "#ids".to_string(),
+            json!({
+                "resultOf": "q0",
+                "name": "Email/query",
+                "path": "/ids"
+            }),
+        );
+    }
+
+    Ok(vec![query_call, get_call])
+}
+
+/// 解析管道化的 `Email/query` + `Email/get` 响应，返回 `(邮件列表, 下一页 position)`。
+pub fn parse_query_and_get_response(
+    response: &Value,
+    limit: u64,
+) -> Result<(Vec<JmapEmail>, Option<u64>), String> {
+    let q_res = parse_email_query_response(response)?;
+    let g_res = parse_email_get_response(response)?;
+    let fetched_len = q_res.ids.len() as u64;
+    let next_pos = q_res.position.saturating_add(fetched_len);
+    let has_more = match q_res.total {
+        Some(total) => next_pos < total,
+        None => fetched_len >= limit && fetched_len > 0,
+    };
+    Ok((g_res.list, has_more.then_some(next_pos)))
+}
+
+/// 分页拉取 JMAP 邮件头的结果类型：`(CachedHeaderInput 与 remote_id 列表, 下一页偏移量)`。
+pub type JmapHeaderPage = (Vec<(CachedHeaderInput, String)>, Option<u64>);
+
+/// 分页拉取指定 JMAP 邮箱中的邮件头，返回 `(CachedHeaderInput 与 remote_id 列表, 下一页偏移量)`。
+pub fn fetch_folder_headers(
+    session: &JmapSession,
+    auth_header: &str,
+    mailbox_id: &str,
+    after_rfc3339: Option<&str>,
+    before_rfc3339: Option<&str>,
+    position: u64,
+    limit: u64,
+) -> Result<JmapHeaderPage, String> {
+    let calls = build_query_and_get_calls(
+        &session.account_id,
+        Some(mailbox_id),
+        after_rfc3339,
+        before_rfc3339,
+        None,
+        position,
+        limit,
+        false,
+    )?;
+    let resp = jmap_call(session, auth_header, calls)?;
+    let (emails, next_pos) = parse_query_and_get_response(&resp, limit)?;
+    let items = emails.iter().map(email_to_cached_header).collect();
+    Ok((items, next_pos))
+}
+
+/// 服务端全文/关键词搜索邮件。
+pub fn search_emails(
+    session: &JmapSession,
+    auth_header: &str,
+    query_text: &str,
+    limit: u64,
+) -> Result<Vec<JmapEmail>, String> {
+    let trimmed = query_text.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let calls = build_query_and_get_calls(
+        &session.account_id,
+        None,
+        None,
+        None,
+        Some(trimmed),
+        0,
+        limit.max(1),
+        false,
+    )?;
+    let resp = jmap_call(session, auth_header, calls)?;
+    let (emails, _) = parse_query_and_get_response(&resp, limit.max(1))?;
+    Ok(emails)
+}
+
+/// 按 RFC `Message-ID` 在指定邮箱中查找对应 JMAP 邮件 ID（用于撤销移动）。
+pub fn find_email_id_by_rfc_message_id(
+    session: &JmapSession,
+    auth_header: &str,
+    mailbox_id: &str,
+    rfc_message_id: &str,
+) -> Result<Option<String>, String> {
+    let trimmed = rfc_message_id.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let mut candidates = vec![trimmed.to_string()];
+    let stripped = trimmed.trim_start_matches('<').trim_end_matches('>');
+    if !stripped.is_empty() && stripped != trimmed {
+        candidates.push(stripped.to_string());
+    }
+    for candidate in candidates {
+        let call = json!([
+            "Email/query",
+            {
+                "accountId": session.account_id,
+                "filter": {
+                    "inMailbox": mailbox_id,
+                    "header": ["Message-ID", candidate]
+                },
+                "limit": 1
+            },
+            "q0"
+        ]);
+        let resp = jmap_call(session, auth_header, vec![call])?;
+        let res = parse_email_query_response(&resp)?;
+        if let Some(first) = res.ids.into_iter().next() {
+            return Ok(Some(first));
+        }
+    }
+    Ok(None)
+}
+
+fn find_jmap_header<'a>(headers: &'a [JmapHeader], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|h| h.name.eq_ignore_ascii_case(name))
+        .map(|h| h.value.trim())
+        .filter(|s| !s.is_empty())
+}
+
+fn is_jmap_pgp_candidate(
+    body_text: &str,
+    attachments: &[CachedAttachmentInput],
+    headers: &[JmapHeader],
+) -> bool {
+    if crate::pgp::is_pgp_protected_candidate(body_text, None) {
+        return true;
+    }
+    if let Some(ct) = find_jmap_header(headers, "Content-Type") {
+        let lower = ct.to_ascii_lowercase();
+        if lower.contains("multipart/encrypted")
+            || lower.contains("multipart/signed")
+            || lower.contains("application/pgp-encrypted")
+            || lower.contains("application/pgp-signature")
+        {
+            return true;
+        }
+    }
+    attachments.iter().any(|att| {
+        let mime = att.mime_type.trim().to_ascii_lowercase();
+        let name = att.filename.trim().to_ascii_lowercase();
+        mime == "application/pgp-encrypted"
+            || mime == "application/pgp-signature"
+            || matches!(
+                name.as_str(),
+                "encrypted.asc" | "signature.asc" | "openpgp-encrypted-message.asc"
+            )
+            || name.ends_with(".pgp")
+            || name.ends_with(".gpg")
+    })
+}
+
+/// 获取单封 JMAP 邮件正文、内联 `cid:` 图片、附件（小附件自动缓存，大附件懒加载）及可选 PGP 原文。
+pub fn fetch_message_body_with_pgp_raw(
+    session: &JmapSession,
+    auth_header: &str,
+    email_id: &str,
+    trusted_receivers: &[String],
+    fetch_pgp_raw: bool,
+) -> Result<(FetchedMessageBody, Option<Vec<u8>>), String> {
+    let res = get_emails(session, auth_header, &[email_id.to_string()], true)?;
+    let email = res
+        .list
+        .into_iter()
+        .next()
+        .ok_or_else(|| format!("JMAP 服务端未找到邮件 ({email_id})"))?;
+
+    let mut body_html = email.html_body_content();
+    let plain_text = email.text_body_content();
+
+    let mut cid_map: HashMap<String, String> = HashMap::new();
+    let mut attachments: Vec<CachedAttachmentInput> = Vec::new();
+    for att in &email.attachments {
+        let filename = att
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("attachment.bin")
+            .to_string();
+        let mime_type = if att.mime_type.trim().is_empty() {
+            "application/octet-stream".to_string()
+        } else {
+            att.mime_type.trim().to_string()
+        };
+        let size_bytes = att.size as usize;
+        let is_inline = att
+            .disposition
+            .as_deref()
+            .is_some_and(|d| d.eq_ignore_ascii_case("inline"));
+        let Some(blob_id) = att
+            .blob_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+
+        if is_inline {
+            if let Some(cid_raw) = att.cid.as_deref() {
+                let cid = cid_raw
+                    .trim()
+                    .trim_matches(|c| c == '<' || c == '>')
+                    .to_ascii_lowercase();
+                if !cid.is_empty()
+                    && mime_type.to_ascii_lowercase().starts_with("image/")
+                    && size_bytes <= MAX_INLINE_CID_BYTES
+                {
+                    if let Ok(bytes) = download_blob_limited(
+                        session,
+                        auth_header,
+                        blob_id,
+                        &filename,
+                        &mime_type,
+                        MAX_INLINE_CID_BYTES,
+                    ) {
+                        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                        cid_map.insert(cid, format!("data:{mime_type};base64,{b64}"));
+                        continue;
+                    }
+                }
+            }
+        }
+
+        if size_bytes <= AUTO_CACHE_ATTACHMENT_MAX_BYTES {
+            if let Ok(bytes) = download_blob_limited(
+                session,
+                auth_header,
+                blob_id,
+                &filename,
+                &mime_type,
+                AUTO_CACHE_ATTACHMENT_MAX_BYTES,
+            ) {
+                attachments.push(CachedAttachmentInput::downloaded(
+                    filename, mime_type, bytes,
+                ));
+                continue;
+            }
+        }
+
+        attachments.push(CachedAttachmentInput {
+            filename,
+            mime_type,
+            size_bytes,
+            content: None,
+            remote_part: blob_id.to_string(),
+            transfer_encoding: "jmap".to_string(),
+        });
+    }
+
+    if !cid_map.is_empty() {
+        body_html = body_html.map(|html| crate::mime::replace_cid_urls(html, &cid_map));
+    }
+
+    let body_text = match (&plain_text, &body_html) {
+        (Some(text), _) if !text.trim().is_empty() => text.clone(),
+        (_, Some(html)) => crate::imap_client::html_to_readable_text(html),
+        (Some(text), None) => text.clone(),
+        (None, None) => email.preview.clone(),
+    };
+
+    let unsubscribe_url = find_jmap_header(&email.headers, "List-Unsubscribe")
+        .and_then(crate::cache::extract_unsubscribe_url);
+    let unsubscribe_one_click = find_jmap_header(&email.headers, "List-Unsubscribe-Post")
+        .is_some_and(crate::cache::is_one_click_post);
+    let auth_results =
+        find_jmap_header(&email.headers, "Authentication-Results").map(str::to_string);
+    let receipt = crate::receipt::from_headers(
+        find_jmap_header(&email.headers, "Disposition-Notification-To"),
+        find_jmap_header(&email.headers, "Return-Path"),
+        find_jmap_header(&email.headers, "Original-Recipient"),
+        email
+            .message_id
+            .first()
+            .map(String::as_str)
+            .unwrap_or_default(),
+    );
+    let from_hdr = find_jmap_header(&email.headers, "From")
+        .map(str::to_string)
+        .unwrap_or_else(|| format_email_addresses(&email.from));
+    let sender_headers = crate::verify::SenderHeaders::from_parts(
+        &from_hdr,
+        find_jmap_header(&email.headers, "Reply-To"),
+        find_jmap_header(&email.headers, "Return-Path"),
+        auth_results.as_deref(),
+    );
+    let sender_check = Some(crate::verify::check_headers(
+        &sender_headers,
+        trusted_receivers,
+    ));
+
+    let raw_mime = if fetch_pgp_raw
+        && !email.blob_id.trim().is_empty()
+        && is_jmap_pgp_candidate(&body_text, &attachments, &email.headers)
+    {
+        download_blob_limited(
+            session,
+            auth_header,
+            &email.blob_id,
+            "message.eml",
+            "message/rfc822",
+            crate::pgp::MAX_PGP_PAYLOAD_BYTES,
+        )
+        .ok()
+    } else {
+        None
+    };
+
+    Ok((
+        FetchedMessageBody {
+            body_text,
+            body_html,
+            attachments,
+            unsubscribe_url,
+            unsubscribe_one_click,
+            auth_results,
+            receipt,
+            sender_check,
+            pgp_status: None,
+        },
+        raw_mime,
+    ))
+}
+
+/// 为后台 FTS 索引拉取单封 JMAP 邮件正文文本；无附件且非 PGP 时顺便返回完整缓存体。
+pub fn fetch_index_text(
+    session: &JmapSession,
+    auth_header: &str,
+    email_id: &str,
+    trusted_receivers: &[String],
+) -> Result<(String, Option<FetchedMessageBody>), String> {
+    let (body, _) =
+        fetch_message_body_with_pgp_raw(session, auth_header, email_id, trusted_receivers, false)?;
+    let mut index_text = body.body_text.clone();
+    if index_text.len() > MAX_INDEX_TEXT_BYTES {
+        let mut end = MAX_INDEX_TEXT_BYTES;
+        while !index_text.is_char_boundary(end) {
+            end -= 1;
+        }
+        index_text.truncate(end);
+    }
+    let full = if body.attachments.is_empty()
+        && !crate::pgp::is_pgp_protected_candidate(&body.body_text, None)
+    {
+        Some(body)
+    } else {
+        None
+    };
+    Ok((index_text, full))
+}
+
+/// 获取指定 JMAP 邮件的原始 RFC 5322 报文字节（`.eml` 导出）。
+pub fn fetch_raw_message(
+    session: &JmapSession,
+    auth_header: &str,
+    email_id: &str,
+) -> Result<Vec<u8>, String> {
+    let res = get_emails(session, auth_header, &[email_id.to_string()], false)?;
+    let email = res
+        .list
+        .into_iter()
+        .next()
+        .ok_or_else(|| format!("JMAP 服务端未找到邮件 ({email_id})"))?;
+    if email.blob_id.trim().is_empty() {
+        return Err("JMAP 邮件缺少 blobId，无法导出原文".to_string());
+    }
+    download_blob(
+        session,
+        auth_header,
+        &email.blob_id,
+        "message.eml",
+        "message/rfc822",
+    )
+}
+
+/// 根据文件扩展名推断 JMAP 上传附件的 MIME 类型。
+pub fn guess_mime_type(path: &std::path::Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "txt" | "log" | "md" => "text/plain",
+        "html" | "htm" => "text/html",
+        "csv" => "text/csv",
+        "json" => "application/json",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "eml" => "message/rfc822",
+        "asc" | "pgp" => "application/pgp-encrypted",
+        _ => "application/octet-stream",
+    }
 }
 
 #[cfg(test)]
@@ -2337,5 +3188,186 @@ mod tests {
             assert!(!err.contains(secret_auth), "错误消息泄露了凭据: {err}");
             assert!(!err.contains("Injected"), "错误消息泄露了输入凭据: {err}");
         }
+    }
+
+    #[test]
+    fn builds_bearer_and_basic_auth_headers() {
+        assert_eq!(
+            build_auth_header("", "fmu1-secret-token").unwrap(),
+            "Bearer fmu1-secret-token"
+        );
+        assert_eq!(
+            build_auth_header("  ", "Bearer already-prefixed").unwrap(),
+            "Bearer already-prefixed"
+        );
+        assert_eq!(
+            build_auth_header("alice@example.com", "s3cr3t").unwrap(),
+            "Basic YWxpY2VAZXhhbXBsZS5jb206czNjcjN0"
+        );
+        assert!(build_auth_header("", "   ").is_err());
+        assert!(build_auth_header("alice:bad", "pass").is_err());
+        assert!(build_auth_header("", "tok\r\nX: 1").is_err());
+    }
+
+    #[test]
+    fn maps_jmap_mailboxes_and_email_headers() {
+        let mailboxes = vec![
+            JmapMailbox {
+                id: "mb-inbox".to_string(),
+                name: "Inbox".to_string(),
+                role: Some("inbox".to_string()),
+                total_emails: 12,
+                unread_emails: 3,
+            },
+            JmapMailbox {
+                id: "mb-sent".to_string(),
+                name: "Sent Items".to_string(),
+                role: Some("sent".to_string()),
+                total_emails: 5,
+                unread_emails: 0,
+            },
+            JmapMailbox {
+                id: "mb-custom".to_string(),
+                name: "Work".to_string(),
+                role: None,
+                total_emails: 2,
+                unread_emails: 1,
+            },
+        ];
+        let mapped = mailboxes_to_remote_folders(&mailboxes);
+        assert_eq!(mapped.len(), 3);
+        assert_eq!(mapped[0].0.name, "收件箱");
+        assert_eq!(mapped[0].0.path, "mb-inbox");
+        assert!(mapped[0].1);
+        assert_eq!(mapped[1].0.name, "已发送");
+        assert!(!mapped[1].1);
+        assert_eq!(mapped[2].0.name, "Work");
+        assert!(!mapped[2].1);
+
+        let email = JmapEmail {
+            id: "em-42".to_string(),
+            blob_id: "b-42".to_string(),
+            thread_id: "th-42".to_string(),
+            mailbox_ids: HashMap::from([("mb-inbox".to_string(), true)]),
+            keywords: HashMap::from([("$flagged".to_string(), true)]),
+            subject: "Re: JMAP Sync".to_string(),
+            from: vec![JmapEmailAddress {
+                name: Some("Alice".to_string()),
+                email: "alice@example.com".to_string(),
+            }],
+            to: vec![JmapEmailAddress {
+                name: None,
+                email: "bob@example.com".to_string(),
+            }],
+            cc: Vec::new(),
+            received_at: "2026-12-16T08:30:00Z".to_string(),
+            preview: "Line1\nLine2".to_string(),
+            has_attachment: true,
+            message_id: vec!["msg-2@example.com".to_string()],
+            in_reply_to: vec!["<msg-1@example.com>".to_string()],
+            references: vec![
+                "msg-0@example.com".to_string(),
+                "<msg-1@example.com>".to_string(),
+            ],
+            text_body: Vec::new(),
+            html_body: Vec::new(),
+            attachments: Vec::new(),
+            body_values: HashMap::new(),
+            headers: Vec::new(),
+        };
+        let (hdr, remote_id) = email_to_cached_header(&email);
+        assert_eq!(remote_id, "em-42");
+        assert!(hdr.uid >= 1);
+        assert_eq!(hdr.message_id, "<msg-2@example.com>");
+        assert_eq!(hdr.in_reply_to, "<msg-1@example.com>");
+        assert_eq!(
+            hdr.references_header,
+            "<msg-0@example.com> <msg-1@example.com>"
+        );
+        assert_eq!(hdr.sender, "Alice <alice@example.com>");
+        assert_eq!(hdr.recipients, "bob@example.com");
+        assert_eq!(hdr.preview, "Line1 Line2");
+        assert!(hdr.unread);
+        assert!(hdr.flagged);
+        assert!(hdr.has_attachment);
+        assert!(hdr.date_ts > 0);
+    }
+
+    #[test]
+    fn builds_and_parses_pipelined_query_get_and_identities() {
+        let calls = build_query_and_get_calls(
+            "u1",
+            Some("mb-1"),
+            Some("2026-11-01T00:00:00Z"),
+            None,
+            None,
+            0,
+            50,
+            false,
+        )
+        .unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0][0], "Email/query");
+        assert_eq!(calls[0][1]["filter"]["inMailbox"], "mb-1");
+        assert_eq!(calls[0][1]["filter"]["after"], "2026-11-01T00:00:00Z");
+        assert_eq!(calls[1][0], "Email/get");
+        assert_eq!(calls[1][1]["#ids"]["resultOf"], "q0");
+
+        let resp = json!({
+            "methodResponses": [
+                [
+                    "Email/query",
+                    {
+                        "accountId": "u1",
+                        "queryState": "qs-1",
+                        "canCalculateChanges": true,
+                        "position": 0,
+                        "total": 2,
+                        "ids": ["e1"]
+                    },
+                    "q0"
+                ],
+                [
+                    "Email/get",
+                    {
+                        "accountId": "u1",
+                        "state": "st-1",
+                        "list": [{
+                            "id": "e1",
+                            "blobId": "b1",
+                            "threadId": "t1",
+                            "subject": "Hi",
+                            "messageId": ["m1@example.com"]
+                        }],
+                        "notFound": []
+                    },
+                    "g0"
+                ]
+            ]
+        });
+        let (emails, next_pos) = parse_query_and_get_response(&resp, 1).unwrap();
+        assert_eq!(emails.len(), 1);
+        assert_eq!(emails[0].message_id, vec!["m1@example.com"]);
+        assert_eq!(next_pos, Some(1));
+
+        let id_resp = json!({
+            "methodResponses": [[
+                "Identity/get",
+                {
+                    "accountId": "u1",
+                    "list": [{
+                        "id": "id-1",
+                        "name": "Alice",
+                        "email": "alice@example.com",
+                        "mayDelete": false
+                    }]
+                },
+                "id0"
+            ]]
+        });
+        let ids = parse_identities(&id_resp).unwrap();
+        assert_eq!(ids.len(), 1);
+        assert_eq!(ids[0].id, "id-1");
+        assert_eq!(ids[0].email, "alice@example.com");
     }
 }

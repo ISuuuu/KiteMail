@@ -1360,7 +1360,12 @@ impl HylkiApp {
         smtp_password: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        self.cfg_feedback = Some((true, SharedString::from("正在验证 IMAP / SMTP 连接...")));
+        let status_msg = match config.auth_backend {
+            kitemail_mail_core::config::AuthBackend::Pop3Smtp => "正在验证 POP3 / SMTP 连接...",
+            kitemail_mail_core::config::AuthBackend::Jmap => "正在验证 JMAP 连接...",
+            _ => "正在验证 IMAP / SMTP 连接...",
+        };
+        self.cfg_feedback = Some((true, SharedString::from(status_msg)));
         if let Some(ref w) = self.worker {
             w.send(MailRequest::VerifyAccount {
                 config,
