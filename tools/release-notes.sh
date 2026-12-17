@@ -23,32 +23,20 @@ fi
 ver="${1:?usage: release-notes.sh [--base] X.Y.Z (no leading v)}"
 repo="${GITHUB_REPOSITORY:-ISuuuu/KiteMail}"
 
-# The newest stable tag on GitHub that sorts before the one given. Local tags
-# are no use here, as a clone keeps the tags GitHub has since dropped.
-newest_stable_before() {
-  { git ls-remote --tags --refs origin 'v*' | sed 's#.*refs/tags/##' |
-      grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$'
-    echo "$1"
-  } | sort -uV | awk -v tag="$1" '$0 == tag { print last; exit } { last = $0 }'
+# The tag right before the one given on GitHub. Local tags are no use here,
+# as a clone keeps the tags GitHub has since dropped; a dropped tag would 404
+# the compare link, and asking GitHub avoids naming one.
+previous_tag_before() {
+  { git ls-remote --tags --refs origin 'v*' | sed 's#.*refs/tags/##'
+    echo "v$1"
+  } | sort -uV | awk -v tag="v$1" '$0 == tag { print last; exit } { last = $0 }'
 }
 
-# The tag a release's compare link starts from. A dropped tag kills every link
-# naming it, and docs/RELEASING.md drops a superseded beta and all but the last
-# tag of an old stable series, so the link can only start from a tag those rules
-# keep: a beta from the last stable, a stable from the last tag of the series
-# before its own. A beta that only catches up with a stable lists little, which
-# beats a 404.
+# The tag a release's compare link starts from: the preceding release (stable
+# or beta) actually present on GitHub. Comparing a stable against the last tag
+# of the series before its own hid every patch release in between.
 compare_base() {
-  local base
-  if printf '%s' "$1" | grep -Eq -- '-beta\.|[0-9]b$'; then
-    base=${1%%-beta.*}
-    newest_stable_before "v${base%b}"
-    return
-  fi
-  base=$(newest_stable_before "v${1%.*}.0")
-  # The first series has no series before it.
-  [ -n "$base" ] || base=$(newest_stable_before "v$1")
-  printf '%s\n' "$base"
+  previous_tag_before "$1"
 }
 
 if [ -n "$only_base" ]; then
