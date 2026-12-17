@@ -1258,6 +1258,7 @@ impl Render for MessageWindow {
                 let has_att = !d.attachments.is_empty();
 
                 v_flex()
+                    .relative()
                     .flex_shrink_0()
                     .px_6()
                     .pt_4()
@@ -1452,6 +1453,53 @@ impl Render for MessageWindow {
                                 )),
                         )
                     })
+                    // 窗口内 Toast 浮层：直接悬浮于正文上方的既有 GPUI 头部区内，不新增背景条也不被 WebView2 遮挡。
+                    .when(!self.toasts.visible().is_empty(), |header| {
+                        let visible = self.toasts.visible();
+                        let entity_act = cx.entity();
+                        let entity_dis = cx.entity();
+                        let app_act = self.app_entity.clone();
+                        let cards = toast::render_toast_stack(
+                            &visible,
+                            false,
+                            &p,
+                            move |kind, key, window, cx| {
+                                entity_act.update(cx, |win, cx| {
+                                    win.toasts.dismiss_by_key(&key);
+                                    if matches!(kind, ToastActionKind::FocusActiveCompose) {
+                                        let _ = app_act.update(cx, |app, cx| {
+                                            app.focus_active_compose_window(window, cx);
+                                        });
+                                    }
+                                    cx.notify();
+                                });
+                            },
+                            move |key, _, cx| {
+                                entity_dis.update(cx, |win, cx| {
+                                    win.toasts.dismiss_by_key(&key);
+                                    cx.notify();
+                                });
+                            },
+                        );
+                        header.child(
+                            div()
+                                .absolute()
+                                .top_2()
+                                .left_6()
+                                .right_6()
+                                .flex()
+                                .justify_center()
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .gap_2()
+                                        .justify_center()
+                                        .children(cards.into_iter().map(|card| {
+                                            div().flex_1().min_w_0().max_w(px(480.0)).child(card)
+                                        })),
+                                ),
+                        )
+                    })
             })
             // 已读回执卡片：与主阅读器同一判定，按钮走同一个处理入口。
             .when(self.receipt_card.visible(), |root| {
@@ -1579,57 +1627,6 @@ impl Render for MessageWindow {
                                 }),
                         ),
                 )
-            })
-            .child({
-                // 固定底部 GPUI 反馈区：确保 WebView2 视口始终止于此区上方，Toast 可见可点击且不改变正文高度。
-                let strip_h = toast::feedback_strip_height(self.prefs.ui_text_scale_percent);
-                let visible = self.toasts.visible();
-                let entity_act = cx.entity();
-                let entity_dis = cx.entity();
-                let app_act = self.app_entity.clone();
-                let cards = toast::render_toast_stack(
-                    &visible,
-                    false,
-                    &p,
-                    move |kind, key, window, cx| {
-                        entity_act.update(cx, |win, cx| {
-                            win.toasts.dismiss_by_key(&key);
-                            if matches!(kind, ToastActionKind::FocusActiveCompose) {
-                                let _ = app_act.update(cx, |app, cx| {
-                                    app.focus_active_compose_window(window, cx);
-                                });
-                            }
-                            cx.notify();
-                        });
-                    },
-                    move |key, _, cx| {
-                        entity_dis.update(cx, |win, cx| {
-                            win.toasts.dismiss_by_key(&key);
-                            cx.notify();
-                        });
-                    },
-                );
-                h_flex()
-                    .h(px(strip_h))
-                    .flex_shrink_0()
-                    .w_full()
-                    .px_4()
-                    .overflow_hidden()
-                    .items_center()
-                    .justify_center()
-                    .bg(canvas)
-                    .when(!cards.is_empty(), |strip| {
-                        strip.child(
-                            h_flex()
-                                .w_full()
-                                .gap_2()
-                                .items_center()
-                                .justify_center()
-                                .children(cards.into_iter().map(|card| {
-                                    div().flex_1().min_w_0().max_w(px(480.0)).child(card)
-                                })),
-                        )
-                    })
             })
     }
 }
