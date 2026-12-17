@@ -9,8 +9,8 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{h_flex, v_flex, Disableable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, AnyElement, AppContext, Context, Entity, FontWeight, IntoElement, ParentElement,
-    SharedString, Styled, Window,
+    div, AnyElement, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use kitemail_mail_core::config::{self, ContactSourceEntry};
 use kitemail_mail_core::secrets;
@@ -18,8 +18,9 @@ use kitemail_mail_core::secrets;
 use crate::app::HylkiApp;
 use crate::theme::HylkiPalette;
 use crate::ui::preferences::widgets::{
-    bool_switch, combo_button, empty_state_row, feedback_banner_dismissible, inline_confirm_bar,
-    labeled_field, setting_group, setting_row, status_badge, BadgeTone, CARD_MAX_WIDTH,
+    bool_switch, combo_button, empty_state_row, inline_confirm_bar, labeled_field,
+    request_reveal_scroll, setting_group, setting_row, status_badge, take_reveal_scroll_anchor,
+    BadgeTone, CARD_MAX_WIDTH,
 };
 use crate::ui::preferences::SettingsWindow;
 
@@ -124,7 +125,6 @@ pub(crate) struct ContactsSourcesTabState {
     pub(crate) status: BTreeMap<u32, (bool, SharedString)>,
     pub(crate) busy: bool,
     pub(crate) busy_op: Option<ContactsBusyOp>,
-    pub(crate) feedback: Option<(bool, SharedString)>,
 }
 
 impl ContactsSourcesTabState {
@@ -156,7 +156,6 @@ impl ContactsSourcesTabState {
             status: BTreeMap::new(),
             busy: false,
             busy_op: None,
-            feedback: None,
         }
     }
 }
@@ -188,7 +187,7 @@ impl SettingsWindow {
         }
         tab.busy = true;
         tab.busy_op = Some(ContactsBusyOp::TestForm);
-        tab.feedback = Some((true, SharedString::from("正在测试 CardDAV 连接…")));
+        self.push_feedback_toast("pref-contacts-sources", true, "正在测试 CardDAV 连接…", cx);
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -213,13 +212,17 @@ impl SettingsWindow {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                let mut feedback = None;
                 if let Some(tab) = this.tabs.contacts_sources.as_mut() {
                     tab.busy = false;
                     tab.busy_op = None;
-                    tab.feedback = Some(match result {
-                        Ok(msg) => (true, SharedString::from(msg)),
-                        Err(err) => (false, SharedString::from(format!("连接失败：{err}"))),
+                    feedback = Some(match result {
+                        Ok(msg) => (true, msg),
+                        Err(err) => (false, format!("连接失败：{err}")),
                     });
+                }
+                if let Some((ok, msg)) = feedback {
+                    this.push_feedback_toast("pref-contacts-sources", ok, msg, cx);
                 }
                 cx.notify();
             });
@@ -245,10 +248,8 @@ impl SettingsWindow {
         tab.busy_op = Some(ContactsBusyOp::TestSource(source_id));
         tab.status
             .insert(source_id, (true, SharedString::from("正在测试连接…")));
-        tab.feedback = Some((
-            true,
-            SharedString::from(format!("正在测试通讯录「{}」…", source.name)),
-        ));
+        let start_msg = format!("正在测试通讯录「{}」…", source.name);
+        self.push_feedback_toast("pref-contacts-sources", true, start_msg, cx);
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -281,6 +282,7 @@ impl SettingsWindow {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                let mut feedback = None;
                 if let Some(tab) = this.tabs.contacts_sources.as_mut() {
                     tab.busy = false;
                     tab.busy_op = None;
@@ -288,22 +290,18 @@ impl SettingsWindow {
                         Ok(msg) => {
                             tab.status
                                 .insert(source_id, (true, SharedString::from(msg.clone())));
-                            tab.feedback = Some((
-                                true,
-                                SharedString::from(format!("通讯录「{source_name}」{msg}")),
-                            ));
+                            feedback = Some((true, format!("通讯录「{source_name}」{msg}")));
                         }
                         Err(err) => {
                             tab.status
                                 .insert(source_id, (false, SharedString::from(err.clone())));
-                            tab.feedback = Some((
-                                false,
-                                SharedString::from(format!(
-                                    "通讯录「{source_name}」连接失败：{err}"
-                                )),
-                            ));
+                            feedback =
+                                Some((false, format!("通讯录「{source_name}」连接失败：{err}")));
                         }
                     }
+                }
+                if let Some((ok, msg)) = feedback {
+                    this.push_feedback_toast("pref-contacts-sources", ok, msg, cx);
                 }
                 cx.notify();
             });
@@ -329,10 +327,8 @@ impl SettingsWindow {
         tab.busy_op = Some(ContactsBusyOp::SyncSource(source_id));
         tab.status
             .insert(source_id, (true, SharedString::from("正在同步…")));
-        tab.feedback = Some((
-            true,
-            SharedString::from(format!("正在同步通讯录「{}」…", source.name)),
-        ));
+        let start_msg = format!("正在同步通讯录「{}」…", source.name);
+        self.push_feedback_toast("pref-contacts-sources", true, start_msg, cx);
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -352,6 +348,7 @@ impl SettingsWindow {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 let ok = result.is_ok();
+                let mut feedback = None;
                 if let Some(tab) = this.tabs.contacts_sources.as_mut() {
                     tab.busy = false;
                     tab.busy_op = None;
@@ -359,22 +356,18 @@ impl SettingsWindow {
                         Ok(msg) => {
                             tab.status
                                 .insert(source_id, (true, SharedString::from(msg.clone())));
-                            tab.feedback = Some((
-                                true,
-                                SharedString::from(format!("通讯录「{source_name}」{msg}")),
-                            ));
+                            feedback = Some((true, format!("通讯录「{source_name}」{msg}")));
                         }
                         Err(err) => {
                             tab.status
                                 .insert(source_id, (false, SharedString::from(err.clone())));
-                            tab.feedback = Some((
-                                false,
-                                SharedString::from(format!(
-                                    "通讯录「{source_name}」同步失败：{err}"
-                                )),
-                            ));
+                            feedback =
+                                Some((false, format!("通讯录「{source_name}」同步失败：{err}")));
                         }
                     }
+                }
+                if let Some((ok, msg)) = feedback {
+                    this.push_feedback_toast("pref-contacts-sources", ok, msg, cx);
                 }
                 if ok {
                     this.app.update(cx, |app, _| {
@@ -448,8 +441,7 @@ impl SettingsWindow {
             match validate_edit_contact_source(&raw_name, &raw_url, &raw_user, &raw_pwd) {
                 Ok(v) => v,
                 Err(msg) => {
-                    tab.feedback = Some((false, SharedString::from(msg)));
-                    cx.notify();
+                    self.push_feedback_toast("pref-contacts-sources", false, msg, cx);
                     return;
                 }
             };
@@ -464,10 +456,12 @@ impl SettingsWindow {
 
         tab.busy = true;
         tab.busy_op = Some(ContactsBusyOp::SaveEdit(source_id));
-        tab.feedback = Some((
+        self.push_feedback_toast(
+            "pref-contacts-sources",
             true,
-            SharedString::from(format!("正在保存通讯录「{new_name}」…")),
-        ));
+            format!("正在保存通讯录「{new_name}」…"),
+            cx,
+        );
         cx.notify();
 
         let url_for_bg = new_url.clone();
@@ -504,11 +498,13 @@ impl SettingsWindow {
                         if let Some(tab) = this.tabs.contacts_sources.as_mut() {
                             tab.busy = false;
                             tab.busy_op = None;
-                            tab.feedback = Some((
-                                false,
-                                SharedString::from(format!("保存通讯录源凭据失败：{err}")),
-                            ));
                         }
+                        this.push_feedback_toast(
+                            "pref-contacts-sources",
+                            false,
+                            format!("保存通讯录源凭据失败：{err}"),
+                            cx,
+                        );
                         cx.notify();
                         return None;
                     }
@@ -535,34 +531,33 @@ impl SettingsWindow {
                     });
 
                     let handle = this.window_handle;
+                    let mut feedback = None;
                     let pwd_in = if let Some(tab) = this.tabs.contacts_sources.as_mut() {
                         tab.busy = false;
                         tab.busy_op = None;
                         if let Some(err) = save_err {
-                            tab.feedback = Some((
-                                false,
-                                SharedString::from(format!("保存通讯录源失败：{err}")),
-                            ));
-                            cx.notify();
-                            return None;
-                        }
-                        if !found {
-                            tab.editing_id = None;
-                            tab.feedback = Some((false, "该通讯录源已被删除，无法保存修改".into()));
+                            feedback = Some((false, format!("保存通讯录源失败：{err}")));
+                            None
                         } else {
-                            tab.editing_id = None;
-                            if endpoint_changed || had_new_secret {
-                                tab.status.remove(&source_id);
+                            if !found {
+                                tab.editing_id = None;
+                                feedback =
+                                    Some((false, "该通讯录源已被删除，无法保存修改".to_string()));
+                            } else {
+                                tab.editing_id = None;
+                                if endpoint_changed || had_new_secret {
+                                    tab.status.remove(&source_id);
+                                }
+                                feedback = Some((true, format!("已更新通讯录源「{new_name}」")));
                             }
-                            tab.feedback = Some((
-                                true,
-                                SharedString::from(format!("已更新通讯录源「{new_name}」")),
-                            ));
+                            Some(tab.edit_password_input.clone())
                         }
-                        Some(tab.edit_password_input.clone())
                     } else {
                         None
                     };
+                    if let Some((ok, msg)) = feedback {
+                        this.push_feedback_toast("pref-contacts-sources", ok, msg, cx);
+                    }
                     cx.notify();
                     pwd_in.map(|input| (handle, input))
                 })
@@ -745,6 +740,7 @@ pub(crate) fn render_contacts_sources(
             let is_testing_row = tab.busy && tab.busy_op == Some(ContactsBusyOp::TestSource(id));
             let is_syncing_row = tab.busy && tab.busy_op == Some(ContactsBusyOp::SyncSource(id));
             let is_pending_delete = tab.pending_delete_id == Some(id);
+            let reveal_id = format!("cs-del-confirm-{id}");
             let src_name_del = src.name.clone();
             let win_del_cancel = cx.entity();
             let win_del_confirm = cx.entity();
@@ -963,12 +959,17 @@ pub(crate) fn render_contacts_sources(
                                                         if tab.busy {
                                                             return;
                                                         }
-                                                        tab.pending_delete_id =
-                                                            if tab.pending_delete_id == Some(id) {
-                                                                None
-                                                            } else {
-                                                                Some(id)
-                                                            };
+                                                        let next = if tab.pending_delete_id == Some(id) {
+                                                            None
+                                                        } else {
+                                                            Some(id)
+                                                        };
+                                                        tab.pending_delete_id = next;
+                                                        if next.is_some() {
+                                                            request_reveal_scroll(format!(
+                                                                "cs-del-confirm-{id}"
+                                                            ));
+                                                        }
                                                         cx.notify();
                                                     })),
                                             ),
@@ -977,7 +978,12 @@ pub(crate) fn render_contacts_sources(
                     )
                     .when(is_pending_delete, |el| {
                         let src_name_for_msg = src_name_del.clone();
-                        el.child(inline_confirm_bar(
+                        el.child(
+                            div()
+                                .id(("cs-del-confirm-anchor", id))
+                                .w_full()
+                                .anchor_scroll(take_reveal_scroll_anchor(&reveal_id))
+                                .child(inline_confirm_bar(
                             "cs-del-confirm",
                             format!(
                                 "确定删除通讯录源「{}」？将同时清除已保存凭据与本地同步缓存。",
@@ -1007,12 +1013,13 @@ pub(crate) fn render_contacts_sources(
                                     });
                                     let tab = this.ensure_contacts_sources_state(window, cx);
                                     if let Some(err) = save_err {
-                                        tab.feedback = Some((
+                                        let msg = format!("删除通讯录源失败：{err}");
+                                        this.push_feedback_toast(
+                                            "pref-contacts-sources",
                                             false,
-                                            SharedString::from(format!(
-                                                "删除通讯录源失败：{err}"
-                                            )),
-                                        ));
+                                            msg,
+                                            cx,
+                                        );
                                         cx.notify();
                                         return;
                                     }
@@ -1022,10 +1029,12 @@ pub(crate) fn render_contacts_sources(
                                     tab.status.remove(&id);
                                     tab.busy = true;
                                     tab.busy_op = Some(ContactsBusyOp::DeleteSource(id));
-                                    tab.feedback = Some((
+                                    this.push_feedback_toast(
+                                        "pref-contacts-sources",
                                         true,
-                                        SharedString::from("正在删除通讯录源与本地缓存…"),
-                                    ));
+                                        "正在删除通讯录源与本地缓存…",
+                                        cx,
+                                    );
                                     cx.notify();
                                     let app_after = app_del.clone();
                                     cx.spawn(async move |this, cx| {
@@ -1042,31 +1051,34 @@ pub(crate) fn render_contacts_sources(
                                             })
                                             .await;
                                         let _ = this.update(cx, |this, cx| {
+                                            let mut feedback = None;
                                             if let Some(tab) =
                                                 this.tabs.contacts_sources.as_mut()
                                             {
                                                 tab.busy = false;
                                                 tab.busy_op = None;
-                                                tab.feedback = Some(match cleanup {
+                                                feedback = Some(match cleanup {
                                                     (Ok(()), Ok(_)) => (
                                                         true,
-                                                        SharedString::from(
-                                                            "已删除 CardDAV 通讯录源及本地缓存",
-                                                        ),
+                                                        "已删除 CardDAV 通讯录源及本地缓存".to_string(),
                                                     ),
                                                     (Err(e), _) => (
                                                         false,
-                                                        SharedString::from(format!(
-                                                            "已移除配置，但清理凭据失败：{e}"
-                                                        )),
+                                                        format!("已移除配置，但清理凭据失败：{e}"),
                                                     ),
                                                     (_, Err(e)) => (
                                                         false,
-                                                        SharedString::from(format!(
-                                                            "已移除配置，但清理本地缓存失败：{e}"
-                                                        )),
+                                                        format!("已移除配置，但清理本地缓存失败：{e}"),
                                                     ),
                                                 });
+                                            }
+                                            if let Some((ok, msg)) = feedback {
+                                                this.push_feedback_toast(
+                                                    "pref-contacts-sources",
+                                                    ok,
+                                                    msg,
+                                                    cx,
+                                                );
                                             }
                                             app_after.update(cx, |app, _| {
                                                 app.send_known_contacts_request(
@@ -1081,7 +1093,7 @@ pub(crate) fn render_contacts_sources(
                                 });
                             },
                             p,
-                        ))
+                        )))
                     })
                     .into_any_element(),
             );
@@ -1202,17 +1214,24 @@ pub(crate) fn render_contacts_sources(
                             let user = tab.user_input.read(cx).value().trim().to_string();
                             let password = tab.password_input.read(cx).value().trim().to_string();
                             if raw_url.is_empty() || user.is_empty() || password.is_empty() {
-                                tab.feedback =
-                                    Some((false, "请先填写 CardDAV 地址、用户名与密码".into()));
-                                cx.notify();
+                                this.push_feedback_toast(
+                                    "pref-contacts-sources",
+                                    false,
+                                    "请先填写 CardDAV 地址、用户名与密码",
+                                    cx,
+                                );
                                 return;
                             }
                             let normalized_url =
                                 match kitemail_mail_core::carddav::validate_server_url(&raw_url) {
                                     Ok((u, _)) => u,
                                     Err(err) => {
-                                        tab.feedback = Some((false, SharedString::from(err)));
-                                        cx.notify();
+                                        this.push_feedback_toast(
+                                            "pref-contacts-sources",
+                                            false,
+                                            err,
+                                            cx,
+                                        );
                                         return;
                                     }
                                 };
@@ -1240,8 +1259,12 @@ pub(crate) fn render_contacts_sources(
                             ) {
                                 Ok(v) => v,
                                 Err(msg) => {
-                                    tab.feedback = Some((false, SharedString::from(msg)));
-                                    cx.notify();
+                                    this.push_feedback_toast(
+                                        "pref-contacts-sources",
+                                        false,
+                                        msg,
+                                        cx,
+                                    );
                                     return;
                                 }
                             };
@@ -1271,10 +1294,8 @@ pub(crate) fn render_contacts_sources(
                             });
                             let tab = this.ensure_contacts_sources_state(window, cx);
                             if let Some(err) = save_err {
-                                tab.feedback = Some((
-                                    false,
-                                    SharedString::from(format!("添加 CardDAV 通讯录源失败：{err}")),
-                                ));
+                                let msg = format!("添加 CardDAV 通讯录源失败：{err}");
+                                this.push_feedback_toast("pref-contacts-sources", false, msg, cx);
                                 cx.notify();
                                 return;
                             }
@@ -1289,8 +1310,12 @@ pub(crate) fn render_contacts_sources(
                             if let Some(source) = new_source {
                                 this.run_carddav_connection_test(source, Some(password), cx);
                             } else {
-                                this.ensure_contacts_sources_state(window, cx).feedback =
-                                    Some((true, "已保存 CardDAV 通讯录源".into()));
+                                this.push_feedback_toast(
+                                    "pref-contacts-sources",
+                                    true,
+                                    "已保存 CardDAV 通讯录源",
+                                    cx,
+                                );
                                 cx.notify();
                             }
                         })),
@@ -1298,26 +1323,9 @@ pub(crate) fn render_contacts_sources(
         )
         .into_any_element();
 
-    let win_dismiss = cx.entity();
     v_flex()
         .w_full()
         .gap_5()
-        .when_some(
-            feedback_banner_dismissible(
-                "cs-feedback-dismiss",
-                tab.feedback.as_ref(),
-                p,
-                move |_, cx| {
-                    win_dismiss.update(cx, |w, cx| {
-                        if let Some(tab) = w.tabs.contacts_sources.as_mut() {
-                            tab.feedback = None;
-                        }
-                        cx.notify();
-                    });
-                },
-            ),
-            |el, b| el.child(b),
-        )
         .child(collect_group)
         .child(setting_group(
             "远程通讯录源（CardDAV）",

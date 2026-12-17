@@ -15,7 +15,7 @@ use kitemail_mail_core::pgp::DiscoveredKey;
 use crate::app::HylkiApp;
 use crate::theme::HylkiPalette;
 use crate::ui::preferences::widgets::{
-    empty_row, feedback_banner, pref_switch, setting_group, setting_row, CARD_MAX_WIDTH,
+    empty_row, pref_switch, setting_group, setting_row, CARD_MAX_WIDTH,
 };
 use crate::ui::preferences::SettingsWindow;
 
@@ -23,7 +23,6 @@ pub(crate) struct OpenPgpTabState {
     pub(crate) name_input: Entity<InputState>,
     pub(crate) email_input: Entity<InputState>,
     pub(crate) fp_input: Entity<InputState>,
-    pub(crate) feedback: Option<(bool, SharedString)>,
     pub(crate) engine_status: Option<(bool, SharedString)>,
     pub(crate) busy: bool,
 }
@@ -40,7 +39,6 @@ impl OpenPgpTabState {
             name_input,
             email_input,
             fp_input,
-            feedback: None,
             engine_status: None,
             busy: false,
         }
@@ -123,8 +121,7 @@ pub(crate) fn render_openpgp(
                             return;
                         }
                         tab.busy = true;
-                        tab.feedback = None;
-                        cx.notify();
+                                                cx.notify();
                         cx.spawn(async move |this, cx| {
                             let status = cx
                                 .background_executor()
@@ -279,8 +276,7 @@ pub(crate) fn render_openpgp(
                                         return;
                                     }
                                     tab.busy = true;
-                                    tab.feedback = None;
-                                    cx.notify();
+                                                                        cx.notify();
                                     let app_for_save = app_sync.clone();
                                     cx.spawn(async move |this, cx| {
                                         let res = cx
@@ -300,6 +296,7 @@ pub(crate) fn render_openpgp(
                                             })
                                             .await;
                                         let _ = this.update(cx, |this, cx| {
+                                            let feedback: Option<(bool, String)>;
                                             match res {
                                                 Ok((summary, keys)) => {
                                                     let mut counts = (0usize, 0usize);
@@ -325,29 +322,29 @@ pub(crate) fn render_openpgp(
                                                     tab.engine_status =
                                                         Some((true, SharedString::from(summary)));
                                                     if let Some(err) = save_err {
-                                                        tab.feedback = Some((
+                                                        feedback = Some((
                                                             false,
-                                                            SharedString::from(format!(
-                                                                "保存同步结果失败：{err}"
-                                                            )),
+                                                            format!("保存同步结果失败：{err}"),
                                                         ));
                                                     } else {
-                                                        tab.feedback = Some((
+                                                        feedback = Some((
                                                             true,
-                                                            SharedString::from(format!(
+                                                            format!(
                                                                 "已同步本机密钥环：新增 {} 条，更新 {} 条",
                                                                 counts.0, counts.1
-                                                            )),
+                                                            ),
                                                         ));
                                                     }
                                                 }
                                                 Err(e) => {
                                                     if let Some(tab) = this.tabs.openpgp.as_mut() {
                                                         tab.busy = false;
-                                                        tab.feedback =
-                                                            Some((false, SharedString::from(e)));
                                                     }
+                                                    feedback = Some((false, e));
                                                 }
+                                            }
+                                            if let Some((ok, msg)) = feedback {
+                                                this.push_feedback_toast("pref-openpgp", ok, msg, cx);
                                             }
                                             cx.notify();
                                         });
@@ -368,8 +365,7 @@ pub(crate) fn render_openpgp(
                                     return;
                                 }
                                 tab.busy = true;
-                                tab.feedback = None;
-                                cx.notify();
+                                                                cx.notify();
                                 cx.spawn(async move |this, cx| {
                                     let res = cx
                                         .background_executor()
@@ -399,20 +395,17 @@ pub(crate) fn render_openpgp(
                                         })
                                         .await;
                                     let _ = this.update(cx, |this, cx| {
-                                        let Some(tab) = this.tabs.openpgp.as_mut() else {
-                                            return;
-                                        };
-                                        tab.busy = false;
-                                        match res {
-                                            Ok(Some(msg)) => {
-                                                tab.feedback =
-                                                    Some((true, SharedString::from(msg)));
-                                            }
-                                            Ok(None) => {}
-                                            Err(e) => {
-                                                tab.feedback =
-                                                    Some((false, SharedString::from(e)));
-                                            }
+                                        let mut feedback = None;
+                                        if let Some(tab) = this.tabs.openpgp.as_mut() {
+                                            tab.busy = false;
+                                            feedback = match res {
+                                                Ok(Some(msg)) => Some((true, msg)),
+                                                Ok(None) => None,
+                                                Err(e) => Some((false, e)),
+                                            };
+                                        }
+                                        if let Some((ok, msg)) = feedback {
+                                            this.push_feedback_toast("pref-openpgp", ok, msg, cx);
                                         }
                                         cx.notify();
                                     });
@@ -506,8 +499,7 @@ pub(crate) fn render_openpgp(
                                                 return;
                                             }
                                             tab.busy = true;
-                                            tab.feedback = None;
-                                            cx.notify();
+                                                                                        cx.notify();
                                             let fp_bg = fp_export.clone();
                                             cx.spawn(async move |this, cx| {
                                                 let res = cx
@@ -520,29 +512,31 @@ pub(crate) fn render_openpgp(
                                                     })
                                                     .await;
                                                 let _ = this.update(cx, |this, cx| {
-                                                    let Some(tab) = this.tabs.openpgp.as_mut()
-                                                    else {
-                                                        return;
-                                                    };
-                                                    tab.busy = false;
-                                                    match res {
-                                                        Ok(armor) => {
-                                                            cx.write_to_clipboard(
-                                                                ClipboardItem::new_string(armor),
-                                                            );
-                                                            tab.feedback = Some((
-                                                                true,
-                                                                SharedString::from(
-                                                                    "已复制公钥到剪贴板，可直接发给联系人导入",
-                                                                ),
-                                                            ));
+                                                    let mut feedback = None;
+                                                    if let Some(tab) = this.tabs.openpgp.as_mut() {
+                                                        tab.busy = false;
+                                                        match res {
+                                                            Ok(armor) => {
+                                                                cx.write_to_clipboard(
+                                                                    ClipboardItem::new_string(armor),
+                                                                );
+                                                                feedback = Some((
+                                                                    true,
+                                                                    "已复制公钥到剪贴板，可直接发给联系人导入".to_string(),
+                                                                ));
+                                                            }
+                                                            Err(e) => {
+                                                                feedback = Some((false, e));
+                                                            }
                                                         }
-                                                        Err(e) => {
-                                                            tab.feedback = Some((
-                                                                false,
-                                                                SharedString::from(e),
-                                                            ));
-                                                        }
+                                                    }
+                                                    if let Some((ok, msg)) = feedback {
+                                                        this.push_feedback_toast(
+                                                            "pref-openpgp",
+                                                            ok,
+                                                            msg,
+                                                            cx,
+                                                        );
                                                     }
                                                     cx.notify();
                                                 });
@@ -588,7 +582,7 @@ pub(crate) fn render_openpgp(
                                     } else {
                                         "默认加密: 关"
                                     })
-                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                    .on_click(cx.listener(move |this, _, _window, cx| {
                                         let mut blocked = false;
                                         app_encrypt.update(cx, |app, cx| {
                                             app.mutate_preferences(cx, |prefs| {
@@ -613,12 +607,12 @@ pub(crate) fn render_openpgp(
                                             });
                                         });
                                         if blocked {
-                                            let tab = this.ensure_openpgp_state(window, cx);
-                                            tab.feedback = Some((
+                                            this.push_feedback_toast(
+                                                "pref-openpgp",
                                                 false,
-                                                "开启「默认加密」需要完整的 40 位十六进制指纹".into(),
-                                            ));
-                                            cx.notify();
+                                                "开启「默认加密」需要完整的 40 位十六进制指纹",
+                                                cx,
+                                            );
                                         }
                                     })),
                             )
@@ -692,9 +686,12 @@ pub(crate) fn render_openpgp(
                                 }
                                 let email = tab.email_input.read(cx).value().trim().to_string();
                                 if email.is_empty() || !email.contains('@') {
-                                    tab.feedback =
-                                        Some((false, "请输入有效的绑定邮箱地址".into()));
-                                    cx.notify();
+                                    this.push_feedback_toast(
+                                        "pref-openpgp",
+                                        false,
+                                        "请输入有效的绑定邮箱地址",
+                                        cx,
+                                    );
                                     return;
                                 }
                                 let name = tab.name_input.read(cx).value().trim().to_string();
@@ -727,22 +724,23 @@ pub(crate) fn render_openpgp(
                                     });
                                     let tab = this.ensure_openpgp_state(window, cx);
                                     if let Some(err) = save_err {
-                                        tab.feedback = Some((
+                                        this.push_feedback_toast(
+                                            "pref-openpgp",
                                             false,
-                                            SharedString::from(format!("保存密钥登记失败：{err}")),
-                                        ));
-                                        cx.notify();
+                                            format!("保存密钥登记失败：{err}"),
+                                            cx,
+                                        );
                                         return;
                                     }
                                     let name_in = tab.name_input.clone();
                                     let email_in = tab.email_input.clone();
                                     let fp_in = tab.fp_input.clone();
-                                    tab.feedback = Some((
+                                    this.push_feedback_toast(
+                                        "pref-openpgp",
                                         true,
-                                        SharedString::from(
-                                            "已保存邮箱默认签名规则（未填写 40 位指纹，暂不支持开启「默认加密」）",
-                                        ),
-                                    ));
+                                        "已保存邮箱默认签名规则（未填写 40 位指纹，暂不支持开启「默认加密」）",
+                                        cx,
+                                    );
                                     name_in.update(cx, |s, cx| s.set_value("", window, cx));
                                     email_in.update(cx, |s, cx| s.set_value("", window, cx));
                                     fp_in.update(cx, |s, cx| s.set_value("", window, cx));
@@ -751,19 +749,17 @@ pub(crate) fn render_openpgp(
                                 }
 
                                 let Some(norm_fp) = validate_full_fingerprint_input(&fp) else {
-                                    tab.feedback = Some((
+                                    this.push_feedback_toast(
+                                        "pref-openpgp",
                                         false,
-                                        SharedString::from(
-                                            "指纹格式无效：请输入完整的 40 位十六进制指纹（或留空仅作默认签名规则）",
-                                        ),
-                                    ));
-                                    cx.notify();
+                                        "指纹格式无效：请输入完整的 40 位十六进制指纹（或留空仅作默认签名规则）",
+                                        cx,
+                                    );
                                     return;
                                 };
 
                                 tab.busy = true;
-                                tab.feedback = None;
-                                cx.notify();
+                                                                cx.notify();
                                 let app_for_save = app_add.clone();
                                 cx.spawn(async move |this, cx| {
                                     let email_bg = email.clone();
@@ -828,24 +824,23 @@ pub(crate) fn render_openpgp(
                                         };
                                         tab.busy = false;
                                         if let Some(err) = save_err {
-                                            tab.feedback = Some((
+                                            this.push_feedback_toast(
+                                                "pref-openpgp",
                                                 false,
-                                                SharedString::from(format!(
-                                                    "保存密钥登记失败：{err}"
-                                                )),
-                                            ));
-                                            cx.notify();
+                                                format!("保存密钥登记失败：{err}"),
+                                                cx,
+                                            );
                                             return;
                                         }
                                         let name_in = tab.name_input.clone();
                                         let email_in = tab.email_input.clone();
                                         let fp_in = tab.fp_input.clone();
-                                        tab.feedback = Some((
+                                        this.push_feedback_toast(
+                                            "pref-openpgp",
                                             true,
-                                            SharedString::from(format!(
-                                                "已保存密钥登记。{bound_note}"
-                                            )),
-                                        ));
+                                            format!("已保存密钥登记。{bound_note}"),
+                                            cx,
+                                        );
                                         let _ = handle.update(cx, |_, window, cx| {
                                             name_in.update(cx, |s, cx| s.set_value("", window, cx));
                                             email_in
@@ -875,12 +870,10 @@ pub(crate) fn render_openpgp(
                                 if let Err(msg) =
                                     kitemail_mail_core::pgp::validate_key_uid(&name, &email)
                                 {
-                                    tab.feedback = Some((false, SharedString::from(msg)));
-                                    cx.notify();
+                                    this.push_feedback_toast("pref-openpgp", false, msg, cx);
                                     return;
                                 }
                                 tab.busy = true;
-                                tab.feedback = None;
                                 cx.notify();
                                 let app_for_save = app_gen.clone();
                                 cx.spawn(async move |this, cx| {
@@ -897,6 +890,7 @@ pub(crate) fn render_openpgp(
                                         })
                                         .await;
                                     let _ = this.update(cx, |this, cx| {
+                                        let mut feedback: Option<(bool, String)> = None;
                                         match res {
                                             Ok((engine_desc, key)) => {
                                                 let fp = key.fingerprint.clone();
@@ -912,50 +906,50 @@ pub(crate) fn render_openpgp(
                                                     .err()
                                                 });
                                                 let handle = this.window_handle;
-                                                let Some(tab) = this.tabs.openpgp.as_mut() else {
-                                                    return;
-                                                };
-                                                tab.busy = false;
-                                                tab.engine_status =
-                                                    Some((true, SharedString::from(engine_desc)));
-                                                if let Some(err) = save_err {
-                                                    tab.feedback = Some((
-                                                        false,
-                                                        SharedString::from(format!(
-                                                            "密钥已生成（{fp}），但保存配置失败：{err}"
-                                                        )),
-                                                    ));
-                                                    cx.notify();
-                                                    return;
+                                                if let Some(tab) = this.tabs.openpgp.as_mut() {
+                                                    tab.busy = false;
+                                                    tab.engine_status =
+                                                        Some((true, SharedString::from(engine_desc)));
+                                                    if let Some(err) = save_err {
+                                                        feedback = Some((
+                                                            false,
+                                                            format!(
+                                                                "密钥已生成（{fp}），但保存配置失败：{err}"
+                                                            ),
+                                                        ));
+                                                    } else {
+                                                        let name_in = tab.name_input.clone();
+                                                        let email_in = tab.email_input.clone();
+                                                        let fp_in = tab.fp_input.clone();
+                                                        let _ = handle.update(cx, |_, window, cx| {
+                                                            name_in.update(cx, |s, cx| {
+                                                                s.set_value("", window, cx)
+                                                            });
+                                                            email_in.update(cx, |s, cx| {
+                                                                s.set_value("", window, cx)
+                                                            });
+                                                            fp_in.update(cx, |s, cx| {
+                                                                s.set_value("", window, cx)
+                                                            });
+                                                        });
+                                                        feedback = Some((
+                                                            true,
+                                                            format!(
+                                                                "已生成并绑定密钥：{fp}（含私钥，无口令）"
+                                                            ),
+                                                        ));
+                                                    }
                                                 }
-                                                let name_in = tab.name_input.clone();
-                                                let email_in = tab.email_input.clone();
-                                                let fp_in = tab.fp_input.clone();
-                                                tab.feedback = Some((
-                                                    true,
-                                                    SharedString::from(format!(
-                                                        "已生成并绑定密钥：{fp}（含私钥，无口令）"
-                                                    )),
-                                                ));
-                                                let _ = handle.update(cx, |_, window, cx| {
-                                                    name_in.update(cx, |s, cx| {
-                                                        s.set_value("", window, cx)
-                                                    });
-                                                    email_in.update(cx, |s, cx| {
-                                                        s.set_value("", window, cx)
-                                                    });
-                                                    fp_in.update(cx, |s, cx| {
-                                                        s.set_value("", window, cx)
-                                                    });
-                                                });
                                             }
                                             Err(e) => {
                                                 if let Some(tab) = this.tabs.openpgp.as_mut() {
                                                     tab.busy = false;
-                                                    tab.feedback =
-                                                        Some((false, SharedString::from(e)));
                                                 }
+                                                feedback = Some((false, e));
                                             }
+                                        }
+                                        if let Some((ok, msg)) = feedback {
+                                            this.push_feedback_toast("pref-openpgp", ok, msg, cx);
                                         }
                                         cx.notify();
                                     });
@@ -970,9 +964,6 @@ pub(crate) fn render_openpgp(
     v_flex()
         .w_full()
         .gap_5()
-        .when_some(feedback_banner(tab.feedback.as_ref(), p), |el, b| {
-            el.child(b)
-        })
         .child(setting_group(
             "引擎状态",
             Some("加解密、验签与密钥环读取均通过本机 gpg 命令行完成（无口令密钥优先支持）"),

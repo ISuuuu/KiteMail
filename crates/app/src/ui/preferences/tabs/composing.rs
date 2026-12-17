@@ -14,9 +14,8 @@ use kitemail_mail_core::format_reply_header;
 use crate::app::HylkiApp;
 use crate::theme::HylkiPalette;
 use crate::ui::preferences::widgets::{
-    bool_switch, combo_button, combo_button_dynamic, feedback_banner_dismissible, is_hit,
-    lookup_label, segmented_control, setting_group, setting_row, status_badge,
-    take_search_scroll_anchor, BadgeTone, CARD_MAX_WIDTH,
+    bool_switch, combo_button, combo_button_dynamic, is_hit, lookup_label, segmented_control,
+    setting_group, setting_row, status_badge, take_search_scroll_anchor, BadgeTone, CARD_MAX_WIDTH,
 };
 use crate::ui::preferences::SettingsWindow;
 
@@ -45,7 +44,6 @@ const REPLY_HEADER_PLACEHOLDERS: &[(&str, &str)] = &[
 pub(crate) struct ComposingTabState {
     pub(crate) reply_header_input: Entity<InputState>,
     pub(crate) attachment_keywords_input: Entity<InputState>,
-    pub(crate) feedback: Option<(bool, SharedString)>,
 }
 
 impl ComposingTabState {
@@ -95,7 +93,6 @@ impl ComposingTabState {
         Self {
             reply_header_input,
             attachment_keywords_input,
-            feedback: None,
         }
     }
 }
@@ -147,7 +144,7 @@ impl SettingsWindow {
         app_entity.update(cx, |app, cx| {
             app.mutate_preferences(cx, |p| p.reply_header_template = value);
         });
-        tab.feedback = Some((true, SharedString::from("已应用自定义回复引用头模板")));
+        self.push_feedback_toast("pref-composing", true, "已应用自定义回复引用头模板", cx);
         cx.notify();
     }
 
@@ -163,7 +160,7 @@ impl SettingsWindow {
         app_entity.update(cx, |app, cx| {
             app.mutate_preferences(cx, |p| p.reply_header_template.clear());
         });
-        tab.feedback = Some((true, SharedString::from("已恢复默认中文回复引用头")));
+        self.push_feedback_toast("pref-composing", true, "已恢复默认中文回复引用头", cx);
         cx.notify();
     }
 
@@ -184,7 +181,7 @@ impl SettingsWindow {
         app_entity.update(cx, |app, cx| {
             app.mutate_preferences(cx, |p| p.attachment_reminder_keywords = value);
         });
-        tab.feedback = Some((true, SharedString::from("已更新附件遗漏检测关键词")));
+        self.push_feedback_toast("pref-composing", true, "已更新附件遗漏检测关键词", cx);
         cx.notify();
     }
 
@@ -203,7 +200,7 @@ impl SettingsWindow {
                 p.attachment_reminder_keywords = DEFAULT_ATTACHMENT_KEYWORDS.to_string();
             });
         });
-        tab.feedback = Some((true, SharedString::from("已恢复默认附件检测关键词")));
+        self.push_feedback_toast("pref-composing", true, "已恢复默认附件检测关键词", cx);
         cx.notify();
     }
 }
@@ -275,7 +272,6 @@ pub(crate) fn render_composing(
     let a_hdr_reset = app_entity.clone();
     let a_kw_save = app_entity.clone();
     let a_kw_reset = app_entity.clone();
-    let win_dismiss = cx.entity();
 
     let mut placeholder_chips = h_flex().flex_wrap().items_center().gap_1p5().child(
         div()
@@ -315,22 +311,6 @@ pub(crate) fn render_composing(
         .w_full()
         .max_w(px(CARD_MAX_WIDTH))
         .gap_5()
-        .when_some(
-            feedback_banner_dismissible(
-                "composing-feedback-dismiss",
-                tab.feedback.as_ref(),
-                p,
-                move |_, cx| {
-                    win_dismiss.update(cx, |w, cx| {
-                        if let Some(tab) = w.tabs.composing.as_mut() {
-                            tab.feedback = None;
-                        }
-                        cx.notify();
-                    });
-                },
-            ),
-            |el, banner| el.child(banner),
-        )
         .child(setting_group(
             "发件身份与签名",
             Some("各账号具体签名内容请在「邮箱账号」中编辑"),

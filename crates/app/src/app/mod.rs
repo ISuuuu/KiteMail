@@ -85,7 +85,8 @@ use crate::ui::preferences::{PrefTab, SettingsWindow, SettingsWindowLaunch};
 use crate::ui::print_preview::{self, PrintPreviewState};
 use crate::ui::toast::{
     self, SendToastStage, SendToastViewModel, ToastAction, ToastActionKind, ToastKind,
-    WindowToastQueue, MOVE_UNDO_TOAST_DURATION, TRANSIENT_TOAST_DURATION,
+    WindowToastQueue, ACTION_TOAST_DURATION, ERROR_TOAST_DURATION, MOVE_UNDO_TOAST_DURATION,
+    TRANSIENT_TOAST_DURATION,
 };
 use crate::ui::{compose, lock_screen, message_list, reader, sidebar, welcome, window_controls};
 use crate::win_idle;
@@ -872,7 +873,8 @@ impl HylkiApp {
             compose_translation: None,
             compose_field_errors: ComposeFieldErrors::default(),
             compose_template_error: None,
-            cfg_feedback: None,
+            account_verifying: false,
+            account_saving: false,
             syncing_accounts: HashSet::new(),
             account_sync_errors: HashMap::new(),
             expanded_account_errors: HashSet::new(),
@@ -1244,7 +1246,6 @@ impl HylkiApp {
         cfg: Option<AccountConfig>,
         cx: &mut Context<Self>,
     ) {
-        self.cfg_feedback = None;
         self.open_settings_window(SettingsOpenTarget::EditAccount(cfg.map(Box::new)), cx);
     }
 
@@ -1254,7 +1255,6 @@ impl HylkiApp {
         provider_idx: usize,
         cx: &mut Context<Self>,
     ) {
-        self.cfg_feedback = None;
         self.open_settings_window(SettingsOpenTarget::PresetAccount(provider_idx), cx);
     }
 
@@ -1331,10 +1331,14 @@ impl HylkiApp {
         if self.demo_mode {
             return;
         }
-        self.cfg_feedback = Some((
-            true,
-            SharedString::from("正在打开系统浏览器，请在微软页面完成 Outlook 授权..."),
-        ));
+        self.account_saving = true;
+        self.push_settings_or_main_toast(
+            "account-oauth",
+            ToastKind::Info,
+            "正在打开系统浏览器，请在微软页面完成 Outlook 授权...",
+            None,
+            cx,
+        );
         let login_hint = {
             let trimmed = login_hint_email.trim();
             if trimmed.is_empty() {
@@ -1365,7 +1369,8 @@ impl HylkiApp {
             kitemail_mail_core::config::AuthBackend::Jmap => "正在验证 JMAP 连接...",
             _ => "正在验证 IMAP / SMTP 连接...",
         };
-        self.cfg_feedback = Some((true, SharedString::from(status_msg)));
+        self.account_verifying = true;
+        self.push_settings_or_main_toast("account-verify", ToastKind::Info, status_msg, None, cx);
         if let Some(ref w) = self.worker {
             w.send(MailRequest::VerifyAccount {
                 config,
@@ -1383,7 +1388,14 @@ impl HylkiApp {
         smtp_password: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        self.cfg_feedback = Some((true, SharedString::from("正在保存凭据并启动同步...")));
+        self.account_saving = true;
+        self.push_settings_or_main_toast(
+            "account-save",
+            ToastKind::Info,
+            "正在保存凭据并启动同步...",
+            None,
+            cx,
+        );
         if let Some(ref w) = self.worker {
             w.send(MailRequest::SaveAndSyncAccount {
                 config,
@@ -3056,6 +3068,13 @@ impl HylkiApp {
         }
         let Some(ref w) = self.worker else {
             let current_dir = config::resolve_mail_data_dir_in(&config::data_dir());
+            self.push_settings_or_main_toast(
+                "mail-dir-changed",
+                ToastKind::Error,
+                "邮件后台服务未就绪，无法切换目录",
+                None,
+                cx,
+            );
             self.with_settings_window(cx, move |win, _, cx| {
                 win.on_mail_data_dir_changed(
                     false,

@@ -20,11 +20,12 @@ use kitemail_mail_core::config::{self, AccountConfig};
 use crate::app::HylkiApp;
 use crate::theme::HylkiPalette;
 use crate::ui::preferences::widgets::{
-    bool_switch, combo_button, feedback_banner_dismissible, info_row, inline_confirm_bar, is_hit,
-    labeled_field, lookup_label, prefs_switch_row, segmented_control, setting_group, setting_row,
-    status_badge, take_search_scroll_anchor, BadgeTone, CARD_MAX_WIDTH,
+    bool_switch, combo_button, info_row, inline_confirm_bar, is_hit, labeled_field, lookup_label,
+    prefs_switch_row, request_reveal_scroll, segmented_control, setting_group, setting_row,
+    status_badge, take_reveal_scroll_anchor, take_search_scroll_anchor, BadgeTone, CARD_MAX_WIDTH,
 };
 use crate::ui::preferences::SettingsWindow;
+use crate::ui::toast::{ToastAction, ToastActionKind, ToastKind};
 
 /// 已下载邮件保留时长（对齐 Linux `KEEP_DOWNLOADS_DAYS = [0, 365, 90, 30]`）。
 const KEEP_DOWNLOADS_OPTIONS: &[(&str, u32)] =
@@ -146,7 +147,6 @@ pub(crate) struct ManualProxyFormState {
     pub(crate) has_saved_password: Option<bool>,
     pub(crate) password_status_loading: bool,
     pub(crate) saving: bool,
-    pub(crate) feedback: Option<(bool, SharedString)>,
 }
 
 /// 系统页按需初始化状态（切至系统页或目录切换事件到达时才分配）。
@@ -164,10 +164,8 @@ pub(crate) struct SystemTabState {
     pub(crate) mail_dir_switching: bool,
     pub(crate) mail_dir_checking: bool,
     pub(crate) mail_dir_switch_active: Option<(MailDirSwitchMode, PathBuf)>,
-    pub(crate) mail_dir_feedback: Option<(bool, SharedString)>,
     pub(crate) current_mail_dir_importable: Vec<AccountConfig>,
     pub(crate) importing_mail_dir_accounts: bool,
-    pub(crate) system_feedback: Option<(bool, SharedString)>,
     pub(crate) proxy_form: Option<ManualProxyFormState>,
 }
 
@@ -427,14 +425,27 @@ impl SettingsWindow {
                 if let Some((dest, res)) = outcome {
                     match res {
                         Ok(()) => {
-                            this.tabs.system_mut().system_feedback = Some((
-                                true,
-                                SharedString::from(format!("诊断信息已导出至：{}", dest.display())),
-                            ));
+                            let detail = SharedString::from(dest.display().to_string());
+                            this.push_toast_detailed(
+                                "pref-system",
+                                ToastKind::Success,
+                                "诊断信息已导出",
+                                Some(detail),
+                                Some(ToastAction {
+                                    label: "打开文件夹".into(),
+                                    primary: false,
+                                    kind: ToastActionKind::OpenFolder { path: dest },
+                                }),
+                                cx,
+                            );
                         }
                         Err(e) => {
-                            this.tabs.system_mut().system_feedback =
-                                Some((false, SharedString::from(format!("写出诊断信息失败: {e}"))));
+                            this.push_feedback_toast(
+                                "pref-system",
+                                false,
+                                format!("写出诊断信息失败: {e}"),
+                                cx,
+                            );
                         }
                     }
                     cx.notify();
@@ -465,9 +476,7 @@ impl SettingsWindow {
                 .await;
             if let Some(message) = err {
                 let _ = this.update(cx, |win, cx| {
-                    win.tabs.system_mut().system_feedback =
-                        Some((false, SharedString::from(message)));
-                    cx.notify();
+                    win.push_feedback_toast("pref-system", false, message, cx);
                 });
             }
         })
@@ -506,11 +515,9 @@ impl SettingsWindow {
                     None => {}
                     Some(Err(err)) => {
                         this.tabs.system_mut().pending_mail_dir_switch = None;
-                        this.tabs.system_mut().mail_dir_feedback =
-                            Some((false, SharedString::from(err)));
+                        this.push_feedback_toast("pref-system-mail-dir", false, err, cx);
                     }
                     Some(Ok((picked, inspection))) => {
-                        this.tabs.system_mut().mail_dir_feedback = None;
                         this.tabs.system_mut().pending_mail_dir_switch =
                             Some((Some(picked), inspection));
                     }
@@ -546,13 +553,11 @@ impl SettingsWindow {
                 this.tabs.system_mut().mail_dir_checking = false;
                 match outcome {
                     Ok(inspection) => {
-                        this.tabs.system_mut().mail_dir_feedback = None;
                         this.tabs.system_mut().pending_mail_dir_switch = Some((None, inspection));
                     }
                     Err(err) => {
                         this.tabs.system_mut().pending_mail_dir_switch = None;
-                        this.tabs.system_mut().mail_dir_feedback =
-                            Some((false, SharedString::from(err)));
+                        this.push_feedback_toast("pref-system-mail-dir", false, err, cx);
                     }
                 }
                 cx.notify();
@@ -581,7 +586,6 @@ impl SettingsWindow {
         };
         self.tabs.system_mut().mail_dir_switch_active = Some((mode, inspection.target_dir));
         self.tabs.system_mut().mail_dir_switching = true;
-        self.tabs.system_mut().mail_dir_feedback = None;
         self.app.update(cx, |app, cx| {
             app.change_mail_data_dir(target_opt, mode, import_accounts, cx);
         });
@@ -598,7 +602,6 @@ impl SettingsWindow {
             return;
         }
         self.tabs.system_mut().autostart_saving = true;
-        self.tabs.system_mut().system_feedback = None;
         cx.notify();
 
         let app_weak = app_entity.downgrade();
@@ -608,15 +611,19 @@ impl SettingsWindow {
                 .spawn(async move { crate::autostart::set_autostart_enabled(val) })
                 .await;
             let _ = this.update(cx, |win, cx| {
-                let sys = win.tabs.system_mut();
-                sys.autostart_saving = false;
-                match res {
-                    Ok(()) => {
-                        sys.autostart_enabled = Some(val);
+                let autostart_err = {
+                    let sys = win.tabs.system_mut();
+                    sys.autostart_saving = false;
+                    match res {
+                        Ok(()) => {
+                            sys.autostart_enabled = Some(val);
+                            None
+                        }
+                        Err(ref err) => Some(err.clone()),
                     }
-                    Err(ref err) => {
-                        sys.system_feedback = Some((false, SharedString::from(err.clone())));
-                    }
+                };
+                if let Some(err) = autostart_err {
+                    win.push_feedback_toast("pref-system", false, err, cx);
                 }
                 cx.notify();
             });
@@ -642,7 +649,6 @@ impl SettingsWindow {
         }
         let to_import = self.tabs.system_mut().current_mail_dir_importable.clone();
         self.tabs.system_mut().importing_mail_dir_accounts = true;
-        self.tabs.system_mut().mail_dir_feedback = None;
         cx.notify();
 
         let win_weak = cx.entity().downgrade();
@@ -655,22 +661,27 @@ impl SettingsWindow {
                         Ok(added) if added > 0 => {
                             win.invalidate_storage_summary();
                             win.tabs.system_mut().current_mail_dir_importable.clear();
-                            win.tabs.system_mut().mail_dir_feedback = Some((
+                            win.push_feedback_toast(
+                                "pref-system-mail-dir",
                                 true,
-                                SharedString::from(format!(
+                                format!(
                                     "已导入 {added} 个关联账号配置，并自动复用本机已保存的邮箱凭据与本地邮件"
-                                )),
-                            ));
+                                ),
+                                cx,
+                            );
                         }
                         Ok(_) => {
                             win.invalidate_storage_summary();
                             win.tabs.system_mut().current_mail_dir_importable.clear();
-                            win.tabs.system_mut().mail_dir_feedback =
-                                Some((true, SharedString::from("关联账号已存在于当前配置中")));
+                            win.push_feedback_toast(
+                                "pref-system-mail-dir",
+                                true,
+                                "关联账号已存在于当前配置中",
+                                cx,
+                            );
                         }
                         Err(err) => {
-                            win.tabs.system_mut().mail_dir_feedback =
-                                Some((false, SharedString::from(err)));
+                            win.push_feedback_toast("pref-system-mail-dir", false, err, cx);
                         }
                     }
                     cx.notify();
@@ -707,9 +718,8 @@ impl SettingsWindow {
         self.tabs.system_mut().pending_mail_dir_switch = None;
         self.tabs.system_mut().mail_dir_switch_active = None;
         self.invalidate_storage_summary();
+        let _ = (ok, message);
         self.tabs.system_mut().current_mail_dir_importable.clear();
-        self.tabs.system_mut().mail_dir_feedback =
-            Some((ok, SharedString::from(message.to_string())));
         cx.notify();
     }
 
@@ -1272,7 +1282,6 @@ impl SettingsWindow {
                 has_saved_password: initial_has_saved,
                 password_status_loading: false,
                 saving: false,
-                feedback: None,
             });
         }
         let sys = self.tabs.system_mut();
@@ -1352,17 +1361,13 @@ impl SettingsWindow {
         ) {
             Ok(v) => v,
             Err(msg) => {
-                if let Some(form) = self.tabs.system_mut().proxy_form.as_mut() {
-                    form.feedback = Some((false, SharedString::from(msg)));
-                }
-                cx.notify();
+                self.push_feedback_toast("pref-system-proxy", false, msg, cx);
                 return;
             }
         };
 
         let pwd_in = if let Some(form) = self.tabs.system_mut().proxy_form.as_mut() {
             form.saving = true;
-            form.feedback = None;
             form.password_input.clone()
         } else {
             return;
@@ -1406,12 +1411,13 @@ impl SettingsWindow {
                     Err(err) => {
                         if let Some(form) = win.tabs.system_mut().proxy_form.as_mut() {
                             form.saving = false;
-                            form.feedback = Some((
-                                false,
-                                SharedString::from(format!("保存代理凭据失败：{err}")),
-                            ));
                         }
-                        cx.notify();
+                        win.push_feedback_toast(
+                            "pref-system-proxy",
+                            false,
+                            format!("保存代理凭据失败：{err}"),
+                            cx,
+                        );
                         return;
                     }
                 };
@@ -1429,12 +1435,13 @@ impl SettingsWindow {
                 if let Err(err) = save_res {
                     if let Some(form) = win.tabs.system_mut().proxy_form.as_mut() {
                         form.saving = false;
-                        form.feedback = Some((
-                            false,
-                            SharedString::from(format!("保存代理配置失败：{err}")),
-                        ));
                     }
-                    cx.notify();
+                    win.push_feedback_toast(
+                        "pref-system-proxy",
+                        false,
+                        format!("保存代理配置失败：{err}"),
+                        cx,
+                    );
                     return;
                 }
 
@@ -1446,14 +1453,16 @@ impl SettingsWindow {
                     form.saving = false;
                     form.scheme = validated.scheme.clone();
                     form.has_saved_password = Some(next_has_saved);
-                    form.feedback = Some((
-                        true,
-                        SharedString::from(format!(
-                            "已保存并应用手动代理：{}://{}:{}",
-                            validated.scheme, validated.host, validated.port
-                        )),
-                    ));
                 }
+                win.push_feedback_toast(
+                    "pref-system-proxy",
+                    true,
+                    format!(
+                        "已保存并应用手动代理：{}://{}:{}",
+                        validated.scheme, validated.host, validated.port
+                    ),
+                    cx,
+                );
                 let _ = handle.update(cx, |_, window, cx| {
                     pwd_in.update(cx, |s, cx| {
                         s.set_value("", window, cx);
@@ -1487,7 +1496,6 @@ impl SettingsWindow {
                 return;
             }
             form.saving = true;
-            form.feedback = None;
             form.password_input.clone()
         };
         cx.notify();
@@ -1507,8 +1515,6 @@ impl SettingsWindow {
                     Ok(()) => {
                         if let Some(form) = win.tabs.system_mut().proxy_form.as_mut() {
                             form.has_saved_password = Some(false);
-                            form.feedback =
-                                Some((true, SharedString::from("已清除保存的代理密码")));
                         }
                         let _ = handle.update(cx, |_, window, cx| {
                             pwd_in.update(cx, |s, cx| {
@@ -1523,14 +1529,20 @@ impl SettingsWindow {
                         app_entity.update(cx, |app, cx| {
                             app.apply_manual_proxy_override_now(None, cx);
                         });
+                        win.push_feedback_toast(
+                            "pref-system-proxy",
+                            true,
+                            "已清除保存的代理密码",
+                            cx,
+                        );
                     }
                     Err(err) => {
-                        if let Some(form) = win.tabs.system_mut().proxy_form.as_mut() {
-                            form.feedback = Some((
-                                false,
-                                SharedString::from(format!("清除代理密码失败：{err}")),
-                            ));
-                        }
+                        win.push_feedback_toast(
+                            "pref-system-proxy",
+                            false,
+                            format!("清除代理密码失败：{err}"),
+                            cx,
+                        );
                     }
                 }
                 cx.notify();
@@ -1637,11 +1649,12 @@ fn directory_path_row(
                             .on_click(move |_, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
                                 let _ = win_weak.update(cx, |win, cx| {
-                                    win.tabs.system_mut().system_feedback = Some((
+                                    win.push_feedback_toast(
+                                        "pref-system",
                                         true,
-                                        SharedString::from(format!("已复制路径：{copy_text}")),
-                                    ));
-                                    cx.notify();
+                                        format!("已复制路径：{copy_text}"),
+                                        cx,
+                                    );
                                 });
                             }),
                     )
@@ -1728,28 +1741,12 @@ pub(crate) fn render_system(
     let update_error = app_entity.read(cx).update.error.clone();
     let update_info = app_entity.read(cx).update.info.clone();
     let win_for_autostart = cx.entity().clone();
-    let win_weak_sys_fb = cx.entity().downgrade();
-    let win_weak_mail_fb = cx.entity().downgrade();
     let win_weak_copy_app = cx.entity().downgrade();
     let win_weak_copy_mail = cx.entity().downgrade();
     let win_weak_cancel_cache = cx.entity().downgrade();
     let win_weak_confirm_cache = cx.entity().downgrade();
 
-    let mut stack = v_flex().w_full().max_w(px(CARD_MAX_WIDTH)).gap_5();
-
-    if let Some(banner) = feedback_banner_dismissible(
-        "btn-dismiss-system-feedback",
-        tab.system_feedback.as_ref(),
-        p,
-        move |_, cx| {
-            let _ = win_weak_sys_fb.update(cx, |this, cx| {
-                this.tabs.system_mut().system_feedback = None;
-                cx.notify();
-            });
-        },
-    ) {
-        stack = stack.child(banner);
-    }
+    let stack = v_flex().w_full().max_w(px(CARD_MAX_WIDTH)).gap_5();
 
     stack
         .child(setting_group(
@@ -1915,36 +1912,11 @@ pub(crate) fn render_system(
             };
 
             let app_proxy_mode = app_entity.clone();
-            let win_weak_proxy_fb = cx.entity().downgrade();
-            let win_weak_proxy_mode = cx.entity().downgrade();
             let win_weak_proxy_scheme = cx.entity().downgrade();
             let proxy_form = tab.proxy_form.as_ref();
             let proxy_saving = proxy_form.is_some_and(|f| f.saving);
 
             let mut proxy_rows: Vec<AnyElement> = Vec::new();
-            if let Some(banner) = feedback_banner_dismissible(
-                "btn-dismiss-proxy-feedback",
-                proxy_form.and_then(|f| f.feedback.as_ref()),
-                p,
-                move |_, cx| {
-                    let _ = win_weak_proxy_fb.update(cx, |this, cx| {
-                        if let Some(form) = this.tabs.system_mut().proxy_form.as_mut() {
-                            form.feedback = None;
-                        }
-                        cx.notify();
-                    });
-                },
-            ) {
-                proxy_rows.push(
-                    div()
-                        .id("pref-proxy-feedback")
-                        .w_full()
-                        .px_4()
-                        .py_2()
-                        .child(banner)
-                        .into_any_element(),
-                );
-            }
 
             proxy_rows.push(setting_row(
                 "pref-proxy-mode",
@@ -1960,12 +1932,6 @@ pub(crate) fn render_system(
                         let next_mode = val.to_string();
                         app_proxy_mode.update(cx, |app, cx| {
                             app.mutate_preferences(cx, |p| p.proxy_mode = next_mode);
-                        });
-                        let _ = win_weak_proxy_mode.update(cx, |this, cx| {
-                            if let Some(form) = this.tabs.system_mut().proxy_form.as_mut() {
-                                form.feedback = None;
-                            }
-                            cx.notify();
                         });
                     },
                 ),
@@ -2229,27 +2195,6 @@ pub(crate) fn render_system(
                     p,
                 ),
             ];
-            if let Some(banner) = feedback_banner_dismissible(
-                "btn-dismiss-mail-dir-feedback",
-                tab.mail_dir_feedback.as_ref(),
-                p,
-                move |_, cx| {
-                    let _ = win_weak_mail_fb.update(cx, |this, cx| {
-                        this.tabs.system_mut().mail_dir_feedback = None;
-                        cx.notify();
-                    });
-                },
-            ) {
-                storage_rows.push(
-                    div()
-                        .id("pref-mail-dir-feedback")
-                        .w_full()
-                        .px_4()
-                        .py_2()
-                        .child(banner)
-                        .into_any_element(),
-                );
-            }
             if !demo_mode && !tab.mail_dir_switching && !tab.current_mail_dir_importable.is_empty()
             {
                 let count = tab.current_mail_dir_importable.len();
@@ -2427,6 +2372,7 @@ pub(crate) fn render_system(
                                 })
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.tabs.system_mut().confirm_clear_cache = true;
+                                    request_reveal_scroll("pref-clear-body-cache-confirm");
                                     cx.notify();
                                 }))
                                 .into_any_element()
@@ -2437,7 +2383,15 @@ pub(crate) fn render_system(
                     ))
                     .when(tab.confirm_clear_cache, |el| {
                         el.child(
-                            div().w_full().px_4().pb_3().child(inline_confirm_bar(
+                            div()
+                                .id("pref-clear-body-cache-confirm-anchor")
+                                .w_full()
+                                .px_4()
+                                .pb_3()
+                                .anchor_scroll(take_reveal_scroll_anchor(
+                                    "pref-clear-body-cache-confirm",
+                                ))
+                                .child(inline_confirm_bar(
                                 "clear-body-cache",
                                 "将移除所有本地已缓存正文、附件缓存及全文索引，不会影响服务器邮件与账号配置。",
                                 "确认清除",

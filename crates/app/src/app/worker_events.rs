@@ -19,7 +19,18 @@ impl HylkiApp {
             }
             match evt {
                 WorkerEvent::AccountVerified { ok, message } => {
-                    self.cfg_feedback = Some((ok, SharedString::from(message)));
+                    self.account_verifying = false;
+                    self.push_settings_or_main_toast(
+                        "account-verify",
+                        if ok {
+                            ToastKind::Success
+                        } else {
+                            ToastKind::Error
+                        },
+                        message,
+                        None,
+                        cx,
+                    );
                     if !ok {
                         self.with_settings_window(cx, |win, _, cx| win.on_account_save_failed(cx));
                     } else {
@@ -39,10 +50,7 @@ impl HylkiApp {
                     self.account_sync_errors.remove(&account.id);
                     self.expanded_account_errors.remove(&account.id);
                     self.right_mode = RightPaneMode::Reader;
-                    self.cfg_feedback = Some((
-                        true,
-                        SharedString::from(format!("账号 {} 已保存，正在同步...", account.email)),
-                    ));
+                    self.account_saving = false;
                     let account_for_win = account.clone();
                     self.with_settings_window(cx, move |win, window, cx| {
                         win.on_account_saved(&account_for_win, window, cx);
@@ -53,7 +61,7 @@ impl HylkiApp {
                     self.toast_hub.status_line =
                         SharedString::from(format!("账号 {} 已保存，正在同步...", account.email));
                     self.push_settings_or_main_toast(
-                        format!("account-saved-{}", account.id),
+                        "account-save",
                         ToastKind::Success,
                         format!("账号 {} 已保存", account.email),
                         None,
@@ -1092,11 +1100,7 @@ impl HylkiApp {
                 } => {
                     // 自动执行只回报有结果的那些轮次；手动运行总会回来，反馈写进
                     // 设置页的过滤器反馈条。
-                    let text = SharedString::from(report.summary());
                     let ok = report.failed == 0;
-                    self.with_settings_window(cx, move |win, _, cx| {
-                        win.set_filter_feedback(ok, text.clone(), cx);
-                    });
                     if report.manual {
                         self.push_settings_or_main_toast(
                             "filter-run-report",
@@ -1252,9 +1256,13 @@ impl HylkiApp {
                     } else {
                         self.clear_transient_status_line();
                         if !text.trim().is_empty() {
-                            let key = account_id
-                                .map(|id| format!("worker-status-{id}"))
-                                .unwrap_or_else(|| "worker-status".to_string());
+                            let key = if text.as_str() == "正文缓存已清理" {
+                                "clear-body-cache".to_string()
+                            } else {
+                                account_id
+                                    .map(|id| format!("worker-status-{id}"))
+                                    .unwrap_or_else(|| "worker-status".to_string())
+                            };
                             self.push_settings_or_main_toast(key, ToastKind::Info, text, None, cx);
                         }
                     }
@@ -1263,6 +1271,15 @@ impl HylkiApp {
                     account_id,
                     message,
                 } => {
+                    let account_busy = if self.account_verifying {
+                        Some("account-verify")
+                    } else if self.account_saving {
+                        Some("account-save")
+                    } else {
+                        None
+                    };
+                    self.account_verifying = false;
+                    self.account_saving = false;
                     self.loading_more_local = false;
                     self.pending_eml_export = None;
                     self.reader_session.pending_body_message_id = None;
@@ -1318,7 +1335,7 @@ impl HylkiApp {
                     }
                     self.clear_transient_status_line();
                     self.push_settings_or_main_toast(
-                        "worker-error",
+                        account_busy.unwrap_or("worker-error"),
                         ToastKind::Error,
                         message,
                         None,
@@ -1332,14 +1349,14 @@ impl HylkiApp {
                     let message = format!(
                         "微软授权返回了不同的邮箱（{returned_email}），已保留原账号不变。请重新授权并选择原邮箱，或通过「添加账号」接入新邮箱。"
                     );
-                    self.cfg_feedback = Some((false, SharedString::from(message.clone())));
+                    self.account_saving = false;
                     let err_for_win = message.clone();
                     self.with_settings_window(cx, move |win, _, cx| {
                         win.on_account_save_failed(cx);
                         win.on_local_archive_worker_error(&err_for_win, cx);
                     });
                     self.push_settings_or_main_toast(
-                        "oauth-rebind-rejected",
+                        "account-oauth",
                         ToastKind::Warning,
                         message,
                         None,
@@ -1349,10 +1366,10 @@ impl HylkiApp {
                 WorkerEvent::OAuthReauthorized { account_id, email } => {
                     self.account_sync_errors.remove(&account_id);
                     let message = format!("账号 {email} 重新授权成功");
-                    self.cfg_feedback = Some((true, SharedString::from(message.clone())));
+                    self.account_saving = false;
                     self.with_settings_window(cx, |_, _, cx| cx.notify());
                     self.push_settings_or_main_toast(
-                        "oauth-reauth",
+                        "account-oauth",
                         ToastKind::Success,
                         message,
                         None,
@@ -1930,7 +1947,13 @@ impl HylkiApp {
                     } else {
                         format!("已导入 {imported} 封邮件至本机归档「{target_folder}」")
                     };
-                    self.push_toast("mbox-imported", ToastKind::Success, msg.clone(), None, cx);
+                    self.push_settings_or_main_toast(
+                        "pref-backup-archive",
+                        ToastKind::Success,
+                        msg.clone(),
+                        None,
+                        cx,
+                    );
                     let folder_for_win = target_folder;
                     let msg_for_win = msg;
                     self.with_settings_window(cx, move |win, _, cx| {
@@ -1961,23 +1984,32 @@ impl HylkiApp {
                             dest_path.display()
                         )
                     };
+                    let action = ToastAction {
+                        label: "打开文件夹".into(),
+                        primary: false,
+                        kind: ToastActionKind::OpenFolder {
+                            path: dest_path.clone(),
+                        },
+                    };
                     if ok {
-                        self.push_toast(
-                            "archive-exported",
+                        self.push_settings_toast_detailed(
+                            "pref-backup-archive",
                             ToastKind::Success,
-                            msg.clone(),
-                            None,
+                            format!("已导出 {exported} 封邮件（{format_label}）"),
+                            Some(SharedString::from(dest_path.display().to_string())),
+                            Some(action),
                             cx,
                         );
                     } else {
-                        let detail =
-                            (!errors.is_empty()).then(|| SharedString::from(errors.join("\n")));
-                        self.push_recovery_toast(
-                            "archive-exported",
+                        let detail = errors.first().cloned().map(SharedString::from);
+                        self.push_settings_toast_detailed(
+                            "pref-backup-archive",
                             ToastKind::Warning,
-                            msg.clone(),
+                            format!(
+                                "导出完成（{format_label}）：成功 {exported} 封，失败 {failed} 封"
+                            ),
                             detail,
-                            None,
+                            Some(action),
                             cx,
                         );
                     }

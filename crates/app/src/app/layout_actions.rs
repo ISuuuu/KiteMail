@@ -59,18 +59,41 @@ impl HylkiApp {
         action: Option<ToastAction>,
         cx: &mut Context<Self>,
     ) {
+        self.push_settings_toast_detailed(key, kind, message, None, action, cx);
+    }
+
+    pub(crate) fn push_settings_toast_detailed(
+        &mut self,
+        key: impl Into<String>,
+        kind: ToastKind,
+        message: impl Into<SharedString>,
+        detail: Option<SharedString>,
+        action: Option<ToastAction>,
+        cx: &mut Context<Self>,
+    ) {
+        let duration = if action.is_some() {
+            ACTION_TOAST_DURATION
+        } else {
+            match kind {
+                ToastKind::Warning | ToastKind::Error => ERROR_TOAST_DURATION,
+                ToastKind::Info | ToastKind::Success => TRANSIENT_TOAST_DURATION,
+            }
+        };
+        let key = key.into();
+        let message: SharedString = message.into();
         if self.has_open_settings_window() {
-            let key = key.into();
-            let message: SharedString = message.into();
-            crate::app_log::log_toast("settings", &key, kind, message.as_ref(), None);
+            crate::app_log::log_toast("settings", &key, kind, message.as_ref(), detail.as_deref());
             self.toast_hub
                 .settings_toasts
-                .push_transient(key, kind, message, action);
-            self.ensure_toast_expiry_tick(cx);
-            cx.notify();
+                .push_detailed_with_duration(key, kind, message, detail, action, duration);
         } else {
-            self.push_toast(key, kind, message, action, cx);
+            crate::app_log::log_toast("main", &key, kind, message.as_ref(), detail.as_deref());
+            self.toast_hub
+                .toasts
+                .push_detailed_with_duration(key, kind, message, detail, action, duration);
         }
+        self.ensure_toast_expiry_tick(cx);
+        cx.notify();
     }
 
     pub(crate) fn push_settings_recovery_or_main_toast(
@@ -234,6 +257,39 @@ impl HylkiApp {
             }
             ToastActionKind::FocusActiveCompose => {
                 self.focus_active_compose_window(window, cx);
+            }
+            ToastActionKind::OpenFolder { path } => {
+                let dir = if path.is_file() {
+                    path.parent()
+                        .map(std::path::Path::to_path_buf)
+                        .unwrap_or_else(|| path.clone())
+                } else {
+                    path.clone()
+                };
+                let error = if !dir.is_dir() {
+                    Some(format!("文件夹不存在: {}", dir.display()))
+                } else {
+                    #[cfg(windows)]
+                    let res = std::process::Command::new(
+                        crate::ui::preferences::tabs::system::explorer_exe_path(),
+                    )
+                    .arg(&dir)
+                    .spawn();
+                    #[cfg(not(windows))]
+                    let res = std::process::Command::new("xdg-open").arg(&dir).spawn();
+                    res.err()
+                        .map(|e| format!("打开文件夹失败 ({}): {e}", dir.display()))
+                };
+                if let Some(message) = error {
+                    self.push_settings_or_main_toast(
+                        "open-folder-error",
+                        ToastKind::Error,
+                        message,
+                        None,
+                        cx,
+                    );
+                }
+                self.dismiss_toast_everywhere(&key);
             }
         }
     }
@@ -1521,6 +1577,7 @@ impl HylkiApp {
         toast::render_toast_stack(
             &visible,
             compact_width,
+            false,
             p,
             move |kind, key, window, cx| {
                 ent_act.update(cx, |this, cx| {
@@ -1571,6 +1628,7 @@ impl HylkiApp {
         let ent_dismiss = cx.entity();
         let els = toast::render_toast_stack(
             &visible,
+            false,
             false,
             &p,
             move |kind, key, window, cx| {
@@ -1640,6 +1698,7 @@ impl HylkiApp {
         let els = toast::render_toast_stack(
             &visible,
             false,
+            true,
             &p,
             move |kind, key, window, cx| {
                 ent_act.update(cx, |this, cx| {
@@ -1664,7 +1723,7 @@ impl HylkiApp {
                 .child(
                     v_flex()
                         .w_full()
-                        .max_w(px(480.0))
+                        .max_w(px(540.0))
                         .gap_1p5()
                         .occlude()
                         .children(els),

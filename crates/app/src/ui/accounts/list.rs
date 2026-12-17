@@ -1,5 +1,3 @@
-use std::rc::Rc;
-
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::scroll::ScrollableElement;
@@ -7,9 +5,8 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{h_flex, v_flex, Icon, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, AnyElement, AppContext, Context, ElementId, Entity, FontWeight, InteractiveElement,
-    IntoElement, MouseButton, ParentElement, Render, SharedString, StatefulInteractiveElement,
-    Styled, Window,
+    div, px, AnyElement, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use kitemail_mail_core::config::{self, AuthBackend};
 
@@ -18,10 +15,7 @@ use crate::theme::{self, HylkiPalette};
 use crate::ui::avatar;
 
 use super::providers::brand_for_account;
-use super::{
-    render_feedback_banner, AccountsPanel, EditAccountCallback, NewAccountCallback,
-    ACCOUNTS_CARD_MAX_WIDTH,
-};
+use super::{AccountsPanel, EditAccountCallback, NewAccountCallback, ACCOUNTS_CARD_MAX_WIDTH};
 
 /// 列表行拖拽排序载荷。
 #[derive(Clone)]
@@ -66,13 +60,9 @@ pub(crate) fn render_list_page(
     p: &HylkiPalette,
     cx: &mut Context<AccountsPanel>,
 ) -> AnyElement {
-    let (accounts_list, demo_mode, cfg_feedback) = {
+    let (accounts_list, demo_mode) = {
         let app = app_entity.read(cx);
-        (
-            app.accounts.clone(),
-            app.demo_mode,
-            app.cfg_feedback.clone(),
-        )
+        (app.accounts.clone(), app.demo_mode)
     };
     let data_dir = config::data_dir();
     let accent = p.accent;
@@ -298,7 +288,6 @@ pub(crate) fn render_list_page(
         }
     }
 
-    let app_for_feedback_close = app_entity.clone();
     v_flex()
         .id("accounts-list-scroll")
         .flex_1()
@@ -365,23 +354,6 @@ pub(crate) fn render_list_page(
                                     .child("演示模式下使用内置模拟数据，账号配置只读。"),
                             ),
                     )
-                })
-                .when_some(cfg_feedback.as_ref(), |el, (ok, msg)| {
-                    let app_close = app_for_feedback_close.clone();
-                    el.child(render_feedback_banner(
-                        *ok,
-                        msg.clone(),
-                        Some((
-                            ElementId::from("acct-list-feedback-close"),
-                            Rc::new(move |_, cx| {
-                                app_close.update(cx, |app, cx| {
-                                    app.cfg_feedback = None;
-                                    cx.notify();
-                                });
-                            }),
-                        )),
-                        p,
-                    ))
                 })
                 .child(card),
         )

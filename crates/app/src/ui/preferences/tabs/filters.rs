@@ -11,7 +11,7 @@ use gpui_kit::component::{h_flex, v_flex, Disableable, Selectable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, px, AnyElement, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, SharedString, Styled, Window,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use kitemail_mail_core::config::{FilterField, FilterMatch, FilterRule};
 use kitemail_mail_core::MailRequest;
@@ -19,11 +19,12 @@ use kitemail_mail_core::MailRequest;
 use crate::app::HylkiApp;
 use crate::theme::HylkiPalette;
 use crate::ui::preferences::widgets::{
-    combo_button, combo_button_dynamic, empty_state_row, feedback_banner_dismissible,
-    inline_confirm_bar, is_hit, labeled_field, setting_group, setting_row, status_badge, BadgeTone,
-    CARD_MAX_WIDTH,
+    combo_button, combo_button_dynamic, empty_state_row, inline_confirm_bar, is_hit, labeled_field,
+    request_reveal_scroll, setting_group, setting_row, status_badge, take_reveal_scroll_anchor,
+    BadgeTone, CARD_MAX_WIDTH,
 };
 use crate::ui::preferences::SettingsWindow;
+use crate::ui::toast::ToastKind;
 
 const FILTER_FIELD_OPTIONS: &[(&str, FilterField)] = &[
     ("发件人", FilterField::From),
@@ -53,7 +54,6 @@ pub(crate) struct FiltersTabState {
     pub(crate) mark_read: bool,
     pub(crate) archive: bool,
     pub(crate) account_email: String,
-    pub(crate) feedback: Option<(bool, SharedString)>,
 }
 
 impl FiltersTabState {
@@ -74,7 +74,6 @@ impl FiltersTabState {
             mark_read: false,
             archive: false,
             account_email: String::new(),
-            feedback: None,
         }
     }
 
@@ -150,18 +149,6 @@ impl SettingsWindow {
             .filters
             .get_or_insert_with(|| FiltersTabState::new(window, cx))
     }
-
-    pub(crate) fn set_filter_feedback(
-        &mut self,
-        ok: bool,
-        message: SharedString,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(tab) = self.tabs.filters.as_mut() {
-            tab.feedback = Some((ok, message));
-            cx.notify();
-        }
-    }
 }
 
 pub(crate) fn render_filters(
@@ -206,6 +193,7 @@ pub(crate) fn render_filters(
             let id = rule.id;
             let is_row_editing = tab.editing_rule_id == Some(id);
             let confirming_delete = tab.confirm_delete_id == Some(id);
+            let reveal_id = format!("flt-del-confirm-{id}");
             let field_str = FILTER_FIELD_OPTIONS
                 .iter()
                 .find(|(_, f)| *f == rule.field)
@@ -348,13 +336,13 @@ pub(crate) fn render_filters(
                                     let tab = this.ensure_filters_state(window, cx);
                                     tab.editing_rule_id = Some(edit_rule.id);
                                     tab.confirm_delete_id = None;
+                                    request_reveal_scroll("pref-filters-form");
                                     tab.account_email = edit_rule.account_email.clone();
                                     tab.field = edit_rule.field;
                                     tab.matcher = edit_rule.matcher;
                                     tab.archive = edit_rule.archive;
                                     tab.star = edit_rule.star;
                                     tab.mark_read = edit_rule.mark_read;
-                                    tab.feedback = None;
                                     let name_in = tab.name_input.clone();
                                     let val_in = tab.value_input.clone();
                                     let folder_in = tab.folder_input.clone();
@@ -382,7 +370,7 @@ pub(crate) fn render_filters(
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     let tab = this.ensure_filters_state(window, cx);
                                     tab.confirm_delete_id = Some(id);
-                                    tab.feedback = None;
+                                    request_reveal_scroll(format!("flt-del-confirm-{id}"));
                                     cx.notify();
                                 })),
                         ),
@@ -396,37 +384,48 @@ pub(crate) fn render_filters(
                         let win_cancel = cx.entity();
                         let win_confirm = cx.entity();
                         let app_del_confirm = app_del.clone();
-                        el.child(div().px_4().pb_2p5().child(inline_confirm_bar(
-                            "flt-del-confirm",
-                            format!("确认删除规则「{confirm_name}」？"),
-                            "确认删除",
-                            move |window, cx| {
-                                win_cancel.update(cx, |this, cx| {
-                                    let tab = this.ensure_filters_state(window, cx);
-                                    tab.confirm_delete_id = None;
-                                    cx.notify();
-                                });
-                            },
-                            move |window, cx| {
-                                win_confirm.update(cx, |this, cx| {
-                                    app_del_confirm.update(cx, |app, cx| {
-                                        app.mutate_preferences(cx, |prefs| {
-                                            prefs.filter_rules.retain(|x| x.id != id);
+                        el.child(
+                            div()
+                                .id(("flt-del-confirm-anchor", id))
+                                .px_4()
+                                .pb_2p5()
+                                .anchor_scroll(take_reveal_scroll_anchor(&reveal_id))
+                                .child(inline_confirm_bar(
+                                    "flt-del-confirm",
+                                    format!("确认删除规则「{confirm_name}」？"),
+                                    "确认删除",
+                                    move |window, cx| {
+                                        win_cancel.update(cx, |this, cx| {
+                                            let tab = this.ensure_filters_state(window, cx);
+                                            tab.confirm_delete_id = None;
+                                            cx.notify();
                                         });
-                                    });
-                                    if let Some(tab) = this.tabs.filters.as_mut() {
-                                        tab.confirm_delete_id = None;
-                                        if tab.editing_rule_id == Some(id) {
-                                            tab.clear_form(window, cx);
-                                        }
-                                        tab.feedback =
-                                            Some((true, SharedString::from("已删除过滤器规则")));
-                                    }
-                                    cx.notify();
-                                });
-                            },
-                            p,
-                        )))
+                                    },
+                                    move |window, cx| {
+                                        win_confirm.update(cx, |this, cx| {
+                                            app_del_confirm.update(cx, |app, cx| {
+                                                app.mutate_preferences(cx, |prefs| {
+                                                    prefs.filter_rules.retain(|x| x.id != id);
+                                                });
+                                            });
+                                            if let Some(tab) = this.tabs.filters.as_mut() {
+                                                tab.confirm_delete_id = None;
+                                                if tab.editing_rule_id == Some(id) {
+                                                    tab.clear_form(window, cx);
+                                                }
+                                            }
+                                            this.push_feedback_toast(
+                                                "pref-filters",
+                                                true,
+                                                "已删除过滤器规则",
+                                                cx,
+                                            );
+                                            cx.notify();
+                                        });
+                                    },
+                                    p,
+                                )),
+                        )
                     })
                     .into_any_element(),
             );
@@ -697,7 +696,6 @@ pub(crate) fn render_filters(
                             .on_click(cx.listener(|this, _, window, cx| {
                                 let tab = this.ensure_filters_state(window, cx);
                                 tab.clear_form(window, cx);
-                                tab.feedback = None;
                                 cx.notify();
                             })),
                     )
@@ -734,8 +732,7 @@ pub(crate) fn render_filters(
                                 &apply_tag,
                                 &forward_to,
                             ) {
-                                tab.feedback = Some((false, SharedString::from(msg)));
-                                cx.notify();
+                                this.push_feedback_toast("pref-filters", false, msg, cx);
                                 return;
                             }
                             let editing_id = tab.editing_rule_id;
@@ -783,22 +780,25 @@ pub(crate) fn render_filters(
                             });
                             let tab = this.ensure_filters_state(window, cx);
                             if let Some(err) = save_err {
-                                tab.feedback = Some((
+                                this.push_feedback_toast(
+                                    "pref-filters",
                                     false,
-                                    SharedString::from(format!("保存过滤器规则失败：{err}")),
-                                ));
-                                cx.notify();
+                                    format!("保存过滤器规则失败：{err}"),
+                                    cx,
+                                );
                                 return;
                             }
                             tab.clear_form(window, cx);
-                            tab.feedback = Some((
+                            this.push_feedback_toast(
+                                "pref-filters",
                                 true,
-                                SharedString::from(if editing_id.is_some() {
+                                if editing_id.is_some() {
                                     "已保存过滤器规则"
                                 } else {
                                     "已添加过滤器规则"
-                                }),
-                            ));
+                                },
+                                cx,
+                            );
                             cx.notify();
                         })),
                 ),
@@ -815,7 +815,7 @@ pub(crate) fn render_filters(
             .disabled(demo_mode || prefs.filter_rules.is_empty())
             .icon(IconName::Play)
             .label("立即运行")
-            .on_click(cx.listener(move |this, _, window, cx| {
+            .on_click(cx.listener(move |this, _, _window, cx| {
                 let mut sent = false;
                 app_run.update(cx, |app, _cx| {
                     if let Some(ref w) = app.worker {
@@ -825,11 +825,20 @@ pub(crate) fn render_filters(
                         sent = true;
                     }
                 });
-                this.ensure_filters_state(window, cx).feedback = Some(if sent {
-                    (true, SharedString::from("已在后台开始运行过滤规则…"))
-                } else {
-                    (false, SharedString::from("邮件后台尚未就绪，请稍后再试"))
-                });
+                this.push_toast(
+                    "filter-run-report",
+                    if sent {
+                        ToastKind::Info
+                    } else {
+                        ToastKind::Error
+                    },
+                    if sent {
+                        "已在后台开始运行过滤规则…"
+                    } else {
+                        "邮件后台尚未就绪，请稍后再试"
+                    },
+                    cx,
+                );
                 cx.notify();
             }))
             .into_any_element(),
@@ -862,25 +871,9 @@ pub(crate) fn render_filters(
         p,
     );
 
-    let win_fb = cx.entity();
-    let feedback_el = feedback_banner_dismissible(
-        "filters-feedback-dismiss",
-        tab.feedback.as_ref(),
-        p,
-        move |_, cx| {
-            win_fb.update(cx, |this, cx| {
-                if let Some(tab) = this.tabs.filters.as_mut() {
-                    tab.feedback = None;
-                    cx.notify();
-                }
-            });
-        },
-    );
-
     v_flex()
         .w_full()
         .gap_5()
-        .when_some(feedback_el, |el, b| el.child(b))
         .child(setting_group(
             "自动化规则列表",
             None,
@@ -888,17 +881,23 @@ pub(crate) fn render_filters(
             list_rows,
             p,
         ))
-        .child(setting_group(
-            if is_editing {
-                "编辑规则"
-            } else {
-                "新建规则"
-            },
-            None,
-            CARD_MAX_WIDTH,
-            vec![form_row],
-            p,
-        ))
+        .child(
+            div()
+                .id("pref-filters-form-anchor")
+                .w_full()
+                .anchor_scroll(take_reveal_scroll_anchor("pref-filters-form"))
+                .child(setting_group(
+                    if is_editing {
+                        "编辑规则"
+                    } else {
+                        "新建规则"
+                    },
+                    None,
+                    CARD_MAX_WIDTH,
+                    vec![form_row],
+                    p,
+                )),
+        )
         .child(setting_group(
             "立即运行与自动转发",
             None,

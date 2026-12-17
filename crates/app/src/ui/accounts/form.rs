@@ -1,5 +1,5 @@
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
-use gpui_kit::{App, AppContext, Context, Entity, SharedString, Window};
+use gpui_kit::{App, AppContext, Context, Entity, Window};
 use kitemail_mail_core::config::{
     self, AccountConfig, AuthBackend, NamedSignature, SecurityMode, SendAsAlias,
     SpecialFoldersConfig,
@@ -8,6 +8,7 @@ use kitemail_mail_core::imap_client::sanitize_html_for_display_with_options;
 use kitemail_mail_core::{markup, signature};
 
 use crate::ui::avatar;
+use crate::ui::toast::ToastKind;
 
 use super::providers::{
     provider_index_for_account, AccountProvider, ProviderKind, ACCOUNT_PROVIDERS,
@@ -92,7 +93,6 @@ pub(crate) struct AccountFormState {
     pub(crate) new_advanced_expanded: bool,
     pub(crate) hidden_folders_expanded: bool,
     pub(crate) confirm_delete_sig: bool,
-    pub(crate) validation_error: Option<SharedString>,
     pub(super) initial_fingerprint: String,
 }
 
@@ -479,7 +479,6 @@ impl AccountFormState {
             |this, input, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::Change) {
                     let email_val = input.read(cx).value().to_string();
-                    this.form.validation_error = None;
                     if this.form.editing_account_id.is_none()
                         && !this.form.server_saves_sent_user_touched
                     {
@@ -506,7 +505,6 @@ impl AccountFormState {
                 let label_val = input.read(cx).value().trim().to_string();
                 let email_val = this.form.email.read(cx).value().trim().to_string();
                 this.form.label_synced = label_val.is_empty() || label_val == email_val;
-                this.form.validation_error = None;
                 cx.notify();
             }
         })
@@ -545,9 +543,8 @@ impl AccountFormState {
             &smtp_port,
             &alias_email_input,
         ] {
-            cx.subscribe(watched, |this, _, event: &InputEvent, cx| {
+            cx.subscribe(watched, |_this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
-                    this.form.validation_error = None;
                     cx.notify();
                 }
             })
@@ -562,7 +559,17 @@ impl AccountFormState {
                     if matches!(event, InputEvent::PressEnter { .. })
                         && !this.app.read(cx).demo_mode
                     {
-                        this.form.try_add_alias(window, cx);
+                        if !this.form.try_add_alias(window, cx) {
+                            this.app.update(cx, |app, cx| {
+                                app.push_settings_or_main_toast(
+                                    "account-form-validation",
+                                    ToastKind::Error,
+                                    "请输入有效的别名邮箱地址",
+                                    None,
+                                    cx,
+                                );
+                            });
+                        }
                         cx.notify();
                     }
                 },
@@ -649,7 +656,6 @@ impl AccountFormState {
             new_advanced_expanded: false,
             hidden_folders_expanded: false,
             confirm_delete_sig: false,
-            validation_error: None,
             initial_fingerprint: String::new(),
         };
         form.snapshot_clean(cx);
@@ -778,7 +784,6 @@ impl AccountFormState {
         self.new_advanced_expanded = false;
         self.hidden_folders_expanded = false;
         self.confirm_delete_sig = false;
-        self.validation_error = None;
         self.snapshot_clean(cx);
     }
 
@@ -805,7 +810,6 @@ impl AccountFormState {
             return;
         };
         self.provider_idx = provider_idx;
-        self.validation_error = None;
         if provider.kind == ProviderKind::Preset {
             self.imap_host
                 .update(cx, |s, cx| s.set_value(provider.imap_host, window, cx));
@@ -881,7 +885,6 @@ impl AccountFormState {
     pub(crate) fn try_add_alias(&mut self, window: &mut Window, cx: &mut App) -> bool {
         let email = self.alias_email_input.read(cx).value().trim().to_string();
         if email.is_empty() || !email.contains('@') {
-            self.validation_error = Some("请输入有效的别名邮箱地址".into());
             return false;
         }
         let name = self.alias_name_input.read(cx).value().trim().to_string();
@@ -904,7 +907,6 @@ impl AccountFormState {
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.alias_reply_to_input
             .update(cx, |s, cx| s.set_value("", window, cx));
-        self.validation_error = None;
         true
     }
 

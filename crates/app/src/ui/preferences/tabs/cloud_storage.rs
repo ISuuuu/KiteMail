@@ -9,8 +9,8 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{h_flex, v_flex, Disableable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, AnyElement, AppContext, Context, Entity, FontWeight, IntoElement, ParentElement,
-    SharedString, Styled, Window,
+    div, AnyElement, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use kitemail_mail_core::cloud_storage::{self, CloudProviderKind};
 use kitemail_mail_core::config::CloudStorageAccount;
@@ -19,10 +19,11 @@ use kitemail_mail_core::{oauth, secrets};
 use crate::app::HylkiApp;
 use crate::theme::HylkiPalette;
 use crate::ui::preferences::widgets::{
-    combo_button, empty_state_row, feedback_banner_dismissible, inline_confirm_bar, labeled_field,
-    setting_group, setting_row, status_badge, BadgeTone, CARD_MAX_WIDTH,
+    combo_button, empty_state_row, inline_confirm_bar, labeled_field, request_reveal_scroll,
+    setting_group, setting_row, status_badge, take_reveal_scroll_anchor, BadgeTone, CARD_MAX_WIDTH,
 };
 use crate::ui::preferences::SettingsWindow;
+use crate::ui::toast::ToastKind;
 
 const CLOUD_PROVIDERS: &[(&str, &str)] = &[
     ("Nextcloud", "Nextcloud"),
@@ -337,7 +338,6 @@ pub(crate) struct CloudStorageTabState {
     pub(crate) pending_dropbox_label: Option<String>,
     pub(crate) edit_dropbox_refresh_token: Option<String>,
     pub(crate) edit_dropbox_label: Option<String>,
-    pub(crate) feedback: Option<(bool, SharedString)>,
 }
 
 impl CloudStorageTabState {
@@ -377,7 +377,6 @@ impl CloudStorageTabState {
             pending_dropbox_label: None,
             edit_dropbox_refresh_token: None,
             edit_dropbox_label: None,
-            feedback: None,
         }
     }
 }
@@ -484,15 +483,16 @@ impl SettingsWindow {
         }
         let app_key = tab.user_input.read(cx).value().trim().to_string();
         if app_key.is_empty() {
-            tab.feedback = Some((false, "请先填写 Dropbox App Key".into()));
-            cx.notify();
+            self.push_feedback_toast("pref-cloud-storage", false, "请先填写 Dropbox App Key", cx);
             return;
         }
         tab.dropbox_authorizing = true;
-        tab.feedback = Some((
-            true,
-            "正在打开系统浏览器进行 Dropbox 授权，请在浏览器中完成确认…".into(),
-        ));
+        self.push_toast(
+            "pref-cloud-storage",
+            ToastKind::Info,
+            "正在打开系统浏览器进行 Dropbox 授权，请在浏览器中完成确认…",
+            cx,
+        );
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -503,6 +503,7 @@ impl SettingsWindow {
                 .update(cx, |this, cx| {
                     let handle = this.window_handle;
                     let mut prefill_target = None;
+                    let mut feedback: Option<(bool, String)> = None;
                     if let Some(tab) = this.tabs.cloud_storage.as_mut() {
                         tab.dropbox_authorizing = false;
                         match result {
@@ -528,20 +529,18 @@ impl SettingsWindow {
                                         ));
                                     }
                                 }
-                                tab.feedback = Some((
+                                feedback = Some((
                                     true,
-                                    SharedString::from(format!(
-                                        "Dropbox 授权成功：{label}，请点击「添加云盘」保存"
-                                    )),
+                                    format!("Dropbox 授权成功：{label}，请点击「添加云盘」保存"),
                                 ));
                             }
                             Err(err) => {
-                                tab.feedback = Some((
-                                    false,
-                                    SharedString::from(format!("Dropbox 授权失败：{err}")),
-                                ));
+                                feedback = Some((false, format!("Dropbox 授权失败：{err}")));
                             }
                         }
+                    }
+                    if let Some((ok, msg)) = feedback {
+                        this.push_feedback_toast("pref-cloud-storage", ok, msg, cx);
                     }
                     cx.notify();
                     prefill_target
@@ -567,15 +566,16 @@ impl SettingsWindow {
         }
         let app_key = tab.edit_user_input.read(cx).value().trim().to_string();
         if app_key.is_empty() {
-            tab.feedback = Some((false, "请先填写 Dropbox App Key".into()));
-            cx.notify();
+            self.push_feedback_toast("pref-cloud-storage", false, "请先填写 Dropbox App Key", cx);
             return;
         }
         tab.dropbox_authorizing = true;
-        tab.feedback = Some((
-            true,
-            "正在打开系统浏览器重新授权 Dropbox，请在浏览器中完成确认…".into(),
-        ));
+        self.push_toast(
+            "pref-cloud-storage",
+            ToastKind::Info,
+            "正在打开系统浏览器重新授权 Dropbox，请在浏览器中完成确认…",
+            cx,
+        );
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -583,6 +583,7 @@ impl SettingsWindow {
                 .spawn(async move { oauth::run_dropbox_oauth_login(&app_key) })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                let mut feedback: Option<(bool, String)> = None;
                 if let Some(tab) = this.tabs.cloud_storage.as_mut() {
                     tab.dropbox_authorizing = false;
                     match result {
@@ -596,20 +597,18 @@ impl SettingsWindow {
                                 tab.edit_dropbox_refresh_token = Some(res.refresh_token);
                                 tab.edit_dropbox_label = Some(label.clone());
                             }
-                            tab.feedback = Some((
+                            feedback = Some((
                                 true,
-                                SharedString::from(format!(
-                                    "Dropbox 重新授权成功：{label}，请点击「保存」生效"
-                                )),
+                                format!("Dropbox 重新授权成功：{label}，请点击「保存」生效"),
                             ));
                         }
                         Err(err) => {
-                            tab.feedback = Some((
-                                false,
-                                SharedString::from(format!("Dropbox 授权失败：{err}")),
-                            ));
+                            feedback = Some((false, format!("Dropbox 授权失败：{err}")));
                         }
                     }
+                }
+                if let Some((ok, msg)) = feedback {
+                    this.push_feedback_toast("pref-cloud-storage", ok, msg, cx);
                 }
                 cx.notify();
             });
@@ -632,7 +631,6 @@ impl SettingsWindow {
         }
         tab.testing = true;
         tab.testing_target = Some(CloudTestTarget::Form);
-        tab.feedback = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -640,19 +638,17 @@ impl SettingsWindow {
                 .spawn(async move { cloud_storage::verify_cloud_account(&account, &password) })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                let mut feedback = None;
                 if let Some(tab) = this.tabs.cloud_storage.as_mut() {
                     tab.testing = false;
                     tab.testing_target = None;
-                    match result {
-                        Ok(display) => {
-                            tab.feedback =
-                                Some((true, SharedString::from(format!("连接成功：{display}"))));
-                        }
-                        Err(err) => {
-                            tab.feedback =
-                                Some((false, SharedString::from(format!("连接失败：{err}"))));
-                        }
-                    }
+                    feedback = Some(match result {
+                        Ok(display) => (true, format!("连接成功：{display}")),
+                        Err(err) => (false, format!("连接失败：{err}")),
+                    });
+                }
+                if let Some((ok, msg)) = feedback {
+                    this.push_feedback_toast("pref-cloud-storage", ok, msg, cx);
                 }
                 cx.notify();
             });
@@ -683,17 +679,29 @@ impl SettingsWindow {
         let password = tab.edit_password_input.read(cx).value().trim().to_string();
         if is_dbx {
             if username.is_empty() {
-                tab.feedback = Some((false, "请先填写 Dropbox App Key".into()));
-                cx.notify();
+                self.push_feedback_toast(
+                    "pref-cloud-storage",
+                    false,
+                    "请先填写 Dropbox App Key",
+                    cx,
+                );
                 return;
             }
         } else if server_url.is_empty() || username.is_empty() {
-            tab.feedback = Some((false, "请先填写服务器地址与用户名 / Access Key".into()));
-            cx.notify();
+            self.push_feedback_toast(
+                "pref-cloud-storage",
+                false,
+                "请先填写服务器地址与用户名 / Access Key",
+                cx,
+            );
             return;
         } else if kind == Some(CloudProviderKind::S3) && bucket_or_path.is_empty() {
-            tab.feedback = Some((false, "请先填写 S3 Bucket@Region/前缀".into()));
-            cx.notify();
+            self.push_feedback_toast(
+                "pref-cloud-storage",
+                false,
+                "请先填写 S3 Bucket@Region/前缀",
+                cx,
+            );
             return;
         }
 
@@ -715,7 +723,6 @@ impl SettingsWindow {
 
         tab.testing = true;
         tab.testing_target = Some(CloudTestTarget::Edit(account_id));
-        tab.feedback = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -731,19 +738,17 @@ impl SettingsWindow {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                let mut feedback = None;
                 if let Some(tab) = this.tabs.cloud_storage.as_mut() {
                     tab.testing = false;
                     tab.testing_target = None;
-                    match result {
-                        Ok(display) => {
-                            tab.feedback =
-                                Some((true, SharedString::from(format!("连接成功：{display}"))));
-                        }
-                        Err(err) => {
-                            tab.feedback =
-                                Some((false, SharedString::from(format!("连接失败：{err}"))));
-                        }
-                    }
+                    feedback = Some(match result {
+                        Ok(display) => (true, format!("连接成功：{display}")),
+                        Err(err) => (false, format!("连接失败：{err}")),
+                    });
+                }
+                if let Some((ok, msg)) = feedback {
+                    this.push_feedback_toast("pref-cloud-storage", ok, msg, cx);
                 }
                 cx.notify();
             });
@@ -794,13 +799,13 @@ impl SettingsWindow {
                         tab.testing_target = None;
                         tab.status
                             .insert(account_id, (false, SharedString::from(err.clone())));
-                        tab.feedback = Some((
-                            false,
-                            SharedString::from(format!(
-                                "云盘「{account_name}」保存凭据失败：{err}"
-                            )),
-                        ));
                     }
+                    this.push_feedback_toast(
+                        "pref-cloud-storage",
+                        false,
+                        format!("云盘「{account_name}」保存凭据失败：{err}"),
+                        cx,
+                    );
                     cx.notify();
                 }
             });
@@ -826,7 +831,6 @@ impl SettingsWindow {
         tab.testing_target = Some(CloudTestTarget::Account(account_id));
         tab.status
             .insert(account_id, (true, SharedString::from("正在测试连接…")));
-        tab.feedback = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -838,6 +842,7 @@ impl SettingsWindow {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                let mut feedback = None;
                 if let Some(tab) = this.tabs.cloud_storage.as_mut() {
                     tab.testing = false;
                     tab.testing_target = None;
@@ -847,24 +852,19 @@ impl SettingsWindow {
                                 account_id,
                                 (true, SharedString::from(format!("已连接 · {display}"))),
                             );
-                            tab.feedback = Some((
-                                true,
-                                SharedString::from(format!(
-                                    "云盘「{account_name}」连接成功：{display}"
-                                )),
-                            ));
+                            feedback =
+                                Some((true, format!("云盘「{account_name}」连接成功：{display}")));
                         }
                         Err(err) => {
                             tab.status
                                 .insert(account_id, (false, SharedString::from(err.clone())));
-                            tab.feedback = Some((
-                                false,
-                                SharedString::from(format!(
-                                    "云盘「{account_name}」连接失败：{err}"
-                                )),
-                            ));
+                            feedback =
+                                Some((false, format!("云盘「{account_name}」连接失败：{err}")));
                         }
                     }
+                }
+                if let Some((ok, msg)) = feedback {
+                    this.push_feedback_toast("pref-cloud-storage", ok, msg, cx);
                 }
                 cx.notify();
             });
@@ -958,8 +958,7 @@ impl SettingsWindow {
             ) {
                 Ok(v) => v,
                 Err(msg) => {
-                    tab.feedback = Some((false, SharedString::from(msg)));
-                    cx.notify();
+                    self.push_feedback_toast("pref-cloud-storage", false, msg, cx);
                     return;
                 }
             };
@@ -971,10 +970,12 @@ impl SettingsWindow {
         let had_new_secret = new_secret.is_some();
 
         tab.testing = true;
-        tab.feedback = Some((
-            true,
-            SharedString::from(format!("正在保存云盘「{new_name}」…")),
-        ));
+        self.push_toast(
+            "pref-cloud-storage",
+            ToastKind::Info,
+            format!("正在保存云盘「{new_name}」…"),
+            cx,
+        );
         cx.notify();
 
         let url_for_bg = new_url.clone();
@@ -1014,11 +1015,13 @@ impl SettingsWindow {
                     if let Err(err) = secret_res {
                         if let Some(tab) = this.tabs.cloud_storage.as_mut() {
                             tab.testing = false;
-                            tab.feedback = Some((
-                                false,
-                                SharedString::from(format!("保存云盘凭据失败：{err}")),
-                            ));
                         }
+                        this.push_feedback_toast(
+                            "pref-cloud-storage",
+                            false,
+                            format!("保存云盘凭据失败：{err}"),
+                            cx,
+                        );
                         cx.notify();
                         return None;
                     }
@@ -1040,35 +1043,33 @@ impl SettingsWindow {
                     });
 
                     let handle = this.window_handle;
+                    let mut feedback = None;
                     let pwd_in = if let Some(tab) = this.tabs.cloud_storage.as_mut() {
                         tab.testing = false;
                         if let Some(err) = save_err {
-                            tab.feedback = Some((
-                                false,
-                                SharedString::from(format!("保存云盘账号失败：{err}")),
-                            ));
-                            cx.notify();
-                            return None;
-                        }
-                        tab.editing_id = None;
-                        tab.edit_dropbox_refresh_token = None;
-                        tab.edit_dropbox_label = None;
-                        if !found {
-                            tab.feedback =
-                                Some((false, "该云存储账号已被删除，无法保存修改".into()));
+                            feedback = Some((false, format!("保存云盘账号失败：{err}")));
+                            None
                         } else {
-                            if endpoint_changed || had_new_secret {
-                                tab.status.remove(&account_id);
+                            tab.editing_id = None;
+                            tab.edit_dropbox_refresh_token = None;
+                            tab.edit_dropbox_label = None;
+                            if !found {
+                                feedback =
+                                    Some((false, "该云存储账号已被删除，无法保存修改".to_string()));
+                            } else {
+                                if endpoint_changed || had_new_secret {
+                                    tab.status.remove(&account_id);
+                                }
+                                feedback = Some((true, format!("已更新云存储账号「{new_name}」")));
                             }
-                            tab.feedback = Some((
-                                true,
-                                SharedString::from(format!("已更新云存储账号「{new_name}」")),
-                            ));
+                            Some(tab.edit_password_input.clone())
                         }
-                        Some(tab.edit_password_input.clone())
                     } else {
                         None
                     };
+                    if let Some((ok, msg)) = feedback {
+                        this.push_feedback_toast("pref-cloud-storage", ok, msg, cx);
+                    }
                     cx.notify();
                     pwd_in.map(|input| (handle, input))
                 })
@@ -1400,6 +1401,7 @@ pub(crate) fn render_cloud_storage(
             let is_testing_account =
                 tab.testing && tab.testing_target == Some(CloudTestTarget::Account(id));
             let is_pending_delete = tab.pending_delete_id == Some(id);
+            let reveal_id = format!("cloud-del-confirm-{id}");
             let acc_for_test = acc.clone();
             let acc_for_edit = acc.clone();
             let acc_name_del = acc.name.clone();
@@ -1603,7 +1605,7 @@ pub(crate) fn render_cloud_storage(
                                                                 .ensure_cloud_storage_state(
                                                                     window, cx,
                                                                 );
-                                                            tab.pending_delete_id = if tab
+                                                            let next = if tab
                                                                 .pending_delete_id
                                                                 == Some(id)
                                                             {
@@ -1611,6 +1613,12 @@ pub(crate) fn render_cloud_storage(
                                                             } else {
                                                                 Some(id)
                                                             };
+                                                            tab.pending_delete_id = next;
+                                                            if next.is_some() {
+                                                                request_reveal_scroll(format!(
+                                                                    "cloud-del-confirm-{id}"
+                                                                ));
+                                                            }
                                                             cx.notify();
                                                         },
                                                     )),
@@ -1621,7 +1629,12 @@ pub(crate) fn render_cloud_storage(
                     .when(is_pending_delete, |el| {
                         let acc_name_for_msg = acc_name_del.clone();
                         let acc_name_for_fb = acc_name_del.clone();
-                        el.child(inline_confirm_bar(
+                        el.child(
+                            div()
+                                .id(("cloud-del-confirm-anchor", id))
+                                .w_full()
+                                .anchor_scroll(take_reveal_scroll_anchor(&reveal_id))
+                                .child(inline_confirm_bar(
                             "cloud-del-confirm",
                             format!(
                                 "确定删除云盘「{}」？将同时清除已保存的系统凭据。",
@@ -1644,45 +1657,44 @@ pub(crate) fn render_cloud_storage(
                                     .err()
                                 });
                                 win_del_confirm.update(cx, |w, cx| {
+                                    let mut feedback = None;
                                     if let Some(tab) = w.tabs.cloud_storage.as_mut() {
                                         tab.pending_delete_id = None;
                                         if let Some(err) = save_err {
-                                            tab.feedback = Some((
+                                            feedback = Some((
                                                 false,
-                                                SharedString::from(format!(
-                                                    "删除云盘账号失败：{err}"
-                                                )),
+                                                format!("删除云盘账号失败：{err}"),
                                             ));
-                                            cx.notify();
-                                            return;
+                                        } else {
+                                            if tab.editing_id == Some(id) {
+                                                tab.editing_id = None;
+                                                tab.edit_dropbox_refresh_token = None;
+                                                tab.edit_dropbox_label = None;
+                                            }
+                                            tab.status.remove(&id);
+                                            let secret_res = secrets::delete_cloud_secret(id);
+                                            feedback = Some(match secret_res {
+                                                Ok(()) => (
+                                                    true,
+                                                    format!(
+                                                        "已删除云盘「{acc_name_for_fb}」并清除系统凭据"
+                                                    ),
+                                                ),
+                                                Err(err) => (
+                                                    false,
+                                                    format!("已移除配置，但清理凭据失败：{err}"),
+                                                ),
+                                            });
                                         }
-                                        if tab.editing_id == Some(id) {
-                                            tab.editing_id = None;
-                                            tab.edit_dropbox_refresh_token = None;
-                                            tab.edit_dropbox_label = None;
-                                        }
-                                        tab.status.remove(&id);
-                                        let secret_res = secrets::delete_cloud_secret(id);
-                                        tab.feedback = Some(match secret_res {
-                                            Ok(()) => (
-                                                true,
-                                                SharedString::from(format!(
-                                                    "已删除云盘「{acc_name_for_fb}」并清除系统凭据"
-                                                )),
-                                            ),
-                                            Err(err) => (
-                                                false,
-                                                SharedString::from(format!(
-                                                    "已移除配置，但清理凭据失败：{err}"
-                                                )),
-                                            ),
-                                        });
+                                    }
+                                    if let Some((ok, msg)) = feedback {
+                                        w.push_feedback_toast("pref-cloud-storage", ok, msg, cx);
                                     }
                                     cx.notify();
                                 });
                             },
                             p,
-                        ))
+                        )))
                     })
                     .into_any_element(),
             );
@@ -1920,35 +1932,50 @@ pub(crate) fn render_cloud_storage(
                             };
                             if is_dbx {
                                 if username.is_empty() {
-                                    tab.feedback = Some((false, "请先填写 Dropbox App Key".into()));
-                                    cx.notify();
+                                    this.push_feedback_toast(
+                                        "pref-cloud-storage",
+                                        false,
+                                        "请先填写 Dropbox App Key",
+                                        cx,
+                                    );
                                     return;
                                 }
                                 if password.is_empty() {
-                                    tab.feedback =
-                                        Some((false, "请先点击通过浏览器授权 Dropbox".into()));
-                                    cx.notify();
+                                    this.push_feedback_toast(
+                                        "pref-cloud-storage",
+                                        false,
+                                        "请先点击通过浏览器授权 Dropbox",
+                                        cx,
+                                    );
                                     return;
                                 }
                             } else {
                                 if server_url.is_empty() || username.is_empty() {
-                                    tab.feedback = Some((
+                                    this.push_feedback_toast(
+                                        "pref-cloud-storage",
                                         false,
-                                        "请先填写服务器地址与用户名 / Access Key".into(),
-                                    ));
-                                    cx.notify();
+                                        "请先填写服务器地址与用户名 / Access Key",
+                                        cx,
+                                    );
                                     return;
                                 }
                                 if kind == Some(CloudProviderKind::S3) && bucket_or_path.is_empty()
                                 {
-                                    tab.feedback =
-                                        Some((false, "请先填写 S3 Bucket@Region/前缀".into()));
-                                    cx.notify();
+                                    this.push_feedback_toast(
+                                        "pref-cloud-storage",
+                                        false,
+                                        "请先填写 S3 Bucket@Region/前缀",
+                                        cx,
+                                    );
                                     return;
                                 }
                                 if password.is_empty() {
-                                    tab.feedback = Some((false, "请先填写密码 / 密钥".into()));
-                                    cx.notify();
+                                    this.push_feedback_toast(
+                                        "pref-cloud-storage",
+                                        false,
+                                        "请先填写密码 / 密钥",
+                                        cx,
+                                    );
                                     return;
                                 }
                             }
@@ -2006,8 +2033,12 @@ pub(crate) fn render_cloud_storage(
                                 ) {
                                     Ok(v) => v,
                                     Err(msg) => {
-                                        tab.feedback = Some((false, SharedString::from(msg)));
-                                        cx.notify();
+                                        this.push_feedback_toast(
+                                            "pref-cloud-storage",
+                                            false,
+                                            msg,
+                                            cx,
+                                        );
                                         return;
                                     }
                                 };
@@ -2037,16 +2068,22 @@ pub(crate) fn render_cloud_storage(
                                 .err()
                             });
                             if let Some(err) = save_err {
-                                this.ensure_cloud_storage_state(window, cx).feedback = Some((
+                                this.push_feedback_toast(
+                                    "pref-cloud-storage",
                                     false,
-                                    SharedString::from(format!("添加云存储账号失败：{err}")),
-                                ));
+                                    format!("添加云存储账号失败：{err}"),
+                                    cx,
+                                );
                                 cx.notify();
                                 return;
                             }
                             this.clear_cloud_form(window, cx);
-                            this.ensure_cloud_storage_state(window, cx).feedback =
-                                Some((true, "已添加云存储账号配置".into()));
+                            this.push_feedback_toast(
+                                "pref-cloud-storage",
+                                true,
+                                "已添加云存储账号配置",
+                                cx,
+                            );
                             if let Some(account) = new_account {
                                 this.save_cloud_account_secret_and_test(account, password, cx);
                             }
@@ -2056,26 +2093,9 @@ pub(crate) fn render_cloud_storage(
         )
         .into_any_element();
 
-    let win_dismiss = cx.entity();
     v_flex()
         .w_full()
         .gap_5()
-        .when_some(
-            feedback_banner_dismissible(
-                "cloud-feedback-dismiss",
-                tab.feedback.as_ref(),
-                p,
-                move |_, cx| {
-                    win_dismiss.update(cx, |w, cx| {
-                        if let Some(tab) = w.tabs.cloud_storage.as_mut() {
-                            tab.feedback = None;
-                        }
-                        cx.notify();
-                    });
-                },
-            ),
-            |el, b| el.child(b),
-        )
         .child(policy_group)
         .child(setting_group("云存储账号", None, CARD_MAX_WIDTH, rows, p))
         .child(setting_group(

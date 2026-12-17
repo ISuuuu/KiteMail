@@ -16,8 +16,9 @@ use kitemail_mail_core::search_query::SearchQuery;
 use crate::app::{smart_folder_icon, HylkiApp};
 use crate::theme::HylkiPalette;
 use crate::ui::preferences::widgets::{
-    arm_search_scroll_anchor, combo_button, combo_button_dynamic, empty_row, feedback_banner,
-    is_hit, search_scroll_anchor_consumed, setting_group, CARD_MAX_WIDTH,
+    arm_search_scroll_anchor, combo_button, combo_button_dynamic, empty_row, is_hit,
+    request_reveal_scroll, search_scroll_anchor_consumed, setting_group, take_reveal_scroll_anchor,
+    CARD_MAX_WIDTH,
 };
 use crate::ui::preferences::SettingsWindow;
 
@@ -262,7 +263,6 @@ pub(crate) struct SmartFoldersTabState {
     pub(crate) advanced_mode: bool,
     pub(crate) editing_id: Option<u32>,
     pub(crate) confirm_delete_id: Option<u32>,
-    pub(crate) feedback: Option<(bool, SharedString)>,
 }
 
 impl SmartFoldersTabState {
@@ -290,7 +290,6 @@ impl SmartFoldersTabState {
             advanced_mode: false,
             editing_id: None,
             confirm_delete_id: None,
-            feedback: None,
         }
     }
 
@@ -555,9 +554,9 @@ pub(crate) fn render_smart_folders(
                                         let tab = this.ensure_smart_folders_state(window, cx);
                                         tab.editing_id = Some(sf_clone.id);
                                         tab.confirm_delete_id = None;
+                                        request_reveal_scroll("pref-smart-folders-editor");
                                         tab.icon = sf_clone.icon.clone();
                                         tab.account_email = sf_clone.account_email.clone();
-                                        tab.feedback = None;
                                         let (builder, advanced_only) =
                                             decompose_smart_query(&sf_clone.query);
                                         tab.advanced_mode = advanced_only;
@@ -660,7 +659,6 @@ pub(crate) fn render_smart_folders(
                     let tab = this.ensure_smart_folders_state(window, cx);
                     tab.advanced_mode = false;
                     tab.icon = p_icon.to_string();
-                    tab.feedback = None;
                     let builder = SmartQueryBuilder {
                         read_filter: p_read,
                         starred: p_starred,
@@ -807,14 +805,14 @@ pub(crate) fn render_smart_folders(
                 let raw = tab.query_input.read(cx).value().trim().to_string();
                 let (builder, advanced_only) = decompose_smart_query(&raw);
                 if advanced_only {
-                    tab.feedback = Some((
+                    this.push_feedback_toast(
+                        "pref-smart-folders",
                         false,
-                        "当前表达式包含高级语法（如 to:/in: 或多条件），已保留高级模式以免丢失条件"
-                            .into(),
-                    ));
+                        "当前表达式包含高级语法（如 to:/in: 或多条件），已保留高级模式以免丢失条件",
+                        cx,
+                    );
                 } else {
                     tab.advanced_mode = false;
-                    tab.feedback = None;
                     tab.apply_builder(builder, window, cx);
                 }
                 cx.notify();
@@ -829,7 +827,6 @@ pub(crate) fn render_smart_folders(
                 let tab = this.ensure_smart_folders_state(window, cx);
                 let generated = build_smart_query(&tab.current_builder(cx));
                 tab.advanced_mode = true;
-                tab.feedback = None;
                 let query_in = tab.query_input.clone();
                 query_in.update(cx, |s, cx| s.set_value(generated, window, cx));
                 cx.notify();
@@ -1008,7 +1005,6 @@ pub(crate) fn render_smart_folders(
                     .label("清空表单")
                     .on_click(cx.listener(|this, _, window, cx| {
                         let tab = this.ensure_smart_folders_state(window, cx);
-                        tab.feedback = None;
                         tab.reset_editor(window, cx);
                         cx.notify();
                     })),
@@ -1027,7 +1023,6 @@ pub(crate) fn render_smart_folders(
                             .label("取消编辑")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 let tab = this.ensure_smart_folders_state(window, cx);
-                                tab.feedback = None;
                                 tab.reset_editor(window, cx);
                                 cx.notify();
                             })),
@@ -1057,13 +1052,21 @@ pub(crate) fn render_smart_folders(
                                 build_smart_query(&tab.current_builder(cx))
                             };
                             if name.is_empty() {
-                                tab.feedback = Some((false, "请填写智能文件夹名称".into()));
-                                cx.notify();
+                                this.push_feedback_toast(
+                                    "pref-smart-folders",
+                                    false,
+                                    "请填写智能文件夹名称",
+                                    cx,
+                                );
                                 return;
                             }
                             if query.is_empty() {
-                                tab.feedback = Some((false, "请至少设置一项筛选条件".into()));
-                                cx.notify();
+                                this.push_feedback_toast(
+                                    "pref-smart-folders",
+                                    false,
+                                    "请至少设置一项筛选条件",
+                                    cx,
+                                );
                                 return;
                             }
                             let icon = tab.icon.clone();
@@ -1106,27 +1109,27 @@ pub(crate) fn render_smart_folders(
                                 } else {
                                     "创建智能文件夹失败"
                                 };
-                                tab.feedback =
-                                    Some((false, SharedString::from(format!("{prefix}：{err}"))));
-                                cx.notify();
+                                this.push_feedback_toast(
+                                    "pref-smart-folders",
+                                    false,
+                                    format!("{prefix}：{err}"),
+                                    cx,
+                                );
                                 return;
                             }
-                            tab.feedback = Some((
-                                true,
-                                if editing_id.is_some() {
-                                    "已更新智能文件夹".into()
-                                } else {
-                                    "已创建智能文件夹".into()
-                                },
-                            ));
+                            let feedback = if editing_id.is_some() {
+                                "已更新智能文件夹"
+                            } else {
+                                "已创建智能文件夹"
+                            };
                             tab.reset_editor(window, cx);
+                            this.push_feedback_toast("pref-smart-folders", true, feedback, cx);
                             cx.notify();
                         })),
                 ),
         )
         .into_any_element();
 
-    let feedback_el = feedback_banner(tab.feedback.as_ref(), p);
     let highlighted = is_hit(win, "pref-smart-folders");
     let scroll_anchor = if highlighted && !search_scroll_anchor_consumed() {
         let anchor = ScrollAnchor::for_handle(win.content_scroll.clone());
@@ -1146,7 +1149,6 @@ pub(crate) fn render_smart_folders(
     v_flex()
         .w_full()
         .gap_5()
-        .when_some(feedback_el, |el, b| el.child(b))
         .child(
             v_flex()
                 .id("pref-smart-folders")
@@ -1165,18 +1167,24 @@ pub(crate) fn render_smart_folders(
                     list_rows,
                     p,
                 ))
-                .child(setting_group(
-                    editor_title,
-                    Some("点选常用模板或填写任意组合条件，也支持切换高级表达式"),
-                    CARD_MAX_WIDTH,
-                    vec![
-                        preset_section,
-                        basic_section,
-                        condition_section,
-                        action_section,
-                    ],
-                    p,
-                )),
+                .child(
+                    div()
+                        .id("pref-smart-folders-editor-anchor")
+                        .w_full()
+                        .anchor_scroll(take_reveal_scroll_anchor("pref-smart-folders-editor"))
+                        .child(setting_group(
+                            editor_title,
+                            Some("点选常用模板或填写任意组合条件，也支持切换高级表达式"),
+                            CARD_MAX_WIDTH,
+                            vec![
+                                preset_section,
+                                basic_section,
+                                condition_section,
+                                action_section,
+                            ],
+                            p,
+                        )),
+                ),
         )
         .into_any_element()
 }

@@ -19,8 +19,8 @@ use kitemail_mail_core::translate::{
 use crate::app::HylkiApp;
 use crate::theme::HylkiPalette;
 use crate::ui::preferences::widgets::{
-    combo_button, combo_button_dynamic, feedback_banner, is_hit, pref_switch, setting_group,
-    setting_row, CARDS_WIDE_MAX_WIDTH,
+    combo_button, combo_button_dynamic, is_hit, pref_switch, setting_group, setting_row,
+    CARDS_WIDE_MAX_WIDTH,
 };
 use crate::ui::preferences::SettingsWindow;
 
@@ -55,7 +55,6 @@ pub(crate) struct TranslationTabState {
     pub(crate) fetching_models: bool,
     pub(crate) saved_key_status: Option<bool>,
     pub(crate) saved_key_lookup_tag: Option<(String, String)>,
-    pub(crate) feedback: Option<(bool, SharedString)>,
     pub(crate) testing: bool,
     pub(crate) confirm_delete_custom_id: Option<u32>,
     pub(crate) confirm_clear_key: bool,
@@ -110,7 +109,6 @@ impl TranslationTabState {
             fetching_models: false,
             saved_key_status: None,
             saved_key_lookup_tag: None,
-            feedback: None,
             testing: false,
             confirm_delete_custom_id: None,
             confirm_clear_key: false,
@@ -275,7 +273,6 @@ impl SettingsWindow {
     ) {
         if let Some(tab) = self.tabs.translation.as_mut() {
             tab.editor_mode = OpenAiEditorMode::Active;
-            tab.feedback = None;
             tab.confirm_delete_custom_id = None;
             tab.confirm_clear_key = false;
         }
@@ -475,7 +472,6 @@ impl SettingsWindow {
                 return;
             }
             tab.editor_mode = OpenAiEditorMode::CreatingCustom;
-            tab.feedback = None;
             tab.confirm_delete_custom_id = None;
             tab.confirm_clear_key = false;
         }
@@ -494,7 +490,6 @@ impl SettingsWindow {
                 return;
             }
             tab.editor_mode = OpenAiEditorMode::EditingCustom(id);
-            tab.feedback = None;
             tab.confirm_delete_custom_id = None;
             tab.confirm_clear_key = false;
         }
@@ -512,7 +507,6 @@ impl SettingsWindow {
                 return;
             }
             tab.editor_mode = OpenAiEditorMode::Active;
-            tab.feedback = None;
             tab.confirm_delete_custom_id = None;
             tab.confirm_clear_key = false;
         }
@@ -542,7 +536,6 @@ impl SettingsWindow {
             });
             if let Some(tab) = self.tabs.translation.as_mut() {
                 tab.editor_mode = OpenAiEditorMode::Active;
-                tab.feedback = None;
                 tab.confirm_delete_custom_id = None;
                 tab.confirm_clear_key = false;
             }
@@ -575,7 +568,6 @@ impl SettingsWindow {
 
         if let Some(tab) = self.tabs.translation.as_mut() {
             tab.editor_mode = OpenAiEditorMode::Active;
-            tab.feedback = None;
             tab.confirm_delete_custom_id = None;
             tab.confirm_clear_key = false;
         }
@@ -643,11 +635,13 @@ impl SettingsWindow {
         if let Some(tab) = self.tabs.translation.as_mut() {
             tab.confirm_delete_custom_id = None;
             tab.confirm_clear_key = false;
-            tab.feedback = Some((
-                true,
-                SharedString::from(format!("已删除自定义接口「{deleted_name}」")),
-            ));
         }
+        self.push_feedback_toast(
+            "pref-translation",
+            true,
+            format!("已删除自定义接口「{deleted_name}」"),
+            cx,
+        );
         cx.notify();
 
         let cred_endpoint = custom_credential_endpoint(id);
@@ -688,17 +682,13 @@ impl SettingsWindow {
         let endpoint = match validate_openai_endpoint_url(&raw_url) {
             Ok(u) => u,
             Err(err) => {
-                if let Some(tab) = self.tabs.translation.as_mut() {
-                    tab.feedback = Some((false, SharedString::from(err)));
-                }
-                cx.notify();
+                self.push_feedback_toast("pref-translation", false, err, cx);
                 return;
             }
         };
 
         if let Some(tab) = self.tabs.translation.as_mut() {
             tab.fetching_models = true;
-            tab.feedback = None;
         }
         cx.notify();
 
@@ -728,6 +718,7 @@ impl SettingsWindow {
             let _ = this.update(cx, |this, cx| {
                 let mut auto_fill_model: Option<String> = None;
                 let mut persist_model_for_active = false;
+                let mut feedback: Option<(bool, String)> = None;
                 if let Some(tab) = this.tabs.translation.as_mut() {
                     tab.fetching_models = false;
                     match result {
@@ -739,25 +730,19 @@ impl SettingsWindow {
                                     tab.editor_mode == OpenAiEditorMode::Active;
                             }
                             tab.fetched_models = models;
-                            tab.feedback = Some(if count == 0 {
-                                (
-                                    false,
-                                    SharedString::from("接口连接正常，但未返回任何可用模型"),
-                                )
+                            feedback = Some(if count == 0 {
+                                (false, "接口连接正常，但未返回任何可用模型".to_string())
                             } else {
-                                (
-                                    true,
-                                    SharedString::from(format!(
-                                        "已获取 {count} 个可用模型，可在下拉列表选择"
-                                    )),
-                                )
+                                (true, format!("已获取 {count} 个可用模型，可在下拉列表选择"))
                             });
                         }
                         Err(err) => {
-                            tab.feedback =
-                                Some((false, SharedString::from(format!("获取模型失败：{err}"))));
+                            feedback = Some((false, format!("获取模型失败：{err}")));
                         }
                     }
+                }
+                if let Some((ok, msg)) = feedback {
+                    this.push_feedback_toast("pref-translation", ok, msg, cx);
                 }
                 if let Some(model) = auto_fill_model {
                     if persist_model_for_active {
@@ -802,10 +787,7 @@ impl SettingsWindow {
         let prefs = self.app.read(cx).prefs.clone();
         let cfg = self.current_translate_config(cx);
         let Some(engine) = EngineKind::from_config(&cfg.engine) else {
-            if let Some(tab) = self.tabs.translation.as_mut() {
-                tab.feedback = Some((false, SharedString::from("请先选择翻译服务")));
-            }
-            cx.notify();
+            self.push_feedback_toast("pref-translation", false, "请先选择翻译服务", cx);
             return;
         };
 
@@ -813,20 +795,14 @@ impl SettingsWindow {
             EngineKind::OpenAiCompat => match validate_openai_endpoint_url(&cfg.api_url) {
                 Ok(u) => u,
                 Err(err) => {
-                    if let Some(tab) = self.tabs.translation.as_mut() {
-                        tab.feedback = Some((false, SharedString::from(err)));
-                    }
-                    cx.notify();
+                    self.push_feedback_toast("pref-translation", false, err, cx);
                     return;
                 }
             },
             EngineKind::LibreTranslate => match validate_translation_endpoint_url(&cfg.api_url) {
                 Ok(u) => u,
                 Err(err) => {
-                    if let Some(tab) = self.tabs.translation.as_mut() {
-                        tab.feedback = Some((false, SharedString::from(err)));
-                    }
-                    cx.notify();
+                    self.push_feedback_toast("pref-translation", false, err, cx);
                     return;
                 }
             },
@@ -835,10 +811,7 @@ impl SettingsWindow {
 
         let model_trimmed = cfg.model.trim().to_string();
         if engine == EngineKind::OpenAiCompat && model_trimmed.is_empty() {
-            if let Some(tab) = self.tabs.translation.as_mut() {
-                tab.feedback = Some((false, SharedString::from("请填写或获取模型名称")));
-            }
-            cx.notify();
+            self.push_feedback_toast("pref-translation", false, "请填写或获取模型名称", cx);
             return;
         }
 
@@ -847,23 +820,19 @@ impl SettingsWindow {
         let existing_custom_id = tab.active_editing_custom_id(&prefs);
         if is_custom_mode {
             if custom_name.is_empty() {
-                if let Some(tab) = self.tabs.translation.as_mut() {
-                    tab.feedback = Some((false, SharedString::from("请填写自定义接口名称")));
-                }
-                cx.notify();
+                self.push_feedback_toast("pref-translation", false, "请填写自定义接口名称", cx);
                 return;
             }
             let duplicate = prefs.translation_custom_endpoints.iter().any(|ep| {
                 Some(ep.id) != existing_custom_id && ep.name.eq_ignore_ascii_case(&custom_name)
             });
             if duplicate {
-                if let Some(tab) = self.tabs.translation.as_mut() {
-                    tab.feedback = Some((
-                        false,
-                        SharedString::from("已存在同名自定义接口，请使用其他名称"),
-                    ));
-                }
-                cx.notify();
+                self.push_feedback_toast(
+                    "pref-translation",
+                    false,
+                    "已存在同名自定义接口，请使用其他名称",
+                    cx,
+                );
                 return;
             }
         }
@@ -881,10 +850,7 @@ impl SettingsWindow {
             &security_url,
             (!key.is_empty()).then_some(key.as_str()),
         ) {
-            if let Some(tab) = self.tabs.translation.as_mut() {
-                tab.feedback = Some((false, SharedString::from(err)));
-            }
-            cx.notify();
+            self.push_feedback_toast("pref-translation", false, err, cx);
             return;
         }
 
@@ -991,8 +957,8 @@ impl SettingsWindow {
             };
             if let Some(tab) = self.tabs.translation.as_mut() {
                 tab.saved_key_lookup_tag = None;
-                tab.feedback = Some((true, SharedString::from(msg)));
             }
+            self.push_feedback_toast("pref-translation", true, msg, cx);
             self.refresh_translation_key_status(cx);
             cx.notify();
             return;
@@ -1000,7 +966,6 @@ impl SettingsWindow {
 
         if let Some(tab) = self.tabs.translation.as_mut() {
             tab.testing = true;
-            tab.feedback = None;
         }
         cx.notify();
 
@@ -1041,6 +1006,7 @@ impl SettingsWindow {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 let handle = this.window_handle;
+                let mut feedback: Option<(bool, String)> = None;
                 if let Some(tab) = this.tabs.translation.as_mut() {
                     tab.testing = false;
                     tab.saved_key_lookup_tag = None;
@@ -1061,13 +1027,15 @@ impl SettingsWindow {
                             } else {
                                 "已保存翻译配置与 API Key".to_string()
                             };
-                            tab.feedback = Some((true, SharedString::from(msg)));
+                            feedback = Some((true, msg));
                         }
                         Err(err) => {
-                            tab.feedback =
-                                Some((false, SharedString::from(format!("保存失败：{err}"))));
+                            feedback = Some((false, format!("保存失败：{err}")));
                         }
                     }
+                }
+                if let Some((ok, msg)) = feedback {
+                    this.push_feedback_toast("pref-translation", ok, msg, cx);
                 }
                 this.refresh_translation_key_status(cx);
                 cx.notify();
@@ -1089,9 +1057,7 @@ impl SettingsWindow {
             let _ = handle.update(cx, |_, window, cx| {
                 key_input.update(cx, |s, cx| s.set_value("", window, cx));
             });
-            if let Some(tab) = self.tabs.translation.as_mut() {
-                tab.feedback = Some((true, SharedString::from("已清空输入框中的密钥")));
-            }
+            self.push_feedback_toast("pref-translation", true, "已清空输入框中的密钥", cx);
             cx.notify();
             return;
         }
@@ -1099,10 +1065,7 @@ impl SettingsWindow {
         let prefs = self.app.read(cx).prefs.clone();
         let cfg = self.current_translate_config(cx);
         let Some(engine) = EngineKind::from_config(&cfg.engine) else {
-            if let Some(tab) = self.tabs.translation.as_mut() {
-                tab.feedback = Some((false, SharedString::from("请先选择翻译服务")));
-            }
-            cx.notify();
+            self.push_feedback_toast("pref-translation", false, "请先选择翻译服务", cx);
             return;
         };
 
@@ -1124,10 +1087,7 @@ impl SettingsWindow {
                 EngineKind::OpenAiCompat => match validate_openai_endpoint_url(&candidate_url) {
                     Ok(u) => engine.credential_endpoint(&u),
                     Err(err) => {
-                        if let Some(tab) = self.tabs.translation.as_mut() {
-                            tab.feedback = Some((false, SharedString::from(err)));
-                        }
-                        cx.notify();
+                        self.push_feedback_toast("pref-translation", false, err, cx);
                         return;
                     }
                 },
@@ -1135,10 +1095,7 @@ impl SettingsWindow {
                     match validate_translation_endpoint_url(&candidate_url) {
                         Ok(u) => engine.credential_endpoint(&u),
                         Err(err) => {
-                            if let Some(tab) = self.tabs.translation.as_mut() {
-                                tab.feedback = Some((false, SharedString::from(err)));
-                            }
-                            cx.notify();
+                            self.push_feedback_toast("pref-translation", false, err, cx);
                             return;
                         }
                     }
@@ -1151,7 +1108,6 @@ impl SettingsWindow {
 
         if let Some(tab) = self.tabs.translation.as_mut() {
             tab.testing = true;
-            tab.feedback = None;
         }
         cx.notify();
 
@@ -1176,11 +1132,12 @@ impl SettingsWindow {
                     let _ = handle.update(cx, |_, window, cx| {
                         key_input.update(cx, |s, cx| s.set_value("", window, cx));
                     });
-                    tab.feedback = Some(match res {
-                        Ok(()) => (true, SharedString::from("已清除当前服务对应的 API Key")),
-                        Err(err) => (false, SharedString::from(format!("清除失败：{err}"))),
-                    });
                 }
+                let feedback = match res {
+                    Ok(()) => (true, "已清除当前服务对应的 API Key".to_string()),
+                    Err(err) => (false, format!("清除失败：{err}")),
+                };
+                this.push_feedback_toast("pref-translation", feedback.0, feedback.1, cx);
                 this.refresh_translation_key_status(cx);
                 cx.notify();
             });
@@ -1215,14 +1172,12 @@ impl SettingsWindow {
             translate::Decision::Blocked(reason) => {
                 if let Some(tab) = self.tabs.translation.as_mut() {
                     tab.testing = false;
-                    tab.feedback = Some((false, SharedString::from(reason.message())));
                 }
-                cx.notify();
+                self.push_feedback_toast("pref-translation", false, reason.message(), cx);
             }
             translate::Decision::Plan(plan) => {
                 if let Some(tab) = self.tabs.translation.as_mut() {
                     tab.testing = true;
-                    tab.feedback = None;
                 }
                 cx.notify();
                 cx.spawn(async move |this, cx| {
@@ -1236,14 +1191,12 @@ impl SettingsWindow {
                     let _ = this.update(cx, |this, cx| {
                         if let Some(tab) = this.tabs.translation.as_mut() {
                             tab.testing = false;
-                            tab.feedback = Some(match result {
-                                Ok((src, dst)) => (
-                                    true,
-                                    SharedString::from(format!("测试成功：「{src}」→「{dst}」")),
-                                ),
-                                Err(err) => (false, SharedString::from(format!("测试失败：{err}"))),
-                            });
                         }
+                        let (ok, msg) = match result {
+                            Ok((src, dst)) => (true, format!("测试成功：「{src}」→「{dst}」")),
+                            Err(err) => (false, format!("测试失败：{err}")),
+                        };
+                        this.push_feedback_toast("pref-translation", ok, msg, cx);
                         cx.notify();
                     });
                 })
@@ -2077,9 +2030,6 @@ pub(crate) fn render_translation(
     v_flex()
         .w_full()
         .gap_5()
-        .when_some(feedback_banner(tab.feedback.as_ref(), p), |el, b| {
-            el.child(b)
-        })
         .child(service_group)
         .when_some(custom_group, |el, g| el.child(g))
         .when_some(config_group, |el, g| el.child(g))

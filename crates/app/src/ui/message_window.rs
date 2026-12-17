@@ -1462,6 +1462,7 @@ impl Render for MessageWindow {
                         let cards = toast::render_toast_stack(
                             &visible,
                             false,
+                            false,
                             &p,
                             move |kind, key, window, cx| {
                                 entity_act.update(cx, |win, cx| {

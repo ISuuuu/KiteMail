@@ -15,8 +15,8 @@ use kitemail_mail_core::MailRequest;
 use crate::app::HylkiApp;
 use crate::theme::HylkiPalette;
 use crate::ui::preferences::widgets::{
-    empty_state_row, feedback_banner_dismissible, is_hit, setting_group, status_badge,
-    take_search_scroll_anchor, BadgeTone, CARD_MAX_WIDTH,
+    empty_state_row, is_hit, setting_group, status_badge, take_search_scroll_anchor, BadgeTone,
+    CARD_MAX_WIDTH,
 };
 use crate::ui::preferences::SettingsWindow;
 
@@ -24,7 +24,6 @@ pub(crate) struct SendersTabState {
     pub(crate) filter: String,
     pub(crate) search_input: Entity<InputState>,
     pub(crate) blocked_input: Entity<InputState>,
-    pub(crate) feedback: Option<(bool, SharedString)>,
 }
 
 impl SendersTabState {
@@ -53,7 +52,6 @@ impl SendersTabState {
             filter: String::new(),
             search_input,
             blocked_input,
-            feedback: None,
         }
     }
 }
@@ -93,13 +91,12 @@ impl SettingsWindow {
         };
         let raw = tab.blocked_input.read(cx).value().trim().to_string();
         if raw.is_empty() {
-            if let Some(tab) = self.tabs.senders.as_mut() {
-                tab.feedback = Some((
-                    false,
-                    SharedString::from("请输入邮箱地址或域名（如 example.com）"),
-                ));
-            }
-            cx.notify();
+            self.push_feedback_toast(
+                "pref-senders",
+                false,
+                "请输入邮箱地址或域名（如 example.com）",
+                cx,
+            );
             return;
         }
 
@@ -108,15 +105,12 @@ impl SettingsWindow {
             ..Default::default()
         };
         let Some(normalized) = probe.block_sender(&raw) else {
-            if let Some(tab) = self.tabs.senders.as_mut() {
-                tab.feedback = Some((
-                    false,
-                    SharedString::from(
-                        "格式非法，请输入合法的邮箱地址或域名（如 user@example.com 或 example.com）",
-                    ),
-                ));
-            }
-            cx.notify();
+            self.push_feedback_toast(
+                "pref-senders",
+                false,
+                "格式非法，请输入合法的邮箱地址或域名（如 user@example.com 或 example.com）",
+                cx,
+            );
             return;
         };
 
@@ -127,13 +121,12 @@ impl SettingsWindow {
             .iter()
             .any(|existing| existing.eq_ignore_ascii_case(&normalized));
         if already_blocked {
-            if let Some(tab) = self.tabs.senders.as_mut() {
-                tab.feedback = Some((
-                    false,
-                    SharedString::from(format!("该地址/域名已在黑名单中：{normalized}")),
-                ));
-            }
-            cx.notify();
+            self.push_feedback_toast(
+                "pref-senders",
+                false,
+                format!("该地址/域名已在黑名单中：{normalized}"),
+                cx,
+            );
             return;
         }
 
@@ -163,12 +156,12 @@ impl SettingsWindow {
                     w.send(MailRequest::SweepBlockedSenders);
                 }
             });
-            if let Some(tab) = self.tabs.senders.as_mut() {
-                tab.feedback = Some((
-                    true,
-                    SharedString::from(format!("已屏蔽：{entry}，正在清理收件箱中的存量邮件")),
-                ));
-            }
+            self.push_feedback_toast(
+                "pref-senders",
+                true,
+                format!("已屏蔽：{entry}，正在清理收件箱中的存量邮件"),
+                cx,
+            );
         }
         cx.notify();
     }
@@ -305,14 +298,12 @@ pub(crate) fn render_senders(
                                     search_in.update(cx, |s, cx| s.set_value("", window, cx));
                                 }
                                 if removed {
-                                    if let Some(tab) = this.tabs.senders.as_mut() {
-                                        tab.feedback = Some((
-                                            true,
-                                            SharedString::from(format!(
-                                                "已从黑名单移除：{entry_for_remove}"
-                                            )),
-                                        ));
-                                    }
+                                    this.push_feedback_toast(
+                                        "pref-senders",
+                                        true,
+                                        format!("已从黑名单移除：{entry_for_remove}"),
+                                        cx,
+                                    );
                                 }
                                 cx.notify();
                             })),
@@ -321,21 +312,6 @@ pub(crate) fn render_senders(
             );
         }
     }
-
-    let win_fb = cx.entity();
-    let feedback_el = feedback_banner_dismissible(
-        "senders-feedback-dismiss",
-        tab.feedback.as_ref(),
-        p,
-        move |_, cx| {
-            win_fb.update(cx, |this, cx| {
-                if let Some(tab) = this.tabs.senders.as_mut() {
-                    tab.feedback = None;
-                    cx.notify();
-                }
-            });
-        },
-    );
 
     let hit_blocked = is_hit(win, "pref-blocked-senders");
 
@@ -358,7 +334,6 @@ pub(crate) fn render_senders(
                     ),
             )
         })
-        .when_some(feedback_el, |el, b| el.child(b))
         .child(
             v_flex()
                 .id("pref-blocked-senders")

@@ -30,15 +30,23 @@ use crate::ui::preferences::tabs::privacy::AppLockFormMode;
 pub(crate) use crate::ui::preferences::tabs::translation::validate_translation_endpoint_url;
 use crate::ui::preferences::tabs::PreferencesTabStates;
 use crate::ui::preferences::widgets::{CARD_MAX_WIDTH, NARROW_BREAKPOINT, SEARCH_HIGHLIGHT_MS};
-use crate::ui::toast::ToastKind;
+use crate::ui::toast::{ToastAction, ToastKind};
 
 type FolderSummaryRow = (u32, String, String, u32, usize);
+type SettingsToastSnapshot = (
+    String,
+    ToastKind,
+    SharedString,
+    Option<SharedString>,
+    Option<SharedString>,
+);
 
 #[derive(PartialEq)]
 struct SettingsAppSnapshot {
     prefs: AppPreferences,
     accounts: Vec<AccountConfig>,
-    cfg_feedback: Option<(bool, SharedString)>,
+    account_verifying: bool,
+    account_saving: bool,
     folders_summary: Vec<(u32, Vec<FolderSummaryRow>)>,
     demo_mode: bool,
     focus_mode: bool,
@@ -46,7 +54,7 @@ struct SettingsAppSnapshot {
     has_app_lock_passcode: bool,
     mcp_status: Option<(bool, u32, Option<String>)>,
     mcp_last_error: Option<SharedString>,
-    settings_toasts: Vec<(String, ToastKind, SharedString, Option<SharedString>)>,
+    settings_toasts: Vec<SettingsToastSnapshot>,
 }
 
 impl SettingsAppSnapshot {
@@ -60,7 +68,15 @@ impl SettingsAppSnapshot {
             .settings_toasts
             .visible()
             .into_iter()
-            .map(|t| (t.key.clone(), t.kind, t.message.clone(), t.detail.clone()))
+            .map(|t| {
+                (
+                    t.key.clone(),
+                    t.kind,
+                    t.message.clone(),
+                    t.detail.clone(),
+                    t.action.as_ref().map(|a| a.label.clone()),
+                )
+            })
             .collect();
         let folders_summary = app
             .folders_by_account
@@ -85,7 +101,8 @@ impl SettingsAppSnapshot {
         Self {
             prefs: app.prefs.clone(),
             accounts: app.accounts.clone(),
-            cfg_feedback: app.cfg_feedback.clone(),
+            account_verifying: app.account_verifying,
+            account_saving: app.account_saving,
             folders_summary,
             demo_mode: app.demo_mode,
             focus_mode: app.focus_mode,
@@ -503,6 +520,54 @@ impl SettingsWindow {
         panel
     }
 
+    pub(crate) fn push_toast(
+        &mut self,
+        key: &str,
+        kind: ToastKind,
+        message: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        self.push_toast_detailed(key, kind, message, None, None, cx);
+    }
+
+    pub(crate) fn push_feedback_toast(
+        &mut self,
+        key: &str,
+        ok: bool,
+        message: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        let kind = if ok {
+            ToastKind::Success
+        } else {
+            ToastKind::Error
+        };
+        self.push_toast(key, kind, message, cx);
+    }
+
+    pub(crate) fn push_toast_detailed(
+        &mut self,
+        key: &str,
+        kind: ToastKind,
+        message: impl Into<SharedString>,
+        detail: Option<SharedString>,
+        action: Option<ToastAction>,
+        cx: &mut Context<Self>,
+    ) {
+        let message: SharedString = message.into();
+        self.app.update(cx, |app, cx| {
+            app.push_settings_toast_detailed(key, kind, message, detail, action, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn dismiss_toast(&mut self, key: &str, cx: &mut Context<Self>) {
+        self.app.update(cx, |app, cx| {
+            app.dismiss_settings_toast(key, cx);
+        });
+        cx.notify();
+    }
+
     fn is_account_editor_open(&self, cx: &App) -> bool {
         self.accounts_panel
             .as_ref()
@@ -569,9 +634,6 @@ impl SettingsWindow {
             panel.form.load_account(None, window, cx);
             cx.notify();
         });
-        self.app.update(cx, |app, _| {
-            app.cfg_feedback = None;
-        });
         cx.notify();
     }
 
@@ -593,9 +655,6 @@ impl SettingsWindow {
             panel.form.load_account(Some(&cfg), window, cx);
             cx.notify();
         });
-        self.app.update(cx, |app, _| {
-            app.cfg_feedback = None;
-        });
         cx.notify();
     }
 
@@ -615,9 +674,6 @@ impl SettingsWindow {
             panel.confirm_remove_in_editor = false;
             panel.form.apply_provider_for_new(provider_idx, window, cx);
             cx.notify();
-        });
-        self.app.update(cx, |app, _| {
-            app.cfg_feedback = None;
         });
         cx.notify();
     }
@@ -674,52 +730,18 @@ impl SettingsWindow {
     ) {
         if let Some(sys) = self.tabs.system.as_mut() {
             sys.confirm_clear_cache = false;
-            sys.system_feedback = None;
             if !sys.mail_dir_switching {
                 sys.pending_mail_dir_switch = None;
-                sys.mail_dir_feedback = None;
                 sys.current_mail_dir_importable.clear();
             }
         }
         // 系统页存储占用统计在每次进入时重新计算。
         self.invalidate_storage_summary();
         if let Some(backup) = self.tabs.backup.as_mut() {
-            backup.backup_feedback = None;
-            backup.archive_feedback = None;
             if !backup.importing_mbox && !backup.exporting_archive {
                 backup.archive_loaded = false;
                 backup.archive_loading = false;
             }
-        }
-        if let Some(openpgp) = self.tabs.openpgp.as_mut() {
-            openpgp.feedback = None;
-        }
-        if let Some(cloud_storage) = self.tabs.cloud_storage.as_mut() {
-            cloud_storage.feedback = None;
-        }
-        if let Some(contacts_sources) = self.tabs.contacts_sources.as_mut() {
-            contacts_sources.feedback = None;
-        }
-        if let Some(tags) = self.tabs.tags.as_mut() {
-            tags.feedback = None;
-        }
-        if let Some(filters) = self.tabs.filters.as_mut() {
-            filters.feedback = None;
-        }
-        if let Some(smart_folders) = self.tabs.smart_folders.as_mut() {
-            smart_folders.feedback = None;
-        }
-        if let Some(translation) = self.tabs.translation.as_mut() {
-            translation.feedback = None;
-        }
-        if let Some(mcp) = self.tabs.mcp.as_mut() {
-            mcp.feedback = None;
-        }
-        if let Some(senders) = self.tabs.senders.as_mut() {
-            senders.feedback = None;
-        }
-        if let Some(composing) = self.tabs.composing.as_mut() {
-            composing.feedback = None;
         }
         if tab != PrefTab::Privacy {
             let needs_close = self
@@ -727,9 +749,6 @@ impl SettingsWindow {
                 .privacy
                 .as_ref()
                 .is_some_and(|p| p.form_mode != AppLockFormMode::Closed);
-            if let Some(privacy) = self.tabs.privacy.as_mut() {
-                privacy.feedback = None;
-            }
             if needs_close {
                 self.close_app_lock_form(Some(window), cx);
             }
@@ -755,9 +774,6 @@ impl SettingsWindow {
                         cx.notify();
                     });
                 }
-                self.app.update(cx, |app, _| {
-                    app.cfg_feedback = None;
-                });
                 cx.notify();
             }
             EditorLeaveAction::SwitchTab(tab) => {
@@ -833,13 +849,9 @@ impl SettingsWindow {
         };
         let validation = panel.read(cx).form.validate_before_save(cx);
         if let Err(msg) = validation {
-            panel.update(cx, |panel, cx| {
-                panel.form.validation_error = Some(SharedString::from(msg));
-                cx.notify();
-            });
             self.pending_leave_action = None;
             self.after_save_action = None;
-            cx.notify();
+            self.push_feedback_toast("account-form-validation", false, msg, cx);
             return;
         }
         self.pending_leave_action = None;
@@ -847,7 +859,6 @@ impl SettingsWindow {
         let existing = self.app.read(cx).accounts.clone();
         let mut collected = None;
         panel.update(cx, |panel, cx| {
-            panel.form.validation_error = None;
             collected = Some(panel.form.collect(&existing, cx));
             cx.notify();
         });
@@ -960,9 +971,6 @@ impl SettingsWindow {
                 .privacy
                 .as_ref()
                 .is_some_and(|p| p.form_mode != AppLockFormMode::Closed);
-            if let Some(privacy) = self.tabs.privacy.as_mut() {
-                privacy.feedback = None;
-            }
             if needs_close {
                 self.close_app_lock_form(Some(window), cx);
             }
@@ -1351,6 +1359,79 @@ impl SettingsWindow {
             .into_any_element()
     }
 
+    fn render_remove_account_confirm_banner(
+        &self,
+        p: &HylkiPalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(acc_id) = self.editing_account_id(cx) else {
+            return div().into_any_element();
+        };
+        h_flex()
+            .w_full()
+            .px_6()
+            .py_2p5()
+            .gap_3()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .bg(p.danger.opacity(0.10))
+            .border_b_1()
+            .border_color(p.danger.opacity(0.5))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w(px(180.0))
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.danger)
+                            .child("确定移除此邮箱账号？"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .child("将删除本地邮件缓存、配置与凭据管理器中的密钥。"),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .flex_shrink_0()
+                    .child(
+                        Button::new("acct-remove-cancel")
+                            .outline()
+                            .compact()
+                            .flex_shrink_0()
+                            .label("取消")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_confirm_remove_in_editor(false, cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("acct-remove-confirm")
+                            .danger()
+                            .compact()
+                            .flex_shrink_0()
+                            .icon(IconName::Trash)
+                            .label("确认移除")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_confirm_remove_in_editor(false, cx);
+                                this.app.update(cx, |app, cx| {
+                                    app.delete_account(acc_id, cx);
+                                });
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn render_content_header(
         &mut self,
         narrow: bool,
@@ -1505,6 +1586,15 @@ impl Render for SettingsWindow {
         } else {
             None
         };
+        let show_remove_confirm = !show_unsaved_banner
+            && self.active_tab == PrefTab::MailAccounts
+            && self.is_account_editor_open(cx)
+            && self.is_confirm_remove_in_editor(cx);
+        let remove_confirm_banner = if show_remove_confirm {
+            Some(self.render_remove_account_confirm_banner(&p, cx))
+        } else {
+            None
+        };
         let content_area: AnyElement = if self.active_tab == PrefTab::MailAccounts {
             // 账号页不经 `render_tab`（行无统一高亮机制）：丢弃搜索滚动请求，避免悬挂到下次渲染。
             let _ = widgets::take_search_scroll_pending();
@@ -1592,6 +1682,7 @@ impl Render for SettingsWindow {
                         .bg(p.canvas)
                         .child(header)
                         .when_some(unsaved_banner, |el, banner| el.child(banner))
+                        .when_some(remove_confirm_banner, |el, banner| el.child(banner))
                         .when(show_tab_subtitle, |el| {
                             el.child(
                                 v_flex()

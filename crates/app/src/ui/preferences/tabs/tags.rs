@@ -18,8 +18,9 @@ use crate::app::HylkiApp;
 use crate::theme::HylkiPalette;
 use crate::ui::avatar::{self, ACCOUNT_ACCENT_COLORS};
 use crate::ui::preferences::widgets::{
-    empty_state_row, feedback_banner_dismissible, inline_confirm_bar, is_hit, labeled_field,
-    setting_group, status_badge, take_search_scroll_anchor, BadgeTone, CARD_MAX_WIDTH,
+    empty_state_row, inline_confirm_bar, is_hit, labeled_field, request_reveal_scroll,
+    setting_group, status_badge, take_reveal_scroll_anchor, take_search_scroll_anchor, BadgeTone,
+    CARD_MAX_WIDTH,
 };
 use crate::ui::preferences::SettingsWindow;
 
@@ -34,7 +35,6 @@ pub(crate) struct TagsTabState {
     pub(crate) loading: bool,
     pub(crate) saving: bool,
     pub(crate) load_error: Option<String>,
-    pub(crate) feedback: Option<(bool, SharedString)>,
 }
 
 impl TagsTabState {
@@ -59,7 +59,6 @@ impl TagsTabState {
             loading: false,
             saving: false,
             load_error: None,
-            feedback: None,
         }
     }
 }
@@ -125,10 +124,7 @@ impl SettingsWindow {
         let name = match validate_tag_name(&raw_name) {
             Ok(name) => name,
             Err(msg) => {
-                if let Some(tab) = self.tabs.tags.as_mut() {
-                    tab.feedback = Some((false, SharedString::from(msg)));
-                }
-                cx.notify();
+                self.push_feedback_toast("pref-tags", false, msg, cx);
                 return;
             }
         };
@@ -173,13 +169,13 @@ impl SettingsWindow {
                             tab.confirm_delete_id = None;
                             tab.shortcut = None;
                             tab.color = ACCOUNT_ACCENT_COLORS[0].0.to_string();
-                            tab.feedback = Some((true, "标签已保存".into()));
                             let input = tab.name_input.clone();
+                            this.push_feedback_toast("pref-tags", true, "标签已保存", cx);
                             cx.notify();
                             Some((handle, input))
                         }
                         Err(e) => {
-                            tab.feedback = Some((false, SharedString::from(e)));
+                            this.push_feedback_toast("pref-tags", false, e, cx);
                             cx.notify();
                             None
                         }
@@ -244,12 +240,12 @@ impl SettingsWindow {
                                 tab.color = ACCOUNT_ACCENT_COLORS[0].0.to_string();
                                 clear_input = Some((handle, tab.name_input.clone()));
                             }
-                            tab.feedback = Some((true, "已删除标签".into()));
+                            this.push_feedback_toast("pref-tags", true, "已删除标签", cx);
                             cx.notify();
                             clear_input
                         }
                         Err(e) => {
-                            tab.feedback = Some((false, SharedString::from(e)));
+                            this.push_feedback_toast("pref-tags", false, e, cx);
                             cx.notify();
                             None
                         }
@@ -390,6 +386,7 @@ pub(crate) fn render_tags(
             let tag_clone = tag.clone();
             let is_row_editing = tab.editing_tag_id == Some(tag_id);
             let confirming_delete = tab.confirm_delete_id == Some(tag_id);
+            let reveal_id = format!("tag-del-confirm-{tag_id}");
             let app_for_delete = app_entity.clone();
 
             let row_main = h_flex()
@@ -451,7 +448,7 @@ pub(crate) fn render_tags(
                                     tab.confirm_delete_id = None;
                                     tab.color = tag_clone.color.clone();
                                     tab.shortcut = tag_clone.shortcut;
-                                    tab.feedback = None;
+                                    request_reveal_scroll("pref-tags-form");
                                     let input = tab.name_input.clone();
                                     input.update(cx, |s, cx| {
                                         s.set_value(tag_clone.name.clone(), window, cx)
@@ -469,7 +466,7 @@ pub(crate) fn render_tags(
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     let tab = this.ensure_tags_state(window, cx);
                                     tab.confirm_delete_id = Some(tag_id);
-                                    tab.feedback = None;
+                                    request_reveal_scroll(format!("tag-del-confirm-{tag_id}"));
                                     cx.notify();
                                 })),
                         ),
@@ -483,24 +480,33 @@ pub(crate) fn render_tags(
                         let win_cancel = cx.entity();
                         let win_confirm = cx.entity();
                         let app_del = app_for_delete.clone();
-                        el.child(div().px_4().pb_2p5().child(inline_confirm_bar(
-                            "tag-del-confirm",
-                            format!("确认删除标签「{tag_name}」？已标记的邮件将移除该标签。"),
-                            "确认删除",
-                            move |window, cx| {
-                                win_cancel.update(cx, |this, cx| {
-                                    let tab = this.ensure_tags_state(window, cx);
-                                    tab.confirm_delete_id = None;
-                                    cx.notify();
-                                });
-                            },
-                            move |_, cx| {
-                                win_confirm.update(cx, |this, cx| {
-                                    this.delete_tag(&app_del, tag_id, cx);
-                                });
-                            },
-                            p,
-                        )))
+                        el.child(
+                            div()
+                                .id(("tag-del-confirm-anchor", tag_id))
+                                .px_4()
+                                .pb_2p5()
+                                .anchor_scroll(take_reveal_scroll_anchor(&reveal_id))
+                                .child(inline_confirm_bar(
+                                    "tag-del-confirm",
+                                    format!(
+                                        "确认删除标签「{tag_name}」？已标记的邮件将移除该标签。"
+                                    ),
+                                    "确认删除",
+                                    move |window, cx| {
+                                        win_cancel.update(cx, |this, cx| {
+                                            let tab = this.ensure_tags_state(window, cx);
+                                            tab.confirm_delete_id = None;
+                                            cx.notify();
+                                        });
+                                    },
+                                    move |_, cx| {
+                                        win_confirm.update(cx, |this, cx| {
+                                            this.delete_tag(&app_del, tag_id, cx);
+                                        });
+                                    },
+                                    p,
+                                )),
+                        )
                     })
                     .into_any_element(),
             );
@@ -658,7 +664,6 @@ pub(crate) fn render_tags(
                                 tab.confirm_delete_id = None;
                                 tab.shortcut = None;
                                 tab.color = ACCOUNT_ACCENT_COLORS[0].0.to_string();
-                                tab.feedback = None;
                                 let input = tab.name_input.clone();
                                 input.update(cx, |s, cx| s.set_value("", window, cx));
                                 cx.notify();
@@ -687,26 +692,11 @@ pub(crate) fn render_tags(
         )
         .into_any_element();
 
-    let win_fb = cx.entity();
-    let feedback_el = feedback_banner_dismissible(
-        "tags-feedback-dismiss",
-        tab.feedback.as_ref(),
-        p,
-        move |_, cx| {
-            win_fb.update(cx, |this, cx| {
-                if let Some(tab) = this.tabs.tags.as_mut() {
-                    tab.feedback = None;
-                    cx.notify();
-                }
-            });
-        },
-    );
     let highlighted = is_hit(win, "pref-tags-manage");
 
     v_flex()
         .w_full()
         .gap_5()
-        .when_some(feedback_el, |el, b| el.child(b))
         .child(
             v_flex()
                 .id("pref-tags-manage")
@@ -726,16 +716,22 @@ pub(crate) fn render_tags(
                     p,
                 )),
         )
-        .child(setting_group(
-            if is_editing {
-                "编辑标签"
-            } else {
-                "新建标签"
-            },
-            None,
-            CARD_MAX_WIDTH,
-            vec![form_row],
-            p,
-        ))
+        .child(
+            div()
+                .id("pref-tags-form-anchor")
+                .w_full()
+                .anchor_scroll(take_reveal_scroll_anchor("pref-tags-form"))
+                .child(setting_group(
+                    if is_editing {
+                        "编辑标签"
+                    } else {
+                        "新建标签"
+                    },
+                    None,
+                    CARD_MAX_WIDTH,
+                    vec![form_row],
+                    p,
+                )),
+        )
         .into_any_element()
 }

@@ -8,7 +8,8 @@ use crate::ui::preferences::tabs::{
     tags, translation,
 };
 use crate::ui::preferences::widgets::{
-    arm_search_scroll_anchor, search_scroll_anchor_consumed, take_search_scroll_pending,
+    arm_reveal_scroll_anchor, arm_search_scroll_anchor, reveal_scroll_anchor_consumed,
+    search_scroll_anchor_consumed, take_reveal_scroll_pending, take_search_scroll_pending,
     CARD_MAX_WIDTH,
 };
 use crate::ui::preferences::{PrefTab, SettingsWindow};
@@ -34,6 +35,12 @@ pub(crate) fn render_tab(
         let anchor = ScrollAnchor::for_handle(win.content_scroll.clone());
         arm_search_scroll_anchor(Some(anchor.clone()));
         scroll_anchor = Some(anchor);
+    }
+    let mut reveal_anchor = None;
+    if let Some(target_id) = take_reveal_scroll_pending() {
+        let anchor = ScrollAnchor::for_handle(win.content_scroll.clone());
+        arm_reveal_scroll_anchor(Some((target_id, anchor.clone())));
+        reveal_anchor = Some(anchor);
     }
 
     let body = match win.active_tab {
@@ -73,6 +80,13 @@ pub(crate) fn render_tab(
         } else {
             // 高亮行未出现（如账号编辑页），丢弃锚点避免悬挂到下一帧。
             arm_search_scroll_anchor(None);
+        }
+    }
+    if let Some(anchor) = reveal_anchor {
+        if reveal_scroll_anchor_consumed() {
+            anchor.scroll_to(window, cx);
+        } else {
+            arm_reveal_scroll_anchor(None);
         }
     }
 

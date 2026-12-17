@@ -1,5 +1,3 @@
-use std::rc::Rc;
-
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, Textarea};
@@ -11,8 +9,8 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, Disableable, Icon, Selectable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, white, AnyElement, Context, ElementId, Entity, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled,
+    div, px, white, AnyElement, Context, Entity, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled,
 };
 use kitemail_mail_core::config::{self, AuthBackend, NamedSignature};
 use kitemail_mail_core::MailRequest;
@@ -21,6 +19,7 @@ use crate::app::HylkiApp;
 use crate::theme::HylkiPalette;
 use crate::ui::avatar::{self, ACCOUNT_ACCENT_COLORS};
 use crate::ui::preferences::widgets::{combo_button, combo_button_dynamic, setting_group};
+use crate::ui::toast::ToastKind;
 
 use super::form::{adjust_default_sig_after_remove, signature_preview_html, AvatarDisplayMode};
 use super::providers::{
@@ -28,10 +27,10 @@ use super::providers::{
     ACCOUNT_PROVIDERS,
 };
 use super::{
-    form_entry_row, form_entry_row_top, render_feedback_banner, render_security_segmented,
-    render_security_segmented_with_labels, AccountsPanel, FeedbackCloseCallback,
-    ACCOUNTS_CARD_MAX_WIDTH, ACCOUNT_SYNC_INTERVAL_OPTIONS, AUTO_EMPTY_DAYS_OPTIONS,
-    DOWNLOAD_WINDOW_OPTIONS, POP3_DELETE_AFTER_OPTIONS, PUSH_OVERRIDE_OPTIONS, QUICK_EMOJIS,
+    form_entry_row, form_entry_row_top, render_security_segmented,
+    render_security_segmented_with_labels, AccountsPanel, ACCOUNTS_CARD_MAX_WIDTH,
+    ACCOUNT_SYNC_INTERVAL_OPTIONS, AUTO_EMPTY_DAYS_OPTIONS, DOWNLOAD_WINDOW_OPTIONS,
+    POP3_DELETE_AFTER_OPTIONS, PUSH_OVERRIDE_OPTIONS, QUICK_EMOJIS,
 };
 
 /// 第二层：账号添加 / 编辑页（顶栏由外层设置窗口提供返回 / 移除 / 保存）。
@@ -48,12 +47,13 @@ pub(crate) fn render_editor_page(
     let is_jmap = provider.kind == ProviderKind::Jmap;
     let editing_id = form.editing_account_id;
 
-    let (existing_accounts, demo_mode, cfg_feedback, folders_by_account) = {
+    let (existing_accounts, demo_mode, is_verifying, is_saving, folders_by_account) = {
         let app = app_entity.read(cx);
         (
             app.accounts.clone(),
             app.demo_mode,
-            app.cfg_feedback.clone(),
+            app.account_verifying,
+            app.account_saving,
             app.folders_by_account.clone(),
         )
     };
@@ -72,15 +72,6 @@ pub(crate) fn render_editor_page(
         p.border,
         p.surface,
     );
-    let is_verifying = cfg_feedback.as_ref().is_some_and(|(ok, msg)| {
-        *ok && (msg.as_ref() == "正在验证 IMAP / SMTP 连接..."
-            || msg.as_ref() == "正在验证 POP3 / SMTP 连接..."
-            || msg.as_ref() == "正在验证 JMAP 连接...")
-    });
-    let is_saving = cfg_feedback
-        .as_ref()
-        .is_some_and(|(ok, msg)| *ok && msg.as_ref() == "正在保存凭据并启动同步...");
-    let is_busy_feedback = is_verifying || is_saving;
 
     let sync_status_text = match editing_id.and_then(|id| folders_by_account.get(&id)) {
         Some(folders) if !folders.is_empty() => {
@@ -312,7 +303,6 @@ pub(crate) fn render_editor_page(
                     move |use_bearer, _, cx| {
                         win_for_jmap_auth.update(cx, |win, cx| {
                             win.form.jmap_use_bearer = use_bearer;
-                            win.form.validation_error = None;
                             cx.notify();
                         });
                     },
@@ -766,14 +756,7 @@ pub(crate) fn render_editor_page(
                             "测试连接"
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            let is_busy =
-                                app_for_verify.read(cx).cfg_feedback.as_ref().is_some_and(
-                                    |(ok, msg)| {
-                                        *ok && (msg.as_ref() == "正在验证 IMAP / SMTP 连接..."
-                                            || msg.as_ref() == "正在验证 POP3 / SMTP 连接..."
-                                            || msg.as_ref() == "正在验证 JMAP 连接...")
-                                    },
-                                );
+                            let is_busy = app_for_verify.read(cx).account_verifying;
                             if app_for_verify.read(cx).demo_mode || is_busy {
                                 return;
                             }
@@ -1251,12 +1234,26 @@ pub(crate) fn render_editor_page(
                                                             Some(filename);
                                                         this.form.avatar_mode =
                                                             AvatarDisplayMode::Picture;
-                                                        this.form.validation_error =
-                                                            None;
+                                                        this.app.update(cx, |app, cx| {
+                                                            app.push_settings_or_main_toast(
+                                                                "account-avatar",
+                                                                ToastKind::Success,
+                                                                "账号头像已更新",
+                                                                None,
+                                                                cx,
+                                                            );
+                                                        });
                                                     }
                                                     Err(err) => {
-                                                        this.form.validation_error =
-                                                            Some(SharedString::from(err));
+                                                        this.app.update(cx, |app, cx| {
+                                                            app.push_settings_or_main_toast(
+                                                                "account-avatar",
+                                                                ToastKind::Error,
+                                                                err,
+                                                                None,
+                                                                cx,
+                                                            );
+                                                        });
                                                     }
                                                 }
                                                 cx.notify();
@@ -1551,7 +1548,17 @@ pub(crate) fn render_editor_page(
                                     .icon(IconName::Plus)
                                     .label("添加别名")
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.form.try_add_alias(window, cx);
+                                        if !this.form.try_add_alias(window, cx) {
+                                            this.app.update(cx, |app, cx| {
+                                                app.push_settings_or_main_toast(
+                                                    "account-form-validation",
+                                                    ToastKind::Error,
+                                                    "请输入有效的别名邮箱地址",
+                                                    None,
+                                                    cx,
+                                                );
+                                            });
+                                        }
                                         cx.notify();
                                     })),
                             ),
@@ -2569,12 +2576,7 @@ pub(crate) fn render_editor_page(
         );
     }
 
-    let app_for_delete = app_entity.clone();
-    let app_for_top_fb_close = app_entity.clone();
-    let app_for_bottom_fb_close = app_entity.clone();
     let app_for_bottom_save = app_entity.clone();
-    let win_for_top_err_close = cx.entity();
-    let win_for_bottom_err_close = cx.entity();
     let is_new_mode = editing_id.is_none();
     let new_adv_expanded = form.new_advanced_expanded;
     let sync_group = setting_group("同步", None, ACCOUNTS_CARD_MAX_WIDTH, sync_rows, p);
@@ -2620,104 +2622,6 @@ pub(crate) fn render_editor_page(
                                     .child(SharedString::from(lbl)),
                             )
                         }),
-                )
-                .when(panel.confirm_remove_in_editor, |el| {
-                    if let Some(acc_id) = editing_id {
-                        let app_del = app_for_delete.clone();
-                        el.child(
-                            h_flex()
-                                .w_full()
-                                .p_3p5()
-                                .gap_3()
-                                .items_center()
-                                .justify_between()
-                                .rounded(px(12.0))
-                                .bg(danger.opacity(0.10))
-                                .border_1()
-                                .border_color(danger.opacity(0.5))
-                                .child(
-                                    v_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .gap_0p5()
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(danger)
-                                                .child("确定移除此邮箱账号？"),
-                                        )
-                                        .child(div().text_xs().text_color(muted_fg).child(
-                                            "将删除本地邮件缓存、配置与凭据管理器中的密钥。",
-                                        )),
-                                )
-                                .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .flex_shrink_0()
-                                        .child(
-                                            Button::new("acct-remove-cancel")
-                                                .outline()
-                                                .compact()
-                                                .label("取消")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.confirm_remove_in_editor = false;
-                                                    cx.notify();
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("acct-remove-confirm")
-                                                .danger()
-                                                .compact()
-                                                .icon(IconName::Trash)
-                                                .label("确认移除")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.confirm_remove_in_editor = false;
-                                                    app_del.update(cx, |app, cx| {
-                                                        app.delete_account(acc_id, cx);
-                                                    });
-                                                })),
-                                        ),
-                                ),
-                        )
-                    } else {
-                        el
-                    }
-                })
-                .when_some(form.validation_error.as_ref(), |el, err| {
-                    let win_close = win_for_top_err_close.clone();
-                    el.child(render_feedback_banner(
-                        false,
-                        err.clone(),
-                        Some((
-                            ElementId::from("acct-editor-top-err-close"),
-                            Rc::new(move |_, cx| {
-                                win_close.update(cx, |win, cx| {
-                                    win.form.validation_error = None;
-                                    cx.notify();
-                                });
-                            }),
-                        )),
-                        p,
-                    ))
-                })
-                .when_some(
-                    cfg_feedback
-                        .as_ref()
-                        .filter(|_| form.validation_error.is_none()),
-                    |el, (ok, msg)| {
-                        let app_close = app_for_top_fb_close.clone();
-                        let close = (!is_busy_feedback).then(|| {
-                            let cb: FeedbackCloseCallback = Rc::new(move |_, cx| {
-                                app_close.update(cx, |app, cx| {
-                                    app.cfg_feedback = None;
-                                    cx.notify();
-                                });
-                            });
-                            (ElementId::from("acct-editor-top-feedback-close"), cb)
-                        });
-                        el.child(render_feedback_banner(*ok, msg.clone(), close, p))
-                    },
                 )
                 .when_some(storage_group, |el, sg| el.child(sg))
                 .child(setting_group(
@@ -2796,41 +2700,6 @@ pub(crate) fn render_editor_page(
                         .child(sync_group)
                         .when(!is_pop3, |el| el.child(hidden_folders_group))
                 })
-                .when_some(form.validation_error.as_ref(), |el, err| {
-                    let win_close = win_for_bottom_err_close.clone();
-                    el.child(render_feedback_banner(
-                        false,
-                        err.clone(),
-                        Some((
-                            ElementId::from("acct-editor-bottom-err-close"),
-                            Rc::new(move |_, cx| {
-                                win_close.update(cx, |win, cx| {
-                                    win.form.validation_error = None;
-                                    cx.notify();
-                                });
-                            }),
-                        )),
-                        p,
-                    ))
-                })
-                .when_some(
-                    cfg_feedback
-                        .as_ref()
-                        .filter(|_| form.validation_error.is_none()),
-                    |el, (ok, msg)| {
-                        let app_close = app_for_bottom_fb_close.clone();
-                        let close = (!is_busy_feedback).then(|| {
-                            let cb: FeedbackCloseCallback = Rc::new(move |_, cx| {
-                                app_close.update(cx, |app, cx| {
-                                    app.cfg_feedback = None;
-                                    cx.notify();
-                                });
-                            });
-                            (ElementId::from("acct-editor-bottom-feedback-close"), cb)
-                        });
-                        el.child(render_feedback_banner(*ok, msg.clone(), close, p))
-                    },
-                )
                 .child(
                     h_flex()
                         .w_full()
@@ -2855,23 +2724,23 @@ pub(crate) fn render_editor_page(
                                     .icon(IconName::Check)
                                     .label(if is_saving { "保存中…" } else { "保存更改" })
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        let busy = app_for_bottom_save
-                                            .read(cx)
-                                            .cfg_feedback
-                                            .as_ref()
-                                            .is_some_and(|(ok, msg)| {
-                                                *ok && msg.as_ref() == "正在保存凭据并启动同步..."
-                                            });
+                                        let busy = app_for_bottom_save.read(cx).account_saving;
                                         if app_for_bottom_save.read(cx).demo_mode || busy {
                                             return;
                                         }
                                         if let Err(msg) = this.form.validate_before_save(cx) {
-                                            this.form.validation_error =
-                                                Some(SharedString::from(msg));
+                                            this.app.update(cx, |app, cx| {
+                                                app.push_settings_or_main_toast(
+                                                    "account-form-validation",
+                                                    ToastKind::Error,
+                                                    msg,
+                                                    None,
+                                                    cx,
+                                                );
+                                            });
                                             cx.notify();
                                             return;
                                         }
-                                        this.form.validation_error = None;
                                         let existing =
                                             app_for_bottom_save.read(cx).accounts.clone();
                                         let (cfg, imap_pwd, smtp_pwd) =

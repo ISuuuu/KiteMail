@@ -1701,8 +1701,9 @@ pub(crate) struct HylkiApp {
     pub(crate) compose_field_errors: ComposeFieldErrors,
     pub(crate) compose_template_error: Option<SharedString>,
 
-    // Account management banner state
-    pub(crate) cfg_feedback: Option<(bool, SharedString)>,
+    // 账号配置验证 / 保存进行中状态
+    pub(crate) account_verifying: bool,
+    pub(crate) account_saving: bool,
     /// 侧栏账号级同步进度 / 失败徽标与发件箱焦点展开状态。
     pub(crate) syncing_accounts: HashSet<u32>,
     pub(crate) account_sync_errors: HashMap<u32, SharedString>,

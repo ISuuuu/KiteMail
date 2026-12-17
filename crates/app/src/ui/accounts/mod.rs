@@ -21,13 +21,11 @@ pub(crate) use providers::{brand_for_account, ProviderKind, ACCOUNT_PROVIDERS};
 
 use std::rc::Rc;
 
-use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{h_flex, Disableable, Icon, Selectable, Sizable};
-use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::component::{h_flex, Disableable, Selectable};
 use gpui_kit::{
-    div, px, AnyElement, App, Context, ElementId, Entity, FontWeight, Hsla, IntoElement,
-    ParentElement, Render, SharedString, Styled, Window,
+    div, px, AnyElement, App, Context, Entity, FontWeight, Hsla, IntoElement, ParentElement,
+    Render, SharedString, Styled, Window,
 };
 use kitemail_mail_core::config::AccountConfig;
 use kitemail_mail_core::{markup, signature};
@@ -172,7 +170,7 @@ impl AccountsPanel {
                         Err(err) => {
                             let message = format!("读取签名文件失败：{err}");
                             this.app.update(cx, |app, cx| {
-                                app.push_toast(
+                                app.push_settings_or_main_toast(
                                     "sig-import-error",
                                     ToastKind::Error,
                                     message,
@@ -226,63 +224,6 @@ impl Render for AccountsPanel {
             )
         }
     }
-}
-
-pub(super) type FeedbackCloseCallback = Rc<dyn Fn(&mut Window, &mut App)>;
-
-/// 统一状态反馈横幅（带状态图标、描边底色与可选关闭按钮）。
-pub(super) fn render_feedback_banner(
-    ok: bool,
-    msg: SharedString,
-    close: Option<(ElementId, FeedbackCloseCallback)>,
-    p: &HylkiPalette,
-) -> AnyElement {
-    let fg = if ok { p.accent } else { p.danger };
-    let border_col = fg.opacity(0.45);
-    let bg_col = if ok {
-        p.accent_soft()
-    } else {
-        p.danger.opacity(0.10)
-    };
-    let status_icon = if ok {
-        IconName::CircleCheck
-    } else {
-        IconName::TriangleAlert
-    };
-
-    h_flex()
-        .w_full()
-        .px_3()
-        .py_2()
-        .gap_2()
-        .items_center()
-        .justify_between()
-        .rounded(px(8.0))
-        .border_1()
-        .border_color(border_col)
-        .bg(bg_col)
-        .child(
-            h_flex()
-                .flex_1()
-                .min_w_0()
-                .gap_2()
-                .items_center()
-                .child(Icon::new(status_icon).small().text_color(fg))
-                .child(div().flex_1().min_w_0().text_xs().text_color(fg).child(msg)),
-        )
-        .when_some(close, |el, (id, close_cb)| {
-            el.child(
-                Button::new(id)
-                    .ghost()
-                    .compact()
-                    .icon(IconName::X)
-                    .tooltip("关闭提示")
-                    .on_click(move |_, window, cx| {
-                        close_cb(window, cx);
-                    }),
-            )
-        })
-        .into_any_element()
 }
 
 /// 2 项加密协议分段切换（SSL/TLS / STARTTLS）。

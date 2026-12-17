@@ -21,10 +21,12 @@ use kitemail_mail_core::{
 use crate::app::{default_mbox_export_filename, HylkiApp};
 use crate::theme::{HylkiPalette, THEME_LIST};
 use crate::ui::preferences::widgets::{
-    combo_button_dynamic, empty_row, feedback_banner_dismissible, info_row, is_hit, labeled_field,
-    segmented_control, setting_group, setting_row, status_badge, BadgeTone, CARD_MAX_WIDTH,
+    combo_button_dynamic, empty_row, info_row, is_hit, labeled_field, request_reveal_scroll,
+    segmented_control, setting_group, setting_row, status_badge, take_reveal_scroll_anchor,
+    BadgeTone, CARD_MAX_WIDTH,
 };
 use crate::ui::preferences::SettingsWindow;
+use crate::ui::toast::{ToastAction, ToastActionKind, ToastKind};
 
 pub(crate) const DEFAULT_IMPORT_ARCHIVE_FOLDER: &str = "Imported";
 pub(crate) const FALLBACK_IMPORT_ARCHIVE_FOLDER: &str = "INBOX";
@@ -79,8 +81,6 @@ pub(crate) struct BackupExportOption {
 
 pub(crate) struct BackupTabState {
     pub(crate) pending_backup_import: Option<(PathBuf, SettingsBackupBundle)>,
-    pub(crate) backup_feedback: Option<(bool, SharedString)>,
-    pub(crate) last_exported_path: Option<PathBuf>,
     pub(crate) importing_backup: bool,
 
     // ---- 本机邮件归档（Mbox / Maildir）状态 ----
@@ -92,16 +92,12 @@ pub(crate) struct BackupTabState {
     pub(crate) archive_loaded: bool,
     pub(crate) selected_export_target: Option<BackupExportTarget>,
     pub(crate) export_format: ArchiveExportFormat,
-    pub(crate) archive_feedback: Option<(bool, SharedString)>,
-    pub(crate) last_archive_exported_path: Option<PathBuf>,
 }
 
 impl Default for BackupTabState {
     fn default() -> Self {
         Self {
             pending_backup_import: None,
-            backup_feedback: None,
-            last_exported_path: None,
             importing_backup: false,
             import_folder_input: None,
             importing_mbox: false,
@@ -111,8 +107,6 @@ impl Default for BackupTabState {
             archive_loaded: false,
             selected_export_target: None,
             export_format: ArchiveExportFormat::Mbox,
-            archive_feedback: None,
-            last_archive_exported_path: None,
         }
     }
 }
@@ -281,21 +275,6 @@ pub(crate) fn build_backup_export_options(
     out
 }
 
-/// 格式化归档导出结果横幅文案。
-pub(crate) fn format_archive_export_feedback(
-    ok: bool,
-    message: &str,
-    first_error: Option<&str>,
-) -> String {
-    if ok {
-        message.to_string()
-    } else if let Some(err) = first_error.map(str::trim).filter(|s| !s.is_empty()) {
-        format!("{message}（详情：{err}）")
-    } else {
-        message.to_string()
-    }
-}
-
 /// 格式化本机归档概览摘要行。
 pub(crate) fn format_local_archive_overview_summary(folders: &[LocalArchiveFolder]) -> String {
     if folders.is_empty() {
@@ -381,71 +360,28 @@ impl SettingsWindow {
                 match outcome {
                     ExportOutcome::Cancelled => {}
                     ExportOutcome::BundleErr(e) => {
-                        this.tabs.backup_mut().last_exported_path = None;
-                        this.tabs.backup_mut().backup_feedback =
-                            Some((false, SharedString::from(e)));
-                        cx.notify();
+                        this.push_feedback_toast("pref-backup", false, e, cx);
                     }
                     ExportOutcome::Written(Ok(dest)) => {
-                        this.tabs.backup_mut().last_exported_path = Some(dest.clone());
-                        this.tabs.backup_mut().backup_feedback = Some((
-                            true,
-                            SharedString::from(format!("配置备份已保存至：{}", dest.display())),
-                        ));
-                        cx.notify();
+                        let detail = SharedString::from(dest.display().to_string());
+                        this.push_toast_detailed(
+                            "pref-backup",
+                            ToastKind::Success,
+                            "配置备份已导出",
+                            Some(detail),
+                            Some(ToastAction {
+                                label: "打开文件夹".into(),
+                                primary: false,
+                                kind: ToastActionKind::OpenFolder { path: dest },
+                            }),
+                            cx,
+                        );
                     }
                     ExportOutcome::Written(Err(e)) => {
-                        this.tabs.backup_mut().last_exported_path = None;
-                        this.tabs.backup_mut().backup_feedback =
-                            Some((false, SharedString::from(e)));
-                        cx.notify();
+                        this.push_feedback_toast("pref-backup", false, e, cx);
                     }
                 }
             });
-        })
-        .detach();
-    }
-
-    pub(crate) fn open_backup_folder(
-        &mut self,
-        file_path: &std::path::Path,
-        cx: &mut Context<Self>,
-    ) {
-        let folder = if file_path.is_dir() {
-            file_path.to_path_buf()
-        } else {
-            file_path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(file_path)
-                .to_path_buf()
-        };
-        cx.spawn(async move |this, cx| {
-            let err = cx
-                .background_executor()
-                .spawn(async move {
-                    if !folder.exists() {
-                        return Some(format!("备份所在文件夹不存在：{}", folder.display()));
-                    }
-                    #[cfg(windows)]
-                    let res = std::process::Command::new(
-                        crate::ui::preferences::tabs::system::explorer_exe_path(),
-                    )
-                    .arg(&folder)
-                    .spawn();
-                    #[cfg(not(windows))]
-                    let res = std::process::Command::new("xdg-open").arg(&folder).spawn();
-                    res.err()
-                        .map(|e| format!("打开备份所在文件夹失败 ({}): {e}", folder.display()))
-                })
-                .await;
-            if let Some(message) = err {
-                let _ = this.update(cx, |win, cx| {
-                    win.tabs.backup_mut().backup_feedback =
-                        Some((false, SharedString::from(message)));
-                    cx.notify();
-                });
-            }
         })
         .detach();
     }
@@ -476,16 +412,15 @@ impl SettingsWindow {
                 let Some(res) = outcome else {
                     return;
                 };
-                this.tabs.backup_mut().last_exported_path = None;
                 match res {
                     Ok((src, bundle)) => {
                         this.tabs.backup_mut().pending_backup_import = Some((src, bundle));
-                        this.tabs.backup_mut().backup_feedback = None;
+                        this.dismiss_toast("pref-backup", cx);
+                        request_reveal_scroll("pref-backup-restore-preview");
                     }
                     Err(e) => {
                         this.tabs.backup_mut().pending_backup_import = None;
-                        this.tabs.backup_mut().backup_feedback =
-                            Some((false, SharedString::from(e)));
+                        this.push_feedback_toast("pref-backup", false, e, cx);
                     }
                 }
                 cx.notify();
@@ -507,8 +442,6 @@ impl SettingsWindow {
             return;
         };
         self.tabs.backup_mut().importing_backup = true;
-        self.tabs.backup_mut().backup_feedback = None;
-        self.tabs.backup_mut().last_exported_path = None;
         cx.notify();
 
         let window_handle = window.window_handle();
@@ -531,12 +464,10 @@ impl SettingsWindow {
                                     "备份导入成功：已恢复偏好设置（未包含邮箱账号；如需新增账号请前往「邮箱账号」补充授权码或重新授权）。"
                                         .to_string()
                                 };
-                                this.tabs.backup_mut().backup_feedback =
-                                    Some((true, SharedString::from(msg)));
+                                this.push_feedback_toast("pref-backup", true, msg, cx);
                             }
                             Err(e) => {
-                                this.tabs.backup_mut().backup_feedback =
-                                    Some((false, SharedString::from(e)));
+                                this.push_feedback_toast("pref-backup", false, e, cx);
                             }
                         }
                         cx.notify();
@@ -643,17 +574,14 @@ impl SettingsWindow {
                     }
                     cx.notify();
                 });
-                let bk = win.tabs.backup_mut();
-                bk.last_archive_exported_path = None;
-                if sent {
-                    bk.importing_mbox = true;
-                    bk.archive_feedback = None;
-                } else {
-                    bk.importing_mbox = false;
-                    bk.archive_feedback = Some((
+                win.tabs.backup_mut().importing_mbox = sent;
+                if !sent {
+                    win.push_feedback_toast(
+                        "pref-backup-archive",
                         false,
-                        SharedString::from("后台邮件服务未就绪，无法导入 Mbox"),
-                    ));
+                        "后台邮件服务未就绪，无法导入 Mbox",
+                        cx,
+                    );
                 }
                 cx.notify();
             });
@@ -727,17 +655,14 @@ impl SettingsWindow {
                     }
                     cx.notify();
                 });
-                let bk = win.tabs.backup_mut();
-                bk.last_archive_exported_path = None;
-                if sent {
-                    bk.exporting_archive = true;
-                    bk.archive_feedback = None;
-                } else {
-                    bk.exporting_archive = false;
-                    bk.archive_feedback = Some((
+                win.tabs.backup_mut().exporting_archive = sent;
+                if !sent {
+                    win.push_feedback_toast(
+                        "pref-backup-archive",
                         false,
-                        SharedString::from("后台邮件服务未就绪，无法导出归档"),
-                    ));
+                        "后台邮件服务未就绪，无法导出归档",
+                        cx,
+                    );
                 }
                 cx.notify();
             });
@@ -760,25 +685,20 @@ impl SettingsWindow {
     pub(crate) fn on_mbox_imported(
         &mut self,
         _target_folder: &str,
-        message: &str,
+        _message: &str,
         cx: &mut Context<Self>,
     ) {
-        {
-            let bk = self.tabs.backup_mut();
-            bk.importing_mbox = false;
-            bk.last_archive_exported_path = None;
-            bk.archive_feedback = Some((true, SharedString::from(message.to_string())));
-        }
+        self.tabs.backup_mut().importing_mbox = false;
         self.request_local_archive_folders(cx);
         cx.notify();
     }
 
     pub(crate) fn on_archive_exported(
         &mut self,
-        ok: bool,
-        dest_path: &Path,
-        message: &str,
-        first_error: Option<&str>,
+        _ok: bool,
+        _dest_path: &Path,
+        _message: &str,
+        _first_error: Option<&str>,
         cx: &mut Context<Self>,
     ) {
         let should_update = self.tabs.backup_ref().is_some_and(|bk| {
@@ -787,11 +707,7 @@ impl SettingsWindow {
         if !should_update {
             return;
         }
-        let formatted = format_archive_export_feedback(ok, message, first_error);
-        let bk = self.tabs.backup_mut();
-        bk.exporting_archive = false;
-        bk.archive_feedback = Some((ok, SharedString::from(formatted)));
-        bk.last_archive_exported_path = Some(dest_path.to_path_buf());
+        self.tabs.backup_mut().exporting_archive = false;
         cx.notify();
     }
 
@@ -803,12 +719,11 @@ impl SettingsWindow {
         if !active_archive_op {
             return;
         }
+        let _ = message;
         let bk = self.tabs.backup_mut();
         bk.importing_mbox = false;
         bk.exporting_archive = false;
         bk.archive_loading = false;
-        bk.last_archive_exported_path = None;
-        bk.archive_feedback = Some((false, SharedString::from(message.to_string())));
         cx.notify();
     }
 }
@@ -826,7 +741,6 @@ pub(crate) fn render_backup(
     let warn_color = Hsla::from(rgb(0xd9_77_06));
 
     let app_apply = app_entity.clone();
-    let win_weak_dismiss = cx.entity().downgrade();
     let mut stack = v_flex().w_full().max_w(px(CARD_MAX_WIDTH)).gap_5();
 
     if demo_mode {
@@ -873,71 +787,6 @@ pub(crate) fn render_backup(
                         ),
                 ),
         );
-    }
-
-    if let Some(banner) = feedback_banner_dismissible(
-        "btn-dismiss-backup-feedback",
-        tab.backup_feedback.as_ref(),
-        p,
-        move |_, cx| {
-            let _ = win_weak_dismiss.update(cx, |this, cx| {
-                let bk = this.tabs.backup_mut();
-                bk.backup_feedback = None;
-                bk.last_exported_path = None;
-                cx.notify();
-            });
-        },
-    ) {
-        let export_ok = tab.backup_feedback.as_ref().is_some_and(|(ok, _)| *ok);
-        let exported_path = tab.last_exported_path.clone().filter(|_| export_ok);
-        stack = stack.child(v_flex().w_full().gap_1p5().child(banner).when_some(
-            exported_path,
-            |el, dest| {
-                let dest_for_click = dest.clone();
-                el.child(
-                    h_flex()
-                        .w_full()
-                        .px_3()
-                        .py_1p5()
-                        .gap_2()
-                        .items_center()
-                        .justify_between()
-                        .rounded(px(8.0))
-                        .bg(p.surface_raised)
-                        .border_1()
-                        .border_color(p.border)
-                        .child(
-                            div()
-                                .id("bk-exported-path")
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .font_family("Consolas")
-                                .text_xs()
-                                .text_color(p.text_muted)
-                                .tooltip({
-                                    let dest_tip = dest.display().to_string();
-                                    move |window, cx| {
-                                        Tooltip::new(dest_tip.clone()).build(window, cx)
-                                    }
-                                })
-                                .child(dest.display().to_string()),
-                        )
-                        .child(
-                            Button::new("btn-backup-open-folder")
-                                .outline()
-                                .compact()
-                                .xsmall()
-                                .flex_shrink_0()
-                                .icon(IconName::FolderOpen)
-                                .label("打开所在文件夹")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.open_backup_folder(&dest_for_click, cx);
-                                })),
-                        ),
-                )
-            },
-        ));
     }
 
     stack = stack
@@ -1041,133 +890,141 @@ pub(crate) fn render_backup(
         let accounts_summary = format_backup_accounts_summary(&bundle.accounts);
         let theme_label = theme_display_name(&bundle.preferences.theme_id);
 
-        stack = stack.child(setting_group(
-            "待确认恢复的备份预览",
-            None,
-            CARD_MAX_WIDTH,
-            vec![
-                h_flex()
-                    .w_full()
-                    .px_4()
-                    .py_2p5()
-                    .gap_2()
-                    .items_center()
-                    .bg(warn_color.opacity(0.12))
-                    .child(
-                        Icon::new(IconName::TriangleAlert)
-                            .small()
-                            .flex_shrink_0()
-                            .text_color(warn_color),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.danger)
-                            .child("恢复将覆盖当前全部偏好设置与账号服务器配置"),
-                    )
-                    .into_any_element(),
-                h_flex()
-                    .id("bk-path")
-                    .w_full()
-                    .min_h(px(44.0))
-                    .px_4()
-                    .py_2()
-                    .gap_3()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.text)
-                            .child("源文件"),
-                    )
-                    .child(
-                        div()
-                            .id("bk-path-val")
-                            .flex_1()
-                            .max_w(px(380.0))
-                            .min_w_0()
-                            .truncate()
-                            .text_right()
-                            .font_family("Consolas")
-                            .text_xs()
-                            .text_color(p.text_muted)
-                            .tooltip({
-                                let path_tip = path_str.clone();
-                                move |window, cx| Tooltip::new(path_tip.clone()).build(window, cx)
-                            })
-                            .child(path_str),
-                    )
-                    .into_any_element(),
-                h_flex()
-                    .id("bk-acc")
-                    .w_full()
-                    .min_h(px(44.0))
-                    .px_4()
-                    .py_2()
-                    .gap_3()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.text)
-                            .child("包含邮箱账号"),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_right()
-                            .text_xs()
-                            .text_color(p.text_muted)
-                            .child(accounts_summary),
-                    )
-                    .into_any_element(),
-                info_row("bk-theme", "主题方案", theme_label, false, p),
-                h_flex()
-                    .w_full()
-                    .px_4()
-                    .py_3()
-                    .items_center()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        Button::new("bk-cancel")
-                            .outline()
-                            .compact()
-                            .disabled(tab.importing_backup)
-                            .label("取消")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.tabs.backup_mut().pending_backup_import = None;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("bk-confirm")
-                            .danger()
-                            .compact()
-                            .disabled(demo_mode || tab.importing_backup)
-                            .label(if tab.importing_backup {
-                                "正在导入..."
-                            } else {
-                                "确认恢复并覆盖配置"
-                            })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.confirm_import_backup(&app_apply, window, cx);
-                            })),
-                    )
-                    .into_any_element(),
-            ],
-            p,
-        ));
+        stack = stack.child(
+            div()
+                .id("pref-backup-restore-preview-anchor")
+                .w_full()
+                .anchor_scroll(take_reveal_scroll_anchor("pref-backup-restore-preview"))
+                .child(setting_group(
+                    "待确认恢复的备份预览",
+                    None,
+                    CARD_MAX_WIDTH,
+                    vec![
+                        h_flex()
+                            .w_full()
+                            .px_4()
+                            .py_2p5()
+                            .gap_2()
+                            .items_center()
+                            .bg(warn_color.opacity(0.12))
+                            .child(
+                                Icon::new(IconName::TriangleAlert)
+                                    .small()
+                                    .flex_shrink_0()
+                                    .text_color(warn_color),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.danger)
+                                    .child("恢复将覆盖当前全部偏好设置与账号服务器配置"),
+                            )
+                            .into_any_element(),
+                        h_flex()
+                            .id("bk-path")
+                            .w_full()
+                            .min_h(px(44.0))
+                            .px_4()
+                            .py_2()
+                            .gap_3()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text)
+                                    .child("源文件"),
+                            )
+                            .child(
+                                div()
+                                    .id("bk-path-val")
+                                    .flex_1()
+                                    .max_w(px(380.0))
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_right()
+                                    .font_family("Consolas")
+                                    .text_xs()
+                                    .text_color(p.text_muted)
+                                    .tooltip({
+                                        let path_tip = path_str.clone();
+                                        move |window, cx| {
+                                            Tooltip::new(path_tip.clone()).build(window, cx)
+                                        }
+                                    })
+                                    .child(path_str),
+                            )
+                            .into_any_element(),
+                        h_flex()
+                            .id("bk-acc")
+                            .w_full()
+                            .min_h(px(44.0))
+                            .px_4()
+                            .py_2()
+                            .gap_3()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text)
+                                    .child("包含邮箱账号"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_right()
+                                    .text_xs()
+                                    .text_color(p.text_muted)
+                                    .child(accounts_summary),
+                            )
+                            .into_any_element(),
+                        info_row("bk-theme", "主题方案", theme_label, false, p),
+                        h_flex()
+                            .w_full()
+                            .px_4()
+                            .py_3()
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("bk-cancel")
+                                    .outline()
+                                    .compact()
+                                    .disabled(tab.importing_backup)
+                                    .label("取消")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.tabs.backup_mut().pending_backup_import = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("bk-confirm")
+                                    .danger()
+                                    .compact()
+                                    .disabled(demo_mode || tab.importing_backup)
+                                    .label(if tab.importing_backup {
+                                        "正在导入..."
+                                    } else {
+                                        "确认恢复并覆盖配置"
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.confirm_import_backup(&app_apply, window, cx);
+                                    })),
+                            )
+                            .into_any_element(),
+                    ],
+                    p,
+                )),
+        );
     }
 
     stack = stack.child(render_local_archive_section(
@@ -1239,72 +1096,7 @@ fn render_local_archive_section(
     let export_format = tab.export_format;
     let export_format_label = archive_export_format_label(export_format);
 
-    let win_weak_dismiss = cx.entity().downgrade();
     let mut section = v_flex().w_full().max_w(px(CARD_MAX_WIDTH)).gap_5();
-
-    if let Some(banner) = feedback_banner_dismissible(
-        "btn-dismiss-archive-feedback",
-        tab.archive_feedback.as_ref(),
-        p,
-        move |_, cx| {
-            let _ = win_weak_dismiss.update(cx, |this, cx| {
-                let bk = this.tabs.backup_mut();
-                bk.archive_feedback = None;
-                bk.last_archive_exported_path = None;
-                cx.notify();
-            });
-        },
-    ) {
-        let exported_path = tab.last_archive_exported_path.clone();
-        section = section.child(v_flex().w_full().gap_1p5().child(banner).when_some(
-            exported_path,
-            |el, dest| {
-                let dest_for_click = dest.clone();
-                el.child(
-                    h_flex()
-                        .w_full()
-                        .px_3()
-                        .py_1p5()
-                        .gap_2()
-                        .items_center()
-                        .justify_between()
-                        .rounded(px(8.0))
-                        .bg(p.surface_raised)
-                        .border_1()
-                        .border_color(p.border)
-                        .child(
-                            div()
-                                .id("bk-archive-exported-path")
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .font_family("Consolas")
-                                .text_xs()
-                                .text_color(p.text_muted)
-                                .tooltip({
-                                    let dest_tip = dest.display().to_string();
-                                    move |window, cx| {
-                                        Tooltip::new(dest_tip.clone()).build(window, cx)
-                                    }
-                                })
-                                .child(dest.display().to_string()),
-                        )
-                        .child(
-                            Button::new("btn-archive-open-folder")
-                                .outline()
-                                .compact()
-                                .xsmall()
-                                .flex_shrink_0()
-                                .icon(IconName::FolderOpen)
-                                .label("打开所在文件夹")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.open_backup_folder(&dest_for_click, cx);
-                                })),
-                        ),
-                )
-            },
-        ));
-    }
 
     let import_folder_field = tab.import_folder_input.as_ref().map(|input| {
         div()

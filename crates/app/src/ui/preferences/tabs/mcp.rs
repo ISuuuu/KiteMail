@@ -4,7 +4,6 @@ use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{h_flex, v_flex, Disableable};
-use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, AnyElement, AppContext, Context, Entity, IntoElement, ParentElement, SharedString, Styled,
     Window,
@@ -14,13 +13,12 @@ use kitemail_mail_core::config::AppPreferences;
 use crate::app::HylkiApp;
 use crate::theme::HylkiPalette;
 use crate::ui::preferences::widgets::{
-    feedback_banner, mcp_pref_switch, setting_group, setting_row, CARD_MAX_WIDTH,
+    mcp_pref_switch, setting_group, setting_row, CARD_MAX_WIDTH,
 };
 use crate::ui::preferences::SettingsWindow;
 
 pub(crate) struct McpTabState {
     pub(crate) socket_input: Entity<InputState>,
-    pub(crate) feedback: Option<(bool, SharedString)>,
 }
 
 impl McpTabState {
@@ -35,7 +33,6 @@ impl McpTabState {
                     .placeholder(r"\\.\pipe\kitemail-mcp")
                     .default_value(prefs.mcp_socket_path.clone())
             }),
-            feedback: None,
         }
     }
 }
@@ -64,9 +61,6 @@ impl SettingsWindow {
         let socket_path = self.app.read(cx).prefs.mcp_socket_path.clone();
         let socket_input = tab.socket_input.clone();
         socket_input.update(cx, |s, cx| s.set_value(socket_path, window, cx));
-        if let Some(tab) = self.tabs.mcp.as_mut() {
-            tab.feedback = None;
-        }
     }
 }
 
@@ -162,10 +156,12 @@ pub(crate) fn render_mcp(
                                     p.mcp_socket_path = normalized;
                                 });
                             });
-                            this.ensure_mcp_state(window, cx).feedback = Some((
+                            this.push_feedback_toast(
+                                "pref-mcp",
                                 true,
-                                format!("已保存 MCP 命名管道路径：{normalized}").into(),
-                            ));
+                                format!("已保存 MCP 命名管道路径：{normalized}"),
+                                cx,
+                            );
                             cx.notify();
                         })),
                 )
@@ -240,9 +236,6 @@ pub(crate) fn render_mcp(
     v_flex()
         .w_full()
         .gap_5()
-        .when_some(feedback_banner(tab.feedback.as_ref(), p), |el, b| {
-            el.child(b)
-        })
         .child(server_group)
         .child(perms_group)
         .into_any_element()

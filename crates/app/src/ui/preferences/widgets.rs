@@ -24,6 +24,10 @@ thread_local! {
     static SEARCH_SCROLL_PENDING: Cell<bool> = const { Cell::new(false) };
     /// 本帧渲染中待挂到高亮行上的滚动锚点（由 `render_tab` 装载、`setting_row` 消费）。
     static SEARCH_SCROLL_ANCHOR: RefCell<Option<ScrollAnchor>> = const { RefCell::new(None) };
+    /// 页内展开提示（二次确认条 / 预览卡）请求滚入视口的目标元素 id。
+    static REVEAL_SCROLL_PENDING: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// 本帧渲染中待挂到目标元素上的展开滚动锚点（由 `render_tab` 装载并消费）。
+    static REVEAL_SCROLL_ANCHOR: RefCell<Option<(String, ScrollAnchor)>> = const { RefCell::new(None) };
 }
 
 /// 搜索结果跳转后请求下一次渲染自动滚动到高亮行（对齐 Linux 版搜索定位行为）。
@@ -49,6 +53,35 @@ pub(crate) fn take_search_scroll_anchor() -> Option<ScrollAnchor> {
 /// 锚点是否已被高亮行消费（被消费才会真正执行滚动）。
 pub(crate) fn search_scroll_anchor_consumed() -> bool {
     SEARCH_SCROLL_ANCHOR.with(|c| c.borrow().is_none())
+}
+
+/// 请求下一次设置页渲染把指定 id 的页内展开元素（确认条 / 预览卡）滚入视口。
+pub(crate) fn request_reveal_scroll(target_id: impl Into<String>) {
+    REVEAL_SCROLL_PENDING.with(|c| *c.borrow_mut() = Some(target_id.into()));
+}
+
+pub(crate) fn take_reveal_scroll_pending() -> Option<String> {
+    REVEAL_SCROLL_PENDING.with(|c| c.borrow_mut().take())
+}
+
+pub(crate) fn arm_reveal_scroll_anchor(anchor: Option<(String, ScrollAnchor)>) {
+    REVEAL_SCROLL_ANCHOR.with(|c| *c.borrow_mut() = anchor);
+}
+
+/// 目标元素渲染时领取对应锚点并挂到自身。
+pub(crate) fn take_reveal_scroll_anchor(target_id: &str) -> Option<ScrollAnchor> {
+    REVEAL_SCROLL_ANCHOR.with(|c| {
+        let mut slot = c.borrow_mut();
+        if slot.as_ref().is_some_and(|(id, _)| id == target_id) {
+            slot.take().map(|(_, anchor)| anchor)
+        } else {
+            None
+        }
+    })
+}
+
+pub(crate) fn reveal_scroll_anchor_consumed() -> bool {
+    REVEAL_SCROLL_ANCHOR.with(|c| c.borrow().is_none())
 }
 
 /// 窄窗自动折叠为单栏导航的宽度阈值（对齐 Linux 版 640px）。
@@ -645,93 +678,6 @@ pub(crate) fn prefs_switch_row(
         highlighted,
         p,
     )
-}
-
-type DismissHandler = Arc<dyn Fn(&mut Window, &mut App) + 'static>;
-
-fn render_feedback_banner_inner(
-    fb: Option<&(bool, SharedString)>,
-    dismiss: Option<(ElementId, DismissHandler)>,
-    p: &HylkiPalette,
-) -> Option<AnyElement> {
-    let (ok, msg) = fb?;
-    let fg = if *ok { p.accent } else { p.danger };
-    let border = if *ok {
-        p.accent.opacity(0.45)
-    } else {
-        p.danger.opacity(0.45)
-    };
-    let bg = if *ok {
-        p.accent_soft()
-    } else {
-        p.danger.opacity(0.10)
-    };
-    let icon = if *ok {
-        IconName::CircleCheck
-    } else {
-        IconName::CircleX
-    };
-
-    Some(
-        h_flex()
-            .w_full()
-            .px_3()
-            .py_2()
-            .gap_2()
-            .items_center()
-            .justify_between()
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(border)
-            .bg(bg)
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .items_center()
-                    .gap_2()
-                    .child(Icon::new(icon).small().flex_shrink_0().text_color(fg))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .text_color(fg)
-                            .child(msg.clone()),
-                    ),
-            )
-            .when_some(dismiss, |el, (dismiss_id, on_dismiss)| {
-                el.child(
-                    Button::new(dismiss_id)
-                        .ghost()
-                        .compact()
-                        .xsmall()
-                        .icon(IconName::Close)
-                        .tooltip("关闭提示")
-                        .on_click(move |_, window, cx| {
-                            on_dismiss(window, cx);
-                        }),
-                )
-            })
-            .into_any_element(),
-    )
-}
-
-pub(crate) fn feedback_banner(
-    fb: Option<&(bool, SharedString)>,
-    p: &HylkiPalette,
-) -> Option<AnyElement> {
-    render_feedback_banner_inner(fb, None, p)
-}
-
-#[allow(dead_code)]
-pub(crate) fn feedback_banner_dismissible(
-    id: impl Into<ElementId>,
-    fb: Option<&(bool, SharedString)>,
-    p: &HylkiPalette,
-    on_dismiss: impl Fn(&mut Window, &mut App) + 'static,
-) -> Option<AnyElement> {
-    render_feedback_banner_inner(fb, Some((id.into(), Arc::new(on_dismiss))), p)
 }
 
 pub(crate) fn empty_row(text: &str, p: &HylkiPalette) -> AnyElement {

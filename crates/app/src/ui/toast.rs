@@ -24,6 +24,10 @@ use crate::theme;
 
 /// 普通短时 Toast 默认显示时长（4.5 秒）。
 pub(crate) const TRANSIENT_TOAST_DURATION: Duration = Duration::from_millis(4500);
+/// 错误 / 警告类短时 Toast 默认显示时长（8 秒）。
+pub(crate) const ERROR_TOAST_DURATION: Duration = Duration::from_secs(8);
+/// 带快捷操作按钮的 Toast 显示时长（10 秒，如「打开文件夹」）。
+pub(crate) const ACTION_TOAST_DURATION: Duration = Duration::from_secs(10);
 /// 移动 / 归档 / 删除邮件撤销提示时长（对齐既有 15 秒 Ctrl+Z 时效）。
 pub(crate) const MOVE_UNDO_TOAST_DURATION: Duration = Duration::from_secs(15);
 /// 同窗最多同时展示的普通 Toast 数量。
@@ -48,6 +52,7 @@ pub(crate) enum ToastActionKind {
     RefreshFolders { account_id: u32 },
     OpenAccountSettings { account_id: Option<u32> },
     FocusActiveCompose,
+    OpenFolder { path: std::path::PathBuf },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -118,6 +123,28 @@ impl WindowToastQueue {
             kind,
             message: message.into(),
             detail: None,
+            action,
+            expires_at: Some(now + duration),
+            persistent_recovery: false,
+            dismissible: true,
+        });
+    }
+
+    pub(crate) fn push_detailed_with_duration(
+        &mut self,
+        key: impl Into<String>,
+        kind: ToastKind,
+        message: impl Into<SharedString>,
+        detail: Option<SharedString>,
+        action: Option<ToastAction>,
+        duration: Duration,
+    ) {
+        let now = Instant::now();
+        self.push(AppToast {
+            key: key.into(),
+            kind,
+            message: message.into(),
+            detail,
             action,
             expires_at: Some(now + duration),
             persistent_recovery: false,
@@ -534,6 +561,7 @@ pub(crate) fn render_send_toast(
 pub(crate) fn render_toast_stack(
     toasts: &[&AppToast],
     compact_width: bool,
+    allow_wrap: bool,
     p: &theme::HylkiPalette,
     on_action: impl Fn(ToastActionKind, String, &mut Window, &mut App) + Clone + 'static,
     on_dismiss: impl Fn(String, &mut Window, &mut App) + Clone + 'static,
@@ -567,11 +595,15 @@ pub(crate) fn render_toast_stack(
 
             h_flex()
                 .w_full()
-                .when(!compact_width, |el| el.min_w(px(280.0)).max_w(px(480.0)))
+                .when(!compact_width, |el| {
+                    el.min_w(px(280.0))
+                        .max_w(px(if allow_wrap { 540.0 } else { 480.0 }))
+                })
                 .px_3()
                 .py_2()
                 .gap_2()
-                .items_center()
+                .when(allow_wrap, |el| el.items_start())
+                .when(!allow_wrap, |el| el.items_center())
                 .justify_between()
                 .rounded(px(10.0))
                 .border_1()
@@ -583,7 +615,8 @@ pub(crate) fn render_toast_stack(
                         .flex_1()
                         .min_w_0()
                         .gap_2()
-                        .items_center()
+                        .when(allow_wrap, |el| el.items_start())
+                        .when(!allow_wrap, |el| el.items_center())
                         .child(
                             Icon::new(icon_name)
                                 .with_size(px(14.0))
@@ -603,7 +636,7 @@ pub(crate) fn render_toast_stack(
                                         } else {
                                             p.text
                                         })
-                                        .truncate()
+                                        .when(!allow_wrap, |el| el.truncate())
                                         .child(toast.message.clone()),
                                 )
                                 .when_some(toast.detail.clone(), |col, d| {
@@ -611,7 +644,7 @@ pub(crate) fn render_toast_stack(
                                         div()
                                             .text_xs()
                                             .text_color(p.text_muted)
-                                            .truncate()
+                                            .when(!allow_wrap, |el| el.truncate())
                                             .child(d),
                                     )
                                 }),
@@ -740,5 +773,75 @@ mod tests {
         ));
         assert!(rects_intersect([0, 0, 100, 100], [90, 90, 150, 150]));
         assert!(!rects_intersect([0, 0, 100, 100], [100, 0, 200, 100]));
+    }
+
+    #[test]
+    fn detailed_push_replaces_same_key_and_grades_duration() {
+        let mut q = WindowToastQueue::default();
+        let now = Instant::now();
+        q.push_detailed_with_duration(
+            "account-verify",
+            ToastKind::Info,
+            "正在验证…",
+            None,
+            None,
+            TRANSIENT_TOAST_DURATION,
+        );
+        q.push_detailed_with_duration(
+            "account-verify",
+            ToastKind::Success,
+            "验证成功",
+            Some("详情".into()),
+            None,
+            ERROR_TOAST_DURATION,
+        );
+        q.push_detailed_with_duration(
+            "worker-error",
+            ToastKind::Error,
+            "连接失败",
+            None,
+            None,
+            ERROR_TOAST_DURATION,
+        );
+        let vis = q.visible();
+        assert_eq!(vis.len(), 2);
+        let verify = vis.iter().find(|t| t.key == "account-verify").unwrap();
+        assert_eq!(verify.kind, ToastKind::Success);
+        assert_eq!(verify.message.as_ref(), "验证成功");
+        assert_eq!(verify.detail.as_deref(), Some("详情"));
+        let exp = verify.expires_at.unwrap();
+        assert!(exp > now + Duration::from_secs(7));
+        assert!(exp <= now + ERROR_TOAST_DURATION + Duration::from_millis(100));
+        let err = vis.iter().find(|t| t.key == "worker-error").unwrap();
+        assert!(err.expires_at.unwrap() > now + Duration::from_secs(7));
+        assert!(q.prune_expired(now + Duration::from_secs(9)));
+        assert!(q.visible().is_empty());
+    }
+
+    #[test]
+    fn open_folder_action_is_carried_with_action_duration() {
+        let path = std::path::PathBuf::from("C:/tmp/backup.toml");
+        let mut q = WindowToastQueue::default();
+        let now = Instant::now();
+        q.push_detailed_with_duration(
+            "pref-backup",
+            ToastKind::Success,
+            "配置备份已导出",
+            Some("C:/tmp/backup.toml".into()),
+            Some(ToastAction {
+                label: "打开文件夹".into(),
+                primary: false,
+                kind: ToastActionKind::OpenFolder { path: path.clone() },
+            }),
+            ACTION_TOAST_DURATION,
+        );
+        let vis = q.visible();
+        assert_eq!(vis.len(), 1);
+        let action = vis[0].action.as_ref().unwrap();
+        assert_eq!(action.kind, ToastActionKind::OpenFolder { path });
+        assert!(vis[0].expires_at.unwrap() > now + Duration::from_secs(9));
+        assert!(
+            vis[0].expires_at.unwrap() <= now + ACTION_TOAST_DURATION + Duration::from_millis(100)
+        );
     }
 }

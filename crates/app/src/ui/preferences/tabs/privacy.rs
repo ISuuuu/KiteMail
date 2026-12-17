@@ -4,7 +4,6 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{h_flex, v_flex, Disableable};
-use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, px, AnyElement, AppContext, Context, Entity, FontWeight, IntoElement, ParentElement,
     SharedString, Styled, Window,
@@ -14,8 +13,8 @@ use kitemail_mail_core::{app_lock, config, secrets};
 use crate::app::HylkiApp;
 use crate::theme::HylkiPalette;
 use crate::ui::preferences::widgets::{
-    bool_switch, combo_button, feedback_banner_dismissible, is_hit, labeled_field, lookup_label,
-    prefs_switch_row, segmented_control, setting_group, setting_row, CARD_MAX_WIDTH,
+    bool_switch, combo_button, is_hit, labeled_field, lookup_label, prefs_switch_row,
+    segmented_control, setting_group, setting_row, CARD_MAX_WIDTH,
 };
 use crate::ui::preferences::SettingsWindow;
 
@@ -64,7 +63,6 @@ pub(crate) struct PrivacyTabState {
     pub(crate) new_input: Entity<InputState>,
     pub(crate) confirm_input: Entity<InputState>,
     pub(crate) busy: bool,
-    pub(crate) feedback: Option<(bool, SharedString)>,
 }
 
 impl PrivacyTabState {
@@ -148,7 +146,6 @@ impl PrivacyTabState {
             new_input,
             confirm_input,
             busy: false,
-            feedback: None,
         }
     }
 }
@@ -187,7 +184,6 @@ impl SettingsWindow {
             return;
         }
         tab.form_mode = mode;
-        tab.feedback = None;
         let new_in = tab.new_input.clone();
         let cur_in = tab.current_input.clone();
         self.clear_app_lock_inputs(window, cx);
@@ -276,10 +272,7 @@ impl SettingsWindow {
             AppLockFormMode::Closed => return,
         };
         if let Some(err) = validation_err {
-            if let Some(tab) = self.tabs.privacy.as_mut() {
-                tab.feedback = Some((false, err));
-            }
-            cx.notify();
+            self.push_feedback_toast("pref-privacy-lock", false, err, cx);
             return;
         }
 
@@ -289,7 +282,6 @@ impl SettingsWindow {
         };
         if let Some(tab) = self.tabs.privacy.as_mut() {
             tab.busy = true;
-            tab.feedback = None;
         }
         cx.notify();
 
@@ -356,14 +348,10 @@ impl SettingsWindow {
                             app.lock_error = None;
                         });
                         win.close_app_lock_form(None, cx);
-                        if let Some(tab) = win.tabs.privacy.as_mut() {
-                            tab.feedback = Some((true, SharedString::from(msg)));
-                        }
+                        win.push_feedback_toast("pref-privacy-lock", true, msg, cx);
                     }
                     Err(err) => {
-                        if let Some(tab) = win.tabs.privacy.as_mut() {
-                            tab.feedback = Some((false, SharedString::from(err)));
-                        }
+                        win.push_feedback_toast("pref-privacy-lock", false, err, cx);
                     }
                 }
                 cx.notify();
@@ -605,22 +593,6 @@ pub(crate) fn render_privacy(
         }
         form = form.child(fields);
 
-        let win_fb_form = cx.entity();
-        let form_feedback = feedback_banner_dismissible(
-            "privacy-form-feedback-dismiss",
-            tab.feedback.as_ref(),
-            p,
-            move |_, cx| {
-                win_fb_form.update(cx, |this, cx| {
-                    if let Some(tab) = this.tabs.privacy.as_mut() {
-                        tab.feedback = None;
-                        cx.notify();
-                    }
-                });
-            },
-        );
-        form = form.when_some(form_feedback, |el, fb| el.child(fb));
-
         let submit_btn = if danger_submit {
             Button::new("btn-app-lock-submit").danger()
         } else {
@@ -638,9 +610,6 @@ pub(crate) fn render_privacy(
                         .disabled(tab.busy)
                         .label("取消")
                         .on_click(cx.listener(|this, _, window, cx| {
-                            if let Some(tab) = this.tabs.privacy.as_mut() {
-                                tab.feedback = None;
-                            }
                             this.close_app_lock_form(Some(window), cx);
                         })),
                 )
@@ -721,25 +690,7 @@ pub(crate) fn render_privacy(
         ),
     ]);
 
-    let mut stack = v_flex().w_full().max_w(px(CARD_MAX_WIDTH)).gap_5();
-
-    if tab.form_mode == AppLockFormMode::Closed {
-        let win_fb = cx.entity();
-        let closed_feedback = feedback_banner_dismissible(
-            "privacy-feedback-dismiss",
-            tab.feedback.as_ref(),
-            p,
-            move |_, cx| {
-                win_fb.update(cx, |this, cx| {
-                    if let Some(tab) = this.tabs.privacy.as_mut() {
-                        tab.feedback = None;
-                        cx.notify();
-                    }
-                });
-            },
-        );
-        stack = stack.when_some(closed_feedback, |el, fb| el.child(fb));
-    }
+    let stack = v_flex().w_full().max_w(px(CARD_MAX_WIDTH)).gap_5();
 
     let remote_banner_disabled = !prefs.block_remote_images;
     let current_receipt = match prefs.read_receipt_policy.as_str() {
