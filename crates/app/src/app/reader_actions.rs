@@ -1005,7 +1005,6 @@ impl HylkiApp {
             self.bump_selected_detail_rev();
         }
         self.reader_translations.clear();
-        self.reader_detected_languages.clear();
         self.reader_session.reader_translation_generation = self
             .reader_session
             .reader_translation_generation
@@ -1042,10 +1041,8 @@ impl HylkiApp {
             self.reader_session
                 .collapsed_thread_cards
                 .remove(&detail.id);
-            self.reader_detected_languages.remove(&detail.id);
         } else {
             self.reader_translations.clear();
-            self.reader_detected_languages.clear();
             self.reader_session.reader_translation_generation = self
                 .reader_session
                 .reader_translation_generation
@@ -1279,26 +1276,6 @@ impl HylkiApp {
         .detach();
     }
 
-    /// 离线检测指定卡片正文语种并按正文长度做会话内缓存。
-    pub(crate) fn detect_message_language(
-        &mut self,
-        msg_id: u32,
-        body_html: Option<&str>,
-        body_text: &str,
-    ) -> Option<String> {
-        let src = crate::ui::translate::detection_source(body_html, body_text);
-        let len = src.len();
-        if let Some((cached_len, cached_lang)) = self.reader_detected_languages.get(&msg_id) {
-            if *cached_len == len {
-                return cached_lang.clone();
-            }
-        }
-        let detected = kitemail_mail_core::translate::detect(src);
-        self.reader_detected_languages
-            .insert(msg_id, (len, detected.clone()));
-        detected
-    }
-
     /// 判断指定卡片是否受 OpenPGP 加密保护（加密邮件严禁外发给第三方翻译服务）。
     pub(crate) fn is_message_encrypted(
         &self,
@@ -1422,11 +1399,21 @@ impl HylkiApp {
         if state.msg_id != msg_id || state.generation != generation {
             return;
         }
-        state.run = match result {
-            Ok(msg) => crate::ui::translate::TranslateRunState::Done(msg),
-            Err(err) => crate::ui::translate::TranslateRunState::Failed(err),
+        let failure = match result {
+            Ok(msg) => {
+                state.run = crate::ui::translate::TranslateRunState::Done(msg);
+                None
+            }
+            Err(err) => {
+                let message = format!("翻译失败：{err}");
+                state.run = crate::ui::translate::TranslateRunState::Failed(err);
+                Some(message)
+            }
         };
         cx.notify();
+        if let Some(message) = failure {
+            self.push_toast("translate-failed", ToastKind::Error, message, None, cx);
+        }
     }
 
     /// 译文 / 原文回切（指定卡片）。

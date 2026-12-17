@@ -839,7 +839,6 @@ impl HylkiApp {
         self.webview.popup_occlusion_sources.clear();
         self.reader_popup_open = false;
         self.reader_translations.clear();
-        self.reader_detected_languages.clear();
         self.reader_session.reader_translation_generation = self
             .reader_session
             .reader_translation_generation

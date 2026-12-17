@@ -75,7 +75,6 @@ pub(crate) struct MessageWindow {
     last_rem_scale: u32,
     translation: Option<ui_translate::ReaderTranslationState>,
     translation_generation: u64,
-    detected_language: Option<Option<String>>,
     webview_translation_sig: Option<(u64, bool, bool)>,
 }
 
@@ -298,7 +297,6 @@ impl MessageWindow {
                         this.cached_body = None;
                         this.webview.appearance = None;
                         this.text_states.clear();
-                        this.detected_language = None;
                         state_synced = true;
                     }
                 }
@@ -388,7 +386,6 @@ impl MessageWindow {
             last_rem_scale: initial_scale,
             translation: None,
             translation_generation: 0,
-            detected_language: None,
             webview_translation_sig: None,
         }
     }
@@ -468,12 +465,28 @@ impl MessageWindow {
                         if st.generation != generation {
                             return;
                         }
-                        st.run = match result {
-                            Ok(msg) => ui_translate::TranslateRunState::Done(msg),
-                            Err(err) => ui_translate::TranslateRunState::Failed(err),
+                        let failure = match result {
+                            Ok(msg) => {
+                                st.run = ui_translate::TranslateRunState::Done(msg);
+                                None
+                            }
+                            Err(err) => {
+                                let message = format!("翻译失败：{err}");
+                                st.run = ui_translate::TranslateRunState::Failed(err);
+                                Some(message)
+                            }
                         };
                         win.cached_body = None;
                         cx.notify();
+                        if let Some(message) = failure {
+                            win.push_toast(
+                                "popout-translate-failed",
+                                ToastKind::Error,
+                                message,
+                                None,
+                                cx,
+                            );
+                        }
                     });
                 })
                 .detach();
@@ -485,13 +498,6 @@ impl MessageWindow {
     fn toggle_translation_visibility(&mut self, cx: &mut Context<Self>) {
         if let Some(st) = self.translation.as_mut() {
             st.show_translation = !st.show_translation;
-            self.cached_body = None;
-            cx.notify();
-        }
-    }
-
-    fn dismiss_translation(&mut self, cx: &mut Context<Self>) {
-        if self.translation.take().is_some() {
             self.cached_body = None;
             cx.notify();
         }
@@ -753,24 +759,6 @@ impl Render for MessageWindow {
         };
         let encrypted = self.is_encrypted();
         let tr_engine = EngineKind::from_config(&self.prefs.translation_engine);
-        if self.translation.is_none()
-            && self.detected_language.is_none()
-            && self.prefs.translation_offer_reader
-            && tr_engine.is_some()
-            && !encrypted
-        {
-            let src = ui_translate::detection_source(d.body_html.as_deref(), &d.body_text);
-            self.detected_language = Some(translate::detect(src));
-        }
-        let tr_detected = self.detected_language.as_ref().and_then(|o| o.as_deref());
-        let tr_banner_spec = ui_translate::reader_banner_spec(
-            self.translation.as_ref(),
-            tr_detected,
-            self.prefs.translation_offer_reader,
-            tr_engine,
-            &self.prefs.translation_target_language,
-            encrypted,
-        );
         let tr_menu_label = if encrypted {
             None
         } else {
@@ -1382,23 +1370,6 @@ impl Render for MessageWindow {
                                     .child(SharedString::from(formatted_date)),
                             ),
                     )
-                    .when_some(tr_banner_spec, |el, spec| {
-                        el.child(ui_translate::render_reader_banner(
-                            ("popout", d.id),
-                            spec,
-                            &p,
-                            |this: &mut MessageWindow, _, cx| {
-                                this.request_translation(true, cx);
-                            },
-                            |this: &mut MessageWindow, _, cx| {
-                                this.toggle_translation_visibility(cx);
-                            },
-                            |this: &mut MessageWindow, _, cx| {
-                                this.dismiss_translation(cx);
-                            },
-                            cx,
-                        ))
-                    })
                     .when_some(d.pgp_status.clone(), |el, pgp_status| {
                         let pgp_account_id = d.account_id;
                         let pgp_msg_id = d.id;

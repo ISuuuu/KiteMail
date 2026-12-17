@@ -869,7 +869,6 @@ impl HylkiApp {
             compose_cloud_prompt: None,
             compose_cloud_busy: 0,
             reader_translations: HashMap::new(),
-            reader_detected_languages: HashMap::new(),
             compose_translation: None,
             compose_field_errors: ComposeFieldErrors::default(),
             compose_template_error: None,

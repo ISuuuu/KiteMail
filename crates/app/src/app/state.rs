@@ -1693,8 +1693,6 @@ pub(crate) struct HylkiApp {
     pub(crate) compose_cloud_busy: usize,
     /// 阅读端翻译状态（按卡片 msg_id 绑定，支持原位显示译文与回切原文）。
     pub(crate) reader_translations: HashMap<u32, crate::ui::translate::ReaderTranslationState>,
-    /// 阅读端离线语种检测缓存（`msg_id -> (文本长度, 检出语言)`），切邮件时清空。
-    pub(crate) reader_detected_languages: HashMap<u32, (usize, Option<String>)>,
     /// 写信端翻译预览状态（先预览译文再应用，可撤销恢复原文）。
     pub(crate) compose_translation: Option<crate::ui::translate::ComposeTranslationState>,
     /// 写信字段内联校验错误与模板保存内联错误。

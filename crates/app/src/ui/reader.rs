@@ -452,10 +452,6 @@ fn render_message_card(
     } else {
         (body_text, body_html)
     };
-    let card_encrypted = app
-        .selected_message
-        .as_ref()
-        .is_some_and(|d| app.is_message_encrypted(d, msg_id));
     let card_pgp_status = app.selected_message.as_ref().and_then(|d| {
         d.thread_messages
             .iter()
@@ -674,23 +670,6 @@ fn render_message_card(
                     ),
             )
         })
-        // 原位翻译提示/控制条（原文状态下不显示，避免干扰源码检查）。
-        .when_some(
-            if show_raw_source {
-                None
-            } else {
-                crate::ui::translate::render_reader_section(
-                    app,
-                    msg_id,
-                    body_html,
-                    body_text,
-                    card_encrypted,
-                    p,
-                    cx,
-                )
-            },
-            |card, section| card.child(section),
-        )
         .when_some(
             if show_raw_source {
                 None
@@ -1136,7 +1115,13 @@ pub(crate) fn render_with_pane_top(
     // 阅读器窗格可用宽度（不是整个窗口宽度）判定；「始终折叠」与专注模式折叠走
     // 同一个渲染条件。配置之外的固定工具（复制正文、新窗口）也参与折叠。
     let layout = app.prefs.reader_toolbar();
-    let extra_actions = 2;
+    let tr_msg_id = detail.id;
+    let tr_action = card_translation_menu_action(app, &detail, detail.id);
+    let tr_showing = app
+        .reader_translations
+        .get(&detail.id)
+        .is_some_and(|st| st.show_translation);
+    let extra_actions = if tr_action.is_some() { 3 } else { 2 };
     let move_account_id = detail.account_id;
     let move_message_id = detail.id;
     let current_folder_path = detail.folder_path.clone();
@@ -1316,8 +1301,6 @@ pub(crate) fn render_with_pane_top(
             app.prefs.use_gravatar.hash(&mut hasher);
             app.prefs.sender_logos.hash(&mut hasher);
             app.prefs.translation_engine.hash(&mut hasher);
-            app.prefs.translation_target_language.hash(&mut hasher);
-            app.prefs.translation_offer_reader.hash(&mut hasher);
             body_pending.hash(&mut hasher);
             for tm in &detail.thread_messages {
                 tm.id.hash(&mut hasher);
@@ -1374,11 +1357,9 @@ pub(crate) fn render_with_pane_top(
             let tr_engine = kitemail_mail_core::translate::EngineKind::from_config(
                 &app.prefs.translation_engine,
             );
-            let tr_offer = app.prefs.translation_offer_reader;
             let mut card_meta: Vec<(
                 ReceiptCardState,
                 kitemail_mail_core::verify::SpoofWarning,
-                Option<String>,
                 bool,
             )> = Vec::with_capacity(detail.thread_messages.len());
             for tm in &detail.thread_messages {
@@ -1414,58 +1395,42 @@ pub(crate) fn render_with_pane_top(
                     },
                 );
                 let encrypted = app.is_message_encrypted(&detail, tm.id);
-                let detected_language = if tr_offer
-                    && tr_engine.is_some()
-                    && !encrypted
-                    && !app.reader_translations.contains_key(&tm.id)
-                {
-                    app.detect_message_language(tm.id, tm.body_html.as_deref(), &tm.body_text)
-                } else {
-                    None
-                };
-                card_meta.push((receipt_card, spoof, detected_language, encrypted));
+                card_meta.push((receipt_card, spoof, encrypted));
             }
             let inputs: Vec<ThreadCardRenderInput<'_>> = detail
                 .thread_messages
                 .iter()
                 .zip(card_meta)
-                .map(
-                    |(tm, (receipt_card, spoof, detected_language, encrypted))| {
-                        let is_current = tm.id == detail.id;
-                        let is_collapsed =
-                            app.reader_session.collapsed_thread_cards.contains(&tm.id);
-                        let card_dark = app
-                            .reader_session
-                            .message_bg_picks
-                            .get(&tm.id)
-                            .copied()
-                            .or(forced_theme_bg)
-                            .unwrap_or(app.dark_mode);
-                        ThreadCardRenderInput {
-                            message: tm,
-                            is_current,
-                            is_collapsed,
-                            show_raw_source: app
-                                .reader_session
-                                .raw_source_message_ids
-                                .contains(&tm.id),
-                            block_remote: !app.remote_images_allowed(tm.id),
-                            card_dark,
-                            card_pending: is_current && body_pending,
-                            eml_exporting: app.pending_eml_export == Some(tm.id),
-                            spoof,
-                            unsubscribe_url: if is_current {
-                                detail.unsubscribe_url.as_deref()
-                            } else {
-                                None
-                            },
-                            receipt_card,
-                            translation: app.reader_translations.get(&tm.id),
-                            detected_language,
-                            encrypted,
-                        }
-                    },
-                )
+                .map(|(tm, (receipt_card, spoof, encrypted))| {
+                    let is_current = tm.id == detail.id;
+                    let is_collapsed = app.reader_session.collapsed_thread_cards.contains(&tm.id);
+                    let card_dark = app
+                        .reader_session
+                        .message_bg_picks
+                        .get(&tm.id)
+                        .copied()
+                        .or(forced_theme_bg)
+                        .unwrap_or(app.dark_mode);
+                    ThreadCardRenderInput {
+                        message: tm,
+                        is_current,
+                        is_collapsed,
+                        show_raw_source: app.reader_session.raw_source_message_ids.contains(&tm.id),
+                        block_remote: !app.remote_images_allowed(tm.id),
+                        card_dark,
+                        card_pending: is_current && body_pending,
+                        eml_exporting: app.pending_eml_export == Some(tm.id),
+                        spoof,
+                        unsubscribe_url: if is_current {
+                            detail.unsubscribe_url.as_deref()
+                        } else {
+                            None
+                        },
+                        receipt_card,
+                        translation: app.reader_translations.get(&tm.id),
+                        encrypted,
+                    }
+                })
                 .collect();
             let initial_anchor = app
                 .webview
@@ -1487,8 +1452,6 @@ pub(crate) fn render_with_pane_top(
                 demo_mode: app.demo_mode,
                 initial_anchor,
                 translation_engine: tr_engine,
-                translation_offer_reader: tr_offer,
-                translation_target: &app.prefs.translation_target_language,
             };
             let (document, any_remote_allowed) = build_thread_document(&ctx);
             app.webview.reader_webview_key = Some(key);
@@ -2011,6 +1974,25 @@ pub(crate) fn render_with_pane_top(
                                 )),
                             )
                         })
+                        .when(!folded && tr_action.is_some(), |el| {
+                            let (lbl, is_toggle) = tr_action.unwrap();
+                            el.child(
+                                Button::new("reader-translate")
+                                    .ghost()
+                                    .compact()
+                                    .icon(IconName::Globe)
+                                    .disabled(lbl == "正在翻译…")
+                                    .selected(tr_showing)
+                                    .tooltip(lbl)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if is_toggle {
+                                            this.toggle_reader_translation_visibility(tr_msg_id, cx);
+                                        } else {
+                                            this.request_reader_translation(tr_msg_id, true, cx);
+                                        }
+                                    })),
+                            )
+                        })
                         .when(folded, |el| {
                             let popup_entity = cx.entity();
                             let fold_plan = tb_plan.clone();
@@ -2019,6 +2001,7 @@ pub(crate) fn render_with_pane_top(
                             let fold_menu = tb_menu.clone();
                             let e_copy = entity_for_overflow.clone();
                             let e_pop = entity_for_overflow.clone();
+                            let e_tr = entity_for_overflow.clone();
                             el.child(
                                 Button::new("reader-overflow")
                                     .ghost()
@@ -2026,7 +2009,7 @@ pub(crate) fn render_with_pane_top(
                                     .icon(IconName::Ellipsis)
                                     .tooltip("更多邮件操作")
                                     .dropdown_menu(move |menu, window, cx| {
-                                        let menu = reader_toolbar::append_overflow(
+                                        let mut menu = reader_toolbar::append_overflow(
                                             menu,
                                             &fold_plan,
                                             &fold_context,
@@ -2035,6 +2018,27 @@ pub(crate) fn render_with_pane_top(
                                             window,
                                             cx,
                                         );
+                                        if let Some((lbl, is_toggle)) = tr_action {
+                                            let e_tr = e_tr.clone();
+                                            menu = menu.separator().item(
+                                                PopupMenuItem::new(lbl)
+                                                    .disabled(lbl == "正在翻译…")
+                                                    .icon(Icon::new(IconName::Globe))
+                                                    .on_click(move |_, _, cx| {
+                                                        e_tr.update(cx, |app, cx| {
+                                                            if is_toggle {
+                                                                app.toggle_reader_translation_visibility(
+                                                                    tr_msg_id, cx,
+                                                                );
+                                                            } else {
+                                                                app.request_reader_translation(
+                                                                    tr_msg_id, true, cx,
+                                                                );
+                                                            }
+                                                        });
+                                                    }),
+                                            );
+                                        }
                                         let e_copy = e_copy.clone();
                                         let e_pop = e_pop.clone();
                                         menu.separator()
