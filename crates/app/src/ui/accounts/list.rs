@@ -53,6 +53,7 @@ pub(super) fn account_protocol_badge(auth_backend: AuthBackend) -> (&'static str
         AuthBackend::MicrosoftGraphOAuth2 => ("OAuth2", true),
         AuthBackend::Password => ("IMAP", false),
         AuthBackend::Pop3Smtp => ("POP3", false),
+        AuthBackend::Jmap => ("JMAP", false),
     }
 }
 
@@ -94,46 +95,45 @@ pub(crate) fn render_list_page(
         .overflow_hidden();
 
     if accounts_list.is_empty() {
-        card =
-            card.child(
-                v_flex()
-                    .w_full()
-                    .py_10()
-                    .px_4()
-                    .items_center()
-                    .justify_center()
-                    .gap_2()
-                    .child(
-                        Icon::new(IconName::CircleUser)
-                            .with_size(px(32.0))
-                            .text_color(muted_fg),
+        card = card.child(
+            v_flex()
+                .w_full()
+                .py_10()
+                .px_4()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .child(
+                    Icon::new(IconName::CircleUser)
+                        .with_size(px(32.0))
+                        .text_color(muted_fg),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(text)
+                        .child("尚未添加任何邮箱账号"),
+                )
+                .child(div().text_xs().text_color(muted_fg).child(
+                    "支持 Microsoft 365 / Outlook OAuth2 及主流 IMAP / POP3 / JMAP / SMTP 服务商",
+                ))
+                .when(!demo_mode, |el| {
+                    let on_new_empty = on_new.clone();
+                    el.child(
+                        div().pt_1().child(
+                            Button::new("acct-empty-add")
+                                .primary()
+                                .compact()
+                                .icon(IconName::Plus)
+                                .label("添加账号…")
+                                .on_click(move |_, window, cx| {
+                                    on_new_empty(window, cx);
+                                }),
+                        ),
                     )
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(text)
-                            .child("尚未添加任何邮箱账号"),
-                    )
-                    .child(div().text_xs().text_color(muted_fg).child(
-                        "支持 Microsoft 365 / Outlook OAuth2 及主流 IMAP / POP3 / SMTP 服务商",
-                    ))
-                    .when(!demo_mode, |el| {
-                        let on_new_empty = on_new.clone();
-                        el.child(
-                            div().pt_1().child(
-                                Button::new("acct-empty-add")
-                                    .primary()
-                                    .compact()
-                                    .icon(IconName::Plus)
-                                    .label("添加账号…")
-                                    .on_click(move |_, window, cx| {
-                                        on_new_empty(window, cx);
-                                    }),
-                            ),
-                        )
-                    }),
-            );
+                }),
+        );
     } else {
         let total = accounts_list.len();
         for (idx, acc) in accounts_list.iter().enumerate() {

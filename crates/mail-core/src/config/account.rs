@@ -25,6 +25,7 @@ pub enum AuthBackend {
     Password,
     MicrosoftGraphOAuth2,
     Pop3Smtp,
+    Jmap,
 }
 
 fn default_pop3_port() -> u16 {
@@ -156,6 +157,12 @@ pub struct AccountConfig {
     /// POP3 在服务端保留副本的天数；`Some(n)` 表示在首次同步 `n` 天后自动从服务器删除。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pop3_delete_after_days: Option<u32>,
+    /// JMAP 服务根地址或 `.well-known/jmap` 发现地址（`auth_backend == Jmap` 时使用）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub jmap_url: String,
+    /// JMAP 认证用户名（留空按 Bearer Token 模式认证；非空按 HTTP Basic 模式认证）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub jmap_username: String,
     pub smtp_host: String,
     pub smtp_port: u16,
     pub smtp_security: SecurityMode,
@@ -301,6 +308,8 @@ impl Default for AccountConfig {
             pop3_username: String::new(),
             pop3_leave_on_server: true,
             pop3_delete_after_days: None,
+            jmap_url: String::new(),
+            jmap_username: String::new(),
             smtp_host: String::new(),
             smtp_port: 465,
             smtp_security: SecurityMode::Tls,
@@ -456,6 +465,10 @@ pub fn same_server_endpoints(a: &AccountConfig, b: &AccountConfig) -> bool {
                 && a.pop3_port == b.pop3_port
                 && a.pop3_security == b.pop3_security
                 && a.pop3_username.trim() == b.pop3_username.trim()
+        }
+        AuthBackend::Jmap => {
+            a.jmap_url.trim().eq_ignore_ascii_case(b.jmap_url.trim())
+                && a.jmap_username.trim() == b.jmap_username.trim()
         }
         AuthBackend::Password | AuthBackend::MicrosoftGraphOAuth2 => {
             a.imap_host.trim().eq_ignore_ascii_case(b.imap_host.trim())

@@ -369,6 +369,29 @@ pub(super) async fn push_message_flag_to_server(
             .await
             .unwrap_or_else(|e| Err(format!("Graph 任务异常: {e}")))
         }
+        AuthBackend::Jmap => {
+            let Some(remote_id) = remote_id else {
+                return Ok(());
+            };
+            let (session, auth) = load_jmap_session_and_auth(data_dir, account, false).await?;
+            let update = match kind {
+                MessageFlagKind::Seen => jmap::JmapEmailUpdate {
+                    seen: Some(value),
+                    ..Default::default()
+                },
+                MessageFlagKind::Flagged => jmap::JmapEmailUpdate {
+                    flagged: Some(value),
+                    ..Default::default()
+                },
+            };
+            tokio::task::spawn_blocking(move || {
+                let updates = HashMap::from([(remote_id, update)]);
+                jmap::set_emails(&session, &auth, None, &updates, &[])
+                    .and_then(|res| res.ensure_all_succeeded())
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("JMAP 状态更新任务异常: {e}")))
+        }
         AuthBackend::Pop3Smtp => Ok(()),
         AuthBackend::Password => {
             let sec = load_account_secrets_async(data_dir, account).await?;
@@ -422,13 +445,16 @@ async fn apply_filter_flag(
     value: bool,
     batch_session: &mut BatchImapSession,
 ) -> Result<(), String> {
-    let is_graph = account.auth_backend == AuthBackend::MicrosoftGraphOAuth2;
+    let uses_remote_id = matches!(
+        account.auth_backend,
+        AuthBackend::MicrosoftGraphOAuth2 | AuthBackend::Jmap
+    );
     let msg_id = row.message_id;
     let account_id = account.id;
     let fp = row.folder_path.clone();
     let (remote_id, expected_uid_validity) = cache
         .run(move |c| {
-            if is_graph {
+            if uses_remote_id {
                 Ok((c.get_message_remote_id(msg_id).ok().flatten(), None))
             } else {
                 Ok((None, cached_folder_uid_validity(c, account_id, &fp)))
@@ -530,7 +556,10 @@ pub(super) async fn run_filter_rules_in_folder_with_session(
         })
         .cloned()
         .collect();
-    let monotonic_uid = account.auth_backend != AuthBackend::MicrosoftGraphOAuth2;
+    let monotonic_uid = !matches!(
+        account.auth_backend,
+        AuthBackend::MicrosoftGraphOAuth2 | AuthBackend::Jmap
+    );
     let account_id = account.id;
     let account_email = account.email.clone();
     let now = chrono::Utc::now().timestamp();

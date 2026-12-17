@@ -648,6 +648,16 @@ fn credential_config_dir() -> std::path::PathBuf {
 }
 
 fn endpoint_fingerprint(account: &crate::config::AccountConfig) -> Result<String, String> {
+    if account.auth_backend == crate::config::AuthBackend::Jmap {
+        let fields = (
+            normalize_credential_email(&account.email),
+            &account.auth_backend,
+            account.jmap_url.trim().to_ascii_lowercase(),
+            account.jmap_username.trim(),
+        );
+        let encoded = serde_json::to_vec(&fields).map_err(|e| format!("生成凭据绑定失败: {e}"))?;
+        return Ok(format!("{:x}", Sha256::digest(encoded)));
+    }
     let fields = (
         normalize_credential_email(&account.email),
         &account.auth_backend,

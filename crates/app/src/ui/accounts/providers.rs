@@ -10,6 +10,7 @@ pub(crate) enum ProviderKind {
     Manual,
     Microsoft,
     Pop3,
+    Jmap,
     Preset,
 }
 
@@ -32,7 +33,7 @@ pub(crate) struct AccountProvider {
     pub hint: &'static str,
 }
 
-/// 服务商下拉菜单全部条目（共 18 项：IMAP 手动 + Microsoft OAuth2 + POP3 手动 + 国内常用/主流 IMAP 预设）。
+/// 服务商下拉菜单全部条目（共 19 项：IMAP 手动 + Microsoft OAuth2 + POP3 手动 + JMAP + 国内常用/主流 IMAP 预设）。
 pub(crate) const ACCOUNT_PROVIDERS: &[AccountProvider] = &[
     AccountProvider {
         id: "manual",
@@ -81,6 +82,22 @@ pub(crate) const ACCOUNT_PROVIDERS: &[AccountProvider] = &[
         smtp_port: 465,
         smtp_tls: true,
         hint: "手动填写邮件服务商提供的 POP3 与 SMTP 服务器地址和端口。",
+    },
+    AccountProvider {
+        id: "jmap",
+        label: "JMAP（Fastmail / Stalwart 等）",
+        kind: ProviderKind::Jmap,
+        brand: None,
+        featured_on_welcome: false,
+        imap_host: "",
+        imap_port: 993,
+        imap_tls: true,
+        pop3_port: 995,
+        pop3_tls: true,
+        smtp_host: "",
+        smtp_port: 465,
+        smtp_tls: true,
+        hint: "支持标准 RFC 8620/8621 JMAP 服务（自动访问 .well-known/jmap，收发均经 HTTPS 完成）。",
     },
     AccountProvider {
         id: "qq",
@@ -326,10 +343,12 @@ pub(crate) const ACCOUNT_PROVIDERS: &[AccountProvider] = &[
 
 /// 按账号配置与邮箱域名推断品牌图标 ID（对应 `brands/<id>.png`）。
 pub(crate) fn brand_for_account(acc: &AccountConfig) -> Option<&'static str> {
-    let (host, port) = if acc.auth_backend == AuthBackend::Pop3Smtp {
-        (acc.pop3_host.as_str(), acc.pop3_port)
-    } else {
-        (acc.imap_host.as_str(), acc.imap_port)
+    let (host, port) = match acc.auth_backend {
+        AuthBackend::Pop3Smtp => (acc.pop3_host.as_str(), acc.pop3_port),
+        AuthBackend::Jmap => (acc.jmap_url.as_str(), 443),
+        AuthBackend::Password | AuthBackend::MicrosoftGraphOAuth2 => {
+            (acc.imap_host.as_str(), acc.imap_port)
+        }
     };
     brand_for_account_fields(acc.auth_backend, host, port, &acc.email)
 }
@@ -432,6 +451,12 @@ pub(crate) fn provider_index_for_account(acc: &AccountConfig) -> usize {
             .iter()
             .position(|p| p.kind == ProviderKind::Pop3)
             .unwrap_or(2);
+    }
+    if acc.auth_backend == AuthBackend::Jmap {
+        return ACCOUNT_PROVIDERS
+            .iter()
+            .position(|p| p.kind == ProviderKind::Jmap)
+            .unwrap_or(3);
     }
     let host = acc.imap_host.trim().to_ascii_lowercase();
     if host == "127.0.0.1" && acc.imap_port == 1143 {

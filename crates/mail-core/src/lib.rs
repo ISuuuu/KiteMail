@@ -21,8 +21,7 @@ pub mod html_sanitize;
 pub mod imap_client;
 pub mod inline;
 pub mod invite;
-/// 实验性 JMAP 客户端（默认发布构建隐藏；需启用 `experimental-protocols` 特性或测试构建）。
-#[cfg(any(test, feature = "experimental-protocols"))]
+/// JMAP 客户端（RFC 8620 / RFC 8621）。
 pub mod jmap;
 pub mod link_clean;
 /// 本机 Maildir / Mbox 归档存储（"On This Computer"）。
