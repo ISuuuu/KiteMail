@@ -819,6 +819,7 @@ impl HylkiApp {
             current_page,
             selected_message,
             selected_message_ids: HashSet::new(),
+            selection_anchor_id: None,
             drafts: Vec::new(),
             templates: Vec::new(),
             outbox_by_account: BTreeMap::new(),
@@ -3314,6 +3315,7 @@ impl HylkiApp {
                         }
                         app.clear_selected_message();
                         app.selected_message_ids.clear();
+                        app.selection_anchor_id = None;
                         app.active_smart_folder_id = None;
                         app.active_tag_filter = None;
                         app.folders_by_account.clear();

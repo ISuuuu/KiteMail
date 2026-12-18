@@ -204,6 +204,59 @@ pub(crate) struct ListViewModel {
     pub(crate) has_visible_rows: bool,
 }
 
+/// 从当前可见列表视图模型提取所有邮件 ID（含分页项、服务端搜索项与展开后的会话子邮件）。
+pub(crate) fn visible_message_ids_from_model(model: &ListViewModel) -> Vec<u32> {
+    model
+        .rows
+        .iter()
+        .filter_map(|row| match row.kind {
+            ListRowKind::Message { message_id, .. }
+            | ListRowKind::ThreadChild { message_id, .. } => Some(message_id),
+            ListRowKind::DateHeader { .. } | ListRowKind::Draft { .. } => None,
+        })
+        .collect()
+}
+
+/// 计算 Shift+点击范围多选结果，返回 `(新的选中集合, 新的锚点 ID)`。
+pub(crate) fn compute_shift_range_selection(
+    visible_ids: &[u32],
+    anchor_id: Option<u32>,
+    target_id: u32,
+    additive: bool,
+    existing: &HashSet<u32>,
+) -> (HashSet<u32>, u32) {
+    let mut selected = if additive {
+        existing.clone()
+    } else {
+        HashSet::new()
+    };
+    if let (Some(anchor), Some(target_idx)) = (
+        anchor_id,
+        visible_ids.iter().position(|&id| id == target_id),
+    ) {
+        if let Some(anchor_idx) = visible_ids.iter().position(|&id| id == anchor) {
+            let (start, end) = if anchor_idx <= target_idx {
+                (anchor_idx, target_idx)
+            } else {
+                (target_idx, anchor_idx)
+            };
+            for &id in &visible_ids[start..=end] {
+                selected.insert(id);
+            }
+            return (selected, anchor);
+        }
+    }
+    selected.insert(target_id);
+    (selected, target_id)
+}
+
+fn format_menu_label(base: &str, bulk_count: Option<usize>) -> String {
+    match bulk_count {
+        Some(n) if n > 1 => format!("{base} ({n})"),
+        _ => base.to_string(),
+    }
+}
+
 /// 缓存的列表视图模型与结构签名，命中时跳过筛选/去重/日期分组/树展开重算。
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ListViewModelCache {
@@ -662,6 +715,7 @@ fn row_context_menu(
             msg_tags,
             msg_sender,
             msg_subject,
+            bulk_count,
         ) = {
             let app = entity.read(cx);
             let account_folders: Vec<(String, String)> = app
@@ -691,6 +745,9 @@ fn row_context_menu(
                 })
                 .collect();
             let summary = app.find_list_summary(message_id);
+            let bulk_count = (app.selected_message_ids.len() > 1
+                && app.selected_message_ids.contains(&message_id))
+            .then_some(app.selected_message_ids.len());
             (
                 app.demo_mode,
                 app.pending_eml_export == Some(message_id),
@@ -703,6 +760,7 @@ fn row_context_menu(
                 summary.map(|m| m.tags.clone()).unwrap_or_default(),
                 summary.map(|m| m.sender.clone()).unwrap_or_default(),
                 summary.map(|m| m.subject.clone()).unwrap_or_default(),
+                bulk_count,
             )
         };
         let folder_path: SharedString = folder_path.into();
@@ -722,9 +780,13 @@ fn row_context_menu(
         let subject_for_filter = msg_subject;
         let entity_for_popout = entity.clone();
         let folder_path_for_popout = folder_path;
-        // B-2 顶部：独立窗口 / 回复 / 回复全部 / 转发（正文未就绪时挂起动作，加载后执行）。
-        let mut menu = menu
-            .item(
+        let is_bulk = bulk_count.is_some();
+        let entity_for_clear = entity.clone();
+        // B-2 顶部：单封邮件时提供独立窗口 / 回复 / 回复全部 / 转发 / 作为新邮件编辑。
+        let mut menu = if is_bulk {
+            menu
+        } else {
+            menu.item(
                 PopupMenuItem::new("在独立窗口中打开").on_click(move |_, _, cx| {
                     entity_for_popout.update(cx, |this, cx| {
                         this.open_message_in_window(
@@ -800,224 +862,338 @@ fn row_context_menu(
                 }),
             )
             .separator()
+        };
+        menu = menu
             .item(
-                PopupMenuItem::new(if unread {
-                    "标记为已读"
-                } else {
-                    "标记为未读"
-                })
+                PopupMenuItem::new(format_menu_label(
+                    if unread {
+                        "标记为已读"
+                    } else {
+                        "标记为未读"
+                    },
+                    bulk_count,
+                ))
                 .on_click(move |_, _, cx| {
                     let path = folder_path_for_seen.to_string();
                     entity.update(cx, |this, cx| {
-                        this.set_row_seen(account_id, message_id, uid, path, !unread, cx);
+                        if is_bulk {
+                            this.batch_set_seen(!unread, cx);
+                        } else {
+                            this.set_row_seen(account_id, message_id, uid, path, !unread, cx);
+                        }
                     });
                 }),
             )
             .item(
-                PopupMenuItem::new(if flagged { "取消星标" } else { "加星标" }).on_click(
-                    move |_, _, cx| {
-                        let path = folder_path_for_flag.to_string();
-                        entity_for_flag.update(cx, |this, cx| {
+                PopupMenuItem::new(format_menu_label(
+                    if flagged { "取消星标" } else { "加星标" },
+                    bulk_count,
+                ))
+                .on_click(move |_, _, cx| {
+                    let path = folder_path_for_flag.to_string();
+                    entity_for_flag.update(cx, |this, cx| {
+                        if is_bulk {
+                            this.batch_set_flagged(!flagged, cx);
+                        } else {
                             this.set_row_flagged(account_id, message_id, uid, path, !flagged, cx);
-                        });
-                    },
-                ),
+                        }
+                    });
+                }),
             )
-            .submenu("标签", window, cx, move |sub, _, _| {
-                let e_toggle = entity_for_tags.clone();
-                let e_clear = entity_for_tags.clone();
-                let e_manage = entity_for_tags.clone();
-                reader_shared::append_tags_menu_items(
-                    sub,
-                    &available_tags_for_menu,
-                    &tags_for_menu,
-                    Rc::new(move |tag_name, _, cx| {
-                        e_toggle.update(cx, |this, cx| {
-                            this.toggle_message_tag(account_id, message_id, &tag_name, cx);
-                        });
-                    }),
-                    Some(Rc::new(move |_, cx| {
-                        e_clear.update(cx, |this, cx| {
-                            this.clear_message_tags(account_id, message_id, cx);
-                        });
-                    })),
-                    Some(Rc::new(move |_, cx| {
-                        e_manage.update(cx, |this, cx| {
-                            this.open_settings_on_tab(PrefTab::Tags, cx);
-                        });
-                    })),
-                )
-            })
-            .submenu("稍后提醒", window, cx, move |sub, _, _| {
-                let e_sn = entity_for_snooze.clone();
-                crate::ui::reader_shared::append_snooze_menu_items(
-                    sub,
-                    snoozed_until_ts,
-                    Rc::new(move |until_ts, label, _, cx| {
-                        e_sn.update(cx, |this, cx| {
-                            this.snooze_message(account_id, message_id, until_ts, label, cx);
-                        });
-                    }),
-                )
-            });
+            .submenu(
+                format_menu_label("标签", bulk_count),
+                window,
+                cx,
+                move |sub, _, _| {
+                    let e_toggle = entity_for_tags.clone();
+                    let e_clear = entity_for_tags.clone();
+                    let e_manage = entity_for_tags.clone();
+                    reader_shared::append_tags_menu_items(
+                        sub,
+                        &available_tags_for_menu,
+                        &tags_for_menu,
+                        Rc::new(move |tag_name, _, cx| {
+                            e_toggle.update(cx, |this, cx| {
+                                if is_bulk {
+                                    this.batch_toggle_tag(&tag_name, cx);
+                                } else {
+                                    this.toggle_message_tag(account_id, message_id, &tag_name, cx);
+                                }
+                            });
+                        }),
+                        Some(Rc::new(move |_, cx| {
+                            e_clear.update(cx, |this, cx| {
+                                if is_bulk {
+                                    this.batch_clear_tags(cx);
+                                } else {
+                                    this.clear_message_tags(account_id, message_id, cx);
+                                }
+                            });
+                        })),
+                        Some(Rc::new(move |_, cx| {
+                            e_manage.update(cx, |this, cx| {
+                                this.open_settings_on_tab(PrefTab::Tags, cx);
+                            });
+                        })),
+                    )
+                },
+            )
+            .submenu(
+                format_menu_label("稍后提醒", bulk_count),
+                window,
+                cx,
+                move |sub, _, _| {
+                    let e_sn = entity_for_snooze.clone();
+                    crate::ui::reader_shared::append_snooze_menu_items(
+                        sub,
+                        snoozed_until_ts,
+                        Rc::new(move |until_ts, label, _, cx| {
+                            e_sn.update(cx, |this, cx| {
+                                if is_bulk {
+                                    this.batch_snooze(until_ts, label, cx);
+                                } else {
+                                    this.snooze_message(
+                                        account_id, message_id, until_ts, label, cx,
+                                    );
+                                }
+                            });
+                        }),
+                    )
+                },
+            );
         // 演示模式仅支持本地 seen / flagged / 回复 / 复制 / 原文 / 导出项；
         // 归档 / 标垃圾 / 移动 / 删除仅真实账号可用。
         if !demo_mode {
-            menu = menu
-                .separator()
-                .item(PopupMenuItem::new("归档").on_click(move |_, _, cx| {
-                    entity_for_archive.update(cx, |this, cx| {
-                        this.archive_message(account_id, message_id, cx);
-                    });
-                }));
+            menu = menu.separator().item(
+                PopupMenuItem::new(format_menu_label("归档", bulk_count)).on_click(
+                    move |_, _, cx| {
+                        entity_for_archive.update(cx, |this, cx| {
+                            if is_bulk {
+                                this.batch_archive(cx);
+                            } else {
+                                this.archive_message(account_id, message_id, cx);
+                            }
+                        });
+                    },
+                ),
+            );
             // B-2：回收站 / 垃圾邮件文件夹中把「标记为垃圾邮件」替换为恢复到收件箱两项。
             if in_trash_or_junk {
                 let inbox_target = inbox_path.clone().unwrap_or_else(|| "INBOX".to_string());
                 let inbox_for_not_spam = inbox_target.clone();
                 menu = menu
-                    .item(PopupMenuItem::new("非垃圾邮件（移回收件箱）").on_click(
-                        move |_, _, cx| {
+                    .item(
+                        PopupMenuItem::new(format_menu_label(
+                            "非垃圾邮件（移回收件箱）",
+                            bulk_count,
+                        ))
+                        .on_click(move |_, _, cx| {
                             let p = inbox_for_not_spam.clone();
                             entity_for_spam.update(cx, |this, cx| {
-                                this.move_message(account_id, message_id, p, cx);
+                                if is_bulk {
+                                    this.batch_move(p, cx);
+                                } else {
+                                    this.move_message(account_id, message_id, p, cx);
+                                }
                             });
-                        },
-                    ))
-                    .item(PopupMenuItem::new("移回收件箱").on_click(move |_, _, cx| {
-                        let p = inbox_target.clone();
-                        entity_for_move.update(cx, |this, cx| {
-                            this.move_message(account_id, message_id, p, cx);
-                        });
-                    }));
+                        }),
+                    )
+                    .item(
+                        PopupMenuItem::new(format_menu_label("移回收件箱", bulk_count)).on_click(
+                            move |_, _, cx| {
+                                let p = inbox_target.clone();
+                                entity_for_move.update(cx, |this, cx| {
+                                    if is_bulk {
+                                        this.batch_move(p, cx);
+                                    } else {
+                                        this.move_message(account_id, message_id, p, cx);
+                                    }
+                                });
+                            },
+                        ),
+                    );
             } else {
                 menu = menu.item(
-                    PopupMenuItem::new("标记为垃圾邮件").on_click(move |_, _, cx| {
-                        entity_for_spam.update(cx, |this, cx| {
-                            this.mark_spam_message(account_id, message_id, cx);
+                    PopupMenuItem::new(format_menu_label("标记为垃圾邮件", bulk_count)).on_click(
+                        move |_, _, cx| {
+                            entity_for_spam.update(cx, |this, cx| {
+                                if is_bulk {
+                                    this.batch_mark_spam(cx);
+                                } else {
+                                    this.mark_spam_message(account_id, message_id, cx);
+                                }
+                            });
+                        },
+                    ),
+                );
+                menu = menu.submenu(
+                    format_menu_label("移动到文件夹...", bulk_count),
+                    window,
+                    cx,
+                    move |mut sub, _, _| {
+                        if folders_for_move.is_empty() {
+                            sub = sub.item(PopupMenuItem::new("暂无可用文件夹").disabled(true));
+                            return sub;
+                        }
+                        for (fname, fpath) in &folders_for_move {
+                            let is_current =
+                                !is_bulk && fpath.as_str() == current_folder_path.as_ref();
+                            let target_path = fpath.clone();
+                            let e_move = entity_for_move.clone();
+                            sub = sub.item(
+                                PopupMenuItem::new(fname.clone())
+                                    .disabled(is_current)
+                                    .when(is_current, |item| item.icon(Icon::new(IconName::Check)))
+                                    .on_click(move |_, _, cx| {
+                                        let p = target_path.clone();
+                                        e_move.update(cx, |this, cx| {
+                                            if is_bulk {
+                                                this.batch_move(p, cx);
+                                            } else {
+                                                this.move_message(account_id, message_id, p, cx);
+                                            }
+                                        });
+                                    }),
+                            );
+                        }
+                        sub
+                    },
+                );
+            }
+            menu = menu.submenu(
+                format_menu_label("复制到文件夹...", bulk_count),
+                window,
+                cx,
+                move |mut sub, _, _| {
+                    if all_folders_for_copy.is_empty() {
+                        return sub.item(PopupMenuItem::new("暂无可用文件夹").disabled(true));
+                    }
+                    for (target_acc_id, acc_label, folders) in &all_folders_for_copy {
+                        let target_acc_id = *target_acc_id;
+                        for (fname, fpath) in folders {
+                            let target_path = fpath.clone();
+                            let e_cp = entity_for_copy_to.clone();
+                            let item_label = if all_folders_for_copy.len() > 1 {
+                                format!("{acc_label} / {fname}")
+                            } else {
+                                fname.clone()
+                            };
+                            sub = sub.item(PopupMenuItem::new(item_label).on_click(
+                                move |_, _, cx| {
+                                    let p = target_path.clone();
+                                    e_cp.update(cx, |this, cx| {
+                                        if is_bulk {
+                                            this.batch_copy_to(target_acc_id, p, cx);
+                                        } else {
+                                            this.copy_message_to(
+                                                account_id,
+                                                message_id,
+                                                target_acc_id,
+                                                p,
+                                                cx,
+                                            );
+                                        }
+                                    });
+                                },
+                            ));
+                        }
+                    }
+                    sub
+                },
+            );
+            menu = menu.item(
+                PopupMenuItem::new(format_menu_label("删除", bulk_count)).on_click(
+                    move |_, _, cx| {
+                        entity_for_delete.update(cx, |this, cx| {
+                            if is_bulk {
+                                this.batch_delete(cx);
+                            } else {
+                                this.delete_message(account_id, message_id, cx);
+                            }
+                        });
+                    },
+                ),
+            );
+        }
+        if is_bulk {
+            menu = menu.separator().item(
+                PopupMenuItem::new(format_menu_label("取消选择", bulk_count)).on_click(
+                    move |_, _, cx| {
+                        entity_for_clear.update(cx, |this, cx| {
+                            this.clear_message_selection(cx);
+                        });
+                    },
+                ),
+            );
+        } else {
+            // B-2 + WP-08 底部：添加联系人 / 创建过滤器 / 复制正文 / 查看原文 / 导出 .eml。
+            menu = menu
+                .separator()
+                .item(
+                    PopupMenuItem::new("添加发件人到通讯录").on_click(move |_, _, cx| {
+                        let s = sender_for_contact.clone();
+                        entity_for_add_contact.update(cx, |this, cx| {
+                            this.add_sender_to_contacts(&s, cx);
+                        });
+                    }),
+                )
+                .item(
+                    PopupMenuItem::new("以此邮件创建过滤器...").on_click(move |_, _, cx| {
+                        let s = sender_for_filter.clone();
+                        let sub = subject_for_filter.clone();
+                        entity_for_filter.update(cx, |this, cx| {
+                            this.create_filter_from_message(&s, &sub, cx);
+                        });
+                    }),
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new("复制邮件正文").on_click(move |_, window, cx| {
+                        entity_for_copy.update(cx, |this, cx| {
+                            this.begin_row_action(
+                                PendingRowAction::CopyBody,
+                                account_id,
+                                message_id,
+                                uid,
+                                unread,
+                                &folder_path_for_copy,
+                                window,
+                                cx,
+                            );
+                        });
+                    }),
+                )
+                .item(
+                    PopupMenuItem::new("查看邮件原文").on_click(move |_, window, cx| {
+                        entity_for_source.update(cx, |this, cx| {
+                            this.begin_row_action(
+                                PendingRowAction::ViewSource,
+                                account_id,
+                                message_id,
+                                uid,
+                                unread,
+                                &folder_path_for_source,
+                                window,
+                                cx,
+                            );
+                        });
+                    }),
+                )
+                .item(
+                    PopupMenuItem::new(if exporting_eml {
+                        "导出中..."
+                    } else {
+                        "导出为 .eml"
+                    })
+                    .disabled(exporting_eml)
+                    .on_click(move |_, _, cx| {
+                        let p = folder_path_for_eml.to_string();
+                        entity_for_eml.update(cx, |this, cx| {
+                            this.request_export_eml(account_id, message_id, uid, p, cx);
                         });
                     }),
                 );
-                menu = menu.submenu("移动到文件夹...", window, cx, move |mut sub, _, _| {
-                    if folders_for_move.is_empty() {
-                        sub = sub.item(PopupMenuItem::new("暂无可用文件夹").disabled(true));
-                        return sub;
-                    }
-                    for (fname, fpath) in &folders_for_move {
-                        let is_current = fpath.as_str() == current_folder_path.as_ref();
-                        let target_path = fpath.clone();
-                        let e_move = entity_for_move.clone();
-                        sub = sub.item(
-                            PopupMenuItem::new(fname.clone())
-                                .disabled(is_current)
-                                .when(is_current, |item| item.icon(Icon::new(IconName::Check)))
-                                .on_click(move |_, _, cx| {
-                                    let p = target_path.clone();
-                                    e_move.update(cx, |this, cx| {
-                                        this.move_message(account_id, message_id, p, cx);
-                                    });
-                                }),
-                        );
-                    }
-                    sub
-                });
-            }
-            menu = menu.submenu("复制到文件夹...", window, cx, move |mut sub, _, _| {
-                if all_folders_for_copy.is_empty() {
-                    return sub.item(PopupMenuItem::new("暂无可用文件夹").disabled(true));
-                }
-                for (target_acc_id, acc_label, folders) in &all_folders_for_copy {
-                    let target_acc_id = *target_acc_id;
-                    for (fname, fpath) in folders {
-                        let target_path = fpath.clone();
-                        let e_cp = entity_for_copy_to.clone();
-                        let item_label = if all_folders_for_copy.len() > 1 {
-                            format!("{acc_label} / {fname}")
-                        } else {
-                            fname.clone()
-                        };
-                        sub = sub.item(PopupMenuItem::new(item_label).on_click(move |_, _, cx| {
-                            let p = target_path.clone();
-                            e_cp.update(cx, |this, cx| {
-                                this.copy_message_to(account_id, message_id, target_acc_id, p, cx);
-                            });
-                        }));
-                    }
-                }
-                sub
-            });
-            menu = menu.item(PopupMenuItem::new("删除").on_click(move |_, _, cx| {
-                entity_for_delete.update(cx, |this, cx| {
-                    this.delete_message(account_id, message_id, cx);
-                });
-            }));
         }
-        // B-2 + WP-08 底部：添加联系人 / 创建过滤器 / 复制正文 / 查看原文 / 导出 .eml。
-        menu = menu
-            .separator()
-            .item(
-                PopupMenuItem::new("添加发件人到通讯录").on_click(move |_, _, cx| {
-                    let s = sender_for_contact.clone();
-                    entity_for_add_contact.update(cx, |this, cx| {
-                        this.add_sender_to_contacts(&s, cx);
-                    });
-                }),
-            )
-            .item(
-                PopupMenuItem::new("以此邮件创建过滤器...").on_click(move |_, _, cx| {
-                    let s = sender_for_filter.clone();
-                    let sub = subject_for_filter.clone();
-                    entity_for_filter.update(cx, |this, cx| {
-                        this.create_filter_from_message(&s, &sub, cx);
-                    });
-                }),
-            )
-            .separator()
-            .item(
-                PopupMenuItem::new("复制邮件正文").on_click(move |_, window, cx| {
-                    entity_for_copy.update(cx, |this, cx| {
-                        this.begin_row_action(
-                            PendingRowAction::CopyBody,
-                            account_id,
-                            message_id,
-                            uid,
-                            unread,
-                            &folder_path_for_copy,
-                            window,
-                            cx,
-                        );
-                    });
-                }),
-            )
-            .item(
-                PopupMenuItem::new("查看邮件原文").on_click(move |_, window, cx| {
-                    entity_for_source.update(cx, |this, cx| {
-                        this.begin_row_action(
-                            PendingRowAction::ViewSource,
-                            account_id,
-                            message_id,
-                            uid,
-                            unread,
-                            &folder_path_for_source,
-                            window,
-                            cx,
-                        );
-                    });
-                }),
-            )
-            .item(
-                PopupMenuItem::new(if exporting_eml {
-                    "导出中..."
-                } else {
-                    "导出为 .eml"
-                })
-                .disabled(exporting_eml)
-                .on_click(move |_, _, cx| {
-                    let p = folder_path_for_eml.to_string();
-                    entity_for_eml.update(cx, |this, cx| {
-                        this.request_export_eml(account_id, message_id, uid, p, cx);
-                    });
-                }),
-            );
         menu
     })
 }
@@ -1510,10 +1686,15 @@ fn message_row(
                         }
                     }
                     None => {
-                        if event.modifiers().control {
+                        let mods = event.modifiers();
+                        let ctrl_or_cmd = mods.control || mods.platform;
+                        if mods.shift {
+                            this.select_message_range(msg_id, ctrl_or_cmd, cx);
+                        } else if ctrl_or_cmd {
                             this.toggle_message_selection(msg_id, cx);
                         } else {
                             this.selected_message_ids.clear();
+                            this.selection_anchor_id = Some(msg_id);
                             let folder_path = this
                                 .find_list_summary(msg_id)
                                 .map(|m| m.folder_path.clone())
@@ -3236,5 +3417,76 @@ mod tests {
             column_sort_arrow(ListColumn::Replied, MessageSort::RepliedFirst, false),
             Some(" ▾")
         );
+    }
+
+    #[test]
+    fn compute_shift_range_selection_handles_forward_reverse_additive_and_missing_anchor() {
+        let visible = vec![10, 20, 30, 40, 50];
+
+        // 正向范围：20 -> 40
+        let (selected, anchor) =
+            compute_shift_range_selection(&visible, Some(20), 40, false, &HashSet::new());
+        assert_eq!(selected, HashSet::from([20, 30, 40]));
+        assert_eq!(anchor, 20);
+
+        // 反向范围：40 -> 10（保持原锚点 40）
+        let (selected, anchor) =
+            compute_shift_range_selection(&visible, Some(40), 10, false, &HashSet::from([99]));
+        assert_eq!(selected, HashSet::from([10, 20, 30, 40]));
+        assert_eq!(anchor, 40);
+
+        // Ctrl+Shift 追加模式：保留已有 99 并追加 20..=30
+        let (selected, anchor) =
+            compute_shift_range_selection(&visible, Some(20), 30, true, &HashSet::from([99]));
+        assert_eq!(selected, HashSet::from([99, 20, 30]));
+        assert_eq!(anchor, 20);
+
+        // 无锚点或锚点不在可见列表时：回退为仅选中目标并更新锚点
+        let (selected, anchor) =
+            compute_shift_range_selection(&visible, Some(999), 30, false, &HashSet::new());
+        assert_eq!(selected, HashSet::from([30]));
+        assert_eq!(anchor, 30);
+    }
+
+    #[test]
+    fn visible_message_ids_from_model_includes_remote_and_thread_children_for_select_all() {
+        let model = ListViewModel {
+            rows: vec![
+                ListRowModel {
+                    kind: ListRowKind::DateHeader {
+                        group: "今天",
+                        count: 2,
+                        collapsed: false,
+                    },
+                },
+                ListRowModel {
+                    kind: ListRowKind::Message {
+                        source: MessageSourceIndex::Page(0),
+                        message_id: 101,
+                        is_collapsed_head: false,
+                    },
+                },
+                ListRowModel {
+                    kind: ListRowKind::ThreadChild {
+                        parent_id: 101,
+                        child_index: 0,
+                        message_id: 102,
+                        is_last: true,
+                    },
+                },
+                ListRowModel {
+                    kind: ListRowKind::Message {
+                        source: MessageSourceIndex::RemoteSearch(0),
+                        message_id: 201,
+                        is_collapsed_head: false,
+                    },
+                },
+                ListRowModel {
+                    kind: ListRowKind::Draft { draft_index: 0 },
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(visible_message_ids_from_model(&model), vec![101, 102, 201]);
     }
 }

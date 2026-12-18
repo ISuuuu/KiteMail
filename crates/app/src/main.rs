@@ -38,7 +38,7 @@ use crate::app::{
     CloseOverlay, CloseSettingsWindow, DeleteSelectedMessage, FocusSearch, HylkiApp, LockApp,
     NewCompose, OpenCommandPalette, OpenCommandPaletteActions, OpenPreferences,
     OpenShortcutsWindow, QuitApp, RefreshAllAccounts, ReplyAllCurrent, ReplyCurrent,
-    SelectNextMessage, SelectPrevMessage, SendCompose, SetReaderPositionBelow,
+    SelectAllMessages, SelectNextMessage, SelectPrevMessage, SendCompose, SetReaderPositionBelow,
     SetReaderPositionHidden, SetReaderPositionRight, SingleKeyArchive, SingleKeyBackToList,
     SingleKeyCompose, SingleKeyDelete, SingleKeyForward, SingleKeyMarkSpam, SingleKeyNextCard,
     SingleKeyNextMessage, SingleKeyPrevCard, SingleKeyPrevMessage, SingleKeyReply,
@@ -416,6 +416,7 @@ fn main() {
                 KeyBinding::new("ctrl-z", UndoLastMove, OUTSIDE_TEXT_INPUT),
                 KeyBinding::new("down", SelectNextMessage, OUTSIDE_TEXT_INPUT),
                 KeyBinding::new("up", SelectPrevMessage, OUTSIDE_TEXT_INPUT),
+                KeyBinding::new("ctrl-a", SelectAllMessages, OUTSIDE_TEXT_INPUT),
                 KeyBinding::new("escape", CloseOverlay, None),
                 // 阶段二主菜单动作：显示/隐藏账号列表、全屏、快捷键帮助。
                 KeyBinding::new("ctrl-shift-a", ToggleAccountsList, None),
