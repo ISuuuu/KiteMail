@@ -19,8 +19,8 @@ use gpui_kit::component::{h_flex, v_flex, Disableable, Selectable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, px, AnyWindowHandle, AppContext, Context, Entity, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, ParentElement, Render, SharedString, Styled, WeakEntity,
-    Window,
+    InteractiveElement, IntoElement, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, WeakEntity, Window,
 };
 use kitemail_mail_core::config::{self, AppPreferences};
 use kitemail_mail_core::{format_message_datetime, MessageDetail};
@@ -47,6 +47,12 @@ use crate::webview_host::{
 };
 use kitemail_mail_core::translate::{self, EngineKind, TranslateConfig};
 use kitemail_mail_core::verify::SpoofWarning;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum PopoutMenuSource {
+    Toolbar(config::ToolbarItem),
+    Overflow,
+}
 
 pub(crate) struct MessageWindow {
     detail: Arc<MessageDetail>,
@@ -76,6 +82,7 @@ pub(crate) struct MessageWindow {
     translation: Option<ui_translate::ReaderTranslationState>,
     translation_generation: u64,
     webview_translation_sig: Option<(u64, bool, bool)>,
+    open_menus: HashSet<PopoutMenuSource>,
 }
 
 impl MessageWindow {
@@ -92,7 +99,7 @@ impl MessageWindow {
                             let Some(host) = this.webview.host.as_ref() else {
                                 return;
                             };
-                            let status = Some(host.load_status());
+                            let status = Some((host.load_status(), host.popup_settled()));
                             if status != previous {
                                 previous = status;
                                 cx.notify();
@@ -250,7 +257,10 @@ impl MessageWindow {
                     if prefs_changed {
                         this.prefs = next_prefs.clone();
                         if default_mode_changed {
-                            this.prefer_plain = next_prefs.reader_default_mode == "plain";
+                            this.prefer_plain = apply_default_mode_change(
+                                this.prefer_plain,
+                                &next_prefs.reader_default_mode,
+                            );
                         }
                     }
                     (
@@ -361,7 +371,11 @@ impl MessageWindow {
             .detach();
         }
 
-        let initial_prefer_plain = prefs.reader_default_mode == "plain";
+        let remembered_prefer_plain = app_entity
+            .upgrade()
+            .is_some_and(|app| app.read(cx).reader_session.reader_prefer_plain);
+        let initial_prefer_plain =
+            resolve_initial_prefer_plain(&prefs.reader_default_mode, remembered_prefer_plain);
         Self {
             detail,
             app_entity,
@@ -387,6 +401,7 @@ impl MessageWindow {
             translation: None,
             translation_generation: 0,
             webview_translation_sig: None,
+            open_menus: HashSet::new(),
         }
     }
 
@@ -517,6 +532,17 @@ impl MessageWindow {
         self.webview.set_popup_open(open, base_visible);
     }
 
+    fn set_menu_open(&mut self, source: PopoutMenuSource, open: bool) {
+        update_menu_sources(&mut self.open_menus, source, open);
+        self.set_popup_open(!self.open_menus.is_empty());
+    }
+
+    fn prune_stale_menus(&mut self, folded: bool) {
+        if prune_menu_sources(&mut self.open_menus, folded) {
+            self.set_popup_open(!self.open_menus.is_empty());
+        }
+    }
+
     fn push_toast(
         &mut self,
         key: impl Into<String>,
@@ -541,13 +567,8 @@ impl MessageWindow {
         cx.notify();
     }
 
-    /// 工具栏「回复 / 全部回复 / 转发」：交给主窗写信，成功后关闭本窗。
-    fn compose_from_here(
-        &mut self,
-        kind: PopoutReplyKind,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// 工具栏「回复 / 全部回复 / 转发」：交给主窗写信，成功后保留本窗方便对照原文。
+    fn compose_from_here(&mut self, kind: PopoutReplyKind, cx: &mut Context<Self>) {
         let d = self.detail.clone();
         let started = self
             .app_entity
@@ -555,9 +576,7 @@ impl MessageWindow {
                 app.start_popout_compose_from_message(d, kind, cx)
             })
             .unwrap_or(false);
-        if started {
-            self.close_window(window, cx);
-        } else {
+        if !started {
             self.push_toast(
                 "popout-compose-busy",
                 ToastKind::Warning,
@@ -583,9 +602,9 @@ impl MessageWindow {
         use config::ToolbarItem as T;
         let d = self.detail.clone();
         match item {
-            T::Reply => self.compose_from_here(PopoutReplyKind::Reply, window, cx),
-            T::ReplyAll => self.compose_from_here(PopoutReplyKind::ReplyAll, window, cx),
-            T::Forward => self.compose_from_here(PopoutReplyKind::Forward, window, cx),
+            T::Reply => self.compose_from_here(PopoutReplyKind::Reply, cx),
+            T::ReplyAll => self.compose_from_here(PopoutReplyKind::ReplyAll, cx),
+            T::Forward => self.compose_from_here(PopoutReplyKind::Forward, cx),
             T::Star => {
                 let flagged = !self.detail.flagged;
                 Arc::make_mut(&mut self.detail).flagged = flagged;
@@ -607,19 +626,16 @@ impl MessageWindow {
                 let _ = self.app_entity.update(cx, |app, cx| {
                     app.archive_message(d.account_id, d.id, cx);
                 });
-                self.close_window(window, cx);
             }
             T::Delete => {
                 let _ = self.app_entity.update(cx, |app, cx| {
                     app.delete_message(d.account_id, d.id, cx);
                 });
-                self.close_window(window, cx);
             }
             T::Spam => {
                 let _ = self.app_entity.update(cx, |app, cx| {
                     app.mark_spam_message(d.account_id, d.id, cx);
                 });
-                self.close_window(window, cx);
             }
             // 「移动到」「标签」「稍后处理」均由工具栏子菜单处理。
             T::MoveTo | T::Tags | T::Snooze => {}
@@ -649,6 +665,9 @@ impl MessageWindow {
                 })
                 .detach();
             }
+        }
+        if should_close_popout_after_toolbar_action(item) {
+            self.close_window(window, cx);
         }
     }
 
@@ -751,9 +770,11 @@ impl Render for MessageWindow {
         let dark = forced_dark.unwrap_or(app_dark);
         let (background, foreground) = theme::reader_body_colors(dark);
         let body_muted = foreground.opacity(0.75);
+        let zoom_percent = config::clamp_reader_zoom(self.prefs.reader_zoom_percent);
+        let (body_font_px, quote_font_px) = scaled_native_font_sizes(zoom_percent);
         let appearance = DocumentAppearance {
             dark,
-            zoom_percent: self.prefs.reader_zoom_percent,
+            zoom_percent,
             background,
             foreground,
         };
@@ -838,6 +859,10 @@ impl Render for MessageWindow {
                     } else if let Some(host) =
                         WebViewHost::for_window(window, Some(window.to_async(cx)))
                     {
+                        host.set_svg_renderer(cx.svg_renderer());
+                        if this.webview.popup_open {
+                            host.set_popup_open(true, false);
+                        }
                         let _ = host.load_with_remote(document, allow_remote);
                         let host = Rc::new(host);
                         this.observe_webview(&host, cx);
@@ -852,7 +877,14 @@ impl Render for MessageWindow {
             load_scheduled,
             self.webview.host.as_deref(),
         );
-        self.webview.hide_if_inactive(body_view, window, cx);
+        let popup_settled = self
+            .webview
+            .host
+            .as_ref()
+            .is_some_and(|host| host.popup_settled());
+        if should_hide_webview(body_view, popup_settled) {
+            self.webview.hide_if_inactive(body_view, window, cx);
+        }
 
         let body_view_is_native = body_view == BodyView::Native;
         let need_blocked_images = body_view_is_native || self.prefs.show_remote_banner;
@@ -924,6 +956,7 @@ impl Render for MessageWindow {
         let folded = self.prefs.reader_toolbar_fold_right
             || window.viewport_size().width.as_f32()
                 < reader_toolbar::fold_threshold(&layout, &tb_context, extra_actions);
+        self.prune_stale_menus(folded);
         let tb_plan = reader_toolbar::plan(&layout, folded);
         let tb_press: reader_toolbar::ToolbarPress = {
             let entity = cx.entity();
@@ -980,9 +1013,9 @@ impl Render for MessageWindow {
         };
         let tb_menu_open: ToolbarMenuOpenHandler = {
             let entity = cx.entity();
-            Rc::new(move |_item, open, _, cx| {
+            Rc::new(move |item, open, _, cx| {
                 entity.update(cx, |this, cx| {
-                    this.set_popup_open(open);
+                    this.set_menu_open(PopoutMenuSource::Toolbar(item), open);
                     cx.notify();
                 });
             })
@@ -1007,11 +1040,11 @@ impl Render for MessageWindow {
                     this.toggle_find(window, cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &ReplyCurrent, window, cx| {
-                this.compose_from_here(PopoutReplyKind::Reply, window, cx);
+            .on_action(cx.listener(|this, _: &ReplyCurrent, _, cx| {
+                this.compose_from_here(PopoutReplyKind::Reply, cx);
             }))
-            .on_action(cx.listener(|this, _: &ReplyAllCurrent, window, cx| {
-                this.compose_from_here(PopoutReplyKind::ReplyAll, window, cx);
+            .on_action(cx.listener(|this, _: &ReplyAllCurrent, _, cx| {
+                this.compose_from_here(PopoutReplyKind::ReplyAll, cx);
             }))
             .on_action(cx.listener(|this, _: &ZoomIn, _, cx| {
                 let _ = this
@@ -1036,9 +1069,9 @@ impl Render for MessageWindow {
                         if !mods.shift && key.eq_ignore_ascii_case("w") {
                             this.close_window(window, cx);
                         } else if !mods.shift && key.eq_ignore_ascii_case("r") {
-                            this.compose_from_here(PopoutReplyKind::Reply, window, cx);
+                            this.compose_from_here(PopoutReplyKind::Reply, cx);
                         } else if mods.shift && key.eq_ignore_ascii_case("r") {
-                            this.compose_from_here(PopoutReplyKind::ReplyAll, window, cx);
+                            this.compose_from_here(PopoutReplyKind::ReplyAll, cx);
                         } else if key == "=" || key == "+" {
                             let _ = this
                                 .app_entity
@@ -1194,7 +1227,7 @@ impl Render for MessageWindow {
                                 })
                                 .on_open_change(move |open, _, cx| {
                                     popup_entity.update(cx, |this, cx| {
-                                        this.set_popup_open(*open);
+                                        this.set_menu_open(PopoutMenuSource::Overflow, *open);
                                         cx.notify();
                                     });
                                 }),
@@ -1255,17 +1288,80 @@ impl Render for MessageWindow {
                     .bg(p.surface_raised)
                     .border_b_1()
                     .border_color(border)
-                    .child(
-                        div()
-                            .text_size(px(20.0))
-                            .font_weight(gpui_kit::FontWeight::BOLD)
-                            .text_color(p.text)
-                            .child(SharedString::from(if shown_subject.trim().is_empty() {
-                                "(无主题)".to_string()
-                            } else {
-                                shown_subject.to_string()
-                            })),
-                    )
+                    .child({
+                        let att_ids: Vec<u32> = d.attachments.iter().map(|a| a.id).collect();
+                        let att_count = att_ids.len();
+                        let app_for_save_all = self.app_entity.clone();
+                        let app_for_zoom = self.app_entity.clone();
+                        h_flex()
+                            .w_full()
+                            .gap_3()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(20.0))
+                                    .font_weight(gpui_kit::FontWeight::BOLD)
+                                    .text_color(p.text)
+                                    .child(SharedString::from(if shown_subject.trim().is_empty() {
+                                        "(无主题)".to_string()
+                                    } else {
+                                        shown_subject.to_string()
+                                    })),
+                            )
+                            .when(zoom_percent != 100 || att_count >= 2, |row| {
+                                row.child(
+                                    h_flex()
+                                        .flex_shrink_0()
+                                        .gap_2()
+                                        .items_center()
+                                        .when(zoom_percent != 100, |right| {
+                                            right.child(
+                                                div()
+                                                    .id("popout-zoom-pill")
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded_full()
+                                                    .border_1()
+                                                    .border_color(border)
+                                                    .text_color(p.accent)
+                                                    .text_xs()
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(p.accent_soft()))
+                                                    .on_click(move |_, _, cx| {
+                                                        let _ = app_for_zoom.update(cx, |app, cx| {
+                                                            app.set_reader_zoom(100, cx);
+                                                        });
+                                                    })
+                                                    .child(SharedString::from(format!(
+                                                        "{zoom_percent}%"
+                                                    ))),
+                                            )
+                                        })
+                                        .when(att_count >= 2, |right| {
+                                            let save_all_ids = att_ids;
+                                            right.child(
+                                                Button::new("popout-save-all-attachments")
+                                                    .outline()
+                                                    .compact()
+                                                    .icon(IconName::Download)
+                                                    .label(SharedString::from(format!(
+                                                        "保存全部附件 ({att_count})"
+                                                    )))
+                                                    .on_click(move |_, _, cx| {
+                                                        let ids = save_all_ids.clone();
+                                                        let _ =
+                                                            app_for_save_all.update(cx, |app, cx| {
+                                                                app.save_all_attachments(ids, cx);
+                                                            });
+                                                    }),
+                                            )
+                                        }),
+                                )
+                            })
+                    })
                     .child(
                         h_flex()
                             .items_center()
@@ -1520,13 +1616,14 @@ impl Render for MessageWindow {
             })
             .when(body_view == BodyView::Html, |root| {
                 let host = self.webview.host.as_ref().unwrap().clone();
-                let visible = !self.webview.popup_open;
+                let (visible, show_snapshot) =
+                    webview_slot_state(body_view, host.popup_settled());
                 root.child(reader_shared::render_webview_slot(
                     host,
                     visible,
                     window.scale_factor(),
                     None,
-                    self.webview.popup_open,
+                    show_snapshot,
                 ))
             })
             .when_some(text_state, |root, text_state| {
@@ -1548,7 +1645,7 @@ impl Render for MessageWindow {
                                 .border_1()
                                 .border_color(border)
                                 .child(
-                                    div().text_size(px(14.0)).child(
+                                    div().text_size(px(body_font_px)).child(
                                         TextView::new(&text_state)
                                             .image_source(move |uri| {
                                                 crate::webview_host::mail_image_source(
@@ -1585,7 +1682,7 @@ impl Render for MessageWindow {
                                         None,
                                         body_muted,
                                         p.accent.opacity(0.5),
-                                        13.0,
+                                        quote_font_px,
                                         app_for_quote_link.clone(),
                                         move |this: &mut MessageWindow, _, cx| {
                                             if !this.expanded_quote_ids.remove(&msg_id) {
@@ -1601,6 +1698,70 @@ impl Render for MessageWindow {
                 )
             })
     }
+}
+
+fn resolve_initial_prefer_plain(reader_default_mode: &str, remembered_prefer_plain: bool) -> bool {
+    match reader_default_mode {
+        "on" => true,
+        "off" => false,
+        _ => remembered_prefer_plain,
+    }
+}
+
+fn apply_default_mode_change(current_prefer_plain: bool, next_mode: &str) -> bool {
+    match next_mode {
+        "on" => true,
+        "off" => false,
+        _ => current_prefer_plain,
+    }
+}
+
+fn scaled_native_font_sizes(zoom_percent: u32) -> (f32, f32) {
+    let scale = config::clamp_reader_zoom(zoom_percent) as f32 / 100.0;
+    let body_font_px = 14.0 * scale;
+    let quote_font_px = (body_font_px - 1.0).max(11.0);
+    (body_font_px, quote_font_px)
+}
+
+fn should_hide_webview(body_view: BodyView, popup_settled: bool) -> bool {
+    body_view != BodyView::Html || popup_settled
+}
+
+fn webview_slot_state(body_view: BodyView, popup_settled: bool) -> (bool, bool) {
+    if body_view != BodyView::Html {
+        (false, false)
+    } else {
+        (!popup_settled, popup_settled)
+    }
+}
+
+fn update_menu_sources(
+    open_menus: &mut HashSet<PopoutMenuSource>,
+    source: PopoutMenuSource,
+    open: bool,
+) {
+    if open {
+        open_menus.insert(source);
+    } else {
+        open_menus.remove(&source);
+    }
+}
+
+fn prune_menu_sources(open_menus: &mut HashSet<PopoutMenuSource>, folded: bool) -> bool {
+    let before = open_menus.len();
+    if folded {
+        open_menus.retain(|source| matches!(source, PopoutMenuSource::Overflow));
+    } else {
+        open_menus.retain(|source| matches!(source, PopoutMenuSource::Toolbar(_)));
+    }
+    open_menus.len() != before
+}
+
+fn should_close_popout_after_toolbar_action(item: config::ToolbarItem) -> bool {
+    matches!(
+        item,
+        config::ToolbarItem::Archive | config::ToolbarItem::Delete | config::ToolbarItem::Spam
+    )
 }
 
 fn popout_prefs_changed(current: &AppPreferences, next: &AppPreferences) -> bool {
@@ -1638,8 +1799,16 @@ fn popout_prefs_changed(current: &AppPreferences, next: &AppPreferences) -> bool
 
 #[cfg(test)]
 mod tests {
-    use super::popout_prefs_changed;
-    use kitemail_mail_core::config::AppPreferences;
+    use std::collections::HashSet;
+
+    use super::{
+        apply_default_mode_change, popout_prefs_changed, prune_menu_sources,
+        resolve_initial_prefer_plain, scaled_native_font_sizes,
+        should_close_popout_after_toolbar_action, should_hide_webview, update_menu_sources,
+        webview_slot_state, PopoutMenuSource,
+    };
+    use crate::webview_host::BodyView;
+    use kitemail_mail_core::config::{AppPreferences, ToolbarItem};
 
     #[test]
     fn popout_prefs_changed_detects_read_receipt_policy_change() {
@@ -1651,5 +1820,118 @@ mod tests {
             ..current.clone()
         };
         assert!(popout_prefs_changed(&current, &next));
+    }
+
+    #[test]
+    fn default_mode_resolution_matches_config_enum_and_respects_remember() {
+        assert!(resolve_initial_prefer_plain("on", false));
+        assert!(resolve_initial_prefer_plain("on", true));
+        assert!(!resolve_initial_prefer_plain("off", true));
+        assert!(!resolve_initial_prefer_plain("off", false));
+        assert!(resolve_initial_prefer_plain("remember", true));
+        assert!(!resolve_initial_prefer_plain("remember", false));
+        assert!(resolve_initial_prefer_plain("unexpected", true));
+
+        assert!(apply_default_mode_change(false, "on"));
+        assert!(!apply_default_mode_change(true, "off"));
+        assert!(apply_default_mode_change(true, "remember"));
+        assert!(!apply_default_mode_change(false, "remember"));
+    }
+
+    #[test]
+    fn scaled_native_font_sizes_follow_reader_zoom_percent_and_clamp() {
+        assert_eq!(scaled_native_font_sizes(100), (14.0, 13.0));
+        assert_eq!(scaled_native_font_sizes(150), (21.0, 20.0));
+        assert_eq!(scaled_native_font_sizes(50), (7.0, 11.0));
+        assert_eq!(scaled_native_font_sizes(10), (7.0, 11.0));
+        assert_eq!(scaled_native_font_sizes(250), (35.0, 34.0));
+        assert_eq!(scaled_native_font_sizes(999), (35.0, 34.0));
+    }
+
+    #[test]
+    fn webview_visibility_and_snapshot_yield_only_after_popup_settled() {
+        // 正常 HTML 正文：WebView 可见，不隐藏也不渲染快照。
+        assert!(!should_hide_webview(BodyView::Html, false));
+        assert_eq!(webview_slot_state(BodyView::Html, false), (true, false));
+
+        // 浮层已稳定（快照就绪）：隐藏真实 WebView2，展示冻结快照。
+        assert!(should_hide_webview(BodyView::Html, true));
+        assert_eq!(webview_slot_state(BodyView::Html, true), (false, true));
+
+        // 非 HTML 视图（纯文本阅读 / 页内查找 / 加载中）：始终隐藏 WebView2 且不使用快照。
+        assert!(should_hide_webview(BodyView::Native, false));
+        assert_eq!(webview_slot_state(BodyView::Native, false), (false, false));
+        assert!(should_hide_webview(BodyView::Loading, true));
+        assert_eq!(webview_slot_state(BodyView::Loading, true), (false, false));
+    }
+
+    #[test]
+    fn menu_sources_handle_menu_switching_and_fold_pruning() {
+        let mut menus = HashSet::new();
+        update_menu_sources(
+            &mut menus,
+            PopoutMenuSource::Toolbar(ToolbarItem::MoveTo),
+            true,
+        );
+        assert!(!menus.is_empty());
+
+        // 从「移动到」直接切到「标签」时，先关旧菜单不应提前把浮层标志清成 false。
+        update_menu_sources(
+            &mut menus,
+            PopoutMenuSource::Toolbar(ToolbarItem::Tags),
+            true,
+        );
+        update_menu_sources(
+            &mut menus,
+            PopoutMenuSource::Toolbar(ToolbarItem::MoveTo),
+            false,
+        );
+        assert_eq!(menus.len(), 1);
+        assert!(menus.contains(&PopoutMenuSource::Toolbar(ToolbarItem::Tags)));
+
+        // 缩窄折叠工具栏时应清理已卸载的顶部子菜单来源，避免浮层态卡死。
+        assert!(prune_menu_sources(&mut menus, true));
+        assert!(menus.is_empty());
+
+        update_menu_sources(&mut menus, PopoutMenuSource::Overflow, true);
+        assert!(!prune_menu_sources(&mut menus, true));
+        assert!(prune_menu_sources(&mut menus, false));
+        assert!(menus.is_empty());
+    }
+
+    #[test]
+    fn compose_actions_keep_popout_open_while_destructive_actions_close() {
+        assert!(!should_close_popout_after_toolbar_action(
+            ToolbarItem::Reply
+        ));
+        assert!(!should_close_popout_after_toolbar_action(
+            ToolbarItem::ReplyAll
+        ));
+        assert!(!should_close_popout_after_toolbar_action(
+            ToolbarItem::Forward
+        ));
+        assert!(!should_close_popout_after_toolbar_action(ToolbarItem::Star));
+        assert!(!should_close_popout_after_toolbar_action(
+            ToolbarItem::ReadUnread
+        ));
+        assert!(!should_close_popout_after_toolbar_action(
+            ToolbarItem::MoveTo
+        ));
+        assert!(!should_close_popout_after_toolbar_action(ToolbarItem::Tags));
+        assert!(!should_close_popout_after_toolbar_action(
+            ToolbarItem::Snooze
+        ));
+        assert!(!should_close_popout_after_toolbar_action(ToolbarItem::Find));
+        assert!(!should_close_popout_after_toolbar_action(
+            ToolbarItem::Print
+        ));
+
+        assert!(should_close_popout_after_toolbar_action(
+            ToolbarItem::Archive
+        ));
+        assert!(should_close_popout_after_toolbar_action(
+            ToolbarItem::Delete
+        ));
+        assert!(should_close_popout_after_toolbar_action(ToolbarItem::Spam));
     }
 }
