@@ -19,6 +19,47 @@ fn cancel_sidebar_peek_close() {
     bump_sidebar_peek_close_generation();
 }
 
+/// 冷却触发前的最大连续失败尝试次数（与 `app_lock::unlock_cooldown_secs` 的 5 次阈值一致）。
+const UNLOCK_ATTEMPTS_BEFORE_COOLDOWN: u32 = 5;
+
+/// 密码错误尚未触发冷却时的反馈文案：明确提示剩余可尝试次数。
+fn failed_unlock_feedback(failed_attempts: u32) -> String {
+    let remaining = UNLOCK_ATTEMPTS_BEFORE_COOLDOWN.saturating_sub(failed_attempts);
+    format!("锁屏密码错误，还可尝试 {remaining} 次")
+}
+
+/// 在系统层面隐藏 / 恢复并前置一个 GPUI 独立窗口（用于锁屏时保护设置窗口）。
+#[cfg(target_os = "windows")]
+fn set_settings_window_visible(window: &Window, visible: bool) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IsIconic, SetForegroundWindow, ShowWindow, SW_HIDE, SW_RESTORE, SW_SHOW,
+    };
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::Win32(w32) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = HWND(w32.hwnd.get() as *mut core::ffi::c_void);
+    unsafe {
+        if visible {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(hwnd);
+        } else {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn set_settings_window_visible(_window: &Window, _visible: bool) {}
+
 impl HylkiApp {
     pub(crate) fn push_toast(
         &mut self,
@@ -394,7 +435,7 @@ impl HylkiApp {
         self.save_window_geometry(window);
         if self.prefs.minimize_to_tray {
             if let Some(ref tray) = self.tray {
-                if tray.hide_main_window() {
+                if super::hide_window_to_tray(tray) {
                     return;
                 }
             }
@@ -412,6 +453,25 @@ impl HylkiApp {
                 if self.app_locked {
                     self.lock_input_needs_focus = true;
                     cx.notify();
+                }
+            }
+            TrayCommand::ToggleWindow => {
+                let visible = self
+                    .tray
+                    .as_ref()
+                    .is_some_and(|tray| tray.is_main_window_visible());
+                if visible {
+                    if let Some(ref tray) = self.tray {
+                        super::hide_window_to_tray(tray);
+                    }
+                } else {
+                    if let Some(ref tray) = self.tray {
+                        tray.show_main_window();
+                    }
+                    if self.app_locked {
+                        self.lock_input_needs_focus = true;
+                        cx.notify();
+                    }
                 }
             }
             TrayCommand::NewCompose => {
@@ -468,7 +528,16 @@ impl HylkiApp {
         cx: &mut Context<Self>,
     ) {
         if self.app_locked {
-            // 锁屏边界：锁定期间通知动作一律拒绝执行。
+            // 锁屏态点击通知主体：先唤起并前置主窗口，聚焦锁屏密码框；
+            // 动作按钮仍按锁屏边界拒绝执行。
+            if activation.button.is_none() {
+                if let Some(ref tray) = self.tray {
+                    tray.show_main_window();
+                }
+                self.lock_input_needs_focus = true;
+                cx.notify();
+                return;
+            }
             self.push_toast(
                 "notify-action-locked",
                 ToastKind::Info,
@@ -552,6 +621,29 @@ impl HylkiApp {
         self.close_modal(cx);
         self.main_view = MainContentView::Mail;
         self.right_mode = RightPaneMode::Reader;
+        // 同步切到通知引用的目标账号 / 文件夹，避免列表仍停留在旧视图。
+        if self.current_view != CurrentView::AccountFolder
+            || self.selected_folder_id != reference.folder_id
+        {
+            self.select_folder(
+                reference.account_id,
+                reference.folder_id,
+                folder_path.to_string(),
+                cx,
+            );
+        }
+        // 阅读器处于隐藏布局时自动弹出独立阅读窗，保证通知点击有可见落点。
+        if self.reader_position == ReaderPosition::Hidden {
+            self.open_message_in_window(
+                reference.account_id,
+                reference.message_id,
+                reference.uid,
+                true,
+                folder_path,
+                cx,
+            );
+            return;
+        }
         // 新信通知对应的邮件在发布时仍未读；即使期间已被读过，
         // 传 unread=true 最多再发一次 SetSeen(true)，无副作用。
         self.select_message(
@@ -734,11 +826,15 @@ impl HylkiApp {
         self.app_lock.lock_failed_attempts = 0;
         self.lock_cooldown_until = None;
         if self.app_lock.app_lock_hash.is_none() {
+            let was_locked = self.app_locked;
             self.app_locked = false;
             self.sync_mcp_lock();
             self.lock_error = None;
             self.lock_verifying = false;
             self.persist_app_lock_state_async(false, cx);
+            if was_locked {
+                self.restore_settings_window_after_unlock(cx);
+            }
         }
         cx.notify();
     }
@@ -798,6 +894,24 @@ impl HylkiApp {
         }
     }
 
+    /// 解锁后恢复锁屏期间隐藏的独立设置窗口并前置。
+    pub(super) fn restore_settings_window_after_unlock(&mut self, cx: &mut Context<Self>) {
+        if self.app_locked {
+            return;
+        }
+        let Some((handle, entity)) = self.settings_window.clone() else {
+            return;
+        };
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, cx| {
+                set_settings_window_visible(window, true);
+                window.activate_window();
+                window.refresh();
+                entity.update(cx, |_, cx| cx.notify());
+            });
+        });
+    }
+
     pub(crate) fn lock_app(&mut self, cx: &mut Context<Self>) {
         if self.app_lock.app_lock_hash.is_none() || self.app_locked {
             return;
@@ -828,10 +942,13 @@ impl HylkiApp {
                 }
             });
         }
-        if let Some((settings_handle, _)) = self.settings_window.take() {
-            self.clear_settings_window_ref();
+        // 锁屏时隐藏而非销毁独立设置窗口，保留句柄与编辑状态，解锁成功后再恢复。
+        if let Some((settings_handle, _)) = self.settings_window.clone() {
+            self.settings_window_opening = false;
             cx.defer(move |cx| {
-                let _ = settings_handle.update(cx, |_, window, _| window.remove_window());
+                let _ = settings_handle.update(cx, |_, window, _| {
+                    set_settings_window_visible(window, false);
+                });
             });
         } else {
             self.settings_window_opening = false;
@@ -917,9 +1034,13 @@ impl HylkiApp {
             return;
         }
         let Some(stored_hash) = self.app_lock.app_lock_hash.clone() else {
+            let was_locked = self.app_locked;
             self.app_locked = false;
             self.sync_mcp_lock();
             self.lock_error = None;
+            if was_locked {
+                self.restore_settings_window_after_unlock(cx);
+            }
             cx.notify();
             return;
         };
@@ -952,6 +1073,7 @@ impl HylkiApp {
                     app.lock_cooldown_until = None;
                     app.lock_error = None;
                     app.app_lock.lock_tracker.reset_after_unlock(Instant::now());
+                    app.restore_settings_window_after_unlock(cx);
                     if std::mem::take(&mut app.app_lock.restore_detached_compose_on_unlock) {
                         app.pop_out_compose(cx);
                     }
@@ -967,7 +1089,9 @@ impl HylkiApp {
                             "密码错误次数过多，请 {cooldown} 秒后再试"
                         )));
                     } else {
-                        app.lock_error = Some(SharedString::from("锁屏密码错误，请重新输入"));
+                        app.lock_error = Some(SharedString::from(failed_unlock_feedback(
+                            app.app_lock.lock_failed_attempts,
+                        )));
                     }
                     app.lock_input_needs_focus = true;
                 }
@@ -4640,5 +4764,13 @@ mod tests {
         assert_eq!(resolve_single_key_dispatch(1), SingleKeyDispatch::Single);
         assert_eq!(resolve_single_key_dispatch(2), SingleKeyDispatch::Batch);
         assert_eq!(resolve_single_key_dispatch(10), SingleKeyDispatch::Batch);
+    }
+
+    #[test]
+    fn failed_unlock_feedback_reports_remaining_attempts_before_cooldown() {
+        assert_eq!(failed_unlock_feedback(1), "锁屏密码错误，还可尝试 4 次");
+        assert_eq!(failed_unlock_feedback(4), "锁屏密码错误，还可尝试 1 次");
+        assert_eq!(failed_unlock_feedback(5), "锁屏密码错误，还可尝试 0 次");
+        assert_eq!(failed_unlock_feedback(9), "锁屏密码错误，还可尝试 0 次");
     }
 }

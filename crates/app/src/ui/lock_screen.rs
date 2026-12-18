@@ -235,7 +235,18 @@ pub(crate) fn render(
                                             )
                                         }),
                                 )
-                        }),
+                        })
+                        .child(
+                            div().w_full().child(
+                                Button::new("app-lock-quit-btn")
+                                    .ghost()
+                                    .w_full()
+                                    .label("退出 KiteMail")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.quit_app(cx);
+                                    })),
+                            ),
+                        ),
                 ),
         )
         .into_any_element()

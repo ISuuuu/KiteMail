@@ -2261,9 +2261,10 @@ impl HylkiApp {
                     // 新信合并成一条气泡，这里不再逐封触发。气泡恒要求系统静音，
                     // 声音只由应用按随包音源播放（开关关闭时完全不出声）。
                     let sound_plan = sound::new_mail_plan(self.prefs.notification_sound_enabled);
-                    // 审计第 16 项：单封新邮件且引用与通知账号一致时，按用户偏好
-                    // 渲染动作按钮（最多 3 个），走 WinRT toast；多封合并通知只
-                    // 显示摘要、不带动作；锁定 / 无引用 / toast 不可用回退气泡。
+                    // 审计第 16 项：单封新邮件且引用与通知账号一致时走 WinRT toast；
+                    // 与动作按钮解耦（无按钮 / 锁定时仍走 Toast，点击主体可直达或
+                    // 唤起锁屏密码框）。动作按钮按偏好、单封与未锁定独立裁剪
+                    // （最多 3 个）；多封合并通知只显示摘要、不带动作。
                     let actions = sysnotify::select_notification_actions(
                         &NotificationButtons::from_list(&self.prefs.notification_buttons),
                     );
@@ -2274,20 +2275,28 @@ impl HylkiApp {
                             None
                         }
                     });
-                    let use_action_buttons = reference.as_ref().is_some_and(|r| {
-                        sysnotify::should_render_action_buttons(
-                            total_new_unread,
-                            Some(r),
-                            self.app_locked,
-                            &actions,
-                        )
-                    });
-                    if let (true, Some(reference)) = (use_action_buttons, reference.as_ref()) {
+                    let use_toast = reference
+                        .as_ref()
+                        .is_some_and(|r| sysnotify::should_use_toast(total_new_unread, Some(r)));
+                    let toast_actions: Vec<NotificationButton> =
+                        if reference.as_ref().is_some_and(|r| {
+                            sysnotify::should_render_action_buttons(
+                                total_new_unread,
+                                Some(r),
+                                self.app_locked,
+                                &actions,
+                            )
+                        }) {
+                            actions
+                        } else {
+                            Vec::new()
+                        };
+                    if let (true, Some(reference)) = (use_toast, reference.as_ref()) {
                         tray.show_notification_with_actions(
                             &title,
                             &body,
                             sound_plan.balloon_silent,
-                            &actions,
+                            &toast_actions,
                             reference,
                         );
                     } else {

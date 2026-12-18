@@ -42,6 +42,8 @@ impl Notice {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TrayCommand {
     ShowWindow,
+    /// 托盘左键单击：主窗口可见时隐藏到托盘，隐藏/最小化时恢复显示并前置。
+    ToggleWindow,
     NewCompose,
     SyncAll,
     LockNow,
@@ -204,9 +206,9 @@ mod win {
         LR_DEFAULTCOLOR, MF_SEPARATOR, MF_STRING, MSG, PBT_APMSUSPEND, SW_HIDE, SW_RESTORE,
         SW_SHOW, TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTALIGN, WINDOW_EX_STYLE,
         WINDOW_STYLE, WINEVENT_OUTOFCONTEXT, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
-        WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP,
-        WM_WTSSESSION_CHANGE, WNDCLASSEXW, WNDCLASS_STYLES, WTS_CONSOLE_DISCONNECT,
-        WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK,
+        WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_WTSSESSION_CHANGE,
+        WNDCLASSEXW, WNDCLASS_STYLES, WTS_CONSOLE_DISCONNECT, WTS_REMOTE_DISCONNECT,
+        WTS_SESSION_LOCK,
     };
 
     const WM_TRAYICON: u32 = WM_APP + 1;
@@ -502,7 +504,14 @@ mod win {
                 WM_TRAYICON => {
                     let event = (lparam.0 as u32) & 0xFFFF;
                     match event {
-                        WM_LBUTTONUP | WM_LBUTTONDBLCLK | NIN_BALLOONUSERCLICK => {
+                        WM_LBUTTONUP => {
+                            let (tx, wakeup) = {
+                                let s = state.borrow();
+                                (s.tx.clone(), s.wakeup.clone())
+                            };
+                            enqueue_command(&tx, &wakeup, TrayCommand::ToggleWindow);
+                        }
+                        NIN_BALLOONUSERCLICK => {
                             let (tx, wakeup) = {
                                 let s = state.borrow();
                                 (s.tx.clone(), s.wakeup.clone())
@@ -529,18 +538,18 @@ mod win {
                         let Some(notice) = next else {
                             break;
                         };
-                        // 单封邮件 + 偏好动作按钮时优先走系统 toast（可点击动作，
-                        // 激活事件经 TrayCommand::NotificationAction 回主循环）；
-                        // toast 不可用或失败则回退现有气泡。
+                        // 单封邮件携带有效引用时优先走系统 toast（无动作按钮也走，
+                        // 点击通知主体可直达邮件；动作按钮列表可为空）；激活事件经
+                        // TrayCommand::NotificationAction 回主循环，toast 不可用或失败
+                        // 则回退现有气泡。
                         let via_toast = match (&toast, notice.reference.as_ref()) {
-                            (Some(toast), Some(reference)) if !notice.actions.is_empty() => toast
-                                .show(
-                                    &notice.title,
-                                    &notice.body,
-                                    &notice.actions,
-                                    reference,
-                                    notice.silent,
-                                ),
+                            (Some(toast), Some(reference)) => toast.show(
+                                &notice.title,
+                                &notice.body,
+                                &notice.actions,
+                                reference,
+                                notice.silent,
+                            ),
                             _ => false,
                         };
                         if !via_toast {
@@ -939,6 +948,15 @@ mod win {
             unsafe { IsWindowVisible(hwnd).as_bool() && IsIconic(hwnd).as_bool() }
         }
 
+        /// 主窗口当前是否正常显示（可见且未最小化）；供左键显隐切换判断。
+        pub(crate) fn is_main_window_visible(&self) -> bool {
+            let hwnd = HWND(self.main_hwnd.load(Ordering::Acquire) as *mut c_void);
+            if hwnd.is_invalid() {
+                return false;
+            }
+            unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
+        }
+
         /// 弹出 Windows 托盘气球通知（`NIF_INFO`）。
         ///
         /// `silent` 为真时附带 `NIIF_NOSOUND`：系统不为气泡发声，提示音只由
@@ -947,8 +965,8 @@ mod win {
             self.post_notice(Notice::plain(title, body, silent));
         }
 
-        /// 弹出单封新邮件的系统通知（优先 WinRT toast，带动作按钮；失败回退
-        /// `Shell_NotifyIconW` 气泡，气泡只展示标题正文）。
+        /// 弹出单封新邮件的系统通知（优先 WinRT toast，动作按钮可为空；失败
+        /// 回退 `Shell_NotifyIconW` 气泡，气泡只展示标题正文）。
         pub(crate) fn show_notification_with_actions(
             &self,
             title: &str,
@@ -1134,6 +1152,9 @@ mod stub {
             false
         }
         pub(crate) fn is_main_window_minimized(&self) -> bool {
+            false
+        }
+        pub(crate) fn is_main_window_visible(&self) -> bool {
             false
         }
         pub(crate) fn take_minimize_event_pending(&self) -> bool {
