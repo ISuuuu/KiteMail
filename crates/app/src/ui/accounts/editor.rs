@@ -47,13 +47,21 @@ pub(crate) fn render_editor_page(
     let is_jmap = provider.kind == ProviderKind::Jmap;
     let editing_id = form.editing_account_id;
 
-    let (existing_accounts, demo_mode, is_verifying, is_saving, folders_by_account) = {
+    let (
+        existing_accounts,
+        demo_mode,
+        is_verifying,
+        is_saving,
+        oauth_in_progress,
+        folders_by_account,
+    ) = {
         let app = app_entity.read(cx);
         (
             app.accounts.clone(),
             app.demo_mode,
             app.account_verifying,
             app.account_saving,
+            app.oauth_in_progress,
             app.folders_by_account.clone(),
         )
     };
@@ -165,6 +173,7 @@ pub(crate) fn render_editor_page(
         }
 
         let app_for_oauth = app_entity.clone();
+        let app_for_oauth_cancel = app_entity.clone();
         let oauth_client_entity = form.oauth_client_id.clone();
         let oauth_email_entity = form.email.clone();
         account_rows.push(
@@ -196,22 +205,52 @@ pub(crate) fn render_editor_page(
                         ),
                 )
                 .child(
-                    Button::new("acct-ms-oauth-btn")
-                        .primary()
-                        .compact()
-                        .disabled(demo_mode)
-                        .label(if editing_id.is_some() {
-                            "重新授权 Microsoft 账号"
-                        } else {
-                            "使用 Microsoft 账号登录"
-                        })
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            let client_id = oauth_client_entity.read(cx).value().trim().to_string();
-                            let login_hint = oauth_email_entity.read(cx).value().trim().to_string();
-                            app_for_oauth.update(cx, |app, cx| {
-                                app.start_outlook_oauth(client_id, login_hint, editing_id, cx);
-                            });
-                        })),
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .flex_shrink_0()
+                        .child(
+                            Button::new("acct-ms-oauth-btn")
+                                .primary()
+                                .compact()
+                                .disabled(demo_mode || oauth_in_progress)
+                                .label(if oauth_in_progress {
+                                    "等待浏览器授权…"
+                                } else if editing_id.is_some() {
+                                    "重新授权 Microsoft 账号"
+                                } else {
+                                    "使用 Microsoft 账号登录"
+                                })
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    if app_for_oauth.read(cx).oauth_in_progress {
+                                        return;
+                                    }
+                                    let client_id =
+                                        oauth_client_entity.read(cx).value().trim().to_string();
+                                    let login_hint =
+                                        oauth_email_entity.read(cx).value().trim().to_string();
+                                    app_for_oauth.update(cx, |app, cx| {
+                                        app.start_outlook_oauth(
+                                            client_id, login_hint, editing_id, cx,
+                                        );
+                                    });
+                                })),
+                        )
+                        .when(oauth_in_progress, |el| {
+                            let app_for_cancel = app_for_oauth_cancel.clone();
+                            el.child(
+                                Button::new("acct-ms-oauth-cancel-btn")
+                                    .outline()
+                                    .compact()
+                                    .label("取消授权")
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        app_for_cancel.update(cx, |app, cx| {
+                                            app.cancel_outlook_oauth(cx);
+                                        });
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
                 )
                 .into_any_element(),
         );

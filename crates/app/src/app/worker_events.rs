@@ -19,18 +19,27 @@ impl HylkiApp {
             }
             match evt {
                 WorkerEvent::AccountVerified { ok, message } => {
+                    let was_verifying = self.account_verifying;
                     self.account_verifying = false;
-                    self.push_settings_or_main_toast(
-                        "account-verify",
-                        if ok {
-                            ToastKind::Success
-                        } else {
-                            ToastKind::Error
-                        },
-                        message,
-                        None,
-                        cx,
-                    );
+                    // OAuth 失败时会紧随发送一条 WorkerEvent::Error，避免在未处于连接测试时重复弹出错误 Toast。
+                    let oauth_error_duplicate = !ok && !was_verifying && self.oauth_in_progress;
+                    if !oauth_error_duplicate {
+                        self.push_settings_or_main_toast(
+                            if !was_verifying && self.oauth_in_progress {
+                                "account-oauth"
+                            } else {
+                                "account-verify"
+                            },
+                            if ok {
+                                ToastKind::Success
+                            } else {
+                                ToastKind::Error
+                            },
+                            message,
+                            None,
+                            cx,
+                        );
+                    }
                     if !ok {
                         self.with_settings_window(cx, |win, _, cx| win.on_account_save_failed(cx));
                     } else {
@@ -49,12 +58,46 @@ impl HylkiApp {
                     }
                     self.account_sync_errors.remove(&account.id);
                     self.expanded_account_errors.remove(&account.id);
-                    self.right_mode = RightPaneMode::Reader;
-                    self.account_saving = false;
-                    let account_for_win = account.clone();
-                    self.with_settings_window(cx, move |win, window, cx| {
-                        win.on_account_saved(&account_for_win, window, cx);
-                    });
+                    self.right_mode = right_mode_after_account_saved(self.right_mode);
+                    let was_oauth = self.oauth_in_progress;
+                    let is_ms_oauth = account.auth_backend
+                        == kitemail_mail_core::config::AuthBackend::MicrosoftGraphOAuth2;
+                    if is_ms_oauth {
+                        self.oauth_in_progress = false;
+                    }
+                    if !is_ms_oauth || !was_oauth {
+                        self.account_saving = false;
+                    }
+                    let close_welcome_popup = should_close_welcome_settings_popup(
+                        self.right_mode,
+                        std::mem::take(&mut self.welcome_settings_popup),
+                    );
+                    if close_welcome_popup {
+                        if let Some((handle, entity)) = self.settings_window.take() {
+                            self.settings_window_opening = false;
+                            self.toast_hub.settings_toasts =
+                                crate::ui::toast::WindowToastQueue::default();
+                            let account_for_win = account.clone();
+                            cx.spawn(async move |_, cx| {
+                                cx.update(|cx| {
+                                    let _ = handle.update(cx, |_, window, cx| {
+                                        entity.update(cx, |win, cx| {
+                                            win.on_account_saved(&account_for_win, window, cx);
+                                        });
+                                        window.remove_window();
+                                    });
+                                });
+                            })
+                            .detach();
+                        } else {
+                            self.settings_window_opening = false;
+                        }
+                    } else {
+                        let account_for_win = account.clone();
+                        self.with_settings_window(cx, move |win, window, cx| {
+                            win.on_account_saved(&account_for_win, window, cx);
+                        });
+                    }
                     if self.current_view.is_unified() {
                         self.reload_current_page(cx);
                     }
@@ -1271,15 +1314,27 @@ impl HylkiApp {
                     account_id,
                     message,
                 } => {
+                    let clear_oauth = should_clear_oauth_on_worker_error(
+                        self.oauth_in_progress,
+                        account_id,
+                        &message,
+                    );
                     let account_busy = if self.account_verifying {
                         Some("account-verify")
+                    } else if clear_oauth {
+                        Some("account-oauth")
                     } else if self.account_saving {
                         Some("account-save")
                     } else {
                         None
                     };
                     self.account_verifying = false;
-                    self.account_saving = false;
+                    if !clear_oauth {
+                        self.account_saving = false;
+                    }
+                    if clear_oauth {
+                        self.oauth_in_progress = false;
+                    }
                     self.loading_more_local = false;
                     self.pending_eml_export = None;
                     self.reader_session.pending_body_message_id = None;
@@ -1349,7 +1404,7 @@ impl HylkiApp {
                     let message = format!(
                         "微软授权返回了不同的邮箱（{returned_email}），已保留原账号不变。请重新授权并选择原邮箱，或通过「添加账号」接入新邮箱。"
                     );
-                    self.account_saving = false;
+                    self.oauth_in_progress = false;
                     let err_for_win = message.clone();
                     self.with_settings_window(cx, move |win, _, cx| {
                         win.on_account_save_failed(cx);
@@ -1366,7 +1421,7 @@ impl HylkiApp {
                 WorkerEvent::OAuthReauthorized { account_id, email } => {
                     self.account_sync_errors.remove(&account_id);
                     let message = format!("账号 {email} 重新授权成功");
-                    self.account_saving = false;
+                    self.oauth_in_progress = false;
                     self.with_settings_window(cx, |_, _, cx| cx.notify());
                     self.push_settings_or_main_toast(
                         "account-oauth",
@@ -2649,4 +2704,84 @@ pub(crate) fn find_outbox_passphrase_prompt_target(
         }
     }
     None
+}
+
+/// 收到 `AccountSaved` 后的右栏模式：若当前处于首次欢迎向导（`RightPaneMode::Welcome`），
+/// 保持留在欢迎向导（Step 2 显示成功提示并允许继续 Step 3/4），否则切到阅读器。
+pub(crate) fn right_mode_after_account_saved(current: RightPaneMode) -> RightPaneMode {
+    if current == RightPaneMode::Welcome {
+        RightPaneMode::Welcome
+    } else {
+        RightPaneMode::Reader
+    }
+}
+
+/// 仅当仍在欢迎向导且设置窗口是由欢迎向导临时弹出添加账号时，保存成功后自动关闭临时设置窗口。
+pub(crate) fn should_close_welcome_settings_popup(
+    right_mode: RightPaneMode,
+    welcome_settings_popup: bool,
+) -> bool {
+    right_mode == RightPaneMode::Welcome && welcome_settings_popup
+}
+
+/// 判断 `WorkerEvent::Error` 是否应结束当前进行中的 OAuth2 等待状态，
+/// 避免其他账号的后台同步错误误清除 OAuth 等待提示。
+pub(crate) fn should_clear_oauth_on_worker_error(
+    oauth_in_progress: bool,
+    account_id: Option<u32>,
+    message: &str,
+) -> bool {
+    oauth_in_progress
+        && (account_id.is_none()
+            || message.contains("OAuth")
+            || message.contains("授权")
+            || message.contains("Outlook"))
+}
+
+#[cfg(test)]
+mod onboarding_oauth_tests {
+    use super::*;
+
+    #[test]
+    fn account_saved_preserves_welcome_mode_and_switches_other_modes_to_reader() {
+        assert!(right_mode_after_account_saved(RightPaneMode::Welcome) == RightPaneMode::Welcome);
+        assert!(right_mode_after_account_saved(RightPaneMode::Reader) == RightPaneMode::Reader);
+        assert!(right_mode_after_account_saved(RightPaneMode::Compose) == RightPaneMode::Reader);
+    }
+
+    #[test]
+    fn welcome_settings_popup_auto_close_only_when_welcome_and_flagged() {
+        assert!(should_close_welcome_settings_popup(
+            RightPaneMode::Welcome,
+            true
+        ));
+        assert!(!should_close_welcome_settings_popup(
+            RightPaneMode::Welcome,
+            false
+        ));
+        assert!(!should_close_welcome_settings_popup(
+            RightPaneMode::Reader,
+            true
+        ));
+    }
+
+    #[test]
+    fn worker_error_clears_oauth_only_for_oauth_errors() {
+        assert!(!should_clear_oauth_on_worker_error(false, None, "timeout"));
+        assert!(should_clear_oauth_on_worker_error(
+            true,
+            None,
+            "等待浏览器 OAuth2 授权超时"
+        ));
+        assert!(should_clear_oauth_on_worker_error(
+            true,
+            Some(2),
+            "保存 OAuth 账号任务异常"
+        ));
+        assert!(!should_clear_oauth_on_worker_error(
+            true,
+            Some(1),
+            "IMAP 连接超时"
+        ));
+    }
 }

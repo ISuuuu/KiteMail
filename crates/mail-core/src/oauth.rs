@@ -2,10 +2,48 @@
 
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
 use sha2::{Digest, Sha256};
+
+/// Error message returned when an interactive OAuth2 browser sign-in is cancelled.
+pub const OAUTH_CANCELLED_ERROR: &str = "已取消 OAuth2 授权";
+
+static ACTIVE_MS_OAUTH_CANCEL: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+
+/// Register a fresh cancellation flag for an upcoming Microsoft OAuth2 login,
+/// marking any previously registered active attempt as cancelled.
+pub fn register_microsoft_oauth_cancel(cancel: Arc<AtomicBool>) {
+    let mut guard = ACTIVE_MS_OAUTH_CANCEL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(prev) = guard.replace(cancel) {
+        prev.store(true, Ordering::Release);
+    }
+}
+
+/// Clear the active Microsoft OAuth2 cancellation flag if it still matches `cancel`.
+pub fn clear_microsoft_oauth_cancel(cancel: &Arc<AtomicBool>) {
+    if let Ok(mut guard) = ACTIVE_MS_OAUTH_CANCEL.lock() {
+        if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, cancel)) {
+            *guard = None;
+        }
+    }
+}
+
+fn take_active_microsoft_oauth_cancel() -> Arc<AtomicBool> {
+    let mut guard = ACTIVE_MS_OAUTH_CANCEL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard
+        .take()
+        .unwrap_or_else(|| Arc::new(AtomicBool::new(false)))
+}
 
 /// KiteMail's public Entra ID client registration (PKCE, no secret required).
 pub const DEFAULT_MICROSOFT_CLIENT_ID: &str = "01cdc012-c8d8-4d03-822c-76696a01c14e";
@@ -163,6 +201,7 @@ fn wait_for_oauth_callback(
     listener: &TcpListener,
     expected_state: &str,
     timeout: Duration,
+    cancel: Option<&AtomicBool>,
 ) -> Result<String, String> {
     listener
         .set_nonblocking(true)
@@ -170,6 +209,9 @@ fn wait_for_oauth_callback(
 
     let deadline = Instant::now() + timeout;
     loop {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(OAUTH_CANCELLED_ERROR.to_string());
+        }
         if Instant::now() > deadline {
             return Err("等待浏览器 OAuth2 授权超时（180 秒），请重试".to_string());
         }
@@ -266,7 +308,10 @@ fn wait_for_oauth_callback(
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(120));
+                if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                    return Err(OAUTH_CANCELLED_ERROR.to_string());
+                }
+                std::thread::sleep(Duration::from_millis(50));
             }
             Err(e) => return Err(format!("接收 OAuth 回调失败: {e}")),
         }
@@ -279,6 +324,20 @@ pub fn run_microsoft_oauth_login(
     custom_client_id: &str,
     login_hint: Option<&str>,
 ) -> Result<OAuthSignInResult, String> {
+    let cancel = take_active_microsoft_oauth_cancel();
+    run_microsoft_oauth_login_with_cancel(custom_client_id, login_hint, &cancel)
+}
+
+/// Run interactive Microsoft OAuth2 PKCE login with an explicit cancellation flag.
+pub fn run_microsoft_oauth_login_with_cancel(
+    custom_client_id: &str,
+    login_hint: Option<&str>,
+    cancel: &AtomicBool,
+) -> Result<OAuthSignInResult, String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(OAUTH_CANCELLED_ERROR.to_string());
+    }
+
     let client_id = if custom_client_id.trim().is_empty() {
         DEFAULT_MICROSOFT_CLIENT_ID.to_string()
     } else {
@@ -316,9 +375,17 @@ pub fn run_microsoft_oauth_login(
         }
     }
 
+    if cancel.load(Ordering::Acquire) {
+        return Err(OAUTH_CANCELLED_ERROR.to_string());
+    }
+
     open_system_browser(auth_url.as_str())?;
 
-    let code = wait_for_oauth_callback(&listener, &state, Duration::from_secs(180))?;
+    let code = wait_for_oauth_callback(&listener, &state, Duration::from_secs(180), Some(cancel))?;
+
+    if cancel.load(Ordering::Acquire) {
+        return Err(OAUTH_CANCELLED_ERROR.to_string());
+    }
 
     let token_resp = oauth_agent(MICROSOFT_TOKEN_URL)
         .post(MICROSOFT_TOKEN_URL)
@@ -348,6 +415,10 @@ pub fn run_microsoft_oauth_login(
     let expires_in_secs = json["expires_in"].as_u64().unwrap_or(3600);
 
     let (email, display_name) = fetch_me(&access_token)?;
+
+    if cancel.load(Ordering::Acquire) {
+        return Err(OAUTH_CANCELLED_ERROR.to_string());
+    }
 
     Ok(OAuthSignInResult {
         client_id,
@@ -698,7 +769,7 @@ pub fn run_dropbox_oauth_login(app_key: &str) -> Result<DropboxOAuthResult, Stri
     let auth_url = build_dropbox_auth_url(&app_key, &redirect_uri, &challenge, &state)?;
     open_system_browser(&auth_url)?;
 
-    let code = wait_for_oauth_callback(&listener, &state, Duration::from_secs(180))?;
+    let code = wait_for_oauth_callback(&listener, &state, Duration::from_secs(180), None)?;
 
     let token_resp = oauth_agent(DROPBOX_TOKEN_URL)
         .post(DROPBOX_TOKEN_URL)
@@ -844,7 +915,8 @@ mod tests {
         });
 
         let code =
-            wait_for_oauth_callback(&listener, "expected-state", Duration::from_secs(5)).unwrap();
+            wait_for_oauth_callback(&listener, "expected-state", Duration::from_secs(5), None)
+                .unwrap();
         handle.join().unwrap();
         assert_eq!(code, "auth-code-123");
     }
@@ -1013,5 +1085,50 @@ mod tests {
         assert!(refresh_dropbox_access_token("   ", "rt").is_err());
         assert!(refresh_dropbox_access_token("app_key", "").is_err());
         assert!(refresh_dropbox_access_token("app_key", "   ").is_err());
+    }
+
+    #[test]
+    fn oauth_callback_exits_immediately_when_cancel_flag_is_already_set() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cancel = AtomicBool::new(true);
+        let started = Instant::now();
+        let err = wait_for_oauth_callback(
+            &listener,
+            "expected-state",
+            Duration::from_secs(10),
+            Some(&cancel),
+        )
+        .unwrap_err();
+        assert_eq!(err, OAUTH_CANCELLED_ERROR);
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn oauth_callback_exits_early_when_cancel_flag_triggers_mid_wait() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            cancel_bg.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        let err = wait_for_oauth_callback(
+            &listener,
+            "expected-state",
+            Duration::from_secs(10),
+            Some(&cancel),
+        )
+        .unwrap_err();
+        handle.join().unwrap();
+        assert_eq!(err, OAUTH_CANCELLED_ERROR);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn microsoft_oauth_login_with_cancel_aborts_before_opening_browser() {
+        let cancel = AtomicBool::new(true);
+        let err = run_microsoft_oauth_login_with_cancel("", None, &cancel).unwrap_err();
+        assert_eq!(err, OAUTH_CANCELLED_ERROR);
     }
 }

@@ -1715,9 +1715,12 @@ pub(crate) struct HylkiApp {
     pub(crate) compose_field_errors: ComposeFieldErrors,
     pub(crate) compose_template_error: Option<SharedString>,
 
-    // 账号配置验证 / 保存进行中状态
+    // 账号配置验证 / 保存 / OAuth 授权进行中状态
     pub(crate) account_verifying: bool,
     pub(crate) account_saving: bool,
+    pub(crate) oauth_in_progress: bool,
+    /// 从欢迎向导打开的临时账号添加窗口：保存成功后自动关闭并留在欢迎向导。
+    pub(crate) welcome_settings_popup: bool,
     /// 侧栏账号级同步进度 / 失败徽标与发件箱焦点展开状态。
     pub(crate) syncing_accounts: HashSet<u32>,
     pub(crate) account_sync_errors: HashMap<u32, SharedString>,
