@@ -1284,6 +1284,20 @@ pub(crate) struct PgpPassphrasePrompt {
     pub(crate) error: Option<SharedString>,
 }
 
+/// 写信发送前内联二次确认类型（遗漏附件关键词 / 空主题）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ComposeSendConfirmKind {
+    MissingAttachment { keyword: String },
+    EmptySubject,
+}
+
+/// 写信发送前内联二次确认状态（保留可选的定时发送时间戳）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ComposeAttachmentReminder {
+    pub(crate) kind: ComposeSendConfirmKind,
+    pub(crate) schedule_at: Option<i64>,
+}
+
 #[derive(PartialEq)]
 pub(crate) struct ComposeWindowSnapshot {
     pub(super) ui_text_scale_percent: u32,
@@ -1313,7 +1327,7 @@ pub(crate) struct ComposeWindowSnapshot {
     pub(super) compose_autosave_pending: bool,
     pub(super) compose_autosaved_at: Option<SharedString>,
     pub(super) known_contacts_len: usize,
-    pub(super) compose_attachment_reminder: Option<String>,
+    pub(super) compose_attachment_reminder: Option<ComposeAttachmentReminder>,
     pub(super) compose_cloud_prompt: Option<Vec<String>>,
     pub(super) compose_cloud_busy: usize,
     pub(super) compose_translation: Option<crate::ui::translate::ComposeTranslationState>,
@@ -1450,6 +1464,8 @@ pub(crate) struct ComposeSession {
     pub(super) compose_autosave_pending: bool,
     /// F-4 当前草稿是否由自动保存静默创建（「放弃」时连同该草稿删除）。
     pub(super) compose_autosaved_new: bool,
+    /// 当前写信会话初始/最近已保存状态的表单快照哈希（用于准确判定是否产生未保存修改）。
+    pub(super) compose_clean_snapshot_hash: Option<u64>,
     /// 多令牌发送缓冲队列（延迟撤销发送 / 入队中 / 失败内存兜底）。
     pub(crate) pending_sends: Vec<PendingSend>,
     pub(super) send_ticker_running: bool,
@@ -1685,8 +1701,8 @@ pub(crate) struct HylkiApp {
     pub(crate) folder_action_busy: bool,
     pub(super) quitting: bool,
     pub(super) quit_preparing: bool,
-    /// 写信发送前检测到正文/主题提及附件关键词但未附带文件时触发的内联确认横幅（命中关键词）。
-    pub(crate) compose_attachment_reminder: Option<String>,
+    /// 写信发送前内联二次确认横幅（遗漏附件关键词 / 空主题，含可选定时发送时间）。
+    pub(crate) compose_attachment_reminder: Option<ComposeAttachmentReminder>,
     /// 审计第 18 项：超阈值附件等待用户确认「上传云盘并替换为分享链接」的路径列表。
     pub(crate) compose_cloud_prompt: Option<Vec<String>>,
     /// 审计第 18 项：正在上传到云盘的附件数（用于写信页「正在上传」状态条）。

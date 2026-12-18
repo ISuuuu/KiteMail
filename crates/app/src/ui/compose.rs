@@ -15,12 +15,13 @@ use gpui_kit::component::text::TextView;
 use gpui_kit::component::{h_flex, v_flex, Disableable, Icon, Selectable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, Anchor, Context, Entity, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, ParentElement, SharedString, StatefulInteractiveElement, Styled,
+    div, px, Anchor, Context, Entity, Focusable, FontWeight, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, ParentElement, SharedString, StatefulInteractiveElement, Styled,
 };
 
 use crate::app::{
-    ComposeAddressField, ComposeMarkup, HylkiApp, PopupOcclusionSource, RecipientPill,
+    ComposeAddressField, ComposeMarkup, ComposeSendConfirmKind, HylkiApp, PopupOcclusionSource,
+    RecipientPill,
 };
 use crate::theme;
 use kitemail_mail_core::imap_client::sanitize_html_for_display;
@@ -377,12 +378,7 @@ fn attachment_chip(idx: usize, path: &str, cx: &mut Context<HylkiApp>) -> Button
         .rounded(px(9999.0))
         .text_size(px(12.0))
         .on_click(cx.listener(move |this, _, _, cx| {
-            if idx < this.compose_attachments.len() {
-                this.compose_attachments.remove(idx);
-                // F-4：附件变化属于写信内容变更，重置自动保存定时器。
-                this.schedule_draft_autosave(cx);
-                cx.notify();
-            }
+            this.remove_compose_attachment(idx, cx);
         }))
 }
 
@@ -1072,13 +1068,26 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
     let sender_unavailable = app.compose_sender_unavailable();
     let has_enabled_account = app.accounts.iter().any(|acc| acc.enabled);
 
+    let accent = p.accent;
+    let accent_soft = p.accent_soft();
+    let canvas_bg = p.canvas;
+
     v_flex()
         .flex_1()
         .min_w_0()
         .min_h_0()
-        .bg(p.canvas)
+        .bg(canvas_bg)
+        .border_2()
+        .border_color(canvas_bg)
+        .rounded(px(8.0))
         .p_4()
         .gap_3()
+        .drag_over::<gpui_kit::ExternalPaths>(move |style, _, _, _| {
+            style.border_color(accent).bg(accent_soft)
+        })
+        .on_drop(cx.listener(|this, paths: &gpui_kit::ExternalPaths, _, cx| {
+            this.attach_dropped_files(paths.0.iter().cloned().collect(), cx);
+        }))
         // 发件账号停用提示条。
         .when(sender_unavailable, |el| {
             el.child(
@@ -1160,9 +1169,52 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                     ),
             )
         })
-        // 遗漏附件发送前提醒横幅（主题或正文出现附件关键词但未添加附件时触发）。
-        .when_some(app.compose_attachment_reminder.as_ref(), |el, kw| {
-            let kw_label = kw.clone();
+        // 发送前二次确认横幅（遗漏附件关键词 / 空主题，保留可选定时发送时间）。
+        .when_some(app.compose_attachment_reminder.as_ref(), |el, reminder| {
+            let is_scheduled = reminder.schedule_at.is_some();
+            let send_label = if is_scheduled {
+                "仍要定时发送"
+            } else {
+                "仍要发送"
+            };
+            let (prompt_text, action_btn) = match &reminder.kind {
+                ComposeSendConfirmKind::MissingAttachment { keyword } => (
+                    format!(
+                        "正文中提到了「{keyword}」，但尚未添加任何附件，是否{}？",
+                        if is_scheduled {
+                            "仍要定时发送"
+                        } else {
+                            "仍要发送"
+                        }
+                    ),
+                    Button::new("compose-rem-attach")
+                        .primary()
+                        .compact()
+                        .icon(IconName::Paperclip)
+                        .label("添加附件")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.compose_attachment_reminder = None;
+                            this.pick_attachments(cx);
+                        })),
+                ),
+                ComposeSendConfirmKind::EmptySubject => (
+                    if is_scheduled {
+                        "邮件主题为空，确定仍要定时发送吗？".to_string()
+                    } else {
+                        "邮件主题为空，确定仍要发送吗？".to_string()
+                    },
+                    Button::new("compose-rem-subject")
+                        .primary()
+                        .compact()
+                        .icon(IconName::Pencil)
+                        .label("填写主题")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.compose_attachment_reminder = None;
+                            this.compose_subject.focus_handle(cx).focus(window, cx);
+                            cx.notify();
+                        })),
+                ),
+            };
             el.child(
                 h_flex()
                     .px_3()
@@ -1179,32 +1231,20 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.text)
-                            .child(SharedString::from(format!(
-                                "正文中提到了「{kw_label}」，但尚未添加任何附件，是否仍要发送？"
-                            ))),
+                            .child(SharedString::from(prompt_text)),
                     )
                     .child(
                         h_flex()
                             .gap_1p5()
                             .items_center()
-                            .child(
-                                Button::new("compose-rem-attach")
-                                    .primary()
-                                    .compact()
-                                    .icon(IconName::Paperclip)
-                                    .label("添加附件")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.compose_attachment_reminder = None;
-                                        this.pick_attachments(cx);
-                                    })),
-                            )
+                            .child(action_btn)
                             .child(
                                 Button::new("compose-rem-send")
                                     .outline()
                                     .compact()
-                                    .label("仍要发送")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.send_compose_forced(cx);
+                                    .label(send_label)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.send_compose_forced(window, cx);
                                     })),
                             )
                             .child(
@@ -1782,8 +1822,8 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                             .compact()
                             .label("确定")
                             .tooltip("按这个时间排入发件箱（YYYY-MM-DD HH:MM）")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.confirm_custom_compose_schedule(cx);
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.confirm_custom_compose_schedule_with_window(window, cx);
                             })),
                     )
                     .child(
@@ -1885,7 +1925,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
         .when(!app.compose_attachments.is_empty(), |el| {
             el.child(h_flex().gap_2().flex_wrap().children(attachment_chips))
         })
-        // 正文编辑区填满工具条下方的空间，整块区域都支持拖放附件。
+        // 正文编辑区填满工具条下方的空间。
         .child(
             v_flex()
                 .flex_1()
@@ -1894,9 +1934,6 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                 .border_1()
                 .border_color(p.border)
                 .bg(p.surface)
-                .on_drop(cx.listener(|this, paths: &gpui_kit::ExternalPaths, _, cx| {
-                    this.attach_dropped_files(paths.0.iter().cloned().collect(), cx);
-                }))
                 .child(compose_format_bar(app, &p, cx))
                 .child(
                     v_flex()

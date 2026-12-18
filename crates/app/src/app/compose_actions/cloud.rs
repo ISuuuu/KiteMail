@@ -30,14 +30,37 @@ impl HylkiApp {
 
     /// 确认手输的定时时间：解析成功后直接排入发件箱。
     pub(crate) fn confirm_custom_compose_schedule(&mut self, cx: &mut Context<Self>) {
+        self.confirm_custom_compose_schedule_inner(None, cx);
+    }
+
+    pub(crate) fn confirm_custom_compose_schedule_with_window(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.confirm_custom_compose_schedule_inner(Some(window), cx);
+    }
+
+    fn confirm_custom_compose_schedule_inner(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         let text = self.compose_schedule_input.read(cx).value().to_string();
         match compose_schedule::parse_schedule_input(&text, chrono::Local::now()) {
             Ok(at) => {
                 self.compose_schedule_error = None;
-                self.send_compose_scheduled(at, cx);
+                if let Some(win) = window {
+                    self.send_compose_scheduled_with_window(at, win, cx);
+                } else {
+                    self.send_compose_scheduled(at, cx);
+                }
             }
             Err(message) => {
                 self.compose_schedule_error = Some(SharedString::from(message));
+                if let Some(win) = window {
+                    self.compose_schedule_input.focus_handle(cx).focus(win, cx);
+                }
                 cx.notify();
             }
         }
@@ -79,7 +102,7 @@ impl HylkiApp {
                 None,
                 cx,
             );
-            self.cancel_draft_autosave();
+            self.schedule_draft_autosave(cx);
             self.maybe_prompt_cloud_upload(&added, cx);
             cx.notify();
         }
@@ -111,7 +134,18 @@ impl HylkiApp {
             .cloned()
     }
 
-    /// 附件统一入口的超阈值判断：本次新增附件合计体积超过自动上传阈值，
+    /// 删除单个已挂载附件，并同步从云盘待确认队列移除对应路径。
+    pub(crate) fn remove_compose_attachment(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx < self.compose_attachments.len() {
+            let removed = self.compose_attachments.remove(idx);
+            remove_attachment_from_cloud_prompt(&mut self.compose_cloud_prompt, &removed);
+            // F-4：附件变化属于写信内容变更，重置自动保存定时器。
+            self.schedule_draft_autosave(cx);
+            cx.notify();
+        }
+    }
+
+    /// 附件统一入口的超阈值判断：按当前全部普通附件的累计体积判断是否超过自动上传阈值，
     /// 且配置了可用的云盘账号（含本地凭据）时，只挂出确认横幅
     /// （中文说明将上传并替换为分享链接），用户确认前不改动任何附件；
     /// 若账号缺少本地凭据，则提示前往云存储设置补全后再上传，不弹确认横幅。
@@ -120,7 +154,7 @@ impl HylkiApp {
         added_paths: &[String],
         cx: &mut Context<Self>,
     ) {
-        if added_paths.is_empty() {
+        if added_paths.is_empty() || self.compose_attachments.is_empty() {
             return;
         }
         let Some(account) = self.ready_cloud_account() else {
@@ -130,27 +164,23 @@ impl HylkiApp {
         if threshold_mb == 0 {
             return;
         }
-        let paths = added_paths.to_vec();
+        let current_attachments = self.compose_attachments.clone();
         let existing_paths = self.compose_cloud_prompt.clone().unwrap_or_default();
         let generation = self.compose_session.compose_session_generation;
         cx.spawn(async move |this, cx| {
-            let paths_bg = paths.clone();
+            let attachments_bg = current_attachments.clone();
             let account_bg = account.clone();
-            let (added_total_bytes, size_by_path, secret_res) = cx
+            let (size_by_path, secret_res) = cx
                 .background_executor()
                 .spawn(async move {
                     let mut size_by_path = std::collections::HashMap::new();
-                    for p in existing_paths.iter().chain(paths_bg.iter()) {
+                    for p in existing_paths.iter().chain(attachments_bg.iter()) {
                         size_by_path
                             .entry(p.clone())
                             .or_insert_with(|| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0));
                     }
-                    let added_total: u64 = paths_bg
-                        .iter()
-                        .map(|p| size_by_path.get(p).copied().unwrap_or(0))
-                        .fold(0u64, u64::saturating_add);
                     let secret_res = Self::load_cloud_account_secret(&account_bg);
-                    (added_total, size_by_path, secret_res)
+                    (size_by_path, secret_res)
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
@@ -160,19 +190,28 @@ impl HylkiApp {
                 let has_ready_account = app
                     .ready_cloud_account()
                     .is_some_and(|cur| cur.id == account.id);
+                let cumulative_bytes =
+                    cumulative_attachments_bytes(&app.compose_attachments, &size_by_path);
                 if cloud_nextcloud::cloud_prompt_decision(
                     threshold_mb,
                     has_ready_account,
-                    added_total_bytes,
+                    cumulative_bytes,
                 ) == CloudPromptDecision::Prompt
                 {
                     match secret_res {
                         Ok(Some(_)) => {
+                            let live_attachments = app.compose_attachments.clone();
                             let prompt = app.compose_cloud_prompt.get_or_insert_with(Vec::new);
-                            if let Some(full_total) =
-                                merge_cloud_prompt_paths_and_total(prompt, &paths, &size_by_path)
-                            {
+                            prompt.retain(|p| live_attachments.contains(p));
+                            if let Some(full_total) = merge_cloud_prompt_paths_and_total(
+                                prompt,
+                                &live_attachments,
+                                &size_by_path,
+                            ) {
                                 compose::seed_cloud_prompt_size_cache(prompt, full_total);
+                            }
+                            if prompt.is_empty() {
+                                app.compose_cloud_prompt = None;
                             }
                             cx.notify();
                         }
@@ -223,6 +262,11 @@ impl HylkiApp {
         let Some(paths) = self.compose_cloud_prompt.take() else {
             return;
         };
+        let paths = intersect_cloud_prompt_with_attachments(paths, &self.compose_attachments);
+        if paths.is_empty() {
+            cx.notify();
+            return;
+        }
         let Some(account) = self.ready_cloud_account() else {
             cx.notify();
             return;
@@ -371,4 +415,43 @@ pub(in crate::app) fn merge_cloud_prompt_paths_and_total(
         total = total.saturating_add(bytes);
     }
     Some(total)
+}
+
+/// 按当前全部普通附件累计计算字节数（不重复计入同一路径）。
+pub(crate) fn cumulative_attachments_bytes(
+    attachments: &[String],
+    size_by_path: &std::collections::HashMap<String, u64>,
+) -> u64 {
+    let mut seen = HashSet::new();
+    let mut total = 0u64;
+    for path in attachments {
+        if seen.insert(path.as_str()) {
+            total = total.saturating_add(size_by_path.get(path).copied().unwrap_or(0));
+        }
+    }
+    total
+}
+
+/// 将待上传云盘队列与当前保留的普通附件列表取交集，避免已删除附件仍被上传。
+pub(crate) fn intersect_cloud_prompt_with_attachments(
+    prompt_paths: Vec<String>,
+    attachments: &[String],
+) -> Vec<String> {
+    prompt_paths
+        .into_iter()
+        .filter(|p| attachments.contains(p))
+        .collect()
+}
+
+/// 删除单个附件时同步从云盘待确认队列移除对应路径（清空时置为 `None`）。
+pub(crate) fn remove_attachment_from_cloud_prompt(
+    prompt: &mut Option<Vec<String>>,
+    removed_path: &str,
+) {
+    if let Some(paths) = prompt.as_mut() {
+        paths.retain(|p| p != removed_path);
+        if paths.is_empty() {
+            *prompt = None;
+        }
+    }
 }

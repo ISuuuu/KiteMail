@@ -103,20 +103,36 @@ impl HylkiApp {
         } else {
             SendOrigin::MainWindow
         };
-        self.send_compose_inner(true, None, origin, Some(window), cx);
+        self.send_compose_inner(true, true, None, origin, Some(window), cx);
     }
 
     pub(crate) fn send_compose_in_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.send_compose_inner(true, None, SendOrigin::ComposeWindow, Some(window), cx);
+        self.send_compose_inner(
+            true,
+            true,
+            None,
+            SendOrigin::ComposeWindow,
+            Some(window),
+            cx,
+        );
     }
 
-    pub(crate) fn send_compose_forced(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn send_compose_forced(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let origin = if self.compose_detached {
             SendOrigin::ComposeWindow
         } else {
             SendOrigin::MainWindow
         };
-        self.send_compose_inner(false, None, origin, None, cx);
+        let (check_attachments, check_empty_subject, schedule_at) =
+            resolve_forced_send_options(self.compose_attachment_reminder.as_ref());
+        self.send_compose_inner(
+            check_attachments,
+            check_empty_subject,
+            schedule_at,
+            origin,
+            Some(window),
+            cx,
+        );
     }
 
     /// WP-10-5 定时发送：走与立即发送完全相同的校验，只是把到期时间换成用户
@@ -127,12 +143,45 @@ impl HylkiApp {
         } else {
             SendOrigin::MainWindow
         };
-        self.send_compose_inner(true, Some(at), origin, None, cx);
+        self.send_compose_inner(true, true, Some(at), origin, None, cx);
+    }
+
+    pub(crate) fn send_compose_scheduled_with_window(
+        &mut self,
+        at: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let origin = if self.compose_detached {
+            SendOrigin::ComposeWindow
+        } else {
+            SendOrigin::MainWindow
+        };
+        self.send_compose_inner(true, true, Some(at), origin, Some(window), cx);
+    }
+
+    fn focus_compose_target(
+        &self,
+        focus_handle: gpui_kit::FocusHandle,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(win) = window {
+            focus_handle.focus(win, cx);
+        } else {
+            let handle = self.compose_window.unwrap_or(self.window_handle);
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, win, cx| {
+                    focus_handle.focus(win, cx);
+                });
+            });
+        }
     }
 
     pub(in crate::app) fn send_compose_inner(
         &mut self,
         check_attachments: bool,
+        check_empty_subject: bool,
         schedule_at: Option<i64>,
         origin: SendOrigin,
         window: Option<&mut Window>,
@@ -149,7 +198,22 @@ impl HylkiApp {
             cx.notify();
             return;
         }
+        if self.compose_cloud_busy > 0 {
+            self.push_compose_or_main_toast(
+                "compose-cloud-busy",
+                ToastKind::Warning,
+                format!(
+                    "仍有 {} 个附件正在上传至云盘，请等待上传完成后再发送",
+                    self.compose_cloud_busy
+                ),
+                None,
+                cx,
+            );
+            cx.notify();
+            return;
+        }
         self.compose_field_errors.clear();
+        self.compose_schedule_error = None;
         let to = self.compose_field_text(ComposeAddressField::To, cx);
         let cc = self.compose_field_text(ComposeAddressField::Cc, cx);
         let bcc = self.compose_field_text(ComposeAddressField::Bcc, cx);
@@ -193,9 +257,7 @@ impl HylkiApp {
                 "自定义发件人地址格式无效，请填写 `Name <addr>` 或纯邮箱地址",
             ));
             if self.compose_from_custom {
-                if let Some(win) = window {
-                    self.compose_from.focus_handle(cx).focus(win, cx);
-                }
+                self.focus_compose_target(self.compose_from.focus_handle(cx), window, cx);
             }
             cx.notify();
             return;
@@ -203,61 +265,65 @@ impl HylkiApp {
         if let Some(problem) = self.compose_reply_to_problem(cx) {
             self.compose_field_errors.reply_to = Some(SharedString::from(problem));
             self.compose_show_cc_bcc = true;
-            if let Some(win) = window {
-                self.compose_reply_to.focus_handle(cx).focus(win, cx);
-            }
+            self.focus_compose_target(self.compose_reply_to.focus_handle(cx), window, cx);
             cx.notify();
             return;
         }
         if !self.demo_mode {
             if let Some(problem) = Self::validate_recipient_field_value(&to, "收件人", true) {
                 self.compose_field_errors.to = Some(SharedString::from(problem));
-                if let Some(win) = window {
-                    self.compose_to.focus_handle(cx).focus(win, cx);
-                }
+                self.focus_compose_target(self.compose_to.focus_handle(cx), window, cx);
                 cx.notify();
                 return;
             }
             if let Some(problem) = Self::validate_recipient_field_value(&cc, "抄送", false) {
                 self.compose_field_errors.cc = Some(SharedString::from(problem));
                 self.compose_show_cc_bcc = true;
-                if let Some(win) = window {
-                    self.compose_cc.focus_handle(cx).focus(win, cx);
-                }
+                self.focus_compose_target(self.compose_cc.focus_handle(cx), window, cx);
                 cx.notify();
                 return;
             }
             if let Some(problem) = Self::validate_recipient_field_value(&bcc, "密送", false) {
                 self.compose_field_errors.bcc = Some(SharedString::from(problem));
                 self.compose_show_cc_bcc = true;
-                if let Some(win) = window {
-                    self.compose_bcc.focus_handle(cx).focus(win, cx);
+                self.focus_compose_target(self.compose_bcc.focus_handle(cx), window, cx);
+                cx.notify();
+                return;
+            }
+        }
+        if let Some(at) = schedule_at {
+            if at <= chrono::Local::now().timestamp() {
+                self.compose_schedule_error =
+                    Some(SharedString::from("定时发送时间必须晚于当前时间"));
+                if self.compose_schedule_open {
+                    self.focus_compose_target(
+                        self.compose_schedule_input.focus_handle(cx),
+                        window,
+                        cx,
+                    );
                 }
                 cx.notify();
                 return;
             }
         }
-        if check_attachments && self.compose_attachments.is_empty() {
-            if let Some(keyword) = detect_attachment_reminder(
-                &subject,
-                &body,
-                &self.prefs.attachment_reminder_keywords,
-            ) {
-                self.compose_attachment_reminder = Some(keyword);
-                cx.notify();
-                return;
-            }
+        if let Some(reminder) = evaluate_pre_send_confirmation(
+            check_attachments,
+            check_empty_subject,
+            !self.compose_attachments.is_empty(),
+            &subject,
+            &body,
+            &self.prefs.attachment_reminder_keywords,
+            &self.prefs.reply_header_template,
+            schedule_at,
+        ) {
+            self.compose_attachment_reminder = Some(reminder);
+            cx.notify();
+            return;
         }
         self.compose_attachment_reminder = None;
 
         let delay_secs = self.prefs.undo_send_secs.min(30) as u8;
         let timing = if let Some(at) = schedule_at {
-            if at <= chrono::Local::now().timestamp() {
-                self.compose_schedule_error =
-                    Some(SharedString::from("定时发送时间必须晚于当前时间"));
-                cx.notify();
-                return;
-            }
             SendTiming::ScheduledAt(at)
         } else if delay_secs == 0 {
             SendTiming::Immediate
@@ -836,4 +902,53 @@ impl HylkiApp {
         self.begin_compose_session(false, cx);
         self.right_mode = RightPaneMode::Compose;
     }
+}
+
+pub(crate) fn resolve_forced_send_options(
+    reminder: Option<&ComposeAttachmentReminder>,
+) -> (bool, bool, Option<i64>) {
+    match reminder {
+        Some(ComposeAttachmentReminder {
+            kind: ComposeSendConfirmKind::MissingAttachment { .. },
+            schedule_at,
+        }) => (false, true, *schedule_at),
+        Some(ComposeAttachmentReminder {
+            kind: ComposeSendConfirmKind::EmptySubject,
+            schedule_at,
+        }) => (false, false, *schedule_at),
+        None => (false, false, None),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_pre_send_confirmation(
+    check_attachments: bool,
+    check_empty_subject: bool,
+    has_attachments: bool,
+    subject: &str,
+    body: &str,
+    keywords_csv: &str,
+    reply_header_template: &str,
+    schedule_at: Option<i64>,
+) -> Option<ComposeAttachmentReminder> {
+    if check_attachments && !has_attachments {
+        if let Some(keyword) = detect_attachment_reminder_with_template(
+            subject,
+            body,
+            keywords_csv,
+            reply_header_template,
+        ) {
+            return Some(ComposeAttachmentReminder {
+                kind: ComposeSendConfirmKind::MissingAttachment { keyword },
+                schedule_at,
+            });
+        }
+    }
+    if check_empty_subject && subject.trim().is_empty() {
+        return Some(ComposeAttachmentReminder {
+            kind: ComposeSendConfirmKind::EmptySubject,
+            schedule_at,
+        });
+    }
+    None
 }

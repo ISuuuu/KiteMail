@@ -61,10 +61,11 @@ use kitemail_mail_core::secrets;
 use kitemail_mail_core::signature;
 use kitemail_mail_core::worker::MailWorkerHandle;
 use kitemail_mail_core::{
-    background_task_allowed, contacts_io, detect_attachment_reminder, format_reply_header,
-    ComposeDraft, FolderSummary, LocalDraft, MailPage, MailRequest, MailTemplate, MessageDetail,
-    MessageFilter, MessageSort, MessageSummary, OutboxItem, QuickFilterSet, SearchScope,
-    SendTiming, TaskSource, UndoOutboxOutcome, UserContact, WorkerEvent,
+    background_task_allowed, contacts_io, detect_attachment_reminder_with_template,
+    format_reply_header, ComposeDraft, FolderSummary, LocalDraft, MailPage, MailRequest,
+    MailTemplate, MessageDetail, MessageFilter, MessageSort, MessageSummary, OutboxItem,
+    QuickFilterSet, SearchScope, SendTiming, TaskSource, UndoOutboxOutcome, UserContact,
+    WorkerEvent,
 };
 
 use crate::compose_schedule::{self, LaterPreset};
@@ -1004,6 +1005,7 @@ impl HylkiApp {
                 compose_autosave_dirty: false,
                 compose_autosave_pending: false,
                 compose_autosaved_new: false,
+                compose_clean_snapshot_hash: None,
                 pending_sends: Vec::new(),
                 send_ticker_running: false,
                 next_send_token: 1,
@@ -1147,6 +1149,23 @@ impl HylkiApp {
             self.persist_layout_prefs();
         }
         self.prefs_saver.flush();
+        if !self.demo_mode
+            && self.has_active_compose()
+            && self.compose_session.compose_autosave_dirty
+        {
+            if let Err(err) = self.flush_dirty_compose_draft_sync(cx) {
+                self.update.cancel_install();
+                self.push_toast(
+                    "quit-draft-save-failed",
+                    ToastKind::Error,
+                    format!("退出前保存草稿失败：{err}"),
+                    None,
+                    cx,
+                );
+                cx.notify();
+                return;
+            }
+        }
         self.quitting = true;
         if let Some(failed) = self
             .compose_session
