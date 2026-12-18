@@ -17,6 +17,7 @@ use crate::app::{CurrentView, FolderActionPrompt, HylkiApp};
 use crate::theme;
 use crate::ui::avatar;
 use crate::ui::effective_state::EffectiveSidebar;
+use crate::ui::message_list::MessageDragPayload;
 use crate::ui::toast::ToastKind;
 
 use super::state::{hidden_by_collapsed_ancestors, mutate_sidebar_ui_state, SidebarUiState};
@@ -550,6 +551,7 @@ fn account_folder_row(
     let menu_entity = cx.entity();
     let (text, accent, muted_fg, soft) = (p.text, p.accent, p.text_muted, p.accent_soft());
     let demo_mode = app.demo_mode;
+    let drop_folder_path = folder_path.clone();
     h_flex()
         .id(("folder", folder_id))
         .h(px(NAV_ROW_HEIGHT))
@@ -596,7 +598,36 @@ fn account_folder_row(
                     .child(SharedString::from(total.to_string())),
             )
         })
+        .when(!demo_mode, |row| {
+            let path_for_drop = drop_folder_path.clone();
+            row.drag_over::<MessageDragPayload>(move |style, dragged, _, _| {
+                if dragged.targets.iter().any(|(acc, _)| *acc == acc_id) {
+                    style.bg(soft).border_1().border_color(accent)
+                } else {
+                    style
+                }
+            })
+            .on_drop::<MessageDragPayload>(cx.listener(
+                move |this, dragged: &MessageDragPayload, _, cx| {
+                    for (target_acc, target_msg) in dragged.targets.clone() {
+                        if target_acc != acc_id {
+                            continue;
+                        }
+                        let same_folder = this
+                            .find_list_summary(target_msg)
+                            .map(|m| m.folder_path == path_for_drop)
+                            .unwrap_or(false);
+                        if same_folder {
+                            continue;
+                        }
+                        this.move_message(target_acc, target_msg, path_for_drop.clone(), cx);
+                    }
+                },
+            ))
+        })
         .context_menu(move |menu, window, cx| {
+            let menu_handle = cx.entity();
+            menu_entity.update(cx, |app, cx| app.attach_row_menu_popup(menu_handle, cx));
             folder_context_menu(
                 menu,
                 window,
@@ -893,7 +924,10 @@ pub(super) fn account_section(
                     .with_size(px(14.0))
                     .text_color(muted_fg),
                 )
-                .context_menu(move |menu, _, _| {
+                .context_menu(move |menu, _, cx| {
+                    let menu_handle = cx.entity();
+                    acc_menu_entity
+                        .update(cx, |app, cx| app.attach_row_menu_popup(menu_handle, cx));
                     account_context_menu(menu, acc_menu_entity.clone(), menu_spec.clone())
                 }),
         )

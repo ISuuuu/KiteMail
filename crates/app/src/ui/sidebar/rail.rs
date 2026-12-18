@@ -2,6 +2,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::menu::ContextMenuExt;
 use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, Selectable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
@@ -9,7 +10,7 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled,
 };
 use kitemail_mail_core::config;
-use kitemail_mail_core::FolderSummary;
+use kitemail_mail_core::{FolderSummary, OutboxStatus};
 
 use crate::app::{CurrentView, HylkiApp, MainContentView};
 use crate::theme;
@@ -33,10 +34,17 @@ pub(crate) const RAIL_WIDTH: f32 = 80.0;
 pub(crate) fn render_collapsed(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::AnyElement {
     // 避坑清单第 4 条：render 开头先把语义色 Copy 出来。
     let p = theme::current(cx);
-    let (sidebar_bg, border, accent, accent_fg) = (p.sidebar, p.border, p.accent, p.accent_fg);
+    let (sidebar_bg, border, accent, accent_fg, danger) =
+        (p.sidebar, p.border, p.accent, p.accent_fg, p.danger);
     let demo_mode = app.demo_mode;
     let data_dir = config::data_dir();
     let unified_unread = app.unified_unread_count();
+    let outbox_pending = app
+        .outbox_by_account
+        .values()
+        .flat_map(|items| items.iter())
+        .filter(|item| matches!(item.status, OutboxStatus::Uncertain | OutboxStatus::Failed))
+        .count() as u32;
     let is_unified_selected = app.current_view == CurrentView::UnifiedInbox;
     // 审计第 9 项：窄轨同样只读有效状态（圆点 / 计数 / 分区 / 隐藏账号）
     // 与完整侧栏共用，不再各自读 `focus_*`。
@@ -143,6 +151,59 @@ pub(crate) fn render_collapsed(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gp
                 ),
             )
         })
+        // 发件箱待确认 / 失败告警入口：点击展开完整侧栏并定位到发件箱列表。
+        .when(outbox_pending > 0, |el| {
+            el.child(
+                h_flex().flex_shrink_0().justify_center().pb_2().child(
+                    div()
+                        .relative()
+                        .child(
+                            Button::new("rail-outbox-pending")
+                                .ghost()
+                                .compact()
+                                .icon(IconName::TriangleAlert)
+                                .tooltip(format!("发件箱待处理：{outbox_pending} 封"))
+                                .selected(app.outbox_expanded && app.sidebar_peek_open)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if this.auto_rail_active || this.focus_mode {
+                                        this.sidebar_peek_open = true;
+                                    } else {
+                                        this.sidebar_hidden = false;
+                                        this.mutate_preferences(cx, |prefs| {
+                                            prefs.sidebar_collapsed = false;
+                                        });
+                                    }
+                                    this.outbox_expanded = true;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(-4.0))
+                                .right(px(-6.0))
+                                .rounded_full()
+                                .min_w(px(16.0))
+                                .h(px(16.0))
+                                .bg(danger)
+                                .border_1()
+                                .border_color(sidebar_bg)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .px_0p5()
+                                .text_size(px(10.0))
+                                .text_color(accent_fg)
+                                .font_weight(gpui_kit::FontWeight::BOLD)
+                                .child(SharedString::from(if outbox_pending > 99 {
+                                    "99+".to_string()
+                                } else {
+                                    outbox_pending.to_string()
+                                })),
+                        ),
+                ),
+            )
+        })
         // 账号头像滚动区（窄轨模式头像右上角未读角标始终显示）；
         // show_accounts 关闭时随宽栏一并隐藏（对齐原版 Show Accounts）。
         .when(sb.show_accounts, |el| {
@@ -187,6 +248,11 @@ pub(crate) fn render_collapsed(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gp
                             demo_mode,
                         );
                         let rail_menu_entity = cx.entity();
+                        let account_tooltip = if acc.display_label() == acc.email {
+                            acc.email.clone()
+                        } else {
+                            format!("{} ({})", acc.display_label(), acc.email)
+                        };
                         // 专注「单击账号即折叠」：关闭时单击头像进入该账号收件箱。
                         let rail_inbox = unified_subrow_folder(
                             FolderRole::Inbox,
@@ -262,7 +328,14 @@ pub(crate) fn render_collapsed(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gp
                                         .border_color(sidebar_bg),
                                 )
                             })
-                            .context_menu(move |menu, _, _| {
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(account_tooltip.clone()).build(window, cx)
+                            })
+                            .context_menu(move |menu, _, cx| {
+                                let menu_handle = cx.entity();
+                                rail_menu_entity.update(cx, |app, cx| {
+                                    app.attach_row_menu_popup(menu_handle, cx)
+                                });
                                 account_context_menu(
                                     menu,
                                     rail_menu_entity.clone(),

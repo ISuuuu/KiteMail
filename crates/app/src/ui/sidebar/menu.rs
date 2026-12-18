@@ -46,12 +46,15 @@ pub(super) fn main_menu_button(
     } else {
         0
     };
+    // 窄轨与悬浮抽屉同时挂载时，由抽屉里的完整侧栏菜单独占 main_menu_open，
+    // 避免两套 Popover 同时响应同一个受控开关。
+    let menu_open = app.main_menu_open && !(id_prefix == "rail" && app.sidebar_peek_open);
     let entity = cx.entity();
     let entity_for_open = entity.clone();
     let (popover_id, button_id) = main_menu_button_ids(id_prefix);
     Popover::new(SharedString::from(popover_id))
         .anchor(Anchor::TopLeft)
-        .open(app.main_menu_open)
+        .open(menu_open)
         .trigger(
             Button::new(SharedString::from(button_id))
                 .ghost()
@@ -78,6 +81,9 @@ pub(super) fn main_menu_button(
         })
         .on_open_change(move |open, _, cx| {
             entity_for_open.update(cx, |app, cx| {
+                if id_prefix == "rail" && app.sidebar_peek_open {
+                    return;
+                }
                 app.main_menu_open = *open;
                 app.sync_reader_popup_occlusion();
                 cx.notify();
