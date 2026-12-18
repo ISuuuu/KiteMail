@@ -14,8 +14,8 @@ use gpui_kit::component::text::TextView;
 use gpui_kit::component::{h_flex, v_flex, Disableable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    black, div, hsla, px, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled,
+    black, div, hsla, px, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    SharedString, Styled,
 };
 use html5ever::{parse_document, tendril::TendrilSink};
 use kitemail_mail_core::imap_client::plain_text_to_html;
@@ -547,13 +547,17 @@ pub(crate) fn render_modal(
         .right_0()
         .bottom_0()
         .bg(black().opacity(0.45))
+        .occlude()
         .flex()
         .items_center()
         .justify_center()
         .p_6()
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.close_print_preview(cx);
-        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.close_print_preview(cx);
+            }),
+        )
         .child(
             v_flex()
                 .id("print-preview-dialog")
@@ -567,7 +571,9 @@ pub(crate) fn render_modal(
                 .border_color(p.border)
                 .shadow_lg()
                 .overflow_hidden()
-                .on_click(|_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
                 // 顶部控制条。
                 .child(
                     h_flex()

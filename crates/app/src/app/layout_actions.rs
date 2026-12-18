@@ -1790,11 +1790,9 @@ impl HylkiApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !single_key_guard_allows(
-            self.active_modal,
-            self.main_view,
-            self.right_mode,
-            self.is_text_input_focused(window, cx),
+        if !self.allows_single_key_shortcut(
+            window,
+            cx,
             self.prefs.single_key_shortcuts && !self.demo_mode,
         ) {
             return;
@@ -2347,27 +2345,26 @@ impl Render for HylkiApp {
             // 全局快捷键动作（键绑定注册在 main.rs，方案文档五.3）。
             .on_action(cx.listener(|this, _: &NewCompose, window, cx| {
                 // 浮层打开时不响应（先 Esc 关闭），避免动作穿透。
-                if this.active_modal == ActiveModal::None {
+                if !this.has_blocking_overlay() {
                     this.main_view = MainContentView::Mail;
                     this.start_new_compose(window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
-                if this.active_modal == ActiveModal::None {
+                if !this.has_blocking_overlay() {
                     this.open_command_palette(window, cx, false);
                 }
             }))
             // Ctrl+Shift+K：命令面板预填 `>`，仅筛选操作命令。
             .on_action(cx.listener(|this, _: &OpenCommandPaletteActions, window, cx| {
-                if this.active_modal == ActiveModal::None {
+                if !this.has_blocking_overlay() {
                     this.open_command_palette(window, cx, true);
                 }
             }))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
                 // 仅三栏视图且无浮层时：若阅读器页内查找已打开或处于专注阅读模式，则聚焦页内查找，
                 // 否则展开并聚焦中栏搜索栏（Ctrl+F / `/`）。
-                if this.main_view == MainContentView::Mail && this.active_modal == ActiveModal::None
-                {
+                if this.main_view == MainContentView::Mail && !this.has_blocking_overlay() {
                     if this.reader_session.reader_find_open
                         || (this.focus_mode
                             && this.right_mode == RightPaneMode::Reader
@@ -2388,12 +2385,12 @@ impl Render for HylkiApp {
                 }
             }))
             .on_action(cx.listener(|this, _: &RefreshAllAccounts, _window, cx| {
-                if this.active_modal == ActiveModal::None {
+                if !this.has_blocking_overlay() {
                     this.refresh_all(cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &SendCompose, window, cx| {
-                if this.active_modal == ActiveModal::None
+                if !this.has_blocking_overlay()
                     && this.main_view == MainContentView::Mail
                     && this.right_mode == RightPaneMode::Compose
                 {
@@ -2401,7 +2398,7 @@ impl Render for HylkiApp {
                 }
             }))
             .on_action(cx.listener(|this, _: &OpenPreferences, window, cx| {
-                if this.active_modal == ActiveModal::None {
+                if !this.has_blocking_overlay() {
                     this.open_preferences(window, cx);
                 }
             }))
@@ -2419,44 +2416,40 @@ impl Render for HylkiApp {
             }))
             // Ctrl+Shift+A 显示 / 隐藏账号列表（对齐原版 show-accounts）。
             .on_action(cx.listener(|this, _: &ToggleAccountsList, _window, cx| {
-                this.toggle_accounts_list(cx);
+                if !this.has_blocking_overlay() {
+                    this.toggle_accounts_list(cx);
+                }
             }))
             // L-6：阅读器位置（Ctrl+Alt+1/2/3，对齐原版 reading-pane 单选动作）。
             .on_action(cx.listener(|this, _: &SetReaderPositionRight, _window, cx| {
-                if this.active_modal == ActiveModal::None {
+                if !this.has_blocking_overlay() {
                     this.set_reader_position(ReaderPosition::Right, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &SetReaderPositionBelow, _window, cx| {
-                if this.active_modal == ActiveModal::None {
+                if !this.has_blocking_overlay() {
                     this.set_reader_position(ReaderPosition::Below, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &SetReaderPositionHidden, _window, cx| {
-                if this.active_modal == ActiveModal::None {
+                if !this.has_blocking_overlay() {
                     this.set_reader_position(ReaderPosition::Hidden, cx);
                 }
             }))
             // L-6：专注模式开关（Ctrl+Shift+F，对齐原版 focus-mode）。
             .on_action(cx.listener(|this, _: &ToggleFocusMode, _window, cx| {
-                if this.active_modal == ActiveModal::None {
+                if !this.has_blocking_overlay() {
                     this.toggle_focus_mode(cx);
                 }
             }))
-            // F1 / ? 快捷键速查：无浮层或已在速查浮层时响应（同键再按关闭）。
+            // F1 / ? 快捷键速查：无浮层或仅在速查浮层时响应（同键再按关闭）。
             .on_action(cx.listener(|this, _: &OpenShortcutsWindow, _window, cx| {
-                if this.active_modal == ActiveModal::None
-                    || this.active_modal == ActiveModal::Shortcuts
-                {
+                if this.blocking_overlay_flags().allows_shortcuts_toggle() {
                     this.open_shortcuts(cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &DeleteSelectedMessage, window, cx| {
-                if this.active_modal == ActiveModal::None
-                    && this.main_view == MainContentView::Mail
-                    && this.right_mode == RightPaneMode::Reader
-                    && !this.is_text_input_focused(window, cx)
-                {
+                if this.allows_reader_shortcut(window, cx) {
                     if this.selected_message_ids.len() > 1 {
                         this.batch_delete(cx);
                     } else {
@@ -2465,69 +2458,41 @@ impl Render for HylkiApp {
                 }
             }))
             .on_action(cx.listener(|this, _: &SelectNextMessage, window, cx| {
-                if this.active_modal == ActiveModal::None
-                    && this.main_view == MainContentView::Mail
-                    && this.right_mode == RightPaneMode::Reader
-                    && !this.is_text_input_focused(window, cx)
-                {
+                if this.allows_reader_shortcut(window, cx) {
                     this.select_adjacent_message(1, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &SelectPrevMessage, window, cx| {
-                if this.active_modal == ActiveModal::None
-                    && this.main_view == MainContentView::Mail
-                    && this.right_mode == RightPaneMode::Reader
-                    && !this.is_text_input_focused(window, cx)
-                {
+                if this.allows_reader_shortcut(window, cx) {
                     this.select_adjacent_message(-1, cx);
                 }
             }))
             // F-3：Ctrl+Z 撤销最近一次移动 / 删除 / 归档（条件与 DeleteSelectedMessage 一致）。
             .on_action(cx.listener(|this, _: &UndoLastMove, window, cx| {
-                if this.active_modal == ActiveModal::None
-                    && this.main_view == MainContentView::Mail
-                    && this.right_mode == RightPaneMode::Reader
-                    && !this.is_text_input_focused(window, cx)
-                {
+                if this.allows_reader_shortcut(window, cx) {
                     this.undo_last_move(cx);
                 }
             }))
             // 阅读器缩放快捷键（Ctrl+= / Ctrl+- / Ctrl+0，复用现有持久化路径）。
             .on_action(cx.listener(|this, _: &ZoomIn, window, cx| {
-                if this.active_modal == ActiveModal::None
-                    && this.main_view == MainContentView::Mail
-                    && this.right_mode == RightPaneMode::Reader
-                    && !this.is_text_input_focused(window, cx)
-                {
+                if this.allows_reader_shortcut(window, cx) {
                     this.adjust_reader_zoom(10, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &ZoomOut, window, cx| {
-                if this.active_modal == ActiveModal::None
-                    && this.main_view == MainContentView::Mail
-                    && this.right_mode == RightPaneMode::Reader
-                    && !this.is_text_input_focused(window, cx)
-                {
+                if this.allows_reader_shortcut(window, cx) {
                     this.adjust_reader_zoom(-10, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &ZoomReset, window, cx| {
-                if this.active_modal == ActiveModal::None
-                    && this.main_view == MainContentView::Mail
-                    && this.right_mode == RightPaneMode::Reader
-                    && !this.is_text_input_focused(window, cx)
-                {
+                if this.allows_reader_shortcut(window, cx) {
                     this.set_reader_zoom(100, cx);
                 }
             }))
             // ---- F-1 阶段三：组合键动作（始终生效，不受单键偏好控制）----
             // Ctrl+R 回复当前邮件（原 RefreshAllAccounts 语义移除，刷新仅保留 F5）。
             .on_action(cx.listener(|this, _: &ReplyCurrent, window, cx| {
-                if this.active_modal == ActiveModal::None
-                    && this.main_view == MainContentView::Mail
-                    && this.right_mode == RightPaneMode::Reader
-                    && !this.is_text_input_focused(window, cx)
-                {
+                if this.allows_reader_shortcut(window, cx) {
                     if let Some(detail) = this.selected_message.clone() {
                         this.start_reply(&detail, window, cx);
                     }
@@ -2535,11 +2500,7 @@ impl Render for HylkiApp {
             }))
             // Ctrl+Shift+R 回复全部。
             .on_action(cx.listener(|this, _: &ReplyAllCurrent, window, cx| {
-                if this.active_modal == ActiveModal::None
-                    && this.main_view == MainContentView::Mail
-                    && this.right_mode == RightPaneMode::Reader
-                    && !this.is_text_input_focused(window, cx)
-                {
+                if this.allows_reader_shortcut(window, cx) {
                     if let Some(detail) = this.selected_message.clone() {
                         this.start_reply_all(&detail, window, cx);
                     }
@@ -2547,11 +2508,7 @@ impl Render for HylkiApp {
             }))
             // Ctrl+U 查看原文（再按返回正文，复用 toggle_raw_source 的切换语义）。
             .on_action(cx.listener(|this, _: &ViewMessageSource, window, cx| {
-                if this.active_modal == ActiveModal::None
-                    && this.main_view == MainContentView::Mail
-                    && this.right_mode == RightPaneMode::Reader
-                    && !this.is_text_input_focused(window, cx)
-                {
+                if this.allows_reader_shortcut(window, cx) {
                     if let Some(detail) = this.selected_message.clone() {
                         this.toggle_raw_source(detail.id, cx);
                     }
@@ -2559,86 +2516,44 @@ impl Render for HylkiApp {
             }))
             // ---- F-1 阶段三：单键动作（single_key_guard_allows 含偏好开关检查）----
             .on_action(cx.listener(|this, _: &SingleKeyNextMessage, window, cx| {
-                if single_key_guard_allows(
-                    this.active_modal,
-                    this.main_view,
-                    this.right_mode,
-                    this.is_text_input_focused(window, cx),
-                    this.prefs.single_key_shortcuts,
-                ) {
+                if this.allows_single_key_shortcut(window, cx, this.prefs.single_key_shortcuts) {
                     this.select_adjacent_message(1, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &SingleKeyPrevMessage, window, cx| {
-                if single_key_guard_allows(
-                    this.active_modal,
-                    this.main_view,
-                    this.right_mode,
-                    this.is_text_input_focused(window, cx),
-                    this.prefs.single_key_shortcuts,
-                ) {
+                if this.allows_single_key_shortcut(window, cx, this.prefs.single_key_shortcuts) {
                     this.select_adjacent_message(-1, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &SingleKeyReply, window, cx| {
-                if single_key_guard_allows(
-                    this.active_modal,
-                    this.main_view,
-                    this.right_mode,
-                    this.is_text_input_focused(window, cx),
-                    this.prefs.single_key_shortcuts,
-                ) {
+                if this.allows_single_key_shortcut(window, cx, this.prefs.single_key_shortcuts) {
                     if let Some(detail) = this.selected_message.clone() {
                         this.start_reply(&detail, window, cx);
                     }
                 }
             }))
             .on_action(cx.listener(|this, _: &SingleKeyReplyAll, window, cx| {
-                if single_key_guard_allows(
-                    this.active_modal,
-                    this.main_view,
-                    this.right_mode,
-                    this.is_text_input_focused(window, cx),
-                    this.prefs.single_key_shortcuts,
-                ) {
+                if this.allows_single_key_shortcut(window, cx, this.prefs.single_key_shortcuts) {
                     if let Some(detail) = this.selected_message.clone() {
                         this.start_reply_all(&detail, window, cx);
                     }
                 }
             }))
             .on_action(cx.listener(|this, _: &SingleKeyForward, window, cx| {
-                if single_key_guard_allows(
-                    this.active_modal,
-                    this.main_view,
-                    this.right_mode,
-                    this.is_text_input_focused(window, cx),
-                    this.prefs.single_key_shortcuts,
-                ) {
+                if this.allows_single_key_shortcut(window, cx, this.prefs.single_key_shortcuts) {
                     if let Some(detail) = this.selected_message.clone() {
                         this.start_forward(&detail, window, cx);
                     }
                 }
             }))
             .on_action(cx.listener(|this, _: &SingleKeyArchive, window, cx| {
-                if single_key_guard_allows(
-                    this.active_modal,
-                    this.main_view,
-                    this.right_mode,
-                    this.is_text_input_focused(window, cx),
-                    this.prefs.single_key_shortcuts,
-                ) {
+                if this.allows_single_key_shortcut(window, cx, this.prefs.single_key_shortcuts) {
                     this.archive_selected(cx);
                 }
             }))
             // d / Backspace 删除：多选时走批量删除（与 DeleteSelectedMessage 一致）。
             .on_action(cx.listener(|this, _: &SingleKeyDelete, window, cx| {
-                if single_key_guard_allows(
-                    this.active_modal,
-                    this.main_view,
-                    this.right_mode,
-                    this.is_text_input_focused(window, cx),
-                    this.prefs.single_key_shortcuts,
-                ) {
+                if this.allows_single_key_shortcut(window, cx, this.prefs.single_key_shortcuts) {
                     if this.selected_message_ids.len() > 1 {
                         this.batch_delete(cx);
                     } else {
@@ -2647,60 +2562,31 @@ impl Render for HylkiApp {
                 }
             }))
             .on_action(cx.listener(|this, _: &SingleKeyMarkSpam, window, cx| {
-                if single_key_guard_allows(
-                    this.active_modal,
-                    this.main_view,
-                    this.right_mode,
-                    this.is_text_input_focused(window, cx),
-                    this.prefs.single_key_shortcuts,
-                ) {
+                if this.allows_single_key_shortcut(window, cx, this.prefs.single_key_shortcuts) {
                     this.mark_spam_selected(cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &SingleKeyToggleStar, window, cx| {
-                if single_key_guard_allows(
-                    this.active_modal,
-                    this.main_view,
-                    this.right_mode,
-                    this.is_text_input_focused(window, cx),
-                    this.prefs.single_key_shortcuts,
-                ) {
+                if this.allows_single_key_shortcut(window, cx, this.prefs.single_key_shortcuts) {
                     if let Some(detail) = this.selected_message.clone() {
                         this.toggle_flagged(&detail, cx);
                     }
                 }
             }))
             .on_action(cx.listener(|this, _: &SingleKeyToggleRead, window, cx| {
-                if single_key_guard_allows(
-                    this.active_modal,
-                    this.main_view,
-                    this.right_mode,
-                    this.is_text_input_focused(window, cx),
-                    this.prefs.single_key_shortcuts,
-                ) {
+                if this.allows_single_key_shortcut(window, cx, this.prefs.single_key_shortcuts) {
                     this.toggle_message_seen(cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &SingleKeyCompose, window, cx| {
-                if single_key_guard_allows(
-                    this.active_modal,
-                    this.main_view,
-                    this.right_mode,
-                    this.is_text_input_focused(window, cx),
-                    this.prefs.single_key_shortcuts,
-                ) {
+                if this.allows_single_key_shortcut(window, cx, this.prefs.single_key_shortcuts) {
                     this.start_new_compose(window, cx);
                 }
             }))
             // u 返回列表：清空选中锚点，阅读态回到「选择一封邮件查看正文」空态。
             .on_action(cx.listener(|this, _: &SingleKeyBackToList, window, cx| {
-                if single_key_guard_allows(
-                    this.active_modal,
-                    this.main_view,
-                    this.right_mode,
-                    this.is_text_input_focused(window, cx),
-                    this.prefs.single_key_shortcuts,
-                ) && this.selected_message.take().is_some()
+                if this.allows_single_key_shortcut(window, cx, this.prefs.single_key_shortcuts)
+                    && this.selected_message.take().is_some()
                 {
                     this.bump_selected_detail_rev();
                     cx.notify();
@@ -2708,24 +2594,12 @@ impl Render for HylkiApp {
             }))
             // w / b 会话内下一张 / 上一张卡片。
             .on_action(cx.listener(|this, _: &SingleKeyNextCard, window, cx| {
-                if single_key_guard_allows(
-                    this.active_modal,
-                    this.main_view,
-                    this.right_mode,
-                    this.is_text_input_focused(window, cx),
-                    this.prefs.single_key_shortcuts,
-                ) {
+                if this.allows_single_key_shortcut(window, cx, this.prefs.single_key_shortcuts) {
                     this.step_thread_card(1, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &SingleKeyPrevCard, window, cx| {
-                if single_key_guard_allows(
-                    this.active_modal,
-                    this.main_view,
-                    this.right_mode,
-                    this.is_text_input_focused(window, cx),
-                    this.prefs.single_key_shortcuts,
-                ) {
+                if this.allows_single_key_shortcut(window, cx, this.prefs.single_key_shortcuts) {
                     this.step_thread_card(-1, cx);
                 }
             }))
@@ -2849,6 +2723,7 @@ impl Render for HylkiApp {
                         .left(px(0.0))
                         .size_full()
                         .bg(black().opacity(0.4))
+                        .occlude()
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
@@ -3059,6 +2934,7 @@ impl Render for HylkiApp {
                     .left_0()
                     .size_full()
                     .bg(black().opacity(0.65))
+                    .occlude()
                     .flex()
                     .items_center()
                     .justify_center()
@@ -3968,6 +3844,101 @@ pub(crate) fn capture_window_geometry(prefs: &mut AppPreferences, bounds: Window
     changed
 }
 
+/// 阻塞快捷键的浮层状态快照（纯函数参数，便于单测）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BlockingOverlayFlags {
+    pub(crate) active_modal: ActiveModal,
+    pub(crate) pending_empty_folder: bool,
+    pub(crate) pending_remove_account: bool,
+    pub(crate) print_preview: bool,
+    pub(crate) drawer_image_preview: bool,
+    pub(crate) pgp_passphrase_prompt: bool,
+    pub(crate) folder_action: bool,
+    pub(crate) mail_dir_switching: bool,
+}
+
+impl Default for BlockingOverlayFlags {
+    fn default() -> Self {
+        Self {
+            active_modal: ActiveModal::None,
+            pending_empty_folder: false,
+            pending_remove_account: false,
+            print_preview: false,
+            drawer_image_preview: false,
+            pgp_passphrase_prompt: false,
+            folder_action: false,
+            mail_dir_switching: false,
+        }
+    }
+}
+
+impl BlockingOverlayFlags {
+    pub(crate) fn any_active(self) -> bool {
+        self.active_modal != ActiveModal::None
+            || self.pending_empty_folder
+            || self.pending_remove_account
+            || self.print_preview
+            || self.drawer_image_preview
+            || self.pgp_passphrase_prompt
+            || self.folder_action
+            || self.mail_dir_switching
+    }
+
+    pub(crate) fn allows_shortcuts_toggle(self) -> bool {
+        !self.any_active()
+            || (self.active_modal == ActiveModal::Shortcuts
+                && !self.pending_empty_folder
+                && !self.pending_remove_account
+                && !self.print_preview
+                && !self.drawer_image_preview
+                && !self.pgp_passphrase_prompt
+                && !self.folder_action
+                && !self.mail_dir_switching)
+    }
+}
+
+impl HylkiApp {
+    pub(crate) fn blocking_overlay_flags(&self) -> BlockingOverlayFlags {
+        BlockingOverlayFlags {
+            active_modal: self.active_modal,
+            pending_empty_folder: self.list_session.pending_empty_folder.is_some(),
+            pending_remove_account: self.list_session.pending_remove_account.is_some(),
+            print_preview: self.print_preview.is_some(),
+            drawer_image_preview: self.reader_session.drawer_image_preview.is_some(),
+            pgp_passphrase_prompt: self.pgp_passphrase_prompt.is_some(),
+            folder_action: self.folder_action.is_some(),
+            mail_dir_switching: self.mail_dir_switching,
+        }
+    }
+
+    pub(crate) fn has_blocking_overlay(&self) -> bool {
+        self.blocking_overlay_flags().any_active()
+    }
+
+    fn allows_reader_shortcut(&self, window: &Window, cx: &Context<Self>) -> bool {
+        !self.has_blocking_overlay()
+            && self.main_view == MainContentView::Mail
+            && self.right_mode == RightPaneMode::Reader
+            && !self.is_text_input_focused(window, cx)
+    }
+
+    fn allows_single_key_shortcut(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+        single_key_enabled: bool,
+    ) -> bool {
+        !self.has_blocking_overlay()
+            && single_key_guard_allows(
+                self.active_modal,
+                self.main_view,
+                self.right_mode,
+                self.is_text_input_focused(window, cx),
+                single_key_enabled,
+            )
+    }
+}
+
 /// F-1：单键快捷键动作的共用守卫（纯函数，便于单测）。
 ///
 /// 条件对齐 `DeleteSelectedMessage` 的既有守卫（Mail 阅读态 + 无浮层 +
@@ -4097,4 +4068,83 @@ pub(crate) fn build_send_toast_model(
         extra_waiting_count,
         first_extra_target,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocking_overlay_flags_cover_all_overlay_branches() {
+        let base = BlockingOverlayFlags::default();
+        assert!(!base.any_active());
+        assert!(base.allows_shortcuts_toggle());
+
+        for modal in [
+            ActiveModal::CommandPalette,
+            ActiveModal::Shortcuts,
+            ActiveModal::About,
+        ] {
+            let flags = BlockingOverlayFlags {
+                active_modal: modal,
+                ..base
+            };
+            assert!(flags.any_active());
+            assert_eq!(
+                flags.allows_shortcuts_toggle(),
+                modal == ActiveModal::Shortcuts
+            );
+        }
+
+        let cases = [
+            BlockingOverlayFlags {
+                pending_empty_folder: true,
+                ..base
+            },
+            BlockingOverlayFlags {
+                pending_remove_account: true,
+                ..base
+            },
+            BlockingOverlayFlags {
+                print_preview: true,
+                ..base
+            },
+            BlockingOverlayFlags {
+                drawer_image_preview: true,
+                ..base
+            },
+            BlockingOverlayFlags {
+                pgp_passphrase_prompt: true,
+                ..base
+            },
+            BlockingOverlayFlags {
+                folder_action: true,
+                ..base
+            },
+            BlockingOverlayFlags {
+                mail_dir_switching: true,
+                ..base
+            },
+        ];
+        for flags in cases {
+            assert!(flags.any_active());
+            assert!(!flags.allows_shortcuts_toggle());
+            let allowed = !flags.any_active()
+                && single_key_guard_allows(
+                    flags.active_modal,
+                    MainContentView::Mail,
+                    RightPaneMode::Reader,
+                    false,
+                    true,
+                );
+            assert!(!allowed);
+        }
+
+        assert!(!BlockingOverlayFlags {
+            active_modal: ActiveModal::Shortcuts,
+            pgp_passphrase_prompt: true,
+            ..base
+        }
+        .allows_shortcuts_toggle());
+    }
 }
