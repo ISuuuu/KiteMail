@@ -2378,7 +2378,9 @@ fn visible_message_rows_and_short_page_preload_behave_accurately() {
             },
         },
     ];
-    let visible = collect_visible_message_rows(&rows, &page_items, &remote_items, &children);
+    let empty_pending = std::collections::HashSet::new();
+    let visible =
+        collect_visible_message_rows(&rows, &page_items, &remote_items, &children, &empty_pending);
     let ids: Vec<(usize, u32)> = visible.into_iter().map(|(ix, m)| (ix, m.id)).collect();
     assert_eq!(ids, vec![(1, 1), (2, 2), (3, 201), (4, 99)]);
 
@@ -2611,7 +2613,7 @@ fn cleanup_expired_invite_reply_files_removes_only_expired_ics_files() {
 fn list_session_unread_retention_records_prunes_by_account_and_clears() {
     use crate::app::state::{BackfillDriveState, ListSession};
     use kitemail_mail_core::MessageSummary;
-    use std::collections::{BTreeMap, HashMap};
+    use std::collections::{BTreeMap, HashMap, HashSet};
 
     let mut session = ListSession {
         loaded_limit: 50,
@@ -2621,7 +2623,8 @@ fn list_session_unread_retention_records_prunes_by_account_and_clears() {
         pending_empty_folder: None,
         pending_remove_account: None,
         pending_row_action: None,
-        pending_undo: None,
+        pending_undos: HashMap::new(),
+        pending_removal_ids: HashSet::new(),
         last_move_undo: None,
         next_page_request_id: 0,
         page_request_generation: 0,
@@ -3352,4 +3355,208 @@ fn pgp_passphrase_prompt_triggers_and_deduplicates_correctly() {
         find_outbox_passphrase_prompt_target(1, &items, &prompted, false),
         None
     );
+}
+
+#[test]
+fn list_optimistic_removal_filters_visible_rows_and_advances_across_children_and_remote() {
+    use crate::app::list_actions::{collect_visible_message_rows, find_next_visible_after_removal};
+    use crate::ui::message_list::{ListRowKind, ListRowModel, MessageSourceIndex};
+    use kitemail_mail_core::MessageSummary;
+    use std::collections::{HashMap, HashSet};
+
+    let mk = |account_id: u32, id: u32| MessageSummary {
+        id,
+        account_id,
+        folder_id: 1,
+        folder_path: "INBOX".to_string(),
+        uid: id,
+        sender: "a@example.com".to_string(),
+        subject: format!("S{id}"),
+        preview: String::new(),
+        date_ts: i64::from(id),
+        date_display: "10:00".to_string(),
+        unread: false,
+        flagged: false,
+        has_attachment: false,
+        recipients: String::new(),
+        thread_count: 1,
+        importance: 0,
+        tags: Vec::new(),
+        answered: false,
+        forwarded: false,
+        snoozed_until_ts: 0,
+    };
+    let page_items = vec![mk(1, 10), mk(1, 20)];
+    let remote_items = vec![mk(1, 99)];
+    let mut children = HashMap::new();
+    children.insert(20, vec![mk(1, 201), mk(1, 202)]);
+    let rows = vec![
+        ListRowModel {
+            kind: ListRowKind::Message {
+                source: MessageSourceIndex::Page(0),
+                message_id: 10,
+                is_collapsed_head: false,
+            },
+        },
+        ListRowModel {
+            kind: ListRowKind::Message {
+                source: MessageSourceIndex::Page(1),
+                message_id: 20,
+                is_collapsed_head: false,
+            },
+        },
+        ListRowModel {
+            kind: ListRowKind::ThreadChild {
+                parent_id: 20,
+                child_index: 0,
+                message_id: 201,
+                is_last: false,
+            },
+        },
+        ListRowModel {
+            kind: ListRowKind::ThreadChild {
+                parent_id: 20,
+                child_index: 1,
+                message_id: 202,
+                is_last: true,
+            },
+        },
+        ListRowModel {
+            kind: ListRowKind::Message {
+                source: MessageSourceIndex::RemoteSearch(0),
+                message_id: 99,
+                is_collapsed_head: false,
+            },
+        },
+    ];
+
+    // 1. 删除展开子邮件 201 时，应精准定位到下一个子邮件 202（而不是跳回顶部）。
+    let empty = HashSet::new();
+    let visible =
+        collect_visible_message_rows(&rows, &page_items, &remote_items, &children, &empty);
+    let next = find_next_visible_after_removal(&visible, 1, 201, &empty).unwrap();
+    assert_eq!(next.0, 3);
+    assert_eq!(next.1.id, 202);
+
+    // 2. 删除最后一个子邮件 202 时，应精准定位到服务端搜索结果 99。
+    let next = find_next_visible_after_removal(&visible, 1, 202, &empty).unwrap();
+    assert_eq!(next.0, 4);
+    assert_eq!(next.1.id, 99);
+
+    // 3. 删除末尾行 99 时，应回退到前一项 202；若 202 也在 pending_removal_ids 中，则继续回退到 201。
+    let mut pending = HashSet::new();
+    pending.insert((1, 202));
+    let next = find_next_visible_after_removal(&visible, 1, 99, &pending).unwrap();
+    assert_eq!(next.0, 2);
+    assert_eq!(next.1.id, 201);
+
+    // 4. collect_visible_message_rows 应过滤掉 pending_removal_ids 中的项（含防重集合）。
+    pending.insert((1, 10));
+    let filtered =
+        collect_visible_message_rows(&rows, &page_items, &remote_items, &children, &pending);
+    let filtered_ids: Vec<u32> = filtered.into_iter().map(|(_, m)| m.id).collect();
+    assert_eq!(filtered_ids, vec![20, 201, 99]);
+}
+
+#[test]
+fn multi_pending_undo_slots_match_by_account_and_message_and_rollback_on_error() {
+    use crate::app::state::PendingUndo;
+    use crate::app::worker_events::{complete_pending_undo, rollback_pending_removals};
+    use gpui_kit::gpui::SharedString;
+    use std::collections::{HashMap, HashSet};
+    use std::time::Instant;
+
+    let mut pending_removal_ids = HashSet::new();
+    let mut pending_undos = HashMap::new();
+    let now = Instant::now();
+
+    for (aid, mid, label) in [(1, 101, "已删除"), (1, 102, "已归档"), (2, 101, "已移动")] {
+        pending_removal_ids.insert((aid, mid));
+        pending_undos.insert(
+            (aid, mid),
+            PendingUndo {
+                account_id: aid,
+                message_id: mid,
+                original_folder_path: "INBOX".to_string(),
+                action_label: SharedString::from(label),
+                at: now,
+            },
+        );
+    }
+
+    // 乱序回执到达时，仍能按 (account_id, message_id) 精确匹配对应槽位。
+    let rec = complete_pending_undo(
+        &mut pending_undos,
+        2,
+        101,
+        "Archive".to_string(),
+        "<m2-101@example.com>".to_string(),
+        true,
+    )
+    .expect("should match (2, 101)");
+    assert_eq!(rec.account_id, 2);
+    assert_eq!(rec.message_id, 101);
+    assert_eq!(rec.action_label.as_ref(), "已移动");
+
+    // rfc_message_id 为空时应移除无效槽位并返回 None。
+    assert!(complete_pending_undo(
+        &mut pending_undos,
+        1,
+        102,
+        "Archive".to_string(),
+        String::new(),
+        true,
+    )
+    .is_none());
+    assert!(!pending_undos.contains_key(&(1, 102)));
+
+    // 账号 1 失败回滚时，恢复账号 1 的可见性并移除账号 1 的撤销槽，不影响账号 2。
+    pending_removal_ids.remove(&(2, 101));
+    pending_removal_ids.insert((2, 202));
+    assert!(rollback_pending_removals(
+        &mut pending_removal_ids,
+        &mut pending_undos,
+        Some(1)
+    ));
+    assert!(!pending_removal_ids.contains(&(1, 101)));
+    assert!(!pending_removal_ids.contains(&(1, 102)));
+    assert!(!pending_undos.contains_key(&(1, 101)));
+    assert!(pending_removal_ids.contains(&(2, 202)));
+}
+
+#[test]
+fn merge_loaded_page_only_auto_selects_in_mail_reader_mode() {
+    use crate::app::list_actions::should_auto_select_first_on_page_merge;
+    use crate::app::state::{MainContentView, RightPaneMode};
+
+    assert!(should_auto_select_first_on_page_merge(
+        true,
+        MainContentView::Mail,
+        RightPaneMode::Reader,
+    ));
+    assert!(!should_auto_select_first_on_page_merge(
+        false,
+        MainContentView::Mail,
+        RightPaneMode::Reader,
+    ));
+    assert!(!should_auto_select_first_on_page_merge(
+        true,
+        MainContentView::Contacts,
+        RightPaneMode::Reader,
+    ));
+    assert!(!should_auto_select_first_on_page_merge(
+        true,
+        MainContentView::Gallery,
+        RightPaneMode::Reader,
+    ));
+    assert!(!should_auto_select_first_on_page_merge(
+        true,
+        MainContentView::Mail,
+        RightPaneMode::Compose,
+    ));
+    assert!(!should_auto_select_first_on_page_merge(
+        true,
+        MainContentView::Mail,
+        RightPaneMode::Welcome,
+    ));
 }

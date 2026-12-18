@@ -190,6 +190,7 @@ struct ListViewSignature {
     expanded_len: usize,
     collapsed_len: usize,
     thread_cache_len: usize,
+    pending_removal_len: usize,
     content_hash: u64,
 }
 
@@ -355,6 +356,15 @@ fn compute_list_view_signature(
     }
     thread_cache_acc.hash(&mut hasher);
 
+    let mut removal_acc = 0u64;
+    for &(aid, mid) in &app.list_session.pending_removal_ids {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        aid.hash(&mut h);
+        mid.hash(&mut h);
+        removal_acc = removal_acc.wrapping_add(mix_u64(h.finish()));
+    }
+    removal_acc.hash(&mut hasher);
+
     ListViewSignature {
         drafts_view,
         current_view: app.current_view,
@@ -382,6 +392,7 @@ fn compute_list_view_signature(
         expanded_len: app.expanded_threads.len(),
         collapsed_len: app.collapsed_day_groups.len(),
         thread_cache_len: app.thread_children_cache.len(),
+        pending_removal_len: app.list_session.pending_removal_ids.len(),
         content_hash: hasher.finish(),
     }
 }
@@ -417,21 +428,38 @@ fn build_list_view_model(app: &HylkiApp, now_ts: i64) -> ListViewModel {
         };
     }
 
+    let pending_removal = &app.list_session.pending_removal_ids;
     let extra_remote_indices =
         if has_search_query && app.server_search_query.trim() == app.search_query.trim() {
             collect_extra_remote_indices(&app.current_page.items, &app.server_search_results)
         } else {
             Vec::new()
         };
-    let extra_remote_count = extra_remote_indices.len();
-    let merged_len = app.current_page.items.len() + extra_remote_count;
+    let visible_sources: Vec<(MessageSourceIndex, &MessageSummary)> =
+        (0..app.current_page.items.len())
+            .map(|ix| (MessageSourceIndex::Page(ix), &app.current_page.items[ix]))
+            .chain(extra_remote_indices.iter().map(|&ix| {
+                (
+                    MessageSourceIndex::RemoteSearch(ix),
+                    &app.server_search_results[ix],
+                )
+            }))
+            .filter(|(_, msg)| !pending_removal.contains(&(msg.account_id, msg.id)))
+            .collect();
+    let visible_page_count = visible_sources
+        .iter()
+        .filter(|(src, _)| matches!(src, MessageSourceIndex::Page(_)))
+        .count();
+    let hidden_page_count = app
+        .current_page
+        .items
+        .len()
+        .saturating_sub(visible_page_count);
+    let visible_remote_count = visible_sources.len().saturating_sub(visible_page_count);
+    let merged_len = visible_sources.len();
     let show_date_groups = app.prefs.list_group_by_date && app.list_sort.uses_date_groups();
     let (group_indices, group_counts) = if show_date_groups {
-        let items_iter = app.current_page.items.iter().chain(
-            extra_remote_indices
-                .iter()
-                .map(|&ix| &app.server_search_results[ix]),
-        );
+        let items_iter = visible_sources.iter().map(|(_, msg)| *msg);
         compute_date_group_plan(items_iter, merged_len, now_ts)
     } else {
         (Vec::new(), [0usize; 5])
@@ -442,16 +470,7 @@ fn build_list_view_model(app: &HylkiApp, now_ts: i64) -> ListViewModel {
     let mut message_row_map = HashMap::with_capacity(merged_len);
     let mut last_group: Option<usize> = None;
 
-    let sources = (0..app.current_page.items.len())
-        .map(|ix| (MessageSourceIndex::Page(ix), &app.current_page.items[ix]))
-        .chain(extra_remote_indices.iter().map(|&ix| {
-            (
-                MessageSourceIndex::RemoteSearch(ix),
-                &app.server_search_results[ix],
-            )
-        }));
-
-    for (item_idx, (source, msg)) in sources.enumerate() {
+    for (item_idx, (source, msg)) in visible_sources.into_iter().enumerate() {
         let mut group_collapsed = false;
         if show_date_groups {
             let group_idx = group_indices[item_idx] as usize;
@@ -486,8 +505,13 @@ fn build_list_view_model(app: &HylkiApp, now_ts: i64) -> ListViewModel {
 
         if thread_expanded {
             if let Some(children) = app.thread_children_cache.get(&msg.id) {
-                let n = children.len();
-                for (child_index, child) in children.iter().enumerate() {
+                let visible_children: Vec<(usize, &MessageSummary)> = children
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, child)| !pending_removal.contains(&(child.account_id, child.id)))
+                    .collect();
+                let n = visible_children.len();
+                for (pos, (child_index, child)) in visible_children.into_iter().enumerate() {
                     let child_row_ix = rows.len();
                     message_row_map.insert(child.id, child_row_ix);
                     rows.push(ListRowModel {
@@ -495,7 +519,7 @@ fn build_list_view_model(app: &HylkiApp, now_ts: i64) -> ListViewModel {
                             parent_id: msg.id,
                             child_index,
                             message_id: child.id,
-                            is_last: child_index + 1 == n,
+                            is_last: pos + 1 == n,
                         },
                     });
                 }
@@ -507,8 +531,8 @@ fn build_list_view_model(app: &HylkiApp, now_ts: i64) -> ListViewModel {
         drafts_view: false,
         rows,
         message_row_map,
-        loaded_count: app.current_page.items.len(),
-        total: app.current_page.total + extra_remote_count,
+        loaded_count: visible_page_count,
+        total: app.current_page.total.saturating_sub(hidden_page_count) + visible_remote_count,
         has_visible_rows: merged_len > 0,
     }
 }
@@ -3283,6 +3307,7 @@ mod tests {
             expanded_len: 0,
             collapsed_len: 0,
             thread_cache_len: 0,
+            pending_removal_len: 0,
             content_hash: 1,
         };
         let mut next_sig = base_sig.clone();
