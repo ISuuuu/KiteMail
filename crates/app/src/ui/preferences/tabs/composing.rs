@@ -5,8 +5,9 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{h_flex, v_flex, Disableable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, AnyElement, AppContext, Context, Entity, Focusable, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
+    div, px, AnyElement, App, AppContext, Context, Entity, Focusable, FontWeight,
+    InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
+    Styled, Window,
 };
 use kitemail_mail_core::config::{AppPreferences, DEFAULT_ATTACHMENT_KEYWORDS};
 use kitemail_mail_core::format_reply_header;
@@ -95,6 +96,43 @@ impl ComposingTabState {
             attachment_keywords_input,
         }
     }
+
+    pub(crate) fn dirty_flags(&self, prefs: &AppPreferences, cx: &App) -> (bool, bool) {
+        composing_dirty_flags(
+            &self.reply_header_input.read(cx).value(),
+            &prefs.reply_header_template,
+            &self.attachment_keywords_input.read(cx).value(),
+            &prefs.attachment_reminder_keywords,
+        )
+    }
+
+    pub(crate) fn is_dirty(&self, prefs: &AppPreferences, cx: &App) -> bool {
+        let (reply_dirty, kw_dirty) = self.dirty_flags(prefs, cx);
+        reply_dirty || kw_dirty
+    }
+}
+
+pub(crate) fn composing_dirty_flags(
+    reply_val: &str,
+    reply_saved: &str,
+    kw_val: &str,
+    kw_saved: &str,
+) -> (bool, bool) {
+    (
+        reply_val.trim() != reply_saved.trim(),
+        kw_val.trim() != kw_saved.trim(),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn has_unsaved_composing_inputs(
+    reply_val: &str,
+    reply_saved: &str,
+    kw_val: &str,
+    kw_saved: &str,
+) -> bool {
+    let (reply_dirty, kw_dirty) = composing_dirty_flags(reply_val, reply_saved, kw_val, kw_saved);
+    reply_dirty || kw_dirty
 }
 
 impl SettingsWindow {
@@ -203,6 +241,50 @@ impl SettingsWindow {
         self.push_feedback_toast("pref-composing", true, "已恢复默认附件检测关键词", cx);
         cx.notify();
     }
+
+    pub(crate) fn composing_is_dirty(&self, cx: &App) -> bool {
+        let Some(tab) = self.tabs.composing.as_ref() else {
+            return false;
+        };
+        let prefs = &self.app.read(cx).prefs;
+        tab.is_dirty(prefs, cx)
+    }
+
+    pub(crate) fn apply_pending_composing_inputs(&mut self, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.composing.as_ref() else {
+            return;
+        };
+        let (reply_dirty, kw_dirty, reply_val, kw_val) = {
+            let prefs = &self.app.read(cx).prefs;
+            let (reply_dirty, kw_dirty) = tab.dirty_flags(prefs, cx);
+            let reply_val = tab.reply_header_input.read(cx).value().trim().to_string();
+            let kw_val = tab
+                .attachment_keywords_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string();
+            (reply_dirty, kw_dirty, reply_val, kw_val)
+        };
+        if !reply_dirty && !kw_dirty {
+            return;
+        }
+        let app_entity = self.app.clone();
+        if reply_dirty && kw_dirty {
+            app_entity.update(cx, |app, cx| {
+                app.mutate_preferences(cx, |p| {
+                    p.reply_header_template = reply_val;
+                    p.attachment_reminder_keywords = kw_val;
+                });
+            });
+            self.push_feedback_toast("pref-composing", true, "已保存写信自定义设置", cx);
+            cx.notify();
+        } else if reply_dirty {
+            self.apply_reply_header_input(&app_entity, cx);
+        } else {
+            self.apply_attachment_keywords_input(&app_entity, cx);
+        }
+    }
 }
 
 pub(crate) fn render_composing(
@@ -222,12 +304,16 @@ pub(crate) fn render_composing(
     let reply_input_val = tab.reply_header_input.read(cx).value().to_string();
     let kw_input_val = tab.attachment_keywords_input.read(cx).value().to_string();
 
-    let reply_dirty = reply_input_val.trim() != prefs.reply_header_template.trim();
+    let (reply_dirty, kw_dirty) = composing_dirty_flags(
+        &reply_input_val,
+        &prefs.reply_header_template,
+        &kw_input_val,
+        &prefs.attachment_reminder_keywords,
+    );
     let reply_is_default =
         reply_input_val.trim().is_empty() && prefs.reply_header_template.trim().is_empty();
     let reply_is_custom = !prefs.reply_header_template.trim().is_empty();
 
-    let kw_dirty = kw_input_val.trim() != prefs.attachment_reminder_keywords.trim();
     let kw_is_default = kw_input_val.trim() == DEFAULT_ATTACHMENT_KEYWORDS
         && prefs.attachment_reminder_keywords.trim() == DEFAULT_ATTACHMENT_KEYWORDS;
     let kw_enabled = !prefs.attachment_reminder_keywords.trim().is_empty();
@@ -673,4 +759,26 @@ pub(crate) fn render_composing(
             p,
         ))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn composing_unsaved_detection_trims_and_tracks_both_inputs() {
+        assert!(!has_unsaved_composing_inputs(
+            "  {name}  ",
+            "{name}",
+            " 附件 , 文件 ",
+            "附件 , 文件",
+        ));
+        assert!(has_unsaved_composing_inputs(
+            "{name} 写道:",
+            "",
+            "附件",
+            "附件",
+        ));
+        assert!(has_unsaved_composing_inputs("", "", "附件,pdf", "附件",));
+    }
 }

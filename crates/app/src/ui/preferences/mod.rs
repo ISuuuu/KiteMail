@@ -12,12 +12,12 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::{h_flex, v_flex, Icon, Sizable};
+use gpui_kit::component::{h_flex, v_flex, Disableable, Icon, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, px, AnyElement, AnyWindowHandle, App, AppContext, Context, Entity, FocusHandle,
-    FontWeight, InteractiveElement, IntoElement, ParentElement, Point, Render, ScrollHandle,
-    SharedString, StatefulInteractiveElement, Styled, Window, WindowControlArea,
+    FontWeight, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Point, Render,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, WindowControlArea,
 };
 use kitemail_mail_core::config::{self, AccountConfig, AppPreferences};
 
@@ -302,6 +302,77 @@ pub(crate) fn compute_sidebar_width(window_width: f32) -> f32 {
     (window_width * 0.27).clamp(180.0, 250.0)
 }
 
+/// 纯函数：判断指定设置分页是否存在未保存的显式表单改动（供 `SettingsWindow` 与单测共用）。
+pub(crate) fn has_unsaved_changes_for_tab(
+    tab: PrefTab,
+    account_editor_dirty: bool,
+    composing_dirty: bool,
+    privacy_app_lock_dirty: bool,
+) -> bool {
+    match tab {
+        PrefTab::MailAccounts => account_editor_dirty,
+        PrefTab::Composing => composing_dirty,
+        PrefTab::Privacy => privacy_app_lock_dirty,
+        _ => false,
+    }
+}
+
+/// 纯函数：在设置搜索结果列表内按方向键步进并循环高亮索引。
+pub(crate) fn step_search_selection(current: usize, delta: isize, total: usize) -> usize {
+    if total == 0 {
+        return 0;
+    }
+    let current = current.min(total - 1) as isize;
+    (current + delta).rem_euclid(total as isize) as usize
+}
+
+/// `Esc` (`CloseOverlay`) 分层关闭优先级动作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EscOverlayAction {
+    IgnoreWhileMailDirSwitching,
+    CancelPendingMailDirSwitch,
+    DismissConfirmRemoveInEditor,
+    DismissPendingLeaveBanner,
+    CloseSearch,
+    CloseAppLockForm,
+    LeaveAccountEditor,
+    CollapseNarrowContent,
+    CloseWindow,
+}
+
+/// 纯函数：裁决设置窗口 `Esc` 分层关闭优先级（二次确认条优先级高于侧栏搜索）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_esc_overlay_action(
+    mail_dir_switching: bool,
+    has_pending_mail_dir_switch: bool,
+    confirm_remove_in_editor: bool,
+    has_pending_leave_action: bool,
+    search_open: bool,
+    app_lock_form_closable: bool,
+    in_account_editor: bool,
+    narrow_show_content: bool,
+) -> EscOverlayAction {
+    if mail_dir_switching {
+        EscOverlayAction::IgnoreWhileMailDirSwitching
+    } else if has_pending_mail_dir_switch {
+        EscOverlayAction::CancelPendingMailDirSwitch
+    } else if confirm_remove_in_editor {
+        EscOverlayAction::DismissConfirmRemoveInEditor
+    } else if has_pending_leave_action {
+        EscOverlayAction::DismissPendingLeaveBanner
+    } else if search_open {
+        EscOverlayAction::CloseSearch
+    } else if app_lock_form_closable {
+        EscOverlayAction::CloseAppLockForm
+    } else if in_account_editor {
+        EscOverlayAction::LeaveAccountEditor
+    } else if narrow_show_content {
+        EscOverlayAction::CollapseNarrowContent
+    } else {
+        EscOverlayAction::CloseWindow
+    }
+}
+
 pub(crate) struct SettingsWindowLaunch {
     pub(crate) initial_prefs: AppPreferences,
     pub(crate) initial_tab: PrefTab,
@@ -319,6 +390,7 @@ pub(crate) struct SettingsWindow {
     pub(crate) narrow_show_content: bool,
     pub(crate) search_open: bool,
     pub(crate) search_query: String,
+    pub(crate) search_selected_idx: usize,
     pub(crate) search_input: Entity<InputState>,
     pub(crate) highlighted_row_id: Option<&'static str>,
     pub(crate) highlight_token: u64,
@@ -361,7 +433,7 @@ impl SettingsWindow {
                 .update(cx, |this, cx| {
                     if this.is_mail_dir_switching() {
                         false
-                    } else if this.is_account_editor_dirty(cx) {
+                    } else if this.has_unsaved_changes_in_active_tab(cx) {
                         this.pending_leave_action = Some(EditorLeaveAction::CloseWindow);
                         this.set_confirm_remove_in_editor(false, cx);
                         cx.notify();
@@ -381,6 +453,27 @@ impl SettingsWindow {
         cx.observe(&app, |this, app, cx| {
             let next = SettingsAppSnapshot::capture(app.read(cx));
             if next != this.last_app_snapshot {
+                let verify_finished =
+                    this.last_app_snapshot.account_verifying && !next.account_verifying;
+                if verify_finished {
+                    if let Some((_, kind, msg, detail, _)) = next
+                        .settings_toasts
+                        .iter()
+                        .find(|(k, kind, ..)| k == "account-verify" && *kind != ToastKind::Info)
+                    {
+                        let ok = *kind == ToastKind::Success;
+                        let full_msg: SharedString = match detail {
+                            Some(d) if !d.is_empty() => format!("{msg}（{d}）").into(),
+                            _ => msg.clone(),
+                        };
+                        if let Some(panel) = &this.accounts_panel {
+                            panel.update(cx, |panel, cx| {
+                                panel.form.set_verify_result(ok, full_msg);
+                                cx.notify();
+                            });
+                        }
+                    }
+                }
                 this.last_app_snapshot = next;
                 cx.notify();
             }
@@ -405,12 +498,27 @@ impl SettingsWindow {
         let search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("搜索设置项，如 字体 / 托盘 / 签名...")
         });
-        cx.subscribe(&search_input, |this, input, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                this.search_query = input.read(cx).value().to_string();
-                cx.notify();
-            }
-        })
+        cx.subscribe_in(
+            &search_input,
+            window,
+            |this, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.search_query = input.read(cx).value().to_string();
+                    this.search_selected_idx = 0;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. }
+                    if this.search_open && !this.search_query.trim().is_empty() =>
+                {
+                    let hits = filter_search_items(&this.search_query);
+                    if let Some(&item) = hits.get(this.search_selected_idx).or_else(|| hits.first())
+                    {
+                        this.activate_search_hit(item, window, cx);
+                    }
+                }
+                _ => {}
+            },
+        )
         .detach();
 
         let editor_open = initial_tab == PrefTab::MailAccounts && open_account_editor;
@@ -440,6 +548,7 @@ impl SettingsWindow {
             narrow_show_content,
             search_open: false,
             search_query: String::new(),
+            search_selected_idx: 0,
             search_input,
             highlighted_row_id: None,
             highlight_token: 0,
@@ -622,6 +731,25 @@ impl SettingsWindow {
             })
     }
 
+    fn is_privacy_app_lock_dirty(&self, cx: &App) -> bool {
+        self.active_tab == PrefTab::Privacy
+            && self.tabs.privacy.as_ref().is_some_and(|p| {
+                p.form_mode != AppLockFormMode::Closed
+                    && (!p.current_input.read(cx).value().is_empty()
+                        || !p.new_input.read(cx).value().is_empty()
+                        || !p.confirm_input.read(cx).value().is_empty())
+            })
+    }
+
+    pub(crate) fn has_unsaved_changes_in_active_tab(&self, cx: &Context<Self>) -> bool {
+        has_unsaved_changes_for_tab(
+            self.active_tab,
+            self.is_account_editor_dirty(cx),
+            self.composing_is_dirty(cx),
+            self.is_privacy_app_lock_dirty(cx),
+        )
+    }
+
     pub(crate) fn open_new_account_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.active_tab = PrefTab::MailAccounts;
         self.narrow_show_content = true;
@@ -684,7 +812,7 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.is_account_editor_dirty(cx) {
+        if self.has_unsaved_changes_in_active_tab(cx) {
             self.pending_leave_action = Some(action);
             self.set_confirm_remove_in_editor(false, cx);
             cx.notify();
@@ -724,9 +852,9 @@ impl SettingsWindow {
 
     fn reset_transient_tab_state_on_switch(
         &mut self,
-        tab: PrefTab,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        _tab: PrefTab,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
     ) {
         if let Some(sys) = self.tabs.system.as_mut() {
             sys.confirm_clear_cache = false;
@@ -741,16 +869,6 @@ impl SettingsWindow {
             if !backup.importing_mbox && !backup.exporting_archive {
                 backup.archive_loaded = false;
                 backup.archive_loading = false;
-            }
-        }
-        if tab != PrefTab::Privacy {
-            let needs_close = self
-                .tabs
-                .privacy
-                .as_ref()
-                .is_some_and(|p| p.form_mode != AppLockFormMode::Closed);
-            if needs_close {
-                self.close_app_lock_form(Some(window), cx);
             }
         }
     }
@@ -841,31 +959,23 @@ impl SettingsWindow {
         after_action: Option<EditorLeaveAction>,
         cx: &mut Context<Self>,
     ) {
-        if self.app.read(cx).demo_mode {
-            return;
-        }
         let Some(panel) = self.accounts_panel.clone() else {
             return;
         };
-        let validation = panel.read(cx).form.validate_before_save(cx);
-        if let Err(msg) = validation {
-            self.pending_leave_action = None;
-            self.after_save_action = None;
-            self.push_feedback_toast("account-form-validation", false, msg, cx);
-            return;
-        }
-        self.pending_leave_action = None;
-        self.after_save_action = after_action;
-        let existing = self.app.read(cx).accounts.clone();
-        let mut collected = None;
-        panel.update(cx, |panel, cx| {
-            collected = Some(panel.form.collect(&existing, cx));
-            cx.notify();
-        });
-        if let Some((cfg, imap_pwd, smtp_pwd)) = collected {
-            self.app.update(cx, |app, cx| {
-                app.save_account_config(cfg, imap_pwd, smtp_pwd, cx);
-            });
+        let app_entity = self.app.clone();
+        let res = panel.update(cx, |panel, cx| panel.form.submit_save(&app_entity, cx));
+        match res {
+            Ok(true) => {
+                self.pending_leave_action = None;
+                self.after_save_action = after_action;
+                cx.notify();
+            }
+            Ok(false) => {}
+            Err(msg) => {
+                self.pending_leave_action = None;
+                self.after_save_action = None;
+                self.push_feedback_toast("account-form-validation", false, msg, cx);
+            }
         }
     }
 
@@ -920,7 +1030,7 @@ impl SettingsWindow {
     }
 
     pub(crate) fn select_tab(&mut self, tab: PrefTab, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_account_editor_dirty(cx) {
+        if self.has_unsaved_changes_in_active_tab(cx) {
             self.request_leave_editor(EditorLeaveAction::SwitchTab(tab), window, cx);
             return;
         }
@@ -929,6 +1039,7 @@ impl SettingsWindow {
 
     pub(crate) fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_open = true;
+        self.search_selected_idx = 0;
         if window.viewport_size().width.as_f32() <= NARROW_BREAKPOINT {
             self.narrow_show_content = false;
         }
@@ -940,8 +1051,16 @@ impl SettingsWindow {
     pub(crate) fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_open = false;
         self.search_query.clear();
+        self.search_selected_idx = 0;
         self.search_input
             .update(cx, |s, cx| s.set_value("", window, cx));
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    fn move_search_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let total = filter_search_items(&self.search_query).len();
+        self.search_selected_idx = step_search_selection(self.search_selected_idx, delta, total);
         cx.notify();
     }
 
@@ -965,15 +1084,6 @@ impl SettingsWindow {
         if tab_changed {
             self.content_scroll.set_offset(Point::default());
             self.reset_transient_tab_state_on_switch(item.tab, window, cx);
-        } else if item.tab != PrefTab::Privacy {
-            let needs_close = self
-                .tabs
-                .privacy
-                .as_ref()
-                .is_some_and(|p| p.form_mode != AppLockFormMode::Closed);
-            if needs_close {
-                self.close_app_lock_form(Some(window), cx);
-            }
         }
         if item.tab == PrefTab::System {
             self.invalidate_storage_summary();
@@ -984,10 +1094,7 @@ impl SettingsWindow {
         widgets::request_search_scroll();
         self.highlight_token = self.highlight_token.wrapping_add(1);
         let token = self.highlight_token;
-        let win_width = window.viewport_size().width.as_f32();
-        if win_width <= NARROW_BREAKPOINT {
-            self.search_open = false;
-        }
+        self.close_search(window, cx);
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(SEARCH_HIGHLIGHT_MS))
@@ -1126,6 +1233,7 @@ impl SettingsWindow {
                 .into_any_element();
         }
 
+        let selected_idx = self.search_selected_idx.min(hits.len().saturating_sub(1));
         let mut list = v_flex()
             .id("pref-search-results")
             .flex_1()
@@ -1134,6 +1242,7 @@ impl SettingsWindow {
             .p_2()
             .gap_1();
         for (idx, item) in hits.into_iter().enumerate() {
+            let selected = idx == selected_idx;
             list = list.child(
                 v_flex()
                     .id(("pref-hit", idx))
@@ -1143,7 +1252,8 @@ impl SettingsWindow {
                     .gap_0p5()
                     .rounded(px(8.0))
                     .cursor_pointer()
-                    .hover(|s| s.bg(p.surface))
+                    .when(selected, |el| el.bg(p.accent_soft()))
+                    .when(!selected, |el| el.hover(|s| s.bg(p.surface)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.activate_search_hit(item, window, cx);
                     }))
@@ -1286,7 +1396,21 @@ impl SettingsWindow {
         let Some(action) = self.pending_leave_action else {
             return div().into_any_element();
         };
+        let active_tab = self.active_tab;
         let demo_mode = self.app.read(cx).demo_mode;
+        let is_saving = self.app.read(cx).account_saving;
+        let (title, subtitle) = match active_tab {
+            PrefTab::Composing => (
+                "当前写信设置存在未保存的更改",
+                "是否保存已修改的回复头或附件检测关键词后再离开？",
+            ),
+            PrefTab::Privacy => (
+                "应用锁屏密码表单存在未保存的输入",
+                "是否先提交或放弃当前密码表单后再离开？",
+            ),
+            _ => ("当前账号有未保存的更改", "是否保存更改后再离开编辑页面？"),
+        };
+        let can_save_here = active_tab != PrefTab::MailAccounts || !demo_mode;
         h_flex()
             .w_full()
             .px_6()
@@ -1308,14 +1432,9 @@ impl SettingsWindow {
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text)
-                            .child("当前账号有未保存的更改"),
+                            .child(title),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.text_muted)
-                            .child("是否保存更改后再离开编辑页面？"),
-                    ),
+                    .child(div().text_xs().text_color(p.text_muted).child(subtitle)),
             )
             .child(
                 h_flex()
@@ -1340,18 +1459,47 @@ impl SettingsWindow {
                             .flex_shrink_0()
                             .label("放弃更改")
                             .on_click(cx.listener(move |this, _, window, cx| {
+                                match this.active_tab {
+                                    PrefTab::Composing => {
+                                        this.tabs.composing = None;
+                                    }
+                                    PrefTab::Privacy => {
+                                        this.close_app_lock_form(Some(window), cx);
+                                    }
+                                    _ => {}
+                                }
                                 this.execute_leave_action(action, window, cx);
                             })),
                     )
-                    .when(!demo_mode, |el| {
+                    .when(can_save_here, |el| {
+                        let save_disabled = active_tab == PrefTab::MailAccounts && is_saving;
+                        let save_label = if save_disabled {
+                            "保存中…"
+                        } else {
+                            "保存"
+                        };
                         el.child(
                             Button::new("acct-leave-save")
                                 .primary()
                                 .compact()
                                 .flex_shrink_0()
-                                .label("保存")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.commit_account_editor_save(Some(action), cx);
+                                .disabled(save_disabled)
+                                .label(save_label)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    match this.active_tab {
+                                        PrefTab::Composing => {
+                                            this.apply_pending_composing_inputs(cx);
+                                            this.execute_leave_action(action, window, cx);
+                                        }
+                                        PrefTab::Privacy => {
+                                            this.pending_leave_action = None;
+                                            this.submit_app_lock_form(cx);
+                                            cx.notify();
+                                        }
+                                        _ => {
+                                            this.commit_account_editor_save(Some(action), cx);
+                                        }
+                                    }
                                 })),
                         )
                     }),
@@ -1537,11 +1685,13 @@ impl SettingsWindow {
                         )
                     })
                     .when(can_save, |el| {
+                        let is_saving = self.app.read(cx).account_saving;
                         el.child(
                             Button::new("acct-editor-save")
                                 .primary()
                                 .compact()
-                                .label("保存")
+                                .disabled(is_saving)
+                                .label(if is_saving { "保存中…" } else { "保存" })
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.commit_account_editor_save(
                                         Some(EditorLeaveAction::BackToAccountList),
@@ -1578,9 +1728,8 @@ impl Render for SettingsWindow {
 
         let header = self.render_content_header(narrow, &p, window, cx);
         let show_tab_subtitle = self.active_tab != PrefTab::MailAccounts;
-        let show_unsaved_banner = self.active_tab == PrefTab::MailAccounts
-            && self.is_account_editor_open(cx)
-            && self.pending_leave_action.is_some();
+        let show_unsaved_banner =
+            self.pending_leave_action.is_some() && self.has_unsaved_changes_in_active_tab(cx);
         let unsaved_banner = if show_unsaved_banner {
             Some(self.render_unsaved_banner(&p, cx))
         } else {
@@ -1643,31 +1792,74 @@ impl Render for SettingsWindow {
                 });
             }))
             .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
-                if !this.is_mail_dir_switching() {
-                    if this.has_pending_mail_dir_switch() {
+                let action = resolve_esc_overlay_action(
+                    this.is_mail_dir_switching(),
+                    this.has_pending_mail_dir_switch(),
+                    this.is_confirm_remove_in_editor(cx),
+                    this.pending_leave_action.is_some(),
+                    this.search_open,
+                    this.is_app_lock_form_closable(),
+                    this.active_tab == PrefTab::MailAccounts && this.is_account_editor_open(cx),
+                    window.viewport_size().width.as_f32() <= NARROW_BREAKPOINT
+                        && this.narrow_show_content,
+                );
+                match action {
+                    EscOverlayAction::IgnoreWhileMailDirSwitching => {}
+                    EscOverlayAction::CancelPendingMailDirSwitch => {
                         this.cancel_mail_dir_switch(cx);
-                    } else if this.search_open {
-                        this.close_search(window, cx);
-                    } else if this.is_confirm_remove_in_editor(cx) {
+                    }
+                    EscOverlayAction::DismissConfirmRemoveInEditor => {
                         this.set_confirm_remove_in_editor(false, cx);
                         cx.notify();
-                    } else if this.pending_leave_action.is_some() {
+                    }
+                    EscOverlayAction::DismissPendingLeaveBanner => {
                         this.pending_leave_action = None;
                         cx.notify();
-                    } else if this.is_app_lock_form_closable() {
+                    }
+                    EscOverlayAction::CloseSearch => {
+                        this.close_search(window, cx);
+                    }
+                    EscOverlayAction::CloseAppLockForm => {
                         this.close_app_lock_form(Some(window), cx);
-                    } else if this.active_tab == PrefTab::MailAccounts
-                        && this.is_account_editor_open(cx)
-                    {
+                    }
+                    EscOverlayAction::LeaveAccountEditor => {
                         this.request_leave_editor(EditorLeaveAction::BackToAccountList, window, cx);
-                    } else if window.viewport_size().width.as_f32() <= NARROW_BREAKPOINT
-                        && this.narrow_show_content
-                    {
+                    }
+                    EscOverlayAction::CollapseNarrowContent => {
                         this.narrow_show_content = false;
                         cx.notify();
-                    } else {
+                    }
+                    EscOverlayAction::CloseWindow => {
                         this.close_window(window, cx);
                     }
+                }
+            }))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if !this.search_open || this.search_query.trim().is_empty() {
+                    return;
+                }
+                match event.keystroke.key.as_str() {
+                    "up" => {
+                        this.move_search_selection(-1, cx);
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                    "down" => {
+                        this.move_search_selection(1, cx);
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                    "enter" => {
+                        let hits = filter_search_items(&this.search_query);
+                        if let Some(&item) =
+                            hits.get(this.search_selected_idx).or_else(|| hits.first())
+                        {
+                            this.activate_search_hit(item, window, cx);
+                        }
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                    _ => {}
                 }
             }))
             .when(show_sidebar, |el| {
@@ -1753,5 +1945,90 @@ mod tests {
         assert!(validate_translation_endpoint_url("https://").is_err());
         assert!(validate_translation_endpoint_url("http://user@example.com").is_err());
         assert!(validate_translation_endpoint_url("http://bad host.com").is_err());
+    }
+
+    #[test]
+    fn unsaved_switch_interception_covers_accounts_composing_and_privacy() {
+        assert!(has_unsaved_changes_for_tab(
+            PrefTab::MailAccounts,
+            true,
+            false,
+            false
+        ));
+        assert!(!has_unsaved_changes_for_tab(
+            PrefTab::MailAccounts,
+            false,
+            true,
+            true
+        ));
+        assert!(has_unsaved_changes_for_tab(
+            PrefTab::Composing,
+            false,
+            true,
+            false
+        ));
+        assert!(has_unsaved_changes_for_tab(
+            PrefTab::Privacy,
+            false,
+            false,
+            true
+        ));
+        assert!(!has_unsaved_changes_for_tab(
+            PrefTab::General,
+            true,
+            true,
+            true
+        ));
+    }
+
+    #[test]
+    fn search_keyboard_navigation_wraps_and_handles_empty_results() {
+        assert_eq!(step_search_selection(0, 1, 0), 0);
+        assert_eq!(step_search_selection(0, -1, 0), 0);
+
+        assert_eq!(step_search_selection(0, 1, 3), 1);
+        assert_eq!(step_search_selection(2, 1, 3), 0);
+        assert_eq!(step_search_selection(0, -1, 3), 2);
+        assert_eq!(step_search_selection(5, 1, 3), 0);
+    }
+
+    #[test]
+    fn esc_overlay_priority_dismisses_confirm_banners_before_closing_search() {
+        assert_eq!(
+            resolve_esc_overlay_action(true, true, true, true, true, true, true, true),
+            EscOverlayAction::IgnoreWhileMailDirSwitching
+        );
+        assert_eq!(
+            resolve_esc_overlay_action(false, true, true, true, true, true, true, true),
+            EscOverlayAction::CancelPendingMailDirSwitch
+        );
+        assert_eq!(
+            resolve_esc_overlay_action(false, false, true, true, true, true, true, true),
+            EscOverlayAction::DismissConfirmRemoveInEditor
+        );
+        assert_eq!(
+            resolve_esc_overlay_action(false, false, false, true, true, true, true, true),
+            EscOverlayAction::DismissPendingLeaveBanner
+        );
+        assert_eq!(
+            resolve_esc_overlay_action(false, false, false, false, true, true, true, true),
+            EscOverlayAction::CloseSearch
+        );
+        assert_eq!(
+            resolve_esc_overlay_action(false, false, false, false, false, true, true, true),
+            EscOverlayAction::CloseAppLockForm
+        );
+        assert_eq!(
+            resolve_esc_overlay_action(false, false, false, false, false, false, true, true),
+            EscOverlayAction::LeaveAccountEditor
+        );
+        assert_eq!(
+            resolve_esc_overlay_action(false, false, false, false, false, false, false, true),
+            EscOverlayAction::CollapseNarrowContent
+        );
+        assert_eq!(
+            resolve_esc_overlay_action(false, false, false, false, false, false, false, false),
+            EscOverlayAction::CloseWindow
+        );
     }
 }

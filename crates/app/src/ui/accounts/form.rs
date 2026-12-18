@@ -1,5 +1,5 @@
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
-use gpui_kit::{App, AppContext, Context, Entity, Window};
+use gpui_kit::{App, AppContext, Context, Entity, SharedString, Window};
 use kitemail_mail_core::config::{
     self, AccountConfig, AuthBackend, NamedSignature, SecurityMode, SendAsAlias,
     SpecialFoldersConfig,
@@ -7,6 +7,7 @@ use kitemail_mail_core::config::{
 use kitemail_mail_core::imap_client::sanitize_html_for_display_with_options;
 use kitemail_mail_core::{markup, signature};
 
+use crate::app::HylkiApp;
 use crate::ui::avatar;
 use crate::ui::toast::ToastKind;
 
@@ -14,6 +15,13 @@ use super::providers::{
     provider_index_for_account, AccountProvider, ProviderKind, ACCOUNT_PROVIDERS,
 };
 use super::AccountsPanel;
+
+/// 账号表单最近一次连接测试结果（用于在编辑器内常驻展示）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct VerifyResult {
+    pub(crate) ok: bool,
+    pub(crate) message: SharedString,
+}
 
 /// 账号头像显示模式。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,6 +101,7 @@ pub(crate) struct AccountFormState {
     pub(crate) new_advanced_expanded: bool,
     pub(crate) hidden_folders_expanded: bool,
     pub(crate) confirm_delete_sig: bool,
+    pub(crate) last_verify_result: Option<VerifyResult>,
     pub(super) initial_fingerprint: String,
 }
 
@@ -125,6 +134,42 @@ pub(super) fn linked_pop3_port_for_security(
     }
 }
 
+/// 校验并解析 1–65535 范围内的端口号，禁止静默回退到默认端口。
+pub(crate) fn parse_port(raw: &str, protocol: &str) -> Result<u16, String> {
+    match raw.trim().parse::<u16>() {
+        Ok(port) if port > 0 => Ok(port),
+        _ => Err(format!("{protocol} 端口需为 1–65535 的有效整数")),
+    }
+}
+
+/// IMAP 表单保存 / 测试前纯字段校验（供 UI 表单与单元测试共用）。
+pub(crate) fn validate_imap_form_fields(
+    email: &str,
+    imap_host: &str,
+    imap_port: &str,
+    smtp_host: &str,
+    smtp_port: &str,
+    is_new: bool,
+    imap_pass: &str,
+) -> Result<(), String> {
+    let email = email.trim();
+    if email.is_empty() || !email.contains('@') {
+        return Err("请输入有效的邮箱地址".to_string());
+    }
+    if imap_host.trim().is_empty() {
+        return Err("请填写 IMAP 服务器地址".to_string());
+    }
+    if smtp_host.trim().is_empty() {
+        return Err("请填写 SMTP 服务器地址".to_string());
+    }
+    parse_port(imap_port, "IMAP")?;
+    parse_port(smtp_port, "SMTP")?;
+    if is_new && imap_pass.is_empty() {
+        return Err("新增 IMAP 账号时请填写密码或应用专用密码".to_string());
+    }
+    Ok(())
+}
+
 /// POP3 表单保存前纯字段校验（供 UI 表单与单元测试共用）。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn validate_pop3_form_fields(
@@ -144,20 +189,14 @@ pub(super) fn validate_pop3_form_fields(
     if pop3_host.trim().is_empty() {
         return Err("请填写 POP3 服务器地址".to_string());
     }
-    let pop3_port = pop3_port.trim().parse::<u16>();
-    if pop3_port.map(|p| p == 0).unwrap_or(true) {
-        return Err("POP3 端口需为 1–65535 的有效整数".to_string());
-    }
+    parse_port(pop3_port, "POP3")?;
     if pop3_user.trim().is_empty() {
         return Err("请填写 POP3 用户名".to_string());
     }
     if smtp_host.trim().is_empty() {
         return Err("请填写 SMTP 服务器地址".to_string());
     }
-    let smtp_port = smtp_port.trim().parse::<u16>();
-    if smtp_port.map(|p| p == 0).unwrap_or(true) {
-        return Err("SMTP 端口需为 1–65535 的有效整数".to_string());
-    }
+    parse_port(smtp_port, "SMTP")?;
     if is_new && pop3_pass.is_empty() {
         return Err("新增 POP3 账号时请填写密码或应用专用密码".to_string());
     }
@@ -656,6 +695,7 @@ impl AccountFormState {
             new_advanced_expanded: false,
             hidden_folders_expanded: false,
             confirm_delete_sig: false,
+            last_verify_result: None,
             initial_fingerprint: String::new(),
         };
         form.snapshot_clean(cx);
@@ -784,6 +824,7 @@ impl AccountFormState {
         self.new_advanced_expanded = false;
         self.hidden_folders_expanded = false;
         self.confirm_delete_sig = false;
+        self.last_verify_result = None;
         self.snapshot_clean(cx);
     }
 
@@ -810,6 +851,7 @@ impl AccountFormState {
             return;
         };
         self.provider_idx = provider_idx;
+        self.last_verify_result = None;
         if provider.kind == ProviderKind::Preset {
             self.imap_host
                 .update(cx, |s, cx| s.set_value(provider.imap_host, window, cx));
@@ -1057,36 +1099,89 @@ impl AccountFormState {
             );
         }
 
-        let email = self.email.read(cx).value().trim().to_string();
-        if email.is_empty() || !email.contains('@') {
-            return Err("请输入有效的邮箱地址".to_string());
-        }
-        if self.imap_host.read(cx).value().trim().is_empty() {
-            return Err("请填写 IMAP 服务器地址".to_string());
-        }
-        if self.smtp_host.read(cx).value().trim().is_empty() {
-            return Err("请填写 SMTP 服务器地址".to_string());
-        }
-        let imap_port = self.imap_port.read(cx).value().trim().parse::<u16>();
-        if imap_port.map(|p| p == 0).unwrap_or(true) {
-            return Err("IMAP 端口需为 1–65535 的有效整数".to_string());
-        }
-        let smtp_port = self.smtp_port.read(cx).value().trim().parse::<u16>();
-        if smtp_port.map(|p| p == 0).unwrap_or(true) {
-            return Err("SMTP 端口需为 1–65535 的有效整数".to_string());
-        }
-        if self.editing_account_id.is_none() && self.imap_pass.read(cx).value().is_empty() {
-            return Err("新增 IMAP 账号时请填写密码或应用专用密码".to_string());
-        }
-        Ok(())
+        let email = self.email.read(cx).value().to_string();
+        let imap_host = self.imap_host.read(cx).value().to_string();
+        let imap_port = self.imap_port.read(cx).value().to_string();
+        let smtp_host = self.smtp_host.read(cx).value().to_string();
+        let smtp_port = self.smtp_port.read(cx).value().to_string();
+        let imap_pass = self.imap_pass.read(cx).value().to_string();
+        validate_imap_form_fields(
+            &email,
+            &imap_host,
+            &imap_port,
+            &smtp_host,
+            &smtp_port,
+            self.editing_account_id.is_none(),
+            &imap_pass,
+        )
     }
 
-    /// 采集表单生成 [`AccountConfig`] 及凭据；保留 OAuth2 账号协议而不误写为密码模式。
+    pub(crate) fn set_verify_result(&mut self, ok: bool, message: impl Into<SharedString>) {
+        self.last_verify_result = Some(VerifyResult {
+            ok,
+            message: message.into(),
+        });
+    }
+
+    /// 统一账号保存入口：防重入 + 保存前校验 + 采集（拒绝非法端口静默回退）+ 提交后台保存。
+    pub(crate) fn submit_save(
+        &self,
+        app_entity: &Entity<HylkiApp>,
+        cx: &mut App,
+    ) -> Result<bool, String> {
+        {
+            let app = app_entity.read(cx);
+            if app.demo_mode || app.account_saving {
+                return Ok(false);
+            }
+        }
+        self.validate_before_save(cx)?;
+        let existing = app_entity.read(cx).accounts.clone();
+        let (cfg, imap_pwd, smtp_pwd) = self.collect(&existing, cx)?;
+        app_entity.update(cx, |app, cx| {
+            app.save_account_config(cfg, imap_pwd, smtp_pwd, cx);
+        });
+        Ok(true)
+    }
+
+    /// 统一连接测试入口：先执行 `validate_before_save`，校验失败同步落入 `last_verify_result`。
+    pub(crate) fn submit_verify(
+        &mut self,
+        app_entity: &Entity<HylkiApp>,
+        cx: &mut App,
+    ) -> Result<bool, String> {
+        {
+            let app = app_entity.read(cx);
+            if app.demo_mode || app.account_verifying || app.account_saving {
+                return Ok(false);
+            }
+        }
+        if let Err(msg) = self.validate_before_save(cx) {
+            self.set_verify_result(false, msg.clone());
+            return Err(msg);
+        }
+        let existing = app_entity.read(cx).accounts.clone();
+        let (cfg, imap_pwd, smtp_pwd) = match self.collect(&existing, cx) {
+            Ok(v) => v,
+            Err(msg) => {
+                self.set_verify_result(false, msg.clone());
+                return Err(msg);
+            }
+        };
+        self.last_verify_result = None;
+        app_entity.update(cx, |app, cx| {
+            app.verify_account_config(cfg, imap_pwd, smtp_pwd, cx);
+        });
+        Ok(true)
+    }
+
+    /// 采集表单生成 [`AccountConfig`] 及凭据；保留 OAuth2 账号协议而不误写为密码模式，
+    /// 并对当前协议相关端口进行显式校验而非静默回退默认值。
     pub(crate) fn collect(
         &self,
         existing_accounts: &[AccountConfig],
         cx: &App,
-    ) -> (AccountConfig, String, Option<String>) {
+    ) -> Result<(AccountConfig, String, Option<String>), String> {
         let email = self.email.read(cx).value().trim().to_string();
         let raw_label = self.label.read(cx).value().trim().to_string();
         let label = if raw_label.is_empty() || raw_label == email {
@@ -1188,28 +1283,24 @@ impl AccountFormState {
                 storage_dir: base.storage_dir,
                 ..Default::default()
             };
-            return (cfg, String::new(), None);
+            return Ok((cfg, String::new(), None));
         }
 
         let imap_user = self.imap_user.read(cx).value().trim().to_string();
         let smtp_user = self.smtp_user.read(cx).value().trim().to_string();
-        let imap_port = self
-            .imap_port
-            .read(cx)
-            .value()
-            .trim()
-            .parse::<u16>()
-            .unwrap_or(993);
-        let smtp_port = self
-            .smtp_port
-            .read(cx)
-            .value()
-            .trim()
-            .parse::<u16>()
-            .unwrap_or(465);
-
         let is_pop3 = self.current_provider().kind == ProviderKind::Pop3;
         let is_jmap = self.current_provider().kind == ProviderKind::Jmap;
+        let (imap_port, smtp_port) = if is_jmap {
+            (993, 465)
+        } else if is_pop3 {
+            let _ = parse_port(&self.pop3_port.read(cx).value(), "POP3")?;
+            let smtp_port = parse_port(&self.smtp_port.read(cx).value(), "SMTP")?;
+            (993, smtp_port)
+        } else {
+            let imap_port = parse_port(&self.imap_port.read(cx).value(), "IMAP")?;
+            let smtp_port = parse_port(&self.smtp_port.read(cx).value(), "SMTP")?;
+            (imap_port, smtp_port)
+        };
         let mut cfg = AccountConfig {
             id,
             auth_backend: if is_jmap {
@@ -1301,6 +1392,85 @@ impl AccountFormState {
                 Some(v)
             }
         };
-        (cfg, inbound_pwd, smtp_pwd)
+        Ok((cfg, inbound_pwd, smtp_pwd))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_port_rejects_invalid_and_zero_ports_explicitly() {
+        assert_eq!(parse_port("993", "IMAP"), Ok(993));
+        assert_eq!(parse_port(" 465 ", "SMTP"), Ok(465));
+        assert_eq!(parse_port("1", "POP3"), Ok(1));
+        assert_eq!(parse_port("65535", "SMTP"), Ok(65535));
+
+        for invalid in ["", "   ", "0", "-1", "65536", "70000", "abc", "993a"] {
+            let err = parse_port(invalid, "IMAP").unwrap_err();
+            assert_eq!(err, "IMAP 端口需为 1–65535 的有效整数", "input={invalid:?}");
+        }
+    }
+
+    #[test]
+    fn validate_imap_form_fields_reports_port_and_credential_errors() {
+        assert!(validate_imap_form_fields(
+            "user@example.com",
+            "imap.example.com",
+            "993",
+            "smtp.example.com",
+            "465",
+            true,
+            "secret",
+        )
+        .is_ok());
+
+        // 编辑已有账号允许密码留空保留旧凭据。
+        assert!(validate_imap_form_fields(
+            "user@example.com",
+            "imap.example.com",
+            "993",
+            "smtp.example.com",
+            "465",
+            false,
+            "",
+        )
+        .is_ok());
+
+        let bad_imap_port = validate_imap_form_fields(
+            "user@example.com",
+            "imap.example.com",
+            "0",
+            "smtp.example.com",
+            "465",
+            true,
+            "secret",
+        )
+        .unwrap_err();
+        assert!(bad_imap_port.contains("IMAP 端口"));
+
+        let bad_smtp_port = validate_imap_form_fields(
+            "user@example.com",
+            "imap.example.com",
+            "993",
+            "smtp.example.com",
+            "not-a-port",
+            true,
+            "secret",
+        )
+        .unwrap_err();
+        assert!(bad_smtp_port.contains("SMTP 端口"));
+
+        assert!(validate_imap_form_fields(
+            "user@example.com",
+            "imap.example.com",
+            "993",
+            "smtp.example.com",
+            "465",
+            true,
+            "",
+        )
+        .is_err());
     }
 }
