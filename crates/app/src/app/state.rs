@@ -753,6 +753,7 @@ actions!(
         DeleteSelectedMessage,
         SelectNextMessage,
         SelectPrevMessage,
+        SelectAllMessages,
         UndoLastMove,
         ZoomIn,
         ZoomOut,
@@ -1627,8 +1628,10 @@ pub(crate) struct HylkiApp {
     pub(crate) loading_more_remote: bool,
     pub(crate) current_page: MailPage,
     pub(crate) selected_message: Option<Arc<MessageDetail>>,
-    /// Ctrl+点击多选的邮件 ID 集合。
+    /// Ctrl+点击 / Shift+范围多选的邮件 ID 集合。
     pub(crate) selected_message_ids: HashSet<u32>,
+    /// Shift+点击范围多选的锚点邮件 ID（普通点击 / Ctrl+点击 / 键盘上下移动时更新，切文件夹或清空选中时复位）。
+    pub(crate) selection_anchor_id: Option<u32>,
     pub(crate) drafts: Vec<LocalDraft>,
     /// WP-10-5 写信模板（`Save as Template` 保存的整套草稿快照）。
     pub(crate) templates: Vec<MailTemplate>,

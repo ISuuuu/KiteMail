@@ -2521,6 +2521,11 @@ impl Render for HylkiApp {
                     this.select_adjacent_message(-1, cx);
                 }
             }))
+            .on_action(cx.listener(|this, _: &SelectAllMessages, window, cx| {
+                if this.allows_reader_shortcut(window, cx) {
+                    this.select_all_visible_messages(cx);
+                }
+            }))
             // F-3：Ctrl+Z 撤销最近一次移动 / 删除 / 归档（条件与 DeleteSelectedMessage 一致）。
             .on_action(cx.listener(|this, _: &UndoLastMove, window, cx| {
                 if this.allows_reader_shortcut(window, cx) {
@@ -2602,34 +2607,47 @@ impl Render for HylkiApp {
             }))
             .on_action(cx.listener(|this, _: &SingleKeyArchive, window, cx| {
                 if this.allows_single_key_shortcut(window, cx, this.prefs.single_key_shortcuts) {
-                    this.archive_selected(cx);
+                    match resolve_single_key_dispatch(this.selected_message_ids.len()) {
+                        SingleKeyDispatch::Batch => this.batch_archive(cx),
+                        SingleKeyDispatch::Single => this.archive_selected(cx),
+                    }
                 }
             }))
             // d / Backspace 删除：多选时走批量删除（与 DeleteSelectedMessage 一致）。
             .on_action(cx.listener(|this, _: &SingleKeyDelete, window, cx| {
                 if this.allows_single_key_shortcut(window, cx, this.prefs.single_key_shortcuts) {
-                    if this.selected_message_ids.len() > 1 {
-                        this.batch_delete(cx);
-                    } else {
-                        this.delete_selected(cx);
+                    match resolve_single_key_dispatch(this.selected_message_ids.len()) {
+                        SingleKeyDispatch::Batch => this.batch_delete(cx),
+                        SingleKeyDispatch::Single => this.delete_selected(cx),
                     }
                 }
             }))
             .on_action(cx.listener(|this, _: &SingleKeyMarkSpam, window, cx| {
                 if this.allows_single_key_shortcut(window, cx, this.prefs.single_key_shortcuts) {
-                    this.mark_spam_selected(cx);
+                    match resolve_single_key_dispatch(this.selected_message_ids.len()) {
+                        SingleKeyDispatch::Batch => this.batch_mark_spam(cx),
+                        SingleKeyDispatch::Single => this.mark_spam_selected(cx),
+                    }
                 }
             }))
             .on_action(cx.listener(|this, _: &SingleKeyToggleStar, window, cx| {
                 if this.allows_single_key_shortcut(window, cx, this.prefs.single_key_shortcuts) {
-                    if let Some(detail) = this.selected_message.clone() {
-                        this.toggle_flagged(&detail, cx);
+                    match resolve_single_key_dispatch(this.selected_message_ids.len()) {
+                        SingleKeyDispatch::Batch => this.batch_toggle_flagged(cx),
+                        SingleKeyDispatch::Single => {
+                            if let Some(detail) = this.selected_message.clone() {
+                                this.toggle_flagged(&detail, cx);
+                            }
+                        }
                     }
                 }
             }))
             .on_action(cx.listener(|this, _: &SingleKeyToggleRead, window, cx| {
                 if this.allows_single_key_shortcut(window, cx, this.prefs.single_key_shortcuts) {
-                    this.toggle_message_seen(cx);
+                    match resolve_single_key_dispatch(this.selected_message_ids.len()) {
+                        SingleKeyDispatch::Batch => this.batch_toggle_read(cx),
+                        SingleKeyDispatch::Single => this.toggle_message_seen(cx),
+                    }
                 }
             }))
             .on_action(cx.listener(|this, _: &SingleKeyCompose, window, cx| {
@@ -3993,6 +4011,21 @@ impl HylkiApp {
     }
 }
 
+/// 单键动作按当前多选数量分派为单封或批量执行。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SingleKeyDispatch {
+    Single,
+    Batch,
+}
+
+pub(crate) fn resolve_single_key_dispatch(selected_count: usize) -> SingleKeyDispatch {
+    if selected_count > 1 {
+        SingleKeyDispatch::Batch
+    } else {
+        SingleKeyDispatch::Single
+    }
+}
+
 /// F-1：单键快捷键动作的共用守卫（纯函数，便于单测）。
 ///
 /// 条件对齐 `DeleteSelectedMessage` 的既有守卫（Mail 阅读态 + 无浮层 +
@@ -4350,5 +4383,13 @@ mod tests {
             ),
             SearchTarget::ReaderFind
         );
+    }
+
+    #[test]
+    fn resolve_single_key_dispatch_switches_to_batch_above_one_selected() {
+        assert_eq!(resolve_single_key_dispatch(0), SingleKeyDispatch::Single);
+        assert_eq!(resolve_single_key_dispatch(1), SingleKeyDispatch::Single);
+        assert_eq!(resolve_single_key_dispatch(2), SingleKeyDispatch::Batch);
+        assert_eq!(resolve_single_key_dispatch(10), SingleKeyDispatch::Batch);
     }
 }

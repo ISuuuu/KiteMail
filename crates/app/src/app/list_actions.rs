@@ -131,6 +131,7 @@ impl HylkiApp {
         self.loading_more_local = false;
         self.loading_more_remote = false;
         self.selected_message_ids.clear();
+        self.selection_anchor_id = None;
         self.list_view_cache.invalidate();
         self.list_state.reset(0);
     }
@@ -909,6 +910,11 @@ impl HylkiApp {
                 }
             }
         }
+        for item in &mut self.server_search_results {
+            if item.id == message_id {
+                item.unread = !seen;
+            }
+        }
         if let Some(sel_arc) = self.selected_message.as_mut() {
             if sel_arc.thread_messages.iter().any(|tm| tm.id == message_id) {
                 let sel = Arc::make_mut(sel_arc);
@@ -943,6 +949,11 @@ impl HylkiApp {
                 if child.id == message_id {
                     child.flagged = flagged;
                 }
+            }
+        }
+        for item in &mut self.server_search_results {
+            if item.id == message_id {
+                item.flagged = flagged;
             }
         }
         if let Some(sel_arc) = self.selected_message.as_mut() {
@@ -990,6 +1001,9 @@ impl HylkiApp {
         cx: &mut Context<Self>,
     ) {
         self.selected_message_ids.remove(&message_id);
+        if self.selection_anchor_id == Some(message_id) {
+            self.selection_anchor_id = None;
+        }
         let was_displayed = self
             .selected_message
             .as_ref()
@@ -1383,7 +1397,17 @@ impl HylkiApp {
 
     // ---- 多选与批量操作 ----
 
-    /// Ctrl+点击切换某封邮件的多选状态。
+    /// 按跨源顺序解析当前多选邮件摘要（覆盖当前分页、服务端搜索结果、已展开会话子邮件，按 ID 去重）。
+    pub(crate) fn selected_target_summaries(&self) -> Vec<MessageSummary> {
+        collect_selected_target_summaries(
+            &self.selected_message_ids,
+            &self.current_page.items,
+            &self.server_search_results,
+            &self.thread_children_cache,
+        )
+    }
+
+    /// Ctrl+点击切换某封邮件的多选状态，并更新范围选择锚点。
     pub(crate) fn toggle_message_selection(&mut self, message_id: u32, cx: &mut Context<Self>) {
         if self.selected_message_ids.is_empty() {
             if let Some(sel) = self.selected_message.as_ref() {
@@ -1395,29 +1419,72 @@ impl HylkiApp {
         if !self.selected_message_ids.remove(&message_id) {
             self.selected_message_ids.insert(message_id);
         }
+        self.selection_anchor_id = Some(message_id);
+        cx.notify();
+    }
+
+    /// Shift+点击基于当前可见行范围进行多选（`additive` 为 true 时保留现有选中并追加）。
+    pub(crate) fn select_message_range(
+        &mut self,
+        target_id: u32,
+        additive: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let visible_ids =
+            crate::ui::message_list::visible_message_ids_from_model(&self.list_view_cache.model);
+        let anchor = self
+            .selection_anchor_id
+            .or_else(|| self.selected_message.as_ref().map(|m| m.id));
+        let (next_ids, next_anchor) = crate::ui::message_list::compute_shift_range_selection(
+            &visible_ids,
+            anchor,
+            target_id,
+            additive,
+            &self.selected_message_ids,
+        );
+        self.selected_message_ids = next_ids;
+        self.selection_anchor_id = Some(next_anchor);
+        cx.notify();
+    }
+
+    /// Ctrl+A 全选当前可见邮件列表中的所有邮件（草稿视图忽略）。
+    pub(crate) fn select_all_visible_messages(&mut self, cx: &mut Context<Self>) {
+        if self.current_view == CurrentView::Drafts {
+            return;
+        }
+        let visible_ids =
+            crate::ui::message_list::visible_message_ids_from_model(&self.list_view_cache.model);
+        if visible_ids.is_empty() {
+            return;
+        }
+        self.selected_message_ids = visible_ids.iter().copied().collect();
+        if self
+            .selection_anchor_id
+            .is_none_or(|anchor| !self.selected_message_ids.contains(&anchor))
+        {
+            self.selection_anchor_id = visible_ids.first().copied();
+        }
         cx.notify();
     }
 
     /// 取消当前多选。
     pub(crate) fn clear_message_selection(&mut self, cx: &mut Context<Self>) {
         self.selected_message_ids.clear();
+        self.selection_anchor_id = None;
         cx.notify();
     }
 
-    /// 批量将当前多选邮件标为已读。
-    pub(crate) fn batch_mark_read(&mut self, cx: &mut Context<Self>) {
-        let targets: Vec<MessageSummary> = self
-            .current_page
-            .items
-            .iter()
-            .filter(|m| self.selected_message_ids.contains(&m.id))
-            .cloned()
-            .collect();
+    fn apply_batch_seen(
+        &mut self,
+        targets: Vec<MessageSummary>,
+        seen: bool,
+        cx: &mut Context<Self>,
+    ) {
         if targets.is_empty() {
             return;
         }
         for msg in &targets {
-            self.sync_local_seen_state(msg.id, true);
+            self.sync_local_seen_state(msg.id, seen);
             if !self.demo_mode {
                 if let Some(ref w) = self.worker {
                     w.send(MailRequest::SetSeen {
@@ -1425,10 +1492,10 @@ impl HylkiApp {
                         folder_path: msg.folder_path.clone(),
                         message_id: msg.id,
                         uid: msg.uid,
-                        seen: true,
+                        seen,
                     });
                 }
-                if self.is_collapsed_thread_head(msg.id) {
+                if seen && self.is_collapsed_thread_head(msg.id) {
                     let msg_id = msg.id;
                     self.spawn_cached_detail_lookup(msg_id, cx, move |app, res, cx| {
                         if let Some((cached_meta, _)) = res {
@@ -1442,27 +1509,50 @@ impl HylkiApp {
         self.push_toast(
             "batch-mark-read",
             ToastKind::Success,
-            format!("已将 {} 封邮件标为已读", targets.len()),
+            if seen {
+                format!("已将 {} 封邮件标为已读", targets.len())
+            } else {
+                format!("已将 {} 封邮件标为未读", targets.len())
+            },
             None,
             cx,
         );
         self.selected_message_ids.clear();
+        self.selection_anchor_id = None;
         cx.notify();
     }
 
-    /// 批量加星标（若全部已加星则批量取消星标）。
-    pub(crate) fn batch_toggle_flagged(&mut self, cx: &mut Context<Self>) {
-        let targets: Vec<MessageSummary> = self
-            .current_page
-            .items
-            .iter()
-            .filter(|m| self.selected_message_ids.contains(&m.id))
-            .cloned()
-            .collect();
+    /// 批量将当前多选邮件标为已读。
+    pub(crate) fn batch_mark_read(&mut self, cx: &mut Context<Self>) {
+        let targets = self.selected_target_summaries();
+        self.apply_batch_seen(targets, true, cx);
+    }
+
+    /// 批量切换当前多选邮件的已读/未读状态（若存在未读则全部标为已读，否则全部标为未读）。
+    pub(crate) fn batch_toggle_read(&mut self, cx: &mut Context<Self>) {
+        let targets = self.selected_target_summaries();
         if targets.is_empty() {
             return;
         }
-        let next_flagged = !targets.iter().all(|m| m.flagged);
+        let next_seen = targets.iter().any(|m| m.unread);
+        self.apply_batch_seen(targets, next_seen, cx);
+    }
+
+    /// 批量按指定状态设置已读/未读（供右键菜单调用）。
+    pub(crate) fn batch_set_seen(&mut self, seen: bool, cx: &mut Context<Self>) {
+        let targets = self.selected_target_summaries();
+        self.apply_batch_seen(targets, seen, cx);
+    }
+
+    fn apply_batch_flagged(
+        &mut self,
+        targets: Vec<MessageSummary>,
+        next_flagged: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if targets.is_empty() {
+            return;
+        }
         for msg in &targets {
             self.sync_local_flagged_state(msg.id, next_flagged);
             if !self.demo_mode {
@@ -1489,29 +1579,44 @@ impl HylkiApp {
             cx,
         );
         self.selected_message_ids.clear();
+        self.selection_anchor_id = None;
         cx.notify();
     }
 
-    /// 批量归档当前多选邮件。
+    /// 批量加星标（若全部已加星则批量取消星标）。
+    pub(crate) fn batch_toggle_flagged(&mut self, cx: &mut Context<Self>) {
+        let targets = self.selected_target_summaries();
+        if targets.is_empty() {
+            return;
+        }
+        let next_flagged = !targets.iter().all(|m| m.flagged);
+        self.apply_batch_flagged(targets, next_flagged, cx);
+    }
+
+    /// 批量按指定状态设置星标（供右键菜单调用）。
+    pub(crate) fn batch_set_flagged(&mut self, flagged: bool, cx: &mut Context<Self>) {
+        let targets = self.selected_target_summaries();
+        self.apply_batch_flagged(targets, flagged, cx);
+    }
+
+    /// 批量归档当前多选邮件（兼容当前单条撤销记录）。
     pub(crate) fn batch_archive(&mut self, cx: &mut Context<Self>) {
         if self.demo_mode {
             return;
         }
-        let targets: Vec<(u32, u32)> = self
-            .current_page
-            .items
-            .iter()
-            .filter(|m| self.selected_message_ids.contains(&m.id))
-            .map(|m| (m.account_id, m.id))
-            .collect();
+        let targets = self.selected_target_summaries();
         if targets.is_empty() {
             return;
         }
+        if let Some(first) = targets.first() {
+            self.list_session.pending_undo =
+                self.capture_undo_record(first.account_id, first.id, "已归档");
+        }
         if let Some(ref w) = self.worker {
-            for (account_id, message_id) in &targets {
+            for msg in &targets {
                 w.send(MailRequest::ArchiveMessage {
-                    account_id: *account_id,
-                    message_id: *message_id,
+                    account_id: msg.account_id,
+                    message_id: msg.id,
                 });
             }
         }
@@ -1523,29 +1628,28 @@ impl HylkiApp {
             cx,
         );
         self.selected_message_ids.clear();
+        self.selection_anchor_id = None;
         cx.notify();
     }
 
-    /// 批量删除当前多选邮件。
+    /// 批量删除当前多选邮件（兼容当前单条撤销记录）。
     pub(crate) fn batch_delete(&mut self, cx: &mut Context<Self>) {
         if self.demo_mode {
             return;
         }
-        let targets: Vec<(u32, u32)> = self
-            .current_page
-            .items
-            .iter()
-            .filter(|m| self.selected_message_ids.contains(&m.id))
-            .map(|m| (m.account_id, m.id))
-            .collect();
+        let targets = self.selected_target_summaries();
         if targets.is_empty() {
             return;
         }
+        if let Some(first) = targets.first() {
+            self.list_session.pending_undo =
+                self.capture_undo_record(first.account_id, first.id, "已删除");
+        }
         if let Some(ref w) = self.worker {
-            for (account_id, message_id) in &targets {
+            for msg in &targets {
                 w.send(MailRequest::DeleteMessage {
-                    account_id: *account_id,
-                    message_id: *message_id,
+                    account_id: msg.account_id,
+                    message_id: msg.id,
                 });
             }
         }
@@ -1557,6 +1661,234 @@ impl HylkiApp {
             cx,
         );
         self.selected_message_ids.clear();
+        self.selection_anchor_id = None;
+        cx.notify();
+    }
+
+    /// 批量标记当前多选邮件为垃圾邮件。
+    pub(crate) fn batch_mark_spam(&mut self, cx: &mut Context<Self>) {
+        if self.demo_mode {
+            return;
+        }
+        let targets = self.selected_target_summaries();
+        if targets.is_empty() {
+            return;
+        }
+        if let Some(first) = targets.first() {
+            self.list_session.pending_undo =
+                self.capture_undo_record(first.account_id, first.id, "已标记为垃圾邮件");
+        }
+        if let Some(ref w) = self.worker {
+            for msg in &targets {
+                w.send(MailRequest::MarkSpam {
+                    account_id: msg.account_id,
+                    message_id: msg.id,
+                });
+            }
+        }
+        self.push_toast(
+            "batch-spam",
+            ToastKind::Info,
+            format!("正在批量标记 {} 封邮件为垃圾邮件...", targets.len()),
+            None,
+            cx,
+        );
+        self.selected_message_ids.clear();
+        self.selection_anchor_id = None;
+        cx.notify();
+    }
+
+    /// 批量移动当前多选邮件到目标文件夹。
+    pub(crate) fn batch_move(&mut self, target_folder_path: String, cx: &mut Context<Self>) {
+        if self.demo_mode {
+            return;
+        }
+        let targets = self.selected_target_summaries();
+        if targets.is_empty() {
+            return;
+        }
+        if let Some(first) = targets.first() {
+            self.list_session.pending_undo =
+                self.capture_undo_record(first.account_id, first.id, "已移动");
+        }
+        if let Some(ref w) = self.worker {
+            for msg in &targets {
+                w.send(MailRequest::MoveMessage {
+                    account_id: msg.account_id,
+                    message_id: msg.id,
+                    target_folder_path: target_folder_path.clone(),
+                });
+            }
+        }
+        self.push_toast(
+            "batch-move",
+            ToastKind::Info,
+            format!("正在批量移动 {} 封邮件...", targets.len()),
+            None,
+            cx,
+        );
+        self.selected_message_ids.clear();
+        self.selection_anchor_id = None;
+        cx.notify();
+    }
+
+    /// 批量复制当前多选邮件到指定账号与文件夹。
+    pub(crate) fn batch_copy_to(
+        &mut self,
+        target_account_id: u32,
+        target_folder_path: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.demo_mode {
+            return;
+        }
+        let targets = self.selected_target_summaries();
+        if targets.is_empty() {
+            return;
+        }
+        if let Some(ref w) = self.worker {
+            for msg in &targets {
+                w.send(MailRequest::CopyMessage {
+                    account_id: msg.account_id,
+                    message_id: msg.id,
+                    target_account_id,
+                    target_folder_path: target_folder_path.clone(),
+                });
+            }
+        }
+        self.push_toast(
+            "batch-copy",
+            ToastKind::Info,
+            format!("正在批量复制 {} 封邮件...", targets.len()),
+            None,
+            cx,
+        );
+        self.selected_message_ids.clear();
+        self.selection_anchor_id = None;
+        cx.notify();
+    }
+
+    /// 批量切换多选邮件的指定标签（若全部包含该标签则全部移除，否则全部添加）。
+    pub(crate) fn batch_toggle_tag(&mut self, tag: &str, cx: &mut Context<Self>) {
+        let targets = self.selected_target_summaries();
+        if targets.is_empty() {
+            return;
+        }
+        let all_have = targets
+            .iter()
+            .all(|m| m.tags.iter().any(|t| t.eq_ignore_ascii_case(tag)));
+        for msg in &targets {
+            let mut next_tags = msg.tags.clone();
+            if all_have {
+                next_tags.retain(|t| !t.eq_ignore_ascii_case(tag));
+            } else if !next_tags.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+                next_tags.push(tag.to_string());
+            }
+            self.apply_message_tags_locally(msg.id, &next_tags);
+            if !self.demo_mode {
+                if let Some(ref w) = self.worker {
+                    w.send(MailRequest::SetMessageTags {
+                        account_id: msg.account_id,
+                        message_id: msg.id,
+                        tags: next_tags,
+                    });
+                }
+            } else {
+                Arc::make_mut(&mut self.demo_store).set_message_tags(msg.id, next_tags);
+            }
+        }
+        self.push_toast(
+            "batch-tags",
+            ToastKind::Success,
+            format!("已批量更新 {} 封邮件的标签：{tag}", targets.len()),
+            None,
+            cx,
+        );
+        self.selected_message_ids.clear();
+        self.selection_anchor_id = None;
+        cx.notify();
+    }
+
+    /// 批量清除多选邮件的所有标签。
+    pub(crate) fn batch_clear_tags(&mut self, cx: &mut Context<Self>) {
+        let targets = self.selected_target_summaries();
+        if targets.is_empty() {
+            return;
+        }
+        for msg in &targets {
+            self.apply_message_tags_locally(msg.id, &[]);
+            if !self.demo_mode {
+                if let Some(ref w) = self.worker {
+                    w.send(MailRequest::SetMessageTags {
+                        account_id: msg.account_id,
+                        message_id: msg.id,
+                        tags: Vec::new(),
+                    });
+                }
+            } else {
+                Arc::make_mut(&mut self.demo_store).set_message_tags(msg.id, Vec::new());
+            }
+        }
+        self.push_toast(
+            "batch-tags-cleared",
+            ToastKind::Success,
+            format!("已清除 {} 封邮件的标签", targets.len()),
+            None,
+            cx,
+        );
+        self.selected_message_ids.clear();
+        self.selection_anchor_id = None;
+        cx.notify();
+    }
+
+    /// 批量设置稍后提醒（Snooze）。
+    pub(crate) fn batch_snooze(&mut self, until_ts: i64, label: &str, cx: &mut Context<Self>) {
+        let targets = self.selected_target_summaries();
+        if targets.is_empty() {
+            return;
+        }
+        let target_ids: HashSet<u32> = targets.iter().map(|m| m.id).collect();
+        for m in &mut self.current_page.items {
+            if target_ids.contains(&m.id) {
+                m.snoozed_until_ts = until_ts;
+            }
+        }
+        for m in &mut self.server_search_results {
+            if target_ids.contains(&m.id) {
+                m.snoozed_until_ts = until_ts;
+            }
+        }
+        for children in self.thread_children_cache.values_mut() {
+            for m in children {
+                if target_ids.contains(&m.id) {
+                    m.snoozed_until_ts = until_ts;
+                }
+            }
+        }
+        if !self.demo_mode {
+            if let Some(ref w) = self.worker {
+                for msg in &targets {
+                    w.send(MailRequest::SnoozeMessage {
+                        account_id: msg.account_id,
+                        message_id: msg.id,
+                        until_ts,
+                    });
+                }
+            }
+        }
+        self.push_toast(
+            "batch-snooze",
+            ToastKind::Success,
+            if until_ts > 0 {
+                format!("已为 {} 封邮件设置稍后提醒：{label}", targets.len())
+            } else {
+                format!("已取消 {} 封邮件的稍后提醒", targets.len())
+            },
+            None,
+            cx,
+        );
+        self.selected_message_ids.clear();
+        self.selection_anchor_id = None;
         cx.notify();
     }
 
@@ -2780,6 +3112,7 @@ impl HylkiApp {
         self.list_focused = true;
         self.kbd_cursor_message_id = Some(msg.id);
         self.selected_message_ids.clear();
+        self.selection_anchor_id = Some(msg.id);
         let target_row_ix = vm.message_row_map.get(&msg.id).copied().unwrap_or(row_ix);
         self.list_state.scroll_to_reveal_item(target_row_ix);
         self.select_message(
@@ -3183,6 +3516,29 @@ pub(crate) fn default_mbox_export_filename(name_hint: &str) -> String {
 }
 
 /// 按当前列表显示顺序收集待导出的选中邮件 ID；若未多选则回退为当前激活阅读邮件。
+pub(crate) fn collect_selected_target_summaries(
+    selected_ids: &HashSet<u32>,
+    page_items: &[MessageSummary],
+    server_search_results: &[MessageSummary],
+    thread_children_cache: &HashMap<u32, Vec<MessageSummary>>,
+) -> Vec<MessageSummary> {
+    if selected_ids.is_empty() {
+        return Vec::new();
+    }
+    let mut seen = HashSet::with_capacity(selected_ids.len());
+    let mut out = Vec::with_capacity(selected_ids.len());
+    for msg in page_items
+        .iter()
+        .chain(server_search_results.iter())
+        .chain(thread_children_cache.values().flatten())
+    {
+        if selected_ids.contains(&msg.id) && seen.insert(msg.id) {
+            out.push(msg.clone());
+        }
+    }
+    out
+}
+
 pub(crate) fn collect_export_selected_message_ids(
     selected_ids: &HashSet<u32>,
     active_message_id: Option<u32>,
@@ -3308,5 +3664,31 @@ mod archive_export_tests {
             selected_messages_export_filename(&[], &page, None),
             "archive-export"
         );
+    }
+
+    #[test]
+    fn collect_selected_target_summaries_resolves_across_page_remote_and_thread_children() {
+        let page = vec![msg(1, "PageMsg"), msg(2, "Duplicate")];
+        let remote = vec![msg(2, "DuplicateRemote"), msg(3, "RemoteMsg")];
+        let mut thread_children = HashMap::new();
+        thread_children.insert(1, vec![msg(4, "ThreadChild"), msg(1, "DuplicateChild")]);
+        let selected = HashSet::from([1, 2, 3, 4, 999]);
+
+        let resolved =
+            collect_selected_target_summaries(&selected, &page, &remote, &thread_children);
+        let ids: Vec<u32> = resolved.iter().map(|m| m.id).collect();
+        let subjects: Vec<&str> = resolved.iter().map(|m| m.subject.as_str()).collect();
+        assert_eq!(ids, vec![1, 2, 3, 4]);
+        assert_eq!(
+            subjects,
+            vec!["PageMsg", "Duplicate", "RemoteMsg", "ThreadChild"]
+        );
+        assert!(collect_selected_target_summaries(
+            &HashSet::new(),
+            &page,
+            &remote,
+            &thread_children
+        )
+        .is_empty());
     }
 }
