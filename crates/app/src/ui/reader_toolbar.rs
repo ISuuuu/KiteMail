@@ -48,6 +48,92 @@ pub(crate) fn plan(layout: &ReaderToolbarLayout, folded: bool) -> ReaderToolbarP
     }
 }
 
+/// 渐进溢出规划结果：左组始终保留；右组与固定右侧按钮按可用宽度从右往左逐项收入 ⋯。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ProgressiveToolbarPlan {
+    pub plan: ReaderToolbarPlan,
+    /// 右侧固定按钮（复制正文、新窗口打开、翻译等）保留平铺的个数（从左到右前 `extra_kept` 个）。
+    pub extra_kept: usize,
+    /// 是否需要展示「⋯」溢出按钮。
+    pub has_overflow: bool,
+}
+
+/// 按阅读器窗格可用宽度渐进规划右组与固定按钮的溢出：
+/// - `force_fold_all` 为 `true`（如「始终折叠」或专注模式折叠）时，右组与固定按钮全部收入 ⋯；
+/// - 否则仅当总宽度不足时才出现 ⋯（预留 1 个槽位），并将超出的按钮从右往左逐项收入 ⋯。
+pub(crate) fn plan_progressive(
+    layout: &ReaderToolbarLayout,
+    context: &ToolbarContext,
+    extra: usize,
+    available_width: f32,
+    force_fold_all: bool,
+) -> ProgressiveToolbarPlan {
+    let left_rendered = layout
+        .left
+        .iter()
+        .filter(|item| item_spec(**item, context).is_some())
+        .count();
+    let right_rendered_count = layout
+        .right
+        .iter()
+        .filter(|item| item_spec(**item, context).is_some())
+        .count();
+    let total_slots = if available_width.is_finite() {
+        ((available_width - BAR_CHROME) / ITEM_PITCH)
+            .floor()
+            .max(0.0) as usize
+    } else {
+        usize::MAX
+    };
+    let right_budget = total_slots.saturating_sub(left_rendered);
+    let needed_right = right_rendered_count + extra;
+
+    if !force_fold_all && needed_right <= right_budget {
+        return ProgressiveToolbarPlan {
+            plan: ReaderToolbarPlan {
+                left: layout.left.clone(),
+                right: layout.right.clone(),
+                overflow: Vec::new(),
+            },
+            extra_kept: extra,
+            has_overflow: false,
+        };
+    }
+
+    let keep_slots = if force_fold_all {
+        0
+    } else {
+        right_budget.saturating_sub(1)
+    };
+    let keep_right_rendered = keep_slots.min(right_rendered_count);
+    let extra_kept = keep_slots.saturating_sub(keep_right_rendered).min(extra);
+
+    let mut right = Vec::with_capacity(keep_right_rendered);
+    let mut overflow = Vec::with_capacity(layout.right.len());
+    let mut kept_rendered = 0usize;
+    for item in &layout.right {
+        if item_spec(*item, context).is_some() {
+            if kept_rendered < keep_right_rendered {
+                right.push(*item);
+                kept_rendered += 1;
+            } else {
+                overflow.push(*item);
+            }
+        }
+    }
+
+    let has_overflow = !overflow.is_empty() || extra_kept < extra;
+    ProgressiveToolbarPlan {
+        plan: ReaderToolbarPlan {
+            left: layout.left.clone(),
+            right,
+            overflow,
+        },
+        extra_kept,
+        has_overflow,
+    }
+}
+
 /// 平铺当前布局所需的阅读器窗格最小宽度。`extra` 是配置之外的固定工具按钮
 /// （复制正文、新窗口等）数量；跳过当前上下文下实际不渲染的项（如
 /// 缺标签时的 `Tags`、无文件夹或演示模式下的 `MoveTo`）。
@@ -577,5 +663,66 @@ mod tests {
         assert_eq!(active_find.label, "页内查找 (Ctrl+F)");
         assert!(active_find.enabled);
         assert!(active_find.selected);
+    }
+
+    #[test]
+    fn progressive_overflow_spills_right_to_left_as_width_shrinks() {
+        let layout = default_layout();
+        let ctx = ToolbarContext {
+            has_message: true,
+            has_tags: true,
+            has_folders: true,
+            ..ToolbarContext::default()
+        };
+        let extra = 2;
+        let left_count = layout
+            .left
+            .iter()
+            .filter(|i| item_spec(**i, &ctx).is_some())
+            .count();
+        let right_items: Vec<_> = layout
+            .right
+            .iter()
+            .copied()
+            .filter(|i| item_spec(*i, &ctx).is_some())
+            .collect();
+        let right_count = right_items.len();
+
+        // 1. 宽度足够时全部平铺，不显示 ⋯
+        let full_width = BAR_CHROME + (left_count + right_count + extra) as f32 * ITEM_PITCH;
+        let full = plan_progressive(&layout, &ctx, extra, full_width, false);
+        assert!(!full.has_overflow);
+        assert_eq!(full.extra_kept, extra);
+        assert_eq!(full.plan.right, right_items);
+        assert!(full.plan.overflow.is_empty());
+
+        // 2. 少 1 个槽位：由于必须给 ⋯ 预留 1 槽，实际保留槽位为 right_count + extra - 2
+        //    即先溢出全部 2 个 extra 固定按钮（复制/新窗口），右组配置项仍全部留在外面。
+        let step1 = plan_progressive(&layout, &ctx, extra, full_width - ITEM_PITCH, false);
+        assert!(step1.has_overflow);
+        assert_eq!(step1.extra_kept, 0);
+        assert_eq!(step1.plan.right, right_items);
+        assert!(step1.plan.overflow.is_empty());
+
+        // 3. 再少 1 个槽位：右组最后一项进入 overflow，其余仍平铺且保持配置顺序。
+        let step2 = plan_progressive(&layout, &ctx, extra, full_width - 2.0 * ITEM_PITCH, false);
+        assert!(step2.has_overflow);
+        assert_eq!(step2.extra_kept, 0);
+        assert_eq!(step2.plan.right, right_items[..right_count - 1]);
+        assert_eq!(step2.plan.overflow, right_items[right_count - 1..]);
+
+        // 4. 强制全折叠：左组保留，右组全部按原顺序进入 overflow，extra 全部进入菜单。
+        let forced = plan_progressive(&layout, &ctx, extra, full_width * 2.0, true);
+        assert!(forced.has_overflow);
+        assert_eq!(forced.extra_kept, 0);
+        assert!(forced.plan.right.is_empty());
+        assert_eq!(forced.plan.overflow, right_items);
+
+        // 5. 极窄宽度不出现负溢出或 panic。
+        let tiny = plan_progressive(&layout, &ctx, extra, 10.0, false);
+        assert!(tiny.has_overflow);
+        assert_eq!(tiny.extra_kept, 0);
+        assert!(tiny.plan.right.is_empty());
+        assert_eq!(tiny.plan.overflow, right_items);
     }
 }

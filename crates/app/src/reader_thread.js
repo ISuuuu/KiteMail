@@ -322,13 +322,30 @@
 
         closeMenu();
 
+        const rcptsToggle = target.closest("[data-rcpts-toggle]");
+        if (rcptsToggle) {
+            event.preventDefault();
+            event.stopPropagation();
+            const wrap = rcptsToggle.closest(".km-rcpts-wrap");
+            const rcpts = wrap ? wrap.querySelector(".km-rcpts") : null;
+            if (rcpts) {
+                const nextShow = rcpts.hasAttribute("hidden");
+                rcpts.hidden = !nextShow;
+                rcptsToggle.setAttribute("aria-expanded", nextShow ? "true" : "false");
+                rcptsToggle.textContent = nextShow ? "收起收件人" : "查看收件人";
+            }
+            return;
+        }
+
         const actionBtn = target.closest("[data-action]");
         if (actionBtn) {
             event.preventDefault();
             event.stopPropagation();
             const action = actionBtn.dataset.action;
             const msgId = actionBtn.dataset.msgId;
-            if (action === "allow-remote" && msgId) {
+            if (action === "reply" && msgId) {
+                sendAction("card-reply:" + msgId);
+            } else if (action === "allow-remote" && msgId) {
                 sendAction("card-allow-remote:" + msgId);
             } else if (action === "load-body" && msgId) {
                 sendAction("card-load-body:" + msgId);
@@ -624,6 +641,29 @@
             const star = card.querySelector(".km-star-dot");
             if (star) {
                 star.classList.toggle("on", Boolean(item.flagged));
+            }
+        }
+    };
+
+    window.__kitemailSetCurrentCard = function (msgId, shouldScroll) {
+        const targetId = String(msgId);
+        let targetCard = null;
+        for (const card of document.querySelectorAll(".km-card")) {
+            const isCurrent = card.dataset.msgId === targetId;
+            card.classList.toggle("km-current", isCurrent);
+            if (isCurrent) {
+                targetCard = card;
+            }
+        }
+        if (targetCard) {
+            if (targetCard.classList.contains("km-folded")) {
+                hydrateCard(targetCard);
+            }
+            if (shouldScroll) {
+                initialAnchorPending = false;
+                programmaticScroll = true;
+                setTimeout(() => { programmaticScroll = false; }, 320);
+                targetCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
             }
         }
     };

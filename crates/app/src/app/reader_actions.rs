@@ -45,7 +45,7 @@ impl HylkiApp {
             || self.compose_session.compose_split;
         let sidebar_eff = self.effective_state().sidebar;
         let sidebar_full_visible = sidebar_eff.visible && !sidebar_eff.rail;
-        if prune_unmounted_occlusion_sources(
+        let pruned = prune_unmounted_occlusion_sources(
             &mut self.webview.popup_occlusion_sources,
             in_mail_view,
             reader_visible,
@@ -53,7 +53,13 @@ impl HylkiApp {
             sidebar_full_visible,
             reader_folded,
             active_native_card_ids,
-        ) {
+        );
+        let modal_dirty = self
+            .webview
+            .popup_occlusion_sources
+            .contains(&PopupOcclusionSource::Modal)
+            != self.reader_modal_occludes();
+        if pruned || modal_dirty {
             self.sync_reader_popup_occlusion();
         }
     }
@@ -125,13 +131,20 @@ impl HylkiApp {
         cx.notify();
     }
 
-    /// 居中确认弹窗是否占用正文（菜单类浮层另由 `set_popup_occlusion` 驱动）。
+    /// 浮层与确认弹窗是否占用正文（菜单类浮层另由 `set_popup_occlusion` 驱动）。
     ///
-    /// 这类弹窗同样得让 WebView2 让位，但直接把子窗口藏掉会在遮罩下留出空白；
-    /// 打开时改走与菜单一致的快照顶替，正文看起来只是被压暗。
+    /// 这类浮层同样得让 WebView2 让位，但直接把子窗口藏掉或降级会在遮罩下留出空白；
+    /// 打开时统一走与菜单一致的快照顶替，正文看起来只是被压暗或被侧栏/预览覆盖。
     pub(crate) fn reader_modal_occludes(&self) -> bool {
-        self.list_session.pending_remove_account.is_some()
-            || self.list_session.pending_empty_folder.is_some()
+        reader_modal_occludes_from(
+            self.list_session.pending_remove_account.is_some(),
+            self.list_session.pending_empty_folder.is_some(),
+            self.active_modal != ActiveModal::None,
+            self.sidebar_peek_open,
+            self.print_preview.is_some(),
+            self.reader_session.drawer_image_preview.is_some(),
+            self.pgp_passphrase_prompt.is_some(),
+        )
     }
 
     #[cfg(windows)]
@@ -144,15 +157,7 @@ impl HylkiApp {
             self.list_session.pending_empty_folder.is_none(),
             self.list_session.pending_remove_account.is_none(),
             !self.app_locked,
-            crate::ui::reader::reader_webview_unobscured(
-                self.active_modal == ActiveModal::None,
-                self.pgp_passphrase_prompt.is_none(),
-                self.print_preview.is_none(),
-                self.compose_session.compose_split,
-                self.sidebar_peek_open,
-                self.reader_session.drawer_image_preview.is_none(),
-                self.mail_dir_switching,
-            ),
+            crate::ui::reader::reader_webview_unobscured(self.mail_dir_switching),
         )
     }
 
@@ -1991,15 +1996,7 @@ impl HylkiApp {
         let Some(detail) = self.selected_message.as_ref() else {
             return false;
         };
-        if !crate::ui::reader::reader_webview_unobscured(
-            self.active_modal == ActiveModal::None,
-            self.pgp_passphrase_prompt.is_none(),
-            self.print_preview.is_none(),
-            self.compose_session.compose_split,
-            self.sidebar_peek_open,
-            self.reader_session.drawer_image_preview.is_none(),
-            self.mail_dir_switching,
-        ) {
+        if !crate::ui::reader::reader_webview_unobscured(self.mail_dir_switching) {
             return false;
         }
         if self
@@ -2658,6 +2655,18 @@ impl HylkiApp {
         cx.notify();
     }
 
+    pub(crate) fn set_thread_bg_pick(
+        &mut self,
+        message_ids: &[u32],
+        dark: bool,
+        cx: &mut Context<Self>,
+    ) {
+        for &id in message_ids {
+            self.reader_session.message_bg_picks.insert(id, dark);
+        }
+        cx.notify();
+    }
+
     /// 列表视图稳定键：统一视图用类别，账号文件夹用账号邮箱 + 远端完整路径
     /// （对齐 Linux `list_view_name`：改名后路径不变的文件夹仍持有自己的排序）。
     pub(crate) fn account_identities(&self, account_id: u32) -> Vec<String> {
@@ -2905,10 +2914,9 @@ impl HylkiApp {
 
     /// F-1：会话内步进下一张 (`delta = 1`) / 上一张 (`delta = -1`) 卡片（单键 w / b）。
     ///
-    /// 复用现有选择路径：把选中锚点切到目标卡片并加载其正文——`set_selected_message`
-    /// 的同会话分支会自动展开目标折叠卡片，阅读器的 is_current 高亮随锚点移动。
-    /// 不做程序化滚动：阅读器滚动容器没有逐卡片锚点（如需可后续加 ScrollHandle）。
-    /// 单卡 / 空会话时无邻卡，no-op。
+    /// 目标卡片已在当前会话中持有正文时，优先就地更新锚点并保留 `thread_messages`，
+    /// 由阅读器通过脚本无刷新切换 `.km-current` 并 `scrollIntoView`；仅缺失正文时才走
+    /// `select_message` 触发远端加载。单卡 / 空会话时无邻卡，no-op。
     pub(super) fn step_thread_card(&mut self, delta: isize, cx: &mut Context<Self>) {
         let Some(detail) = self.selected_message.clone() else {
             return;
@@ -2933,6 +2941,39 @@ impl HylkiApp {
         } else {
             card.folder_path.clone()
         };
+        if can_switch_thread_card_in_place(&detail, card.id, self.demo_mode) {
+            self.close_sidebar_peek();
+            self.right_mode = RightPaneMode::Reader;
+            self.reader_session.pending_mark_thread_seen = None;
+            self.reader_session.read_mark_generation =
+                self.reader_session.read_mark_generation.wrapping_add(1);
+            let gen = self.reader_session.read_mark_generation;
+
+            let reader_hidden = self.reader_position == ReaderPosition::Hidden;
+            let mark_mode = self.prefs.read_mark_mode.as_str();
+            if unread && !reader_hidden && mark_mode == "shown" {
+                self.mark_message_seen_now(detail.account_id, card.id, uid, &folder_path);
+            } else if unread && !reader_hidden && mark_mode == "delay" {
+                self.schedule_delayed_read_mark(
+                    gen,
+                    detail.account_id,
+                    card.id,
+                    uid,
+                    folder_path,
+                    cx,
+                );
+            }
+
+            self.reader_session.collapsed_thread_cards.remove(&card.id);
+            let mut next_detail = build_thread_card_detail(&detail, card);
+            next_detail.thread_messages = detail.thread_messages.clone();
+            self.reader_session.pending_body_message_id = None;
+            self.reader_session.selected_message_is_placeholder = false;
+            self.selected_message = Some(Arc::new(next_detail));
+            self.bump_selected_detail_rev();
+            cx.notify();
+            return;
+        }
         self.select_message(detail.account_id, card.id, uid, unread, &folder_path, cx);
     }
 
@@ -3381,6 +3422,37 @@ pub(super) fn cleanup_expired_invite_reply_files(
     }
 }
 
+pub(crate) fn can_switch_thread_card_in_place(
+    detail: &MessageDetail,
+    target_id: u32,
+    demo_mode: bool,
+) -> bool {
+    detail
+        .thread_messages
+        .iter()
+        .find(|tm| tm.id == target_id)
+        .is_some_and(|tm| demo_mode || !tm.body_text.is_empty() || tm.body_html.is_some())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reader_modal_occludes_from(
+    pending_remove_account: bool,
+    pending_empty_folder: bool,
+    has_active_modal: bool,
+    sidebar_peek_open: bool,
+    has_print_preview: bool,
+    has_drawer_image_preview: bool,
+    has_pgp_passphrase_prompt: bool,
+) -> bool {
+    pending_remove_account
+        || pending_empty_folder
+        || has_active_modal
+        || sidebar_peek_open
+        || has_print_preview
+        || has_drawer_image_preview
+        || has_pgp_passphrase_prompt
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn reader_webview_base_visible_from(
     in_mail_view: bool,
@@ -3413,7 +3485,8 @@ pub(crate) fn normalize_webview_find_result(total: usize, active: usize) -> (usi
 #[cfg(test)]
 mod tests {
     use super::{
-        normalize_webview_find_result, reader_webview_base_visible_from, resolve_receipt_from_self,
+        can_switch_thread_card_in_place, normalize_webview_find_result, reader_modal_occludes_from,
+        reader_webview_base_visible_from, resolve_receipt_from_self,
     };
 
     #[test]
@@ -3445,9 +3518,7 @@ mod tests {
 
     #[test]
     fn reader_webview_base_visible_does_not_degrade_for_find_and_normalizes_counts() {
-        let unobscured = crate::ui::reader::reader_webview_unobscured(
-            true, true, true, false, false, true, false,
-        );
+        let unobscured = crate::ui::reader::reader_webview_unobscured(false);
         assert!(reader_webview_base_visible_from(
             true, true, true, true, true, true, true, unobscured
         ));
@@ -3461,5 +3532,91 @@ mod tests {
         assert_eq!(normalize_webview_find_result(0, 3), (0, 0));
         assert_eq!(normalize_webview_find_result(5, 2), (5, 2));
         assert_eq!(normalize_webview_find_result(5, 5), (5, 0));
+    }
+
+    #[test]
+    fn modal_occlusion_covers_overlays_while_compose_split_keeps_webview() {
+        assert!(!reader_modal_occludes_from(
+            false, false, false, false, false, false, false
+        ));
+        for idx in 0..7 {
+            let mut flags = [false; 7];
+            flags[idx] = true;
+            assert!(
+                reader_modal_occludes_from(
+                    flags[0], flags[1], flags[2], flags[3], flags[4], flags[5], flags[6],
+                ),
+                "overlay flag {idx} should trigger snapshot occlusion"
+            );
+        }
+        // compose_split 不再使 reader_webview_unobscured 返回 false，保持裁剪显示。
+        assert!(crate::ui::reader::reader_webview_unobscured(false));
+        assert!(!crate::ui::reader::reader_webview_unobscured(true));
+    }
+
+    #[test]
+    fn thread_card_in_place_switch_requires_loaded_body_or_demo() {
+        use kitemail_mail_core::{MessageDetail, ThreadMessage};
+        let msg1 = ThreadMessage {
+            id: 1,
+            uid: 1,
+            folder_path: "INBOX".into(),
+            rfc_message_id: "<1@test>".into(),
+            sender: "a@test".into(),
+            recipients: "b@test".into(),
+            cc: String::new(),
+            subject: "Sub".into(),
+            date_display: "10:00".into(),
+            date_ts: 100,
+            body_text: "body 1".into(),
+            body_html: None,
+            body_loaded: true,
+            unread: false,
+            flagged: false,
+            attachments: Vec::new(),
+            receipt: None,
+            receipt_answer: None,
+            pgp_status: None,
+        };
+        let mut msg2 = msg1.clone();
+        msg2.id = 2;
+        msg2.body_text.clear();
+        msg2.body_html = None;
+
+        let detail = MessageDetail {
+            id: 1,
+            account_id: 1,
+            folder_id: 1,
+            folder_path: "INBOX".into(),
+            uid: 1,
+            rfc_message_id: "<1@test>".into(),
+            sender: "a@test".into(),
+            recipients: "b@test".into(),
+            cc: String::new(),
+            subject: "Sub".into(),
+            date_display: "10:00".into(),
+            date_ts: 100,
+            body_text: "body 1".into(),
+            body_html: None,
+            flagged: false,
+            attachments: Vec::new(),
+            thread_messages: vec![msg1, msg2],
+            unsubscribe_url: None,
+            unsubscribe_one_click: false,
+            auth_results: None,
+            sender_check: None,
+            pgp_status: None,
+            receipt: None,
+            receipt_answer: None,
+        };
+
+        assert!(can_switch_thread_card_in_place(&detail, 1, false));
+        assert!(!can_switch_thread_card_in_place(&detail, 2, false));
+        assert!(can_switch_thread_card_in_place(&detail, 2, true));
+        assert!(!can_switch_thread_card_in_place(&detail, 999, true));
+
+        let mut detail_html = detail.clone();
+        detail_html.thread_messages[1].body_html = Some("<p>ok</p>".into());
+        assert!(can_switch_thread_card_in_place(&detail_html, 2, false));
     }
 }

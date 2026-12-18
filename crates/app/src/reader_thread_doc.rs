@@ -406,13 +406,18 @@ background:var(--km-canvas);border:1px solid currentColor;line-height:1.3;}}\
 .km-star-dot{{display:none;color:var(--km-star);font-size:{small_px:.2}px;flex:none;}}\
 .km-star-dot.on{{display:inline-flex;}}\
 .km-date{{flex:none;font-size:{small_px:.2}px;color:var(--km-muted);white-space:nowrap;}}\
-.km-more-btn{{flex:none;width:28px;height:28px;border:0;border-radius:6px;background:transparent;\
+.km-reply-btn,.km-more-btn{{flex:none;width:28px;height:28px;border:0;border-radius:6px;background:transparent;\
 color:var(--km-muted);cursor:pointer;display:inline-flex;align-items:center;justify-content:center;\
-font-size:16px;line-height:1;}}\
-.km-more-btn:hover{{background:var(--km-accent-soft);color:var(--km-text);}}\
+font-size:16px;line-height:1;padding:0;}}\
+.km-reply-btn:hover,.km-more-btn:hover{{background:var(--km-accent-soft);color:var(--km-text);}}\
+.km-card.km-folded .km-reply-btn{{display:none;}}\
 .km-card.km-folded .km-details{{display:none;}}\
 .km-details{{display:flex;flex-direction:column;gap:12px;margin-top:8px;}}\
-.km-rcpts{{padding-left:42px;display:flex;flex-direction:column;gap:2px;font-size:{small_px:.2}px;color:var(--km-muted);}}\
+.km-rcpts-wrap{{padding-left:42px;display:flex;flex-direction:column;align-items:flex-start;gap:4px;}}\
+.km-rcpts{{padding-left:42px;display:flex;flex-direction:column;gap:2px;font-size:{small_px:.2}px;color:var(--km-muted);max-width:100%;}}\
+.km-rcpts-wrap .km-rcpts{{padding-left:0;width:100%;}}\
+.km-rcpts[hidden]{{display:none;}}\
+.km-rcpts-toggle{{padding:2px 8px;}}\
 .km-rcpts div{{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}}\
 .km-banner{{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 12px;\
 border-radius:8px;font-size:{small_px:.2}px;background:var(--km-canvas);border:1px solid var(--km-border);}}\
@@ -630,25 +635,41 @@ pub(crate) fn build_thread_document(ctx: &ThreadDocContext<'_>) -> (Vec<u8>, boo
         }
         let _ = write!(
             cards_html,
-            "<span class=\"km-star-dot{}\" title=\"已加星标\">★</span><div class=\"km-date\">{}</div><button type=\"button\" class=\"km-more-btn\" title=\"更多操作\">⋯</button></div>",
+            "<span class=\"km-star-dot{}\" title=\"已加星标\">★</span><div class=\"km-date\">{}</div>\
+             <button type=\"button\" class=\"km-reply-btn\" data-action=\"reply\" data-msg-id=\"{}\" title=\"回复\" aria-label=\"回复\">\
+             <svg width=\"14\" height=\"14\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><polyline points=\"9 17 4 12 9 7\"/><path d=\"M20 18v-2a4 4 0 0 0-4-4H4\"/></svg>\
+             </button>\
+             <button type=\"button\" class=\"km-more-btn\" title=\"更多操作\">⋯</button></div>",
             if tm.flagged { " on" } else { "" },
-            escape_html(&formatted_date)
+            escape_html(&formatted_date),
+            tm.id,
         );
 
         // Details container (hidden when folded)
         cards_html.push_str("<div class=\"km-details\">");
 
-        if ctx.always_show_recipients {
-            let rcpts = recipient_list(&tm.recipients);
-            let ccs = recipient_list(&tm.cc);
-            if !rcpts.is_empty() || !ccs.is_empty() {
-                cards_html.push_str("<div class=\"km-rcpts\">");
-                if !rcpts.is_empty() {
-                    let _ = write!(cards_html, "<div>收件人：{}</div>", escape_html(&rcpts));
-                }
-                if !ccs.is_empty() {
-                    let _ = write!(cards_html, "<div>抄送：{}</div>", escape_html(&ccs));
-                }
+        let rcpts = recipient_list(&tm.recipients);
+        let ccs = recipient_list(&tm.cc);
+        if !rcpts.is_empty() || !ccs.is_empty() {
+            if !ctx.always_show_recipients {
+                cards_html.push_str(
+                    "<div class=\"km-rcpts-wrap\">\
+                     <button type=\"button\" class=\"km-btn ghost km-rcpts-toggle\" data-rcpts-toggle=\"1\" aria-expanded=\"false\">查看收件人</button>",
+                );
+            }
+            cards_html.push_str(if ctx.always_show_recipients {
+                "<div class=\"km-rcpts\">"
+            } else {
+                "<div class=\"km-rcpts\" hidden>"
+            });
+            if !rcpts.is_empty() {
+                let _ = write!(cards_html, "<div>收件人：{}</div>", escape_html(&rcpts));
+            }
+            if !ccs.is_empty() {
+                let _ = write!(cards_html, "<div>抄送：{}</div>", escape_html(&ccs));
+            }
+            cards_html.push_str("</div>");
+            if !ctx.always_show_recipients {
                 cards_html.push_str("</div>");
             }
         }
@@ -1685,5 +1706,58 @@ mod tests {
         assert!(html_tm.contains(
             "<div class=\"km-banner km-banner-accent\"><span>🔐 已解密 · 签名有效</span></div>"
         ));
+    }
+
+    #[test]
+    fn thread_cards_render_recipients_toggle_and_quick_reply_button() {
+        let palette = crate::theme::palette_for("system", false);
+        let mut msg = sample_thread_msg(42, Some("<p>Body</p>"), "Body");
+        msg.recipients = "Bob <bob@example.com>".to_string();
+        msg.cc = "Carol <carol@example.com>".to_string();
+        let detail = sample_detail(vec![msg.clone()]);
+        let input = ThreadCardRenderInput {
+            message: &msg,
+            is_current: true,
+            is_collapsed: false,
+            show_raw_source: false,
+            block_remote: true,
+            card_dark: false,
+            card_pending: false,
+            eml_exporting: false,
+            spoof: SpoofWarning::unverified(),
+            unsubscribe_url: None,
+            receipt_card: ReceiptCardState::default(),
+            translation: None,
+            encrypted: false,
+        };
+        let mut ctx = ThreadDocContext {
+            detail: &detail,
+            cards: &[input],
+            palette: &palette,
+            app_dark_mode: false,
+            zoom_percent: 100,
+            ui_text_scale_percent: 100,
+            date_style: "relative",
+            clock_style: "24h",
+            show_remote_banner: true,
+            always_show_recipients: false,
+            card_attachments: true,
+            demo_mode: false,
+            initial_anchor: None,
+            translation_engine: None,
+        };
+
+        let (bytes_collapsed_rcpts, _) = build_thread_document(&ctx);
+        let html_collapsed_rcpts = String::from_utf8(bytes_collapsed_rcpts).unwrap();
+        assert!(html_collapsed_rcpts.contains("data-rcpts-toggle=\"1\""));
+        assert!(html_collapsed_rcpts.contains("查看收件人"));
+        assert!(html_collapsed_rcpts.contains("<div class=\"km-rcpts\" hidden>"));
+        assert!(html_collapsed_rcpts.contains("data-action=\"reply\" data-msg-id=\"42\""));
+
+        ctx.always_show_recipients = true;
+        let (bytes_always_rcpts, _) = build_thread_document(&ctx);
+        let html_always_rcpts = String::from_utf8(bytes_always_rcpts).unwrap();
+        assert!(!html_always_rcpts.contains("data-rcpts-toggle=\"1\""));
+        assert!(html_always_rcpts.contains("<div class=\"km-rcpts\"><div>收件人："));
     }
 }

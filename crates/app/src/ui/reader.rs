@@ -275,6 +275,8 @@ fn build_card_more_menu(
 thread_local! {
     static EXPANDED_RECIPIENT_CARDS: std::cell::RefCell<std::collections::HashSet<u32>> =
         std::cell::RefCell::new(std::collections::HashSet::new());
+    static SYNCED_THREAD_CURRENT_CARD: std::cell::RefCell<Option<(u64, u32)>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 fn is_card_recipients_expanded(msg_id: u32) -> bool {
@@ -330,6 +332,7 @@ fn render_message_card(
     card_attachments: bool,
     attachments: &[AttachmentMeta],
     is_current: bool,
+    quick_reply_detail: std::sync::Arc<MessageDetail>,
     more_menu: gpui_kit::AnyElement,
     body_view: BodyView,
     scale_factor: f32,
@@ -583,6 +586,16 @@ fn render_message_card(
                                         .text_color(muted_fg)
                                         .child(SharedString::from(formatted_date)),
                                 ),
+                        )
+                        .child(
+                            Button::new(("card-quick-reply", msg_id))
+                                .ghost()
+                                .compact()
+                                .icon(IconName::Reply)
+                                .tooltip("回复")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.start_reply(&quick_reply_detail, window, cx);
+                                })),
                         )
                         .child(more_menu),
                 )
@@ -1085,16 +1098,9 @@ pub(crate) fn render_with_pane_top(
     let body_pending = app.reader_session.pending_body_message_id == Some(detail.id);
 
     // 浮层打开期间正文由 WebView2 快照顶替（见 WebViewHost::set_popup_open），
-    // 这里只管其它会盖住正文或被正文盖住的界面状态（页内查找不再隐藏/降级 WebView2）。
-    let unobscured = reader_webview_unobscured(
-        app.active_modal == crate::app::ActiveModal::None,
-        app.pgp_passphrase_prompt.is_none(),
-        app.print_preview.is_none(),
-        app.compose_session.compose_split,
-        app.sidebar_peek_open,
-        app.reader_session.drawer_image_preview.is_none(),
-        app.mail_dir_switching,
-    );
+    // 这里仅在切换邮箱数据目录时降级 WebView2（页内查找与分栏写信均不降级）。
+    app.sync_reader_popup_occlusion();
+    let unobscured = reader_webview_unobscured(app.mail_dir_switching);
 
     let date_style = app.prefs.date_style.clone();
     let clock_style = app.prefs.clock_style.clone();
@@ -1144,11 +1150,18 @@ pub(crate) fn render_with_pane_top(
         has_tags: !app.available_tags.is_empty(),
         has_folders: !account_folders.is_empty(),
     };
-    let folded = app.prefs.reader_toolbar_fold_right
-        || (app.focus_mode && app.prefs.focus_fold_toolbar)
-        || app.reader_pane_width(window)
-            < reader_toolbar::fold_threshold(&layout, &tb_context, extra_actions);
-    let tb_plan = reader_toolbar::plan(&layout, folded);
+    let force_fold_all =
+        app.prefs.reader_toolbar_fold_right || (app.focus_mode && app.prefs.focus_fold_toolbar);
+    let progressive_plan = reader_toolbar::plan_progressive(
+        &layout,
+        &tb_context,
+        extra_actions,
+        app.reader_pane_width(window),
+        force_fold_all,
+    );
+    let tb_plan = progressive_plan.plan;
+    let extra_kept = progressive_plan.extra_kept;
+    let has_overflow = progressive_plan.has_overflow;
 
     #[cfg(windows)]
     let body_view = if thread_count <= 1 {
@@ -1293,8 +1306,7 @@ pub(crate) fn render_with_pane_top(
         let key = thread_eligible.then(|| {
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             true.hash(&mut hasher);
-            detail.id.hash(&mut hasher);
-            app.reader_session.selected_detail_rev.hash(&mut hasher);
+            detail.account_id.hash(&mut hasher);
             detail.thread_messages.len().hash(&mut hasher);
             zoom_percent.hash(&mut hasher);
             app.prefs.ui_text_scale_percent.hash(&mut hasher);
@@ -1316,6 +1328,10 @@ pub(crate) fn render_with_pane_top(
             body_pending.hash(&mut hasher);
             for tm in &detail.thread_messages {
                 tm.id.hash(&mut hasher);
+                tm.subject.hash(&mut hasher);
+                tm.body_text.hash(&mut hasher);
+                tm.body_html.hash(&mut hasher);
+                tm.attachments.len().hash(&mut hasher);
                 app.reader_session
                     .raw_source_message_ids
                     .contains(&tm.id)
@@ -1472,6 +1488,9 @@ pub(crate) fn render_with_pane_top(
             app.webview.reader_thread_synced_folds = Some(current_folds.clone());
             app.webview.reader_thread_synced_meta = Some(current_meta_hash);
             let message_id = detail.id;
+            SYNCED_THREAD_CURRENT_CARD.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
             cx.defer_in(window, move |this, window, cx| {
                 if this.webview.reader_webview_key != Some(key)
                     || this.selected_message.as_ref().map(|message| message.id) != Some(message_id)
@@ -1492,6 +1511,10 @@ pub(crate) fn render_with_pane_top(
                         any_remote_allowed,
                         DocumentMode::ThreadContainer,
                     );
+                    let (next_ver, _) = host.load_status();
+                    SYNCED_THREAD_CURRENT_CARD.with(|cell| {
+                        *cell.borrow_mut() = Some((next_ver, message_id));
+                    });
                     if this.reader_session.reader_find_open
                         && !this.reader_session.reader_find_query.trim().is_empty()
                     {
@@ -1557,6 +1580,23 @@ pub(crate) fn render_with_pane_top(
                         }
                     });
                 }
+                let current_synced = SYNCED_THREAD_CURRENT_CARD
+                    .with(|cell| *cell.borrow() == Some((version, detail.id)));
+                if !current_synced {
+                    SYNCED_THREAD_CURRENT_CARD.with(|cell| {
+                        *cell.borrow_mut() = Some((version, detail.id));
+                    });
+                    let script = format!(
+                        "window.__kitemailSetCurrentCard&&window.__kitemailSetCurrentCard({},true);",
+                        detail.id
+                    );
+                    let h = host.clone();
+                    cx.defer_in(window, move |_, _, _| {
+                        if h.load_status() == (version, BodyView::Html) {
+                            h.execute_script(&script);
+                        }
+                    });
+                }
             }
         }
         if let Some(host) = app.webview.reader_webview.clone() {
@@ -1582,7 +1622,7 @@ pub(crate) fn render_with_pane_top(
     } else {
         vec![detail.id]
     };
-    app.prune_unmounted_occlusion(Some(folded), Some(&active_native_card_ids));
+    app.prune_unmounted_occlusion(Some(has_overflow), Some(&active_native_card_ids));
 
     // 汇总当前会话全部附件 ID（用于顶部「保存全部附件」入口）。
     let all_thread_attachment_ids: Vec<u32> = if thread_count > 1 {
@@ -1600,8 +1640,17 @@ pub(crate) fn render_with_pane_top(
             .iter()
             .any(|tm| app.reader_session.collapsed_thread_cards.contains(&tm.id));
 
-    // B-5：标题区亮 / 暗按钮的当前态与目标邮件（会话线程下作用于锚点邮件本身）。
+    // B-5：标题区亮 / 暗按钮的当前态与目标邮件（多封会话下作用于整条会话）。
     let bg_msg_id = detail.id;
+    let bg_thread_ids: Vec<u32> = if thread_count > 1 {
+        let mut ids: Vec<u32> = detail.thread_messages.iter().map(|tm| tm.id).collect();
+        if !ids.contains(&bg_msg_id) {
+            ids.push(bg_msg_id);
+        }
+        ids
+    } else {
+        vec![bg_msg_id]
+    };
     let bg_msg_picked_dark = app
         .reader_session
         .message_bg_picks
@@ -1633,6 +1682,7 @@ pub(crate) fn render_with_pane_top(
                         std::sync::Arc::new(crate::app::build_thread_card_detail(&detail, tm));
                     let eml_exporting = app.pending_eml_export == Some(tm.id);
                     let tr_menu_action = card_translation_menu_action(app, &detail, tm.id);
+                    let quick_reply_detail = std::sync::Arc::clone(&card_detail);
                     let menu = build_card_more_menu(
                         card_detail,
                         show_raw_source,
@@ -1713,6 +1763,7 @@ pub(crate) fn render_with_pane_top(
                         card_attachments,
                         &tm.attachments,
                         is_current,
+                        quick_reply_detail,
                         menu,
                         card_body_view,
                         window.scale_factor(),
@@ -1796,6 +1847,7 @@ pub(crate) fn render_with_pane_top(
             card_attachments,
             &detail.attachments,
             false,
+            std::sync::Arc::clone(&detail),
             menu,
             body_view,
             window.scale_factor(),
@@ -1955,16 +2007,13 @@ pub(crate) fn render_with_pane_top(
                         .children(reader_toolbar::render_items(&tb_plan.left, &render))
                 })
                 .child(window_controls::drag_spacer())
-                // 第 10 项：右组按同一配置顺序平铺；折叠时（「始终折叠」/ 专注模式 /
-                // 阅读器窗格放不下）整组按原顺序进入「⋯」菜单。
+                // 第 10 项：右组按同一配置顺序平铺；宽度不足时从右往左逐项收入「⋯」菜单。
                 .child(
                     h_flex()
                         .gap_1()
                         .pr_1()
                         .items_center()
-                        .children(if folded {
-                            Vec::new()
-                        } else {
+                        .children({
                             let render = reader_toolbar::ToolbarRender {
                                 context: tb_context,
                                 id_prefix: "reader",
@@ -1974,15 +2023,17 @@ pub(crate) fn render_with_pane_top(
                             };
                             reader_toolbar::render_items(&tb_plan.right, &render)
                         })
-                        // 配置之外的固定工具：复制正文 / 在新窗口打开（同样参与折叠）。
-                        .when(!folded, |el| {
+                        // 配置之外的固定工具：复制正文 / 在新窗口打开 / 翻译（从右往左逐项溢出）。
+                        .when(extra_kept >= 1, |el| {
                             el.child(
                                 action_button("reader-copy-body", IconName::Copy, "复制正文")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.copy_selected_body(cx);
                                     })),
                             )
-                            .child(
+                        })
+                        .when(extra_kept >= 2, |el| {
+                            el.child(
                                 action_button(
                                     "reader-popout-btn",
                                     IconName::ExternalLink,
@@ -1997,7 +2048,7 @@ pub(crate) fn render_with_pane_top(
                                 )),
                             )
                         })
-                        .when(!folded && tr_action.is_some(), |el| {
+                        .when(extra_kept >= 3 && tr_action.is_some(), |el| {
                             let (lbl, is_toggle) = tr_action.unwrap();
                             el.child(
                                 Button::new("reader-translate")
@@ -2016,7 +2067,7 @@ pub(crate) fn render_with_pane_top(
                                     })),
                             )
                         })
-                        .when(folded, |el| {
+                        .when(has_overflow, |el| {
                             let popup_entity = cx.entity();
                             let fold_plan = tb_plan.clone();
                             let fold_context = tb_context;
@@ -2032,6 +2083,7 @@ pub(crate) fn render_with_pane_top(
                                     .icon(IconName::Ellipsis)
                                     .tooltip("更多邮件操作")
                                     .dropdown_menu(move |menu, window, cx| {
+                                        let has_group_items = !fold_plan.overflow.is_empty();
                                         let mut menu = reader_toolbar::append_overflow(
                                             menu,
                                             &fold_plan,
@@ -2041,31 +2093,41 @@ pub(crate) fn render_with_pane_top(
                                             window,
                                             cx,
                                         );
-                                        if let Some((lbl, is_toggle)) = tr_action {
-                                            let e_tr = e_tr.clone();
-                                            menu = menu.separator().item(
-                                                PopupMenuItem::new(lbl)
-                                                    .disabled(lbl == "正在翻译…")
-                                                    .icon(Icon::new(IconName::Globe))
-                                                    .on_click(move |_, _, cx| {
-                                                        e_tr.update(cx, |app, cx| {
-                                                            if is_toggle {
-                                                                app.toggle_reader_translation_visibility(
-                                                                    tr_msg_id, cx,
-                                                                );
-                                                            } else {
-                                                                app.request_reader_translation(
-                                                                    tr_msg_id, true, cx,
-                                                                );
-                                                            }
-                                                        });
-                                                    }),
-                                            );
+                                        let mut need_sep = has_group_items;
+                                        if extra_kept < 3 {
+                                            if let Some((lbl, is_toggle)) = tr_action {
+                                                if need_sep {
+                                                    menu = menu.separator();
+                                                    need_sep = false;
+                                                }
+                                                let e_tr = e_tr.clone();
+                                                menu = menu.item(
+                                                    PopupMenuItem::new(lbl)
+                                                        .disabled(lbl == "正在翻译…")
+                                                        .icon(Icon::new(IconName::Globe))
+                                                        .on_click(move |_, _, cx| {
+                                                            e_tr.update(cx, |app, cx| {
+                                                                if is_toggle {
+                                                                    app.toggle_reader_translation_visibility(
+                                                                        tr_msg_id, cx,
+                                                                    );
+                                                                } else {
+                                                                    app.request_reader_translation(
+                                                                        tr_msg_id, true, cx,
+                                                                    );
+                                                                }
+                                                            });
+                                                        }),
+                                                );
+                                            }
                                         }
-                                        let e_copy = e_copy.clone();
-                                        let e_pop = e_pop.clone();
-                                        menu.separator()
-                                            .item(
+                                        if extra_kept < 1 {
+                                            if need_sep {
+                                                menu = menu.separator();
+                                                need_sep = false;
+                                            }
+                                            let e_copy = e_copy.clone();
+                                            menu = menu.item(
                                                 PopupMenuItem::new("复制正文")
                                                     .icon(Icon::new(IconName::Copy))
                                                     .on_click(move |_, _, cx| {
@@ -2073,8 +2135,14 @@ pub(crate) fn render_with_pane_top(
                                                             app.copy_selected_body(cx);
                                                         });
                                                     }),
-                                            )
-                                            .item(
+                                            );
+                                        }
+                                        if extra_kept < 2 {
+                                            if need_sep {
+                                                menu = menu.separator();
+                                            }
+                                            let e_pop = e_pop.clone();
+                                            menu = menu.item(
                                                 PopupMenuItem::new("在新窗口打开邮件")
                                                     .icon(Icon::new(IconName::ExternalLink))
                                                     .on_click(move |_, _, cx| {
@@ -2086,7 +2154,9 @@ pub(crate) fn render_with_pane_top(
                                                             }
                                                         });
                                                     }),
-                                            )
+                                            );
+                                        }
+                                        menu
                                     })
                                     .on_open_change(move |open, _, cx| {
                                         popup_entity.update(cx, |app, cx| {
@@ -2135,16 +2205,22 @@ pub(crate) fn render_with_pane_top(
                     let save_all_count = save_all_ids.len();
                     h_flex()
                         .w_full()
+                        .min_w_0()
+                        .flex_wrap()
                         .gap_2()
                         .items_center()
                         .justify_between()
                         .child(
                             h_flex()
+                                .min_w_0()
+                                .flex_wrap()
                                 .gap_2()
                                 .items_center()
                                 .when(show_account_chip && !owner_label.is_empty(), |row| {
                                     row.child(
                                         div()
+                                            .max_w_full()
+                                            .truncate()
                                             .px_2()
                                             .py_0p5()
                                             .rounded_full()
@@ -2194,6 +2270,8 @@ pub(crate) fn render_with_pane_top(
                         )
                         .child(
                             h_flex()
+                                .min_w_0()
+                                .flex_wrap()
                                 .gap_1p5()
                                 .items_center()
                                 // B-5：阅读视图（复用现有 HTML/纯文本切换状态，
@@ -2215,8 +2293,10 @@ pub(crate) fn render_with_pane_top(
                                             })),
                                     )
                                 })
-                                // B-5：单封邮件亮 / 暗背景切换（仅本会话，不持久化）。
+                                // B-5：亮 / 暗背景切换（单封作用于此邮件，多封会话作用于整条会话）。
                                 .when(show_theme_switch, |row| {
+                                    let bg_ids = bg_thread_ids.clone();
+                                    let next_dark = !bg_msg_picked_dark;
                                     row.child(
                                         Button::new("reader-bg-toggle")
                                             .ghost()
@@ -2226,9 +2306,17 @@ pub(crate) fn render_with_pane_top(
                                             } else {
                                                 IconName::Moon
                                             })
-                                            .tooltip("切换此邮件亮 / 暗背景（仅本会话）")
+                                            .tooltip(if thread_count > 1 {
+                                                "切换整条会话亮 / 暗背景（仅本会话）"
+                                            } else {
+                                                "切换此邮件亮 / 暗背景（仅本会话）"
+                                            })
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.toggle_message_bg_pick(bg_msg_id, cx);
+                                                if thread_count > 1 {
+                                                    this.set_thread_bg_pick(&bg_ids, next_dark, cx);
+                                                } else {
+                                                    this.toggle_message_bg_pick(bg_msg_id, cx);
+                                                }
                                             })),
                                     )
                                 })
@@ -2269,6 +2357,8 @@ pub(crate) fn render_with_pane_top(
                 })
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .text_size(px(20.0))
                         .font_weight(gpui_kit::FontWeight::BOLD)
                         .text_color(p.text)
@@ -2334,24 +2424,9 @@ pub(crate) fn render_with_pane_top(
         .into_any_element()
 }
 
-/// 判定阅读器正文 WebView2 是否未被其它原生面板/弹窗遮挡（页内查找不触发降级）。
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn reader_webview_unobscured(
-    no_active_modal: bool,
-    no_pgp_prompt: bool,
-    no_print_preview: bool,
-    compose_split: bool,
-    sidebar_peek_open: bool,
-    no_drawer_image_preview: bool,
-    mail_dir_switching: bool,
-) -> bool {
-    no_active_modal
-        && no_pgp_prompt
-        && no_print_preview
-        && !compose_split
-        && !sidebar_peek_open
-        && no_drawer_image_preview
-        && !mail_dir_switching
+/// 判定阅读器正文 WebView2 是否未处于强制降级态（浮层改由快照顶替，分栏写信保持裁剪显示）。
+pub(crate) fn reader_webview_unobscured(mail_dir_switching: bool) -> bool {
+    !mail_dir_switching
 }
 
 #[cfg(test)]
@@ -2430,30 +2505,8 @@ mod tests {
 
     #[test]
     fn reader_webview_stays_unobscured_regardless_of_find_bar() {
-        // 页内查找打开时不再降级 WebView2；仅其它原生遮挡状态（弹窗/打印预览/分屏写信等）会隐藏。
-        assert!(reader_webview_unobscured(
-            true, true, true, false, false, true, false
-        ));
-        assert!(!reader_webview_unobscured(
-            false, true, true, false, false, true, false
-        ));
-        assert!(!reader_webview_unobscured(
-            true, false, true, false, false, true, false
-        ));
-        assert!(!reader_webview_unobscured(
-            true, true, false, false, false, true, false
-        ));
-        assert!(!reader_webview_unobscured(
-            true, true, true, true, false, true, false
-        ));
-        assert!(!reader_webview_unobscured(
-            true, true, true, false, true, true, false
-        ));
-        assert!(!reader_webview_unobscured(
-            true, true, true, false, false, false, false
-        ));
-        assert!(!reader_webview_unobscured(
-            true, true, true, false, false, true, true
-        ));
+        // 页内查找打开、浮层快照顶替、分栏写信时均不降级 WebView2；仅切换数据目录时隐藏。
+        assert!(reader_webview_unobscured(false));
+        assert!(!reader_webview_unobscured(true));
     }
 }
