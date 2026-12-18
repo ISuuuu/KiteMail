@@ -167,27 +167,15 @@ impl HylkiApp {
         field: ComposeAddressField,
         raw: &str,
     ) -> bool {
-        let Some(pill) = RecipientPill::parse(raw) else {
-            return false;
+        let mut resume = self.compose_session.compose_pill_resume;
+        let pills = match field {
+            ComposeAddressField::To => &mut self.compose_to_pills,
+            ComposeAddressField::Cc => &mut self.compose_session.compose_cc_pills,
+            ComposeAddressField::Bcc => &mut self.compose_session.compose_bcc_pills,
         };
-        // 点击胶囊编辑后再次提交时，尽量放回原位置，避免顺序跳动。
-        let resume = self
-            .compose_session
-            .compose_pill_resume
-            .filter(|(f, _)| *f == field)
-            .map(|(_, idx)| idx);
-        let pills = self.compose_pills_mut(field);
-        if pills
-            .iter()
-            .any(|p| p.address.eq_ignore_ascii_case(&pill.address))
-        {
-            return false;
-        }
-        match resume {
-            Some(idx) if idx <= pills.len() => pills.insert(idx, pill),
-            _ => pills.push(pill),
-        }
-        true
+        let added = push_recipient_pill_into(pills, &mut resume, field, raw);
+        self.compose_session.compose_pill_resume = resume;
+        added
     }
 
     /// 收件人输入框内容变更后：把已写完的分段吸收成胶囊，输入框只留最后一段。
@@ -247,16 +235,7 @@ impl HylkiApp {
         field: ComposeAddressField,
         input_value: &str,
     ) -> Vec<&KnownContact> {
-        let taken: HashSet<String> = self
-            .compose_pills(field)
-            .iter()
-            .map(|p| p.address.to_lowercase())
-            .collect();
-        filter_contact_suggestions(input_value, &self.known_contacts, 8)
-            .into_iter()
-            .filter(|c| !taken.contains(&c.email.to_lowercase()))
-            .take(5)
-            .collect()
+        filter_suggestions_for_pills(self.compose_pills(field), input_value, &self.known_contacts)
     }
 
     /// 键盘 ↑ / ↓ 移动收件人自动补全高亮项；下拉框不可见或无候选时返回 `false`。
@@ -288,14 +267,15 @@ impl HylkiApp {
         field: ComposeAddressField,
         cx: &Context<Self>,
     ) -> Option<KnownContact> {
-        if self.compose_autocomplete_field != Some(field) {
-            return None;
-        }
-        let idx = self.compose_autocomplete_selected?;
         let input_value = self.compose_field_input(field).read(cx).value().to_string();
-        self.compose_autocomplete_suggestions(field, &input_value)
-            .get(idx)
-            .map(|c| (*c).clone())
+        resolve_autocomplete_selected_contact(
+            self.compose_autocomplete_field,
+            self.compose_autocomplete_selected,
+            field,
+            &input_value,
+            self.compose_pills(field),
+            &self.known_contacts,
+        )
     }
 
     /// 按 Esc 收起当前收件人自动补全弹层；弹层不可见时返回 `false` 交由外层处理。
@@ -304,19 +284,23 @@ impl HylkiApp {
         field: ComposeAddressField,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.compose_autocomplete_field != Some(field) {
-            return false;
-        }
         let input_value = self.compose_field_input(field).read(cx).value().to_string();
-        if self
-            .compose_autocomplete_suggestions(field, &input_value)
-            .is_empty()
-        {
-            return false;
+        let mut autocomplete_field = self.compose_autocomplete_field;
+        let mut autocomplete_selected = self.compose_autocomplete_selected;
+        let dismissed = dismiss_autocomplete_for_field(
+            &mut autocomplete_field,
+            &mut autocomplete_selected,
+            field,
+            &input_value,
+            self.compose_pills(field),
+            &self.known_contacts,
+        );
+        self.compose_autocomplete_field = autocomplete_field;
+        self.compose_autocomplete_selected = autocomplete_selected;
+        if dismissed {
+            cx.notify();
         }
-        self.clear_compose_autocomplete();
-        cx.notify();
-        true
+        dismissed
     }
 
     /// 把输入框里剩下的内容整段提交成胶囊（回车 / 失焦触发）。
@@ -328,19 +312,18 @@ impl HylkiApp {
     ) {
         let input = self.compose_field_input(field);
         let value = input.read(cx).value().trim().to_string();
-        self.compose_session.compose_pill_resume = self
-            .compose_session
-            .compose_pill_resume
-            .filter(|(f, _)| *f != field);
+        let mut resume = self.compose_session.compose_pill_resume;
+        let pills = match field {
+            ComposeAddressField::To => &mut self.compose_to_pills,
+            ComposeAddressField::Cc => &mut self.compose_session.compose_cc_pills,
+            ComposeAddressField::Bcc => &mut self.compose_session.compose_bcc_pills,
+        };
+        let changed = commit_recipient_parts_into(pills, &mut resume, field, &value);
+        self.compose_session.compose_pill_resume = resume;
         if value.is_empty() {
             return;
         }
-        let mut changed = false;
-        for part in split_recipient_parts(&value) {
-            changed |= self.push_recipient_pill(field, &part);
-        }
         input.update(cx, |state, cx| state.set_value("", window, cx));
-        self.compose_session.compose_pill_resume = None;
         if changed {
             self.schedule_draft_autosave(cx);
         }
@@ -360,20 +343,19 @@ impl HylkiApp {
         match event {
             InputEvent::Change => {
                 self.compose_field_errors.clear_address_field(field);
-                let empty = self
-                    .compose_field_input(field)
-                    .read(cx)
-                    .value()
-                    .trim()
-                    .is_empty();
-                if empty {
-                    if self.compose_autocomplete_field == Some(field) {
-                        self.clear_compose_autocomplete();
-                    }
-                } else {
-                    self.compose_autocomplete_field = Some(field);
-                    self.compose_autocomplete_selected = None;
-                }
+                let input_value = self.compose_field_input(field).read(cx).value().to_string();
+                let mut autocomplete_field = self.compose_autocomplete_field;
+                let mut autocomplete_selected = self.compose_autocomplete_selected;
+                update_autocomplete_on_change(
+                    &mut autocomplete_field,
+                    &mut autocomplete_selected,
+                    field,
+                    &input_value,
+                    self.compose_pills(field),
+                    &self.known_contacts,
+                );
+                self.compose_autocomplete_field = autocomplete_field;
+                self.compose_autocomplete_selected = autocomplete_selected;
                 self.schedule_draft_autosave(cx);
                 let handle = self.compose_window.unwrap_or(self.window_handle);
                 let entity = cx.entity();
@@ -436,6 +418,27 @@ impl HylkiApp {
         self.compose_field_errors.clear_address_field(field);
         self.schedule_draft_autosave(cx);
         cx.notify();
+    }
+
+    /// 空输入框下按 Backspace 删除最后一个收件人胶囊；输入框非空或无胶囊时返回 `false`。
+    pub(crate) fn remove_last_recipient_pill_if_empty(
+        &mut self,
+        field: ComposeAddressField,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.compose_field_input(field).read(cx).value().is_empty() {
+            return false;
+        }
+        let len = self.compose_pills(field).len();
+        if len == 0 {
+            return false;
+        }
+        self.compose_session.compose_pill_resume = self
+            .compose_session
+            .compose_pill_resume
+            .filter(|(f, _)| *f != field);
+        self.remove_recipient_pill(field, len - 1, cx);
+        true
     }
 
     /// 点击胶囊主体：把地址放回输入框继续编辑（对齐原版「点击胶囊可编辑」）。
@@ -701,7 +704,126 @@ pub(crate) fn has_unsaved_compose_content(
         || attachment_count > 0
 }
 
-/// 根据收件人输入框最后一段（最后一个逗号后）过滤匹配的已知联系人，最多返回 `max_items` 条。
+/// 把单个已解析的地址按原位恢复提示插入胶囊列表（同地址去重）。
+fn push_recipient_pill_into(
+    pills: &mut Vec<RecipientPill>,
+    resume: &mut Option<(ComposeAddressField, usize)>,
+    field: ComposeAddressField,
+    raw: &str,
+) -> bool {
+    let Some(pill) = RecipientPill::parse(raw) else {
+        return false;
+    };
+    // 点击胶囊编辑后再次提交时，尽量放回原位置，避免顺序跳动；
+    // 消费掉当前字段的原位恢复标记，避免后续多段或新输入继续插到同一位置。
+    let resume_idx = (*resume).filter(|(f, _)| *f == field).map(|(_, idx)| idx);
+    if resume_idx.is_some() {
+        *resume = None;
+    }
+    if pills
+        .iter()
+        .any(|p| p.address.eq_ignore_ascii_case(&pill.address))
+    {
+        return false;
+    }
+    match resume_idx {
+        Some(idx) if idx <= pills.len() => pills.insert(idx, pill),
+        _ => pills.push(pill),
+    }
+    true
+}
+
+/// 按逗号/分号（含全角）拆分输入框内容并逐段提交为胶囊，保留原位恢复顺序。
+fn commit_recipient_parts_into(
+    pills: &mut Vec<RecipientPill>,
+    resume: &mut Option<(ComposeAddressField, usize)>,
+    field: ComposeAddressField,
+    value: &str,
+) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        *resume = (*resume).filter(|(f, _)| *f != field);
+        return false;
+    }
+    let mut changed = false;
+    for part in split_recipient_parts(trimmed) {
+        changed |= push_recipient_pill_into(pills, resume, field, &part);
+    }
+    *resume = (*resume).filter(|(f, _)| *f != field);
+    changed
+}
+
+fn filter_suggestions_for_pills<'a>(
+    pills: &[RecipientPill],
+    input_value: &str,
+    contacts: &'a [KnownContact],
+) -> Vec<&'a KnownContact> {
+    let taken: HashSet<String> = pills.iter().map(|p| p.address.to_lowercase()).collect();
+    filter_contact_suggestions(input_value, contacts, 8)
+        .into_iter()
+        .filter(|c| !taken.contains(&c.email.to_lowercase()))
+        .take(5)
+        .collect()
+}
+
+fn update_autocomplete_on_change(
+    autocomplete_field: &mut Option<ComposeAddressField>,
+    autocomplete_selected: &mut Option<usize>,
+    field: ComposeAddressField,
+    input_value: &str,
+    pills: &[RecipientPill],
+    contacts: &[KnownContact],
+) {
+    if input_value.trim().is_empty()
+        || filter_suggestions_for_pills(pills, input_value, contacts).is_empty()
+    {
+        if *autocomplete_field == Some(field) {
+            *autocomplete_field = None;
+            *autocomplete_selected = None;
+        }
+    } else {
+        *autocomplete_field = Some(field);
+        *autocomplete_selected = Some(0);
+    }
+}
+
+fn resolve_autocomplete_selected_contact(
+    autocomplete_field: Option<ComposeAddressField>,
+    autocomplete_selected: Option<usize>,
+    field: ComposeAddressField,
+    input_value: &str,
+    pills: &[RecipientPill],
+    contacts: &[KnownContact],
+) -> Option<KnownContact> {
+    if autocomplete_field != Some(field) {
+        return None;
+    }
+    let idx = autocomplete_selected?;
+    filter_suggestions_for_pills(pills, input_value, contacts)
+        .get(idx)
+        .map(|c| (*c).clone())
+}
+
+fn dismiss_autocomplete_for_field(
+    autocomplete_field: &mut Option<ComposeAddressField>,
+    autocomplete_selected: &mut Option<usize>,
+    field: ComposeAddressField,
+    input_value: &str,
+    pills: &[RecipientPill],
+    contacts: &[KnownContact],
+) -> bool {
+    if *autocomplete_field != Some(field) {
+        return false;
+    }
+    if filter_suggestions_for_pills(pills, input_value, contacts).is_empty() {
+        return false;
+    }
+    *autocomplete_field = None;
+    *autocomplete_selected = None;
+    true
+}
+
+/// 根据收件人输入框最后一段（最后一个分隔符后）过滤匹配的已知联系人，最多返回 `max_items` 条。
 pub(crate) fn filter_contact_suggestions<'a>(
     input: &str,
     contacts: &'a [KnownContact],
@@ -710,7 +832,7 @@ pub(crate) fn filter_contact_suggestions<'a>(
     if max_items == 0 {
         return Vec::new();
     }
-    let parts: Vec<&str> = input.split(',').collect();
+    let parts = split_recipient_parts(input);
     let Some(last) = parts.last() else {
         return Vec::new();
     };
@@ -749,7 +871,10 @@ pub(crate) fn apply_contact_completion(current: &str, contact: &KnownContact) ->
     } else {
         format!("{} <{}>", contact.name.trim(), contact.email)
     };
-    let mut parts: Vec<String> = current.split(',').map(|p| p.trim().to_string()).collect();
+    let mut parts: Vec<String> = split_recipient_parts(current)
+        .into_iter()
+        .map(|p| p.trim().to_string())
+        .collect();
     if !parts.is_empty() {
         parts.pop();
     }
@@ -798,4 +923,230 @@ pub(crate) fn compose_demo_eml(detail: &MessageDetail) -> Vec<u8> {
         detail.body_text,
     );
     eml.into_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_contacts() -> Vec<KnownContact> {
+        vec![
+            KnownContact {
+                name: "林晓明".to_string(),
+                email: "xiaoming@example.com".to_string(),
+                message_count: 10,
+                ..KnownContact::default()
+            },
+            KnownContact {
+                name: "陈思远".to_string(),
+                email: "siyuan@example.org".to_string(),
+                message_count: 8,
+                ..KnownContact::default()
+            },
+            KnownContact {
+                name: "Alice".to_string(),
+                email: "alice@example.com".to_string(),
+                message_count: 6,
+                ..KnownContact::default()
+            },
+        ]
+    }
+
+    #[test]
+    fn autocomplete_splitting_supports_english_and_chinese_delimiters() {
+        let contacts = sample_contacts();
+
+        // 英文分号、中文逗号、中文分号后空白不弹建议
+        assert!(filter_contact_suggestions("xiaoming@example.com; ", &contacts, 5).is_empty());
+        assert!(filter_contact_suggestions("xiaoming@example.com，", &contacts, 5).is_empty());
+        assert!(filter_contact_suggestions("xiaoming@example.com； ", &contacts, 5).is_empty());
+
+        // 中英文逗号/分号切分后：排除前段已填联系人，仅匹配最后一段
+        assert!(
+            filter_contact_suggestions("林晓明 <xiaoming@example.com>；xiao", &contacts, 5)
+                .is_empty()
+        );
+        let matched =
+            filter_contact_suggestions("林晓明 <xiaoming@example.com>；思远", &contacts, 5);
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].email, "siyuan@example.org");
+
+        // `<>` 内逗号不切分，外部分号/全角逗号正常切分
+        let matched_semi = filter_contact_suggestions("Doe <a,b@example.com>; ali", &contacts, 5);
+        assert_eq!(matched_semi.len(), 1);
+        assert_eq!(matched_semi[0].email, "alice@example.com");
+
+        // 补全结果同样按统一分隔符替换最后一段
+        assert_eq!(
+            apply_contact_completion("林晓明 <xiaoming@example.com>；思远", matched[0]),
+            "林晓明 <xiaoming@example.com>, 陈思远 <siyuan@example.org>, "
+        );
+        assert_eq!(
+            apply_contact_completion("xiaoming@example.com，ali", matched_semi[0]),
+            "xiaoming@example.com, Alice <alice@example.com>, "
+        );
+    }
+
+    #[test]
+    fn recipient_pill_resume_restores_in_place_and_handles_edge_cases() {
+        let mut pills = vec![
+            RecipientPill::parse("a@example.com").unwrap(),
+            RecipientPill::parse("c@example.com").unwrap(),
+        ];
+        // 模拟编辑原下标 1 的胶囊后提交：应插回下标 1
+        let mut resume = Some((ComposeAddressField::To, 1));
+        assert!(commit_recipient_parts_into(
+            &mut pills,
+            &mut resume,
+            ComposeAddressField::To,
+            "b@example.com",
+        ));
+        let addrs: Vec<&str> = pills.iter().map(|p| p.address.as_str()).collect();
+        assert_eq!(
+            addrs,
+            vec!["a@example.com", "b@example.com", "c@example.com"]
+        );
+        assert_eq!(resume, None);
+
+        // 编辑首项并拆分输入多个地址：首段回到下标 0，其余顺延在后（不倒序）
+        pills.remove(0);
+        resume = Some((ComposeAddressField::To, 0));
+        assert!(commit_recipient_parts_into(
+            &mut pills,
+            &mut resume,
+            ComposeAddressField::To,
+            "a1@example.com；a2@example.com",
+        ));
+        let addrs: Vec<&str> = pills.iter().map(|p| p.address.as_str()).collect();
+        assert_eq!(
+            addrs,
+            vec![
+                "a1@example.com",
+                "b@example.com",
+                "c@example.com",
+                "a2@example.com"
+            ]
+        );
+        assert_eq!(resume, None);
+
+        // 空提交只清理当前字段的 resume，不影响其他字段
+        let mut cc_resume = Some((ComposeAddressField::Cc, 0));
+        assert!(!commit_recipient_parts_into(
+            &mut pills,
+            &mut cc_resume,
+            ComposeAddressField::To,
+            "   ",
+        ));
+        assert_eq!(cc_resume, Some((ComposeAddressField::Cc, 0)));
+        assert!(!commit_recipient_parts_into(
+            &mut pills,
+            &mut cc_resume,
+            ComposeAddressField::Cc,
+            "",
+        ));
+        assert_eq!(cc_resume, None);
+
+        // 提交重复地址不会新增胶囊，也会消费该字段的 resume
+        resume = Some((ComposeAddressField::To, 1));
+        assert!(!commit_recipient_parts_into(
+            &mut pills,
+            &mut resume,
+            ComposeAddressField::To,
+            "B@EXAMPLE.COM",
+        ));
+        assert_eq!(resume, None);
+    }
+
+    #[test]
+    fn autocomplete_defaults_to_first_item_and_falls_back_after_escape() {
+        let contacts = sample_contacts();
+        let mut pills: Vec<RecipientPill> = Vec::new();
+        let mut ac_field = None;
+        let mut ac_selected = None;
+
+        // 输入非空且存在候选：默认高亮第 0 项，回车可直接选中首项
+        update_autocomplete_on_change(
+            &mut ac_field,
+            &mut ac_selected,
+            ComposeAddressField::To,
+            "example",
+            &pills,
+            &contacts,
+        );
+        assert_eq!(ac_field, Some(ComposeAddressField::To));
+        assert_eq!(ac_selected, Some(0));
+        let picked = resolve_autocomplete_selected_contact(
+            ac_field,
+            ac_selected,
+            ComposeAddressField::To,
+            "example",
+            &pills,
+            &contacts,
+        );
+        assert_eq!(
+            picked.as_ref().map(|c| c.email.as_str()),
+            Some("xiaoming@example.com")
+        );
+
+        // 按 Esc 收起补全：返回 true 并清空激活与高亮状态，再按 Esc 返回 false
+        assert!(dismiss_autocomplete_for_field(
+            &mut ac_field,
+            &mut ac_selected,
+            ComposeAddressField::To,
+            "example",
+            &pills,
+            &contacts,
+        ));
+        assert_eq!(ac_field, None);
+        assert_eq!(ac_selected, None);
+        assert!(!dismiss_autocomplete_for_field(
+            &mut ac_field,
+            &mut ac_selected,
+            ComposeAddressField::To,
+            "example",
+            &pills,
+            &contacts,
+        ));
+
+        // Esc 关闭后按回车不再命中补全项，可直接按原始文本提交
+        assert!(resolve_autocomplete_selected_contact(
+            ac_field,
+            ac_selected,
+            ComposeAddressField::To,
+            "raw@custom.test",
+            &pills,
+            &contacts,
+        )
+        .is_none());
+        let mut resume = None;
+        assert!(commit_recipient_parts_into(
+            &mut pills,
+            &mut resume,
+            ComposeAddressField::To,
+            "raw@custom.test",
+        ));
+        assert_eq!(pills.len(), 1);
+        assert_eq!(pills[0].address, "raw@custom.test");
+
+        // 输入无匹配联系人时，不打开空补全列表也不设置高亮
+        update_autocomplete_on_change(
+            &mut ac_field,
+            &mut ac_selected,
+            ComposeAddressField::To,
+            "example",
+            &pills,
+            &contacts,
+        );
+        assert_eq!(ac_selected, Some(0));
+        update_autocomplete_on_change(
+            &mut ac_field,
+            &mut ac_selected,
+            ComposeAddressField::To,
+            "no-such-contact",
+            &pills,
+            &contacts,
+        );
+        assert_eq!(ac_field, None);
+        assert_eq!(ac_selected, None);
+    }
 }

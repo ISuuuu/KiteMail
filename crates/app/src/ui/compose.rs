@@ -63,10 +63,15 @@ fn recipient_pill_view(
     p: &theme::HylkiPalette,
     cx: &mut Context<HylkiApp>,
 ) -> gpui_kit::AnyElement {
-    let (bg, fg, border) = if pill.valid {
-        (p.accent_soft(), p.text, p.border)
+    let (bg, fg, border, hover_bg) = if pill.valid {
+        (p.accent_soft(), p.text, p.border, p.accent.opacity(0.24))
     } else {
-        (p.danger.opacity(0.12), p.danger, p.danger)
+        (
+            p.danger.opacity(0.12),
+            p.danger,
+            p.danger,
+            p.danger.opacity(0.24),
+        )
     };
     let pill_id = field.index() * 1000 + idx;
     let label = pill.label.clone();
@@ -104,7 +109,7 @@ fn recipient_pill_view(
                 .text_xs()
                 .text_color(fg)
                 .cursor_pointer()
-                .hover(move |s| s.bg(bg))
+                .hover(move |s| s.bg(hover_bg))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
@@ -122,7 +127,7 @@ fn recipient_pill_view(
                 .text_xs()
                 .text_color(fg)
                 .cursor_pointer()
-                .hover(move |s| s.bg(bg))
+                .hover(move |s| s.bg(hover_bg))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
@@ -196,6 +201,7 @@ fn recipient_row(
                                     }
                                 }
                                 "escape" => this.dismiss_compose_autocomplete(field, cx),
+                                "backspace" => this.remove_last_recipient_pill_if_empty(field, cx),
                                 _ => false,
                             };
                             if handled {
