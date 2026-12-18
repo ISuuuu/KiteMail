@@ -9,12 +9,12 @@
 
     let openMenu = null;
     let openMenuBtn = null;
-    let linkPreviewEl = null;
     let initialAnchorPending = Boolean(document.body && document.body.dataset.initialAnchorId);
     let programmaticScroll = false;
 
     const {
         sendAction,
+        notifyMenuOpen,
         docGetSelection,
         docGetBody,
         docGetElement,
@@ -26,44 +26,14 @@
         cssSetProperty,
         addListener,
         bindFrameContextMenu,
+        bindFrameLinkPreview,
         frameGetDoc,
         winGetComputedStyle,
         getElStyle,
-        findLinkAnchor,
-        readAnchorHref,
+        hideLinkPreview,
         onLinkClick,
         foldReplyQuote,
     } = __kmBridge;
-
-    function showLinkPreview(href) {
-        if (!href || !/^(https?:|mailto:)/i.test(href)) {
-            hideLinkPreview();
-            return;
-        }
-        if (!linkPreviewEl) {
-            linkPreviewEl = document.createElement("div");
-            linkPreviewEl.className = "km-link-preview";
-            document.body.appendChild(linkPreviewEl);
-        }
-        linkPreviewEl.textContent = href;
-        linkPreviewEl.classList.add("on");
-    }
-
-    function hideLinkPreview() {
-        if (linkPreviewEl) {
-            linkPreviewEl.classList.remove("on");
-        }
-    }
-
-    function onFrameHover(event) {
-        const anchor = findLinkAnchor(event);
-        if (!anchor) {
-            hideLinkPreview();
-            return;
-        }
-        const { raw, resolved } = readAnchorHref(anchor);
-        showLinkPreview(resolved || raw);
-    }
 
     function sizeFrame(frame, doc) {
         const docEl = doc ? docGetElement.call(doc) : null;
@@ -133,8 +103,7 @@
                 onLinkClick(event);
             }, true);
             addListener.call(doc, "auxclick", onLinkClick, true);
-            addListener.call(doc, "mousemove", onFrameHover, { passive: true });
-            addListener.call(doc, "mouseleave", hideLinkPreview, { passive: true });
+            bindFrameLinkPreview(doc);
             bindFrameContextMenu(frame, doc);
         }
 
@@ -202,6 +171,7 @@
             openMenu.remove();
             openMenu = null;
             openMenuBtn = null;
+            notifyMenuOpen(false);
         }
     }
 
@@ -297,6 +267,7 @@
         menu.style.top = Math.round(top) + "px";
         openMenu = menu;
         openMenuBtn = btn;
+        notifyMenuOpen(true);
     }
 
     document.addEventListener("click", (event) => {
@@ -413,6 +384,7 @@
 
     window.addEventListener("scroll", () => {
         closeMenu();
+        hideLinkPreview();
         if (!programmaticScroll) {
             initialAnchorPending = false;
         }

@@ -6,21 +6,22 @@ use gpui_kit::{AsyncWindowContext, Hsla, Window};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
     cell::RefCell,
+    hash::{Hash, Hasher},
     os::windows::ffi::OsStrExt,
     rc::{Rc, Weak},
 };
 use webview2_com::{
-    CapturePreviewCompletedHandler, CreateCoreWebView2ControllerCompletedHandler,
-    CreateCoreWebView2EnvironmentCompletedHandler, DOMContentLoadedEventHandler,
-    LaunchingExternalUriSchemeEventHandler, Microsoft::Web::WebView2::Win32::*,
-    NavigationCompletedEventHandler, NavigationStartingEventHandler,
-    NewWindowRequestedEventHandler, ProcessFailedEventHandler, TrySuspendCompletedHandler,
-    WebMessageReceivedEventHandler, WebResourceRequestedEventHandler,
+    AcceleratorKeyPressedEventHandler, CapturePreviewCompletedHandler,
+    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
+    DOMContentLoadedEventHandler, LaunchingExternalUriSchemeEventHandler,
+    Microsoft::Web::WebView2::Win32::*, NavigationCompletedEventHandler,
+    NavigationStartingEventHandler, NewWindowRequestedEventHandler, ProcessFailedEventHandler,
+    TrySuspendCompletedHandler, WebMessageReceivedEventHandler, WebResourceRequestedEventHandler,
 };
 use windows::{
     core::{w, Interface},
     Win32::{
-        Foundation::{HWND, RECT},
+        Foundation::{HWND, LPARAM, RECT, WPARAM},
         Graphics::Gdi::{
             BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetDC,
             GetMonitorInfoW, MonitorFromRect, ReleaseDC, SelectObject, BITMAPINFO,
@@ -29,13 +30,21 @@ use windows::{
         },
         System::Com::{IStream, STREAM_SEEK_SET},
         UI::{
-            Input::KeyboardAndMouse::{GetFocus, SetFocus},
+            Input::KeyboardAndMouse::{
+                GetFocus, GetKeyState, SetFocus, VK_ADD, VK_BACK, VK_BROWSER_BACK,
+                VK_BROWSER_FORWARD, VK_BROWSER_HOME, VK_BROWSER_REFRESH, VK_BROWSER_STOP,
+                VK_CAPITAL, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_F1, VK_F10, VK_F11, VK_F12, VK_F3,
+                VK_F4, VK_F5, VK_F6, VK_HOME, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN,
+                VK_MENU, VK_NUMLOCK, VK_NUMPAD0, VK_OEM_2, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PLUS,
+                VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SCROLL,
+                VK_SHIFT, VK_SUBTRACT,
+            },
             Shell::SHCreateMemStream,
             WindowsAndMessaging::{
                 CreateWindowExW, DestroyWindow, GetAncestor, GetForegroundWindow, GetParent,
-                GetWindowRect, IsChild, IsWindow, SetWindowPos, ShowWindow, GA_ROOT,
+                GetWindowRect, IsChild, IsWindow, PostMessageW, SetWindowPos, ShowWindow, GA_ROOT,
                 SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WINDOW_EX_STYLE,
-                WS_CHILD, WS_CLIPCHILDREN,
+                WM_KEYDOWN, WM_SYSKEYDOWN, WS_CHILD, WS_CLIPCHILDREN,
             },
         },
     },
@@ -510,6 +519,7 @@ pub(crate) struct PopupSnapshot {
 #[derive(Default)]
 struct State {
     controller: Option<ICoreWebView2Controller>,
+    parent_window: HWND,
     clip_window: HWND,
     document: Vec<u8>,
     allow_remote_images: bool,
@@ -519,6 +529,11 @@ struct State {
     links: Vec<(u64, String)>,
     actions: Vec<(u64, WebViewAction)>,
     last_scroll_anchor: Option<(u64, u32, i32)>,
+    single_body_fingerprint: Option<u64>,
+    single_body_scroll_ratio: Option<(u64, f64)>,
+    pending_restore_scroll_ratio: Option<f64>,
+    editable_focused: bool,
+    js_menu_open: bool,
     scroll_window: Option<AsyncWindowContext>,
     svg_renderer: Option<gpui_kit::SvgRenderer>,
     bridge_script_version: u64,
@@ -538,6 +553,266 @@ struct State {
     capturing: bool,
     capture_seq: u64,
     snapshot: Option<(u64, PopupSnapshot)>,
+}
+
+const SINGLE_BODY_SCROLL_CACHE_LIMIT: usize = 16;
+
+thread_local! {
+    static SINGLE_BODY_SCROLL_CACHE: RefCell<Vec<(isize, u64, f64)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+fn cache_single_body_scroll_ratio(parent_hwnd: isize, fingerprint: u64, ratio: f64) {
+    if parent_hwnd == 0 || !ratio.is_finite() {
+        return;
+    }
+    let ratio = ratio.clamp(0.0, 1.0);
+    SINGLE_BODY_SCROLL_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(pos) = cache
+            .iter()
+            .position(|(hwnd, fp, _)| *hwnd == parent_hwnd && *fp == fingerprint)
+        {
+            let mut entry = cache.remove(pos);
+            entry.2 = ratio;
+            cache.push(entry);
+        } else {
+            if cache.len() >= SINGLE_BODY_SCROLL_CACHE_LIMIT {
+                cache.remove(0);
+            }
+            cache.push((parent_hwnd, fingerprint, ratio));
+        }
+    });
+}
+
+fn lookup_single_body_scroll_ratio(parent_hwnd: isize, fingerprint: u64) -> Option<f64> {
+    if parent_hwnd == 0 {
+        return None;
+    }
+    SINGLE_BODY_SCROLL_CACHE.with(|cache| {
+        cache
+            .borrow()
+            .iter()
+            .rev()
+            .find(|(hwnd, fp, _)| *hwnd == parent_hwnd && *fp == fingerprint)
+            .map(|(_, _, ratio)| *ratio)
+    })
+}
+
+fn remove_cached_single_body_scroll_ratio(parent_hwnd: isize, fingerprint: u64) {
+    if parent_hwnd == 0 {
+        return;
+    }
+    SINGLE_BODY_SCROLL_CACHE.with(|cache| {
+        cache
+            .borrow_mut()
+            .retain(|(hwnd, fp, _)| !(*hwnd == parent_hwnd && *fp == fingerprint));
+    });
+}
+
+fn unescape_srcdoc(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&amp;", "&")
+}
+
+fn extract_tag_attr_ci<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    let bytes = tag.as_bytes();
+    let len = bytes.len();
+    let mut i = 1usize;
+    while i < len && bytes[i] == b'/' {
+        i += 1;
+    }
+    while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' && bytes[i] != b'/' {
+        i += 1;
+    }
+    while i < len {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len || bytes[i] == b'>' || bytes[i] == b'/' {
+            break;
+        }
+        let attr_start = i;
+        while i < len
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'>'
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        let attr_name = &tag[attr_start..i];
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let (val_start, val_end) = if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let q = bytes[i];
+            let s = i + 1;
+            let mut e = s;
+            while e < len && bytes[e] != q {
+                e += 1;
+            }
+            i = if e < len { e + 1 } else { len };
+            (s, e)
+        } else {
+            let s = i;
+            while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                i += 1;
+            }
+            (s, i)
+        };
+        if attr_name.eq_ignore_ascii_case(name) {
+            return Some(&tag[val_start..val_end]);
+        }
+    }
+    None
+}
+
+fn find_closing_tag_end_ci(html: &str, start: usize, close_tag: &str) -> usize {
+    let bytes = html.as_bytes();
+    let needle = close_tag.as_bytes();
+    let mut i = start;
+    while i + needle.len() <= bytes.len() {
+        if bytes[i] == b'<' && bytes[i..i + needle.len()].eq_ignore_ascii_case(needle) {
+            let mut end = i + needle.len();
+            while end < bytes.len() && bytes[end] != b'>' {
+                end += 1;
+            }
+            return if end < bytes.len() {
+                end + 1
+            } else {
+                bytes.len()
+            };
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+fn hash_normalized_html(hasher: &mut impl Hasher, html: &str) {
+    let bytes = html.as_bytes();
+    let len = bytes.len();
+    let mut pos = 0usize;
+    let mut pending_space = false;
+
+    while pos < len {
+        if bytes[pos] == b'<' {
+            if html[pos..].starts_with("<!--") {
+                pos = html[pos + 4..]
+                    .find("-->")
+                    .map(|idx| pos + 4 + idx + 3)
+                    .unwrap_or(len);
+                continue;
+            }
+            let mut i = pos + 1;
+            let mut quote: Option<u8> = None;
+            while i < len {
+                let b = bytes[i];
+                match quote {
+                    Some(q) if b == q => quote = None,
+                    Some(_) => {}
+                    None if b == b'"' || b == b'\'' => quote = Some(b),
+                    None if b == b'>' => {
+                        i += 1;
+                        break;
+                    }
+                    None => {}
+                }
+                i += 1;
+            }
+            let tag = &html[pos..i];
+            let mut name_start = pos + 1;
+            let is_close = name_start < i && bytes[name_start] == b'/';
+            if is_close {
+                name_start += 1;
+            }
+            let mut name_end = name_start;
+            while name_end < i
+                && !bytes[name_end].is_ascii_whitespace()
+                && bytes[name_end] != b'>'
+                && bytes[name_end] != b'/'
+            {
+                name_end += 1;
+            }
+            let name = &html[name_start..name_end];
+            if !is_close && name.eq_ignore_ascii_case("style") {
+                pos = find_closing_tag_end_ci(html, i, "</style");
+                continue;
+            }
+            if !is_close && name.eq_ignore_ascii_case("script") {
+                pos = find_closing_tag_end_ci(html, i, "</script");
+                continue;
+            }
+            if name.eq_ignore_ascii_case("meta") {
+                pos = i;
+                continue;
+            }
+            0x01u8.hash(hasher);
+            is_close.hash(hasher);
+            for b in name.bytes() {
+                b.to_ascii_lowercase().hash(hasher);
+            }
+            if !is_close {
+                if let Some(href) = extract_tag_attr_ci(tag, "href") {
+                    b"href".hash(hasher);
+                    href.trim().hash(hasher);
+                }
+                if let Some(src) = extract_tag_attr_ci(tag, "src") {
+                    b"src".hash(hasher);
+                    src.trim().hash(hasher);
+                }
+            }
+            pending_space = false;
+            pos = i;
+        } else {
+            let b = bytes[pos];
+            if b.is_ascii_whitespace() {
+                pending_space = true;
+            } else {
+                if pending_space {
+                    b' '.hash(hasher);
+                    pending_space = false;
+                }
+                b.hash(hasher);
+            }
+            pos += 1;
+        }
+    }
+}
+
+/// 为 `SingleBody` 包装文档计算与亮暗色、缩放、远程图片权限无关的内容指纹，
+/// 用于同封邮件重载时平滑恢复滚动比例，切换邮件时重新从顶部开始。
+pub(crate) fn single_body_content_fingerprint(document: &[u8]) -> Option<u64> {
+    let doc = std::str::from_utf8(document).ok()?;
+    let srcdoc_start = doc.find("srcdoc=\"")? + "srcdoc=\"".len();
+    let srcdoc_end = srcdoc_start + doc[srcdoc_start..].find('"')?;
+    let inner_html = unescape_srcdoc(&doc[srcdoc_start..srcdoc_end]);
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    if let Some(hdr_start) = doc.find("<header>") {
+        if let Some(hdr_rel_end) = doc[hdr_start..].find("</header>") {
+            hash_normalized_html(
+                &mut hasher,
+                &doc[hdr_start..hdr_start + hdr_rel_end + "</header>".len()],
+            );
+        }
+    }
+    hash_normalized_html(&mut hasher, &inner_html);
+    Some(hasher.finish())
 }
 
 /// 将 top-down 32 位 BGRA 像素打包成 54 字节未压缩 BMP，供同步生成 `RenderImage`。
@@ -691,31 +966,47 @@ fn apply_navigation_completed(state: &mut State, navigation_id: u64, success: bo
     }
 }
 
+fn build_bridge_script(mode: DocumentMode, pending_scroll_ratio: Option<f64>) -> String {
+    // Run the trusted listener in the wrapper. The mail frame stays scriptless.
+    let base = match mode {
+        DocumentMode::SingleBody => concat!(
+            include_str!("reader_bridge_common.js"),
+            "\n",
+            include_str!("thread_scroll.js")
+        ),
+        DocumentMode::ThreadContainer => concat!(
+            include_str!("reader_bridge_common.js"),
+            "\n",
+            include_str!("reader_thread.js")
+        ),
+    };
+    match (mode, pending_scroll_ratio) {
+        (DocumentMode::SingleBody, Some(ratio)) if ratio.is_finite() && ratio > 0.0 => {
+            let clamped = ratio.clamp(0.0, 1.0);
+            format!("window.__kmPendingScrollRatio={clamped:.6};\n{base}")
+        }
+        _ => base.to_string(),
+    }
+}
+
 fn maybe_install_bridge_script(state: &Rc<RefCell<State>>, view: Option<&ICoreWebView2>) {
-    let mode = {
+    let (mode, pending_scroll_ratio) = {
         let mut inner = state.borrow_mut();
         let version = inner.version;
         if inner.loaded && inner.bridge_script_version != version {
             inner.bridge_script_version = version;
-            Some(inner.mode)
+            let ratio = if inner.mode == DocumentMode::SingleBody {
+                inner.pending_restore_scroll_ratio.take()
+            } else {
+                None
+            };
+            (Some(inner.mode), ratio)
         } else {
-            None
+            (None, None)
         }
     };
     if let (Some(view), Some(mode)) = (view, mode) {
-        // Run the trusted listener in the wrapper. The mail frame stays scriptless.
-        let script = match mode {
-            DocumentMode::SingleBody => concat!(
-                include_str!("reader_bridge_common.js"),
-                "\n",
-                include_str!("thread_scroll.js")
-            ),
-            DocumentMode::ThreadContainer => concat!(
-                include_str!("reader_bridge_common.js"),
-                "\n",
-                include_str!("reader_thread.js")
-            ),
-        };
+        let script = build_bridge_script(mode, pending_scroll_ratio);
         let script: Vec<u16> = script.encode_utf16().chain(Some(0)).collect();
         unsafe {
             let _ = view.ExecuteScript(
@@ -979,6 +1270,7 @@ impl WebViewHost {
             )?
         };
         let state = Rc::new(RefCell::new(State {
+            parent_window: parent,
             clip_window,
             scroll_window,
             ..State::default()
@@ -1602,6 +1894,26 @@ impl WebViewHost {
         self.set_visible(false);
         let mut state = self.0.borrow_mut();
         let prev_allowed = state.allow_remote_images;
+        let next_fp = if mode == DocumentMode::SingleBody && !suspend_after_load {
+            single_body_content_fingerprint(&document)
+        } else {
+            None
+        };
+        let prev_fp = state.single_body_fingerprint;
+        let parent_hwnd = state.parent_window.0 as isize;
+        let restored_ratio = match next_fp {
+            Some(fp) if prev_fp == Some(fp) => state
+                .single_body_scroll_ratio
+                .map(|(_, ratio)| ratio)
+                .or_else(|| lookup_single_body_scroll_ratio(parent_hwnd, fp)),
+            Some(fp) => {
+                if let Some(old_fp) = prev_fp {
+                    remove_cached_single_body_scroll_ratio(parent_hwnd, old_fp);
+                }
+                lookup_single_body_scroll_ratio(parent_hwnd, fp)
+            }
+            None => None,
+        };
         state.document = document;
         state.allow_remote_images = false;
         state.mode = mode;
@@ -1612,6 +1924,12 @@ impl WebViewHost {
         state.snapshot = None;
         state.actions.clear();
         state.last_scroll_anchor = None;
+        state.single_body_fingerprint = next_fp;
+        state.pending_restore_scroll_ratio = restored_ratio;
+        let next_version = state.version;
+        state.single_body_scroll_ratio = restored_ratio.map(|ratio| (next_version, ratio));
+        state.editable_focused = false;
+        state.js_menu_open = false;
         let version = state.version;
         let url = document_url(version);
         let controller = state.controller.clone();
@@ -1940,6 +2258,328 @@ fn record_copy_selection(state: &Rc<RefCell<State>>, source: &str, text: String)
     true
 }
 
+fn parse_scroll_ratio(message: &str) -> Option<f64> {
+    let raw = message.strip_prefix("scroll-ratio:")?;
+    let ratio: f64 = raw.parse().ok()?;
+    (ratio.is_finite() && (0.0..=1.0).contains(&ratio)).then_some(ratio)
+}
+
+fn parse_bool_flag(message: &str, prefix: &str) -> Option<bool> {
+    match message.strip_prefix(prefix)? {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    }
+}
+
+fn record_single_body_scroll_ratio(
+    state: &Rc<RefCell<State>>,
+    source: &str,
+    message: &str,
+) -> bool {
+    let Some(ratio) = parse_scroll_ratio(message) else {
+        return false;
+    };
+    let mut inner = state.borrow_mut();
+    if inner.closed
+        || !inner.loaded
+        || inner.mode != DocumentMode::SingleBody
+        || !allow_main_navigation(source, inner.version)
+    {
+        return false;
+    }
+    let version = inner.version;
+    inner.single_body_scroll_ratio = Some((version, ratio));
+    if let Some(fp) = inner.single_body_fingerprint {
+        cache_single_body_scroll_ratio(inner.parent_window.0 as isize, fp, ratio);
+    }
+    true
+}
+
+fn record_editable_focus(state: &Rc<RefCell<State>>, source: &str, focused: bool) -> bool {
+    let mut inner = state.borrow_mut();
+    if inner.closed || !inner.loaded || !allow_main_navigation(source, inner.version) {
+        return false;
+    }
+    inner.editable_focused = focused;
+    true
+}
+
+fn record_js_menu_open(state: &Rc<RefCell<State>>, source: &str, open: bool) -> bool {
+    let mut inner = state.borrow_mut();
+    if inner.closed || !inner.loaded || !allow_main_navigation(source, inner.version) {
+        return false;
+    }
+    inner.js_menu_open = open;
+    true
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct KeyModifiers {
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    win: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AcceleratorDecision {
+    AllowWebView,
+    ConsumeOnly,
+    ForwardToParent { transfer_focus: bool },
+}
+
+fn is_vk_down(vk: u16) -> bool {
+    unsafe { GetKeyState(vk as i32) < 0 }
+}
+
+fn current_key_modifiers(menu_key_down: bool) -> KeyModifiers {
+    KeyModifiers {
+        ctrl: is_vk_down(VK_CONTROL.0) || is_vk_down(VK_LCONTROL.0) || is_vk_down(VK_RCONTROL.0),
+        shift: is_vk_down(VK_SHIFT.0) || is_vk_down(VK_LSHIFT.0) || is_vk_down(VK_RSHIFT.0),
+        alt: menu_key_down
+            || is_vk_down(VK_MENU.0)
+            || is_vk_down(VK_LMENU.0)
+            || is_vk_down(VK_RMENU.0),
+        win: is_vk_down(VK_LWIN.0) || is_vk_down(VK_RWIN.0),
+    }
+}
+
+fn is_modifier_vk(vk: u32) -> bool {
+    matches!(
+        vk,
+        x if x == VK_SHIFT.0 as u32
+            || x == VK_CONTROL.0 as u32
+            || x == VK_MENU.0 as u32
+            || x == VK_LSHIFT.0 as u32
+            || x == VK_RSHIFT.0 as u32
+            || x == VK_LCONTROL.0 as u32
+            || x == VK_RCONTROL.0 as u32
+            || x == VK_LMENU.0 as u32
+            || x == VK_RMENU.0 as u32
+            || x == VK_LWIN.0 as u32
+            || x == VK_RWIN.0 as u32
+            || x == VK_CAPITAL.0 as u32
+            || x == VK_NUMLOCK.0 as u32
+            || x == VK_SCROLL.0 as u32
+    )
+}
+
+fn classify_accelerator_key(
+    vk: u32,
+    mods: KeyModifiers,
+    editable_focused: bool,
+    js_menu_open: bool,
+) -> AcceleratorDecision {
+    if is_modifier_vk(vk) || mods.win {
+        return AcceleratorDecision::AllowWebView;
+    }
+
+    if mods.ctrl && mods.alt {
+        if !mods.shift
+            && matches!(vk, x if x == b'1' as u32 || x == b'2' as u32 || x == b'3' as u32)
+        {
+            return AcceleratorDecision::ForwardToParent {
+                transfer_focus: false,
+            };
+        }
+        return AcceleratorDecision::AllowWebView;
+    }
+
+    if mods.alt {
+        if !mods.ctrl
+            && (vk == VK_LEFT.0 as u32
+                || vk == VK_RIGHT.0 as u32
+                || vk == VK_HOME.0 as u32
+                || (!mods.shift && vk == b'D' as u32))
+        {
+            return AcceleratorDecision::ConsumeOnly;
+        }
+        return AcceleratorDecision::AllowWebView;
+    }
+
+    if mods.ctrl {
+        return match vk {
+            // 文本选区复制/全选/剪切/粘贴绝不劫持。
+            x if !mods.shift
+                && (x == b'C' as u32
+                    || x == b'A' as u32
+                    || x == b'V' as u32
+                    || x == b'X' as u32) =>
+            {
+                AcceleratorDecision::AllowWebView
+            }
+            x if !mods.shift && x == b'Z' as u32 => {
+                if editable_focused {
+                    AcceleratorDecision::AllowWebView
+                } else {
+                    AcceleratorDecision::ForwardToParent {
+                        transfer_focus: false,
+                    }
+                }
+            }
+            // 应用级 Ctrl 组合键（同时屏蔽 Chromium 刷新/查找/查看源码/缩放/关闭标签）。
+            x if !mods.shift && (x == b'F' as u32 || x == b'N' as u32) => {
+                AcceleratorDecision::ForwardToParent {
+                    transfer_focus: true,
+                }
+            }
+            x if x == b'K' as u32 || x == b'R' as u32 => AcceleratorDecision::ForwardToParent {
+                transfer_focus: true,
+            },
+            x if !mods.shift && x == VK_OEM_COMMA.0 as u32 => {
+                AcceleratorDecision::ForwardToParent {
+                    transfer_focus: true,
+                }
+            }
+            x if !mods.shift
+                && (x == b'W' as u32
+                    || x == b'U' as u32
+                    || x == b'Q' as u32
+                    || x == VK_RETURN.0 as u32) =>
+            {
+                AcceleratorDecision::ForwardToParent {
+                    transfer_focus: false,
+                }
+            }
+            x if mods.shift && (x == b'A' as u32 || x == b'F' as u32 || x == b'L' as u32) => {
+                AcceleratorDecision::ForwardToParent {
+                    transfer_focus: false,
+                }
+            }
+            x if !mods.shift
+                && (x == VK_OEM_PLUS.0 as u32
+                    || x == VK_ADD.0 as u32
+                    || x == VK_OEM_MINUS.0 as u32
+                    || x == VK_SUBTRACT.0 as u32
+                    || x == b'0' as u32
+                    || x == VK_NUMPAD0.0 as u32) =>
+            {
+                AcceleratorDecision::ForwardToParent {
+                    transfer_focus: false,
+                }
+            }
+            // 屏蔽 WebView2 默认缩放/打印/保存/打开/页内查找/开发者工具/刷新/历史/标签热键。
+            x if x == VK_OEM_PLUS.0 as u32
+                || x == VK_ADD.0 as u32
+                || x == VK_OEM_MINUS.0 as u32
+                || x == VK_SUBTRACT.0 as u32
+                || x == b'0' as u32
+                || x == VK_NUMPAD0.0 as u32
+                || x == b'P' as u32
+                || x == b'S' as u32
+                || x == b'O' as u32
+                || x == b'G' as u32
+                || x == b'H' as u32
+                || x == b'J' as u32
+                || x == b'D' as u32
+                || x == b'L' as u32
+                || x == b'T' as u32
+                || x == VK_F4.0 as u32
+                || x == VK_F5.0 as u32
+                || (mods.shift
+                    && (x == b'C' as u32
+                        || x == b'I' as u32
+                        || x == b'J' as u32
+                        || x == b'N' as u32
+                        || x == b'U' as u32
+                        || x == b'W' as u32
+                        || x == VK_DELETE.0 as u32)) =>
+            {
+                AcceleratorDecision::ConsumeOnly
+            }
+            _ => AcceleratorDecision::AllowWebView,
+        };
+    }
+
+    // 无 Ctrl / Alt / Win 修饰键：
+    if vk == VK_ESCAPE.0 as u32 && !mods.shift {
+        return if js_menu_open {
+            AcceleratorDecision::AllowWebView
+        } else {
+            AcceleratorDecision::ForwardToParent {
+                transfer_focus: false,
+            }
+        };
+    }
+
+    if vk == VK_F1.0 as u32 && !mods.shift {
+        return AcceleratorDecision::ForwardToParent {
+            transfer_focus: true,
+        };
+    }
+    if vk == VK_F5.0 as u32 {
+        return if !mods.shift {
+            AcceleratorDecision::ForwardToParent {
+                transfer_focus: false,
+            }
+        } else {
+            AcceleratorDecision::ConsumeOnly
+        };
+    }
+    if vk == VK_F11.0 as u32 && !mods.shift {
+        return AcceleratorDecision::ForwardToParent {
+            transfer_focus: false,
+        };
+    }
+    if vk == VK_F3.0 as u32
+        || vk == VK_F6.0 as u32
+        || vk == VK_F10.0 as u32
+        || vk == VK_F12.0 as u32
+        || vk == VK_BROWSER_BACK.0 as u32
+        || vk == VK_BROWSER_FORWARD.0 as u32
+        || vk == VK_BROWSER_REFRESH.0 as u32
+        || vk == VK_BROWSER_STOP.0 as u32
+        || vk == VK_BROWSER_HOME.0 as u32
+    {
+        return AcceleratorDecision::ConsumeOnly;
+    }
+
+    if editable_focused {
+        return AcceleratorDecision::AllowWebView;
+    }
+
+    if !mods.shift {
+        if vk == b'R' as u32 || vk == b'F' as u32 || vk == b'C' as u32 || vk == VK_OEM_2.0 as u32 {
+            return AcceleratorDecision::ForwardToParent {
+                transfer_focus: true,
+            };
+        }
+        if matches!(
+            vk,
+            x if x == b'J' as u32
+                || x == b'K' as u32
+                || x == b'A' as u32
+                || x == b'D' as u32
+                || x == b'S' as u32
+                || x == b'M' as u32
+                || x == b'W' as u32
+                || x == b'B' as u32
+                || x == b'U' as u32
+                || x == VK_DELETE.0 as u32
+                || x == VK_BACK.0 as u32
+                || (b'1' as u32..=b'9' as u32).contains(&x)
+        ) {
+            return AcceleratorDecision::ForwardToParent {
+                transfer_focus: false,
+            };
+        }
+    } else {
+        if vk == b'R' as u32 || vk == VK_OEM_2.0 as u32 {
+            return AcceleratorDecision::ForwardToParent {
+                transfer_focus: true,
+            };
+        }
+        if vk == b'1' as u32 {
+            return AcceleratorDecision::ForwardToParent {
+                transfer_focus: false,
+            };
+        }
+    }
+
+    AcceleratorDecision::AllowWebView
+}
+
 fn record_thread_action(state: &Rc<RefCell<State>>, source: &str, message: &str) -> bool {
     let Some(action) = parse_thread_action(message) else {
         return false;
@@ -1975,9 +2615,75 @@ unsafe fn configure(
         unsafe {
             let _ = settings.SetAreDevToolsEnabled(false);
             let _ = settings.SetIsStatusBarEnabled(false);
+            let _ = settings.SetIsZoomControlEnabled(false);
+            let _ = settings.SetAreDefaultContextMenusEnabled(false);
         }
     }
     let mut token = 0;
+    let accel_state = state.clone();
+    let accel = AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+        let Some(args) = args else {
+            return Ok(());
+        };
+        let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
+        let mut vk = 0u32;
+        let mut key_lparam = 0i32;
+        let mut status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
+        unsafe {
+            args.KeyEventKind(&mut kind)?;
+            args.VirtualKey(&mut vk)?;
+            args.KeyEventLParam(&mut key_lparam)?;
+            args.PhysicalKeyStatus(&mut status)?;
+        }
+        if !matches!(
+            kind,
+            COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN | COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
+        ) {
+            return Ok(());
+        }
+        let mods = current_key_modifiers(status.IsMenuKeyDown.as_bool());
+        let (editable_focused, js_menu_open, target_hwnd) = accel_state
+            .upgrade()
+            .map(|s| {
+                let inner = s.borrow();
+                let root = unsafe { GetAncestor(inner.clip_window, GA_ROOT) };
+                let hwnd = if !root.is_invalid() {
+                    root
+                } else {
+                    inner.parent_window
+                };
+                (inner.editable_focused, inner.js_menu_open, hwnd)
+            })
+            .unwrap_or((false, false, HWND::default()));
+
+        match classify_accelerator_key(vk, mods, editable_focused, js_menu_open) {
+            AcceleratorDecision::AllowWebView => {}
+            AcceleratorDecision::ConsumeOnly => unsafe {
+                args.SetHandled(true)?;
+            },
+            AcceleratorDecision::ForwardToParent { transfer_focus } => unsafe {
+                args.SetHandled(true)?;
+                if !target_hwnd.is_invalid() && IsWindow(Some(target_hwnd)).as_bool() {
+                    if transfer_focus {
+                        let _ = SetFocus(Some(target_hwnd));
+                    }
+                    let msg = if kind == COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN {
+                        WM_SYSKEYDOWN
+                    } else {
+                        WM_KEYDOWN
+                    };
+                    let _ = PostMessageW(
+                        Some(target_hwnd),
+                        msg,
+                        WPARAM(vk as usize),
+                        LPARAM(key_lparam as isize),
+                    );
+                }
+            },
+        }
+        Ok(())
+    }));
+    let _ = controller.add_AcceleratorKeyPressed(&accel, &mut token);
     let nav_state = state.clone();
     let nav = NavigationStartingEventHandler::create(Box::new(move |_, args| {
         if let Some(args) = args {
@@ -2077,6 +2783,12 @@ unsafe fn configure(
                     record_copy_selection(&state, &source, text.to_string());
                 } else if let Some(url) = open_link_message(&message) {
                     record_script_link(&state, &source, url);
+                } else if message.starts_with("scroll-ratio:") {
+                    record_single_body_scroll_ratio(&state, &source, &message);
+                } else if let Some(focused) = parse_bool_flag(&message, "editable-focus:") {
+                    record_editable_focus(&state, &source, focused);
+                } else if let Some(open) = parse_bool_flag(&message, "menu-open:") {
+                    record_js_menu_open(&state, &source, open);
                 } else {
                     record_thread_action(&state, &source, &message);
                 }
@@ -3342,5 +4054,270 @@ mod tests {
         let raw_doc =
             String::from_utf8(build_body_document_with_clean_links(html, light, false)).unwrap();
         assert!(raw_doc.contains("utm_source"), "{raw_doc}");
+    }
+
+    #[test]
+    fn accelerator_classifier_forwards_app_shortcuts_blocks_chromium_and_preserves_copy_and_input()
+    {
+        let none = KeyModifiers::default();
+        let ctrl = KeyModifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let ctrl_shift = KeyModifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+        let ctrl_alt = KeyModifiers {
+            ctrl: true,
+            alt: true,
+            ..Default::default()
+        };
+        let alt = KeyModifiers {
+            alt: true,
+            ..Default::default()
+        };
+        let shift = KeyModifiers {
+            shift: true,
+            ..Default::default()
+        };
+
+        // Ctrl+C / Ctrl+A / Ctrl+V / Ctrl+X 不得被劫持。
+        for vk in [b'C' as u32, b'A' as u32, b'V' as u32, b'X' as u32] {
+            assert_eq!(
+                classify_accelerator_key(vk, ctrl, false, false),
+                AcceleratorDecision::AllowWebView
+            );
+            assert_eq!(
+                classify_accelerator_key(vk, ctrl, true, false),
+                AcceleratorDecision::AllowWebView
+            );
+        }
+
+        // Esc：JS 菜单打开时先交给 JS 关菜单，否则转发父窗口。
+        assert_eq!(
+            classify_accelerator_key(VK_ESCAPE.0 as u32, none, false, true),
+            AcceleratorDecision::AllowWebView
+        );
+        assert_eq!(
+            classify_accelerator_key(VK_ESCAPE.0 as u32, none, false, false),
+            AcceleratorDecision::ForwardToParent {
+                transfer_focus: false
+            }
+        );
+
+        // 应用级 Ctrl 组合键与缩放键转发回父窗口。
+        for (vk, mods, expected_focus) in [
+            (b'F' as u32, ctrl, true),
+            (b'K' as u32, ctrl, true),
+            (b'K' as u32, ctrl_shift, true),
+            (b'N' as u32, ctrl, true),
+            (b'R' as u32, ctrl, true),
+            (b'R' as u32, ctrl_shift, true),
+            (b'W' as u32, ctrl, false),
+            (b'U' as u32, ctrl, false),
+            (VK_OEM_PLUS.0 as u32, ctrl, false),
+            (VK_OEM_MINUS.0 as u32, ctrl, false),
+            (b'0' as u32, ctrl, false),
+            (VK_F5.0 as u32, none, false),
+            (b'1' as u32, ctrl_alt, false),
+        ] {
+            assert_eq!(
+                classify_accelerator_key(vk, mods, false, false),
+                AcceleratorDecision::ForwardToParent {
+                    transfer_focus: expected_focus
+                }
+            );
+        }
+
+        // Chromium 默认浏览器加速键被屏蔽且不转发。
+        for (vk, mods) in [
+            (b'P' as u32, ctrl),
+            (b'S' as u32, ctrl),
+            (b'O' as u32, ctrl),
+            (b'G' as u32, ctrl),
+            (b'I' as u32, ctrl_shift),
+            (VK_F12.0 as u32, none),
+            (VK_LEFT.0 as u32, alt),
+            (VK_RIGHT.0 as u32, alt),
+            (VK_OEM_PLUS.0 as u32, ctrl_shift),
+        ] {
+            assert_eq!(
+                classify_accelerator_key(vk, mods, false, false),
+                AcceleratorDecision::ConsumeOnly
+            );
+        }
+
+        // 非可编辑态下转发单键导航；可编辑态放行给 WebView2 输入。
+        for vk in [
+            b'J' as u32,
+            b'K' as u32,
+            b'A' as u32,
+            b'D' as u32,
+            b'S' as u32,
+            b'M' as u32,
+            b'W' as u32,
+            b'B' as u32,
+        ] {
+            assert_eq!(
+                classify_accelerator_key(vk, none, false, false),
+                AcceleratorDecision::ForwardToParent {
+                    transfer_focus: false
+                }
+            );
+            assert_eq!(
+                classify_accelerator_key(vk, none, true, false),
+                AcceleratorDecision::AllowWebView
+            );
+        }
+        for vk in [b'R' as u32, b'F' as u32] {
+            assert_eq!(
+                classify_accelerator_key(vk, none, false, false),
+                AcceleratorDecision::ForwardToParent {
+                    transfer_focus: true
+                }
+            );
+            assert_eq!(
+                classify_accelerator_key(vk, none, true, false),
+                AcceleratorDecision::AllowWebView
+            );
+        }
+        assert_eq!(
+            classify_accelerator_key(b'R' as u32, shift, false, false),
+            AcceleratorDecision::ForwardToParent {
+                transfer_focus: true
+            }
+        );
+        assert_eq!(
+            classify_accelerator_key(b'Z' as u32, ctrl, false, false),
+            AcceleratorDecision::ForwardToParent {
+                transfer_focus: false
+            }
+        );
+        assert_eq!(
+            classify_accelerator_key(b'Z' as u32, ctrl, true, false),
+            AcceleratorDecision::AllowWebView
+        );
+    }
+
+    #[test]
+    fn single_body_scroll_ratio_persists_across_same_email_reload_and_resets_on_switch() {
+        let html_a = r#"<style>p{color:#333}</style><p style="color:#111">第一封邮件 <a href="https://example.com/a">link</a></p>"#;
+        let html_b = r#"<style>p{color:#333}</style><p style="color:#111">第二封邮件 <a href="https://example.com/b">link</a></p>"#;
+        let (light_bg, light_fg) = crate::theme::reader_body_colors(false);
+        let (dark_bg, dark_fg) = crate::theme::reader_body_colors(true);
+        let doc_a_light = build_body_document(
+            html_a,
+            DocumentAppearance {
+                dark: false,
+                zoom_percent: 100,
+                background: light_bg,
+                foreground: light_fg,
+            },
+        );
+        let doc_a_dark_zoom = build_body_document(
+            html_a,
+            DocumentAppearance {
+                dark: true,
+                zoom_percent: 150,
+                background: dark_bg,
+                foreground: dark_fg,
+            },
+        );
+        let doc_b = build_body_document(
+            html_b,
+            DocumentAppearance {
+                dark: false,
+                zoom_percent: 100,
+                background: light_bg,
+                foreground: light_fg,
+            },
+        );
+
+        let fp_a_light = single_body_content_fingerprint(&doc_a_light).unwrap();
+        let fp_a_dark_zoom = single_body_content_fingerprint(&doc_a_dark_zoom).unwrap();
+        let fp_b = single_body_content_fingerprint(&doc_b).unwrap();
+        assert_eq!(fp_a_light, fp_a_dark_zoom);
+        assert_ne!(fp_a_light, fp_b);
+        assert!(single_body_content_fingerprint(b"<!doctype html>").is_none());
+
+        let parent_hwnd = HWND(0x1234_usize as *mut _);
+        let state = Rc::new(RefCell::new(State {
+            parent_window: parent_hwnd,
+            version: 1,
+            loaded: true,
+            mode: DocumentMode::SingleBody,
+            single_body_fingerprint: Some(fp_a_light),
+            ..State::default()
+        }));
+
+        // 验证非法比例、错误模式与旧版本消息被拒绝。
+        assert!(!record_single_body_scroll_ratio(
+            &state,
+            &document_url(1),
+            "scroll-ratio:1.5"
+        ));
+        assert!(!record_single_body_scroll_ratio(
+            &state,
+            &document_url(1),
+            "scroll-ratio:-0.1"
+        ));
+        assert!(!record_single_body_scroll_ratio(
+            &state,
+            &document_url(1),
+            "scroll-ratio:NaN"
+        ));
+        assert!(!record_single_body_scroll_ratio(
+            &state,
+            &document_url(99),
+            "scroll-ratio:0.5"
+        ));
+        assert!(record_single_body_scroll_ratio(
+            &state,
+            &document_url(1),
+            "scroll-ratio:0.425000"
+        ));
+        assert_eq!(
+            lookup_single_body_scroll_ratio(parent_hwnd.0 as isize, fp_a_light),
+            Some(0.425)
+        );
+
+        // 模拟「显示远程图片」重建 WebViewHost 后同封邮件重载：应命中缓存并生成注入脚本。
+        let host2 = std::mem::ManuallyDrop::new(WebViewHost(Rc::new(RefCell::new(State {
+            parent_window: parent_hwnd,
+            ..State::default()
+        }))));
+        host2
+            .load_document(doc_a_dark_zoom, true, DocumentMode::SingleBody)
+            .unwrap();
+        assert_eq!(host2.0.borrow().pending_restore_scroll_ratio, Some(0.425));
+        let script = build_bridge_script(
+            DocumentMode::SingleBody,
+            host2.0.borrow_mut().pending_restore_scroll_ratio.take(),
+        );
+        assert!(script.starts_with("window.__kmPendingScrollRatio=0.425000;\n"));
+        assert!(script.contains("km-link-preview"));
+
+        // 切换到另一封邮件后不恢复旧邮件滚动比例，并清除旧缓存。
+        host2
+            .load_document(doc_b, false, DocumentMode::SingleBody)
+            .unwrap();
+        assert_eq!(host2.0.borrow().pending_restore_scroll_ratio, None);
+        assert_eq!(
+            lookup_single_body_scroll_ratio(parent_hwnd.0 as isize, fp_a_light),
+            None
+        );
+
+        // 焦点与菜单状态仅接受当前版本。
+        assert!(record_editable_focus(&state, &document_url(1), true));
+        assert!(state.borrow().editable_focused);
+        assert!(!record_editable_focus(&state, &document_url(2), false));
+        assert!(state.borrow().editable_focused);
+
+        assert!(record_js_menu_open(&state, &document_url(1), true));
+        assert!(state.borrow().js_menu_open);
+        assert!(!record_js_menu_open(&state, &document_url(2), false));
+        assert!(state.borrow().js_menu_open);
     }
 }

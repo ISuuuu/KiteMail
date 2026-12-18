@@ -25,11 +25,19 @@ var __kmBridge = (() => {
     const docQuerySelector = docProto.querySelector;
     const docCreateElement = docProto.createElement;
     const docCreateTextNode = docProto.createTextNode;
+    const docCreateRange = docProto.createRange;
     const docGetSelection = docProto.getSelection;
     const docGetBody = getGetter(docProto, "body");
     const docGetElement = getGetter(docProto, "documentElement");
+    const docGetScrollingElement = getGetter(docProto, "scrollingElement");
     const docGetUrl = getGetter(docProto, "URL");
     const docGetReadyState = getGetter(docProto, "readyState");
+
+    const rangeProto = typeof Range !== "undefined" ? Range.prototype : null;
+    const rangeSelectNodeContents = rangeProto ? rangeProto.selectNodeContents : null;
+    const selProto = typeof Selection !== "undefined" ? Selection.prototype : null;
+    const selRemoveAllRanges = selProto ? selProto.removeAllRanges : null;
+    const selAddRange = selProto ? selProto.addRange : null;
 
     const nodeGetType = getGetter(nodeProto, "nodeType");
     const nodeGetName = getGetter(nodeProto, "nodeName");
@@ -54,10 +62,19 @@ var __kmBridge = (() => {
     const elGetAttr = elProto.getAttribute;
     const elSetAttr = elProto.setAttribute;
     const elGetRect = elProto.getBoundingClientRect;
+    const elGetScrollTop = getGetter(elProto, "scrollTop");
+    const elSetScrollTop = getSetter(elProto, "scrollTop");
+    const elGetClientHeight = getGetter(elProto, "clientHeight");
     const elGetScrollHeight = getGetter(elProto, "scrollHeight");
 
     const htmlElGetStyle = getGetter(htmlElProto, "style");
+    const htmlElIsContentEditable = getGetter(htmlElProto, "isContentEditable");
     const btnSetType = getSetter(HTMLButtonElement.prototype, "type");
+    const inputGetReadOnly = getGetter(HTMLInputElement.prototype, "readOnly");
+    const inputGetDisabled = getGetter(HTMLInputElement.prototype, "disabled");
+    const textAreaGetReadOnly = getGetter(HTMLTextAreaElement.prototype, "readOnly");
+    const textAreaGetDisabled = getGetter(HTMLTextAreaElement.prototype, "disabled");
+    const selectGetDisabled = getGetter(HTMLSelectElement.prototype, "disabled");
     const cssGetPropertyValue = cssDeclProto.getPropertyValue;
     const cssSetProperty = cssDeclProto.setProperty;
     const cssSetCssText = getSetter(cssDeclProto, "cssText");
@@ -65,6 +82,7 @@ var __kmBridge = (() => {
     const areaGetHref = getGetter(HTMLAreaElement.prototype, "href");
     const addListener = EventTarget.prototype.addEventListener;
     const frameGetDoc = getGetter(HTMLIFrameElement.prototype, "contentDocument");
+    const frameGetWin = getGetter(HTMLIFrameElement.prototype, "contentWindow");
     const winGetComputedStyle = window.getComputedStyle;
 
     function getElStyle(el) {
@@ -103,6 +121,15 @@ var __kmBridge = (() => {
         return { raw, resolved };
     }
 
+    function extractNavigableHref(anchor) {
+        if (!anchor) return null;
+        const { raw, resolved } = readAnchorHref(anchor);
+        if (!raw || raw.startsWith("#")) return null;
+        if (!/^(https?:|mailto:)/i.test(raw)) return null;
+        if (!/^(https?:|mailto:)/i.test(resolved)) return null;
+        return resolved;
+    }
+
     // 正文 iframe 内的链接一律拦下来交给宿主打开：否则点击会让 iframe 自己导航，
     // 被外层 CSP 的 frame-src 'self' 拦成「已阻止此内容」的空白页。
     function onLinkClick(event) {
@@ -113,14 +140,68 @@ var __kmBridge = (() => {
         const anchor = findLinkAnchor(event);
         if (!anchor) return;
 
-        const { raw, resolved } = readAnchorHref(anchor);
+        const { raw } = readAnchorHref(anchor);
         if (raw.startsWith("#")) return;
 
         event.preventDefault();
         event.stopPropagation();
-        if (!/^(https?:|mailto:)/i.test(raw)) return;
-        if (!/^(https?:|mailto:)/i.test(resolved)) return;
-        sendAction("open-link:" + resolved);
+        const href = extractNavigableHref(anchor);
+        if (href) sendAction("open-link:" + href);
+    }
+
+    // ── 链接悬停预览条（单封邮件、独立阅读窗与会话卡片共用）──
+    let linkPreviewEl = null;
+    let linkPreviewStyleInstalled = false;
+
+    function ensureLinkPreviewStyle() {
+        if (linkPreviewStyleInstalled) return;
+        linkPreviewStyleInstalled = true;
+        const style = docCreateElement.call(document, "style");
+        style.textContent =
+            ".km-link-preview{position:fixed;left:12px;bottom:10px;z-index:9998;max-width:75vw;" +
+            "padding:4px 10px;border-radius:6px;background:var(--km-raised,Canvas);" +
+            "border:1px solid var(--km-border,rgba(128,128,128,.35));" +
+            "box-shadow:0 2px 8px rgba(0,0,0,.15);color:var(--km-muted,CanvasText);" +
+            "font:11px/1.35 system-ui,sans-serif;white-space:nowrap;overflow:hidden;" +
+            "text-overflow:ellipsis;pointer-events:none;opacity:0;transition:opacity 100ms ease;}" +
+            ".km-link-preview.on{opacity:1;}";
+        (document.documentElement || document.body).appendChild(style);
+    }
+
+    function showLinkPreview(href) {
+        if (!href || !/^(https?:|mailto:)/i.test(href)) {
+            hideLinkPreview();
+            return;
+        }
+        ensureLinkPreviewStyle();
+        if (!linkPreviewEl) {
+            linkPreviewEl = docCreateElement.call(document, "div");
+            linkPreviewEl.className = "km-link-preview";
+            document.body.appendChild(linkPreviewEl);
+        }
+        linkPreviewEl.textContent = href;
+        linkPreviewEl.classList.add("on");
+    }
+
+    function hideLinkPreview() {
+        if (linkPreviewEl) {
+            linkPreviewEl.classList.remove("on");
+        }
+    }
+
+    function onFrameHover(event) {
+        const anchor = findLinkAnchor(event);
+        const href = extractNavigableHref(anchor);
+        if (!href) {
+            hideLinkPreview();
+            return;
+        }
+        showLinkPreview(href);
+    }
+
+    function bindFrameLinkPreview(doc) {
+        addListener.call(doc, "mousemove", onFrameHover, { passive: true });
+        addListener.call(doc, "mouseleave", hideLinkPreview, { passive: true });
     }
 
     const EXPLICIT_QUOTE_SELECTOR = '.gmail_quote, #divRplyFwdMsg, #appendonsend, blockquote[type="cite"], .yahoo_quoted';
@@ -282,12 +363,60 @@ var __kmBridge = (() => {
     // ── 正文右键/快捷键复制（sandbox iframe 内 Chromium 默认复制不可靠，统一由外层受信文档接管）──
     let ctxMenu = null;
     let ctxStyleInstalled = false;
+    let menuOpenNotified = false;
+    let lastEditableFocus = false;
+
+    function notifyMenuOpen(open) {
+        const next = Boolean(open);
+        if (menuOpenNotified === next) return;
+        menuOpenNotified = next;
+        sendAction("menu-open:" + (next ? "1" : "0"));
+    }
+
+    function reportEditableFocus(focused) {
+        const next = Boolean(focused);
+        if (lastEditableFocus === next) return;
+        lastEditableFocus = next;
+        sendAction("editable-focus:" + (next ? "1" : "0"));
+    }
+
+    function isEditableTarget(target) {
+        let el = target;
+        while (el && nodeGetType.call(el) !== 1) {
+            el = nodeGetParent.call(el);
+        }
+        if (!el) return false;
+        try {
+            const tag = elGetTagName.call(el);
+            if (tag === "INPUT") {
+                return !(inputGetReadOnly && inputGetReadOnly.call(el))
+                    && !(inputGetDisabled && inputGetDisabled.call(el));
+            }
+            if (tag === "TEXTAREA") {
+                return !(textAreaGetReadOnly && textAreaGetReadOnly.call(el))
+                    && !(textAreaGetDisabled && textAreaGetDisabled.call(el));
+            }
+            if (tag === "SELECT") {
+                return !(selectGetDisabled && selectGetDisabled.call(el));
+            }
+            if (htmlElIsContentEditable && htmlElIsContentEditable.call(el)) {
+                return true;
+            }
+            return Boolean(elClosest.call(
+                el,
+                'input:not([readonly]):not([disabled]), textarea:not([readonly]):not([disabled]), select:not([disabled]), [contenteditable]:not([contenteditable="false"])'
+            ));
+        } catch (_) {
+            return false;
+        }
+    }
 
     function closeContextMenu() {
         if (ctxMenu) {
             ctxMenu.remove();
             ctxMenu = null;
         }
+        notifyMenuOpen(false);
     }
 
     function ensureContextMenuStyle() {
@@ -295,28 +424,78 @@ var __kmBridge = (() => {
         ctxStyleInstalled = true;
         const style = docCreateElement.call(document, "style");
         style.textContent =
-            ".km-ctx-menu{position:fixed;z-index:99999;min-width:88px;padding:4px;border-radius:8px;" +
+            ".km-ctx-menu{position:fixed;z-index:99999;min-width:116px;padding:4px;border-radius:8px;" +
             "display:flex;flex-direction:column;gap:2px;background:Canvas;color:CanvasText;" +
             "border:1px solid rgba(128,128,128,.4);box-shadow:0 6px 20px rgba(0,0,0,.22);" +
             "font:13px/1.35 system-ui,sans-serif;}" +
             ".km-ctx-menu button{appearance:none;border:0;background:transparent;color:inherit;" +
-            "text-align:left;padding:6px 12px;border-radius:6px;font:inherit;cursor:pointer;}" +
-            ".km-ctx-menu button:hover{background:rgba(128,128,128,.18);}";
+            "text-align:left;padding:6px 12px;border-radius:6px;font:inherit;cursor:pointer;white-space:nowrap;}" +
+            ".km-ctx-menu button:hover{background:rgba(128,128,128,.18);}" +
+            ".km-ctx-sep{height:1px;background:rgba(128,128,128,.25);margin:3px 6px;}";
         (document.documentElement || document.body).appendChild(style);
     }
 
-    function showSelectionContextMenu(frame, doc, event) {
-        let text = "";
+    function getSelectedText(doc) {
         try {
             const sel = docGetSelection.call(doc);
             if (sel && !sel.isCollapsed) {
-                text = String(sel);
+                return String(sel);
             }
         } catch (_) {}
-        if (!text) return false;
+        return "";
+    }
+
+    function selectAllInDoc(doc) {
+        try {
+            const sel = docGetSelection.call(doc);
+            const body = docGetBody.call(doc) || docGetElement.call(doc);
+            if (sel && body && docCreateRange && rangeSelectNodeContents && selRemoveAllRanges && selAddRange) {
+                const range = docCreateRange.call(doc);
+                rangeSelectNodeContents.call(range, body);
+                selRemoveAllRanges.call(sel);
+                selAddRange.call(sel, range);
+            }
+        } catch (_) {}
+    }
+
+    function showContextMenu(frame, doc, event) {
+        if (!event.isTrusted) return false;
         event.preventDefault();
         event.stopPropagation();
+        hideLinkPreview();
         closeContextMenu();
+
+        const anchor = findLinkAnchor(event);
+        const linkHref = extractNavigableHref(anchor);
+        const selectedText = getSelectedText(doc);
+
+        const items = [];
+        if (linkHref) {
+            items.push(
+                {
+                    label: "打开链接",
+                    onClick: () => sendAction("open-link:" + linkHref),
+                },
+                {
+                    label: "复制链接地址",
+                    onClick: () => sendAction("copy-selection:" + linkHref),
+                }
+            );
+        }
+        if (selectedText) {
+            if (items.length > 0) items.push({ sep: true });
+            items.push({
+                label: "复制",
+                onClick: () => sendAction("copy-selection:" + selectedText),
+            });
+        }
+        if (items.length === 0) {
+            items.push({
+                label: "全选",
+                onClick: () => selectAllInDoc(doc),
+            });
+        }
+
         ensureContextMenuStyle();
 
         let baseX = event.clientX;
@@ -331,18 +510,25 @@ var __kmBridge = (() => {
 
         const menu = docCreateElement.call(document, "div");
         menu.className = "km-ctx-menu";
-        const btn = docCreateElement.call(document, "button");
-        btn.type = "button";
-        btn.textContent = "复制";
-        addListener.call(btn, "click", (clickEvent) => {
-            if (!clickEvent.isTrusted) return;
-            clickEvent.preventDefault();
-            clickEvent.stopPropagation();
-            closeContextMenu();
-            // WebView2 自身剪贴板写入在本应用中不可靠，交给宿主持久化写系统剪贴板。
-            sendAction("copy-selection:" + text);
-        });
-        menu.appendChild(btn);
+        for (const item of items) {
+            if (item.sep) {
+                const sep = docCreateElement.call(document, "div");
+                sep.className = "km-ctx-sep";
+                menu.appendChild(sep);
+                continue;
+            }
+            const btn = docCreateElement.call(document, "button");
+            btn.type = "button";
+            btn.textContent = item.label;
+            addListener.call(btn, "click", (clickEvent) => {
+                if (!clickEvent.isTrusted) return;
+                clickEvent.preventDefault();
+                clickEvent.stopPropagation();
+                closeContextMenu();
+                item.onClick();
+            });
+            menu.appendChild(btn);
+        }
         document.body.appendChild(menu);
 
         const menuRect = menu.getBoundingClientRect();
@@ -355,6 +541,7 @@ var __kmBridge = (() => {
         menu.style.left = Math.round(left) + "px";
         menu.style.top = Math.round(top) + "px";
         ctxMenu = menu;
+        notifyMenuOpen(true);
         return true;
     }
 
@@ -368,13 +555,7 @@ var __kmBridge = (() => {
 
     // 选中文本经 postMessage 交给宿主写系统剪贴板（WebView2 内 JS 复制不可靠）。
     function sendSelectionCopy(doc, event) {
-        let selected = "";
-        try {
-            const sel = docGetSelection.call(doc);
-            if (sel && !sel.isCollapsed) selected = String(sel);
-        } catch (_) {
-            return false;
-        }
+        const selected = getSelectedText(doc);
         if (!selected) return false;
         event.preventDefault();
         event.stopPropagation();
@@ -383,22 +564,32 @@ var __kmBridge = (() => {
         return true;
     }
 
-    // 为正文 iframe 文档绑定右键复制菜单与 Ctrl+C（均走宿主剪贴板通道）。
+    // 为正文 iframe 文档绑定右键菜单、Ctrl+C 与可编辑态焦点跟踪。
     function bindFrameContextMenu(frame, doc) {
         addListener.call(doc, "contextmenu", (event) => {
-            showSelectionContextMenu(frame, doc, event);
+            showContextMenu(frame, doc, event);
         }, true);
         addListener.call(doc, "mousedown", (event) => {
             if (event.button !== 2) closeContextMenu();
         }, true);
         addListener.call(doc, "keydown", (event) => {
+            if (event.key === "Escape") {
+                closeContextMenu();
+                return;
+            }
             if (isCopyShortcut(event)) sendSelectionCopy(doc, event);
+        }, true);
+        addListener.call(doc, "focusin", (event) => {
+            reportEditableFocus(isEditableTarget(event.target));
+        }, true);
+        addListener.call(doc, "focusout", (event) => {
+            reportEditableFocus(event.relatedTarget ? isEditableTarget(event.relatedTarget) : false);
         }, true);
     }
 
-    // 外层受信文档自身（如“查看原文”等纯文本）也接管有选区时的右键复制与 Ctrl+C。
+    // 外层受信文档自身（如“查看原文”等纯文本）也接管右键菜单、Ctrl+C 与焦点跟踪。
     addListener.call(document, "contextmenu", (event) => {
-        showSelectionContextMenu(null, document, event);
+        showContextMenu(null, document, event);
     }, true);
     addListener.call(document, "mousedown", (event) => {
         if (ctxMenu && !ctxMenu.contains(event.target)) closeContextMenu();
@@ -410,27 +601,48 @@ var __kmBridge = (() => {
         }
         if (isCopyShortcut(event)) sendSelectionCopy(document, event);
     }, true);
+    addListener.call(document, "focusin", (event) => {
+        reportEditableFocus(isEditableTarget(event.target));
+    }, true);
+    addListener.call(document, "focusout", (event) => {
+        reportEditableFocus(event.relatedTarget ? isEditableTarget(event.relatedTarget) : false);
+    }, true);
     addListener.call(window, "scroll", closeContextMenu, true);
+    addListener.call(window, "blur", () => {
+        closeContextMenu();
+        hideLinkPreview();
+        reportEditableFocus(false);
+    }, true);
 
     return {
         sendAction,
         bindFrameContextMenu,
+        bindFrameLinkPreview,
+        notifyMenuOpen,
         docGetSelection,
         docGetBody,
         docGetElement,
+        docGetScrollingElement,
         docGetUrl,
         docGetReadyState,
         elGetRect,
+        elGetScrollTop,
+        elSetScrollTop,
+        elGetClientHeight,
         elGetScrollHeight,
         cssGetPropertyValue,
         cssSetProperty,
         addListener,
         frameGetDoc,
+        frameGetWin,
         winGetComputedStyle,
         getElStyle,
         findLinkAnchor,
         readAnchorHref,
         onLinkClick,
+        showLinkPreview,
+        hideLinkPreview,
+        onFrameHover,
         foldReplyQuote,
     };
 })();
