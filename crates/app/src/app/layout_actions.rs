@@ -2433,11 +2433,7 @@ impl Render for HylkiApp {
                         this.refresh_reader_find_highlights(cx);
                     }
                     SearchTarget::MessageListSearch => {
-                        this.search_open = true;
-                        this.search_input.update(cx, |state, cx| {
-                            state.focus(window, cx);
-                        });
-                        cx.notify();
+                        this.open_search(window, cx);
                     }
                     SearchTarget::None => {}
                 }
@@ -2779,6 +2775,10 @@ impl Render for HylkiApp {
                 }) && !this.is_text_input_focused(window, cx)
                 {
                     this.undo_latest_pending_send(window, cx);
+                } else if this.main_view == MainContentView::Mail
+                    && (this.search_open || !this.search_query.is_empty())
+                {
+                    this.clear_and_close_search(window, cx);
                 } else if !this.selected_message_ids.is_empty() {
                     this.clear_message_selection(cx);
                 }

@@ -37,7 +37,7 @@ use gpui_kit::{
 };
 use kitemail_mail_core::cache::TagItem;
 use kitemail_mail_core::config::ListColumn;
-use kitemail_mail_core::{LocalDraft, MessageSort, MessageSummary, SearchScope};
+use kitemail_mail_core::{LocalDraft, MessageSort, MessageSummary, QuickFilterSet, SearchScope};
 
 use crate::app::{
     ColumnResizeDrag, CurrentView, HylkiApp, PendingRowAction, ReaderPosition, RightPaneMode,
@@ -2308,6 +2308,16 @@ pub(crate) fn render(
         !drafts_view && !cross_folder_search && app.current_view_has_more_remote();
     let has_more = has_more_local || has_more_remote;
     let is_loading_more = !drafts_view && (app.loading_more_local || app.loading_more_remote);
+    let is_initial_loading = !drafts_view && !has_visible_rows && app.is_list_initial_loading();
+    let active_filter_chips = if drafts_view {
+        Vec::new()
+    } else {
+        extract_active_filter_chips(
+            quick_filters,
+            app.active_tag_filter.as_deref(),
+            app.filter_range_days(),
+        )
+    };
 
     let viewport_width = app.list_state.viewport_bounds().size.width;
     if has_visible_rows
@@ -2470,10 +2480,12 @@ pub(crate) fn render(
                             .icon(IconName::Search)
                             .tooltip("搜索邮件（Ctrl+F）")
                             .selected(search_open)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                // 再点 🔍 收起（有搜索词时范围胶囊行保持显示）。
-                                this.search_open = !this.search_open;
-                                cx.notify();
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if this.search_open {
+                                    this.clear_and_close_search(window, cx);
+                                } else {
+                                    this.open_search(window, cx);
+                                }
                             })),
                     )
                 })
@@ -2513,6 +2525,10 @@ pub(crate) fn render(
                 &p,
                 cx,
             ))
+        })
+        // 活跃筛选条件胶囊栏（可逐项关闭，并支持一键全部清除）。
+        .when(!active_filter_chips.is_empty(), |el| {
+            el.child(render_active_filter_bar(&active_filter_chips, &p, cx))
         })
         // 多选批量操作条（Ctrl+点击选中 > 1 封邮件时出现，可配置置顶或置底）。
         .when(show_bulk_bar && !bulk_bottom, |el| {
@@ -2568,7 +2584,24 @@ pub(crate) fn render(
                 .on_scroll(cx.listener(|this, _, _, cx| {
                     this.maybe_preload_more(cx);
                 }))
-                .when(!has_visible_rows, |el| {
+                .when(!has_visible_rows && is_initial_loading, |el| {
+                    el.child(
+                        v_flex()
+                            .size_full()
+                            .items_center()
+                            .justify_center()
+                            .gap_1p5()
+                            .child(
+                                Icon::new(IconName::RefreshCw)
+                                    .with_size(px(24.0))
+                                    .text_color(muted_fg),
+                            )
+                            .child(div().text_sm().text_color(muted_fg).child("正在加载邮件…")),
+                    )
+                })
+                .when(!has_visible_rows && !is_initial_loading, |el| {
+                    let show_clear_search = !drafts_view && has_search_query;
+                    let show_clear_filters = !drafts_view && !active_filter_chips.is_empty();
                     el.child(
                         v_flex()
                             .size_full()
@@ -2583,6 +2616,38 @@ pub(crate) fn render(
                             .child(div().text_sm().text_color(muted_fg).child(empty_title))
                             .when(!empty_hint.is_empty(), |el| {
                                 el.child(div().text_xs().text_color(muted_fg).child(empty_hint))
+                            })
+                            .when(show_clear_search || show_clear_filters, |el| {
+                                el.child(
+                                    h_flex()
+                                        .pt_1p5()
+                                        .gap_2()
+                                        .items_center()
+                                        .when(show_clear_search, |row| {
+                                            row.child(
+                                                Button::new("empty-clear-search")
+                                                    .ghost()
+                                                    .compact()
+                                                    .label("清除搜索")
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.clear_and_close_search(window, cx);
+                                                        },
+                                                    )),
+                                            )
+                                        })
+                                        .when(show_clear_filters, |row| {
+                                            row.child(
+                                                Button::new("empty-clear-filters")
+                                                    .ghost()
+                                                    .compact()
+                                                    .label("清除筛选")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.clear_all_list_filters(cx);
+                                                    })),
+                                            )
+                                        }),
+                                )
                             }),
                     )
                 })
@@ -2859,6 +2924,29 @@ pub(crate) fn render(
                         .with_sizing_behavior(ListSizingBehavior::Auto),
                     )
                     .child(Scrollbar::vertical(&app.list_state))
+                    .when(is_loading_more, |el| {
+                        el.child(
+                            h_flex()
+                                .id("list-loading-more-bar")
+                                .w_full()
+                                .py_1()
+                                .px_2()
+                                .gap_1p5()
+                                .items_center()
+                                .justify_center()
+                                .border_t_1()
+                                .border_color(border)
+                                .bg(surface)
+                                .text_xs()
+                                .text_color(muted_fg)
+                                .child(
+                                    Icon::new(IconName::RefreshCw)
+                                        .with_size(px(12.0))
+                                        .text_color(muted_fg),
+                                )
+                                .child("正在加载更多邮件…"),
+                        )
+                    })
                 })
         })
         .when(show_bulk_bar && bulk_bottom, |el| {
@@ -2898,6 +2986,7 @@ fn render_search_bar(
     p: &theme::HylkiPalette,
     cx: &mut Context<HylkiApp>,
 ) -> gpui_kit::AnyElement {
+    let has_query = !app.search_query.is_empty();
     h_flex()
         .h(px(34.0))
         .flex_shrink_0()
@@ -2908,19 +2997,10 @@ fn render_search_bar(
         .when(!bottom, |el| el.border_b_1())
         .border_color(p.border)
         .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-            // Esc 清空搜索并收起；Enter 在搜索词长度 >= 2 时触发服务端在线搜索。
+            // Esc 阻止冒泡并清空搜索收起；Enter 在搜索词长度 >= 2 时触发服务端在线搜索。
             if event.keystroke.key == "escape" {
-                this.search_open = false;
-                this.search_input.update(cx, |s, cx| {
-                    s.set_value("", window, cx);
-                });
-                this.search_query = String::new();
-                // Esc 清空搜索：同时清除智能文件夹激活状态与绑定账号作用域。
-                this.active_smart_folder_id = None;
-                this.search_account_id = None;
-                this.clear_server_search();
-                this.reset_list_pagination();
-                this.reload_current_page(cx);
+                cx.stop_propagation();
+                this.clear_and_close_search(window, cx);
             } else if event.keystroke.key == "enter" {
                 this.trigger_server_search(cx);
             }
@@ -2931,6 +3011,18 @@ fn render_search_bar(
                 .min_w_0()
                 .child(Input::new(&app.search_input)),
         )
+        .when(has_query, |bar| {
+            bar.child(
+                Button::new("search-clear-btn")
+                    .ghost()
+                    .compact()
+                    .icon(IconName::X)
+                    .tooltip("清除搜索（Esc）")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.clear_and_close_search(window, cx);
+                    })),
+            )
+        })
         .child(
             div()
                 .id("search-scope-this")
@@ -3514,4 +3606,190 @@ mod tests {
         };
         assert_eq!(visible_message_ids_from_model(&model), vec![101, 102, 201]);
     }
+
+    #[test]
+    fn extract_active_filter_chips_includes_quick_filters_dates_and_tag() {
+        assert!(
+            extract_active_filter_chips(QuickFilterSet::default(), None, [None, None]).is_empty()
+        );
+
+        let filters = QuickFilterSet {
+            unread: true,
+            has_attachment: true,
+            date_from_ts: Some(1),
+            date_to_ts: Some(2),
+            ..QuickFilterSet::default()
+        };
+        let from = chrono::NaiveDate::from_ymd_opt(2026, 4, 1);
+        let to = chrono::NaiveDate::from_ymd_opt(2026, 4, 15);
+        let chips = extract_active_filter_chips(filters, Some("工作"), [from, to]);
+
+        let labels: Vec<&str> = chips.iter().map(|c| c.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec!["仅未读", "含附件", "2026-04-01 ~ 2026-04-15", "标签：工作"]
+        );
+        assert_eq!(chips[0].kind, ActiveFilterChipKind::Unread);
+        assert_eq!(chips[1].kind, ActiveFilterChipKind::HasAttachment);
+        assert_eq!(chips[2].kind, ActiveFilterChipKind::DateRange);
+        assert_eq!(chips[3].kind, ActiveFilterChipKind::Tag("工作".to_string()));
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ActiveFilterChipKind {
+    Unread,
+    Starred,
+    HasAttachment,
+    ToMe,
+    FromContacts,
+    HighImportance,
+    Tagged,
+    Today,
+    DateRange,
+    Tag(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ActiveFilterChip {
+    pub(crate) kind: ActiveFilterChipKind,
+    pub(crate) label: String,
+}
+
+pub(crate) fn extract_active_filter_chips(
+    filters: QuickFilterSet,
+    active_tag_filter: Option<&str>,
+    date_range: [Option<chrono::NaiveDate>; 2],
+) -> Vec<ActiveFilterChip> {
+    let mut chips = Vec::new();
+    let bool_items = [
+        (filters.unread, ActiveFilterChipKind::Unread, "仅未读"),
+        (filters.starred, ActiveFilterChipKind::Starred, "仅星标"),
+        (
+            filters.has_attachment,
+            ActiveFilterChipKind::HasAttachment,
+            "含附件",
+        ),
+        (filters.to_me, ActiveFilterChipKind::ToMe, "直接发给我"),
+        (
+            filters.from_contacts,
+            ActiveFilterChipKind::FromContacts,
+            "来自联系人",
+        ),
+        (
+            filters.high_importance,
+            ActiveFilterChipKind::HighImportance,
+            "高优先级",
+        ),
+        (filters.tagged, ActiveFilterChipKind::Tagged, "含标签"),
+        (filters.today, ActiveFilterChipKind::Today, "今天"),
+    ];
+    for (enabled, kind, label) in bool_items {
+        if enabled {
+            chips.push(ActiveFilterChip {
+                kind,
+                label: label.to_string(),
+            });
+        }
+    }
+    if filters.date_from_ts.is_some() || filters.date_to_ts.is_some() {
+        let label = match date_range {
+            [Some(from), Some(to)] => {
+                format!("{} ~ {}", from.format("%Y-%m-%d"), to.format("%Y-%m-%d"))
+            }
+            [Some(from), None] => format!("{} 起", from.format("%Y-%m-%d")),
+            [None, Some(to)] => format!("至 {}", to.format("%Y-%m-%d")),
+            [None, None] => "日期范围".to_string(),
+        };
+        chips.push(ActiveFilterChip {
+            kind: ActiveFilterChipKind::DateRange,
+            label,
+        });
+    }
+    if let Some(tag) = active_tag_filter.filter(|t| !t.trim().is_empty()) {
+        chips.push(ActiveFilterChip {
+            kind: ActiveFilterChipKind::Tag(tag.to_string()),
+            label: format!("标签：{tag}"),
+        });
+    }
+    chips
+}
+
+fn clear_active_filter_chip(
+    app: &mut HylkiApp,
+    kind: ActiveFilterChipKind,
+    cx: &mut Context<HylkiApp>,
+) {
+    match kind {
+        ActiveFilterChipKind::Unread => app.toggle_quick_filter_unread(cx),
+        ActiveFilterChipKind::Starred => app.toggle_quick_filter_starred(cx),
+        ActiveFilterChipKind::HasAttachment => app.toggle_quick_filter_attachment(cx),
+        ActiveFilterChipKind::ToMe => app.toggle_quick_filter_to_me(cx),
+        ActiveFilterChipKind::FromContacts => app.toggle_quick_filter_from_contacts(cx),
+        ActiveFilterChipKind::HighImportance => app.toggle_quick_filter_high_importance(cx),
+        ActiveFilterChipKind::Tagged => app.toggle_quick_filter_tagged(cx),
+        ActiveFilterChipKind::Today => app.toggle_quick_filter_today(cx),
+        ActiveFilterChipKind::DateRange => app.clear_filter_dates(cx),
+        ActiveFilterChipKind::Tag(tag) => app.toggle_sidebar_tag_filter(tag, cx),
+    }
+}
+
+fn render_active_filter_bar(
+    chips: &[ActiveFilterChip],
+    p: &theme::HylkiPalette,
+    cx: &mut Context<HylkiApp>,
+) -> gpui_kit::AnyElement {
+    let show_clear_all = chips.len() > 1;
+    let mut row = h_flex()
+        .w_full()
+        .flex_shrink_0()
+        .flex_wrap()
+        .px_2()
+        .py_1()
+        .gap_1()
+        .items_center()
+        .border_b_1()
+        .border_color(p.border);
+
+    for (ix, chip) in chips.iter().enumerate() {
+        let kind = chip.kind.clone();
+        row = row.child(
+            h_flex()
+                .id(("active-filter-chip", ix))
+                .px_2()
+                .py_0p5()
+                .gap_1()
+                .items_center()
+                .rounded_full()
+                .bg(p.accent_soft())
+                .text_xs()
+                .text_color(p.text)
+                .child(SharedString::from(chip.label.clone()))
+                .child(
+                    div()
+                        .id(("active-filter-chip-close", ix))
+                        .cursor_pointer()
+                        .text_color(p.text_muted)
+                        .hover(|s| s.text_color(p.text))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            clear_active_filter_chip(this, kind.clone(), cx);
+                        }))
+                        .child("×"),
+                ),
+        );
+    }
+
+    if show_clear_all {
+        row = row.child(
+            Button::new("active-filter-clear-all")
+                .ghost()
+                .compact()
+                .label("全部清除")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.clear_all_list_filters(cx);
+                })),
+        );
+    }
+
+    row.into_any_element()
 }

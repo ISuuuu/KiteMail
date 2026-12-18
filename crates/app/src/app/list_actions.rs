@@ -2352,7 +2352,7 @@ impl HylkiApp {
     }
 
     /// 日历点击某日：写入当前编辑端（两端均未编辑时先设起始日），
-    /// 该端变为编辑端（对齐 Linux DateRange 点击语义）。
+    /// 选完起始日后自动切到结束日（对齐 Linux DateRange 点击语义）。
     pub(crate) fn set_filter_date_day(&mut self, day: chrono::NaiveDate, cx: &mut Context<Self>) {
         let end = self.filter_date_editing.unwrap_or(DateEnd::From);
         let [mut from, mut to] = self.filter_range_days();
@@ -2360,7 +2360,7 @@ impl HylkiApp {
             DateEnd::From => from = Some(day),
             DateEnd::To => to = Some(day),
         }
-        self.filter_date_editing = Some(end);
+        self.filter_date_editing = Some(next_filter_date_editing(Some(end)));
         self.apply_filter_date_days(from, to, cx);
     }
 
@@ -2774,10 +2774,63 @@ impl HylkiApp {
         cx.notify();
     }
 
+    pub(crate) fn is_list_initial_loading(&self) -> bool {
+        !self.list_session.inflight_page_requests.is_empty() || self.server_search_loading
+    }
+
     pub(crate) fn clear_quick_filters(&mut self, cx: &mut Context<Self>) {
         self.quick_filters.clear();
+        self.filter_date_editing = None;
         self.reset_list_pagination();
         self.reload_current_page(cx);
+    }
+
+    /// 清除所有列表筛选（含快捷筛选、日期编辑态与侧栏标签筛选）。
+    pub(crate) fn clear_all_list_filters(&mut self, cx: &mut Context<Self>) {
+        self.quick_filters.clear();
+        self.filter_date_editing = None;
+        if self.active_tag_filter.take().is_some() && self.search_query.trim().is_empty() {
+            self.search_scope = SearchScope::ThisFolder;
+        }
+        self.reset_list_pagination();
+        self.reload_current_page(cx);
+    }
+
+    /// 展开列表搜索栏并聚焦输入框。
+    pub(crate) fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_open = true;
+        self.search_input.update(cx, |s, cx| {
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// 清空搜索词、复位 search_scope 并关闭搜索栏（去重为单次重载，避免双重重载）。
+    pub(crate) fn clear_and_close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let plan = compute_clear_and_close_search_plan(
+            &self.search_query,
+            self.search_scope,
+            self.active_tag_filter.is_some(),
+            self.active_smart_folder_id.is_some(),
+            self.search_account_id.is_some(),
+            !self.server_search_results.is_empty(),
+        );
+        self.search_open = false;
+        // 先清空 search_query 再同步 InputState，避免 InputEvent::Change 触发二次重载。
+        self.search_query.clear();
+        self.search_input.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+        });
+        self.active_smart_folder_id = None;
+        self.search_account_id = None;
+        self.search_scope = plan.next_scope;
+        self.clear_server_search();
+        if plan.needs_reload {
+            self.reset_list_pagination();
+            self.reload_current_page(cx);
+        } else {
+            cx.notify();
+        }
     }
 
     pub(crate) fn set_search_scope(&mut self, scope: SearchScope, cx: &mut Context<Self>) {
@@ -3825,5 +3878,126 @@ mod archive_export_tests {
             &thread_children
         )
         .is_empty());
+    }
+}
+
+/// 选完起始日期后自动切换到结束日，结束日保持在结束端。
+pub(crate) fn next_filter_date_editing(current: Option<DateEnd>) -> DateEnd {
+    match current.unwrap_or(DateEnd::From) {
+        DateEnd::From => DateEnd::To,
+        DateEnd::To => DateEnd::To,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ClearSearchPlan {
+    pub(crate) next_scope: SearchScope,
+    pub(crate) needs_reload: bool,
+}
+
+pub(crate) fn compute_clear_and_close_search_plan(
+    search_query: &str,
+    current_scope: SearchScope,
+    has_active_tag_filter: bool,
+    has_smart_folder: bool,
+    has_search_account: bool,
+    has_server_results: bool,
+) -> ClearSearchPlan {
+    let next_scope = if has_active_tag_filter {
+        SearchScope::AllFolders
+    } else {
+        SearchScope::ThisFolder
+    };
+    let needs_reload = !search_query.is_empty()
+        || has_smart_folder
+        || has_search_account
+        || has_server_results
+        || current_scope != next_scope;
+    ClearSearchPlan {
+        next_scope,
+        needs_reload,
+    }
+}
+
+#[cfg(test)]
+mod search_and_date_tests {
+    use super::*;
+
+    #[test]
+    fn selecting_from_date_switches_editing_end_to_to() {
+        assert_eq!(next_filter_date_editing(None), DateEnd::To);
+        assert_eq!(next_filter_date_editing(Some(DateEnd::From)), DateEnd::To);
+        assert_eq!(next_filter_date_editing(Some(DateEnd::To)), DateEnd::To);
+    }
+
+    #[test]
+    fn clear_and_close_search_plan_resets_scope_and_dedups_reload() {
+        // 无搜索词且 scope 已是默认：无需重载。
+        let idle = compute_clear_and_close_search_plan(
+            "",
+            SearchScope::ThisFolder,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(
+            idle,
+            ClearSearchPlan {
+                next_scope: SearchScope::ThisFolder,
+                needs_reload: false,
+            }
+        );
+
+        // 有搜索词且无标签筛选：复位为 ThisFolder 并触发单次重载。
+        let with_query = compute_clear_and_close_search_plan(
+            "invoice",
+            SearchScope::AllFolders,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(
+            with_query,
+            ClearSearchPlan {
+                next_scope: SearchScope::ThisFolder,
+                needs_reload: true,
+            }
+        );
+
+        // 存在侧栏标签筛选时保持 AllFolders。
+        let with_tag = compute_clear_and_close_search_plan(
+            "invoice",
+            SearchScope::AllFolders,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(
+            with_tag,
+            ClearSearchPlan {
+                next_scope: SearchScope::AllFolders,
+                needs_reload: true,
+            }
+        );
+
+        // 仅切换了 scope（无搜索词）也应复位并重载。
+        let scope_only = compute_clear_and_close_search_plan(
+            "",
+            SearchScope::AllFolders,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(
+            scope_only,
+            ClearSearchPlan {
+                next_scope: SearchScope::ThisFolder,
+                needs_reload: true,
+            }
+        );
     }
 }
