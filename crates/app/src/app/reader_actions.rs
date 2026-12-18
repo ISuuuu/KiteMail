@@ -1745,17 +1745,38 @@ impl HylkiApp {
                 .background_executor()
                 .spawn(async move { rfd::FileDialog::new().set_file_name(&filename).save_file() })
                 .await;
-            if let Some(dest) = dest {
-                let _ = this.update(cx, |app, cx| {
-                    app.reader_session.downloading_attachment_ids.insert(att_id);
-                    if let Some(ref w) = app.worker {
-                        w.send(MailRequest::SaveAttachment {
-                            attachment_id: att_id,
-                            dest_path: dest,
-                        });
-                    }
-                    cx.notify();
-                });
+            match dest {
+                Some(dest) => {
+                    let _ = this.update(cx, |app, cx| {
+                        if let Some(ref g) = app.gallery {
+                            let path_for_gallery = dest.clone();
+                            g.update(cx, |state, _| {
+                                state.register_pending_save(path_for_gallery, att_id);
+                            });
+                        }
+                        app.reader_session.attachment_item_errors.remove(&att_id);
+                        app.reader_session.downloading_attachment_ids.insert(att_id);
+                        if let Some(ref w) = app.worker {
+                            w.send(MailRequest::SaveAttachment {
+                                attachment_id: att_id,
+                                dest_path: dest,
+                            });
+                        }
+                        cx.notify();
+                    });
+                }
+                None => {
+                    // rfd 取消保存：复位总览页预先点亮的保存中状态，避免按钮永久禁用。
+                    let _ = this.update(cx, |app, cx| {
+                        if let Some(ref g) = app.gallery {
+                            g.update(cx, |state, cx| {
+                                state.set_saving(att_id, false);
+                                cx.notify();
+                            });
+                        }
+                        cx.notify();
+                    });
+                }
             }
         })
         .detach();
@@ -1783,17 +1804,26 @@ impl HylkiApp {
                 .background_executor()
                 .spawn(async move { rfd::FileDialog::new().pick_folder() })
                 .await;
-            if let Some(dest_dir) = dest_dir {
-                let _ = this.update(cx, |app, cx| {
-                    app.reader_session.saving_all_attachments = true;
-                    if let Some(ref w) = app.worker {
-                        w.send(MailRequest::SaveAllAttachments {
-                            attachment_ids,
-                            dest_dir,
-                        });
-                    }
-                    cx.notify();
-                });
+            match dest_dir {
+                Some(dest_dir) => {
+                    let _ = this.update(cx, |app, cx| {
+                        app.reader_session.saving_all_attachments = true;
+                        if let Some(ref w) = app.worker {
+                            w.send(MailRequest::SaveAllAttachments {
+                                attachment_ids,
+                                dest_dir,
+                            });
+                        }
+                        cx.notify();
+                    });
+                }
+                None => {
+                    // rfd 取消选择目录：确保批量保存状态保持/复位为非进行中。
+                    let _ = this.update(cx, |app, cx| {
+                        app.reader_session.saving_all_attachments = false;
+                        cx.notify();
+                    });
+                }
             }
         })
         .detach();
@@ -1974,15 +2004,164 @@ impl HylkiApp {
         mime_type: String,
         cx: &mut Context<Self>,
     ) {
+        let status =
+            if self.demo_mode || attachment_drawer::image_format_for_mime(&mime_type).is_none() {
+                DrawerImagePreviewStatus::Unsupported
+            } else if let Some(cached) = self
+                .reader_session
+                .attachment_thumb_cache
+                .get(&att_id)
+                .cloned()
+            {
+                DrawerImagePreviewStatus::Loaded(cached)
+            } else if self.worker.is_some() {
+                self.ensure_attachment_thumbnail(att_id, &mime_type, true);
+                DrawerImagePreviewStatus::Loading
+            } else {
+                DrawerImagePreviewStatus::Failed(SharedString::from("邮件后台线程不可用"))
+            };
+        self.reader_session.drawer_image_preview = Some(DrawerImagePreview {
+            attachment_id: att_id,
+            filename,
+            mime_type,
+            status,
+        });
+        cx.notify();
+    }
+
+    /// 重试当前灯箱图片的字节拉取（失败后恢复 Loading 并重新发请求）。
+    pub(crate) fn retry_drawer_image_preview(&mut self, cx: &mut Context<Self>) {
+        let Some((att_id, mime_type)) = self
+            .reader_session
+            .drawer_image_preview
+            .as_ref()
+            .map(|p| (p.attachment_id, p.mime_type.clone()))
+        else {
+            return;
+        };
+        if self.demo_mode || attachment_drawer::image_format_for_mime(&mime_type).is_none() {
+            if let Some(preview) = self.reader_session.drawer_image_preview.as_mut() {
+                preview.status = DrawerImagePreviewStatus::Unsupported;
+            }
+            cx.notify();
+            return;
+        }
         let cached = self
             .reader_session
             .attachment_thumb_cache
             .get(&att_id)
             .cloned();
-        if cached.is_none() {
-            self.ensure_attachment_thumbnail(att_id, &mime_type, true);
+        if let Some(image) = cached {
+            if let Some(preview) = self.reader_session.drawer_image_preview.as_mut() {
+                preview.status = DrawerImagePreviewStatus::Loaded(image);
+            }
+            cx.notify();
+            return;
         }
-        self.reader_session.drawer_image_preview = Some((att_id, filename, cached));
+        let Some(ref w) = self.worker else {
+            if let Some(preview) = self.reader_session.drawer_image_preview.as_mut() {
+                preview.status =
+                    DrawerImagePreviewStatus::Failed(SharedString::from("邮件后台线程不可用"));
+            }
+            cx.notify();
+            return;
+        };
+        if let Some(preview) = self.reader_session.drawer_image_preview.as_mut() {
+            preview.status = DrawerImagePreviewStatus::Loading;
+        }
+        self.reader_session
+            .attachment_thumb_requested
+            .remove(&att_id);
+        w.send(MailRequest::FetchAttachmentBytes {
+            attachment_id: att_id,
+        });
+        cx.notify();
+    }
+
+    /// 当前阅读邮件中的所有可内联预览图片附件（保持抽屉展示顺序）。
+    pub(crate) fn current_reader_image_attachments(&self) -> Vec<(u32, String, String)> {
+        let Some(detail) = self.selected_message.as_ref() else {
+            return Vec::new();
+        };
+        let mut result = Vec::new();
+        if detail.thread_messages.len() > 1 {
+            for tm in &detail.thread_messages {
+                for att in &tm.attachments {
+                    if attachment_drawer::image_format_for_mime(&att.mime_type).is_some() {
+                        result.push((att.id, att.filename.clone(), att.mime_type.clone()));
+                    }
+                }
+            }
+        } else {
+            for att in &detail.attachments {
+                if attachment_drawer::image_format_for_mime(&att.mime_type).is_some() {
+                    result.push((att.id, att.filename.clone(), att.mime_type.clone()));
+                }
+            }
+        }
+        result
+    }
+
+    /// 同邮件多图左右切换（循环）。
+    pub(crate) fn step_drawer_image_preview(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(current_id) = self
+            .reader_session
+            .drawer_image_preview
+            .as_ref()
+            .map(|p| p.attachment_id)
+        else {
+            return;
+        };
+        let images = self.current_reader_image_attachments();
+        if images.len() < 2 {
+            return;
+        }
+        let Some(index) = images.iter().position(|(id, _, _)| *id == current_id) else {
+            return;
+        };
+        let next = (index as isize + delta).rem_euclid(images.len() as isize) as usize;
+        let (id, filename, mime_type) = images[next].clone();
+        self.open_drawer_image_preview(id, filename, mime_type, cx);
+    }
+
+    /// 使用系统默认应用打开单个附件（落盘到临时文件后调用系统打开）。
+    pub(crate) fn open_attachment_with_default_app(
+        &mut self,
+        att_id: u32,
+        filename: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.demo_mode {
+            self.reader_session
+                .attachment_item_errors
+                .insert(att_id, SharedString::from("演示模式下不支持打开附件"));
+            cx.notify();
+            return;
+        }
+        self.reader_session.attachment_item_errors.remove(&att_id);
+        let dest_path = pending_open_temp_path(att_id, filename);
+        if let Some(ref g) = self.gallery {
+            let path_for_gallery = dest_path.clone();
+            g.update(cx, |state, _| {
+                state.register_pending_save(path_for_gallery, att_id);
+            });
+        }
+        self.reader_session
+            .downloading_attachment_ids
+            .insert(att_id);
+        if let Some(ref w) = self.worker {
+            w.send(MailRequest::SaveAttachment {
+                attachment_id: att_id,
+                dest_path,
+            });
+        } else {
+            self.reader_session
+                .downloading_attachment_ids
+                .remove(&att_id);
+            self.reader_session
+                .attachment_item_errors
+                .insert(att_id, SharedString::from("邮件后台线程不可用"));
+        }
         cx.notify();
     }
 
@@ -3482,12 +3661,78 @@ pub(crate) fn normalize_webview_find_result(total: usize, active: usize) -> (usi
     }
 }
 
+/// 用系统默认应用打开临时附件的文件名前缀（原子保存回执据此识别临时文件并打开）。
+const OPEN_TEMP_FILE_PREFIX: &str = "kitemail-open-";
+
+/// 为「使用系统默认应用打开」构造临时落盘路径。
+pub(crate) fn pending_open_temp_path(attachment_id: u32, filename: &str) -> std::path::PathBuf {
+    let safe_name = std::path::Path::new(filename)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.replace(['/', '\\'], "_"))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "attachment".to_string());
+    std::env::temp_dir().join(format!(
+        "{OPEN_TEMP_FILE_PREFIX}{attachment_id}-{safe_name}"
+    ))
+}
+
+/// 从临时打开文件的路径中解析回附件 ID。
+pub(crate) fn parse_pending_open_temp_id(path: &std::path::Path) -> Option<u32> {
+    let name = path.file_name()?.to_str()?;
+    let rest = name.strip_prefix(OPEN_TEMP_FILE_PREFIX)?;
+    rest.split('-').next()?.parse::<u32>().ok()
+}
+
+/// 调用系统默认应用打开本地文件。
+pub(crate) fn launch_file_with_default_app(path: &std::path::Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::core::{w, HSTRING};
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWDEFAULT;
+        let path = HSTRING::from(path.as_os_str());
+        let result = unsafe { ShellExecuteW(None, w!("open"), &path, None, None, SW_SHOWDEFAULT) };
+        let code = result.0 as isize;
+        if code > 32 {
+            Ok(())
+        } else {
+            Err(format!("ShellExecuteW 返回 {code}"))
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        #[cfg(target_os = "macos")]
+        let mut cmd = std::process::Command::new("open");
+        #[cfg(not(target_os = "macos"))]
+        let mut cmd = std::process::Command::new("xdg-open");
+        cmd.arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("启动系统默认应用失败：{e}"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        can_switch_thread_card_in_place, normalize_webview_find_result, reader_modal_occludes_from,
-        reader_webview_base_visible_from, resolve_receipt_from_self,
+        can_switch_thread_card_in_place, normalize_webview_find_result, parse_pending_open_temp_id,
+        pending_open_temp_path, reader_modal_occludes_from, reader_webview_base_visible_from,
+        resolve_receipt_from_self,
     };
+
+    #[test]
+    fn pending_open_temp_path_round_trips_attachment_id() {
+        let path = pending_open_temp_path(42, "../../a\\b.png");
+        assert_eq!(parse_pending_open_temp_id(&path), Some(42));
+        let name = path.file_name().unwrap().to_string_lossy();
+        assert!(name.starts_with("kitemail-open-42-"));
+        assert!(!name.contains('/') && !name.contains('\\'));
+        assert_eq!(
+            parse_pending_open_temp_id(std::path::Path::new("C:/tmp/report.pdf")),
+            None
+        );
+    }
 
     #[test]
     fn resolve_receipt_from_self_matches_display_name_and_bare_address() {

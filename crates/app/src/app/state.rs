@@ -1480,6 +1480,24 @@ pub(crate) struct ComposeSession {
     pub(crate) pgp_encrypt_override: Option<bool>,
 }
 
+/// 附件抽屉图片灯箱的加载状态机（对齐附件总览预览，避免失败后永久停在加载中）。
+#[derive(Clone)]
+pub(crate) enum DrawerImagePreviewStatus {
+    Loading,
+    Loaded(Arc<Image>),
+    Unsupported,
+    Failed(SharedString),
+}
+
+/// 附件抽屉图片灯箱当前项（同邮件多图左右切换时整体替换）。
+#[derive(Clone)]
+pub(crate) struct DrawerImagePreview {
+    pub(crate) attachment_id: u32,
+    pub(crate) filename: String,
+    pub(crate) mime_type: String,
+    pub(crate) status: DrawerImagePreviewStatus,
+}
+
 /// 阅读器详情缓存、页内查找、附件抽屉与回执追踪状态。
 pub(crate) struct ReaderSession {
     /// 每当 `selected_message` 切换或正文/附件/线程顺序原地变更时递增，用于 WebView key O(1) 判等。
@@ -1520,8 +1538,8 @@ pub(crate) struct ReaderSession {
     /// WP-09：正在从服务器剥离中的附件 ID 集合及待二次确认的附件 ID。
     pub(crate) stripping_attachment_ids: HashSet<u32>,
     pub(crate) pending_strip_attachment_id: Option<u32>,
-    /// WP-09：附件抽屉图片点击大图预览 `(attachment_id, filename, image)`。
-    pub(crate) drawer_image_preview: Option<(u32, String, Option<Arc<Image>>)>,
+    /// WP-09：附件抽屉图片点击大图预览状态机。
+    pub(crate) drawer_image_preview: Option<DrawerImagePreview>,
     /// WP-09：阅读器页内查找栏状态与每个卡片的 `TextViewState` 缓存。
     pub(crate) reader_find_open: bool,
     pub(crate) reader_find_input: Entity<InputState>,
