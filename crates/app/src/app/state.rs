@@ -1565,8 +1565,10 @@ pub(crate) struct ListSession {
     pub(crate) pending_remove_account: Option<(u32, String)>,
     /// B-2：列表行菜单挂起的后续动作（等对应正文加载完成后执行）。
     pub(crate) pending_row_action: Option<(u32, PendingRowAction)>,
-    /// F-3：进行中的移动 / 删除 / 归档（成功回执到达后转成 `last_move_undo`）。
-    pub(super) pending_undo: Option<PendingUndo>,
+    /// F-3：进行中的移动 / 删除 / 归档，按 `(account_id, message_id)` 键索引（成功回执到达后转成 `last_move_undo`）。
+    pub(super) pending_undos: HashMap<(u32, u32), PendingUndo>,
+    /// T-12：正在后台移除中的邮件 `(account_id, message_id)`，用于列表乐观隐藏与连按防重。
+    pub(crate) pending_removal_ids: HashSet<(u32, u32)>,
     /// F-3：最近一次可撤销的移动 / 删除 / 归档记录（状态栏撤销条）。
     pub(crate) last_move_undo: Option<UndoRecord>,
     /// 列表请求单调 ID、最新有效世代号与在途请求快照（按 `request_id` 精确匹配，防止乱序覆盖）。

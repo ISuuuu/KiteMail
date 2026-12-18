@@ -3,6 +3,31 @@
 use super::*;
 
 impl HylkiApp {
+    fn finish_message_move_receipt(
+        &mut self,
+        account_id: u32,
+        message_id: u32,
+        dest_folder_path: String,
+        rfc_message_id: String,
+        require_non_empty_dest: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.list_session
+            .pending_removal_ids
+            .remove(&(account_id, message_id));
+        if let Some(record) = complete_pending_undo(
+            &mut self.list_session.pending_undos,
+            account_id,
+            message_id,
+            dest_folder_path,
+            rfc_message_id,
+            require_non_empty_dest,
+        ) {
+            self.set_last_move_undo(record, cx);
+        }
+        self.after_message_moved(account_id, message_id, cx);
+    }
+
     pub(super) fn apply_worker_events(&mut self, events: Vec<WorkerEvent>, cx: &mut Context<Self>) {
         let mut folders_updated = false;
         let mut reload_view_after_folder_sync = false;
@@ -121,6 +146,11 @@ impl HylkiApp {
                     self.list_session
                         .unread_session_retained_ids
                         .retain(|_, aid| *aid != account_id);
+                    rollback_pending_removals(
+                        &mut self.list_session.pending_removal_ids,
+                        &mut self.list_session.pending_undos,
+                        Some(account_id),
+                    );
                     self.syncing_accounts.remove(&account_id);
                     self.account_sync_errors.remove(&account_id);
                     self.expanded_account_errors.remove(&account_id);
@@ -1389,6 +1419,13 @@ impl HylkiApp {
                             .insert(aid, SharedString::from(message.clone()));
                     }
                     self.clear_transient_status_line();
+                    if rollback_pending_removals(
+                        &mut self.list_session.pending_removal_ids,
+                        &mut self.list_session.pending_undos,
+                        account_id,
+                    ) {
+                        self.list_view_cache.invalidate();
+                    }
                     self.push_settings_or_main_toast(
                         account_busy.unwrap_or("worker-error"),
                         ToastKind::Error,
@@ -1459,17 +1496,14 @@ impl HylkiApp {
                             patch.deleted = true;
                         }
                     }
-                    if let Some(pending) = self.list_session.pending_undo.take() {
-                        if pending.account_id == account_id
-                            && pending.message_id == message_id
-                            && !dest_folder_path.is_empty()
-                            && !rfc_message_id.is_empty()
-                        {
-                            let record = pending.into_record(dest_folder_path, rfc_message_id);
-                            self.set_last_move_undo(record, cx);
-                        }
-                    }
-                    self.after_message_moved(account_id, message_id, cx);
+                    self.finish_message_move_receipt(
+                        account_id,
+                        message_id,
+                        dest_folder_path,
+                        rfc_message_id,
+                        true,
+                        cx,
+                    );
                 }
                 WorkerEvent::MessageDeleted {
                     account_id,
@@ -1488,17 +1522,14 @@ impl HylkiApp {
                             .or_default()
                             .deleted = true;
                     }
-                    if let Some(pending) = self.list_session.pending_undo.take() {
-                        if pending.account_id == account_id
-                            && pending.message_id == message_id
-                            && !dest_folder_path.is_empty()
-                            && !rfc_message_id.is_empty()
-                        {
-                            let record = pending.into_record(dest_folder_path, rfc_message_id);
-                            self.set_last_move_undo(record, cx);
-                        }
-                    }
-                    self.after_message_moved(account_id, message_id, cx);
+                    self.finish_message_move_receipt(
+                        account_id,
+                        message_id,
+                        dest_folder_path,
+                        rfc_message_id,
+                        true,
+                        cx,
+                    );
                 }
                 WorkerEvent::MessageMoved {
                     account_id,
@@ -1517,16 +1548,14 @@ impl HylkiApp {
                             .or_default()
                             .folder_path = Some(target_folder_path.clone());
                     }
-                    if let Some(pending) = self.list_session.pending_undo.take() {
-                        if pending.account_id == account_id
-                            && pending.message_id == message_id
-                            && !rfc_message_id.is_empty()
-                        {
-                            let record = pending.into_record(target_folder_path, rfc_message_id);
-                            self.set_last_move_undo(record, cx);
-                        }
-                    }
-                    self.after_message_moved(account_id, message_id, cx);
+                    self.finish_message_move_receipt(
+                        account_id,
+                        message_id,
+                        target_folder_path,
+                        rfc_message_id,
+                        false,
+                        cx,
+                    );
                 }
                 WorkerEvent::AllFoldersSearchLoaded { request_id, page } => {
                     let decision = self.resolve_page_response(
@@ -1897,6 +1926,9 @@ impl HylkiApp {
                         self.clear_selected_message();
                         self.reader_session.selected_message_is_placeholder = false;
                         self.selected_message_ids.clear();
+                        self.selection_anchor_id = None;
+                        self.list_session.pending_removal_ids.clear();
+                        self.list_session.pending_undos.clear();
                         self.reader_session.pending_body_message_id = None;
                         self.reader_session.pending_mark_thread_seen = None;
                         self.reader_session.pending_popout_message_ids.clear();
@@ -2722,6 +2754,43 @@ pub(crate) fn should_close_welcome_settings_popup(
     welcome_settings_popup: bool,
 ) -> bool {
     right_mode == RightPaneMode::Welcome && welcome_settings_popup
+}
+
+/// 按 `(account_id, message_id)` 精确匹配并消耗对应的撤销前半段记录；
+/// 若回执缺少目标路径或 `rfc_message_id`，则仅移除无效槽位并返回 `None`。
+pub(super) fn complete_pending_undo(
+    pending_undos: &mut HashMap<(u32, u32), PendingUndo>,
+    account_id: u32,
+    message_id: u32,
+    dest_folder_path: String,
+    rfc_message_id: String,
+    require_non_empty_dest: bool,
+) -> Option<UndoRecord> {
+    let pending = pending_undos.remove(&(account_id, message_id))?;
+    if rfc_message_id.is_empty() || (require_non_empty_dest && dest_folder_path.is_empty()) {
+        return None;
+    }
+    Some(pending.into_record(dest_folder_path, rfc_message_id))
+}
+
+/// 失败或账号清理时回滚正在移除中的乐观隐藏集合与无效撤销槽，返回是否有隐藏项被恢复。
+pub(super) fn rollback_pending_removals(
+    pending_removal_ids: &mut HashSet<(u32, u32)>,
+    pending_undos: &mut HashMap<(u32, u32), PendingUndo>,
+    account_id: Option<u32>,
+) -> bool {
+    let before = pending_removal_ids.len();
+    match account_id {
+        Some(aid) => {
+            pending_removal_ids.retain(|&(a, _)| a != aid);
+            pending_undos.retain(|&(a, _), _| a != aid);
+        }
+        None => {
+            pending_removal_ids.clear();
+            pending_undos.clear();
+        }
+    }
+    pending_removal_ids.len() != before
 }
 
 /// 判断 `WorkerEvent::Error` 是否应结束当前进行中的 OAuth2 等待状态，

@@ -46,8 +46,23 @@ impl HylkiApp {
             }
         }
         self.list_view_cache.invalidate();
-        if self.selected_message.is_none() {
-            if let Some(first) = self.current_page.items.first().cloned() {
+        if should_auto_select_first_on_page_merge(
+            self.selected_message.is_none(),
+            self.main_view,
+            self.right_mode,
+        ) {
+            if let Some(first) = self
+                .current_page
+                .items
+                .iter()
+                .find(|m| {
+                    !self
+                        .list_session
+                        .pending_removal_ids
+                        .contains(&(m.account_id, m.id))
+                })
+                .cloned()
+            {
                 // L-6：阅读器关闭或设为仅手动标已读时，首屏自动选中不立即标已读；
                 // 延迟模式（"delay"）则调度 2 秒定时器。
                 let can_mark = first.unread
@@ -994,7 +1009,7 @@ impl HylkiApp {
         self.sync_local_seen_state(message_id, true);
     }
 
-    pub(super) fn after_message_moved(
+    pub(super) fn advance_selection_after_removal(
         &mut self,
         account_id: u32,
         message_id: u32,
@@ -1008,25 +1023,33 @@ impl HylkiApp {
             .selected_message
             .as_ref()
             .is_some_and(|m| m.account_id == account_id && m.id == message_id);
-        // 先在旧列表中定位被移除邮件的下标（F-2），再刷新列表。
-        let advance_to = if was_displayed {
-            let len = self.current_page.items.len();
-            self.current_page
-                .items
-                .iter()
-                .position(|m| m.id == message_id)
-                .and_then(|idx| next_index_after_removal(idx, len))
-                .and_then(|next_idx| self.current_page.items.get(next_idx).cloned())
-        } else {
-            None
-        };
-        if was_displayed {
-            self.clear_selected_message();
-            self.reader_session.selected_message_is_placeholder = false;
+        if !was_displayed {
+            return;
         }
+        // 基于当前可见列表（含展开子邮件与服务端搜索结果）定位下一封，避免跳回顶部。
+        let vm = crate::ui::message_list::ensure_view_model(self);
+        let visible = collect_visible_message_rows(
+            &vm.rows,
+            &self.current_page.items,
+            &self.server_search_results,
+            &self.thread_children_cache,
+            &self.list_session.pending_removal_ids,
+        );
+        let advance_to = find_next_visible_after_removal(
+            &visible,
+            account_id,
+            message_id,
+            &self.list_session.pending_removal_ids,
+        );
+        self.clear_selected_message();
+        self.reader_session.selected_message_is_placeholder = false;
         // 先请求相邻邮件正文、后刷新列表：worker 按顺序处理，详情先回、页面后回，
         // 避免 merge_loaded_page 在 selected_message 仍为空时误选第一封。
-        if let Some(next) = advance_to.as_ref() {
+        if let Some((row_ix, next)) = advance_to {
+            self.kbd_cursor_message_id = Some(next.id);
+            self.selection_anchor_id = Some(next.id);
+            let target_row_ix = vm.message_row_map.get(&next.id).copied().unwrap_or(row_ix);
+            self.list_state.scroll_to_reveal_item(target_row_ix);
             self.select_message(
                 next.account_id,
                 next.id,
@@ -1035,7 +1058,18 @@ impl HylkiApp {
                 &next.folder_path,
                 cx,
             );
+        } else if self.kbd_cursor_message_id == Some(message_id) {
+            self.kbd_cursor_message_id = None;
         }
+    }
+
+    pub(super) fn after_message_moved(
+        &mut self,
+        account_id: u32,
+        message_id: u32,
+        cx: &mut Context<Self>,
+    ) {
+        self.advance_selection_after_removal(account_id, message_id, cx);
         self.reload_current_page(cx);
     }
 
@@ -1070,18 +1104,16 @@ impl HylkiApp {
         message_id: u32,
         cx: &mut Context<Self>,
     ) {
-        if self.demo_mode {
-            return;
-        }
-        if let Some(ref w) = self.worker {
-            self.list_session.pending_undo =
-                self.capture_undo_record(account_id, message_id, "已归档");
-            w.send(MailRequest::ArchiveMessage {
+        self.dispatch_optimistic_removal(
+            account_id,
+            message_id,
+            "已归档",
+            MailRequest::ArchiveMessage {
                 account_id,
                 message_id,
-            });
-        }
-        cx.notify();
+            },
+            cx,
+        );
     }
 
     /// 删除指定邮件（右键菜单入口）。
@@ -1091,18 +1123,16 @@ impl HylkiApp {
         message_id: u32,
         cx: &mut Context<Self>,
     ) {
-        if self.demo_mode {
-            return;
-        }
-        if let Some(ref w) = self.worker {
-            self.list_session.pending_undo =
-                self.capture_undo_record(account_id, message_id, "已删除");
-            w.send(MailRequest::DeleteMessage {
+        self.dispatch_optimistic_removal(
+            account_id,
+            message_id,
+            "已删除",
+            MailRequest::DeleteMessage {
                 account_id,
                 message_id,
-            });
-        }
-        cx.notify();
+            },
+            cx,
+        );
     }
 
     /// 标记指定邮件为垃圾邮件（移动到账号 Junk / Spam 文件夹）。
@@ -1112,18 +1142,16 @@ impl HylkiApp {
         message_id: u32,
         cx: &mut Context<Self>,
     ) {
-        if self.demo_mode {
-            return;
-        }
-        if let Some(ref w) = self.worker {
-            self.list_session.pending_undo =
-                self.capture_undo_record(account_id, message_id, "已标记为垃圾邮件");
-            w.send(MailRequest::MarkSpam {
+        self.dispatch_optimistic_removal(
+            account_id,
+            message_id,
+            "已标记为垃圾邮件",
+            MailRequest::MarkSpam {
                 account_id,
                 message_id,
-            });
-        }
-        cx.notify();
+            },
+            cx,
+        );
     }
 
     /// 移动指定邮件到目标文件夹（顶栏下拉菜单 / 右键子菜单入口）。
@@ -1134,17 +1162,50 @@ impl HylkiApp {
         target_folder_path: String,
         cx: &mut Context<Self>,
     ) {
-        if self.demo_mode {
-            return;
-        }
-        if let Some(ref w) = self.worker {
-            self.list_session.pending_undo =
-                self.capture_undo_record(account_id, message_id, "已移动");
-            w.send(MailRequest::MoveMessage {
+        self.dispatch_optimistic_removal(
+            account_id,
+            message_id,
+            "已移动",
+            MailRequest::MoveMessage {
                 account_id,
                 message_id,
                 target_folder_path,
-            });
+            },
+            cx,
+        );
+    }
+
+    fn dispatch_optimistic_removal(
+        &mut self,
+        account_id: u32,
+        message_id: u32,
+        undo_label: &str,
+        request: MailRequest,
+        cx: &mut Context<Self>,
+    ) {
+        if self.demo_mode
+            || self
+                .list_session
+                .pending_removal_ids
+                .contains(&(account_id, message_id))
+        {
+            return;
+        }
+        if self.worker.is_none() {
+            return;
+        }
+        self.advance_selection_after_removal(account_id, message_id, cx);
+        self.list_session
+            .pending_removal_ids
+            .insert((account_id, message_id));
+        if let Some(pending) = self.capture_undo_record(account_id, message_id, undo_label) {
+            self.list_session
+                .pending_undos
+                .insert((account_id, message_id), pending);
+        }
+        self.list_view_cache.invalidate();
+        if let Some(ref w) = self.worker {
+            w.send(request);
         }
         cx.notify();
     }
@@ -1599,131 +1660,159 @@ impl HylkiApp {
         self.apply_batch_flagged(targets, flagged, cx);
     }
 
-    /// 批量归档当前多选邮件（兼容当前单条撤销记录）。
+    /// 批量归档当前多选邮件（按 `(account_id, message_id)` 独立记录撤销槽并乐观隐藏）。
     pub(crate) fn batch_archive(&mut self, cx: &mut Context<Self>) {
-        if self.demo_mode {
-            return;
-        }
-        let targets = self.selected_target_summaries();
-        if targets.is_empty() {
-            return;
-        }
-        if let Some(first) = targets.first() {
-            self.list_session.pending_undo =
-                self.capture_undo_record(first.account_id, first.id, "已归档");
-        }
-        if let Some(ref w) = self.worker {
-            for msg in &targets {
-                w.send(MailRequest::ArchiveMessage {
-                    account_id: msg.account_id,
-                    message_id: msg.id,
-                });
-            }
-        }
-        self.push_toast(
+        self.dispatch_batch_optimistic_removal(
             "batch-archive",
-            ToastKind::Info,
-            format!("正在批量归档 {} 封邮件...", targets.len()),
-            None,
+            "已归档",
+            "正在批量归档",
+            |msg| MailRequest::ArchiveMessage {
+                account_id: msg.account_id,
+                message_id: msg.id,
+            },
             cx,
         );
-        self.selected_message_ids.clear();
-        self.selection_anchor_id = None;
-        cx.notify();
     }
 
-    /// 批量删除当前多选邮件（兼容当前单条撤销记录）。
+    /// 批量删除当前多选邮件（按 `(account_id, message_id)` 独立记录撤销槽并乐观隐藏）。
     pub(crate) fn batch_delete(&mut self, cx: &mut Context<Self>) {
-        if self.demo_mode {
-            return;
-        }
-        let targets = self.selected_target_summaries();
-        if targets.is_empty() {
-            return;
-        }
-        if let Some(first) = targets.first() {
-            self.list_session.pending_undo =
-                self.capture_undo_record(first.account_id, first.id, "已删除");
-        }
-        if let Some(ref w) = self.worker {
-            for msg in &targets {
-                w.send(MailRequest::DeleteMessage {
-                    account_id: msg.account_id,
-                    message_id: msg.id,
-                });
-            }
-        }
-        self.push_toast(
+        self.dispatch_batch_optimistic_removal(
             "batch-delete",
-            ToastKind::Info,
-            format!("正在批量删除 {} 封邮件...", targets.len()),
-            None,
+            "已删除",
+            "正在批量删除",
+            |msg| MailRequest::DeleteMessage {
+                account_id: msg.account_id,
+                message_id: msg.id,
+            },
             cx,
         );
-        self.selected_message_ids.clear();
-        self.selection_anchor_id = None;
-        cx.notify();
     }
 
     /// 批量标记当前多选邮件为垃圾邮件。
     pub(crate) fn batch_mark_spam(&mut self, cx: &mut Context<Self>) {
-        if self.demo_mode {
-            return;
-        }
-        let targets = self.selected_target_summaries();
-        if targets.is_empty() {
-            return;
-        }
-        if let Some(first) = targets.first() {
-            self.list_session.pending_undo =
-                self.capture_undo_record(first.account_id, first.id, "已标记为垃圾邮件");
-        }
-        if let Some(ref w) = self.worker {
-            for msg in &targets {
-                w.send(MailRequest::MarkSpam {
-                    account_id: msg.account_id,
-                    message_id: msg.id,
-                });
-            }
-        }
-        self.push_toast(
+        self.dispatch_batch_optimistic_removal(
             "batch-spam",
-            ToastKind::Info,
-            format!("正在批量标记 {} 封邮件为垃圾邮件...", targets.len()),
-            None,
+            "已标记为垃圾邮件",
+            "正在批量标记",
+            |msg| MailRequest::MarkSpam {
+                account_id: msg.account_id,
+                message_id: msg.id,
+            },
             cx,
         );
-        self.selected_message_ids.clear();
-        self.selection_anchor_id = None;
-        cx.notify();
     }
 
     /// 批量移动当前多选邮件到目标文件夹。
     pub(crate) fn batch_move(&mut self, target_folder_path: String, cx: &mut Context<Self>) {
-        if self.demo_mode {
+        self.dispatch_batch_optimistic_removal(
+            "batch-move",
+            "已移动",
+            "正在批量移动",
+            |msg| MailRequest::MoveMessage {
+                account_id: msg.account_id,
+                message_id: msg.id,
+                target_folder_path: target_folder_path.clone(),
+            },
+            cx,
+        );
+    }
+
+    fn dispatch_batch_optimistic_removal(
+        &mut self,
+        toast_id: &'static str,
+        undo_label: &str,
+        toast_verb: &str,
+        make_request: impl Fn(&MessageSummary) -> MailRequest,
+        cx: &mut Context<Self>,
+    ) {
+        if self.demo_mode || self.worker.is_none() {
             return;
         }
-        let targets = self.selected_target_summaries();
+        let targets: Vec<MessageSummary> = self
+            .selected_target_summaries()
+            .into_iter()
+            .filter(|m| {
+                !self
+                    .list_session
+                    .pending_removal_ids
+                    .contains(&(m.account_id, m.id))
+            })
+            .collect();
         if targets.is_empty() {
             return;
         }
-        if let Some(first) = targets.first() {
-            self.list_session.pending_undo =
-                self.capture_undo_record(first.account_id, first.id, "已移动");
-        }
-        if let Some(ref w) = self.worker {
-            for msg in &targets {
-                w.send(MailRequest::MoveMessage {
-                    account_id: msg.account_id,
-                    message_id: msg.id,
-                    target_folder_path: target_folder_path.clone(),
-                });
+
+        let displayed_target = self
+            .selected_message
+            .as_ref()
+            .filter(|sel| {
+                targets
+                    .iter()
+                    .any(|m| m.account_id == sel.account_id && m.id == sel.id)
+            })
+            .map(|sel| (sel.account_id, sel.id));
+
+        let prev_pending = self.list_session.pending_removal_ids.clone();
+        for msg in &targets {
+            self.list_session
+                .pending_removal_ids
+                .insert((msg.account_id, msg.id));
+            if let Some(pending) = self.capture_undo_record(msg.account_id, msg.id, undo_label) {
+                self.list_session
+                    .pending_undos
+                    .insert((msg.account_id, msg.id), pending);
             }
         }
+
+        if let Some((sel_aid, sel_mid)) = displayed_target {
+            let vm = crate::ui::message_list::ensure_view_model(self);
+            let visible = collect_visible_message_rows(
+                &vm.rows,
+                &self.current_page.items,
+                &self.server_search_results,
+                &self.thread_children_cache,
+                &prev_pending,
+            );
+            let advance_to = find_next_visible_after_removal(
+                &visible,
+                sel_aid,
+                sel_mid,
+                &self.list_session.pending_removal_ids,
+            );
+            self.clear_selected_message();
+            self.reader_session.selected_message_is_placeholder = false;
+            if let Some((row_ix, next)) = advance_to {
+                self.kbd_cursor_message_id = Some(next.id);
+                let target_row_ix = vm.message_row_map.get(&next.id).copied().unwrap_or(row_ix);
+                self.list_state.scroll_to_reveal_item(target_row_ix);
+                self.select_message(
+                    next.account_id,
+                    next.id,
+                    next.uid,
+                    next.unread,
+                    &next.folder_path,
+                    cx,
+                );
+            } else if self.kbd_cursor_message_id == Some(sel_mid) {
+                self.kbd_cursor_message_id = None;
+            }
+        }
+
+        if let Some(ref w) = self.worker {
+            for msg in &targets {
+                w.send(make_request(msg));
+            }
+        }
+        self.list_view_cache.invalidate();
+        let suffix = if toast_id == "batch-spam" {
+            "为垃圾邮件"
+        } else {
+            ""
+        };
         self.push_toast(
-            "batch-move",
+            toast_id,
             ToastKind::Info,
-            format!("正在批量移动 {} 封邮件...", targets.len()),
+            format!("{toast_verb} {} 封邮件{suffix}...", targets.len()),
             None,
             cx,
         );
@@ -3091,6 +3180,7 @@ impl HylkiApp {
             &self.current_page.items,
             &self.server_search_results,
             &self.thread_children_cache,
+            &self.list_session.pending_removal_ids,
         );
         let current_idx = self.selected_message.as_ref().and_then(|sel| {
             visible
@@ -3176,11 +3266,52 @@ pub(crate) fn should_preload_more(
     has_more && (fits_in_viewport || near_bottom)
 }
 
+pub(crate) fn should_auto_select_first_on_page_merge(
+    selected_is_none: bool,
+    main_view: MainContentView,
+    right_mode: RightPaneMode,
+) -> bool {
+    selected_is_none && main_view == MainContentView::Mail && right_mode == RightPaneMode::Reader
+}
+
+pub(crate) fn find_next_visible_after_removal(
+    visible: &[(usize, MessageSummary)],
+    account_id: u32,
+    message_id: u32,
+    pending_removal_ids: &HashSet<(u32, u32)>,
+) -> Option<(usize, MessageSummary)> {
+    let idx = visible
+        .iter()
+        .position(|(_, m)| m.account_id == account_id && m.id == message_id)?;
+    if let Some(neighbor_idx) = next_index_after_removal(idx, visible.len()) {
+        let (row_ix, m) = &visible[neighbor_idx];
+        if (m.account_id, m.id) != (account_id, message_id)
+            && !pending_removal_ids.contains(&(m.account_id, m.id))
+        {
+            return Some((*row_ix, m.clone()));
+        }
+    }
+    for (row_ix, m) in visible.iter().skip(idx + 1) {
+        if (m.account_id, m.id) != (account_id, message_id)
+            && !pending_removal_ids.contains(&(m.account_id, m.id))
+        {
+            return Some((*row_ix, m.clone()));
+        }
+    }
+    for (row_ix, m) in visible.iter().take(idx).rev() {
+        if !pending_removal_ids.contains(&(m.account_id, m.id)) {
+            return Some((*row_ix, m.clone()));
+        }
+    }
+    None
+}
+
 pub(crate) fn collect_visible_message_rows(
     rows: &[crate::ui::message_list::ListRowModel],
     page_items: &[MessageSummary],
     remote_items: &[MessageSummary],
     thread_children_cache: &HashMap<u32, Vec<MessageSummary>>,
+    pending_removal_ids: &HashSet<(u32, u32)>,
 ) -> Vec<(usize, MessageSummary)> {
     let mut visible = Vec::with_capacity(rows.len());
     for (row_ix, row) in rows.iter().enumerate() {
@@ -3193,7 +3324,9 @@ pub(crate) fn collect_visible_message_rows(
                     }
                 };
                 if let Some(m) = msg {
-                    visible.push((row_ix, m.clone()));
+                    if !pending_removal_ids.contains(&(m.account_id, m.id)) {
+                        visible.push((row_ix, m.clone()));
+                    }
                 }
             }
             crate::ui::message_list::ListRowKind::ThreadChild {
@@ -3205,7 +3338,9 @@ pub(crate) fn collect_visible_message_rows(
                     .get(&parent_id)
                     .and_then(|children| children.get(child_index))
                 {
-                    visible.push((row_ix, m.clone()));
+                    if !pending_removal_ids.contains(&(m.account_id, m.id)) {
+                        visible.push((row_ix, m.clone()));
+                    }
                 }
             }
             crate::ui::message_list::ListRowKind::DateHeader { .. }
