@@ -193,6 +193,7 @@ pub(crate) fn render_drawer_with_feedback(
             if list_view {
                 let save_name = filename.clone();
                 let strip_name = filename.clone();
+                let open_name = filename.clone();
                 v_flex()
                     .w_full()
                     .gap_1()
@@ -256,6 +257,23 @@ pub(crate) fn render_drawer_with_feedback(
                             })
                             .when(!is_stripping, |row| {
                                 row.child(
+                                    Button::new(("drawer-list-open", att_id))
+                                        .ghost()
+                                        .compact()
+                                        .disabled(demo_mode)
+                                        .icon(IconName::FolderOpen)
+                                        .tooltip(if demo_mode {
+                                            "演示模式下不支持打开附件"
+                                        } else {
+                                            "使用系统默认应用打开"
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.open_attachment_with_default_app(
+                                                att_id, &open_name, cx,
+                                            );
+                                        })),
+                                )
+                                .child(
                                     Button::new(("drawer-list-save", att_id))
                                         .ghost()
                                         .compact()
@@ -318,15 +336,16 @@ pub(crate) fn render_drawer_with_feedback(
             } else {
                 let save_name = filename.clone();
                 let strip_name = filename.clone();
+                let open_name = filename.clone();
                 let preview_name = filename.clone();
                 let preview_mime = mime_type.clone();
                 v_flex()
-                    .w(px(148.0))
+                    .w(px(164.0))
                     .p_1p5()
                     .gap_1()
                     .rounded(px(10.0))
                     .border_1()
-                    .border_color(if is_stripping {
+                    .border_color(if is_stripping || is_confirming || item_error.is_some() {
                         danger.opacity(0.45)
                     } else {
                         border
@@ -393,23 +412,58 @@ pub(crate) fn render_drawer_with_feedback(
                     )
                     .child(
                         h_flex()
+                            .w_full()
                             .items_center()
                             .justify_between()
                             .gap_1()
-                            .child(
+                            .child(if let Some(err) = item_error.clone() {
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(danger)
+                                    .truncate()
+                                    .child(err)
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .text_xs()
                                     .text_color(muted_fg)
-                                    .child(SharedString::from(size_label)),
-                            )
+                                    .truncate()
+                                    .child(SharedString::from(size_label))
+                                    .into_any_element()
+                            })
                             .when(is_stripping, |row| {
                                 row.child(div().text_xs().text_color(danger).child("剥离中…"))
+                            })
+                            .when(is_downloading && !is_stripping, |row| {
+                                row.child(div().text_xs().text_color(accent).child("保存中…"))
                             })
                             .when(!is_stripping, |row| {
                                 row.child(
                                     h_flex()
                                         .gap_0p5()
                                         .items_center()
+                                        .flex_shrink_0()
+                                        .child(
+                                            Button::new(("drawer-grid-open", att_id))
+                                                .ghost()
+                                                .compact()
+                                                .disabled(demo_mode)
+                                                .icon(IconName::FolderOpen)
+                                                .tooltip(if demo_mode {
+                                                    "演示模式下不支持打开附件"
+                                                } else {
+                                                    "使用系统默认应用打开"
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.open_attachment_with_default_app(
+                                                        att_id, &open_name, cx,
+                                                    );
+                                                })),
+                                        )
                                         .child(
                                             Button::new(("drawer-grid-save", att_id))
                                                 .ghost()
@@ -483,7 +537,7 @@ pub(crate) fn render_drawer_with_feedback(
             .bg(drawer_bg)
             .border_t_1()
             .border_color(border)
-            // 顶部拖拽手柄 + 单击折叠/展开（.split-grab-pill）。
+            // 顶部仅负责拖拽调高；折叠/展开改由标题栏按钮触发，避免拖拽误触。
             .child(
                 div()
                     .id("attachment-drawer-grab")
@@ -496,9 +550,6 @@ pub(crate) fn render_drawer_with_feedback(
                     .on_drag(AttachmentDrawerDrag, |_, _, _, cx| {
                         cx.new(|_| AttachmentDrawerDrag)
                     })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_attachment_drawer(cx);
-                    }))
                     .child(
                         div()
                             .w(px(88.0))

@@ -1296,22 +1296,73 @@ impl HylkiApp {
                     );
                 }
                 WorkerEvent::AttachmentSaved { path } => {
-                    self.reader_session.downloading_attachment_ids.clear();
-                    if let Some(ref g) = self.gallery {
-                        g.update(cx, |state, cx| {
-                            for item in self.gallery_items.iter() {
-                                state.set_saving(item.id, false);
-                            }
-                            cx.notify();
-                        });
+                    let mapped_id = self
+                        .gallery
+                        .as_ref()
+                        .and_then(|g| g.update(cx, |state, _| state.finish_saved_path(&path)));
+                    let open_temp_id = parse_pending_open_temp_id(&path);
+                    let saved_id = mapped_id.or(open_temp_id).or_else(|| {
+                        if self.reader_session.downloading_attachment_ids.len() == 1 {
+                            self.reader_session
+                                .downloading_attachment_ids
+                                .iter()
+                                .next()
+                                .copied()
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(id) = saved_id {
+                        self.reader_session.downloading_attachment_ids.remove(&id);
+                        self.reader_session.attachment_item_errors.remove(&id);
+                        if let Some(ref g) = self.gallery {
+                            g.update(cx, |state, cx| {
+                                state.set_saving(id, false);
+                                state.clear_item_error(id);
+                                cx.notify();
+                            });
+                        }
+                    } else if !self.reader_session.downloading_attachment_ids.is_empty() {
+                        // 回执缺少可定位 ID 时保守清理，避免保存中状态永久悬挂。
+                        self.reader_session.downloading_attachment_ids.clear();
+                        if let Some(ref g) = self.gallery {
+                            let ids: Vec<u32> =
+                                self.gallery_items.iter().map(|item| item.id).collect();
+                            g.update(cx, |state, cx| {
+                                for id in ids {
+                                    state.set_saving(id, false);
+                                }
+                                cx.notify();
+                            });
+                        }
                     }
-                    self.push_toast(
-                        "att-saved",
-                        ToastKind::Success,
-                        format!("附件已保存至：{}", path.display()),
-                        None,
-                        cx,
-                    );
+                    if parse_pending_open_temp_id(&path).is_some() {
+                        if let Err(err) = launch_file_with_default_app(&path) {
+                            self.push_toast(
+                                "att-open-fail",
+                                ToastKind::Error,
+                                format!("打开附件失败：{err}"),
+                                None,
+                                cx,
+                            );
+                        } else {
+                            self.push_toast(
+                                "att-opened",
+                                ToastKind::Success,
+                                "已使用系统默认应用打开附件",
+                                None,
+                                cx,
+                            );
+                        }
+                    } else {
+                        self.push_toast(
+                            "att-saved",
+                            ToastKind::Success,
+                            format!("附件已保存至：{}", path.display()),
+                            None,
+                            cx,
+                        );
+                    }
                 }
                 WorkerEvent::AttachmentsSaved { count, dest_dir } => {
                     self.reader_session.saving_all_attachments = false;
@@ -1370,13 +1421,25 @@ impl HylkiApp {
                     self.reader_session.pending_body_message_id = None;
                     self.reader_session.pending_mark_thread_seen = None;
                     self.reader_session.pending_popout_message_ids.clear();
-                    let failed_downloading_aid = self
+                    let mut failed_downloading_ids: Vec<u32> = self
                         .reader_session
                         .downloading_attachment_ids
-                        .iter()
-                        .next()
-                        .copied();
-                    self.reader_session.downloading_attachment_ids.clear();
+                        .drain()
+                        .collect();
+                    if let Some(ref g) = self.gallery {
+                        let pending_ids = g.update(cx, |state, _| state.take_pending_save_ids());
+                        failed_downloading_ids.extend(pending_ids);
+                    }
+                    failed_downloading_ids.sort_unstable();
+                    failed_downloading_ids.dedup();
+                    self.reader_session.attachment_thumb_requested.clear();
+                    if let Some(preview) = self.reader_session.drawer_image_preview.as_mut() {
+                        if matches!(preview.status, DrawerImagePreviewStatus::Loading) {
+                            preview.status = DrawerImagePreviewStatus::Failed(SharedString::from(
+                                message.clone(),
+                            ));
+                        }
+                    }
                     self.reader_session.saving_all_attachments = false;
                     if self.folder_action_busy {
                         self.folder_action_busy = false;
@@ -1405,7 +1468,10 @@ impl HylkiApp {
                             });
                         }
                     }
-                    if let Some(aid) = failed_downloading_aid {
+                    for aid in failed_downloading_ids {
+                        self.reader_session
+                            .attachment_item_errors
+                            .insert(aid, SharedString::from(message.clone()));
                         if let Some(ref g) = self.gallery {
                             let msg = message.clone();
                             g.update(cx, |state, cx| {
@@ -1767,15 +1833,36 @@ impl HylkiApp {
                     mime_type,
                     bytes,
                 } => {
-                    if let Some(fmt) = attachment_drawer::image_format_for_mime(&mime_type) {
-                        let image = Arc::new(Image::from_bytes(fmt, bytes.clone()));
-                        self.cache_attachment_thumb(attachment_id, image.clone());
-                        if let Some((prev_id, _, ref mut slot)) =
-                            self.reader_session.drawer_image_preview
-                        {
-                            if prev_id == attachment_id {
-                                *slot = Some(image);
-                            }
+                    self.reader_session
+                        .attachment_thumb_requested
+                        .remove(&attachment_id);
+                    let mut drawer_loaded: Option<Arc<Image>> = None;
+                    let mut drawer_unsupported = false;
+                    let mut drawer_failed: Option<SharedString> = None;
+                    match attachment_drawer::image_format_for_mime(&mime_type) {
+                        None => drawer_unsupported = true,
+                        Some(_) if bytes.is_empty() => {
+                            drawer_failed = Some(SharedString::from("图片数据为空"));
+                        }
+                        Some(fmt) => {
+                            let image = Arc::new(Image::from_bytes(fmt, bytes.clone()));
+                            self.cache_attachment_thumb(attachment_id, image.clone());
+                            drawer_loaded = Some(image);
+                        }
+                    }
+                    if let Some(preview) = self.reader_session.drawer_image_preview.as_mut() {
+                        if preview.attachment_id == attachment_id {
+                            preview.filename = filename.clone();
+                            preview.mime_type = mime_type.clone();
+                            preview.status = if drawer_unsupported {
+                                DrawerImagePreviewStatus::Unsupported
+                            } else if let Some(err) = drawer_failed {
+                                DrawerImagePreviewStatus::Failed(err)
+                            } else if let Some(image) = drawer_loaded {
+                                DrawerImagePreviewStatus::Loaded(image)
+                            } else {
+                                preview.status.clone()
+                            };
                         }
                     }
                     if let Some(ref g) = self.gallery {
@@ -1783,6 +1870,7 @@ impl HylkiApp {
                         let bytes_c = bytes.clone();
                         g.update(cx, |state, cx| {
                             state.set_thumbnail(attachment_id, &mime_c, bytes_c);
+                            state.clear_item_error(attachment_id);
                             cx.notify();
                         });
                     }
@@ -1850,6 +1938,7 @@ impl HylkiApp {
                     if let Some(ref g) = self.gallery {
                         g.update(cx, |state, cx| {
                             state.mark_downloaded(attachment_id, size_bytes);
+                            state.clear_item_error(attachment_id);
                             cx.notify();
                         });
                     }
@@ -1888,6 +1977,31 @@ impl HylkiApp {
                     if rev_dirty {
                         self.bump_selected_detail_rev();
                     }
+                    self.reader_session
+                        .attachment_thumb_cache
+                        .remove(&attachment_id);
+                    self.reader_session
+                        .attachment_thumb_order
+                        .retain(|id| *id != attachment_id);
+                    self.reader_session
+                        .attachment_thumb_requested
+                        .remove(&attachment_id);
+                    if self
+                        .reader_session
+                        .drawer_image_preview
+                        .as_ref()
+                        .is_some_and(|p| p.attachment_id == attachment_id)
+                    {
+                        self.reader_session.drawer_image_preview = None;
+                    }
+                    self.gallery_items.retain(|item| item.id != attachment_id);
+                    if let Some(ref g) = self.gallery {
+                        g.update(cx, |state, cx| {
+                            state.remove_item(attachment_id);
+                            cx.notify();
+                        });
+                    }
+                    cx.notify();
                 }
                 WorkerEvent::AttachmentStripFailed {
                     account_id: _,
@@ -1902,6 +2016,13 @@ impl HylkiApp {
                     self.reader_session
                         .attachment_item_errors
                         .insert(attachment_id, SharedString::from(err_text.clone()));
+                    if let Some(ref g) = self.gallery {
+                        let msg = err_text.clone();
+                        g.update(cx, |state, cx| {
+                            state.set_item_error(attachment_id, msg);
+                            cx.notify();
+                        });
+                    }
                     self.push_toast(
                         format!("att-strip-fail-{attachment_id}"),
                         ToastKind::Error,

@@ -16,6 +16,7 @@
 //! 组件内部同时对当前数据做客户端过滤以便即时反馈。
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
@@ -24,7 +25,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::Icon;
-use gpui_kit::component::{h_flex, v_flex, Selectable, Sizable};
+use gpui_kit::component::{h_flex, v_flex, Disableable, Selectable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     black, div, img, px, uniform_list, AppContext, Context, EventEmitter, ImageFormat,
@@ -268,6 +269,8 @@ pub struct GalleryState {
     demo_mode: bool,
     saving_ids: HashSet<u32>,
     item_errors: HashMap<u32, SharedString>,
+    /// 已发往后台的保存目标路径 → 附件 ID（回执精确清理对应保存中状态）。
+    pending_save_paths: HashMap<PathBuf, u32>,
 }
 
 impl EventEmitter<GalleryEvent> for GalleryState {}
@@ -313,6 +316,7 @@ impl GalleryState {
             demo_mode: false,
             saving_ids: HashSet::new(),
             item_errors: HashMap::new(),
+            pending_save_paths: HashMap::new(),
         }
     }
 
@@ -326,12 +330,110 @@ impl GalleryState {
             self.item_errors.remove(&attachment_id);
         } else {
             self.saving_ids.remove(&attachment_id);
+            self.pending_save_paths.retain(|_, id| *id != attachment_id);
         }
     }
 
     pub fn set_item_error(&mut self, attachment_id: u32, error: impl Into<SharedString>) {
         self.saving_ids.remove(&attachment_id);
         self.item_errors.insert(attachment_id, error.into());
+    }
+
+    /// 记录某附件已确定保存目标路径，等待 AttachmentSaved 回执精确清理。
+    pub fn register_pending_save(&mut self, path: PathBuf, attachment_id: u32) {
+        self.pending_save_paths.insert(path, attachment_id);
+    }
+
+    /// 处理 AttachmentSaved 回执：按保存路径定位附件 ID 并清理对应状态。
+    pub fn finish_saved_path(&mut self, path: &Path) -> Option<u32> {
+        let attachment_id = self.pending_save_paths.remove(path)?;
+        self.saving_ids.remove(&attachment_id);
+        self.item_errors.remove(&attachment_id);
+        Some(attachment_id)
+    }
+
+    /// 取出全部在途保存附件 ID（用于批量错误回执清理）。
+    pub fn take_pending_save_ids(&mut self) -> Vec<u32> {
+        let mut ids: Vec<u32> = self
+            .pending_save_paths
+            .drain()
+            .map(|(_, attachment_id)| attachment_id)
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
+    pub fn clear_item_error(&mut self, attachment_id: u32) {
+        self.item_errors.remove(&attachment_id);
+    }
+
+    /// 移除指定附件（服务端剥离成功后同步总览数据与预览状态）。
+    pub fn remove_item(&mut self, attachment_id: u32) {
+        self.items.retain(|item| item.id != attachment_id);
+        self.saving_ids.remove(&attachment_id);
+        self.item_errors.remove(&attachment_id);
+        self.pending_save_paths.retain(|_, id| *id != attachment_id);
+        self.thumbnails.remove(&attachment_id);
+        self.thumbnail_order.retain(|id| *id != attachment_id);
+        self.requested_thumbnails.remove(&attachment_id);
+        if self
+            .preview
+            .as_ref()
+            .is_some_and(|preview| preview.attachment_id == attachment_id)
+        {
+            self.preview = None;
+        }
+        self.rebuild_view_model();
+    }
+
+    /// 打开图片预览（优先复用已缓存缩略图，否则进入加载并请求字节）。
+    pub fn open_preview(&mut self, attachment_id: u32, cx: &mut Context<Self>) {
+        let Some((filename, status)) = self
+            .cached_items
+            .iter()
+            .find(|item| item.attachment_id == attachment_id)
+            .map(|item| {
+                let status = if let Some(image) = self.thumbnails.get(&attachment_id).cloned() {
+                    GalleryPreviewStatus::Loaded(image)
+                } else {
+                    GalleryPreviewStatus::Loading
+                };
+                (item.filename.to_string(), status)
+            })
+        else {
+            return;
+        };
+        self.preview = Some(GalleryPreview {
+            attachment_id,
+            filename,
+            status,
+        });
+        cx.emit(GalleryEvent::PreviewImage(attachment_id));
+        cx.notify();
+    }
+
+    /// 图片预览灯箱内左右翻图（仅在当前过滤结果中的图片附件间循环）。
+    pub fn step_preview_image(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(current_id) = self.preview.as_ref().map(|p| p.attachment_id) else {
+            return;
+        };
+        let ids: Vec<u32> = self
+            .cached_items
+            .iter()
+            .filter(|item| item.is_image)
+            .map(|item| item.attachment_id)
+            .collect();
+        if ids.len() < 2 {
+            return;
+        }
+        let Some(index) = ids.iter().position(|id| *id == current_id) else {
+            return;
+        };
+        let Some(next) = cycle_index(index, ids.len(), delta) else {
+            return;
+        };
+        self.open_preview(ids[next], cx);
     }
 
     pub fn dismiss_overlay(&mut self) -> bool {
@@ -659,6 +761,8 @@ fn build_gallery_view_models(
 
 fn gallery_list_row(
     item: &GalleryItemViewModel,
+    saving: bool,
+    error: Option<SharedString>,
     p: &crate::theme::HylkiPalette,
     cx: &mut Context<GalleryState>,
 ) -> Stateful<gpui_kit::Div> {
@@ -685,15 +789,21 @@ fn gallery_list_row(
                 .with_size(px(18.0))
                 .text_color(muted_fg),
         )
-        // 文件名（弹性列）。
+        // 文件名（弹性列）+ 局部保存错误提示。
         .child(
-            div()
+            v_flex()
                 .flex_1()
                 .min_w_0()
-                .text_sm()
-                .text_color(text)
-                .truncate()
-                .child(item.filename.clone()),
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(text)
+                        .truncate()
+                        .child(item.filename.clone()),
+                )
+                .when_some(error, |col, err| {
+                    col.child(div().text_xs().text_color(p.danger).truncate().child(err))
+                }),
         )
         // 发件人。
         .child(
@@ -745,20 +855,35 @@ fn gallery_list_row(
                     )
                 }),
         )
-        // 操作按钮。
+        // 操作按钮（图片提供快速预览；保存中禁用并显示进度）。
         .child(
             h_flex()
                 .w(px(COL_ACTIONS_W))
                 .flex_shrink_0()
                 .justify_end()
                 .gap_1()
+                .when(item.is_image, |row| {
+                    row.child(
+                        Button::new(("gallery-row-preview", attachment_id))
+                            .ghost()
+                            .compact()
+                            .icon(IconName::Eye)
+                            .tooltip("快速预览")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_preview(attachment_id, cx);
+                            })),
+                    )
+                })
                 .child(
                     Button::new(("gallery-save", attachment_id))
                         .ghost()
                         .compact()
-                        .label("保存")
+                        .disabled(saving)
+                        .label(if saving { "保存中…" } else { "保存" })
                         .icon(IconName::Download)
-                        .tooltip(if item.downloaded {
+                        .tooltip(if saving {
+                            "正在保存附件…"
+                        } else if item.downloaded {
                             "保存附件"
                         } else {
                             "下载并保存附件"
@@ -804,7 +929,8 @@ fn gallery_grid_row(
             let attachment_id = item.attachment_id;
             let message_id = item.message_id;
             let is_image = item.is_image;
-            let preview_filename = item.filename.to_string();
+            let saving = state.saving_ids.contains(&attachment_id);
+            let error = state.item_errors.get(&attachment_id).cloned();
             let thumb = state.thumbnails.get(&attachment_id).cloned();
             Some(
                 h_flex()
@@ -816,21 +942,21 @@ fn gallery_grid_row(
                     .gap_1()
                     .rounded(px(10.0))
                     .border_1()
-                    .border_color(border)
+                    .border_color(if error.is_some() {
+                        p.danger.opacity(0.55)
+                    } else {
+                        border
+                    })
                     .bg(surface)
                     .cursor_pointer()
                     .hover(move |s| s.bg(accent_soft))
                     .items_center()
                     .justify_between()
+                    .overflow_hidden()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if is_image {
-                            // F-6：先进入加载中，字节回传后显示大图或失败重试。
-                            this.preview = Some(GalleryPreview {
-                                attachment_id,
-                                filename: preview_filename.clone(),
-                                status: GalleryPreviewStatus::Loading,
-                            });
-                            cx.emit(GalleryEvent::PreviewImage(attachment_id));
+                            // F-6：优先显示缓存，否则进入加载中并请求字节。
+                            this.open_preview(attachment_id, cx);
                         } else {
                             cx.emit(GalleryEvent::LocateMessage(message_id));
                         }
@@ -870,15 +996,38 @@ fn gallery_grid_row(
                                     .truncate()
                                     .child(item.filename.clone()),
                             )
-                            .child(
+                            .child(if let Some(err) = error {
+                                div()
+                                    .w_full()
+                                    .text_xs()
+                                    .text_color(p.danger)
+                                    .truncate()
+                                    .child(err)
+                                    .into_any_element()
+                            } else if saving {
+                                div()
+                                    .text_xs()
+                                    .text_color(p.accent)
+                                    .child("保存中…")
+                                    .into_any_element()
+                            } else {
                                 div()
                                     .text_xs()
                                     .text_color(muted_fg)
-                                    .child(item.size_text.clone()),
-                            ),
+                                    .child(item.size_text.clone())
+                                    .into_any_element()
+                            }),
                     ),
             )
         }))
+}
+
+/// 在固定长度序列中循环移动索引（预览灯箱左右翻图）。
+fn cycle_index(index: usize, len: usize, delta: isize) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    Some((index as isize + delta).rem_euclid(len as isize) as usize)
 }
 
 /// F-6 MIME 类型 → gpui 可渲染的图片格式（仅常见位图；SVG 不支持预览）。
@@ -1098,14 +1247,26 @@ impl Render for GalleryState {
         // 已回传图片字节时显示大图（ObjectFit::Contain 等比缩放），
         // 否则显示占位说明与「打开所在邮件」跳转。
         let preview_overlay = if let Some(preview) = self.preview.as_ref() {
+            let attachment_id = preview.attachment_id;
             let message_id = self
                 .items
                 .iter()
-                .find(|item| item.id == preview.attachment_id)
+                .find(|item| item.id == attachment_id)
                 .map(|item| item.message_id);
             let filename = preview.filename.clone();
-            let attachment_id_for_retry = preview.attachment_id;
             let status = preview.status.clone();
+            let image_ids: Vec<u32> = self
+                .cached_items
+                .iter()
+                .filter(|item| item.is_image)
+                .map(|item| item.attachment_id)
+                .collect();
+            let position = image_ids.iter().position(|id| *id == attachment_id);
+            let can_nav = image_ids.len() > 1 && position.is_some();
+            let nav_label = position.map(|idx| format!("{} / {}", idx + 1, image_ids.len()));
+            let saving = self.saving_ids.contains(&attachment_id);
+            let error = self.item_errors.get(&attachment_id).cloned();
+            let demo_mode = self.demo_mode;
             div()
                 .absolute()
                 .top(px(0.0))
@@ -1130,7 +1291,8 @@ impl Render for GalleryState {
                             .shadow_xl()
                             .p_3()
                             .gap_2()
-                            .max_w(px(720.0))
+                            .w(px(720.0))
+                            .max_w_full()
                             .max_h(px(560.0))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                 cx.stop_propagation();
@@ -1141,12 +1303,26 @@ impl Render for GalleryState {
                                     .items_center()
                                     .justify_between()
                                     .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                            .text_color(text)
-                                            .truncate()
-                                            .child(SharedString::from(filename.clone())),
+                                        h_flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                    .text_color(text)
+                                                    .truncate()
+                                                    .child(SharedString::from(filename)),
+                                            )
+                                            .when_some(nav_label, |row, label| {
+                                                row.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(muted_fg)
+                                                        .child(SharedString::from(label)),
+                                                )
+                                            }),
                                     )
                                     .child(
                                         Button::new("gallery-preview-close")
@@ -1200,19 +1376,6 @@ impl Render for GalleryState {
                                             .text_color(muted_fg)
                                             .child("当前格式或演示模式暂不支持内联预览"),
                                     )
-                                    .when_some(message_id, |el, msg_id| {
-                                        el.child(
-                                            Button::new("gallery-preview-locate")
-                                                .outline()
-                                                .compact()
-                                                .label("打开所在邮件")
-                                                .icon(IconName::ExternalLink)
-                                                .on_click(cx.listener(move |_, _, _, cx| {
-                                                    cx.emit(GalleryEvent::LocateMessage(msg_id));
-                                                    cx.notify();
-                                                })),
-                                        )
-                                    })
                                     .into_any_element(),
                                 GalleryPreviewStatus::Failed(reason) => v_flex()
                                     .items_center()
@@ -1224,32 +1387,93 @@ impl Render for GalleryState {
                                             .with_size(px(28.0))
                                             .text_color(p.danger),
                                     )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(p.danger)
-                                            .child(reason),
-                                    )
+                                    .child(div().text_xs().text_color(p.danger).child(reason))
+                                    .when(!demo_mode, |el| {
+                                        el.child(
+                                            Button::new("gallery-preview-retry")
+                                                .primary()
+                                                .compact()
+                                                .label("重试")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Some(ref mut pr) = this.preview {
+                                                        pr.status = GalleryPreviewStatus::Loading;
+                                                    }
+                                                    cx.emit(GalleryEvent::PreviewImage(
+                                                        attachment_id,
+                                                    ));
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    })
+                                    .into_any_element(),
+                            })
+                            .when_some(error, |card, err| {
+                                card.child(
+                                    div()
+                                        .w_full()
+                                        .text_xs()
+                                        .text_color(p.danger)
+                                        .truncate()
+                                        .child(err),
+                                )
+                            })
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(h_flex().items_center().gap_1().when(can_nav, |row| {
+                                        row.child(
+                                            Button::new("gallery-preview-prev")
+                                                .ghost()
+                                                .compact()
+                                                .icon(IconName::ArrowLeft)
+                                                .tooltip("上一张图片")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.step_preview_image(-1, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("gallery-preview-next")
+                                                .ghost()
+                                                .compact()
+                                                .icon(IconName::ArrowRight)
+                                                .tooltip("下一张图片")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.step_preview_image(1, cx);
+                                                })),
+                                        )
+                                    }))
                                     .child(
                                         h_flex()
-                                            .gap_2()
-                                            .when(!self.demo_mode, |row| {
-                                                row.child(
-                                                    Button::new("gallery-preview-retry")
-                                                        .primary()
-                                                        .compact()
-                                                        .label("重试")
-                                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                                            if let Some(ref mut pr) = this.preview {
-                                                                pr.status = GalleryPreviewStatus::Loading;
-                                                            }
-                                                            cx.emit(GalleryEvent::PreviewImage(
-                                                                attachment_id_for_retry,
-                                                            ));
-                                                            cx.notify();
-                                                        })),
-                                                )
-                                            })
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                Button::new("gallery-preview-save")
+                                                    .outline()
+                                                    .compact()
+                                                    .disabled(demo_mode || saving)
+                                                    .icon(IconName::Download)
+                                                    .label(if saving {
+                                                        "保存中…"
+                                                    } else {
+                                                        "保存"
+                                                    })
+                                                    .tooltip(if demo_mode {
+                                                        "演示模式下不支持导出真实附件"
+                                                    } else if saving {
+                                                        "正在保存附件…"
+                                                    } else {
+                                                        "保存附件"
+                                                    })
+                                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                                        cx.emit(GalleryEvent::SaveAttachment(
+                                                            attachment_id,
+                                                        ));
+                                                        cx.notify();
+                                                    })),
+                                            )
                                             .when_some(message_id, |row, msg_id| {
                                                 row.child(
                                                     Button::new("gallery-preview-locate")
@@ -1257,17 +1481,20 @@ impl Render for GalleryState {
                                                         .compact()
                                                         .label("打开所在邮件")
                                                         .icon(IconName::ExternalLink)
-                                                        .on_click(cx.listener(move |_, _, _, cx| {
-                                                            cx.emit(GalleryEvent::LocateMessage(
-                                                                msg_id,
-                                                            ));
-                                                            cx.notify();
-                                                        })),
+                                                        .on_click(cx.listener(
+                                                            move |_, _, _, cx| {
+                                                                cx.emit(
+                                                                    GalleryEvent::LocateMessage(
+                                                                        msg_id,
+                                                                    ),
+                                                                );
+                                                                cx.notify();
+                                                            },
+                                                        )),
                                                 )
                                             }),
-                                    )
-                                    .into_any_element(),
-                            }),
+                                    ),
+                            ),
                     ),
                 )
         } else {
@@ -1455,7 +1682,13 @@ impl Render for GalleryState {
                                         range
                                             .filter_map(|ix| {
                                                 let item = this.cached_items.get(ix)?;
-                                                Some(gallery_list_row(item, &p, cx))
+                                                let saving =
+                                                    this.saving_ids.contains(&item.attachment_id);
+                                                let error = this
+                                                    .item_errors
+                                                    .get(&item.attachment_id)
+                                                    .cloned();
+                                                Some(gallery_list_row(item, saving, error, &p, cx))
                                             })
                                             .collect()
                                     },
@@ -1481,31 +1714,6 @@ impl Render for GalleryState {
                     .border_t_1()
                     .border_color(border)
                     .bg(surface)
-                    .child(
-                        Button::new("gallery-footer-grid")
-                            .ghost()
-                            .compact()
-                            .icon(IconName::LayoutGrid)
-                            .tooltip("缩略图网格")
-                            .selected(self.view_grid)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.view_grid = true;
-                                this.request_visible_thumbnails(cx);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("gallery-footer-list")
-                            .ghost()
-                            .compact()
-                            .icon(IconName::List)
-                            .tooltip("列表表格")
-                            .selected(!self.view_grid)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.view_grid = false;
-                                cx.notify();
-                            })),
-                    )
                     .child(
                         Button::new("gallery-folders-scope")
                             .outline()
@@ -1600,17 +1808,7 @@ impl Render for GalleryState {
                                     SharedString::from(format!("{:.0}px", self.thumb_size)),
                                 )),
                         )
-                    })
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted_fg)
-                            .child(SharedString::from(format!(
-                                "显示 {} / 共 {} 个附件",
-                                visible_len, total
-                            ))),
-                    ),
+                    }),
             )
             // WP-10 文件夹范围 Popover（位于左下角 ActionBar 上方）。
             .when(self.folders_popover_open, |root| {
@@ -1696,6 +1894,14 @@ impl Render for GalleryState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cycle_index_wraps_both_directions() {
+        assert_eq!(cycle_index(0, 3, -1), Some(2));
+        assert_eq!(cycle_index(2, 3, 1), Some(0));
+        assert_eq!(cycle_index(1, 3, 1), Some(2));
+        assert_eq!(cycle_index(0, 0, 1), None);
+    }
 
     #[test]
     fn format_size_uses_b_kb_mb() {

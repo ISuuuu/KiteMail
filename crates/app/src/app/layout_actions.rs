@@ -3051,11 +3051,86 @@ impl Render for HylkiApp {
                 cx,
             ));
         }
-        if let Some((_att_id, ref filename, ref image_opt)) =
-            self.reader_session.drawer_image_preview
-        {
-            let fname = filename.clone();
-            let img_opt = image_opt.clone();
+        if let Some(preview) = self.reader_session.drawer_image_preview.clone() {
+            let att_id = preview.attachment_id;
+            let fname = preview.filename.clone();
+            let status = preview.status;
+            let image_list = self.current_reader_image_attachments();
+            let current_pos = image_list.iter().position(|(id, _, _)| *id == att_id);
+            let nav_total = image_list.len();
+            let nav_label = current_pos.map(|idx| format!("{} / {}", idx + 1, nav_total));
+            let can_nav = nav_total > 1 && current_pos.is_some();
+            let saving = self
+                .reader_session
+                .downloading_attachment_ids
+                .contains(&att_id);
+            let item_error = self
+                .reader_session
+                .attachment_item_errors
+                .get(&att_id)
+                .cloned();
+            let demo_mode = self.demo_mode;
+            let can_retry = matches!(status, DrawerImagePreviewStatus::Failed(_));
+            let status_el = match status {
+                DrawerImagePreviewStatus::Loaded(image) => img(image)
+                    .object_fit(ObjectFit::Contain)
+                    .max_w(px(820.0))
+                    .max_h(px(540.0))
+                    .rounded(px(8.0))
+                    .into_any_element(),
+                DrawerImagePreviewStatus::Loading => v_flex()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .py_8()
+                    .child(
+                        Icon::new(IconName::Image)
+                            .with_size(px(32.0))
+                            .text_color(p.text_muted),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .child("正在加载图片预览..."),
+                    )
+                    .into_any_element(),
+                DrawerImagePreviewStatus::Unsupported => v_flex()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .py_8()
+                    .child(
+                        Icon::new(IconName::Image)
+                            .with_size(px(32.0))
+                            .text_color(p.text_muted),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .child(if demo_mode {
+                                "演示模式下不支持内联图片预览"
+                            } else {
+                                "当前图片格式暂不支持内联预览"
+                            }),
+                    )
+                    .into_any_element(),
+                DrawerImagePreviewStatus::Failed(reason) => v_flex()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .py_8()
+                    .child(
+                        Icon::new(IconName::TriangleAlert)
+                            .with_size(px(28.0))
+                            .text_color(p.danger),
+                    )
+                    .child(div().text_xs().text_color(p.danger).child(reason))
+                    .into_any_element(),
+            };
+            let save_name = fname.clone();
+            let open_name = fname.clone();
             root = root.child(
                 div()
                     .id("drawer-image-lightbox")
@@ -3078,7 +3153,7 @@ impl Render for HylkiApp {
                     .child(
                         v_flex()
                             .max_w(px(860.0))
-                            .max_h(px(680.0))
+                            .max_h(px(700.0))
                             .bg(p.surface)
                             .rounded(px(12.0))
                             .border_1()
@@ -3092,11 +3167,27 @@ impl Render for HylkiApp {
                                 h_flex()
                                     .items_center()
                                     .justify_between()
+                                    .gap_2()
                                     .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .child(SharedString::from(fname)),
+                                        h_flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .truncate()
+                                                    .child(SharedString::from(fname)),
+                                            )
+                                            .when_some(nav_label, |row, label| {
+                                                row.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(p.text_muted)
+                                                        .child(SharedString::from(label)),
+                                                )
+                                            }),
                                     )
                                     .child(
                                         Button::new("drawer-lightbox-close")
@@ -3108,20 +3199,101 @@ impl Render for HylkiApp {
                                             })),
                                     ),
                             )
-                            .child(if let Some(image) = img_opt {
-                                img(image)
-                                    .object_fit(ObjectFit::Contain)
-                                    .max_w(px(820.0))
-                                    .max_h(px(580.0))
-                                    .into_any_element()
-                            } else {
-                                div()
-                                    .p_8()
-                                    .text_xs()
-                                    .text_color(p.text_muted)
-                                    .child("正在加载图片预览...")
-                                    .into_any_element()
-                            }),
+                            .child(status_el)
+                            .when_some(item_error, |card, err| {
+                                card.child(div().w_full().text_xs().text_color(p.danger).child(err))
+                            })
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(h_flex().items_center().gap_1().when(can_nav, |row| {
+                                        row.child(
+                                            Button::new("drawer-lightbox-prev")
+                                                .ghost()
+                                                .compact()
+                                                .icon(IconName::ArrowLeft)
+                                                .tooltip("上一张图片")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.step_drawer_image_preview(-1, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("drawer-lightbox-next")
+                                                .ghost()
+                                                .compact()
+                                                .icon(IconName::ArrowRight)
+                                                .tooltip("下一张图片")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.step_drawer_image_preview(1, cx);
+                                                })),
+                                        )
+                                    }))
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .when(can_retry && !demo_mode, |row| {
+                                                row.child(
+                                                    Button::new("drawer-lightbox-retry")
+                                                        .primary()
+                                                        .compact()
+                                                        .label("重试")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.retry_drawer_image_preview(cx);
+                                                        })),
+                                                )
+                                            })
+                                            .child(
+                                                Button::new("drawer-lightbox-open-default")
+                                                    .outline()
+                                                    .compact()
+                                                    .disabled(demo_mode)
+                                                    .icon(IconName::FolderOpen)
+                                                    .label("用默认应用打开")
+                                                    .tooltip(if demo_mode {
+                                                        "演示模式下不支持打开附件"
+                                                    } else {
+                                                        "使用系统默认应用打开"
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.open_attachment_with_default_app(
+                                                                att_id, &open_name, cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new("drawer-lightbox-save")
+                                                    .outline()
+                                                    .compact()
+                                                    .disabled(demo_mode || saving)
+                                                    .icon(IconName::Download)
+                                                    .label(if saving {
+                                                        "保存中…"
+                                                    } else {
+                                                        "保存"
+                                                    })
+                                                    .tooltip(if demo_mode {
+                                                        "演示模式下不支持导出真实附件"
+                                                    } else if saving {
+                                                        "正在保存附件…"
+                                                    } else {
+                                                        "保存附件"
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.save_attachment(
+                                                                att_id, &save_name, cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            ),
+                                    ),
+                            ),
                     ),
             );
         }
