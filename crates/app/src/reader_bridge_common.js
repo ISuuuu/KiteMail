@@ -25,8 +25,10 @@ var __kmBridge = (() => {
     const docQuerySelector = docProto.querySelector;
     const docCreateElement = docProto.createElement;
     const docCreateTextNode = docProto.createTextNode;
+    const docCreateFragment = docProto.createDocumentFragment;
     const docCreateRange = docProto.createRange;
     const docGetSelection = docProto.getSelection;
+    const docGetHead = getGetter(docProto, "head");
     const docGetBody = getGetter(docProto, "body");
     const docGetElement = getGetter(docProto, "documentElement");
     const docGetScrollingElement = getGetter(docProto, "scrollingElement");
@@ -53,6 +55,7 @@ var __kmBridge = (() => {
     const nodeReplaceChild = nodeProto.replaceChild;
     const nodeCloneNode = nodeProto.cloneNode;
     const nodeContains = nodeProto.contains;
+    const nodeNormalize = nodeProto.normalize;
 
     const elGetTagName = getGetter(elProto, "tagName");
     const elClosest = elProto.closest;
@@ -61,7 +64,10 @@ var __kmBridge = (() => {
     const elQuerySelectorAll = elProto.querySelectorAll;
     const elGetAttr = elProto.getAttribute;
     const elSetAttr = elProto.setAttribute;
+    const elRemoveAttr = elProto.removeAttribute;
+    const elHasAttr = elProto.hasAttribute;
     const elGetRect = elProto.getBoundingClientRect;
+    const elScrollIntoView = elProto.scrollIntoView;
     const elGetScrollTop = getGetter(elProto, "scrollTop");
     const elSetScrollTop = getSetter(elProto, "scrollTop");
     const elGetClientHeight = getGetter(elProto, "clientHeight");
@@ -614,6 +620,238 @@ var __kmBridge = (() => {
         reportEditableFocus(false);
     }, true);
 
+    // ── 页内查找高亮与折叠引用自动展开（单封与会话容器共用）──
+    const FIND_STYLE_CSS =
+        'mark[data-km-find="1"]{background-color:rgba(253,224,71,0.68)!important;color:#111827!important;' +
+        'border-radius:2px!important;padding:0!important;margin:0!important;font:inherit!important;}' +
+        'mark[data-km-find="1"][data-km-find-active="1"]{background-color:rgba(249,115,22,0.92)!important;' +
+        'color:#ffffff!important;box-shadow:0 0 0 1px rgba(234,88,12,0.95)!important;}';
+    const SKIP_FIND_TAGS = /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE|TEXTAREA|INPUT|SELECT|OPTION|TITLE|META|LINK|HEAD)$/;
+    const ownedFindMarks = new WeakSet();
+
+    function findMatchRanges(text, needleLower) {
+        if (!text || !needleLower) return null;
+        const lower = text.toLowerCase();
+        if (!lower.includes(needleLower)) return null;
+
+        const ranges = [];
+        const nLen = needleLower.length;
+        if (lower.length === text.length) {
+            let from = 0;
+            for (;;) {
+                const idx = lower.indexOf(needleLower, from);
+                if (idx === -1) break;
+                ranges.push([idx, idx + nLen]);
+                from = idx + nLen;
+            }
+            return ranges.length > 0 ? ranges : null;
+        }
+
+        // Unicode 大小写折叠引起 UTF-16 长度变化时，建立折叠索引到原文本索引的精确映射
+        let folded = "";
+        const startMap = [];
+        const endMap = [];
+        for (let i = 0; i < text.length; ) {
+            const cp = text.codePointAt(i);
+            const step = cp > 0xffff ? 2 : 1;
+            const origStart = i;
+            const origEnd = i + step;
+            const lc = text.slice(origStart, origEnd).toLowerCase();
+            const fStart = folded.length;
+            folded += lc;
+            const fEnd = folded.length;
+            startMap[fStart] = origStart;
+            endMap[fEnd] = origEnd;
+            i = origEnd;
+        }
+        let from = 0;
+        for (;;) {
+            const idx = folded.indexOf(needleLower, from);
+            if (idx === -1) break;
+            const s = startMap[idx];
+            const e = endMap[idx + nLen];
+            if (typeof s === "number" && typeof e === "number" && s < e) {
+                ranges.push([s, e]);
+            }
+            from = idx + nLen;
+        }
+        return ranges.length > 0 ? ranges : null;
+    }
+
+    function ensureFindStyle(doc) {
+        if (!doc) return;
+        try {
+            if (docQuerySelector.call(doc, 'style[data-km-find-style="1"]')) return;
+            const style = docCreateElement.call(doc, "style");
+            elSetAttr.call(style, "data-km-find-style", "1");
+            nodeSetText.call(style, FIND_STYLE_CSS);
+            const head = docGetHead ? docGetHead.call(doc) : null;
+            const host = head || docGetElement.call(doc) || docGetBody.call(doc);
+            if (host) nodeAppendChild.call(host, style);
+        } catch (_) {}
+    }
+
+    function isElementHiddenForFind(el, win) {
+        try {
+            if (elHasAttr && elHasAttr.call(el, "hidden")) return true;
+            // 折叠引用块仍纳入查找范围，跳转命中时自动展开
+            if (elHasAttr && elHasAttr.call(el, "data-kitemail-quote")) return false;
+            const st = getElStyle(el);
+            if (st && cssGetPropertyValue && cssGetPropertyValue.call(st, "display") === "none") {
+                return true;
+            }
+            if (win && winGetComputedStyle) {
+                const cs = winGetComputedStyle.call(win, el);
+                if (cs && cssGetPropertyValue.call(cs, "display") === "none") {
+                    return true;
+                }
+            }
+        } catch (_) {}
+        return false;
+    }
+
+    function clearHighlightsInRoot(doc, root) {
+        if (!doc || !root) return;
+        let marks;
+        try {
+            marks = elQuerySelectorAll.call(root, 'mark[data-km-find="1"]');
+        } catch (_) {
+            return;
+        }
+        if (!marks || marks.length === 0) return;
+        const parents = new Set();
+        for (let i = 0; i < marks.length; i++) {
+            const mark = marks[i];
+            if (!ownedFindMarks.has(mark)) continue;
+            const parent = nodeGetParent.call(mark);
+            if (!parent) continue;
+            const txt = nodeGetText.call(mark) || "";
+            nodeReplaceChild.call(parent, docCreateTextNode.call(doc, txt), mark);
+            parents.add(parent);
+        }
+        if (nodeNormalize) {
+            for (const parent of parents) {
+                try {
+                    nodeNormalize.call(parent);
+                } catch (_) {}
+            }
+        }
+    }
+
+    function highlightInRoot(doc, root, needleLower, win) {
+        if (!doc || !root || !needleLower) return [];
+        clearHighlightsInRoot(doc, root);
+
+        const matchedNodes = [];
+        const stack = [root];
+        while (stack.length > 0) {
+            const node = stack.pop();
+            if (!node) continue;
+            const type = nodeGetType.call(node);
+            if (type === 3) {
+                const text = nodeGetText.call(node);
+                const ranges = findMatchRanges(text, needleLower);
+                if (ranges) matchedNodes.push({ node, text, ranges });
+            } else if (type === 1) {
+                const tag = elGetTagName.call(node);
+                if (SKIP_FIND_TAGS.test(tag)) continue;
+                if (ownedFindMarks.has(node)) continue;
+                if (isElementHiddenForFind(node, win)) continue;
+                const kids = [];
+                for (let c = nodeGetFirstChild.call(node); c; c = nodeGetNextSibling.call(c)) {
+                    kids.push(c);
+                }
+                for (let i = kids.length - 1; i >= 0; i--) {
+                    stack.push(kids[i]);
+                }
+            }
+        }
+
+        if (matchedNodes.length === 0) return [];
+        ensureFindStyle(doc);
+
+        const marks = [];
+        for (const item of matchedNodes) {
+            const tn = item.node;
+            const text = item.text;
+            const parent = nodeGetParent.call(tn);
+            if (!parent) continue;
+            const frag = docCreateFragment ? docCreateFragment.call(doc) : null;
+            let cursor = 0;
+            for (const range of item.ranges) {
+                const start = range[0];
+                const end = range[1];
+                if (start > cursor) {
+                    const before = docCreateTextNode.call(doc, text.slice(cursor, start));
+                    if (frag) nodeAppendChild.call(frag, before);
+                    else nodeInsertBefore.call(parent, before, tn);
+                }
+                const mark = docCreateElement.call(doc, "mark");
+                elSetAttr.call(mark, "data-km-find", "1");
+                nodeSetText.call(mark, text.slice(start, end));
+                ownedFindMarks.add(mark);
+                if (frag) nodeAppendChild.call(frag, mark);
+                else nodeInsertBefore.call(parent, mark, tn);
+                marks.push(mark);
+                cursor = end;
+            }
+            if (cursor < text.length) {
+                const after = docCreateTextNode.call(doc, text.slice(cursor));
+                if (frag) nodeAppendChild.call(frag, after);
+                else nodeInsertBefore.call(parent, after, tn);
+            }
+            if (frag) {
+                nodeReplaceChild.call(parent, frag, tn);
+            } else {
+                nodeRemoveChild.call(parent, tn);
+            }
+        }
+        return marks;
+    }
+
+    function setMarkActive(mark, active) {
+        if (!mark) return;
+        try {
+            if (active) {
+                elSetAttr.call(mark, "data-km-find-active", "1");
+            } else if (elRemoveAttr) {
+                elRemoveAttr.call(mark, "data-km-find-active");
+            }
+        } catch (_) {}
+    }
+
+    function expandQuoteContaining(doc, el, onExpand) {
+        if (!doc || !el) return false;
+        let box;
+        try {
+            box = elClosest.call(el, '[data-kitemail-quote="1"]');
+        } catch (_) {
+            return false;
+        }
+        if (!box) return false;
+        const boxStyle = getElStyle(box);
+        const hidden = boxStyle && cssGetPropertyValue.call(boxStyle, "display") === "none";
+        if (!hidden) return false;
+        cssSetProperty.call(boxStyle, "display", "");
+        const prev = nodeGetPrevSibling.call(box);
+        if (prev && elHasAttr && elHasAttr.call(prev, "data-kitemail-quote-toggle")) {
+            nodeSetText.call(prev, "▾ 隐藏引用内容");
+        }
+        if (onExpand) onExpand();
+        return true;
+    }
+
+    function scrollMarkIntoView(mark, block) {
+        if (!mark || !elScrollIntoView) return;
+        try {
+            elScrollIntoView.call(mark, { block: block || "center", inline: "nearest" });
+        } catch (_) {
+            try {
+                elScrollIntoView.call(mark);
+            } catch (_) {}
+        }
+    }
+
     return {
         sendAction,
         bindFrameContextMenu,
@@ -644,5 +882,10 @@ var __kmBridge = (() => {
         hideLinkPreview,
         onFrameHover,
         foldReplyQuote,
+        clearHighlightsInRoot,
+        highlightInRoot,
+        setMarkActive,
+        expandQuoteContaining,
+        scrollMarkIntoView,
     };
 })();

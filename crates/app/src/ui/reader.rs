@@ -990,7 +990,7 @@ fn render_message_card(
 }
 
 #[cfg(windows)]
-fn webview_eligible(
+pub(crate) fn webview_eligible(
     html: Option<&str>,
     body_pending: bool,
     prefer_plain: bool,
@@ -1085,15 +1085,16 @@ pub(crate) fn render_with_pane_top(
     let body_pending = app.reader_session.pending_body_message_id == Some(detail.id);
 
     // 浮层打开期间正文由 WebView2 快照顶替（见 WebViewHost::set_popup_open），
-    // 这里只管其它会盖住正文或被正文盖住的界面状态。
-    let unobscured = app.active_modal == crate::app::ActiveModal::None
-        && app.pgp_passphrase_prompt.is_none()
-        && app.print_preview.is_none()
-        && !app.reader_session.reader_find_open
-        && !app.compose_session.compose_split
-        && !app.sidebar_peek_open
-        && app.reader_session.drawer_image_preview.is_none()
-        && !app.mail_dir_switching;
+    // 这里只管其它会盖住正文或被正文盖住的界面状态（页内查找不再隐藏/降级 WebView2）。
+    let unobscured = reader_webview_unobscured(
+        app.active_modal == crate::app::ActiveModal::None,
+        app.pgp_passphrase_prompt.is_none(),
+        app.print_preview.is_none(),
+        app.compose_session.compose_split,
+        app.sidebar_peek_open,
+        app.reader_session.drawer_image_preview.is_none(),
+        app.mail_dir_switching,
+    );
 
     let date_style = app.prefs.date_style.clone();
     let clock_style = app.prefs.clock_style.clone();
@@ -1214,6 +1215,7 @@ pub(crate) fn render_with_pane_top(
                         if host.retire_for_remote_reload(false) {
                             this.webview.reader_webview = None;
                         } else {
+                            host.clear_find();
                             let _ = host.load(b"<!doctype html>".to_vec());
                         }
                     }
@@ -1241,6 +1243,16 @@ pub(crate) fn render_with_pane_top(
                 }
                 if let Some(host) = this.ensure_reader_webview(window, cx) {
                     let _ = host.load_document(document, !block_remote, DocumentMode::SingleBody);
+                    if this.reader_session.reader_find_open
+                        && !this.reader_session.reader_find_query.trim().is_empty()
+                    {
+                        host.set_find_query(
+                            &this.reader_session.reader_find_query,
+                            this.reader_session.reader_find_active_match,
+                        );
+                    } else {
+                        host.clear_find();
+                    }
                 }
                 cx.notify();
             });
@@ -1346,6 +1358,7 @@ pub(crate) fn render_with_pane_top(
             if let Some(host) = app.webview.reader_webview.clone() {
                 cx.defer_in(window, move |this, _, _| {
                     if this.webview.reader_webview_key.is_none() {
+                        host.clear_find();
                         let _ = host.load(b"<!doctype html>".to_vec());
                     }
                 });
@@ -1479,6 +1492,16 @@ pub(crate) fn render_with_pane_top(
                         any_remote_allowed,
                         DocumentMode::ThreadContainer,
                     );
+                    if this.reader_session.reader_find_open
+                        && !this.reader_session.reader_find_query.trim().is_empty()
+                    {
+                        host.set_find_query(
+                            &this.reader_session.reader_find_query,
+                            this.reader_session.reader_find_active_match,
+                        );
+                    } else {
+                        host.clear_find();
+                    }
                 }
                 cx.notify();
             });
@@ -2311,6 +2334,26 @@ pub(crate) fn render_with_pane_top(
         .into_any_element()
 }
 
+/// 判定阅读器正文 WebView2 是否未被其它原生面板/弹窗遮挡（页内查找不触发降级）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reader_webview_unobscured(
+    no_active_modal: bool,
+    no_pgp_prompt: bool,
+    no_print_preview: bool,
+    compose_split: bool,
+    sidebar_peek_open: bool,
+    no_drawer_image_preview: bool,
+    mail_dir_switching: bool,
+) -> bool {
+    no_active_modal
+        && no_pgp_prompt
+        && no_print_preview
+        && !compose_split
+        && !sidebar_peek_open
+        && no_drawer_image_preview
+        && !mail_dir_switching
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2383,5 +2426,34 @@ mod tests {
         assert!(raw.contains("Subject: 主题"));
         assert!(raw.contains("纯文本正文"));
         assert!(raw.contains("<p>HTML正文</p>"));
+    }
+
+    #[test]
+    fn reader_webview_stays_unobscured_regardless_of_find_bar() {
+        // 页内查找打开时不再降级 WebView2；仅其它原生遮挡状态（弹窗/打印预览/分屏写信等）会隐藏。
+        assert!(reader_webview_unobscured(
+            true, true, true, false, false, true, false
+        ));
+        assert!(!reader_webview_unobscured(
+            false, true, true, false, false, true, false
+        ));
+        assert!(!reader_webview_unobscured(
+            true, false, true, false, false, true, false
+        ));
+        assert!(!reader_webview_unobscured(
+            true, true, false, false, false, true, false
+        ));
+        assert!(!reader_webview_unobscured(
+            true, true, true, true, false, true, false
+        ));
+        assert!(!reader_webview_unobscured(
+            true, true, true, false, true, true, false
+        ));
+        assert!(!reader_webview_unobscured(
+            true, true, true, false, false, false, false
+        ));
+        assert!(!reader_webview_unobscured(
+            true, true, true, false, false, true, true
+        ));
     }
 }
