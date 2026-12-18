@@ -23,8 +23,8 @@ use crate::ui::toast::ToastKind;
 
 use super::form::{adjust_default_sig_after_remove, signature_preview_html, AvatarDisplayMode};
 use super::providers::{
-    brand_for_account, brand_for_account_fields, render_brand_mark_for_protocol, ProviderKind,
-    ACCOUNT_PROVIDERS,
+    brand_for_account, brand_for_account_fields, render_brand_mark_for_protocol, AccountProvider,
+    ProviderKind, ACCOUNT_PROVIDERS,
 };
 use super::{
     form_entry_row, form_entry_row_top, render_security_segmented,
@@ -142,7 +142,14 @@ pub(crate) fn render_editor_page(
                         div()
                             .text_xs()
                             .text_color(muted_fg)
-                            .child(SharedString::from(provider.hint)),
+                            .child(if provider.kind == ProviderKind::Preset {
+                                SharedString::from(format!(
+                                    "已自动预设 {} 的 IMAP / SMTP 服务器与加密端口，授权码指引见下方密码栏",
+                                    provider.label
+                                ))
+                            } else {
+                                SharedString::from(provider.hint)
+                            }),
                     ),
             )
             .child(div().flex_shrink_0().child(provider_combo))
@@ -629,14 +636,25 @@ pub(crate) fn render_editor_page(
                 Input::new(&form.imap_user).into_any_element(),
                 muted_fg,
             ));
-            if editing_id.is_some() {
+            let auth_hint = preset_auth_hint(provider);
+            if editing_id.is_some() || auth_hint.is_some() {
                 account_rows.push(form_entry_row_top(
                     "密码 / 授权码",
                     v_flex()
                         .w_full()
                         .gap_1()
                         .child(Input::new(&form.imap_pass).mask_toggle())
-                        .child(div().text_xs().text_color(muted_fg).child("留空保留原密码"))
+                        .when(editing_id.is_some(), |el| {
+                            el.child(div().text_xs().text_color(muted_fg).child("留空保留原密码"))
+                        })
+                        .when_some(auth_hint, |el, hint| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(accent)
+                                    .child(SharedString::from(hint)),
+                            )
+                        })
                         .into_any_element(),
                     muted_fg,
                 ));
@@ -769,43 +787,92 @@ pub(crate) fn render_editor_page(
         }
 
         let app_for_verify = app_entity.clone();
+        let last_verify = form.last_verify_result.clone();
         account_rows.push(
-            h_flex()
+            v_flex()
                 .w_full()
-                .min_h(px(50.0))
                 .px_4()
                 .py_2()
-                .items_center()
-                .justify_between()
-                .child(div().text_xs().text_color(muted_fg).child(if is_jmap {
-                    "保存前可测试 .well-known/jmap 会话发现与凭据"
-                } else if is_pop3 {
-                    "保存前可测试 POP3 / SMTP 服务器连通性与凭据"
-                } else {
-                    "保存前可测试 IMAP / SMTP 服务器连通性与凭据"
-                }))
+                .gap_2()
                 .child(
-                    Button::new("acct-verify-btn")
-                        .outline()
-                        .compact()
-                        .disabled(demo_mode || is_verifying)
-                        .label(if is_verifying {
-                            "测试中…"
+                    h_flex()
+                        .w_full()
+                        .min_h(px(34.0))
+                        .gap_3()
+                        .items_center()
+                        .justify_between()
+                        .child(div().text_xs().text_color(muted_fg).child(if is_jmap {
+                            "保存前可测试 .well-known/jmap 会话发现与凭据"
+                        } else if is_pop3 {
+                            "保存前可测试 POP3 / SMTP 服务器连通性与凭据"
                         } else {
-                            "测试连接"
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let is_busy = app_for_verify.read(cx).account_verifying;
-                            if app_for_verify.read(cx).demo_mode || is_busy {
-                                return;
-                            }
-                            let existing = app_for_verify.read(cx).accounts.clone();
-                            let (cfg, imap_pwd, smtp_pwd) = this.form.collect(&existing, cx);
-                            app_for_verify.update(cx, |app, cx| {
-                                app.verify_account_config(cfg, imap_pwd, smtp_pwd, cx);
-                            });
-                        })),
+                            "保存前可测试 IMAP / SMTP 服务器连通性与凭据"
+                        }))
+                        .child(
+                            Button::new("acct-verify-btn")
+                                .outline()
+                                .compact()
+                                .disabled(demo_mode || is_verifying || is_saving)
+                                .label(if is_verifying {
+                                    "测试中…"
+                                } else {
+                                    "测试连接"
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Err(msg) = this.form.submit_verify(&app_for_verify, cx) {
+                                        this.app.update(cx, |app, cx| {
+                                            app.push_settings_or_main_toast(
+                                                "account-form-validation",
+                                                ToastKind::Error,
+                                                msg,
+                                                None,
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
                 )
+                .when_some(last_verify, |el, res| {
+                    let (bg, border_c, fg, icon) = if res.ok {
+                        (
+                            accent.opacity(0.08),
+                            accent.opacity(0.35),
+                            accent,
+                            IconName::Check,
+                        )
+                    } else {
+                        (
+                            danger.opacity(0.08),
+                            danger.opacity(0.35),
+                            danger,
+                            IconName::TriangleAlert,
+                        )
+                    };
+                    el.child(
+                        h_flex()
+                            .id("acct-verify-result")
+                            .w_full()
+                            .px_2p5()
+                            .py_1p5()
+                            .gap_2()
+                            .items_center()
+                            .rounded(px(6.0))
+                            .bg(bg)
+                            .border_1()
+                            .border_color(border_c)
+                            .child(Icon::new(icon).xsmall().text_color(fg).flex_shrink_0())
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(fg)
+                                    .child(res.message),
+                            ),
+                    )
+                })
                 .into_any_element(),
         );
     }
@@ -2763,11 +2830,9 @@ pub(crate) fn render_editor_page(
                                     .icon(IconName::Check)
                                     .label(if is_saving { "保存中…" } else { "保存更改" })
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        let busy = app_for_bottom_save.read(cx).account_saving;
-                                        if app_for_bottom_save.read(cx).demo_mode || busy {
-                                            return;
-                                        }
-                                        if let Err(msg) = this.form.validate_before_save(cx) {
+                                        if let Err(msg) =
+                                            this.form.submit_save(&app_for_bottom_save, cx)
+                                        {
                                             this.app.update(cx, |app, cx| {
                                                 app.push_settings_or_main_toast(
                                                     "account-form-validation",
@@ -2777,21 +2842,7 @@ pub(crate) fn render_editor_page(
                                                     cx,
                                                 );
                                             });
-                                            cx.notify();
-                                            return;
                                         }
-                                        let existing =
-                                            app_for_bottom_save.read(cx).accounts.clone();
-                                        let (cfg, imap_pwd, smtp_pwd) =
-                                            this.form.collect(&existing, cx);
-                                        app_for_bottom_save.update(cx, |app, cx| {
-                                            app.save_account_config(
-                                                cfg,
-                                                imap_pwd,
-                                                smtp_pwd,
-                                                cx,
-                                            );
-                                        });
                                         cx.notify();
                                     })),
                             )
@@ -2799,4 +2850,51 @@ pub(crate) fn render_editor_page(
                 ),
         )
         .into_any_element()
+}
+
+fn preset_auth_hint(provider: &AccountProvider) -> Option<&'static str> {
+    if provider.kind == ProviderKind::Preset && !provider.hint.is_empty() {
+        Some(provider.hint)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::accounts::form::validate_imap_form_fields;
+
+    #[test]
+    fn preset_auth_hint_targets_preset_providers_only() {
+        let manual = &ACCOUNT_PROVIDERS[0];
+        assert_eq!(manual.kind, ProviderKind::Manual);
+        assert_eq!(preset_auth_hint(manual), None);
+
+        let qq = ACCOUNT_PROVIDERS
+            .iter()
+            .find(|p| p.id == "qq")
+            .expect("qq preset exists");
+        assert!(preset_auth_hint(qq).is_some_and(|h| h.contains("授权码")));
+    }
+
+    #[test]
+    fn verify_precheck_rejects_invalid_fields_before_network_probe() {
+        let err =
+            validate_imap_form_fields("", "imap.qq.com", "993", "smtp.qq.com", "465", true, "code")
+                .unwrap_err();
+        assert_eq!(err, "请输入有效的邮箱地址");
+
+        let port_err = validate_imap_form_fields(
+            "user@qq.com",
+            "imap.qq.com",
+            "99999",
+            "smtp.qq.com",
+            "465",
+            true,
+            "code",
+        )
+        .unwrap_err();
+        assert!(port_err.contains("IMAP 端口"));
+    }
 }
