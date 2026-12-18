@@ -497,6 +497,19 @@ impl HylkiApp {
         )
         .detach();
 
+        let folder_action_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("输入文件夹名称…"));
+        // 文件夹新建 / 重命名提示条：输入框回车即确认（与「确定」按钮同一条路径）。
+        cx.subscribe(
+            &folder_action_input,
+            |this, _input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.confirm_folder_action(cx);
+                }
+            },
+        )
+        .detach();
+
         let initial_rem_scale = config::clamp_ui_text_scale(prefs.ui_text_scale_percent);
         window.set_rem_size(px(16.0 * initial_rem_scale as f32 / 100.0));
         let initial_show_accounts = prefs.show_accounts;
@@ -884,8 +897,7 @@ impl HylkiApp {
                 Vec::new()
             },
             folder_action: None,
-            folder_action_input: cx
-                .new(|cx| InputState::new(window, cx).placeholder("输入文件夹名称…")),
+            folder_action_input,
             folder_action_error: None,
             folder_action_busy: false,
             quitting: false,

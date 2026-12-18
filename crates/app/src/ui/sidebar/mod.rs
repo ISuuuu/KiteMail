@@ -32,7 +32,7 @@ use state::sidebar_ui_state;
 use tree::{unified_subrow_folder, FolderRole};
 use unified::{
     favorites_section, filtered_section, smart_folders_section, tags_section,
-    unified_row_with_subrows,
+    unified_row_with_subrows, UnifiedDropTarget,
 };
 
 use std::rc::Rc;
@@ -518,9 +518,13 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                         this.select_unified_view(CurrentView::UnifiedInbox, cx)
                                     },
                                     // 统一视图行右键：仅「全部标为已读」（对所有账号收件箱批量）。
-                                    {
+                                    Some(Box::new({
                                         let menu_entity = cx.entity();
-                                        move |menu, _, _| {
+                                        move |menu, _, cx| {
+                                            let menu_handle = cx.entity();
+                                            menu_entity.update(cx, |app, cx| {
+                                                app.attach_row_menu_popup(menu_handle, cx)
+                                            });
                                             let menu_entity = menu_entity.clone();
                                             menu.item(
                                                 PopupMenuItem::new(
@@ -534,7 +538,8 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                                 }),
                                             )
                                         }
-                                    },
+                                    })),
+                                    None,
                                 ))
                             })
                             // 迭代 2：未读 / 已加星标 / 已发送 / 归档接入 mail-core 统一视图查询。
@@ -553,7 +558,8 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                     false,
                                     &[],
                                     |this, cx| this.select_unified_view(CurrentView::Unread, cx),
-                                    |menu, _, _| menu,
+                                    None,
+                                    None,
                                 ))
                             })
                             .when(sb.unified.starred, |el| {
@@ -571,7 +577,8 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                     false,
                                     &[],
                                     |this, cx| this.select_unified_view(CurrentView::Starred, cx),
-                                    |menu, _, _| menu,
+                                    None,
+                                    None,
                                 ))
                             })
                             .when(sb.unified.sent, |el| {
@@ -591,7 +598,8 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                     expanded,
                                     &sent_subrows,
                                     |this, cx| this.select_unified_view(CurrentView::Sent, cx),
-                                    |menu, _, _| menu,
+                                    None,
+                                    None,
                                 ))
                             })
                             // 草稿箱：真实账号展示本地草稿（中栏列表 + 侧栏条目），
@@ -613,7 +621,8 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                     expanded,
                                     &drafts_subrows,
                                     |this, cx| this.select_unified_view(CurrentView::Drafts, cx),
-                                    |menu, _, _| menu,
+                                    None,
+                                    None,
                                 ))
                             })
                             .when(sb.unified.archive, |el| {
@@ -633,7 +642,8 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                     expanded,
                                     &archive_subrows,
                                     |this, cx| this.select_unified_view(CurrentView::Archive, cx),
-                                    |menu, _, _| menu,
+                                    None,
+                                    (!demo_mode).then_some(UnifiedDropTarget::Archive),
                                 ))
                             })
                             .when(sb.unified.junk, |el| {
@@ -653,7 +663,8 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                     expanded,
                                     &junk_subrows,
                                     |this, cx| this.select_unified_view(CurrentView::Junk, cx),
-                                    |menu, _, _| menu,
+                                    None,
+                                    (!demo_mode).then_some(UnifiedDropTarget::Junk),
                                 ))
                             })
                             .when(sb.unified.trash, |el| {
@@ -673,7 +684,8 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                     expanded,
                                     &trash_subrows,
                                     |this, cx| this.select_unified_view(CurrentView::Trash, cx),
-                                    |menu, _, _| menu,
+                                    None,
+                                    (!demo_mode).then_some(UnifiedDropTarget::Trash),
                                 ))
                             })
                             .when(sb.unified.snoozed, |el| {
@@ -691,7 +703,8 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                     false,
                                     &[],
                                     |this, cx| this.select_unified_view(CurrentView::Snoozed, cx),
-                                    |menu, _, _| menu,
+                                    None,
+                                    None,
                                 ))
                             })
                             .when(!outbox_items.is_empty(), |el| {

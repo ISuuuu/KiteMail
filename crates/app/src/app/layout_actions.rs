@@ -2,6 +2,23 @@
 
 use super::*;
 
+std::thread_local! {
+    /// 悬浮侧栏收起防抖代际：新事件或指针回到抽屉内时递增，旧定时器自动失效。
+    static SIDEBAR_PEEK_CLOSE_GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn bump_sidebar_peek_close_generation() -> u64 {
+    SIDEBAR_PEEK_CLOSE_GENERATION.with(|generation| {
+        let next = generation.get().wrapping_add(1);
+        generation.set(next);
+        next
+    })
+}
+
+fn cancel_sidebar_peek_close() {
+    bump_sidebar_peek_close_generation();
+}
+
 impl HylkiApp {
     pub(crate) fn push_toast(
         &mut self,
@@ -982,7 +999,11 @@ impl HylkiApp {
         // 退出专注后仍是用户自己的折叠状态。
         let borrowed_rail = self.focus_mode && self.effective_state().sidebar.rail;
         if self.auto_rail_active || borrowed_rail {
+            cancel_sidebar_peek_close();
             self.sidebar_peek_open = !self.sidebar_peek_open;
+            if !self.sidebar_peek_open {
+                self.main_menu_open = false;
+            }
             cx.notify();
             return;
         }
@@ -999,9 +1020,34 @@ impl HylkiApp {
     /// P3：关闭窄窗口浮层侧栏（导航 / 选择完成后调用，对齐 Linux
     /// close_sidebar_peek：在浮层里点完导航即收起，浮层不再遮挡中栏）。
     pub(crate) fn close_sidebar_peek(&mut self) {
+        cancel_sidebar_peek_close();
         if self.sidebar_peek_open {
             self.sidebar_peek_open = false;
+            self.main_menu_open = false;
         }
+    }
+
+    /// 遮罩触发收起：主菜单打开时豁免，并延迟 150ms 防抖（期间指针回到抽屉内即取消）。
+    fn schedule_sidebar_peek_close(&mut self, cx: &mut Context<Self>) {
+        if self.main_menu_open {
+            return;
+        }
+        let generation = bump_sidebar_peek_close_generation();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(150))
+                .await;
+            if SIDEBAR_PEEK_CLOSE_GENERATION.with(|current| current.get()) != generation {
+                return;
+            }
+            let _ = this.update(cx, |app, cx| {
+                if app.sidebar_peek_open && !app.main_menu_open {
+                    app.sidebar_peek_open = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// 审计第 9 项：专注模式「悬停图标栏时滑出完整侧边栏」。窄轨被指针扫过
@@ -1009,13 +1055,18 @@ impl HylkiApp {
     /// `SidebarHoverEnter`）。
     pub(crate) fn hover_expand_sidebar(&mut self, cx: &mut Context<Self>) {
         // 指针每动一下都会进来一次：先按最便宜的条件早退。
-        if self.sidebar_peek_open || !(self.focus_mode && self.prefs.focus_hover_expand) {
+        if self.sidebar_peek_open {
+            cancel_sidebar_peek_close();
+            return;
+        }
+        if !(self.focus_mode && self.prefs.focus_hover_expand) {
             return;
         }
         let sb = self.effective_state().sidebar;
         if !sb.visible || !sb.rail {
             return;
         }
+        cancel_sidebar_peek_close();
         self.sidebar_peek_open = true;
         cx.notify();
     }
@@ -2284,6 +2335,7 @@ impl Render for HylkiApp {
                 el.child(
                     div()
                         .id("sidebar-peek-scrim")
+                        .occlude()
                         .absolute()
                         .top_0()
                         .bottom_0()
@@ -2292,20 +2344,19 @@ impl Render for HylkiApp {
                         .bg(black().opacity(0.18))
                         .when(self.focus_mode && self.prefs.focus_hover_expand, |scrim| {
                             scrim.on_mouse_move(cx.listener(|this, _, _, cx| {
-                                this.close_sidebar_peek();
-                                cx.notify();
+                                this.schedule_sidebar_peek_close(cx);
                             }))
                         })
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
-                                this.sidebar_peek_open = false;
-                                cx.notify();
+                                this.schedule_sidebar_peek_close(cx);
                             }),
                         ),
                 )
                 .child(
                     div()
+                        .id("sidebar-peek-drawer")
                         .absolute()
                         .top_0()
                         .bottom_0()
@@ -2313,6 +2364,9 @@ impl Render for HylkiApp {
                         .w(px(peek_w))
                         .shadow_xl()
                         .bg(p.sidebar)
+                        .on_mouse_move(cx.listener(|_, _, _, _| {
+                            cancel_sidebar_peek_close();
+                        }))
                         .child(sidebar::render(&*self, cx)),
                 )
             })

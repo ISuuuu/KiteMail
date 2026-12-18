@@ -32,8 +32,8 @@ use gpui_kit::component::{h_flex, v_flex, Disableable, Selectable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, list, px, AppContext, Context, Div, DragMoveEvent, InteractiveElement, IntoElement,
-    KeyDownEvent, ListSizingBehavior, ListState, MouseButton, ParentElement, Pixels, SharedString,
-    Stateful, StatefulInteractiveElement, Styled, Window, WindowControlArea,
+    KeyDownEvent, ListSizingBehavior, ListState, MouseButton, ParentElement, Pixels, Render,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, Window, WindowControlArea,
 };
 use kitemail_mail_core::cache::TagItem;
 use kitemail_mail_core::config::ListColumn;
@@ -62,6 +62,34 @@ const ROW_HEIGHT: f32 = 82.0;
 const COMPACT_ROW_HEIGHT: f32 = 64.0;
 
 const DATE_GROUP_LABELS: [&str; 5] = ["今天", "昨天", "最近 7 天", "最近 14 天", "更早"];
+
+/// 邮件列表行拖拽载荷：携带单封或当前多选快照的 `(账号 ID, 邮件 ID)` 列表。
+#[derive(Clone)]
+pub(crate) struct MessageDragPayload {
+    pub(crate) targets: Vec<(u32, u32)>,
+    label: SharedString,
+}
+
+struct MessageDragPreview {
+    label: SharedString,
+}
+
+impl Render for MessageDragPreview {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = theme::current(cx);
+        div()
+            .px_2()
+            .py_1()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(p.accent)
+            .bg(p.surface_raised)
+            .text_xs()
+            .font_weight(gpui_kit::FontWeight::MEDIUM)
+            .text_color(p.text)
+            .child(self.label.clone())
+    }
+}
 
 /// 仅在存在服务端搜索结果时构造去重表，返回需要追加到列表尾部的远端结果下标。
 fn collect_extra_remote_indices(local: &[MessageSummary], remote: &[MessageSummary]) -> Vec<usize> {
@@ -1615,6 +1643,32 @@ fn message_row(
     let active_sel = is_selected && list_focused;
     let inactive_sel = is_selected && !list_focused;
     let is_thread_expanded = app.expanded_threads.contains(&msg_id);
+    let drag_payload = (draft.is_none() && !app.demo_mode).then(|| {
+        let bulk = app.selected_message_ids.len() > 1 && app.selected_message_ids.contains(&msg_id);
+        let mut targets: Vec<(u32, u32)> = if bulk {
+            app.selected_target_summaries()
+                .into_iter()
+                .map(|m| (m.account_id, m.id))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if targets.is_empty() {
+            targets.push((account_id, msg_id));
+        }
+        let count = targets.len();
+        let label = if count > 1 {
+            format!("{count} 封邮件")
+        } else if msg.subject.trim().is_empty() {
+            "(无主题)".to_string()
+        } else {
+            msg.subject.clone()
+        };
+        MessageDragPayload {
+            targets,
+            label: SharedString::from(label),
+        }
+    });
     let date_text = kitemail_mail_core::format_message_date(
         msg.date_ts,
         &msg.date_display,
@@ -1689,6 +1743,13 @@ fn message_row(
             row.border_2()
                 .border_color(ring)
                 .when(!is_selected, |row| row.bg(p.accent.opacity(0.10)))
+        })
+        .when_some(drag_payload, |row, payload| {
+            row.on_drag(payload.clone(), |drag, _, _, cx| {
+                cx.new(|_| MessageDragPreview {
+                    label: drag.label.clone(),
+                })
+            })
         })
         .on_click({
             let draft = draft.clone();
@@ -2752,7 +2813,11 @@ pub(crate) fn render(
                                                         SharedString::from(format!("{count}")),
                                                     ),
                                                 )
-                                                .context_menu(move |menu, _, _| {
+                                                .context_menu(move |menu, _, cx| {
+                                                    let menu_handle = cx.entity();
+                                                    entity_menu.update(cx, |app, cx| {
+                                                        app.attach_row_menu_popup(menu_handle, cx)
+                                                    });
                                                     let e1 = entity_menu.clone();
                                                     let e2 = entity_menu.clone();
                                                     menu.item(

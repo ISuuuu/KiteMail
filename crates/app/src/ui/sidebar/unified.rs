@@ -16,6 +16,7 @@ use crate::ui::avatar;
 use super::folders::append_folder_export_menu_items;
 use super::state::{mutate_sidebar_ui_state, SidebarUiState};
 use super::{count_pill, nav_row, NAV_ROW_HEIGHT};
+use crate::ui::message_list::MessageDragPayload;
 
 // ---------------------------------------------------------------------------
 // WP-07：统一行账号子行、收藏分区与文件夹树的渲染辅助。
@@ -124,6 +125,17 @@ fn unified_subrow(
         })
 }
 
+/// 统一导航行拖放动作：归档 / 垃圾邮件 / 已删除。
+#[derive(Clone, Copy)]
+pub(super) enum UnifiedDropTarget {
+    Archive,
+    Junk,
+    Trash,
+}
+
+type UnifiedRowContextMenuBuilder =
+    Box<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static>;
+
 /// 统一行整块：左侧展开箭头（≥2 启用账号时）+ 行本体 + 账号子行列表。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn unified_row_with_subrows(
@@ -140,9 +152,61 @@ pub(super) fn unified_row_with_subrows(
     expanded: bool,
     subrows: &[(&AccountConfig, FolderSummary)],
     on_select: impl Fn(&mut HylkiApp, &mut Context<HylkiApp>) + Copy + 'static,
-    context_menu: impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static,
+    context_menu: Option<UnifiedRowContextMenuBuilder>,
+    drop_target: Option<UnifiedDropTarget>,
 ) -> gpui_kit::AnyElement {
     let has_subrows = multi_account && !subrows.is_empty();
+    let accent = p.accent;
+    let soft = p.accent_soft();
+    let row_el = nav_row(
+        row_id,
+        icon,
+        label,
+        if expanded && has_subrows { None } else { count },
+        selected,
+        p,
+    )
+    .flex_1()
+    .on_click(cx.listener(move |this, _, _, cx| on_select(this, cx)))
+    .when_some(drop_target, |row, target| {
+        row.drag_over::<MessageDragPayload>(move |style, _, _, _| {
+            style.bg(soft).border_1().border_color(accent)
+        })
+        .on_drop::<MessageDragPayload>(cx.listener(
+            move |this, dragged: &MessageDragPayload, _, cx| {
+                let targets = dragged.targets.clone();
+                if targets.is_empty() {
+                    return;
+                }
+                let selection_matches = targets.len() > 1
+                    && this.selected_message_ids.len() == targets.len()
+                    && targets
+                        .iter()
+                        .all(|(_, id)| this.selected_message_ids.contains(id));
+                if selection_matches {
+                    match target {
+                        UnifiedDropTarget::Archive => this.batch_archive(cx),
+                        UnifiedDropTarget::Junk => this.batch_mark_spam(cx),
+                        UnifiedDropTarget::Trash => this.batch_delete(cx),
+                    }
+                } else {
+                    for (acc_id, msg_id) in targets {
+                        match target {
+                            UnifiedDropTarget::Archive => this.archive_message(acc_id, msg_id, cx),
+                            UnifiedDropTarget::Junk => this.mark_spam_message(acc_id, msg_id, cx),
+                            UnifiedDropTarget::Trash => this.delete_message(acc_id, msg_id, cx),
+                        }
+                    }
+                }
+            },
+        ))
+    });
+    let row_el: gpui_kit::AnyElement = match context_menu {
+        Some(menu_builder) => row_el
+            .context_menu(move |menu, window, cx| menu_builder(menu, window, cx))
+            .into_any_element(),
+        None => row_el.into_any_element(),
+    };
     v_flex()
         .gap_0p5()
         .child(
@@ -155,19 +219,7 @@ pub(super) fn unified_row_with_subrows(
                 .when(!has_subrows && multi_account, |row| {
                     row.child(expander_spacer())
                 })
-                .child(
-                    nav_row(
-                        row_id,
-                        icon,
-                        label,
-                        if expanded && has_subrows { None } else { count },
-                        selected,
-                        p,
-                    )
-                    .flex_1()
-                    .on_click(cx.listener(move |this, _, _, cx| on_select(this, cx)))
-                    .context_menu(context_menu),
-                ),
+                .child(row_el),
         )
         .when(expanded && has_subrows, |col| {
             col.children(
@@ -285,7 +337,10 @@ pub(super) fn favorites_section(
                     .when(unread > 0, |row| {
                         row.child(count_pill(unread, is_selected, false, p))
                     })
-                    .context_menu(move |menu, _, _| {
+                    .context_menu(move |menu, _, cx| {
+                        let menu_handle = cx.entity();
+                        menu_entity
+                            .update(cx, |app, cx| app.attach_row_menu_popup(menu_handle, cx));
                         let menu_entity = menu_entity.clone();
                         if demo_mode {
                             let menu = menu
