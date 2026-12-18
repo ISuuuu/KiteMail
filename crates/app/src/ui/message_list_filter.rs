@@ -48,6 +48,35 @@ struct PanelState {
     search_open: bool,
 }
 
+/// 漏斗按钮是否处于激活态（含快捷筛选与侧栏标签筛选）。
+pub(crate) fn is_filter_funnel_active(
+    filters: &QuickFilterSet,
+    active_tag_filter: Option<&str>,
+) -> bool {
+    !filters.is_empty() || active_tag_filter.is_some()
+}
+
+/// 漏斗按钮悬停提示文案（包含排序与已激活筛选/标签条件）。
+pub(crate) fn filter_funnel_tooltip(
+    sort: MessageSort,
+    filters: &QuickFilterSet,
+    active_tag_filter: Option<&str>,
+) -> String {
+    let mut labels: Vec<String> = filters
+        .active_labels()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    if let Some(tag) = active_tag_filter.filter(|t| !t.trim().is_empty()) {
+        labels.push(format!("标签：{tag}"));
+    }
+    if labels.is_empty() {
+        format!("排序与筛选（{}）", sort.label())
+    } else {
+        format!("排序：{}｜已筛选：{}", sort.label(), labels.join("、"))
+    }
+}
+
 /// 顶部栏「排序与筛选」按钮 + 三块式弹层。统一收件箱与账号收件箱共用。
 pub(crate) fn filter_button(
     app: &HylkiApp,
@@ -58,16 +87,9 @@ pub(crate) fn filter_button(
     let filters = app.quick_filters;
     let sort = app.list_sort;
     let open = app.list_filter_open;
-    let active = !filters.is_empty();
-    let tooltip = if filters.active_labels().is_empty() {
-        format!("排序与筛选（{}）", sort.label())
-    } else {
-        format!(
-            "排序：{}｜已筛选：{}",
-            sort.label(),
-            filters.active_labels().join("、")
-        )
-    };
+    let active_tag = app.active_tag_filter.as_deref();
+    let active = is_filter_funnel_active(&filters, active_tag);
+    let tooltip = filter_funnel_tooltip(sort, &filters, active_tag);
     let state = PanelState {
         p,
         sort,
@@ -150,12 +172,15 @@ fn panel(s: PanelState, entity: Entity<HylkiApp>) -> AnyElement {
                         } else {
                             "搜索邮件（Ctrl+F）"
                         })
-                        .on_click(move |_, _, cx| {
+                        .on_click(move |_, window, cx| {
                             search_entity.update(cx, |app, cx| {
-                                app.search_open = !app.search_open;
+                                if app.search_open {
+                                    app.clear_and_close_search(window, cx);
+                                } else {
+                                    app.open_search(window, cx);
+                                }
                                 app.list_filter_open = false;
                                 app.set_popup_occlusion(PopupOcclusionSource::ListFilter, false);
-                                cx.notify();
                             });
                         }),
                 ),
@@ -594,5 +619,31 @@ mod tests {
         let neg_year = -5_i32;
         assert_eq!(days_in_month(neg_year, 1), 31);
         assert_eq!(cal_day_element_id(15), ("cal-day", 15));
+    }
+
+    #[test]
+    fn funnel_active_and_tooltip_include_active_tag_filter() {
+        let empty = QuickFilterSet::default();
+        assert!(!is_filter_funnel_active(&empty, None));
+        assert_eq!(
+            filter_funnel_tooltip(MessageSort::DateNewest, &empty, None),
+            "排序与筛选（日期（最新优先））"
+        );
+
+        assert!(is_filter_funnel_active(&empty, Some("重要")));
+        assert_eq!(
+            filter_funnel_tooltip(MessageSort::DateNewest, &empty, Some("重要")),
+            "排序：日期（最新优先）｜已筛选：标签：重要"
+        );
+
+        let with_unread = QuickFilterSet {
+            unread: true,
+            ..QuickFilterSet::default()
+        };
+        assert!(is_filter_funnel_active(&with_unread, Some("待办")));
+        assert_eq!(
+            filter_funnel_tooltip(MessageSort::DateOldest, &with_unread, Some("待办")),
+            "排序：日期（最早优先）｜已筛选：仅未读、标签：待办"
+        );
     }
 }

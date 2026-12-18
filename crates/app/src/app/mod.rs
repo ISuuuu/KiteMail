@@ -305,13 +305,36 @@ impl HylkiApp {
                 .placeholder("搜索主题、发件人、正文（支持 from: / has:attachment）...")
         });
 
-        cx.subscribe(&search_input, |this, input, event: &InputEvent, cx| {
+        let search_debounce_gen = std::rc::Rc::new(std::cell::Cell::new(0u64));
+        cx.subscribe(&search_input, move |this, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
-                this.search_query = input.read(cx).value().to_string();
+                let next_query = input.read(cx).value().to_string();
+                if next_query == this.search_query {
+                    return;
+                }
+                this.search_query = next_query.clone();
                 this.sync_smart_folder_scope_with_query();
                 this.clear_server_search();
-                this.reset_list_pagination();
-                this.reload_current_page(cx);
+                cx.notify();
+
+                let debounce_gen = search_debounce_gen.get().wrapping_add(1);
+                search_debounce_gen.set(debounce_gen);
+                let gen_ref = search_debounce_gen.clone();
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(150))
+                        .await;
+                    if gen_ref.get() != debounce_gen {
+                        return;
+                    }
+                    let _ = this.update(cx, |app, cx| {
+                        if gen_ref.get() == debounce_gen && app.search_query == next_query {
+                            app.reset_list_pagination();
+                            app.reload_current_page(cx);
+                        }
+                    });
+                })
+                .detach();
             }
         })
         .detach();
