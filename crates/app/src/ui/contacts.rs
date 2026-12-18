@@ -16,7 +16,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
-use gpui_kit::component::scroll::Scrollbar;
+use gpui_kit::component::scroll::{ScrollableElement, Scrollbar};
 use gpui_kit::component::Icon;
 use gpui_kit::component::{h_flex, v_flex, Disableable, Selectable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
@@ -74,11 +74,95 @@ pub enum ContactsEvent {
     },
 }
 
+/// 编辑表单 8 个字段的快照，用于预填与脏表单比对。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct EditorSnapshot {
+    email: String,
+    name: String,
+    phone: String,
+    organization: String,
+    job_title: String,
+    birthday: String,
+    groups: String,
+    notes: String,
+}
+
+impl EditorSnapshot {
+    fn from_contact(contact: &KnownContact) -> Self {
+        Self {
+            email: contact.email.clone(),
+            name: contact.name.clone(),
+            phone: contact.phone.clone(),
+            organization: contact.organization.clone(),
+            job_title: contact.job_title.clone(),
+            birthday: contact.birthday.clone(),
+            groups: contact.groups.join(", "),
+            notes: contact.notes.clone(),
+        }
+    }
+
+    fn from_aggregated_contact(contact: &KnownContact) -> Self {
+        Self {
+            email: contact.email.trim().to_string(),
+            name: contact.name.trim().to_string(),
+            ..Self::default()
+        }
+    }
+}
+
+/// 打开编辑弹窗时的初始焦点目标。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditorInitialFocus {
+    Email,
+    Name,
+}
+
+fn editor_initial_focus(initial: &EditorSnapshot) -> EditorInitialFocus {
+    if initial.email.trim().is_empty() {
+        EditorInitialFocus::Email
+    } else {
+        EditorInitialFocus::Name
+    }
+}
+
+fn custom_contact_editor_id(contact: &KnownContact) -> Option<u32> {
+    (contact.custom && contact.id > 0).then_some(contact.id)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseTrigger {
+    BackdropOrCancel,
+    Escape,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditorCloseAction {
+    CloseImmediately,
+    PromptDiscard,
+    HideDiscardPrompt,
+}
+
+fn resolve_editor_close_action(
+    is_dirty: bool,
+    confirm_discard: bool,
+    trigger: CloseTrigger,
+) -> EditorCloseAction {
+    if !is_dirty {
+        EditorCloseAction::CloseImmediately
+    } else if !confirm_discard {
+        EditorCloseAction::PromptDiscard
+    } else {
+        match trigger {
+            CloseTrigger::BackdropOrCancel => EditorCloseAction::PromptDiscard,
+            CloseTrigger::Escape => EditorCloseAction::HideDiscardPrompt,
+        }
+    }
+}
+
 /// F-5 新建 / 编辑联系人的模态表单状态。
 struct ContactEditor {
     /// 编辑的自定义联系人行 ID；`None` 表示新建。
     id: Option<u32>,
-    /// 原邮箱（去重校验时排除自身）。
     name_input: gpui_kit::Entity<InputState>,
     email_input: gpui_kit::Entity<InputState>,
     phone_input: gpui_kit::Entity<InputState>,
@@ -87,8 +171,17 @@ struct ContactEditor {
     birthday_input: gpui_kit::Entity<InputState>,
     groups_input: gpui_kit::Entity<InputState>,
     notes_input: gpui_kit::Entity<InputState>,
+    initial: EditorSnapshot,
+    current: EditorSnapshot,
+    confirm_discard: bool,
     /// 校验错误提示（邮箱为空 / 缺少 @ / 重复）。
     error: Option<SharedString>,
+}
+
+impl ContactEditor {
+    fn is_dirty(&self) -> bool {
+        self.current != self.initial
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -207,89 +300,139 @@ impl ContactsState {
     }
 
     pub fn dismiss_overlay(&mut self) -> bool {
-        self.editor.take().is_some() || self.confirm_delete.take().is_some()
+        if self.editor.is_some() {
+            self.request_close_editor(CloseTrigger::Escape);
+            return true;
+        }
+        self.confirm_delete.take().is_some()
+    }
+
+    fn request_close_editor(&mut self, trigger: CloseTrigger) {
+        let Some(ed) = self.editor.as_mut() else {
+            return;
+        };
+        match resolve_editor_close_action(ed.is_dirty(), ed.confirm_discard, trigger) {
+            EditorCloseAction::CloseImmediately => {
+                self.editor = None;
+            }
+            EditorCloseAction::PromptDiscard => {
+                ed.confirm_discard = true;
+            }
+            EditorCloseAction::HideDiscardPrompt => {
+                ed.confirm_discard = false;
+            }
+        }
+    }
+
+    fn subscribe_editor_field(
+        input: &gpui_kit::Entity<InputState>,
+        window: &mut gpui_kit::Window,
+        cx: &mut Context<Self>,
+        update_field: impl Fn(&mut EditorSnapshot, String) + 'static,
+    ) {
+        cx.subscribe_in(
+            input,
+            window,
+            move |this, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    let value = input.read(cx).value().to_string();
+                    let mut needs_notify = false;
+                    if let Some(ref mut ed) = this.editor {
+                        update_field(&mut ed.current, value);
+                        if ed.confirm_discard {
+                            ed.confirm_discard = false;
+                            needs_notify = true;
+                        }
+                    }
+                    let should_revalidate = this.editor.as_ref().is_some_and(|e| e.error.is_some());
+                    if should_revalidate {
+                        let err = this.validate_editor_email(cx);
+                        if let Some(ref mut ed) = this.editor {
+                            ed.error = err;
+                        }
+                        needs_notify = true;
+                    }
+                    if needs_notify {
+                        cx.notify();
+                    }
+                }
+                InputEvent::PressEnter { .. } if this.editor.is_some() => {
+                    this.submit_editor(window, cx);
+                }
+                _ => {}
+            },
+        )
+        .detach();
     }
 
     fn init_editor(
         &mut self,
-        contact: Option<&KnownContact>,
+        id: Option<u32>,
+        initial: EditorSnapshot,
         window: &mut gpui_kit::Window,
         cx: &mut Context<Self>,
     ) {
         self.confirm_delete = None;
         let make = |placeholder: &'static str,
-                    initial: Option<String>,
+                    initial_val: &str,
                     window: &mut gpui_kit::Window,
                     cx: &mut Context<Self>| {
+            let val = initial_val.to_string();
             cx.new(|cx| {
                 let state = InputState::new(window, cx).placeholder(placeholder);
-                if let Some(val) = initial {
-                    state.default_value(val)
-                } else {
+                if val.is_empty() {
                     state
+                } else {
+                    state.default_value(val)
                 }
             })
         };
-        let groups_str = contact.map(|c| c.groups.join(", "));
         let email_input = make(
             "邮箱地址（必填，如 user@example.com）",
-            contact.map(|c| c.email.clone()),
+            &initial.email,
             window,
             cx,
         );
-        cx.subscribe(&email_input, |this, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                let should_clear = this.editor.as_ref().is_some_and(|e| e.error.is_some());
-                if should_clear {
-                    let err = this.validate_editor_email(cx);
-                    if let Some(ref mut ed) = this.editor {
-                        ed.error = err;
-                    }
-                    cx.notify();
-                }
-            }
-        })
-        .detach();
+        let name_input = make("显示名称（可选）", &initial.name, window, cx);
+        let phone_input = make("电话号码（可选）", &initial.phone, window, cx);
+        let org_input = make("公司 / 组织（可选）", &initial.organization, window, cx);
+        let title_input = make("职位（可选）", &initial.job_title, window, cx);
+        let birthday_input = make("生日，如 1995-01-02", &initial.birthday, window, cx);
+        let groups_input = make(
+            "分组标签，逗号分隔（如 工作, 客户）",
+            &initial.groups,
+            window,
+            cx,
+        );
+        let notes_input = make("备注（可选）", &initial.notes, window, cx);
+
+        Self::subscribe_editor_field(&email_input, window, cx, |s, v| s.email = v);
+        Self::subscribe_editor_field(&name_input, window, cx, |s, v| s.name = v);
+        Self::subscribe_editor_field(&phone_input, window, cx, |s, v| s.phone = v);
+        Self::subscribe_editor_field(&org_input, window, cx, |s, v| s.organization = v);
+        Self::subscribe_editor_field(&title_input, window, cx, |s, v| s.job_title = v);
+        Self::subscribe_editor_field(&birthday_input, window, cx, |s, v| s.birthday = v);
+        Self::subscribe_editor_field(&groups_input, window, cx, |s, v| s.groups = v);
+        Self::subscribe_editor_field(&notes_input, window, cx, |s, v| s.notes = v);
+
+        match editor_initial_focus(&initial) {
+            EditorInitialFocus::Email => email_input.update(cx, |s, cx| s.focus(window, cx)),
+            EditorInitialFocus::Name => name_input.update(cx, |s, cx| s.focus(window, cx)),
+        }
+
         self.editor = Some(ContactEditor {
-            id: contact.map(|c| c.id),
-            name_input: make(
-                "显示名称（可选）",
-                contact.map(|c| c.name.clone()),
-                window,
-                cx,
-            ),
+            id,
+            name_input,
             email_input,
-            phone_input: make(
-                "电话号码（可选）",
-                contact.map(|c| c.phone.clone()),
-                window,
-                cx,
-            ),
-            org_input: make(
-                "公司 / 组织（可选）",
-                contact.map(|c| c.organization.clone()),
-                window,
-                cx,
-            ),
-            title_input: make(
-                "职位（可选）",
-                contact.map(|c| c.job_title.clone()),
-                window,
-                cx,
-            ),
-            birthday_input: make(
-                "生日，如 1995-01-02",
-                contact.map(|c| c.birthday.clone()),
-                window,
-                cx,
-            ),
-            groups_input: make(
-                "分组标签，逗号分隔（如 工作, 客户）",
-                groups_str,
-                window,
-                cx,
-            ),
-            notes_input: make("备注（可选）", contact.map(|c| c.notes.clone()), window, cx),
+            phone_input,
+            org_input,
+            title_input,
+            birthday_input,
+            groups_input,
+            notes_input,
+            current: initial.clone(),
+            initial,
+            confirm_discard: false,
             error: None,
         });
         cx.notify();
@@ -313,7 +456,7 @@ impl ContactsState {
 
     /// 打开新建联系人表单。
     fn open_new_editor(&mut self, window: &mut gpui_kit::Window, cx: &mut Context<Self>) {
-        self.init_editor(None, window, cx);
+        self.init_editor(None, EditorSnapshot::default(), window, cx);
     }
 
     /// 打开编辑联系人表单（预填当前值）。
@@ -323,7 +466,27 @@ impl ContactsState {
         window: &mut gpui_kit::Window,
         cx: &mut Context<Self>,
     ) {
-        self.init_editor(Some(contact), window, cx);
+        self.init_editor(
+            custom_contact_editor_id(contact),
+            EditorSnapshot::from_contact(contact),
+            window,
+            cx,
+        );
+    }
+
+    /// 从非自定义聚合联系人预填姓名与邮箱打开新建弹窗。
+    fn open_new_from_aggregated(
+        &mut self,
+        contact: &KnownContact,
+        window: &mut gpui_kit::Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.init_editor(
+            None,
+            EditorSnapshot::from_aggregated_contact(contact),
+            window,
+            cx,
+        );
     }
 
     /// 校验并提交表单：邮箱必填、需含 @、不得与其它联系人重复；失败就地提示并聚焦异常字段。
@@ -331,6 +494,7 @@ impl ContactsState {
         if let Some(err) = self.validate_editor_email(cx) {
             if let Some(editor) = self.editor.as_mut() {
                 editor.error = Some(err);
+                editor.confirm_discard = false;
                 let email_input = editor.email_input.clone();
                 email_input.update(cx, |s, cx| s.focus(window, cx));
             }
@@ -732,6 +896,7 @@ impl Render for ContactsState {
                 let is_custom = contact.custom && contact.id > 0;
                 let compose_email = email.clone();
                 let edit_contact = contact.clone();
+                let save_aggregated_contact = contact.clone();
                 let delete_id = contact.id;
                 let delete_name = contact.name.clone();
                 let delete_email = contact.email.clone();
@@ -753,6 +918,7 @@ impl Render for ContactsState {
                 };
                 v_flex()
                         .w(px(440.0))
+                        .max_w_full()
                         .px_5()
                         .py_5()
                         .gap_3()
@@ -1160,15 +1326,33 @@ impl Render for ContactsState {
                                 action_bar
                             })
                         })
+                        .when(!is_custom, |el| {
+                            el.child(
+                                Button::new("contact-save-to-book")
+                                    .outline()
+                                    .compact()
+                                    .label("保存到通讯录并编辑")
+                                    .icon(IconName::UserPlus)
+                                    .disabled(self.demo_mode)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_new_from_aggregated(
+                                            &save_aggregated_contact,
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                        })
             }
         };
 
         // F-5：新建 / 编辑联系人表单浮层（遮罩 + 居中卡片，Esc 语义由全局
-        // CloseOverlay 处理；这里通过遮罩点击关闭）。
+        // CloseOverlay 处理；有未保存改动时拦截遮罩 / 取消 / Esc 并二次确认）。
         let editor_overlay = if let Some(editor) = self.editor.as_ref() {
             let p = &p;
             let is_new = editor.id.is_none();
             let error_text = editor.error.clone();
+            let confirm_discard = editor.confirm_discard;
             div()
                 .absolute()
                 .top(px(0.0))
@@ -1179,169 +1363,238 @@ impl Render for ContactsState {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
-                        this.editor = None;
+                        this.request_close_editor(CloseTrigger::BackdropOrCancel);
                         cx.notify();
                     }),
                 )
                 .child(
-                    h_flex().size_full().items_center().justify_center().child(
-                        v_flex()
-                            .w(px(400.0))
-                            .bg(p.surface)
-                            .rounded(px(12.0))
-                            .border_1()
-                            .border_color(p.border)
-                            .shadow_xl()
-                            .p_4()
-                            .gap_3()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                            })
-                            .child(
-                                div()
-                                    .text_base()
-                                    .font_weight(gpui_kit::FontWeight::BOLD)
-                                    .text_color(p.text)
-                                    .child(if is_new {
-                                        "新建联系人"
-                                    } else {
-                                        "编辑联系人"
-                                    }),
-                            )
-                            .child(
-                                v_flex()
-                                    .gap_2()
-                                    .child(
+                    h_flex()
+                        .size_full()
+                        .min_h_0()
+                        .p_4()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            v_flex()
+                                .w(px(400.0))
+                                .max_w_full()
+                                .max_h_full()
+                                .overflow_hidden()
+                                .bg(p.surface)
+                                .rounded(px(12.0))
+                                .border_1()
+                                .border_color(p.border)
+                                .shadow_xl()
+                                .p_4()
+                                .gap_3()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_base()
+                                        .font_weight(gpui_kit::FontWeight::BOLD)
+                                        .text_color(p.text)
+                                        .child(if is_new {
+                                            "新建联系人"
+                                        } else {
+                                            "编辑联系人"
+                                        }),
+                                )
+                                .child(
+                                    div().flex_1().min_h_0().overflow_hidden().child(
                                         v_flex()
-                                            .gap_1()
+                                            .id("contact-editor-body")
+                                            .size_full()
+                                            .overflow_y_scrollbar()
+                                            .gap_2()
                                             .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(p.text_muted)
-                                                    .child("邮箱（必填）"),
+                                                v_flex()
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(p.text_muted)
+                                                            .child("邮箱（必填）"),
+                                                    )
+                                                    .child(Input::new(&editor.email_input))
+                                                    .when_some(error_text, |col, err| {
+                                                        col.child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(p.danger)
+                                                                .child(err),
+                                                        )
+                                                    }),
                                             )
-                                            .child(Input::new(&editor.email_input))
-                                            .when_some(error_text, |col, err| {
-                                                col.child(
-                                                    div().text_xs().text_color(p.danger).child(err),
+                                            .child(
+                                                v_flex()
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(p.text_muted)
+                                                            .child("显示名称"),
+                                                    )
+                                                    .child(Input::new(&editor.name_input)),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap_2()
+                                                    .child(
+                                                        v_flex()
+                                                            .flex_1()
+                                                            .gap_1()
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(p.text_muted)
+                                                                    .child("电话"),
+                                                            )
+                                                            .child(Input::new(&editor.phone_input)),
+                                                    )
+                                                    .child(
+                                                        v_flex()
+                                                            .flex_1()
+                                                            .gap_1()
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(p.text_muted)
+                                                                    .child("生日"),
+                                                            )
+                                                            .child(Input::new(
+                                                                &editor.birthday_input,
+                                                            )),
+                                                    ),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap_2()
+                                                    .child(
+                                                        v_flex()
+                                                            .flex_1()
+                                                            .gap_1()
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(p.text_muted)
+                                                                    .child("组织 / 公司"),
+                                                            )
+                                                            .child(Input::new(&editor.org_input)),
+                                                    )
+                                                    .child(
+                                                        v_flex()
+                                                            .flex_1()
+                                                            .gap_1()
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(p.text_muted)
+                                                                    .child("职位"),
+                                                            )
+                                                            .child(Input::new(&editor.title_input)),
+                                                    ),
+                                            )
+                                            .child(
+                                                v_flex()
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(p.text_muted)
+                                                            .child("分组标签（逗号分隔）"),
+                                                    )
+                                                    .child(Input::new(&editor.groups_input)),
+                                            )
+                                            .child(
+                                                v_flex()
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(p.text_muted)
+                                                            .child("备注"),
+                                                    )
+                                                    .child(Input::new(&editor.notes_input)),
+                                            ),
+                                    ),
+                                )
+                                .child(if confirm_discard {
+                                    h_flex()
+                                        .flex_shrink_0()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .p_2()
+                                        .rounded(px(8.0))
+                                        .border_1()
+                                        .border_color(p.danger.opacity(0.4))
+                                        .bg(p.danger.opacity(0.08))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .text_color(p.text)
+                                                .child("有未保存的改动，确定放弃？"),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .gap_1p5()
+                                                .items_center()
+                                                .child(
+                                                    Button::new("contact-editor-discard-keep")
+                                                        .outline()
+                                                        .compact()
+                                                        .label("继续编辑")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            if let Some(ref mut ed) = this.editor {
+                                                                ed.confirm_discard = false;
+                                                            }
+                                                            cx.notify();
+                                                        })),
                                                 )
-                                            }),
-                                    )
-                                    .child(
-                                        v_flex()
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(p.text_muted)
-                                                    .child("显示名称"),
-                                            )
-                                            .child(Input::new(&editor.name_input)),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .gap_2()
-                                            .child(
-                                                v_flex()
-                                                    .flex_1()
-                                                    .gap_1()
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(p.text_muted)
-                                                            .child("电话"),
-                                                    )
-                                                    .child(Input::new(&editor.phone_input)),
-                                            )
-                                            .child(
-                                                v_flex()
-                                                    .flex_1()
-                                                    .gap_1()
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(p.text_muted)
-                                                            .child("生日"),
-                                                    )
-                                                    .child(Input::new(&editor.birthday_input)),
-                                            ),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .gap_2()
-                                            .child(
-                                                v_flex()
-                                                    .flex_1()
-                                                    .gap_1()
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(p.text_muted)
-                                                            .child("组织 / 公司"),
-                                                    )
-                                                    .child(Input::new(&editor.org_input)),
-                                            )
-                                            .child(
-                                                v_flex()
-                                                    .flex_1()
-                                                    .gap_1()
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(p.text_muted)
-                                                            .child("职位"),
-                                                    )
-                                                    .child(Input::new(&editor.title_input)),
-                                            ),
-                                    )
-                                    .child(
-                                        v_flex()
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(p.text_muted)
-                                                    .child("分组标签（逗号分隔）"),
-                                            )
-                                            .child(Input::new(&editor.groups_input)),
-                                    )
-                                    .child(
-                                        v_flex()
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(p.text_muted)
-                                                    .child("备注"),
-                                            )
-                                            .child(Input::new(&editor.notes_input)),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .justify_end()
-                                    .gap_2()
-                                    .child(
-                                        Button::new("contact-editor-cancel")
-                                            .outline()
-                                            .compact()
-                                            .label("取消")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.editor = None;
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("contact-editor-save")
-                                            .primary()
-                                            .compact()
-                                            .label("保存")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.submit_editor(window, cx);
-                                            })),
-                                    ),
-                            ),
-                    ),
+                                                .child(
+                                                    Button::new("contact-editor-discard-drop")
+                                                        .danger()
+                                                        .compact()
+                                                        .label("放弃改动")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.editor = None;
+                                                            cx.notify();
+                                                        })),
+                                                ),
+                                        )
+                                } else {
+                                    h_flex()
+                                        .flex_shrink_0()
+                                        .justify_end()
+                                        .gap_2()
+                                        .child(
+                                            Button::new("contact-editor-cancel")
+                                                .outline()
+                                                .compact()
+                                                .label("取消")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.request_close_editor(
+                                                        CloseTrigger::BackdropOrCancel,
+                                                    );
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("contact-editor-save")
+                                                .primary()
+                                                .compact()
+                                                .label("保存")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.submit_editor(window, cx);
+                                                })),
+                                        )
+                                }),
+                        ),
                 )
         } else {
             div()
@@ -1601,11 +1854,22 @@ impl Render for ContactsState {
                     // 右栏：选中联系人卡片。
                     .child(
                         v_flex()
+                            .id("contact-detail-pane")
                             .flex_1()
                             .min_w_0()
-                            .items_center()
-                            .justify_center()
-                            .child(detail_card),
+                            .h_full()
+                            .max_h_full()
+                            .min_h_0()
+                            .overflow_y_scrollbar()
+                            .p_4()
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .min_h_full()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(detail_card),
+                            ),
                     ),
             )
             // F-5：新建 / 编辑联系人模态（页内居中卡片 + 遮罩）。
@@ -1750,5 +2014,115 @@ mod tests {
         assert_eq!(rows[1].contact_ix, 0);
         assert_eq!(rows[1].badge_text.as_ref(), "自定义");
         assert!(rows[1].custom);
+    }
+
+    #[test]
+    fn resolve_editor_close_action_guards_dirty_form_without_losing_edits() {
+        assert_eq!(
+            resolve_editor_close_action(false, false, CloseTrigger::BackdropOrCancel),
+            EditorCloseAction::CloseImmediately
+        );
+        assert_eq!(
+            resolve_editor_close_action(false, false, CloseTrigger::Escape),
+            EditorCloseAction::CloseImmediately
+        );
+
+        assert_eq!(
+            resolve_editor_close_action(true, false, CloseTrigger::BackdropOrCancel),
+            EditorCloseAction::PromptDiscard
+        );
+        assert_eq!(
+            resolve_editor_close_action(true, false, CloseTrigger::Escape),
+            EditorCloseAction::PromptDiscard
+        );
+
+        assert_eq!(
+            resolve_editor_close_action(true, true, CloseTrigger::BackdropOrCancel),
+            EditorCloseAction::PromptDiscard
+        );
+        assert_eq!(
+            resolve_editor_close_action(true, true, CloseTrigger::Escape),
+            EditorCloseAction::HideDiscardPrompt
+        );
+    }
+
+    #[test]
+    fn editor_snapshot_dirty_detection_tracks_all_fields_and_reverts() {
+        let initial = EditorSnapshot {
+            email: "alice@example.com".to_string(),
+            name: "Alice".to_string(),
+            ..EditorSnapshot::default()
+        };
+        let mut current = initial.clone();
+        assert_eq!(current, initial);
+
+        current.phone = "13800138000".to_string();
+        assert_ne!(current, initial);
+        current.phone.clear();
+        assert_eq!(current, initial);
+
+        current.notes = "VIP 客户".to_string();
+        assert_ne!(current, initial);
+    }
+
+    #[test]
+    fn prefill_from_aggregated_contact_fills_name_and_email_with_new_id() {
+        let aggregated = KnownContact {
+            name: "  Alice Chen ".to_string(),
+            email: " alice@example.com ".to_string(),
+            message_count: 14,
+            sent_count: 6,
+            id: 0,
+            custom: false,
+            phone: "123456".to_string(),
+            organization: "Acme".to_string(),
+            job_title: "CTO".to_string(),
+            birthday: "1990-01-01".to_string(),
+            groups: vec!["工作".to_string()],
+            notes: "自动聚合".to_string(),
+            remote_synced: true,
+        };
+        assert_eq!(custom_contact_editor_id(&aggregated), None);
+        let snap = EditorSnapshot::from_aggregated_contact(&aggregated);
+        assert_eq!(snap.name, "Alice Chen");
+        assert_eq!(snap.email, "alice@example.com");
+        assert!(snap.phone.is_empty());
+        assert!(snap.organization.is_empty());
+        assert!(snap.job_title.is_empty());
+        assert!(snap.birthday.is_empty());
+        assert!(snap.groups.is_empty());
+        assert!(snap.notes.is_empty());
+
+        let mut custom = aggregated;
+        custom.custom = true;
+        custom.id = 77;
+        assert_eq!(custom_contact_editor_id(&custom), Some(77));
+        let full = EditorSnapshot::from_contact(&custom);
+        assert_eq!(full.phone, "123456");
+        assert_eq!(full.groups, "工作");
+    }
+
+    #[test]
+    fn editor_initial_focus_picks_email_when_blank_and_name_when_prefilled() {
+        assert_eq!(
+            editor_initial_focus(&EditorSnapshot::default()),
+            EditorInitialFocus::Email
+        );
+        assert_eq!(
+            editor_initial_focus(&EditorSnapshot {
+                email: "   ".to_string(),
+                name: "Bob".to_string(),
+                ..EditorSnapshot::default()
+            }),
+            EditorInitialFocus::Email
+        );
+        assert_eq!(
+            editor_initial_focus(&EditorSnapshot {
+                email: "bob@example.com".to_string(),
+                name: String::new(),
+                ..EditorSnapshot::default()
+            }),
+            EditorInitialFocus::Name
+        );
     }
 }
