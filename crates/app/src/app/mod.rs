@@ -108,6 +108,25 @@ fn resolve_system_appearance_update(
     (next_dark_mode, should_apply)
 }
 
+/// 首次隐藏到托盘的说明气泡是否已发送（进程内仅提示一次）。
+static TRAY_HIDE_HINT_SENT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// 隐藏主窗口到托盘；首次隐藏时发送一次气泡说明恢复与退出入口。
+pub(crate) fn hide_window_to_tray(tray: &TrayHandle) -> bool {
+    if !tray.hide_main_window() {
+        return false;
+    }
+    if !TRAY_HIDE_HINT_SENT.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        tray.show_notification(
+            "KiteMail 仍在后台运行",
+            "点击托盘图标可显示或隐藏主窗口，右键托盘图标可退出。",
+            true,
+        );
+    }
+    true
+}
+
 /// 防止手动代理异步凭据读取乱序覆盖的全局单调序号。
 static PROXY_SYNC_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -140,7 +159,7 @@ impl HylkiApp {
                         .read(cx)
                         .tray
                         .as_ref()
-                        .is_some_and(|t| t.hide_main_window());
+                        .is_some_and(|t| hide_window_to_tray(t));
                     if !hidden {
                         window.minimize_window();
                     }
@@ -168,7 +187,7 @@ impl HylkiApp {
                     if !cmds.is_empty() || minimized {
                         let res = this.update(cx, |app, cx| {
                             if minimized && app.prefs.minimize_to_tray {
-                                tray_handle.hide_main_window();
+                                hide_window_to_tray(&tray_handle);
                             }
                             for cmd in cmds {
                                 app.handle_tray_command(cmd, cx);
@@ -192,7 +211,7 @@ impl HylkiApp {
                                 if th.is_main_window_minimized() {
                                     let _ = this_recheck.update(cx, |app, _| {
                                         if app.prefs.minimize_to_tray {
-                                            th.hide_main_window();
+                                            hide_window_to_tray(&th);
                                         }
                                     });
                                     break;
@@ -1169,7 +1188,7 @@ impl HylkiApp {
     }
 
     pub(crate) fn has_open_settings_window(&self) -> bool {
-        self.settings_window.is_some() || self.settings_window_opening
+        !self.app_locked && (self.settings_window.is_some() || self.settings_window_opening)
     }
 
     /// 记录已知来源浮层（菜单 / 弹层 / 弹窗）的开关（按来源独立占坑，幂等无引用计数漂移）。
@@ -2437,6 +2456,9 @@ impl HylkiApp {
         cx: &Context<Self>,
         f: impl FnOnce(&mut SettingsWindow, &mut Window, &mut Context<SettingsWindow>) + 'static,
     ) {
+        if self.app_locked {
+            return;
+        }
         let Some((handle, entity)) = self.settings_window.clone() else {
             return;
         };
@@ -3667,6 +3689,7 @@ impl HylkiApp {
                         app.app_lock.lock_failed_attempts = 0;
                         app.lock_cooldown_until = None;
                         app.app_lock.lock_tracker.reset_after_unlock(Instant::now());
+                        app.restore_settings_window_after_unlock(cx);
                         if std::mem::take(&mut app.app_lock.restore_detached_compose_on_unlock) {
                             app.pop_out_compose(cx);
                         }

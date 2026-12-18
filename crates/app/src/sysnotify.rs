@@ -64,6 +64,14 @@ pub(crate) fn select_notification_actions(
     out
 }
 
+/// 决定本条新邮件通知是否走 WinRT Toast 通道：单封且有有效邮件本地引用即可。
+///
+/// 与动作按钮解耦：即使没有开启任何动作按钮（或应用处于锁定态），单封通知
+/// 仍走 Toast，点击通知主体可直达目标邮件 / 唤起锁屏密码框。
+pub(crate) fn should_use_toast(delta: u32, reference: Option<&MailNotificationRef>) -> bool {
+    delta == 1 && reference.is_some()
+}
+
 /// 决定本条新邮件通知是否渲染动作按钮：
 ///
 /// - 仅单封邮件（`delta == 1`）渲染；多封合并通知只显示摘要、不带动作；
@@ -76,10 +84,7 @@ pub(crate) fn should_render_action_buttons(
     locked: bool,
     actions: &[NotificationButton],
 ) -> bool {
-    if delta != 1 || reference.is_none() || locked {
-        return false;
-    }
-    !actions.is_empty()
+    should_use_toast(delta, reference) && !locked && !actions.is_empty()
 }
 
 /// 过滤 XML 1.0 非法控制字符（保留 `\t`、`0x0A` `\n`、`0x0D` `\r` 与合法 Unicode 标量）。
@@ -489,6 +494,16 @@ mod tests {
         let actions = select_notification_actions(&junk);
         assert_eq!(actions.len(), MAX_NOTIFICATION_ACTIONS);
         assert_eq!(actions[0], NotificationButton::MarkRead);
+    }
+
+    #[test]
+    fn toast_channel_is_selected_for_single_mail_with_reference_even_without_actions() {
+        let r = ref_sample();
+        assert!(should_use_toast(1, Some(&r)));
+        assert!(!should_use_toast(2, Some(&r)));
+        assert!(!should_use_toast(1, None));
+        // 无动作按钮且未锁定时仍走 Toast；按钮列表为空只是不渲染 <actions>。
+        assert!(!should_render_action_buttons(1, Some(&r), false, &[]));
     }
 
     #[test]
