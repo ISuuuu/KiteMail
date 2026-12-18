@@ -136,21 +136,24 @@ impl HylkiApp {
 
     #[cfg(windows)]
     pub(crate) fn reader_webview_base_visible(&self) -> bool {
-        self.main_view == MainContentView::Mail
-            && self.selected_message.is_some()
-            && self.right_mode == RightPaneMode::Reader
-            && self.reader_position != ReaderPosition::Hidden
-            && self.active_modal == ActiveModal::None
-            && self.list_session.pending_empty_folder.is_none()
-            && self.list_session.pending_remove_account.is_none()
-            && self.print_preview.is_none()
-            && !self.reader_session.reader_find_open
-            && !self.compose_session.compose_split
-            && !self.sidebar_peek_open
-            && self.reader_session.drawer_image_preview.is_none()
-            && !self.mail_dir_switching
-            && !self.app_locked
-            && self.pgp_passphrase_prompt.is_none()
+        reader_webview_base_visible_from(
+            self.main_view == MainContentView::Mail,
+            self.selected_message.is_some(),
+            self.right_mode == RightPaneMode::Reader,
+            self.reader_position != ReaderPosition::Hidden,
+            self.list_session.pending_empty_folder.is_none(),
+            self.list_session.pending_remove_account.is_none(),
+            !self.app_locked,
+            crate::ui::reader::reader_webview_unobscured(
+                self.active_modal == ActiveModal::None,
+                self.pgp_passphrase_prompt.is_none(),
+                self.print_preview.is_none(),
+                self.compose_session.compose_split,
+                self.sidebar_peek_open,
+                self.reader_session.drawer_image_preview.is_none(),
+                self.mail_dir_switching,
+            ),
+        )
     }
 
     #[cfg(windows)]
@@ -364,10 +367,7 @@ impl HylkiApp {
                             previous = status;
                             cx.notify();
                         }
-                        if this.active_modal == ActiveModal::None
-                            && !this.reader_session.reader_find_open
-                            && !this.reader_popup_open
-                        {
+                        if this.active_modal == ActiveModal::None && !this.reader_popup_open {
                             for link in host.take_links() {
                                 this.open_mail_link(&link, cx);
                             }
@@ -400,6 +400,17 @@ impl HylkiApp {
         if let WebViewAction::CopySelection(ref text) = action {
             let text = text.clone();
             self.copy_text_to_clipboard(text, cx);
+            return;
+        }
+        if let WebViewAction::FindResult { total, active } = action {
+            if self.reader_session.reader_find_open
+                && !self.reader_session.reader_find_query.trim().is_empty()
+            {
+                let (next_total, next_active) = normalize_webview_find_result(total, active);
+                self.reader_session.reader_find_total_matches = next_total;
+                self.reader_session.reader_find_active_match = next_active;
+                cx.notify();
+            }
             return;
         }
         let Some(detail) = self.selected_message.clone() else {
@@ -620,6 +631,7 @@ impl HylkiApp {
             }
             WebViewAction::CopySelection(_) => {}
             WebViewAction::ScrollAnchor { .. } => {}
+            WebViewAction::FindResult { .. } => {}
         }
     }
 
@@ -1021,6 +1033,12 @@ impl HylkiApp {
         if self.webview.popup_occlusion_sources.len() != before {
             self.sync_reader_popup_occlusion();
         }
+        self.reader_session.reader_find_total_matches = 0;
+        self.reader_session.reader_find_active_match = 0;
+        #[cfg(windows)]
+        if let Some(host) = self.webview.reader_webview.as_ref() {
+            host.clear_find();
+        }
     }
 
     /// 更新当前选中邮件详情并初始化会话卡片折叠态 / 原文态。
@@ -1073,6 +1091,10 @@ impl HylkiApp {
                 self.prefs.thread_newest_first,
                 self.prefs.effective_fold_messages_mode(),
             );
+            if self.reader_session.reader_find_open {
+                self.reader_session.reader_find_active_match = 0;
+                self.reader_session.reader_find_total_matches = 0;
+            }
         }
         self.reader_session.pending_body_message_id = None;
         self.reader_session.selected_message_is_placeholder = false;
@@ -1964,9 +1986,71 @@ impl HylkiApp {
         cx.notify();
     }
 
+    #[cfg(windows)]
+    fn reader_find_uses_webview(&self) -> bool {
+        let Some(detail) = self.selected_message.as_ref() else {
+            return false;
+        };
+        if !crate::ui::reader::reader_webview_unobscured(
+            self.active_modal == ActiveModal::None,
+            self.pgp_passphrase_prompt.is_none(),
+            self.print_preview.is_none(),
+            self.compose_session.compose_split,
+            self.sidebar_peek_open,
+            self.reader_session.drawer_image_preview.is_none(),
+            self.mail_dir_switching,
+        ) {
+            return false;
+        }
+        if self
+            .webview
+            .reader_webview
+            .as_ref()
+            .is_some_and(|host| host.load_status().1 == crate::webview_host::BodyView::Native)
+        {
+            return false;
+        }
+        let prefer_plain = self.reader_session.reader_prefer_plain;
+        if detail.thread_messages.len() > 1 {
+            !prefer_plain
+        } else {
+            let tr_active_html = self.reader_translations.get(&detail.id).and_then(|st| {
+                if st.show_translation {
+                    if let crate::ui::translate::TranslateRunState::Done(ref t) = st.run {
+                        return t.html.as_deref();
+                    }
+                }
+                None
+            });
+            let html = tr_active_html.or(detail.body_html.as_deref());
+            let body_pending = self.reader_session.pending_body_message_id == Some(detail.id);
+            let raw_source = self
+                .reader_session
+                .raw_source_message_ids
+                .contains(&detail.id);
+            let collapsed = self
+                .reader_session
+                .collapsed_thread_cards
+                .contains(&detail.id);
+            crate::ui::reader::webview_eligible(
+                html,
+                body_pending,
+                prefer_plain,
+                raw_source,
+                collapsed,
+            )
+        }
+    }
+
     pub(crate) fn toggle_reader_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reader_session.reader_find_open = !self.reader_session.reader_find_open;
         if self.reader_session.reader_find_open {
+            self.reader_session.reader_find_query = self
+                .reader_session
+                .reader_find_input
+                .read(cx)
+                .value()
+                .to_string();
             self.reader_session
                 .reader_find_input
                 .update(cx, |s, cx| s.focus(window, cx));
@@ -1977,6 +2061,10 @@ impl HylkiApp {
             self.reader_session.reader_find_active_match = 0;
             for (_, state) in self.reader_session.reader_text_states.values() {
                 state.update(cx, |s, cx| s.clear_range_highlights(cx));
+            }
+            #[cfg(windows)]
+            if let Some(host) = self.webview.reader_webview.as_ref() {
+                host.clear_find();
             }
         }
         cx.notify();
@@ -1990,6 +2078,14 @@ impl HylkiApp {
         self.reader_session.reader_find_active_match =
             ((self.reader_session.reader_find_active_match as isize + delta).rem_euclid(len))
                 as usize;
+        #[cfg(windows)]
+        if self.reader_find_uses_webview() {
+            if let Some(host) = self.webview.reader_webview.as_ref() {
+                host.step_find(delta);
+            }
+            cx.notify();
+            return;
+        }
         self.refresh_reader_find_highlights(cx);
     }
 
@@ -2018,6 +2114,25 @@ impl HylkiApp {
     }
 
     pub(crate) fn refresh_reader_find_highlights(&mut self, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        if self.reader_find_uses_webview() {
+            let query = self.reader_session.reader_find_query.trim().to_string();
+            if query.is_empty() {
+                self.reader_session.reader_find_total_matches = 0;
+                self.reader_session.reader_find_active_match = 0;
+                if let Some(host) = self.webview.reader_webview.as_ref() {
+                    host.clear_find();
+                }
+            } else if let Some(host) = self.webview.reader_webview.as_ref() {
+                host.set_find_query(&query, self.reader_session.reader_find_active_match);
+            } else {
+                self.reader_session.reader_find_total_matches = 0;
+                self.reader_session.reader_find_active_match = 0;
+            }
+            cx.notify();
+            return;
+        }
+
         self.retain_current_reader_text_states();
         let mut ordered_ids: Vec<u32> = self
             .reader_session
@@ -3266,9 +3381,40 @@ pub(super) fn cleanup_expired_invite_reply_files(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reader_webview_base_visible_from(
+    in_mail_view: bool,
+    has_selected_message: bool,
+    in_reader_mode: bool,
+    reader_visible_position: bool,
+    no_pending_empty_folder: bool,
+    no_pending_remove_account: bool,
+    not_locked: bool,
+    unobscured: bool,
+) -> bool {
+    in_mail_view
+        && has_selected_message
+        && in_reader_mode
+        && reader_visible_position
+        && no_pending_empty_folder
+        && no_pending_remove_account
+        && not_locked
+        && unobscured
+}
+
+pub(crate) fn normalize_webview_find_result(total: usize, active: usize) -> (usize, usize) {
+    if total == 0 || active >= total {
+        (total, 0)
+    } else {
+        (total, active)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::resolve_receipt_from_self;
+    use super::{
+        normalize_webview_find_result, reader_webview_base_visible_from, resolve_receipt_from_self,
+    };
 
     #[test]
     fn resolve_receipt_from_self_matches_display_name_and_bare_address() {
@@ -3295,5 +3441,25 @@ mod tests {
             "me@example.com <other@example.com>"
         ));
         assert!(!resolve_receipt_from_self(&identities, ""));
+    }
+
+    #[test]
+    fn reader_webview_base_visible_does_not_degrade_for_find_and_normalizes_counts() {
+        let unobscured = crate::ui::reader::reader_webview_unobscured(
+            true, true, true, false, false, true, false,
+        );
+        assert!(reader_webview_base_visible_from(
+            true, true, true, true, true, true, true, unobscured
+        ));
+        assert!(!reader_webview_base_visible_from(
+            true, true, true, true, true, true, false, unobscured
+        ));
+        assert!(!reader_webview_base_visible_from(
+            true, true, true, false, true, true, true, unobscured
+        ));
+
+        assert_eq!(normalize_webview_find_result(0, 3), (0, 0));
+        assert_eq!(normalize_webview_find_result(5, 2), (5, 2));
+        assert_eq!(normalize_webview_find_result(5, 5), (5, 0));
     }
 }

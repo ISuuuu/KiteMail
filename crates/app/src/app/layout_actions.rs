@@ -2073,6 +2073,30 @@ impl Render for HylkiApp {
         } else {
             14.0
         };
+        if !cx.has_global::<SearchKeystrokeTracker>() {
+            cx.set_global(SearchKeystrokeTracker::default());
+            cx.intercept_keystrokes(|event, window, cx| {
+                let mods = event.keystroke.modifiers;
+                let key = event.keystroke.key.as_str();
+                let trigger = if key == "/" && !mods.control && !mods.alt && !mods.platform {
+                    Some(SearchTrigger::Slash)
+                } else if key.eq_ignore_ascii_case("f")
+                    && mods.control
+                    && !mods.shift
+                    && !mods.alt
+                    && !mods.platform
+                {
+                    Some(SearchTrigger::CtrlF)
+                } else {
+                    None
+                };
+                if cx.has_global::<SearchKeystrokeTracker>() {
+                    cx.global_mut::<SearchKeystrokeTracker>().last =
+                        trigger.map(|t| (window.window_handle(), t));
+                }
+            })
+            .detach();
+        }
         if window.focused(cx).is_none() {
             self.focus_handle.focus(window, cx);
         }
@@ -2362,26 +2386,56 @@ impl Render for HylkiApp {
                 }
             }))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
-                // 仅三栏视图且无浮层时：若阅读器页内查找已打开或处于专注阅读模式，则聚焦页内查找，
-                // 否则展开并聚焦中栏搜索栏（Ctrl+F / `/`）。
-                if this.main_view == MainContentView::Mail && !this.has_blocking_overlay() {
-                    if this.reader_session.reader_find_open
-                        || (this.focus_mode
-                            && this.right_mode == RightPaneMode::Reader
-                            && this.selected_message.is_some())
-                    {
+                // 仅三栏视图且无浮层时：`/` 聚焦中栏邮件列表搜索；`Ctrl+F` 在阅读器可见且有选中邮件时
+                // 触发阅读器页内查找（含 WebView2 透传），无打开邮件或已在搜索框内时回退到邮件列表搜索。
+                let trigger = if cx.has_global::<SearchKeystrokeTracker>() {
+                    let tracker = cx.global_mut::<SearchKeystrokeTracker>();
+                    let current = window.window_handle();
+                    match tracker.last.take() {
+                        Some((handle, t)) if handle == current => Some(t),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+                .unwrap_or(SearchTrigger::Other);
+                let reader_visible_with_message = this.right_mode == RightPaneMode::Reader
+                    && this.reader_position != ReaderPosition::Hidden
+                    && this.selected_message.is_some();
+                let list_visible = this.effective_state().list.visible;
+                let list_search_focused = this.search_input.focus_handle(cx).is_focused(window);
+                match resolve_focus_search_target(
+                    trigger,
+                    this.main_view == MainContentView::Mail,
+                    this.has_blocking_overlay(),
+                    this.reader_session.reader_find_open,
+                    reader_visible_with_message,
+                    list_visible,
+                    list_search_focused,
+                ) {
+                    SearchTarget::ReaderFind => {
                         this.reader_session.reader_find_open = true;
-                        this.reader_session.reader_find_input.update(cx, |state, cx| {
-                            state.focus(window, cx);
-                        });
-                        cx.notify();
-                    } else {
+                        this.reader_session.reader_find_query = this
+                            .reader_session
+                            .reader_find_input
+                            .read(cx)
+                            .value()
+                            .to_string();
+                        this.reader_session
+                            .reader_find_input
+                            .update(cx, |state, cx| {
+                                state.focus(window, cx);
+                            });
+                        this.refresh_reader_find_highlights(cx);
+                    }
+                    SearchTarget::MessageListSearch => {
                         this.search_open = true;
                         this.search_input.update(cx, |state, cx| {
                             state.focus(window, cx);
                         });
                         cx.notify();
                     }
+                    SearchTarget::None => {}
                 }
             }))
             .on_action(cx.listener(|this, _: &RefreshAllAccounts, _window, cx| {
@@ -3066,7 +3120,7 @@ pub(super) const SHORTCUT_GROUPS: &[(&str, &[(&str, &str)])] = &[
             ("返回邮件列表", "u"),
             ("会话内下一张卡片", "w"),
             ("会话内上一张卡片", "b"),
-            ("搜索", "/"),
+            ("搜索邮件列表", "/"),
             ("写邮件", "c"),
             ("本清单", "?"),
             ("删除选中邮件", "Delete"),
@@ -3095,7 +3149,7 @@ pub(super) const SHORTCUT_GROUPS: &[(&str, &[(&str, &str)])] = &[
             ("回复全部", "Ctrl+Shift+R"),
             ("查看邮件原文", "Ctrl+U"),
             ("检查新邮件", "F5"),
-            ("搜索邮件列表", "Ctrl+F"),
+            ("阅读器页内查找（无邮件时搜列表）", "Ctrl+F"),
             ("显示 / 隐藏侧栏账号列表", "Ctrl+Shift+A"),
             ("阅读器移到右侧 / 下方 / 关闭", "Ctrl+Alt+1 / 2 / 3"),
             ("专注模式", "Ctrl+Shift+F"),
@@ -3944,6 +3998,65 @@ impl HylkiApp {
 /// 条件对齐 `DeleteSelectedMessage` 的既有守卫（Mail 阅读态 + 无浮层 +
 /// 非文本输入聚焦），并额外要求单键开关开启。Ctrl 组合键动作不走此守卫
 /// （不受单键偏好控制）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SearchTrigger {
+    CtrlF,
+    Slash,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SearchTarget {
+    ReaderFind,
+    MessageListSearch,
+    None,
+}
+
+#[derive(Default)]
+struct SearchKeystrokeTracker {
+    last: Option<(gpui_kit::AnyWindowHandle, SearchTrigger)>,
+}
+
+impl gpui_kit::Global for SearchKeystrokeTracker {}
+
+pub(crate) fn resolve_focus_search_target(
+    trigger: SearchTrigger,
+    in_mail_view: bool,
+    has_blocking_overlay: bool,
+    reader_find_open: bool,
+    reader_visible_with_message: bool,
+    list_visible: bool,
+    list_search_focused: bool,
+) -> SearchTarget {
+    if !in_mail_view || has_blocking_overlay {
+        return SearchTarget::None;
+    }
+    match trigger {
+        SearchTrigger::Slash => {
+            if list_visible {
+                SearchTarget::MessageListSearch
+            } else if reader_find_open || reader_visible_with_message {
+                SearchTarget::ReaderFind
+            } else {
+                SearchTarget::None
+            }
+        }
+        SearchTrigger::CtrlF | SearchTrigger::Other => {
+            if reader_find_open {
+                SearchTarget::ReaderFind
+            } else if list_search_focused && list_visible {
+                SearchTarget::MessageListSearch
+            } else if reader_visible_with_message {
+                SearchTarget::ReaderFind
+            } else if list_visible {
+                SearchTarget::MessageListSearch
+            } else {
+                SearchTarget::None
+            }
+        }
+    }
+}
+
 pub(crate) fn single_key_guard_allows(
     active_modal: ActiveModal,
     main_view: MainContentView,
@@ -4146,5 +4259,96 @@ mod tests {
             ..base
         }
         .allows_shortcuts_toggle());
+    }
+
+    #[test]
+    fn focus_search_routing_distinguishes_slash_list_search_and_ctrl_f_reader_find() {
+        // 阻断浮层或非邮件视图一律不触发。
+        assert_eq!(
+            resolve_focus_search_target(
+                SearchTrigger::CtrlF,
+                false,
+                false,
+                false,
+                true,
+                true,
+                false
+            ),
+            SearchTarget::None
+        );
+        assert_eq!(
+            resolve_focus_search_target(SearchTrigger::Slash, true, true, false, true, true, false),
+            SearchTarget::None
+        );
+
+        // 三栏正常阅读邮件时：`/` 搜索邮件列表，`Ctrl+F` 打开阅读器页内查找。
+        assert_eq!(
+            resolve_focus_search_target(
+                SearchTrigger::Slash,
+                true,
+                false,
+                false,
+                true,
+                true,
+                false
+            ),
+            SearchTarget::MessageListSearch
+        );
+        assert_eq!(
+            resolve_focus_search_target(
+                SearchTrigger::CtrlF,
+                true,
+                false,
+                false,
+                true,
+                true,
+                false
+            ),
+            SearchTarget::ReaderFind
+        );
+
+        // 页内查找已打开时：`/` 仍可切回列表搜索，`Ctrl+F` 继续聚焦页内查找。
+        assert_eq!(
+            resolve_focus_search_target(SearchTrigger::Slash, true, false, true, true, true, false),
+            SearchTarget::MessageListSearch
+        );
+        assert_eq!(
+            resolve_focus_search_target(SearchTrigger::CtrlF, true, false, true, true, true, false),
+            SearchTarget::ReaderFind
+        );
+
+        // 列表搜索框已聚焦且页内查找未打开时，`Ctrl+F` 保持聚焦列表搜索。
+        assert_eq!(
+            resolve_focus_search_target(SearchTrigger::CtrlF, true, false, false, true, true, true),
+            SearchTarget::MessageListSearch
+        );
+
+        // 无选中邮件或阅读器隐藏时，`Ctrl+F` 回退到邮件列表搜索。
+        assert_eq!(
+            resolve_focus_search_target(
+                SearchTrigger::CtrlF,
+                true,
+                false,
+                false,
+                false,
+                true,
+                false
+            ),
+            SearchTarget::MessageListSearch
+        );
+
+        // 专注模式隐藏列表后，`/` 回退到页内查找。
+        assert_eq!(
+            resolve_focus_search_target(
+                SearchTrigger::Slash,
+                true,
+                false,
+                false,
+                true,
+                false,
+                false
+            ),
+            SearchTarget::ReaderFind
+        );
     }
 }

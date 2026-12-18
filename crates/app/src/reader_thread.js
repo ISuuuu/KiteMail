@@ -28,12 +28,37 @@
         bindFrameContextMenu,
         bindFrameLinkPreview,
         frameGetDoc,
+        frameGetWin,
         winGetComputedStyle,
         getElStyle,
         hideLinkPreview,
         onLinkClick,
         foldReplyQuote,
+        clearHighlightsInRoot,
+        highlightInRoot,
+        setMarkActive,
+        expandQuoteContaining,
+        scrollMarkIntoView,
     } = __kmBridge;
+
+    const findAppliedDocs = new WeakMap();
+    let findState = {
+        query: "",
+        active: 0,
+        seq: 0,
+        entries: [],
+        scrolledSeq: -1,
+    };
+    if (window.__kmPendingFind && typeof window.__kmPendingFind.query === "string") {
+        findState.query = window.__kmPendingFind.query.trim();
+        findState.active = Math.max(0, window.__kmPendingFind.active | 0);
+        findState.seq = window.__kmPendingFind.seq || 0;
+        try {
+            delete window.__kmPendingFind;
+        } catch (_) {
+            window.__kmPendingFind = null;
+        }
+    }
 
     function sizeFrame(frame, doc) {
         const docEl = doc ? docGetElement.call(doc) : null;
@@ -128,6 +153,11 @@
             requestAnimationFrame(() => sizeFrame(frame, doc));
         } else if (body) {
             sizeFrame(frame, doc);
+        }
+
+        if (readyState !== "loading" && body && findState.query
+            && findAppliedDocs.get(doc) !== findState.seq) {
+            runThreadFind(false);
         }
 
         return boundDocs.has(doc) && foldedDocs.has(doc);
@@ -332,6 +362,7 @@
             const willFold = !card.classList.contains("km-folded");
             if (willFold) {
                 card.classList.add("km-folded");
+                reapplyThreadFindIfActive();
             } else {
                 hydrateCard(card);
             }
@@ -398,6 +429,175 @@
         }, { passive: true, capture: true });
     });
 
+    function clearCardHighlights(card) {
+        if (!card) return;
+        for (const raw of card.querySelectorAll("pre.km-raw")) {
+            clearHighlightsInRoot(document, raw);
+        }
+        for (const frame of card.querySelectorAll("iframe.km-frame")) {
+            let doc;
+            try {
+                doc = frameGetDoc ? frameGetDoc.call(frame) : frame.contentDocument;
+            } catch (_) {
+                continue;
+            }
+            if (!doc || docGetUrl.call(doc) === "about:blank") continue;
+            const body = docGetBody.call(doc) || docGetElement.call(doc);
+            if (body) clearHighlightsInRoot(doc, body);
+        }
+    }
+
+    function clearAllThreadHighlights() {
+        for (const card of document.querySelectorAll(".km-card")) {
+            clearCardHighlights(card);
+        }
+    }
+
+    function scrollThreadEntryIntoView(entry) {
+        if (!entry || !entry.mark) return;
+        initialAnchorPending = false;
+        programmaticScroll = true;
+        setTimeout(() => { programmaticScroll = false; }, 320);
+
+        if (entry.frame && entry.doc) {
+            const docEl = docGetElement.call(entry.doc);
+            const scrollH = docEl && elGetScrollHeight ? elGetScrollHeight.call(docEl) : 0;
+            if (scrollH > entry.frame.clientHeight + 2) {
+                scrollMarkIntoView(entry.mark, "center");
+            }
+            try {
+                const markRect = elGetRect.call(entry.mark);
+                const frameRect = elGetRect.call(entry.frame);
+                const viewportY = frameRect.top + markRect.top;
+                const targetTop = Math.max(0, Math.round(window.scrollY + viewportY - window.innerHeight * 0.35));
+                window.scrollTo({ top: targetTop, behavior: "smooth" });
+            } catch (_) {
+                scrollMarkIntoView(entry.mark, "center");
+            }
+        } else {
+            try {
+                const markRect = elGetRect.call(entry.mark);
+                const targetTop = Math.max(0, Math.round(window.scrollY + markRect.top - window.innerHeight * 0.35));
+                window.scrollTo({ top: targetTop, behavior: "smooth" });
+            } catch (_) {
+                scrollMarkIntoView(entry.mark, "center");
+            }
+        }
+    }
+
+    function activateThreadMatch(index, shouldScroll) {
+        const entries = findState.entries;
+        if (!entries || entries.length === 0) return;
+        const idx = Math.max(0, Math.min(index, entries.length - 1));
+        for (let i = 0; i < entries.length; i++) {
+            setMarkActive(entries[i].mark, i === idx);
+        }
+        const entry = entries[idx];
+        if (entry.card && entry.card.classList.contains("km-folded")) {
+            hydrateCard(entry.card);
+            if (entry.card.dataset.msgId) {
+                sendAction("card-fold:" + entry.card.dataset.msgId + ":0");
+            }
+        }
+        if (entry.frame && entry.doc) {
+            expandQuoteContaining(entry.doc, entry.mark, () => sizeFrame(entry.frame, entry.doc));
+        }
+        if (shouldScroll) {
+            scrollThreadEntryIntoView(entry);
+            findState.scrolledSeq = findState.seq;
+        }
+    }
+
+    function runThreadFind(forceScroll) {
+        clearAllThreadHighlights();
+        findState.entries = [];
+
+        const needleLower = findState.query.trim().toLowerCase();
+        if (!needleLower) {
+            findState.active = 0;
+            sendAction("find-result:" + findState.seq + ":0:0");
+            return;
+        }
+
+        const entries = [];
+        for (const card of document.querySelectorAll(".km-card")) {
+            if (card.classList.contains("km-folded")) continue;
+            for (const raw of card.querySelectorAll("pre.km-raw")) {
+                const marks = highlightInRoot(document, raw, needleLower, window);
+                for (const mark of marks) {
+                    entries.push({ mark, doc: document, frame: null, card });
+                }
+            }
+            for (const frame of card.querySelectorAll("iframe.km-frame")) {
+                let doc;
+                try {
+                    doc = frameGetDoc ? frameGetDoc.call(frame) : frame.contentDocument;
+                } catch (_) {
+                    continue;
+                }
+                if (!doc || docGetUrl.call(doc) === "about:blank") continue;
+                if (docGetReadyState.call(doc) === "loading") continue;
+                const body = docGetBody.call(doc) || docGetElement.call(doc);
+                if (!body) continue;
+                const win = frameGetWin ? frameGetWin.call(frame) : frame.contentWindow;
+                const marks = highlightInRoot(doc, body, needleLower, win);
+                findAppliedDocs.set(doc, findState.seq);
+                for (const mark of marks) {
+                    entries.push({ mark, doc, frame, card });
+                }
+            }
+        }
+
+        findState.entries = entries;
+        const total = entries.length;
+        const active = total > 0 ? Math.max(0, Math.min(findState.active, total - 1)) : 0;
+        findState.active = active;
+        if (total > 0) {
+            const shouldScroll = forceScroll || findState.scrolledSeq !== findState.seq;
+            activateThreadMatch(active, shouldScroll);
+        }
+        sendAction("find-result:" + findState.seq + ":" + total + ":" + active);
+    }
+
+    function reapplyThreadFindIfActive() {
+        if (!findState.query) return;
+        runThreadFind(false);
+    }
+
+    window.__kitemailFind = function (query, activeIndex, seq) {
+        const trimmed = typeof query === "string" ? query.trim() : "";
+        findState.query = trimmed;
+        findState.active = Math.max(0, activeIndex | 0);
+        findState.seq = typeof seq === "number" ? seq : (findState.seq + 1);
+        findState.scrolledSeq = -1;
+        runThreadFind(true);
+    };
+
+    window.__kitemailFindStep = function (delta, seq) {
+        findState.seq = typeof seq === "number" ? seq : (findState.seq + 1);
+        const total = findState.entries.length;
+        if (total === 0) {
+            findState.active = 0;
+            sendAction("find-result:" + findState.seq + ":0:0");
+            return;
+        }
+        setMarkActive(findState.entries[findState.active].mark, false);
+        const step = delta | 0;
+        const next = ((findState.active + step) % total + total) % total;
+        findState.active = next;
+        activateThreadMatch(next, true);
+        sendAction("find-result:" + findState.seq + ":" + total + ":" + next);
+    };
+
+    window.__kitemailClearFind = function (seq) {
+        findState.query = "";
+        findState.active = 0;
+        findState.seq = typeof seq === "number" ? seq : (findState.seq + 1);
+        findState.entries = [];
+        findState.scrolledSeq = -1;
+        clearAllThreadHighlights();
+    };
+
     window.__kitemailSyncFolded = function (collapsedIds) {
         const set = new Set((collapsedIds || []).map(String));
         const cards = document.querySelectorAll(".km-card");
@@ -410,6 +610,7 @@
                 hydrateCard(card);
             }
         }
+        reapplyThreadFindIfActive();
     };
 
     window.__kitemailSyncCardMeta = function (items) {
@@ -429,6 +630,9 @@
 
     for (const frame of document.querySelectorAll("iframe.km-frame")) {
         watchFrame(frame);
+    }
+    if (findState.query) {
+        runThreadFind(findState.scrolledSeq !== findState.seq);
     }
     if (initialAnchorPending) {
         applyInitialAnchor();

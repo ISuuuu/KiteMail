@@ -425,6 +425,11 @@ pub(crate) enum WebViewAction {
         msg_id: u32,
         offset_px: i32,
     },
+    /// 页内查找匹配结果：由 JS 回传总匹配数与当前激活下标（0-based）。
+    FindResult {
+        total: usize,
+        active: usize,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -532,6 +537,10 @@ struct State {
     single_body_fingerprint: Option<u64>,
     single_body_scroll_ratio: Option<(u64, f64)>,
     pending_restore_scroll_ratio: Option<f64>,
+    find_query: String,
+    find_active_match: usize,
+    find_total_matches: usize,
+    find_seq: u64,
     editable_focused: bool,
     js_menu_open: bool,
     scroll_window: Option<AsyncWindowContext>,
@@ -966,7 +975,51 @@ fn apply_navigation_completed(state: &mut State, navigation_id: u64, success: bo
     }
 }
 
-fn build_bridge_script(mode: DocumentMode, pending_scroll_ratio: Option<f64>) -> String {
+fn encode_js_string_literal(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000C}' => out.push_str("\\f"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+pub(crate) fn build_find_script(query: &str, active_index: usize, seq: u64) -> String {
+    format!(
+        "window.__kitemailFind&&window.__kitemailFind({},{active_index},{seq});",
+        encode_js_string_literal(query)
+    )
+}
+
+pub(crate) fn build_find_step_script(delta: isize, seq: u64) -> String {
+    format!("window.__kitemailFindStep&&window.__kitemailFindStep({delta},{seq});")
+}
+
+pub(crate) fn build_clear_find_script(seq: u64) -> String {
+    format!("window.__kitemailClearFind&&window.__kitemailClearFind({seq});")
+}
+
+fn build_bridge_script(
+    mode: DocumentMode,
+    pending_scroll_ratio: Option<f64>,
+    pending_find: Option<(&str, usize, u64)>,
+) -> String {
     // Run the trusted listener in the wrapper. The mail frame stays scriptless.
     let base = match mode {
         DocumentMode::SingleBody => concat!(
@@ -980,17 +1033,34 @@ fn build_bridge_script(mode: DocumentMode, pending_scroll_ratio: Option<f64>) ->
             include_str!("reader_thread.js")
         ),
     };
-    match (mode, pending_scroll_ratio) {
-        (DocumentMode::SingleBody, Some(ratio)) if ratio.is_finite() && ratio > 0.0 => {
+    let mut prefix = String::new();
+    if let (DocumentMode::SingleBody, Some(ratio)) = (mode, pending_scroll_ratio) {
+        if ratio.is_finite() && ratio > 0.0 {
+            use std::fmt::Write as _;
             let clamped = ratio.clamp(0.0, 1.0);
-            format!("window.__kmPendingScrollRatio={clamped:.6};\n{base}")
+            let _ = writeln!(prefix, "window.__kmPendingScrollRatio={clamped:.6};");
         }
-        _ => base.to_string(),
+    }
+    if let Some((query, active, seq)) = pending_find {
+        let trimmed = query.trim();
+        if !trimmed.is_empty() {
+            use std::fmt::Write as _;
+            let _ = writeln!(
+                prefix,
+                "window.__kmPendingFind={{query:{},active:{active},seq:{seq}}};",
+                encode_js_string_literal(trimmed)
+            );
+        }
+    }
+    if prefix.is_empty() {
+        base.to_string()
+    } else {
+        format!("{prefix}{base}")
     }
 }
 
 fn maybe_install_bridge_script(state: &Rc<RefCell<State>>, view: Option<&ICoreWebView2>) {
-    let (mode, pending_scroll_ratio) = {
+    let (mode, pending_scroll_ratio, pending_find) = {
         let mut inner = state.borrow_mut();
         let version = inner.version;
         if inner.loaded && inner.bridge_script_version != version {
@@ -1000,13 +1070,21 @@ fn maybe_install_bridge_script(state: &Rc<RefCell<State>>, view: Option<&ICoreWe
             } else {
                 None
             };
-            (Some(inner.mode), ratio)
+            let find = (!inner.find_query.trim().is_empty()).then(|| {
+                (
+                    inner.find_query.clone(),
+                    inner.find_active_match,
+                    inner.find_seq,
+                )
+            });
+            (Some(inner.mode), ratio, find)
         } else {
-            (None, None)
+            (None, None, None)
         }
     };
     if let (Some(view), Some(mode)) = (view, mode) {
-        let script = build_bridge_script(mode, pending_scroll_ratio);
+        let pending_find_ref = pending_find.as_ref().map(|(q, a, s)| (q.as_str(), *a, *s));
+        let script = build_bridge_script(mode, pending_scroll_ratio, pending_find_ref);
         let script: Vec<u16> = script.encode_utf16().chain(Some(0)).collect();
         unsafe {
             let _ = view.ExecuteScript(
@@ -1429,6 +1507,74 @@ impl WebViewHost {
                     );
                 }
             }
+        }
+    }
+    pub(crate) fn set_find_query(&self, query: &str, active_match: usize) {
+        let trimmed = query.trim();
+        let script = {
+            let mut state = self.0.borrow_mut();
+            if state.closed {
+                return;
+            }
+            if trimmed.is_empty() {
+                if state.find_query.is_empty() && state.find_total_matches == 0 {
+                    return;
+                }
+                state.find_query.clear();
+                state.find_active_match = 0;
+                state.find_total_matches = 0;
+                state.find_seq = state.find_seq.wrapping_add(1);
+                let seq = state.find_seq;
+                state.loaded.then(|| build_clear_find_script(seq))
+            } else {
+                state.find_query = trimmed.to_string();
+                state.find_active_match = active_match;
+                state.find_seq = state.find_seq.wrapping_add(1);
+                let seq = state.find_seq;
+                state
+                    .loaded
+                    .then(|| build_find_script(trimmed, active_match, seq))
+            }
+        };
+        if let Some(script) = script {
+            self.execute_script(&script);
+        }
+    }
+    pub(crate) fn step_find(&self, delta: isize) {
+        let script = {
+            let mut state = self.0.borrow_mut();
+            if state.closed || state.find_query.is_empty() {
+                return;
+            }
+            if state.find_total_matches > 0 {
+                let len = state.find_total_matches as isize;
+                state.find_active_match =
+                    ((state.find_active_match as isize + delta).rem_euclid(len)) as usize;
+            }
+            state.find_seq = state.find_seq.wrapping_add(1);
+            let seq = state.find_seq;
+            state.loaded.then(|| build_find_step_script(delta, seq))
+        };
+        if let Some(script) = script {
+            self.execute_script(&script);
+        }
+    }
+    pub(crate) fn clear_find(&self) {
+        let script = {
+            let mut state = self.0.borrow_mut();
+            if state.closed {
+                return;
+            }
+            let had_find = !state.find_query.is_empty() || state.find_total_matches > 0;
+            state.find_query.clear();
+            state.find_active_match = 0;
+            state.find_total_matches = 0;
+            state.find_seq = state.find_seq.wrapping_add(1);
+            let seq = state.find_seq;
+            (had_find && state.loaded).then(|| build_clear_find_script(seq))
+        };
+        if let Some(script) = script {
+            self.execute_script(&script);
         }
     }
     pub(crate) fn try_suspend(&self) {
@@ -1928,6 +2074,12 @@ impl WebViewHost {
         state.pending_restore_scroll_ratio = restored_ratio;
         let next_version = state.version;
         state.single_body_scroll_ratio = restored_ratio.map(|ratio| (next_version, ratio));
+        state.find_total_matches = 0;
+        state.find_seq = state.find_seq.wrapping_add(1);
+        if suspend_after_load {
+            state.find_query.clear();
+            state.find_active_match = 0;
+        }
         state.editable_focused = false;
         state.js_menu_open = false;
         let version = state.version;
@@ -2311,6 +2463,46 @@ fn record_js_menu_open(state: &Rc<RefCell<State>>, source: &str, open: bool) -> 
         return false;
     }
     inner.js_menu_open = open;
+    true
+}
+
+fn parse_find_result(message: &str) -> Option<(u64, usize, usize)> {
+    let rest = message.strip_prefix("find-result:")?;
+    let mut parts = rest.split(':');
+    let seq: u64 = parts.next()?.parse().ok()?;
+    let total: usize = parts.next()?.parse().ok()?;
+    let raw_active: usize = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let active = if total == 0 || raw_active >= total {
+        0
+    } else {
+        raw_active
+    };
+    Some((seq, total, active))
+}
+
+fn record_find_result(state: &Rc<RefCell<State>>, source: &str, message: &str) -> bool {
+    let Some((seq, total, active)) = parse_find_result(message) else {
+        return false;
+    };
+    let mut inner = state.borrow_mut();
+    if inner.closed
+        || !inner.loaded
+        || !allow_main_navigation(source, inner.version)
+        || seq != inner.find_seq
+        || inner.find_query.trim().is_empty()
+    {
+        return false;
+    }
+    inner.find_total_matches = total;
+    inner.find_active_match = active;
+    let version = inner.version;
+    inner
+        .actions
+        .push((version, WebViewAction::FindResult { total, active }));
+    inner.notify_ui();
     true
 }
 
@@ -2789,6 +2981,8 @@ unsafe fn configure(
                     record_editable_focus(&state, &source, focused);
                 } else if let Some(open) = parse_bool_flag(&message, "menu-open:") {
                     record_js_menu_open(&state, &source, open);
+                } else if message.starts_with("find-result:") {
+                    record_find_result(&state, &source, &message);
                 } else {
                     record_thread_action(&state, &source, &message);
                 }
@@ -4295,6 +4489,7 @@ mod tests {
         let script = build_bridge_script(
             DocumentMode::SingleBody,
             host2.0.borrow_mut().pending_restore_scroll_ratio.take(),
+            None,
         );
         assert!(script.starts_with("window.__kmPendingScrollRatio=0.425000;\n"));
         assert!(script.contains("km-link-preview"));
@@ -4319,5 +4514,99 @@ mod tests {
         assert!(state.borrow().js_menu_open);
         assert!(!record_js_menu_open(&state, &document_url(2), false));
         assert!(state.borrow().js_menu_open);
+    }
+
+    #[test]
+    fn find_script_builders_and_result_recorder_handle_escaping_and_stale_seq() {
+        let script = build_find_script("he\"llo\\world\nline2", 2, 7);
+        assert_eq!(
+            script,
+            "window.__kitemailFind&&window.__kitemailFind(\"he\\\"llo\\\\world\\nline2\",2,7);"
+        );
+        assert_eq!(
+            build_find_step_script(-1, 8),
+            "window.__kitemailFindStep&&window.__kitemailFindStep(-1,8);"
+        );
+        assert_eq!(
+            build_clear_find_script(9),
+            "window.__kitemailClearFind&&window.__kitemailClearFind(9);"
+        );
+
+        let bridge = build_bridge_script(
+            DocumentMode::ThreadContainer,
+            None,
+            Some(("  invoice\"2026  ", 1, 5)),
+        );
+        assert!(bridge
+            .starts_with("window.__kmPendingFind={query:\"invoice\\\"2026\",active:1,seq:5};\n"));
+        assert!(bridge.contains("__kitemailFind"));
+        assert!(bridge.contains("highlightInRoot"));
+
+        let empty_bridge = build_bridge_script(DocumentMode::SingleBody, None, Some(("   ", 0, 1)));
+        assert!(!empty_bridge.contains("window.__kmPendingFind={"));
+        assert!(empty_bridge.contains("__kitemailFind"));
+
+        assert_eq!(parse_find_result("find-result:3:12:4"), Some((3, 12, 4)));
+        assert_eq!(parse_find_result("find-result:3:0:5"), Some((3, 0, 0)));
+        assert_eq!(parse_find_result("find-result:3:5:9"), Some((3, 5, 0)));
+        assert_eq!(parse_find_result("find-result:bad:5:0"), None);
+        assert_eq!(parse_find_result("find-result:3:5"), None);
+
+        let state = Rc::new(RefCell::new(State {
+            version: 4,
+            loaded: true,
+            find_query: "invoice".to_string(),
+            find_seq: 10,
+            ..State::default()
+        }));
+        let host = std::mem::ManuallyDrop::new(WebViewHost(Rc::clone(&state)));
+
+        // 旧版本号 / 旧序列号 / 非法消息全部拒绝。
+        assert!(!record_find_result(
+            &state,
+            &document_url(3),
+            "find-result:10:6:1"
+        ));
+        assert!(!record_find_result(
+            &state,
+            &document_url(4),
+            "find-result:9:6:1"
+        ));
+        assert!(record_find_result(
+            &state,
+            &document_url(4),
+            "find-result:10:6:2"
+        ));
+        assert_eq!(state.borrow().find_total_matches, 6);
+        assert_eq!(state.borrow().find_active_match, 2);
+        assert_eq!(
+            host.take_actions(),
+            vec![WebViewAction::FindResult {
+                total: 6,
+                active: 2
+            }]
+        );
+
+        // step_find 会推进本地激活下标并递增 seq，使旧 seq 回传自动失效。
+        host.step_find(-1);
+        assert_eq!(state.borrow().find_active_match, 1);
+        assert_eq!(state.borrow().find_seq, 11);
+        assert!(!record_find_result(
+            &state,
+            &document_url(4),
+            "find-result:10:6:5"
+        ));
+
+        // clear_find 清空状态并拒绝后续回传。
+        host.clear_find();
+        assert!(state.borrow().find_query.is_empty());
+        assert_eq!(state.borrow().find_total_matches, 0);
+        assert_eq!(state.borrow().find_active_match, 0);
+        assert_eq!(state.borrow().find_seq, 12);
+        assert!(!record_find_result(
+            &state,
+            &document_url(4),
+            "find-result:12:6:0"
+        ));
     }
 }

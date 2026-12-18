@@ -25,7 +25,32 @@
         frameGetWin,
         onLinkClick,
         foldReplyQuote,
+        clearHighlightsInRoot,
+        highlightInRoot,
+        setMarkActive,
+        expandQuoteContaining,
+        scrollMarkIntoView,
     } = __kmBridge;
+
+    let findState = {
+        query: "",
+        active: 0,
+        seq: 0,
+        marks: [],
+        scrolledSeq: -1,
+        lastDoc: null,
+        lastAppliedSeq: -1,
+    };
+    if (window.__kmPendingFind && typeof window.__kmPendingFind.query === "string") {
+        findState.query = window.__kmPendingFind.query.trim();
+        findState.active = Math.max(0, window.__kmPendingFind.active | 0);
+        findState.seq = window.__kmPendingFind.seq || 0;
+        try {
+            delete window.__kmPendingFind;
+        } catch (_) {
+            window.__kmPendingFind = null;
+        }
+    }
 
     let pendingRatio = typeof window.__kmPendingScrollRatio === "number"
         && isFinite(window.__kmPendingScrollRatio)
@@ -185,6 +210,11 @@
             } catch (_) {}
         }
 
+        if (readyState !== "loading" && body && findState.query
+            && (findState.lastDoc !== doc || findState.lastAppliedSeq !== findState.seq)) {
+            runSingleBodyFind(false);
+        }
+
         if (body && !observedDocs.has(doc)) {
             observedDocs.add(doc);
             if (pendingRatio !== null) {
@@ -211,6 +241,96 @@
 
         return boundDocs.has(doc) && foldedDocs.has(doc);
     }
+
+    function activateSingleBodyMatch(doc, index, shouldScroll) {
+        const marks = findState.marks;
+        if (!marks || marks.length === 0) return;
+        const idx = Math.max(0, Math.min(index, marks.length - 1));
+        for (let i = 0; i < marks.length; i++) {
+            setMarkActive(marks[i], i === idx);
+        }
+        const mark = marks[idx];
+        expandQuoteContaining(doc, mark);
+        if (shouldScroll) {
+            cancelPendingRestore();
+            scrollMarkIntoView(mark, "center");
+            findState.scrolledSeq = findState.seq;
+        }
+    }
+
+    function runSingleBodyFind(forceScroll) {
+        const doc = getCurrentDoc();
+        const body = doc ? (docGetBody.call(doc) || docGetElement.call(doc)) : null;
+        if (!doc || !body || docGetReadyState.call(doc) === "loading") return false;
+
+        const needleLower = findState.query.trim().toLowerCase();
+        clearHighlightsInRoot(doc, body);
+        findState.marks = [];
+
+        if (!needleLower) {
+            findState.active = 0;
+            sendAction("find-result:" + findState.seq + ":0:0");
+            return true;
+        }
+
+        const win = frameGetWin ? frameGetWin.call(frame) : frame.contentWindow;
+        const marks = highlightInRoot(doc, body, needleLower, win);
+        findState.marks = marks;
+        findState.lastDoc = doc;
+        findState.lastAppliedSeq = findState.seq;
+        const total = marks.length;
+        const active = total > 0 ? Math.max(0, Math.min(findState.active, total - 1)) : 0;
+        findState.active = active;
+        if (total > 0) {
+            const shouldScroll = forceScroll || findState.scrolledSeq !== findState.seq;
+            activateSingleBodyMatch(doc, active, shouldScroll);
+        }
+        sendAction("find-result:" + findState.seq + ":" + total + ":" + active);
+        return true;
+    }
+
+    window.__kitemailFind = function (query, activeIndex, seq) {
+        const trimmed = typeof query === "string" ? query.trim() : "";
+        findState.query = trimmed;
+        findState.active = Math.max(0, activeIndex | 0);
+        findState.seq = typeof seq === "number" ? seq : (findState.seq + 1);
+        findState.scrolledSeq = -1;
+        findState.lastDoc = null;
+        findState.lastAppliedSeq = -1;
+        runSingleBodyFind(true);
+    };
+
+    window.__kitemailFindStep = function (delta, seq) {
+        findState.seq = typeof seq === "number" ? seq : (findState.seq + 1);
+        const doc = getCurrentDoc();
+        const total = findState.marks.length;
+        if (!doc || total === 0) {
+            findState.active = 0;
+            sendAction("find-result:" + findState.seq + ":0:0");
+            return;
+        }
+        setMarkActive(findState.marks[findState.active], false);
+        const step = delta | 0;
+        const next = ((findState.active + step) % total + total) % total;
+        findState.active = next;
+        activateSingleBodyMatch(doc, next, true);
+        sendAction("find-result:" + findState.seq + ":" + total + ":" + next);
+    };
+
+    window.__kitemailClearFind = function (seq) {
+        findState.query = "";
+        findState.active = 0;
+        findState.seq = typeof seq === "number" ? seq : (findState.seq + 1);
+        findState.marks = [];
+        findState.scrolledSeq = -1;
+        findState.lastDoc = null;
+        findState.lastAppliedSeq = -1;
+        const doc = getCurrentDoc();
+        const body = doc ? (docGetBody.call(doc) || docGetElement.call(doc)) : null;
+        if (doc && body) {
+            clearHighlightsInRoot(doc, body);
+        }
+    };
 
     frame.addEventListener("load", attachToFrame);
     if (!attachToFrame()) {

@@ -200,7 +200,7 @@ pub(crate) fn item_spec(item: ToolbarItem, ctx: &ToolbarContext) -> Option<Toolb
         T::Find => spec(
             IconName::Search,
             "页内查找 (Ctrl+F)",
-            true,
+            has_message || ctx.find_open,
             false,
             ctx.find_open,
         ),
@@ -558,5 +558,24 @@ mod tests {
         assert!(!reply.enabled);
         let idle_snooze = item_spec(ToolbarItem::Snooze, &idle).expect("无邮件时稍后处理置灰占位");
         assert!(!idle_snooze.enabled);
+    }
+
+    #[test]
+    fn find_button_tooltip_and_enabled_state_align_with_reader_shortcut() {
+        let idle = ToolbarContext::default();
+        let idle_find = item_spec(ToolbarItem::Find, &idle).expect("无邮件时查找按钮占位");
+        assert_eq!(idle_find.label, "页内查找 (Ctrl+F)");
+        assert!(!idle_find.enabled);
+        assert!(!idle_find.selected);
+
+        let active = ToolbarContext {
+            has_message: true,
+            find_open: true,
+            ..ToolbarContext::default()
+        };
+        let active_find = item_spec(ToolbarItem::Find, &active).unwrap();
+        assert_eq!(active_find.label, "页内查找 (Ctrl+F)");
+        assert!(active_find.enabled);
+        assert!(active_find.selected);
     }
 }
