@@ -18,7 +18,7 @@ use gpui_kit::component::{h_flex, v_flex, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     black, div, px, AppContext, Context, EventEmitter, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement, Render, SharedString, Stateful,
+    KeyDownEvent, MouseButton, ParentElement, Render, ScrollHandle, SharedString, Stateful,
     StatefulInteractiveElement, Styled,
 };
 
@@ -145,6 +145,9 @@ impl PaletteCommand {
             PaletteCommand::NewCompose => Some("Ctrl+N"),
             // 阶段三起刷新仅保留 F5（Ctrl+R 改绑回复）。
             PaletteCommand::RefreshAll => Some("F5"),
+            PaletteCommand::OpenPreferences => Some("Ctrl+,"),
+            PaletteCommand::ReplySelected => Some("Ctrl+R"),
+            PaletteCommand::DeleteSelected => Some("Delete"),
             _ => None,
         }
     }
@@ -195,6 +198,8 @@ pub struct CommandPaletteState {
     folder_names: Vec<(u32, u32, String)>,
     /// 当前高亮下标（指向过滤后的列表）。
     selected: usize,
+    /// 结果列表滚动句柄，用于键盘 ↑ / ↓ 跟随滚动。
+    scroll_handle: ScrollHandle,
 }
 
 impl EventEmitter<CommandPaletteEvent> for CommandPaletteState {}
@@ -216,6 +221,7 @@ impl CommandPaletteState {
                 InputEvent::Change => {
                     this.query = input.read(cx).value().to_string();
                     this.selected = 0;
+                    this.scroll_handle.scroll_to_item(0);
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => {
@@ -241,6 +247,7 @@ impl CommandPaletteState {
             commands,
             folder_names: Vec::new(),
             selected: 0,
+            scroll_handle: ScrollHandle::new(),
         }
     }
 
@@ -291,17 +298,25 @@ impl CommandPaletteState {
         cx.notify();
     }
 
-    /// ↑ / ↓ 循环移动高亮；无候选时不动。
+    /// ↑ / ↓ 循环移动高亮并跟随滚动；无候选时不动。
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
         let len = self.filtered_commands().len();
-        if len == 0 {
+        let Some(next) = next_selection_index(self.selected, delta, len) else {
             return;
-        }
-        let current = self.selected.min(len - 1) as isize;
-        let next = (current + delta).rem_euclid(len as isize) as usize;
+        };
         self.selected = next;
+        self.scroll_handle.scroll_to_item(next);
         cx.notify();
     }
+}
+
+/// 计算高亮移动后的目标下标（环形循环，越界当前值先钳制到末位；无候选时返回 `None`）。
+fn next_selection_index(selected: usize, delta: isize, len: usize) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let current = selected.min(len - 1) as isize;
+    Some((current + delta).rem_euclid(len as isize) as usize)
 }
 
 /// 纯过滤逻辑（便于单元测试）：见 [`CommandPaletteState::filtered_commands`]。
@@ -507,6 +522,7 @@ impl Render for CommandPaletteState {
             .child(
                 v_flex()
                     .id("palette-list")
+                    .track_scroll(&self.scroll_handle)
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scrollbar()
@@ -762,5 +778,35 @@ mod tests {
 
         let result = filter_commands(&extended_commands(), "> 星标 切换", &folders);
         assert_eq!(result, vec![PaletteCommand::ToggleStarSelected]);
+    }
+
+    #[test]
+    fn shortcut_hints_match_global_bindings() {
+        assert_eq!(PaletteCommand::NewCompose.shortcut(), Some("Ctrl+N"));
+        assert_eq!(PaletteCommand::RefreshAll.shortcut(), Some("F5"));
+        assert_eq!(PaletteCommand::OpenPreferences.shortcut(), Some("Ctrl+,"));
+        assert_eq!(PaletteCommand::ReplySelected.shortcut(), Some("Ctrl+R"));
+        assert_eq!(PaletteCommand::DeleteSelected.shortcut(), Some("Delete"));
+        assert_eq!(PaletteCommand::ToggleTheme.shortcut(), None);
+        assert_eq!(
+            PaletteCommand::GoFolder {
+                account_id: 1,
+                folder_id: 1
+            }
+            .shortcut(),
+            None
+        );
+    }
+
+    #[test]
+    fn next_selection_index_wraps_and_clamps() {
+        assert_eq!(next_selection_index(0, 1, 0), None);
+        assert_eq!(next_selection_index(0, -1, 0), None);
+        assert_eq!(next_selection_index(0, 1, 1), Some(0));
+        assert_eq!(next_selection_index(0, -1, 1), Some(0));
+        assert_eq!(next_selection_index(0, -1, 5), Some(4));
+        assert_eq!(next_selection_index(4, 1, 5), Some(0));
+        assert_eq!(next_selection_index(99, 1, 5), Some(0));
+        assert_eq!(next_selection_index(99, -1, 5), Some(3));
     }
 }

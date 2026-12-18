@@ -3421,13 +3421,13 @@ impl HylkiApp {
         commands.push(PaletteCommand::GoArchive);
         commands.push(PaletteCommand::OpenContacts);
         commands.push(PaletteCommand::OpenGallery);
-        for (&account_id, folders) in &self.folders_by_account {
-            for folder in folders {
-                commands.push(PaletteCommand::GoFolder {
-                    account_id,
-                    folder_id: folder.id,
-                });
-            }
+        for (account_id, folder) in
+            palette_visible_folders(&self.accounts, &self.folders_by_account)
+        {
+            commands.push(PaletteCommand::GoFolder {
+                account_id,
+                folder_id: folder.id,
+            });
         }
         commands
     }
@@ -3435,25 +3435,15 @@ impl HylkiApp {
     /// GoFolder 命令的显示名（多账号时带账号前缀）。
     pub(super) fn palette_folder_names(&self) -> Vec<(u32, u32, String)> {
         let multi_account = self.accounts.iter().filter(|a| a.enabled).count() > 1;
-        self.folders_by_account
-            .iter()
-            .filter(|(&account_id, _)| {
-                self.accounts
-                    .iter()
-                    .find(|a| a.id == account_id)
-                    .map(|a| a.enabled)
-                    .unwrap_or(true)
-            })
-            .flat_map(|(&account_id, folders)| {
+        palette_visible_folders(&self.accounts, &self.folders_by_account)
+            .map(|(account_id, folder)| {
                 let account_label = self.account_label_for(account_id);
-                folders.iter().map(move |folder| {
-                    let name = if multi_account {
-                        format!("{account_label} / {}", folder.name)
-                    } else {
-                        folder.name.clone()
-                    };
-                    (account_id, folder.id, name)
-                })
+                let name = if multi_account {
+                    format!("{account_label} / {}", folder.name)
+                } else {
+                    folder.name.clone()
+                };
+                (account_id, folder.id, name)
             })
             .collect()
     }
@@ -3724,6 +3714,26 @@ fn query_windows_app_paths(_exe_name: &str) -> Vec<std::path::PathBuf> {
     Vec::new()
 }
 
+/// 命令面板账号启用判定（未命中配置账号时按可见处理，兼容演示模式）。
+fn palette_account_enabled(accounts: &[AccountConfig], account_id: u32) -> bool {
+    accounts
+        .iter()
+        .find(|a| a.id == account_id)
+        .map(|a| a.enabled)
+        .unwrap_or(true)
+}
+
+/// 命令面板可见账号文件夹枚举（供 `palette_commands` 与 `palette_folder_names` 共用）。
+fn palette_visible_folders<'a>(
+    accounts: &'a [AccountConfig],
+    folders_by_account: &'a BTreeMap<u32, Vec<FolderSummary>>,
+) -> impl Iterator<Item = (u32, &'a FolderSummary)> {
+    folders_by_account
+        .iter()
+        .filter(|(&account_id, _)| palette_account_enabled(accounts, account_id))
+        .flat_map(|(&account_id, folders)| folders.iter().map(move |folder| (account_id, folder)))
+}
+
 fn resolve_browser_candidates(mode: &str) -> Vec<std::path::PathBuf> {
     let (exe_name, rel_subpath) = match mode {
         "edge" => ("msedge.exe", r"Microsoft\Edge\Application\msedge.exe"),
@@ -3839,5 +3849,63 @@ mod app_lock_startup_tests {
             resolve_system_appearance_update(Some(true), true, false),
             (true, false)
         );
+    }
+
+    #[test]
+    fn palette_filters_out_disabled_accounts_consistently() {
+        let enabled_acc = AccountConfig {
+            id: 1,
+            enabled: true,
+            ..AccountConfig::default()
+        };
+        let disabled_acc = AccountConfig {
+            id: 2,
+            enabled: false,
+            ..AccountConfig::default()
+        };
+        let accounts = vec![enabled_acc, disabled_acc];
+
+        let mut folders_by_account = BTreeMap::new();
+        folders_by_account.insert(
+            1,
+            vec![FolderSummary {
+                id: 10,
+                account_id: 1,
+                name: "收件箱".to_string(),
+                path: "INBOX".to_string(),
+                unread_count: 0,
+                total_count: 0,
+                has_more_remote: false,
+            }],
+        );
+        folders_by_account.insert(
+            2,
+            vec![FolderSummary {
+                id: 20,
+                account_id: 2,
+                name: "已停用收件箱".to_string(),
+                path: "INBOX".to_string(),
+                unread_count: 0,
+                total_count: 0,
+                has_more_remote: false,
+            }],
+        );
+        folders_by_account.insert(
+            99,
+            vec![FolderSummary {
+                id: 990,
+                account_id: 99,
+                name: "演示收件箱".to_string(),
+                path: "INBOX".to_string(),
+                unread_count: 0,
+                total_count: 0,
+                has_more_remote: false,
+            }],
+        );
+
+        let visible: Vec<(u32, u32)> = palette_visible_folders(&accounts, &folders_by_account)
+            .map(|(acc_id, f)| (acc_id, f.id))
+            .collect();
+        assert_eq!(visible, vec![(1, 10), (99, 990)]);
     }
 }

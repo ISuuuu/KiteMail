@@ -2375,8 +2375,12 @@ impl Render for HylkiApp {
                 }
             }))
             .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
-                if !this.has_blocking_overlay() {
-                    this.open_command_palette(window, cx, false);
+                if this.blocking_overlay_flags().allows_command_palette_toggle() {
+                    if this.active_modal == ActiveModal::CommandPalette {
+                        this.close_modal(cx);
+                    } else {
+                        this.open_command_palette(window, cx, false);
+                    }
                 }
             }))
             // Ctrl+Shift+K：命令面板预填 `>`，仅筛选操作命令。
@@ -3956,16 +3960,23 @@ impl BlockingOverlayFlags {
             || self.mail_dir_switching
     }
 
+    fn only_modal_active(self, modal: ActiveModal) -> bool {
+        self.active_modal == modal
+            && !self.pending_empty_folder
+            && !self.pending_remove_account
+            && !self.print_preview
+            && !self.drawer_image_preview
+            && !self.pgp_passphrase_prompt
+            && !self.folder_action
+            && !self.mail_dir_switching
+    }
+
     pub(crate) fn allows_shortcuts_toggle(self) -> bool {
-        !self.any_active()
-            || (self.active_modal == ActiveModal::Shortcuts
-                && !self.pending_empty_folder
-                && !self.pending_remove_account
-                && !self.print_preview
-                && !self.drawer_image_preview
-                && !self.pgp_passphrase_prompt
-                && !self.folder_action
-                && !self.mail_dir_switching)
+        !self.any_active() || self.only_modal_active(ActiveModal::Shortcuts)
+    }
+
+    pub(crate) fn allows_command_palette_toggle(self) -> bool {
+        !self.any_active() || self.only_modal_active(ActiveModal::CommandPalette)
     }
 }
 
@@ -4225,6 +4236,7 @@ mod tests {
         let base = BlockingOverlayFlags::default();
         assert!(!base.any_active());
         assert!(base.allows_shortcuts_toggle());
+        assert!(base.allows_command_palette_toggle());
 
         for modal in [
             ActiveModal::CommandPalette,
@@ -4240,7 +4252,18 @@ mod tests {
                 flags.allows_shortcuts_toggle(),
                 modal == ActiveModal::Shortcuts
             );
+            assert_eq!(
+                flags.allows_command_palette_toggle(),
+                modal == ActiveModal::CommandPalette
+            );
         }
+
+        let blocked_palette = BlockingOverlayFlags {
+            active_modal: ActiveModal::CommandPalette,
+            folder_action: true,
+            ..base
+        };
+        assert!(!blocked_palette.allows_command_palette_toggle());
 
         let cases = [
             BlockingOverlayFlags {
