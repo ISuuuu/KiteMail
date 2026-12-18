@@ -1,6 +1,11 @@
 use crate::app::*;
 
 impl HylkiApp {
+    /// 当前写信会话代际号，供界面层过滤属于旧会话的临时提示。
+    pub(crate) fn compose_session_generation(&self) -> u64 {
+        self.compose_session.compose_session_generation
+    }
+
     pub(crate) fn pick_mail_merge_csv(&mut self, cx: &mut Context<Self>) {
         if self.file_dialog_open {
             return;
@@ -33,18 +38,41 @@ impl HylkiApp {
                         }
                         let cols = table.columns.join(", ");
                         let tpl = kitemail_mail_core::merge::Letter {
-                            to: app.compose_to.read(cx).value().to_string(),
-                            cc: app.compose_cc.read(cx).value().to_string(),
-                            bcc: app.compose_bcc.read(cx).value().to_string(),
-                            reply_to: String::new(),
+                            to: app.compose_field_text(ComposeAddressField::To, cx),
+                            cc: app.compose_field_text(ComposeAddressField::Cc, cx),
+                            bcc: app.compose_field_text(ComposeAddressField::Bcc, cx),
+                            reply_to: app.compose_reply_to.read(cx).value().to_string(),
                             subject: app.compose_subject.read(cx).value().to_string(),
                             body: app.compose_body.read(cx).value().to_string(),
                         };
                         let generated = table.generate_all(&tpl, false);
+                        let total = generated.len();
                         if let Some(first) = generated.first() {
                             if !first.to.trim().is_empty() {
-                                app.compose_to
-                                    .update(cx, |s, cx| s.set_value(first.to.clone(), window, cx));
+                                app.set_recipient_field_text(
+                                    ComposeAddressField::To,
+                                    &first.to,
+                                    window,
+                                    cx,
+                                );
+                            }
+                            if !first.cc.trim().is_empty() {
+                                app.set_recipient_field_text(
+                                    ComposeAddressField::Cc,
+                                    &first.cc,
+                                    window,
+                                    cx,
+                                );
+                                app.compose_show_cc_bcc = true;
+                            }
+                            if !first.bcc.trim().is_empty() {
+                                app.set_recipient_field_text(
+                                    ComposeAddressField::Bcc,
+                                    &first.bcc,
+                                    window,
+                                    cx,
+                                );
+                                app.compose_show_cc_bcc = true;
                             }
                             if !first.subject.trim().is_empty() {
                                 app.compose_subject.update(cx, |s, cx| {
@@ -56,9 +84,25 @@ impl HylkiApp {
                                     s.set_value(first.body.clone(), window, cx)
                                 });
                             }
+                            app.schedule_draft_autosave(cx);
                         }
-                        app.compose_autosaved_at = Some(
-                            format!("已合并 CSV（{} 行，字段：{cols}）", generated.len()).into(),
+                        let message = if total == 0 {
+                            format!("CSV 邮件合并：当前为单行预览/填充，但未生成可填充的行（字段：{cols}）")
+                        } else {
+                            format!(
+                                "CSV 邮件合并：当前为单行预览/填充，已填入第 1 行（共 {total} 行，字段：{cols}）"
+                            )
+                        };
+                        cx.set_global(crate::ui::compose::ComposeMailMergeNotice {
+                            session_generation: app.compose_session.compose_session_generation,
+                            message: message.clone().into(),
+                        });
+                        app.push_compose_or_main_toast(
+                            "compose-mail-merge-csv",
+                            ToastKind::Info,
+                            message,
+                            None,
+                            cx,
                         );
                         cx.notify();
                     });
@@ -410,6 +454,15 @@ impl HylkiApp {
         // WP-10-4：发出后分屏 / 独立写信窗口一并收起，回到阅读器。
         self.finish_compose_session(cx);
         self.right_mode = RightPaneMode::Reader;
+
+        // 独立写信窗发出并进入延时撤销缓冲时，把承载撤销条的主窗口置前，
+        // 避免发送后主窗口仍在后台导致撤销提示不可见。
+        if origin == SendOrigin::ComposeWindow && schedule_at.is_none() && delay_secs > 0 {
+            let main_handle = self.window_handle;
+            cx.defer(move |cx| {
+                let _ = main_handle.update(cx, |_, window, _| window.activate_window());
+            });
+        }
 
         if let Some(at) = schedule_at {
             self.compose_schedule_open = false;

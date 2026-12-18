@@ -2,6 +2,10 @@
 
 use super::*;
 
+// Ctrl+S：保存当前写信草稿（不退出写信页）。动作定义放在布局动作模块，
+// 与主窗口根节点的处理内聚；独立写信窗口在 compose_window.rs 中同样监听。
+gpui_kit::actions!(kitemail, [SaveComposeDraft]);
+
 std::thread_local! {
     /// 悬浮侧栏收起防抖代际：新事件或指针回到抽屉内时递增，旧定时器自动失效。
     static SIDEBAR_PEEK_CLOSE_GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -2627,6 +2631,11 @@ impl Render for HylkiApp {
                     && this.right_mode == RightPaneMode::Compose
                 {
                     this.send_compose_with_window(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SaveComposeDraft, _window, cx| {
+                if !this.has_blocking_overlay() && this.has_active_compose() {
+                    this.save_local_draft(cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &OpenPreferences, window, cx| {

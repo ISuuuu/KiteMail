@@ -15,8 +15,9 @@ use gpui_kit::component::text::TextView;
 use gpui_kit::component::{h_flex, v_flex, Disableable, Icon, Selectable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, Anchor, Context, Entity, Focusable, FontWeight, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement, SharedString, StatefulInteractiveElement, Styled,
+    div, px, Anchor, Context, Entity, Focusable, FontWeight, Global, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled,
 };
 
 use crate::app::{
@@ -29,6 +30,15 @@ use kitemail_mail_core::markup::ComposeFormat;
 
 /// 信头行标签宽度。
 const LABEL_WIDTH: f32 = 56.0;
+
+/// CSV 邮件合并的单行预览/填充提示（与草稿自动保存时间解耦，按写信会话代际生效）。
+#[derive(Clone, Debug)]
+pub(crate) struct ComposeMailMergeNotice {
+    pub(crate) session_generation: u64,
+    pub(crate) message: SharedString,
+}
+
+impl Global for ComposeMailMergeNotice {}
 
 /// 单行信头：左侧标签 + 输入框（细底边框分隔）。
 fn header_row(
@@ -608,6 +618,7 @@ fn compose_format_bar(
         .ghost()
         .compact()
         .icon(format_icon(current))
+        .label(current.label())
         .accessibility_label(format_label.clone())
         .tooltip(format_label)
         .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
@@ -1035,6 +1046,10 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
     let to_value = app.compose_to.read(cx).value().to_string();
     let cc_value = app.compose_cc.read(cx).value().to_string();
     let bcc_value = app.compose_bcc.read(cx).value().to_string();
+    let mail_merge_notice = cx
+        .try_global::<ComposeMailMergeNotice>()
+        .filter(|notice| notice.session_generation == app.compose_session_generation())
+        .map(|notice| notice.message.clone());
     let to_suggestions =
         render_autocomplete_dropdown(app, ComposeAddressField::To, &to_value, &p, cx);
     let cc_suggestions =
@@ -1539,8 +1554,13 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
             el.child(banner)
         })
         // 信头表单区：发件人（多账号行内切换）+ 收件人（右侧「抄送 / 密送」小按钮）+ 可选 Cc / Bcc + 主题。
+        // 多行展开或窗口较矮时信头区自身滚动，保证下方正文编辑区仍有可用高度。
         .child(
             v_flex()
+                .flex_shrink_0()
+                .min_h_0()
+                .max_h(gpui_kit::relative(0.46))
+                .overflow_y_scrollbar()
                 .rounded(px(8.0))
                 .border_1()
                 .border_color(p.border)
@@ -1628,6 +1648,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                     form.child(
                         h_flex()
                             .items_center()
+                            .flex_wrap()
                             .gap_2()
                             .border_b_1()
                             .border_color(p.border)
@@ -1643,7 +1664,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                             .child(
                                 h_flex()
                                     .flex_1()
-                                    .min_w_0()
+                                    .min_w(px(120.0))
                                     .flex_wrap()
                                     .gap_1()
                                     .children(account_pills),
@@ -1927,15 +1948,35 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                     ),
             )
         })
+        // CSV 邮件合并提示独立于草稿自动保存时间，明确告知当前只是单行预览/填充。
+        .when_some(mail_merge_notice, |el, notice| {
+            el.child(
+                h_flex()
+                    .justify_end()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Icon::new(IconName::Info)
+                            .with_size(px(12.0))
+                            .text_color(muted_fg),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted_fg)
+                            .child(notice),
+                    ),
+            )
+        })
         // 附件芯片条。
         .when(!app.compose_attachments.is_empty(), |el| {
             el.child(h_flex().gap_2().flex_wrap().children(attachment_chips))
         })
-        // 正文编辑区填满工具条下方的空间。
+        // 正文编辑区填满工具条下方的空间，并保留最小可编辑高度。
         .child(
             v_flex()
                 .flex_1()
-                .min_h_0()
+                .min_h(px(120.0))
                 .rounded(px(8.0))
                 .border_1()
                 .border_color(p.border)
