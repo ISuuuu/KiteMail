@@ -16,7 +16,10 @@ use gpui_kit::{
 };
 use kitemail_mail_core::config;
 
-use crate::app::{CloseOverlay, ComposeWindowSnapshot, HylkiApp, SendCompose};
+use crate::app::{
+    CloseOverlay, CloseSettingsWindow, ComposeWindowSnapshot, HylkiApp, SaveComposeDraft,
+    SendCompose,
+};
 use crate::theme;
 
 pub(crate) struct ComposeWindow {
@@ -114,6 +117,12 @@ impl Render for ComposeWindow {
             .on_action(cx.listener(|this, _: &SendCompose, window, cx| {
                 this.app
                     .update(cx, |app, cx| app.send_compose_in_window(window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &SaveComposeDraft, _, cx| {
+                this.app.update(cx, |app, cx| app.save_local_draft(cx));
+            }))
+            .on_action(cx.listener(|this, _: &CloseSettingsWindow, _, cx| {
+                this.app.update(cx, |app, cx| app.request_close_compose(cx));
             }))
             .on_action(cx.listener(|this, _: &CloseOverlay, _, cx| {
                 this.app.update(cx, |app, cx| app.request_close_compose(cx));

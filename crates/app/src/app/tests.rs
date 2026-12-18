@@ -269,11 +269,11 @@ fn compose_markup_prefixes_lines() {
     assert_eq!(ComposeMarkup::NumberedList.wrap("甲\n乙"), "1. 甲\n2. 乙");
 }
 
-/// 源码与纯文本模式直接编辑正文，格式化工具只显示在富文本模式。
+/// 富文本与 Markdown 模式共用语法工具条，HTML 源码与纯文本模式直接编辑正文。
 #[test]
-fn only_rich_offers_the_toolbar() {
+fn rich_and_markdown_offer_the_toolbar() {
     assert!(ComposeFormat::Rich.has_format_toolbar());
-    assert!(!ComposeFormat::Markdown.has_format_toolbar());
+    assert!(ComposeFormat::Markdown.has_format_toolbar());
     assert!(!ComposeFormat::Html.has_format_toolbar());
     assert!(!ComposeFormat::Plain.has_format_toolbar());
 }

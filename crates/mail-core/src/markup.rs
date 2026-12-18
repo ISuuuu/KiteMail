@@ -63,9 +63,10 @@ impl ComposeFormat {
 
     /// 是否提供加粗 / 斜体 / 列表等语法插入按钮。
     ///
-    /// 对齐原版，源码与纯文本模式直接编辑正文。
+    /// 富文本与 Markdown 共用同一套 Markdown 语法工具条；HTML 源码与纯文本
+    /// 模式直接编辑正文。
     pub fn has_format_toolbar(self) -> bool {
-        self == Self::Rich
+        matches!(self, Self::Rich | Self::Markdown)
     }
 
     /// 存档 / 配置里使用的稳定标识。
@@ -112,7 +113,16 @@ pub fn convert(body: &str, from: ComposeFormat, to: ComposeFormat) -> String {
         ComposeFormat::Html => body.to_string(),
     };
     match to {
-        ComposeFormat::Rich | ComposeFormat::Html => html,
+        // 富文本编辑区与 Markdown 共用 Markdown 语法：从 HTML 切过来时先转成
+        // Markdown 文本，避免把裸 HTML 留在编辑区里与 `**` 等标记混写。
+        ComposeFormat::Rich => {
+            if from == ComposeFormat::Markdown {
+                body.to_string()
+            } else {
+                html_to_markdown(&html)
+            }
+        }
+        ComposeFormat::Html => html,
         ComposeFormat::Markdown => html_to_markdown(&html),
         ComposeFormat::Plain => html_to_plain(&html),
     }
@@ -1487,13 +1497,28 @@ mod tests {
         let html = convert(md, ComposeFormat::Markdown, ComposeFormat::Html);
         assert!(html.contains("<strong>重点</strong>"), "{html}");
         let rich = convert(md, ComposeFormat::Markdown, ComposeFormat::Rich);
-        assert_eq!(rich, html);
+        assert_eq!(rich, md);
+        let rich_html = convert(&rich, ComposeFormat::Rich, ComposeFormat::Html);
+        assert!(rich_html.contains("<strong>重点</strong>"), "{rich_html}");
         let back = convert(&html, ComposeFormat::Rich, ComposeFormat::Markdown);
         assert!(back.contains("**重点**"), "{back}");
         let plain = convert(&html, ComposeFormat::Html, ComposeFormat::Plain);
         assert_eq!(plain, "重点 内容");
         let same = convert(md, ComposeFormat::Markdown, ComposeFormat::Markdown);
         assert_eq!(same, md);
+    }
+
+    #[test]
+    fn html_to_rich_roundtrip_avoids_raw_html_mixing_with_markdown() {
+        let html = "<p><strong>重点</strong> 与 <em>斜体</em></p>";
+        let rich = convert(html, ComposeFormat::Html, ComposeFormat::Rich);
+        assert!(!rich.contains("<p>"), "{rich}");
+        assert!(rich.contains("**重点**"), "{rich}");
+        assert!(rich.contains("*斜体*"), "{rich}");
+        let back = convert(&rich, ComposeFormat::Rich, ComposeFormat::Html);
+        assert!(back.contains("<strong>重点</strong>"), "{back}");
+        assert!(back.contains("<em>斜体</em>"), "{back}");
+        assert!(!back.contains("**"), "{back}");
     }
 
     #[test]
