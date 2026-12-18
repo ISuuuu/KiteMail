@@ -34,7 +34,7 @@ impl HylkiApp {
                 self.compose_attachments.push(path.clone());
             }
         }
-        self.cancel_draft_autosave();
+        self.schedule_draft_autosave(cx);
         self.compose_template_save_open = false;
         self.compose_template_error = None;
         self.compose_field_errors.clear();
@@ -364,6 +364,9 @@ impl HylkiApp {
     }
 
     pub(crate) fn start_new_compose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.ensure_compose_switch_allowed(cx) {
+            return;
+        }
         self.main_view = MainContentView::Mail;
         // P3：从浮层侧栏 / 窄轨发起写信时同步收起浮层。
         self.close_sidebar_peek();
@@ -409,6 +412,7 @@ impl HylkiApp {
         self.begin_compose_session(false, cx);
         self.right_mode = RightPaneMode::Compose;
         self.ensure_contacts_loaded();
+        self.mark_compose_clean_snapshot(cx);
         if !self.prefs.compose_inline {
             self.pop_out_compose(cx);
         }
@@ -421,6 +425,9 @@ impl HylkiApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.ensure_compose_switch_allowed(cx) {
+            return;
+        }
         self.active_modal = ActiveModal::None;
         self.main_view = MainContentView::Mail;
         self.start_new_compose(window, cx);
@@ -467,6 +474,7 @@ impl HylkiApp {
             self.compose_body
                 .update(cx, |s, cx| s.set_value(initial_body, window, cx));
         }
+        self.mark_compose_clean_snapshot(cx);
         cx.notify();
     }
 
@@ -478,6 +486,7 @@ impl HylkiApp {
         self.compose_session.compose_autosave_dirty = false;
         self.compose_session.compose_autosave_pending = false;
         self.compose_session.compose_autosaved_new = false;
+        self.compose_session.compose_clean_snapshot_hash = None;
         self.compose_autosaved_at = None;
     }
 
@@ -511,11 +520,8 @@ impl HylkiApp {
         .detach();
     }
 
-    /// 立即执行一次静默草稿保存（`AutosaveLocalDraft`，不回发状态行）。
-    pub(in crate::app) fn autosave_draft_now(&mut self, cx: &mut Context<Self>) {
-        self.compose_session.compose_autosave_dirty = false;
-        self.compose_session.compose_autosave_pending = true;
-        let draft = LocalDraft {
+    fn build_compose_local_draft(&self, cx: &Context<Self>) -> LocalDraft {
+        LocalDraft {
             id: self.compose_session.compose_draft_id.unwrap_or(0),
             account_id: self.compose_account_id,
             to_addr: self.compose_field_text(ComposeAddressField::To, cx),
@@ -529,22 +535,56 @@ impl HylkiApp {
             body_format: self.compose_format.as_str().to_string(),
             attachment_paths: self.compose_attachments.clone(),
             updated_at: 0,
-        };
-        if let Some(ref w) = self.worker {
-            w.send(MailRequest::AutosaveLocalDraft { draft });
         }
     }
 
-    pub(crate) fn start_popout_compose_from_message(
-        &mut self,
-        detail: impl Into<Arc<MessageDetail>>,
-        kind: PopoutReplyKind,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if self.app_locked {
-            return false;
+    /// 立即执行一次静默草稿保存（`AutosaveLocalDraft`，不回发状态行）。
+    pub(in crate::app) fn autosave_draft_now(&mut self, cx: &mut Context<Self>) {
+        self.compose_session.compose_autosave_dirty = false;
+        self.compose_session.compose_autosave_pending = true;
+        let draft = self.build_compose_local_draft(cx);
+        let sent = self.worker.as_ref().is_some_and(|w| {
+            w.send_checked(MailRequest::AutosaveLocalDraft { draft })
+                .is_ok()
+        });
+        if sent {
+            self.mark_compose_clean_snapshot(cx);
+        } else {
+            self.compose_session.compose_autosave_dirty = true;
+            self.compose_session.compose_autosave_pending = false;
         }
-        let detail = detail.into();
+    }
+
+    /// 退出前同步落盘处于 5 秒防抖窗口内的未保存草稿，防止直接关停丢失最后输入。
+    pub(in crate::app) fn flush_dirty_compose_draft_sync(
+        &mut self,
+        cx: &Context<Self>,
+    ) -> Result<(), String> {
+        if self.demo_mode || self.worker.is_none() {
+            return Ok(());
+        }
+        let mut draft = self.build_compose_local_draft(cx);
+        draft.updated_at = chrono::Utc::now().timestamp();
+        let data_dir = config::data_dir();
+        let mut cache = if config::global_db_in(&data_dir).exists() {
+            kitemail_mail_core::cache::CacheStore::open_for_data_dir_existing(&data_dir)
+                .or_else(|_| kitemail_mail_core::cache::CacheStore::open_for_data_dir(&data_dir))?
+        } else {
+            kitemail_mail_core::cache::CacheStore::open_for_data_dir(&data_dir)?
+        };
+        let draft_id = cache.upsert_draft(&draft)?;
+        cache.checkpoint_and_close_all();
+        if self.compose_session.compose_draft_id.is_none() && draft_id > 0 {
+            self.compose_session.compose_draft_id = Some(draft_id);
+        }
+        self.cancel_draft_autosave();
+        self.compose_session.compose_clean_snapshot_hash =
+            Some(self.current_compose_snapshot_hash(cx));
+        Ok(())
+    }
+
+    /// 统一的未保存写信守卫：当前已有活跃写信且存在未保存修改时，弹出提示并聚焦原写信窗口。
+    pub(in crate::app) fn ensure_compose_switch_allowed(&mut self, cx: &mut Context<Self>) -> bool {
         if self.has_active_compose() && self.compose_has_unsaved_content(cx) {
             self.push_toast(
                 "compose-busy",
@@ -567,6 +607,22 @@ impl HylkiApp {
                 });
             }
             cx.notify();
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn start_popout_compose_from_message(
+        &mut self,
+        detail: impl Into<Arc<MessageDetail>>,
+        kind: PopoutReplyKind,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.app_locked {
+            return false;
+        }
+        let detail = detail.into();
+        if !self.ensure_compose_switch_allowed(cx) {
             return false;
         }
         self.unregister_popout_message_window(detail.id, None);
@@ -629,19 +685,7 @@ impl HylkiApp {
     ) -> bool {
         // WP-10-4：内联分屏时原邮件仍在眼前，回复 / 转发按钮随时可点；
         // 当前写信已有内容时先拦下，避免一次误点把正在写的正文换掉。
-        if self.has_active_compose() && self.compose_has_unsaved_content(cx) {
-            self.push_toast(
-                "compose-busy",
-                ToastKind::Warning,
-                "当前写信尚未完成，请先发送、存草稿或取消",
-                Some(ToastAction {
-                    label: "回到当前草稿".into(),
-                    primary: true,
-                    kind: ToastActionKind::FocusActiveCompose,
-                }),
-                cx,
-            );
-            cx.notify();
+        if !self.ensure_compose_switch_allowed(cx) {
             return false;
         }
         let forward_subject = if detail.subject.to_lowercase().starts_with("fwd:") {
@@ -705,6 +749,7 @@ impl HylkiApp {
         // WP-10-4：转发时原邮件留在阅读器上半部分对照（偏好可关）。
         self.begin_compose_session(true, cx);
         self.right_mode = RightPaneMode::Compose;
+        self.mark_compose_clean_snapshot(cx);
         self.ensure_contacts_loaded();
 
         if !detail.attachments.is_empty() {
@@ -740,10 +785,14 @@ impl HylkiApp {
                         if app.compose_session.compose_session_generation != generation {
                             return;
                         }
+                        let was_clean = !app.compose_has_unsaved_content(cx);
                         for p in paths {
                             if !app.compose_attachments.contains(&p) {
                                 app.compose_attachments.push(p);
                             }
+                        }
+                        if was_clean {
+                            app.mark_compose_clean_snapshot(cx);
                         }
                         cx.notify();
                     });
@@ -774,6 +823,9 @@ impl HylkiApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.ensure_compose_switch_allowed(cx) {
+            return;
+        }
         self.compose_account_id = detail.account_id;
         self.compose_session.compose_draft_id = None;
         self.compose_session.compose_in_reply_to.clear();
@@ -797,6 +849,7 @@ impl HylkiApp {
         // WP-10-4：作为新邮件编辑同样保留原邮件对照。
         self.begin_compose_session(true, cx);
         self.right_mode = RightPaneMode::Compose;
+        self.mark_compose_clean_snapshot(cx);
         self.ensure_contacts_loaded();
         if !self.prefs.reply_inline {
             self.pop_out_compose(cx);
@@ -815,19 +868,7 @@ impl HylkiApp {
     ) -> bool {
         // WP-10-4：内联分屏时原邮件仍在眼前，回复 / 转发按钮随时可点；
         // 当前写信已有内容时先拦下，避免一次误点把正在写的正文换掉。
-        if self.has_active_compose() && self.compose_has_unsaved_content(cx) {
-            self.push_toast(
-                "compose-busy",
-                ToastKind::Warning,
-                "当前写信尚未完成，请先发送、存草稿或取消",
-                Some(ToastAction {
-                    label: "回到当前草稿".into(),
-                    primary: true,
-                    kind: ToastActionKind::FocusActiveCompose,
-                }),
-                cx,
-            );
-            cx.notify();
+        if !self.ensure_compose_switch_allowed(cx) {
             return false;
         }
         let reply_subject = if detail
@@ -904,6 +945,7 @@ impl HylkiApp {
         // WP-10-4：回复 / 回复全部默认把原邮件留在上半部分（对齐原版 reader-split）。
         self.begin_compose_session(true, cx);
         self.right_mode = RightPaneMode::Compose;
+        self.mark_compose_clean_snapshot(cx);
         self.ensure_contacts_loaded();
         if !self.prefs.reply_inline {
             self.pop_out_compose(cx);
@@ -917,31 +959,92 @@ impl HylkiApp {
         true
     }
 
-    /// 判断当前写信表单是否存在未保存内容。
+    pub(in crate::app) fn current_compose_snapshot_hash(&self, cx: &Context<Self>) -> u64 {
+        compute_compose_snapshot_hash(
+            self.compose_account_id,
+            &self.compose_from_addr,
+            self.compose_reply_to.read(cx).value().as_ref(),
+            &self.compose_field_text(ComposeAddressField::To, cx),
+            &self.compose_field_text(ComposeAddressField::Cc, cx),
+            &self.compose_field_text(ComposeAddressField::Bcc, cx),
+            self.compose_subject.read(cx).value().as_ref(),
+            self.compose_body.read(cx).value().as_ref(),
+            self.compose_format,
+            &self.compose_attachments,
+        )
+    }
+
+    pub(in crate::app) fn mark_compose_clean_snapshot(&mut self, cx: &Context<Self>) {
+        self.compose_session.compose_clean_snapshot_hash =
+            Some(self.current_compose_snapshot_hash(cx));
+        self.compose_session.compose_autosave_dirty = false;
+    }
+
+    /// 判断当前写信表单是否存在未保存内容（结合初始/已保存快照哈希排除零编辑误拦）。
     pub(crate) fn compose_has_unsaved_content(&self, cx: &Context<Self>) -> bool {
-        has_unsaved_compose_content(
+        let has_content = has_unsaved_compose_content(
             &self.compose_field_text(ComposeAddressField::To, cx),
             &self.compose_field_text(ComposeAddressField::Cc, cx),
             &self.compose_field_text(ComposeAddressField::Bcc, cx),
             self.compose_subject.read(cx).value().as_ref(),
             self.compose_body.read(cx).value().as_ref(),
             self.compose_attachments.len(),
+        );
+        compose_dirty_against_snapshot(
+            has_content,
+            self.compose_session.compose_clean_snapshot_hash,
+            self.current_compose_snapshot_hash(cx),
         )
     }
 
-    /// 点击「取消」或按 Esc 尝试离开写信页：有内容时弹出内联确认条；
-    /// 已在确认态再次按 Esc 则继续编辑（与 Linux 一致）。
+    /// 点击「取消」或按 Esc 尝试离开写信页：按层级优先收起内联输入行、横幅与预览，
+    /// 最后再视未保存状态弹出放弃确认条或直接离开。
     pub(crate) fn request_close_compose(&mut self, cx: &mut Context<Self>) {
-        if self.compose_confirm_discard {
-            self.compose_confirm_discard = false;
-            cx.notify();
-            return;
-        }
-        if self.compose_has_unsaved_content(cx) {
-            self.compose_confirm_discard = true;
-            cx.notify();
-        } else {
-            self.discard_compose(cx);
+        match next_compose_esc_action(
+            self.compose_confirm_discard,
+            self.compose_schedule_open,
+            self.compose_template_save_open,
+            self.compose_attachment_reminder.is_some(),
+            self.compose_cloud_prompt.is_some(),
+            self.compose_translation.is_some(),
+            self.compose_preview,
+            self.compose_has_unsaved_content(cx),
+        ) {
+            ComposeEscAction::ConfirmDiscardHide => {
+                self.compose_confirm_discard = false;
+                cx.notify();
+            }
+            ComposeEscAction::CloseSchedule => {
+                self.cancel_custom_compose_schedule(cx);
+            }
+            ComposeEscAction::CloseTemplateSave => {
+                self.cancel_save_compose_template(cx);
+            }
+            ComposeEscAction::DismissAttachmentReminder => {
+                self.compose_attachment_reminder = None;
+                cx.notify();
+            }
+            ComposeEscAction::DismissCloudPrompt => {
+                self.dismiss_cloud_upload(cx);
+            }
+            ComposeEscAction::DismissTranslation => {
+                self.dismiss_compose_translation(cx);
+            }
+            ComposeEscAction::ClosePreview => {
+                self.compose_preview = false;
+                #[cfg(windows)]
+                if let Some((_, ref host)) = self.compose_preview_webview {
+                    host.set_visible(false);
+                }
+                cx.notify();
+            }
+            ComposeEscAction::ConfirmDiscardShow => {
+                self.compose_confirm_discard = true;
+                cx.notify();
+            }
+            ComposeEscAction::Discard => {
+                self.discard_compose(cx);
+            }
         }
     }
 
@@ -972,8 +1075,9 @@ impl HylkiApp {
 
     /// 保存为草稿并退出写信页。
     pub(crate) fn save_draft_and_close_compose(&mut self, cx: &mut Context<Self>) {
+        let was_detached = self.compose_detached;
         self.cancel_draft_autosave();
-        self.save_local_draft(cx);
+        let saved = self.save_local_draft_inner(!was_detached, cx);
         self.compose_confirm_discard = false;
         // WP-10-3：正文格式属于会话状态，离开或新开写信一律回到默认格式。
         self.compose_format = ComposeFormat::default();
@@ -983,6 +1087,15 @@ impl HylkiApp {
         self.clear_compose_autocomplete();
         self.finish_compose_session(cx);
         self.right_mode = RightPaneMode::Reader;
+        if saved && was_detached {
+            self.push_toast(
+                "draft-saved-manual",
+                ToastKind::Success,
+                "草稿已保存",
+                None,
+                cx,
+            );
+        }
         cx.notify();
     }
 
@@ -992,11 +1105,18 @@ impl HylkiApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.ensure_compose_switch_allowed(cx) {
+            return;
+        }
         self.compose_account_id = draft.account_id;
         self.compose_field_errors.clear();
         self.compose_session.compose_draft_id = Some(draft.id);
         self.compose_session.compose_in_reply_to = draft.in_reply_to.clone();
         self.compose_attachments = draft.attachment_paths.clone();
+        self.compose_confirm_discard = false;
+        self.compose_attachment_reminder = None;
+        self.compose_session.pending_forward_msg_id = None;
+        self.clear_compose_autocomplete();
         self.begin_compose_autosave_tracking();
         self.set_recipient_field_text(ComposeAddressField::To, &draft.to_addr, window, cx);
         self.set_recipient_field_text(ComposeAddressField::Cc, &draft.cc_addr, window, cx);
@@ -1015,10 +1135,15 @@ impl HylkiApp {
         // WP-10-4：草稿自带头与正文，整栏呈现。
         self.begin_compose_session(false, cx);
         self.right_mode = RightPaneMode::Compose;
+        self.mark_compose_clean_snapshot(cx);
         cx.notify();
     }
 
     pub(crate) fn save_local_draft(&mut self, cx: &mut Context<Self>) {
+        self.save_local_draft_inner(true, cx);
+    }
+
+    fn save_local_draft_inner(&mut self, show_success_toast: bool, cx: &mut Context<Self>) -> bool {
         if self.demo_mode {
             self.push_compose_or_main_toast(
                 "draft-save-demo",
@@ -1028,26 +1153,132 @@ impl HylkiApp {
                 cx,
             );
             cx.notify();
-            return;
+            return false;
         }
-        let draft = LocalDraft {
-            id: self.compose_session.compose_draft_id.unwrap_or(0),
-            account_id: self.compose_account_id,
-            to_addr: self.compose_field_text(ComposeAddressField::To, cx),
-            cc_addr: self.compose_field_text(ComposeAddressField::Cc, cx),
-            bcc_addr: self.compose_field_text(ComposeAddressField::Bcc, cx),
-            subject: self.compose_subject.read(cx).value().to_string(),
-            body_text: self.compose_body.read(cx).value().to_string(),
-            in_reply_to: self.compose_session.compose_in_reply_to.clone(),
-            from_addr: self.compose_from_addr.clone(),
-            reply_to: self.compose_reply_to.read(cx).value().to_string(),
-            body_format: self.compose_format.as_str().to_string(),
-            attachment_paths: self.compose_attachments.clone(),
-            updated_at: 0,
+        let draft = self.build_compose_local_draft(cx);
+        let result = self
+            .worker
+            .as_ref()
+            .ok_or_else(|| "邮件后台线程不可用".to_string())
+            .and_then(|w| w.send_checked(MailRequest::SaveLocalDraft { draft }));
+        let saved = match result {
+            Ok(()) => {
+                self.cancel_draft_autosave();
+                self.compose_session.compose_autosaved_new = false;
+                self.mark_compose_clean_snapshot(cx);
+                let now = chrono::Local::now().format("%H:%M").to_string();
+                self.compose_autosaved_at = Some(SharedString::from(now));
+                if show_success_toast {
+                    self.push_compose_or_main_toast(
+                        "draft-saved-manual",
+                        ToastKind::Success,
+                        "草稿已保存",
+                        None,
+                        cx,
+                    );
+                }
+                true
+            }
+            Err(err) => {
+                self.push_compose_or_main_toast(
+                    "draft-save-failed",
+                    ToastKind::Error,
+                    format!("保存草稿失败：{err}"),
+                    None,
+                    cx,
+                );
+                false
+            }
         };
-        if let Some(ref w) = self.worker {
-            w.send(MailRequest::SaveLocalDraft { draft });
-        }
         cx.notify();
+        saved
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ComposeEscAction {
+    ConfirmDiscardHide,
+    CloseSchedule,
+    CloseTemplateSave,
+    DismissAttachmentReminder,
+    DismissCloudPrompt,
+    DismissTranslation,
+    ClosePreview,
+    ConfirmDiscardShow,
+    Discard,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn next_compose_esc_action(
+    confirm_discard: bool,
+    schedule_open: bool,
+    template_save_open: bool,
+    attachment_reminder_open: bool,
+    cloud_prompt_open: bool,
+    translation_open: bool,
+    preview_open: bool,
+    has_unsaved_content: bool,
+) -> ComposeEscAction {
+    if confirm_discard {
+        ComposeEscAction::ConfirmDiscardHide
+    } else if schedule_open {
+        ComposeEscAction::CloseSchedule
+    } else if template_save_open {
+        ComposeEscAction::CloseTemplateSave
+    } else if attachment_reminder_open {
+        ComposeEscAction::DismissAttachmentReminder
+    } else if cloud_prompt_open {
+        ComposeEscAction::DismissCloudPrompt
+    } else if translation_open {
+        ComposeEscAction::DismissTranslation
+    } else if preview_open {
+        ComposeEscAction::ClosePreview
+    } else if has_unsaved_content {
+        ComposeEscAction::ConfirmDiscardShow
+    } else {
+        ComposeEscAction::Discard
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_compose_snapshot_hash(
+    account_id: u32,
+    from_addr: &str,
+    reply_to: &str,
+    to: &str,
+    cc: &str,
+    bcc: &str,
+    subject: &str,
+    body: &str,
+    body_format: ComposeFormat,
+    attachments: &[String],
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    account_id.hash(&mut hasher);
+    from_addr.trim().hash(&mut hasher);
+    reply_to.trim().hash(&mut hasher);
+    to.trim().hash(&mut hasher);
+    cc.trim().hash(&mut hasher);
+    bcc.trim().hash(&mut hasher);
+    subject.trim().hash(&mut hasher);
+    body.trim().hash(&mut hasher);
+    body_format.as_str().hash(&mut hasher);
+    attachments.hash(&mut hasher);
+    hasher.finish()
+}
+
+pub(crate) fn compose_dirty_against_snapshot(
+    has_non_empty_content: bool,
+    clean_hash: Option<u64>,
+    current_hash: u64,
+) -> bool {
+    if !has_non_empty_content {
+        return false;
+    }
+    match clean_hash {
+        Some(saved_hash) => current_hash != saved_hash,
+        None => true,
     }
 }

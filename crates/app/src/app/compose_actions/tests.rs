@@ -245,3 +245,227 @@ fn ready_cloud_account_predicate_supports_all_four_providers() {
         .find(|a| a.enabled && is_cloud_account_configured(a));
     assert_eq!(selected.map(|a| a.id), Some(2));
 }
+
+#[test]
+fn snapshot_hash_prevents_false_dirty_on_unedited_signature_or_reply_and_detects_edits() {
+    use super::drafts::{compose_dirty_against_snapshot, compute_compose_snapshot_hash};
+
+    let attachments: Vec<String> = Vec::new();
+    let base = compute_compose_snapshot_hash(
+        1,
+        "",
+        "",
+        "alice@example.com",
+        "",
+        "",
+        "Re: 周报",
+        "\n\n--\nBob\n\nOn Mon Alice wrote:\n> hi",
+        ComposeFormat::Plain,
+        &attachments,
+    );
+
+    // 刚打开带签名/引用的回复未编辑时：虽然表单非空，但快照哈希一致，不判定为未保存修改。
+    assert!(!compose_dirty_against_snapshot(true, Some(base), base));
+
+    // 编辑任意字段（主题/正文/格式/附件等）后哈希变化，判定为脏。
+    let edited_body = compute_compose_snapshot_hash(
+        1,
+        "",
+        "",
+        "alice@example.com",
+        "",
+        "",
+        "Re: 周报",
+        "收到，马上处理。\n\n--\nBob\n\nOn Mon Alice wrote:\n> hi",
+        ComposeFormat::Plain,
+        &attachments,
+    );
+    assert!(compose_dirty_against_snapshot(
+        true,
+        Some(base),
+        edited_body
+    ));
+
+    let edited_att = compute_compose_snapshot_hash(
+        1,
+        "",
+        "",
+        "alice@example.com",
+        "",
+        "",
+        "Re: 周报",
+        "\n\n--\nBob\n\nOn Mon Alice wrote:\n> hi",
+        ComposeFormat::Plain,
+        &["/tmp/a.pdf".to_string()],
+    );
+    assert!(compose_dirty_against_snapshot(true, Some(base), edited_att));
+
+    // 删空所有内容后不弹出放弃确认。
+    assert!(!compose_dirty_against_snapshot(
+        false,
+        Some(base),
+        edited_body
+    ));
+
+    // 无基线快照且有内容时按脏处理（例如失败恢复场景）。
+    assert!(compose_dirty_against_snapshot(true, None, base));
+}
+
+#[test]
+fn esc_layers_close_in_expected_priority_order() {
+    use super::drafts::{next_compose_esc_action, ComposeEscAction};
+
+    assert_eq!(
+        next_compose_esc_action(true, true, true, true, true, true, true, true),
+        ComposeEscAction::ConfirmDiscardHide
+    );
+    assert_eq!(
+        next_compose_esc_action(false, true, true, true, true, true, true, true),
+        ComposeEscAction::CloseSchedule
+    );
+    assert_eq!(
+        next_compose_esc_action(false, false, true, true, true, true, true, true),
+        ComposeEscAction::CloseTemplateSave
+    );
+    assert_eq!(
+        next_compose_esc_action(false, false, false, true, true, true, true, true),
+        ComposeEscAction::DismissAttachmentReminder
+    );
+    assert_eq!(
+        next_compose_esc_action(false, false, false, false, true, true, true, true),
+        ComposeEscAction::DismissCloudPrompt
+    );
+    assert_eq!(
+        next_compose_esc_action(false, false, false, false, false, true, true, true),
+        ComposeEscAction::DismissTranslation
+    );
+    assert_eq!(
+        next_compose_esc_action(false, false, false, false, false, false, true, true),
+        ComposeEscAction::ClosePreview
+    );
+    assert_eq!(
+        next_compose_esc_action(false, false, false, false, false, false, false, true),
+        ComposeEscAction::ConfirmDiscardShow
+    );
+    assert_eq!(
+        next_compose_esc_action(false, false, false, false, false, false, false, false),
+        ComposeEscAction::Discard
+    );
+}
+
+#[test]
+fn scheduled_send_preserves_schedule_across_attachment_and_empty_subject_confirmations() {
+    use super::send::{evaluate_pre_send_confirmation, resolve_forced_send_options};
+
+    let ts = 1_900_000_000i64;
+    let custom_tpl = "=== {name} 于 {date} 写道 ===";
+
+    // 自定义回复头之后的引用正文含关键词时，不应误报遗漏附件。
+    let quoted_only_body =
+        "好的，已知晓。\n\n=== Alice 于 2026-01-01 写道 ===\nPlease see attached file.";
+    let first = evaluate_pre_send_confirmation(
+        true,
+        true,
+        false,
+        "",
+        quoted_only_body,
+        "attached,附件",
+        custom_tpl,
+        Some(ts),
+    );
+    // 主题为空时触发空主题二次确认并保留原定时时间。
+    assert_eq!(
+        first,
+        Some(ComposeAttachmentReminder {
+            kind: ComposeSendConfirmKind::EmptySubject,
+            schedule_at: Some(ts),
+        })
+    );
+    assert_eq!(
+        resolve_forced_send_options(first.as_ref()),
+        (false, false, Some(ts))
+    );
+
+    // 用户自己的新正文提及附件且主题也为空：先提醒遗漏附件，确认后再进入空主题确认，且全程保留 schedule_at。
+    let body_with_kw = "请查收附件。\n\n=== Alice 于 2026-01-01 写道 ===\nhi";
+    let missing_att = evaluate_pre_send_confirmation(
+        true,
+        true,
+        false,
+        "   ",
+        body_with_kw,
+        "attached,附件",
+        custom_tpl,
+        Some(ts),
+    );
+    assert_eq!(
+        missing_att,
+        Some(ComposeAttachmentReminder {
+            kind: ComposeSendConfirmKind::MissingAttachment {
+                keyword: "附件".to_string(),
+            },
+            schedule_at: Some(ts),
+        })
+    );
+    let (check_att, check_subj, kept_ts) = resolve_forced_send_options(missing_att.as_ref());
+    assert_eq!((check_att, check_subj, kept_ts), (false, true, Some(ts)));
+
+    let empty_subj = evaluate_pre_send_confirmation(
+        check_att,
+        check_subj,
+        false,
+        "   ",
+        body_with_kw,
+        "attached,附件",
+        custom_tpl,
+        kept_ts,
+    );
+    assert_eq!(
+        empty_subj,
+        Some(ComposeAttachmentReminder {
+            kind: ComposeSendConfirmKind::EmptySubject,
+            schedule_at: Some(ts),
+        })
+    );
+    assert_eq!(
+        resolve_forced_send_options(empty_subj.as_ref()),
+        (false, false, Some(ts))
+    );
+}
+
+#[test]
+fn cloud_prompt_cumulative_size_and_attachment_sync_helpers() {
+    use super::cloud::{
+        cumulative_attachments_bytes, intersect_cloud_prompt_with_attachments,
+        remove_attachment_from_cloud_prompt,
+    };
+    use std::collections::HashMap;
+
+    let mut sizes = HashMap::new();
+    sizes.insert("a.bin".to_string(), 12 * 1024 * 1024);
+    sizes.insert("b.bin".to_string(), 10 * 1024 * 1024);
+
+    let attachments = vec![
+        "a.bin".to_string(),
+        "b.bin".to_string(),
+        "a.bin".to_string(),
+    ];
+    assert_eq!(
+        cumulative_attachments_bytes(&attachments, &sizes),
+        22 * 1024 * 1024
+    );
+
+    let mut prompt = Some(vec!["a.bin".to_string(), "b.bin".to_string()]);
+    remove_attachment_from_cloud_prompt(&mut prompt, "a.bin");
+    assert_eq!(prompt.as_deref(), Some(&["b.bin".to_string()][..]));
+
+    // 若确认前列表中还有未同步的已删附件，交集过滤仅保留当前仍挂载的附件。
+    let confirmed = intersect_cloud_prompt_with_attachments(
+        vec!["a.bin".to_string(), "b.bin".to_string()],
+        &["b.bin".to_string()],
+    );
+    assert_eq!(confirmed, vec!["b.bin".to_string()]);
+
+    remove_attachment_from_cloud_prompt(&mut prompt, "b.bin");
+    assert_eq!(prompt, None);
+}
