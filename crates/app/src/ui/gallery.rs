@@ -1112,6 +1112,7 @@ impl Render for GalleryState {
                 .left(px(0.0))
                 .size_full()
                 .bg(black().opacity(0.5))
+                .occlude()
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
