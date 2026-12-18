@@ -1099,6 +1099,7 @@ fn critical_event_label(evt: &WorkerEvent) -> Option<&'static str> {
 pub(crate) struct EventSender {
     tx: tokio::sync::mpsc::Sender<WorkerEvent>,
     on_event: Option<Arc<dyn Fn() + Send + Sync>>,
+    cancel_filter: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl EventSender {
@@ -1106,12 +1107,25 @@ impl EventSender {
         tx: tokio::sync::mpsc::Sender<WorkerEvent>,
         on_event: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Self {
-        Self { tx, on_event }
+        Self {
+            tx,
+            on_event,
+            cancel_filter: None,
+        }
     }
 
     fn noop() -> Self {
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
-        Self { tx, on_event: None }
+        Self {
+            tx,
+            on_event: None,
+            cancel_filter: None,
+        }
+    }
+
+    fn with_cancel_filter(mut self, cancel: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.cancel_filter = Some(cancel);
+        self
     }
 
     fn notify_ui(&self) {
@@ -1125,6 +1139,19 @@ impl EventSender {
         &self,
         evt: WorkerEvent,
     ) -> Result<(), tokio::sync::mpsc::error::TrySendError<WorkerEvent>> {
+        if self
+            .cancel_filter
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+            && matches!(
+                evt,
+                WorkerEvent::AccountVerified { ok: false, .. }
+                    | WorkerEvent::Error { .. }
+                    | WorkerEvent::Status { .. }
+            )
+        {
+            return Ok(());
+        }
         match self.tx.try_send(evt) {
             Ok(()) => {
                 self.notify_ui();
@@ -1209,6 +1236,9 @@ pub struct MailWorkerHandle {
     data_dir: PathBuf,
     /// UI 线程只读 SQLite 连接：已缓存正文直接毫秒级读取，不进 worker 队列。
     read_cache: std::sync::Mutex<Option<CacheStore>>,
+    active_oauth_cancel: Arc<std::sync::Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>>,
+    pending_oauth_cancels:
+        Arc<std::sync::Mutex<std::collections::VecDeque<Arc<std::sync::atomic::AtomicBool>>>>,
 }
 
 impl MailWorkerHandle {
@@ -1229,6 +1259,10 @@ impl MailWorkerHandle {
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let evt_tx = EventSender::new(raw_evt_tx, on_event);
         let worker_data_dir = data_dir.clone();
+        let active_oauth_cancel = Arc::new(std::sync::Mutex::new(None));
+        let pending_oauth_cancels =
+            Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+        let worker_oauth_cancels = Arc::clone(&pending_oauth_cancels);
 
         let join_handle = std::thread::Builder::new()
             .name("kitemail-mail-worker".to_string())
@@ -1239,7 +1273,13 @@ impl MailWorkerHandle {
                     .build()
                     .expect("failed to start Tokio runtime");
 
-                rt.block_on(worker_loop(worker_data_dir, req_rx, shutdown_rx, evt_tx));
+                rt.block_on(worker_loop(
+                    worker_data_dir,
+                    req_rx,
+                    shutdown_rx,
+                    evt_tx,
+                    worker_oauth_cancels,
+                ));
                 rt.shutdown_timeout(Duration::from_millis(250));
             })
             .map_err(|e| format!("启动邮件后台线程失败: {e}"))?;
@@ -1251,6 +1291,8 @@ impl MailWorkerHandle {
             worker_thread: std::sync::Mutex::new(Some(join_handle)),
             data_dir,
             read_cache: std::sync::Mutex::new(None),
+            active_oauth_cancel,
+            pending_oauth_cancels,
         })
     }
 
@@ -1301,6 +1343,52 @@ impl MailWorkerHandle {
         Ok(())
     }
 
+    fn register_oauth_request_cancel(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if let Ok(mut pending) = self.pending_oauth_cancels.lock() {
+            pending.push_back(Arc::clone(&cancel));
+        }
+        if let Ok(mut active) = self.active_oauth_cancel.lock() {
+            if let Some(prev) = active.replace(Arc::clone(&cancel)) {
+                prev.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+        cancel
+    }
+
+    fn rollback_oauth_request_cancel(&self, cancel: &Arc<std::sync::atomic::AtomicBool>) {
+        if let Ok(mut pending) = self.pending_oauth_cancels.lock() {
+            if let Some(pos) = pending.iter().rposition(|item| Arc::ptr_eq(item, cancel)) {
+                pending.remove(pos);
+            }
+        }
+        if let Ok(mut active) = self.active_oauth_cancel.lock() {
+            if active.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, cancel)) {
+                *active = None;
+            }
+        }
+    }
+
+    /// Cancel an in-flight or queued Microsoft OAuth2 browser login.
+    pub fn cancel_microsoft_oauth(&self) -> bool {
+        let mut cancelled = false;
+        if let Ok(pending) = self.pending_oauth_cancels.lock() {
+            for flag in pending.iter() {
+                if !flag.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                    cancelled = true;
+                }
+            }
+        }
+        if let Ok(mut active) = self.active_oauth_cancel.lock() {
+            if let Some(flag) = active.take() {
+                if !flag.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                    cancelled = true;
+                }
+            }
+        }
+        cancelled
+    }
+
     /// Send a request to the background mail worker.
     pub fn send(&self, req: MailRequest) {
         let sender = self
@@ -1309,7 +1397,13 @@ impl MailWorkerHandle {
             .ok()
             .and_then(|guard| guard.as_ref().cloned());
         if let Some(tx) = sender {
-            let _ = tx.try_send(req);
+            let oauth_cancel = matches!(req, MailRequest::StartMicrosoftOAuth { .. })
+                .then(|| self.register_oauth_request_cancel());
+            if tx.try_send(req).is_err() {
+                if let Some(ref cancel) = oauth_cancel {
+                    self.rollback_oauth_request_cancel(cancel);
+                }
+            }
         }
     }
 
@@ -1320,10 +1414,19 @@ impl MailWorkerHandle {
             .ok()
             .and_then(|guard| guard.as_ref().cloned())
             .ok_or_else(|| "邮件后台线程已停止".to_string())?;
-        sender.try_send(req).map_err(|err| match err {
-            tokio::sync::mpsc::error::TrySendError::Closed(_) => "邮件后台线程已停止".to_string(),
-            tokio::sync::mpsc::error::TrySendError::Full(_) => {
-                "邮件后台请求队列已满，请稍后重试".to_string()
+        let oauth_cancel = matches!(req, MailRequest::StartMicrosoftOAuth { .. })
+            .then(|| self.register_oauth_request_cancel());
+        sender.try_send(req).map_err(|err| {
+            if let Some(ref cancel) = oauth_cancel {
+                self.rollback_oauth_request_cancel(cancel);
+            }
+            match err {
+                tokio::sync::mpsc::error::TrySendError::Closed(_) => {
+                    "邮件后台线程已停止".to_string()
+                }
+                tokio::sync::mpsc::error::TrySendError::Full(_) => {
+                    "邮件后台请求队列已满，请稍后重试".to_string()
+                }
             }
         })
     }
@@ -1342,6 +1445,7 @@ impl MailWorkerHandle {
 
 impl Drop for MailWorkerHandle {
     fn drop(&mut self) {
+        let _ = self.cancel_microsoft_oauth();
         if let Ok(mut guard) = self.req_tx.lock() {
             *guard = None;
         }
@@ -1387,6 +1491,9 @@ async fn worker_loop(
     mut req_rx: tokio::sync::mpsc::Receiver<MailRequest>,
     mut external_shutdown_rx: tokio::sync::watch::Receiver<bool>,
     evt_tx: EventSender,
+    pending_oauth_cancels: Arc<
+        std::sync::Mutex<std::collections::VecDeque<Arc<std::sync::atomic::AtomicBool>>>,
+    >,
 ) {
     let init_dir = data_dir.clone();
     let init_res = tokio::task::spawn_blocking(move || {
@@ -1530,6 +1637,7 @@ async fn worker_loop(
         })
         .await;
     let mut last_snooze_check = Instant::now();
+    let oauth_slot = Arc::new(tokio::sync::Mutex::new(()));
 
     loop {
         if *external_shutdown_rx.borrow() {
@@ -1612,6 +1720,11 @@ async fn worker_loop(
             LoopWake::External(Some(req)) => {
                 let req = *req;
                 if matches!(req, MailRequest::PrepareQuit) {
+                    if let Ok(pending) = pending_oauth_cancels.lock() {
+                        for flag in pending.iter() {
+                            flag.store(true, std::sync::atomic::Ordering::Release);
+                        }
+                    }
                     let (fence_tx, fence_rx) = tokio::sync::oneshot::channel();
                     if local_write_tx.send(LocalWriteCmd::Fence(fence_tx)).is_ok() {
                         let _ = tokio::time::timeout(Duration::from_secs(2), fence_rx).await;
@@ -1652,6 +1765,41 @@ async fn worker_loop(
                     background.set_metered_state(pref_enabled, metered);
                     continue;
                 }
+                if let MailRequest::StartMicrosoftOAuth {
+                    custom_client_id,
+                    login_hint_email,
+                    editing_account_id,
+                } = req
+                {
+                    let cancel = pending_oauth_cancels
+                        .lock()
+                        .ok()
+                        .and_then(|mut q| q.pop_front())
+                        .unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
+                    if !cancel.load(std::sync::atomic::Ordering::Acquire) {
+                        let oauth_ctx = ctx.clone();
+                        let oauth_slot = Arc::clone(&oauth_slot);
+                        ctx.tasks.clone().spawn(async move {
+                            let _guard = oauth_slot.lock().await;
+                            if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                                return;
+                            }
+                            oauth::register_microsoft_oauth_cancel(Arc::clone(&cancel));
+                            let mut filtered_ctx = oauth_ctx;
+                            filtered_ctx.evt_tx =
+                                filtered_ctx.evt_tx.with_cancel_filter(Arc::clone(&cancel));
+                            handle_start_microsoft_oauth(
+                                &filtered_ctx,
+                                custom_client_id,
+                                login_hint_email,
+                                editing_account_id,
+                            )
+                            .await;
+                            oauth::clear_microsoft_oauth_cancel(&cancel);
+                        });
+                    }
+                    continue;
+                }
                 if background.dispatch_if_background(&req) {
                     continue;
                 }
@@ -1660,6 +1808,11 @@ async fn worker_loop(
         }
     }
 
+    if let Ok(pending) = pending_oauth_cancels.lock() {
+        for flag in pending.iter() {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
     let _ = internal_shutdown_tx.send(true);
     for (_, handle) in watchers.drain() {
         handle.abort();
@@ -3537,4 +3690,89 @@ pub(super) async fn load_jmap_session_and_auth(
         );
     }
     Ok((session, auth))
+}
+
+#[cfg(test)]
+mod oauth_cancel_tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn event_sender_suppresses_cancelled_oauth_errors_only_after_cancel() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sender = EventSender::new(tx, None).with_cancel_filter(Arc::clone(&cancel));
+
+        sender
+            .send(WorkerEvent::Status {
+                account_id: None,
+                text: "opening".into(),
+            })
+            .unwrap();
+        assert!(matches!(rx.try_recv(), Ok(WorkerEvent::Status { .. })));
+
+        cancel.store(true, Ordering::Release);
+        sender
+            .send(WorkerEvent::AccountVerified {
+                ok: false,
+                message: oauth::OAUTH_CANCELLED_ERROR.into(),
+            })
+            .unwrap();
+        sender
+            .send(WorkerEvent::Error {
+                account_id: None,
+                message: oauth::OAUTH_CANCELLED_ERROR.into(),
+            })
+            .unwrap();
+        sender
+            .send(WorkerEvent::Status {
+                account_id: None,
+                text: "late".into(),
+            })
+            .unwrap();
+        assert!(rx.try_recv().is_err());
+
+        sender
+            .send(WorkerEvent::AccountSaved {
+                account: AccountConfig::default(),
+            })
+            .unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(WorkerEvent::AccountSaved { .. })
+        ));
+    }
+
+    #[test]
+    fn worker_handle_cancel_marks_pending_and_active_oauth_flags() {
+        let (req_tx, _req_rx) = tokio::sync::mpsc::channel(4);
+        let (_evt_tx, evt_rx) = tokio::sync::mpsc::channel(4);
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
+        let handle = MailWorkerHandle {
+            req_tx: std::sync::Mutex::new(Some(req_tx)),
+            evt_rx: std::sync::Mutex::new(evt_rx),
+            shutdown_tx: std::sync::Mutex::new(Some(shutdown_tx)),
+            worker_thread: std::sync::Mutex::new(None),
+            data_dir: PathBuf::new(),
+            read_cache: std::sync::Mutex::new(None),
+            active_oauth_cancel: Arc::new(std::sync::Mutex::new(None)),
+            pending_oauth_cancels: Arc::new(std::sync::Mutex::new(
+                std::collections::VecDeque::new(),
+            )),
+        };
+
+        assert!(!handle.cancel_microsoft_oauth());
+
+        let flag1 = handle.register_oauth_request_cancel();
+        assert!(!flag1.load(Ordering::Acquire));
+
+        assert!(handle.cancel_microsoft_oauth());
+        assert!(flag1.load(Ordering::Acquire));
+        assert!(!handle.cancel_microsoft_oauth());
+
+        let flag2 = handle.register_oauth_request_cancel();
+        handle.rollback_oauth_request_cancel(&flag2);
+        assert!(!flag2.load(Ordering::Acquire));
+        assert!(!handle.cancel_microsoft_oauth());
+    }
 }

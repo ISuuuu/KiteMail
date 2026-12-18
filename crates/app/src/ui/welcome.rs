@@ -281,6 +281,8 @@ fn render_step_add_account(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_k
         })
         .collect();
 
+    let oauth_in_progress = app.oauth_in_progress;
+
     v_flex()
         .w_full()
         .gap_3()
@@ -309,24 +311,54 @@ fn render_step_add_account(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_k
             )
         })
         .child(
-            div()
-                .id("welcome-oauth")
+            h_flex()
                 .w_full()
-                .h(px(44.0))
-                .rounded(px(8.0))
-                .bg(hx(OAUTH_BTN_BG))
-                .text_color(hx(OAUTH_BTN_FG))
-                .font_weight(FontWeight::SEMIBOLD)
-                .flex()
+                .gap_2()
                 .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .hover(|s| s.bg(hx(OAUTH_BTN_HOVER)))
-                .active(|s| s.bg(hx(OAUTH_BTN_ACTIVE)))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.start_outlook_oauth(String::new(), String::new(), None, cx);
-                }))
-                .child("使用 Outlook / Microsoft 365 登录 (OAuth2)"),
+                .child(
+                    div()
+                        .id("welcome-oauth")
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(44.0))
+                        .rounded(px(8.0))
+                        .bg(hx(OAUTH_BTN_BG))
+                        .text_color(hx(OAUTH_BTN_FG))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(oauth_in_progress, |el| el.opacity(0.65).cursor_default())
+                        .when(!oauth_in_progress, |el| {
+                            el.cursor_pointer()
+                                .hover(|s| s.bg(hx(OAUTH_BTN_HOVER)))
+                                .active(|s| s.bg(hx(OAUTH_BTN_ACTIVE)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.start_outlook_oauth(
+                                        String::new(),
+                                        String::new(),
+                                        None,
+                                        cx,
+                                    );
+                                }))
+                        })
+                        .child(if oauth_in_progress {
+                            "等待浏览器授权…"
+                        } else {
+                            "使用 Outlook / Microsoft 365 登录 (OAuth2)"
+                        }),
+                )
+                .when(oauth_in_progress, |el| {
+                    el.child(
+                        Button::new("welcome-oauth-cancel")
+                            .outline()
+                            .h(px(44.0))
+                            .label("取消授权")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cancel_outlook_oauth(cx);
+                            })),
+                    )
+                }),
         )
         .child(
             div()
@@ -349,7 +381,7 @@ fn render_step_add_account(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_k
                 .label("自定义 IMAP / SMTP...")
                 .w_full()
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.open_settings_edit_account(None, cx);
+                    this.open_welcome_custom_account(cx);
                 })),
         )
         .into_any_element()

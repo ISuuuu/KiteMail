@@ -875,6 +875,8 @@ impl HylkiApp {
             compose_template_error: None,
             account_verifying: false,
             account_saving: false,
+            oauth_in_progress: false,
+            welcome_settings_popup: false,
             syncing_accounts: HashSet::new(),
             account_sync_errors: HashMap::new(),
             expanded_account_errors: HashSet::new(),
@@ -1264,16 +1266,24 @@ impl HylkiApp {
         cfg: Option<AccountConfig>,
         cx: &mut Context<Self>,
     ) {
+        self.welcome_settings_popup = false;
         self.open_settings_window(SettingsOpenTarget::EditAccount(cfg.map(Box::new)), cx);
     }
 
-    /// 欢迎页服务商预设入口：在设置窗口「邮箱账号」直接进入新建页并套用对应服务商。
+    /// 欢迎页服务商预设入口：在设置窗口「邮箱账号」直接进入新建页并套用对应服务商，保存后自动关闭。
     pub(crate) fn open_settings_preset_account(
         &mut self,
         provider_idx: usize,
         cx: &mut Context<Self>,
     ) {
+        self.welcome_settings_popup = true;
         self.open_settings_window(SettingsOpenTarget::PresetAccount(provider_idx), cx);
+    }
+
+    /// 欢迎页自定义账号入口：在设置窗口「邮箱账号」进入新建页，保存后自动关闭。
+    pub(crate) fn open_welcome_custom_account(&mut self, cx: &mut Context<Self>) {
+        self.welcome_settings_popup = true;
+        self.open_settings_window(SettingsOpenTarget::EditAccount(None), cx);
     }
 
     /// 运行时进入演示模式（欢迎页入口 3）：复用 `--demo` 启动路径的初始化。
@@ -1325,6 +1335,7 @@ impl HylkiApp {
 
     /// 打开统一设置窗口并定位到「邮箱账号」页（菜单 / 欢迎页 / 命令面板入口），保留当前表单选择。
     pub(crate) fn open_account_manager(&mut self, cx: &mut Context<Self>) {
+        self.welcome_settings_popup = false;
         self.open_settings_on_tab(PrefTab::MailAccounts, cx);
     }
 
@@ -1346,10 +1357,10 @@ impl HylkiApp {
         editing_account_id: Option<u32>,
         cx: &mut Context<Self>,
     ) {
-        if self.demo_mode {
+        if self.demo_mode || self.oauth_in_progress {
             return;
         }
-        self.account_saving = true;
+        self.oauth_in_progress = true;
         self.push_settings_or_main_toast(
             "account-oauth",
             ToastKind::Info,
@@ -1372,6 +1383,26 @@ impl HylkiApp {
                 editing_account_id,
             });
         }
+        self.with_settings_window(cx, |_, _, cx| cx.notify());
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_outlook_oauth(&mut self, cx: &mut Context<Self>) {
+        if !self.oauth_in_progress {
+            return;
+        }
+        self.oauth_in_progress = false;
+        if let Some(ref w) = self.worker {
+            w.cancel_microsoft_oauth();
+        }
+        self.push_settings_or_main_toast(
+            "account-oauth",
+            ToastKind::Info,
+            "已取消 Outlook OAuth2 授权",
+            None,
+            cx,
+        );
+        self.with_settings_window(cx, |_, _, cx| cx.notify());
         cx.notify();
     }
 
@@ -2360,6 +2391,7 @@ impl HylkiApp {
 
     /// 打开独立设置窗口并切换到指定分类页。
     pub(crate) fn open_settings_on_tab(&mut self, tab: PrefTab, cx: &mut Context<Self>) {
+        self.welcome_settings_popup = false;
         self.open_settings_window(SettingsOpenTarget::Tab(tab), cx);
     }
 
@@ -2489,6 +2521,7 @@ impl HylkiApp {
     pub(crate) fn clear_settings_window_ref(&mut self) {
         self.settings_window = None;
         self.settings_window_opening = false;
+        self.welcome_settings_popup = false;
         self.toast_hub.settings_toasts = WindowToastQueue::default();
     }
 
