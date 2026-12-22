@@ -581,27 +581,24 @@ impl HylkiApp {
             }
             WebViewAction::CardIcsReply { msg_id, status } => {
                 if let Some(tm) = find_tm(msg_id) {
-                    if tm.body_text.contains("BEGIN:VCALENDAR") {
-                        if let Some(inv) = kitemail_mail_core::invite::parse(&tm.body_text) {
-                            let account_id = detail.account_id;
-                            self.reply_to_calendar_invite(account_id, msg_id, &inv, status, cx);
-                        } else {
-                            self.push_toast(
-                                "ics-reply-unparsed",
-                                ToastKind::Warning,
-                                "无法解析此日程邀请内容，请保存附件后在日历应用中处理",
-                                None,
-                                cx,
-                            );
-                        }
+                    if let Some(inv) = crate::ui::reader_shared::resolve_detected_invite(
+                        tm.invite.as_ref(),
+                        &tm.body_text,
+                    ) {
+                        let account_id = detail.account_id;
+                        self.reply_to_calendar_invite(account_id, msg_id, inv.as_ref(), status, cx);
                     } else {
-                        self.push_toast(
-                            "ics-reply-unparsed",
-                            ToastKind::Warning,
-                            "当前邮件正文中未包含可解析的日历邀请",
-                            None,
-                            cx,
-                        );
+                        let has_ics_attachment = tm
+                            .attachments
+                            .iter()
+                            .any(|a| a.filename.to_ascii_lowercase().ends_with(".ics"));
+                        let msg = if has_ics_attachment || tm.body_text.contains("BEGIN:VCALENDAR")
+                        {
+                            "暂无法在线回复此附件，请保存 .ics 后在日历应用中处理"
+                        } else {
+                            "当前邮件正文中未包含可解析的日历邀请"
+                        };
+                        self.push_toast("ics-reply-unparsed", ToastKind::Warning, msg, None, cx);
                     }
                 }
             }

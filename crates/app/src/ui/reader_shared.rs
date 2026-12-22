@@ -5,6 +5,7 @@
 //! - 信任徽标、仿冒警告横幅、已读回执卡片、远程图片提示、附件条与引用折叠块；
 //! - `WebViewController` 及 WebView2 快照/边界同步渲染槽位。
 
+use std::borrow::Cow;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -22,6 +23,7 @@ use gpui_kit::{
 use kitemail_mail_core::cache::TagItem;
 use kitemail_mail_core::config;
 use kitemail_mail_core::imap_client::{plain_text_to_html, sanitize_html_for_display_with_options};
+use kitemail_mail_core::invite::{self, Invite};
 use kitemail_mail_core::mime::{split_quoted_html, split_quoted_plain};
 use kitemail_mail_core::verify::{SenderTrust, SpoofWarning};
 use kitemail_mail_core::AttachmentMeta;
@@ -812,6 +814,171 @@ pub(crate) fn render_receipt_card<V: 'static>(
         )
 }
 
+/// 解析日历邀请：优先使用已由核心层提取的结构化 `invite`，仅当为空且正文包含
+/// `BEGIN:VCALENDAR` 时回退解析正文文本。
+pub(crate) fn resolve_detected_invite<'a>(
+    invite: Option<&'a Invite>,
+    body_text: &str,
+) -> Option<Cow<'a, Invite>> {
+    if let Some(inv) = invite {
+        return Some(Cow::Borrowed(inv));
+    }
+    if body_text.contains("BEGIN:VCALENDAR") {
+        return invite::parse(body_text).map(Cow::Owned);
+    }
+    None
+}
+
+/// 判定日历邀请是否具备可在线回复的有效组织者邮箱（与 `reply_to_calendar_invite` 一致）。
+pub(crate) fn invite_can_reply(invite: Option<&Invite>) -> bool {
+    invite.is_some_and(|inv| {
+        inv.organizer.as_ref().is_some_and(|o| {
+            let email = o.email.trim();
+            !email.is_empty() && email.contains('@')
+        })
+    })
+}
+
+/// 当日历邀请 RSVP 按钮禁用时展示给用户的说明文案。
+pub(crate) fn invite_disabled_reason(invite: Option<&Invite>) -> &'static str {
+    if invite.is_none() {
+        "暂无法在线回复此附件，请保存 .ics 后在日历应用中处理"
+    } else {
+        "此日程邀请缺少组织者邮箱，无法直接发送回复"
+    }
+}
+
+/// 渲染日历会议邀请（`.ics`）横幅与「接受 / 暂定 / 拒绝」操作按钮（主阅读器与独立阅读窗共用）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_invite_banner<V: 'static>(
+    accept_id: impl Into<ElementId>,
+    tentative_id: impl Into<ElementId>,
+    decline_id: impl Into<ElementId>,
+    detected_invite: Option<Invite>,
+    p: &HylkiPalette,
+    on_reply: impl Fn(&mut V, Invite, &'static str, &mut Context<V>) + 'static,
+    cx: &mut Context<V>,
+) -> gpui_kit::Div {
+    let title = detected_invite
+        .as_ref()
+        .map(|i| i.summary.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "日历会议邀请 (.ics)".to_string());
+    let loc = detected_invite
+        .as_ref()
+        .map(|i| i.location.clone())
+        .unwrap_or_default();
+    let org = detected_invite
+        .as_ref()
+        .and_then(|i| i.organizer.as_ref())
+        .map(|o| {
+            if o.name.is_empty() {
+                o.email.clone()
+            } else {
+                format!("{} <{}>", o.name, o.email)
+            }
+        })
+        .unwrap_or_default();
+    let can_reply = invite_can_reply(detected_invite.as_ref());
+    let reply_disabled_reason = invite_disabled_reason(detected_invite.as_ref());
+    let on_reply = Rc::new(on_reply);
+    let inv_for_accept = detected_invite.clone();
+    let inv_for_tentative = detected_invite.clone();
+    let inv_for_decline = detected_invite;
+    let on_accept = Rc::clone(&on_reply);
+    let on_tentative = Rc::clone(&on_reply);
+    let on_decline = on_reply;
+
+    v_flex()
+        .px_3()
+        .py_2()
+        .gap_1p5()
+        .rounded(px(8.0))
+        .bg(p.canvas)
+        .border_1()
+        .border_color(p.border)
+        .child(
+            h_flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(p.text)
+                        .child(SharedString::from(title)),
+                )
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .child(
+                            Button::new(accept_id)
+                                .outline()
+                                .compact()
+                                .disabled(!can_reply)
+                                .when(!can_reply, |b| b.tooltip(reply_disabled_reason))
+                                .label("接受")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(ref inv) = inv_for_accept {
+                                        on_accept(this, inv.clone(), "ACCEPTED", cx);
+                                    }
+                                })),
+                        )
+                        .child(
+                            Button::new(tentative_id)
+                                .outline()
+                                .compact()
+                                .disabled(!can_reply)
+                                .when(!can_reply, |b| b.tooltip(reply_disabled_reason))
+                                .label("暂定")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(ref inv) = inv_for_tentative {
+                                        on_tentative(this, inv.clone(), "TENTATIVE", cx);
+                                    }
+                                })),
+                        )
+                        .child(
+                            Button::new(decline_id)
+                                .outline()
+                                .compact()
+                                .disabled(!can_reply)
+                                .when(!can_reply, |b| b.tooltip(reply_disabled_reason))
+                                .label("拒绝")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(ref inv) = inv_for_decline {
+                                        on_decline(this, inv.clone(), "DECLINED", cx);
+                                    }
+                                })),
+                        ),
+                ),
+        )
+        .when(!loc.is_empty() || !org.is_empty(), |el| {
+            let meta = [
+                (!org.is_empty()).then(|| format!("组织者：{org}")),
+                (!loc.is_empty()).then(|| format!("地点：{loc}")),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" · ");
+            el.child(
+                div()
+                    .text_xs()
+                    .text_color(p.text_muted)
+                    .child(SharedString::from(meta)),
+            )
+        })
+        .when(!can_reply, |el| {
+            el.child(
+                div()
+                    .text_xs()
+                    .text_color(p.text_muted)
+                    .child(SharedString::from(reply_disabled_reason)),
+            )
+        })
+}
+
 /// 渲染被拦截远程图片的提示条。
 pub(crate) fn render_remote_images_banner<V: 'static>(
     btn_id: impl Into<ElementId>,
@@ -1196,6 +1363,51 @@ mod tests {
         assert!(raw.contains("Subject: 主题"));
         assert!(raw.contains("纯文本正文"));
         assert!(raw.contains("<p>HTML正文</p>"));
+    }
+
+    #[test]
+    fn resolve_detected_invite_prefers_structured_and_checks_organizer() {
+        let parsed = invite::parse(
+            "BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VEVENT\nSUMMARY:Body Event\nORGANIZER:mailto:org@example.com\nEND:VEVENT\nEND:VCALENDAR",
+        )
+        .unwrap();
+        let structured = Invite {
+            summary: "Attachment Event".to_string(),
+            organizer: Some(invite::InvitePerson {
+                name: "Alice".to_string(),
+                email: "alice@example.com".to_string(),
+                status: String::new(),
+                rsvp: false,
+                resource: false,
+            }),
+            ..parsed.clone()
+        };
+
+        let body_with_ics =
+            "BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VEVENT\nSUMMARY:Body Event\nORGANIZER:mailto:org@example.com\nEND:VEVENT\nEND:VCALENDAR";
+        let resolved = resolve_detected_invite(Some(&structured), body_with_ics).unwrap();
+        assert_eq!(resolved.summary, "Attachment Event");
+        assert!(invite_can_reply(Some(resolved.as_ref())));
+
+        let fallback = resolve_detected_invite(None, body_with_ics).unwrap();
+        assert_eq!(fallback.summary, "Body Event");
+
+        assert!(resolve_detected_invite(None, "no calendar here").is_none());
+        assert!(!invite_can_reply(None));
+        assert_eq!(
+            invite_disabled_reason(None),
+            "暂无法在线回复此附件，请保存 .ics 后在日历应用中处理"
+        );
+
+        let no_org = Invite {
+            organizer: None,
+            ..structured
+        };
+        assert!(!invite_can_reply(Some(&no_org)));
+        assert_eq!(
+            invite_disabled_reason(Some(&no_org)),
+            "此日程邀请缺少组织者邮箱，无法直接发送回复"
+        );
     }
 
     #[test]

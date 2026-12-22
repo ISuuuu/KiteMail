@@ -31,9 +31,10 @@ use crate::theme;
 use crate::ui::attachment_drawer::{self, AttachmentDrawerDrag, DrawerAttachment};
 use crate::ui::preferences::PrefTab;
 use crate::ui::reader_shared::{
-    self, action_button, render_attachment_chip, render_find_bar, render_pgp_status_banner,
-    render_quote_section, render_receipt_card, render_remote_images_banner, render_spoof_banner,
-    render_trust_badge, resolve_reader_body, trust_badge_info, LinkPreviewTooltip, ReaderBodyInput,
+    self, action_button, render_attachment_chip, render_find_bar, render_invite_banner,
+    render_pgp_status_banner, render_quote_section, render_receipt_card,
+    render_remote_images_banner, render_spoof_banner, render_trust_badge, resolve_detected_invite,
+    resolve_reader_body, trust_badge_info, LinkPreviewTooltip, ReaderBodyInput,
     ToolbarMenuOpenHandler,
 };
 pub(crate) use crate::ui::reader_shared::{
@@ -331,6 +332,7 @@ fn render_message_card(
     always_show_recipients: bool,
     card_attachments: bool,
     attachments: &[AttachmentMeta],
+    invite: Option<&kitemail_mail_core::invite::Invite>,
     is_current: bool,
     quick_reply_detail: std::sync::Arc<MessageDetail>,
     more_menu: gpui_kit::AnyElement,
@@ -355,11 +357,7 @@ fn render_message_card(
     // 有明确结论时显示徽标：已验证 / 可疑 / 认证失败。
     let trust_badge = trust_badge_info(&spoof, p);
     let spoof_banner = spoof.banner;
-    let detected_invite = if body_text.contains("BEGIN:VCALENDAR") {
-        kitemail_mail_core::invite::parse(body_text)
-    } else {
-        None
-    };
+    let detected_invite = resolve_detected_invite(invite, body_text).map(|c| c.into_owned());
     let has_ics_attachment = attachments
         .iter()
         .any(|a| a.filename.to_ascii_lowercase().ends_with(".ics"));
@@ -726,131 +724,17 @@ fn render_message_card(
             ))
         })
         .when(detected_invite.is_some() || has_ics_attachment, |card| {
-            let title = detected_invite
-                .as_ref()
-                .map(|i| i.summary.clone())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "日历会议邀请 (.ics)".to_string());
-            let loc = detected_invite
-                .as_ref()
-                .map(|i| i.location.clone())
-                .unwrap_or_default();
-            let org = detected_invite
-                .as_ref()
-                .and_then(|i| i.organizer.as_ref())
-                .map(|o| {
-                    if o.name.is_empty() {
-                        o.email.clone()
-                    } else {
-                        format!("{} <{}>", o.name, o.email)
-                    }
-                })
-                .unwrap_or_default();
-            let can_reply = detected_invite.as_ref().is_some_and(|inv| {
-                inv.organizer
-                    .as_ref()
-                    .is_some_and(|o| !o.email.trim().is_empty())
-            });
-            let reply_disabled_reason = if detected_invite.is_none() {
-                "无法解析此日程邀请内容，请保存 .ics 附件后在日历应用中处理"
-            } else {
-                "此日程邀请缺少组织者邮箱，无法直接发送回复"
-            };
-            let inv_for_accept = detected_invite.clone();
-            let inv_for_tentative = detected_invite.clone();
-            let inv_for_decline = detected_invite.clone();
-            card.child(
-                v_flex()
-                    .px_3()
-                    .py_2()
-                    .gap_1p5()
-                    .rounded(px(8.0))
-                    .bg(canvas)
-                    .border_1()
-                    .border_color(border)
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(p.text)
-                                    .child(SharedString::from(title)),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_1p5()
-                                    .child(
-                                        Button::new(("ics-accept", msg_id))
-                                            .outline()
-                                            .compact()
-                                            .disabled(!can_reply)
-                                            .when(!can_reply, |b| b.tooltip(reply_disabled_reason))
-                                            .label("接受")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if let Some(ref inv) = inv_for_accept {
-                                                    this.reply_to_calendar_invite(
-                                                        account_id, msg_id, inv, "ACCEPTED", cx,
-                                                    );
-                                                }
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new(("ics-tentative", msg_id))
-                                            .outline()
-                                            .compact()
-                                            .disabled(!can_reply)
-                                            .when(!can_reply, |b| b.tooltip(reply_disabled_reason))
-                                            .label("暂定")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if let Some(ref inv) = inv_for_tentative {
-                                                    this.reply_to_calendar_invite(
-                                                        account_id,
-                                                        msg_id,
-                                                        inv,
-                                                        "TENTATIVE",
-                                                        cx,
-                                                    );
-                                                }
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new(("ics-decline", msg_id))
-                                            .outline()
-                                            .compact()
-                                            .disabled(!can_reply)
-                                            .when(!can_reply, |b| b.tooltip(reply_disabled_reason))
-                                            .label("拒绝")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if let Some(ref inv) = inv_for_decline {
-                                                    this.reply_to_calendar_invite(
-                                                        account_id, msg_id, inv, "DECLINED", cx,
-                                                    );
-                                                }
-                                            })),
-                                    ),
-                            ),
-                    )
-                    .when(!loc.is_empty() || !org.is_empty(), |el| {
-                        let meta = [
-                            (!org.is_empty()).then(|| format!("组织者：{org}")),
-                            (!loc.is_empty()).then(|| format!("地点：{loc}")),
-                        ]
-                        .into_iter()
-                        .flatten()
-                        .collect::<Vec<_>>()
-                        .join(" · ");
-                        el.child(
-                            div()
-                                .text_xs()
-                                .text_color(muted_fg)
-                                .child(SharedString::from(meta)),
-                        )
-                    }),
-            )
+            card.child(render_invite_banner(
+                ("ics-accept", msg_id),
+                ("ics-tentative", msg_id),
+                ("ics-decline", msg_id),
+                detected_invite,
+                p,
+                move |this: &mut HylkiApp, inv, status, cx| {
+                    this.reply_to_calendar_invite(account_id, msg_id, &inv, status, cx);
+                },
+                cx,
+            ))
         })
         .when(
             !show_raw_source && blocked_images > 0 && show_remote_banner,
@@ -1763,6 +1647,9 @@ pub(crate) fn render_with_pane_top(
                         always_show_recipients,
                         card_attachments,
                         &tm.attachments,
+                        tm.invite
+                            .as_ref()
+                            .or_else(|| is_anchor.then_some(detail.invite.as_ref()).flatten()),
                         is_current,
                         quick_reply_detail,
                         menu,
@@ -1847,6 +1734,7 @@ pub(crate) fn render_with_pane_top(
             always_show_recipients,
             card_attachments,
             &detail.attachments,
+            detail.invite.as_ref(),
             false,
             std::sync::Arc::clone(&detail),
             menu,
