@@ -2001,3 +2001,47 @@ smtp_separate_credentials = false
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn language_preference_defaults_roundtrip_and_sanitize() {
+    assert_eq!(AppPreferences::default().language, "system");
+
+    // 旧配置缺失 language 字段时反序列化默认落回 "system"。
+    let legacy: AppPreferences = toml::from_str("theme_id = 'default'\n").expect("parse legacy");
+    assert_eq!(legacy.language, "system");
+
+    // 非法值与非规范大小写/空白归一化。
+    for (raw, expected) in [
+        ("zh-CN", "zh-CN"),
+        (" zh-cn ", "zh-CN"),
+        ("en-US", "en-US"),
+        (" EN-US ", "en-US"),
+        ("system", "system"),
+        (" SYSTEM ", "system"),
+        ("fr-FR", "system"),
+        ("", "system"),
+        ("unknown", "system"),
+    ] {
+        let mut prefs = AppPreferences {
+            language: raw.to_string(),
+            ..AppPreferences::default()
+        };
+        prefs.sanitize();
+        assert_eq!(prefs.language, expected, "raw={raw:?}");
+    }
+
+    // 磁盘读写往返。
+    let base = std::env::temp_dir().join(format!("hylki-language-pref-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    for lang in ["zh-CN", "en-US", "system"] {
+        let prefs = AppPreferences {
+            language: lang.to_string(),
+            ..AppPreferences::default()
+        };
+        save_preferences_in(&base, &prefs).expect("save prefs");
+        let loaded = load_preferences_in(&base).expect("load prefs");
+        assert_eq!(loaded.language, lang);
+    }
+    let _ = fs::remove_dir_all(&base);
+}

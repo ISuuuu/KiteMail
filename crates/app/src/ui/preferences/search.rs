@@ -25,6 +25,13 @@ pub(crate) const SEARCH_ITEMS: &[PrefSearchItem] = &[
     // ---- 常规 ----
     PrefSearchItem {
         tab: PrefTab::General,
+        row_id: "pref-ui-language",
+        title: "界面语言",
+        subtitle: "切换跟随系统、简体中文或 English",
+        keywords: "language locale i18n english chinese zh-cn en-us system 语言 界面语言 英文 中文 跟随系统",
+    },
+    PrefSearchItem {
+        tab: PrefTab::General,
         row_id: "pref-page-size",
         title: "单页加载邮件数量",
         subtitle: "每次分页拉取与渲染的邮件条数",

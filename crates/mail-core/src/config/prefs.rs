@@ -135,6 +135,9 @@ pub struct CustomTranslationEndpoint {
 pub struct AppPreferences {
     /// Active theme identifier (e.g. `"default"`, `"rose"`).
     pub theme_id: String,
+    /// Interface display language: `"system"` / `"zh-CN"` / `"en-US"`.
+    #[serde(default = "default_system_key")]
+    pub language: String,
     /// Active application icon variant (`"default"` / `"midnight"` / `"emerald"` / `"amber"`).
     #[serde(default = "default_app_icon")]
     pub app_icon: String,
@@ -905,6 +908,11 @@ pub fn normalize_sender_email(sender: &str) -> String {
 impl AppPreferences {
     /// Clamp numeric preferences to safe ranges and clear non-finite or negative layout floats.
     pub fn sanitize(&mut self) {
+        self.language = match self.language.trim().to_ascii_lowercase().as_str() {
+            "zh-cn" => "zh-CN".to_string(),
+            "en-us" => "en-US".to_string(),
+            _ => default_system_key(),
+        };
         self.app_icon = normalize_app_icon(&self.app_icon).to_string();
         self.page_size = self.page_size.clamp(10, 1000);
         self.reader_zoom_percent = clamp_reader_zoom(self.reader_zoom_percent);
@@ -1083,6 +1091,7 @@ impl Default for AppPreferences {
     fn default() -> Self {
         Self {
             theme_id: "system".to_string(),
+            language: default_system_key(),
             app_icon: default_app_icon(),
             dark_mode: None,
             compact_list: false,

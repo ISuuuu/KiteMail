@@ -1818,6 +1818,18 @@ fn system_clock(_dt: &chrono::DateTime<chrono::Local>) -> Option<String> {
     None
 }
 
+/// 读取当前系统用户区域标签（BCP 47，例如 `zh-CN`、`en-US`）。
+#[cfg(windows)]
+pub fn system_locale_tag() -> Option<String> {
+    sysdate::locale_tag()
+}
+
+/// 非 Windows 平台暂不探测系统区域标签，返回 `None`。
+#[cfg(not(windows))]
+pub fn system_locale_tag() -> Option<String> {
+    None
+}
+
 /// 压掉系统格式里多余的空白（有些区域给月份补空格）与首尾空白。
 #[cfg(windows)]
 fn collapse_spaces(text: &str) -> String {

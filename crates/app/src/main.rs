@@ -12,6 +12,7 @@ mod app;
 mod app_log;
 mod autostart;
 mod compose_schedule;
+pub mod i18n;
 mod network_cost;
 mod reader_thread_doc;
 mod single_instance;
@@ -382,6 +383,7 @@ fn main() {
             // 阶段 3：读取持久化偏好并按 theme_id / dark_mode 安装初始主题
             //（dark_mode: None 跟随系统时先保持现有默认亮色，由用户切换时固化）。
             let prefs = config::load_preferences_in(&config::data_dir()).unwrap_or_default();
+            i18n::set_language_pref(&prefs.language);
             theme::apply(
                 theme::static_theme_id(&prefs.theme_id),
                 prefs.dark_mode.unwrap_or(false),

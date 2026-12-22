@@ -11,6 +11,7 @@ use gpui_kit::{
 use kitemail_mail_core::config::{NotificationButton, NotificationButtons};
 
 use crate::app::HylkiApp;
+use crate::i18n::tr;
 use crate::theme::HylkiPalette;
 use crate::ui::preferences::widgets::{
     bool_switch, combo_button, is_hit, lookup_label, prefs_switch_row, segmented_control,
@@ -58,6 +59,7 @@ pub(crate) fn render_general(
 ) -> AnyElement {
     let prefs = app_entity.read(cx).prefs.clone();
     let sound_muted = prefs.desktop_notifications && !prefs.notification_sound_enabled;
+    let app_lang = app_entity.clone();
     let app1 = app_entity.clone();
     let app2 = app_entity.clone();
     let app3 = app_entity.clone();
@@ -65,6 +67,17 @@ pub(crate) fn render_general(
     let app5 = app_entity.clone();
     let a_sound = app_entity.clone();
     let a_preview = app_entity.clone();
+
+    let language_options = [
+        (tr("跟随系统", "System"), None, "system"),
+        ("简体中文", None, "zh-CN"),
+        ("English", None, "en-US"),
+    ];
+    let current_language = match prefs.language.trim().to_ascii_lowercase().as_str() {
+        "zh-cn" => "zh-CN",
+        "en-us" => "en-US",
+        _ => "system",
+    };
 
     let buttons = NotificationButtons::from_list(&prefs.notification_buttons);
     let selected_count = buttons.count();
@@ -182,6 +195,35 @@ pub(crate) fn render_general(
         .w_full()
         .max_w(px(CARD_MAX_WIDTH))
         .gap_5()
+        .child(setting_group(
+            tr("语言", "Language"),
+            None,
+            CARD_MAX_WIDTH,
+            vec![setting_row(
+                "pref-ui-language",
+                tr("界面语言", "Interface Language"),
+                Some(tr(
+                    "当前 English 为首批核心界面覆盖，其余设置与系统提示将持续补全",
+                    "English currently covers the core interface; remaining settings and system prompts will follow.",
+                )),
+                segmented_control(
+                    "seg-ui-language",
+                    &language_options,
+                    current_language,
+                    false,
+                    p,
+                    move |val: &str, _, cx| {
+                        app_lang.update(cx, |app, cx| {
+                            app.mutate_preferences(cx, |p| p.language = val.to_string());
+                        });
+                    },
+                ),
+                false,
+                is_hit(win, "pref-ui-language"),
+                p,
+            )],
+            p,
+        ))
         .child(setting_group(
             "列表加载与同步",
             None,

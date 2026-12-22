@@ -284,9 +284,10 @@ impl HylkiApp {
         }
 
         let data_dir = config::data_dir();
-        // 头像来源开关、日期时间格式与链接净化开关先交给渲染层，避免首帧使用默认值。
+        // 头像来源开关、日期时间格式、界面语言与链接净化开关先交给渲染层，避免首帧使用默认值。
         crate::ui::avatar::set_source_prefs(prefs.use_gravatar, prefs.sender_logos);
         crate::compose_schedule::set_datetime_style(&prefs.date_style, &prefs.clock_style);
+        crate::i18n::set_language_pref(&prefs.language);
         crate::webview_host::set_clean_links_enabled(prefs.clean_links);
         // 启动初始化即应用持久化代理配置（在启动 MailWorkerHandle / 发起网络请求之前，且在 demo_mode 提前返回之前）。
         let initial_proxy_pw =
@@ -2957,6 +2958,13 @@ impl HylkiApp {
             self.theme_id = theme::static_theme_id(&self.prefs.theme_id);
             self.dark_mode = self.prefs.dark_mode.unwrap_or(self.system_dark_mode);
             theme::apply(self.theme_id, self.dark_mode, cx);
+        }
+        let prev_locale = crate::i18n::current_locale();
+        crate::i18n::set_language_pref(&self.prefs.language);
+        let next_locale = crate::i18n::current_locale();
+        if self.prefs.language != prev.language || prev_locale != next_locale {
+            cx.refresh_windows();
+            self.with_settings_window(cx, |_, _, cx| cx.notify());
         }
         if self.prefs.app_icon != prev.app_icon {
             #[cfg(target_os = "windows")]
