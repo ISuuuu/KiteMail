@@ -392,7 +392,7 @@ fn attachment_chip(idx: usize, path: &str, cx: &mut Context<HylkiApp>) -> Button
         .outline()
         .label(label)
         .rounded(px(9999.0))
-        .text_size(px(12.0))
+        .text_xs()
         .on_click(cx.listener(move |this, _, _, cx| {
             this.remove_compose_attachment(idx, cx);
         }))
@@ -516,7 +516,7 @@ fn compose_from_control(
                 Button::new("compose-from-back")
                     .ghost()
                     .compact()
-                    .text_size(px(12.0))
+                    .text_xs()
                     .label("用账号身份")
                     .on_click(move |_, _, cx| {
                         ent_back.update(cx, |this, cx| this.end_custom_compose_from(cx));
@@ -1646,88 +1646,104 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                         }
                     };
                     form.child(
-                        h_flex()
-                            .items_center()
-                            .flex_wrap()
-                            .gap_2()
+                        v_flex()
+                            .w_full()
+                            .gap_1()
                             .border_b_1()
                             .border_color(p.border)
                             .py_1()
                             .child(
-                                div()
-                                    .w(px(LABEL_WIDTH))
-                                    .flex_shrink_0()
-                                    .text_sm()
-                                    .text_color(muted_fg)
-                                    .child("发件人"),
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .w(px(LABEL_WIDTH))
+                                            .flex_shrink_0()
+                                            .text_sm()
+                                            .text_color(muted_fg)
+                                            .child("发件人"),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .flex_1()
+                                            .min_w(px(120.0))
+                                            .flex_wrap()
+                                            .gap_1()
+                                            .children(account_pills),
+                                    )
+                                    // WP-10-2：发件身份下拉（账号默认身份 + 别名 + 自定义）。
+                                    .child(compose_from_control(app, cx.entity(), &p, cx)),
                             )
                             .child(
                                 h_flex()
-                                    .flex_1()
-                                    .min_w(px(120.0))
+                                    .w_full()
                                     .flex_wrap()
-                                    .gap_1()
-                                    .children(account_pills),
-                            )
-                            .child(
-                                Button::new("compose-pgp-toggle-sign")
-                                    .outline()
-                                    .compact()
-                                    .text_size(px(12.0))
-                                    .selected(pgp_sign_on)
-                                    .disabled(sign_disabled)
-                                    .when(pgp_sign_on && !sign_disabled, |b| b.text_color(p.accent))
-                                    .tooltip(sign_tooltip)
-                                    .label(if sign_disabled {
-                                        "✒ 签名(已禁用)"
-                                    } else if pgp_sign_on {
-                                        "✒ 签名 ✓"
-                                    } else {
-                                        "✒ 签名"
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_compose_pgp_sign(cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("compose-pgp-toggle-encrypt")
-                                    .outline()
-                                    .compact()
-                                    .text_size(px(12.0))
-                                    .selected(pgp_encrypt_on)
-                                    .disabled(encrypt_disabled)
-                                    .when(pgp_encrypt_on, |b| b.text_color(p.accent))
-                                    .tooltip(encrypt_tooltip)
-                                    .label(if sign_disabled {
-                                        "🔐 加密(已禁用)"
-                                    } else if pgp_encrypt_on {
-                                        "🔐 加密 ✓"
-                                    } else {
-                                        "🔐 加密"
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_compose_pgp_encrypt(cx);
-                                    })),
-                            )
-                            .when_some(openpgp_badge, |row, (label, is_encrypt)| {
-                                row.child(
-                                    Button::new("compose-openpgp-badge")
-                                        .outline()
-                                        .compact()
-                                        .text_size(px(12.0))
-                                        .tooltip("点击打开 OpenPGP 设置")
-                                        .when(is_encrypt, |b| b.text_color(p.accent))
-                                        .label(label)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.open_settings_on_tab(
-                                                crate::ui::preferences::PrefTab::OpenPgp,
-                                                cx,
-                                            );
-                                        })),
-                                )
-                            })
-                            // WP-10-2：发件身份下拉（账号默认身份 + 别名 + 自定义）。
-                            .child(compose_from_control(app, cx.entity(), &p, cx)),
+                                    .items_center()
+                                    .gap_1p5()
+                                    .pl(px(LABEL_WIDTH + 8.0))
+                                    .child(
+                                        Button::new("compose-pgp-toggle-sign")
+                                            .outline()
+                                            .compact()
+                                            .text_xs()
+                                            .selected(pgp_sign_on)
+                                            .disabled(sign_disabled)
+                                            .when(pgp_sign_on && !sign_disabled, |b| {
+                                                b.text_color(p.accent)
+                                            })
+                                            .tooltip(sign_tooltip)
+                                            .label(if sign_disabled {
+                                                "✒ 签名(已禁用)"
+                                            } else if pgp_sign_on {
+                                                "✒ 签名 ✓"
+                                            } else {
+                                                "✒ 签名"
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toggle_compose_pgp_sign(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("compose-pgp-toggle-encrypt")
+                                            .outline()
+                                            .compact()
+                                            .text_xs()
+                                            .selected(pgp_encrypt_on)
+                                            .disabled(encrypt_disabled)
+                                            .when(pgp_encrypt_on, |b| b.text_color(p.accent))
+                                            .tooltip(encrypt_tooltip)
+                                            .label(if sign_disabled {
+                                                "🔐 加密(已禁用)"
+                                            } else if pgp_encrypt_on {
+                                                "🔐 加密 ✓"
+                                            } else {
+                                                "🔐 加密"
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toggle_compose_pgp_encrypt(cx);
+                                            })),
+                                    )
+                                    .when_some(openpgp_badge, |row, (label, is_encrypt)| {
+                                        row.child(
+                                            Button::new("compose-openpgp-badge")
+                                                .outline()
+                                                .compact()
+                                                .text_xs()
+                                                .tooltip("点击打开 OpenPGP 设置")
+                                                .when(is_encrypt, |b| b.text_color(p.accent))
+                                                .label(label)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.open_settings_on_tab(
+                                                        crate::ui::preferences::PrefTab::OpenPgp,
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                    }),
+                            ),
                     )
                     .when_some(
                         app.compose_field_errors.from_addr.clone(),
@@ -1749,7 +1765,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                             Button::new("toggle-cc-bcc")
                                 .ghost()
                                 .compact()
-                                .text_size(px(12.0))
+                                .text_xs()
                                 .label(if app.compose_show_cc_bcc {
                                     "收起抄送/密送/Reply-To"
                                 } else {
@@ -1763,7 +1779,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                             Button::new("compose-mail-merge-csv")
                                 .ghost()
                                 .compact()
-                                .text_size(px(12.0))
+                                .text_xs()
                                 .label("CSV 邮件合并")
                                 .tooltip("导入 CSV 表格并使用 {{字段}} 占位符批量生成个性化邮件")
                                 .on_click(cx.listener(|this, _, _, cx| {
