@@ -15,7 +15,8 @@ use std::sync::OnceLock;
 use chrono::{DateTime, Datelike, Local, Timelike};
 use windows_sys::Win32::Foundation::SYSTEMTIME;
 use windows_sys::Win32::Globalization::{
-    GetDateFormatEx, GetTimeFormatEx, ENUM_DATE_FORMATS_FLAGS, TIME_NOSECONDS,
+    GetDateFormatEx, GetTimeFormatEx, GetUserDefaultLocaleName, ENUM_DATE_FORMATS_FLAGS,
+    TIME_NOSECONDS,
 };
 
 use super::{collapse_spaces, date_order_from_probe, SystemDateStyle};
@@ -158,6 +159,14 @@ pub(crate) fn clock(dt: &DateTime<Local>) -> Option<String> {
             buf.len() as i32,
         )
     };
+    take(&buf, written)
+}
+
+/// 当前用户的 BCP 47 区域标签（例如 `zh-CN`、`en-US`）；失败时返回 `None`。
+pub(crate) fn locale_tag() -> Option<String> {
+    // Win32 LOCALE_NAME_MAX_LENGTH = 85（含结尾 NUL）。
+    let mut buf = [0u16; 85];
+    let written = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
     take(&buf, written)
 }
 
