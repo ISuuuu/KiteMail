@@ -1148,7 +1148,7 @@ impl SettingsWindow {
             })
             .child(
                 h_flex()
-                    .h(px(46.0))
+                    .h(px(crate::ui::window_controls::HEADER_HEIGHT))
                     .px_3()
                     .items_center()
                     .justify_between()
@@ -1603,7 +1603,7 @@ impl SettingsWindow {
         };
 
         h_flex()
-            .h(px(46.0))
+            .h(px(crate::ui::window_controls::HEADER_HEIGHT))
             .w_full()
             .px_4()
             .items_center()

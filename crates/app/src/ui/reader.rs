@@ -353,7 +353,7 @@ fn render_message_card(
     };
     // 「未核验」对用户不是可行动的结论（很多服务商干脆不写校验头），因此只在
     // 有明确结论时显示徽标：已验证 / 可疑 / 认证失败。
-    let trust_badge = trust_badge_info(&spoof, p.danger);
+    let trust_badge = trust_badge_info(&spoof, p);
     let spoof_banner = spoof.banner;
     let detected_invite = if body_text.contains("BEGIN:VCALENDAR") {
         kitemail_mail_core::invite::parse(body_text)
@@ -2359,7 +2359,7 @@ pub(crate) fn render_with_pane_top(
                     div()
                         .w_full()
                         .min_w_0()
-                        .text_size(px(20.0))
+                        .text_xl()
                         .font_weight(gpui_kit::FontWeight::BOLD)
                         .text_color(p.text)
                         .child(SharedString::from(app.shown_subject_for_reader(&detail))),

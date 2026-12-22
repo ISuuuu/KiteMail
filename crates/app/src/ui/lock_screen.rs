@@ -7,7 +7,7 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::{h_flex, v_flex, Disableable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    div, px, rems, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
     ParentElement, SharedString, Styled, Window,
 };
 
@@ -146,7 +146,7 @@ pub(crate) fn render(
                                 .gap_1p5()
                                 .child(
                                     div()
-                                        .text_size(px(28.0))
+                                        .text_size(rems(1.75))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(p.text)
                                         .child("KiteMail"),
