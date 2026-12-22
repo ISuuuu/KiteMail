@@ -9,7 +9,7 @@ use super::id_codec::MAX_SLOT;
 use super::{StorageCoordinator, TagItem};
 use crate::{LocalDraft, MailTemplate, OutboxItem, OutboxStatus, UserContact};
 
-const CURRENT_GLOBAL_SCHEMA_VERSION: i32 = 1;
+const CURRENT_GLOBAL_SCHEMA_VERSION: i32 = 2;
 
 struct ImmediateTxGuard<'a> {
     conn: &'a Connection,
@@ -248,9 +248,15 @@ impl GlobalDb {
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     source_id INTEGER NOT NULL,
                     remote_uid TEXT NOT NULL,
+                    href TEXT NOT NULL DEFAULT '',
+                    etag TEXT NOT NULL DEFAULT '',
                     display_name TEXT NOT NULL DEFAULT '',
                     email TEXT NOT NULL DEFAULT '',
                     phone TEXT NOT NULL DEFAULT '',
+                    notes TEXT NOT NULL DEFAULT '',
+                    organization TEXT NOT NULL DEFAULT '',
+                    job_title TEXT NOT NULL DEFAULT '',
+                    birthday TEXT NOT NULL DEFAULT '',
                     updated_at INTEGER NOT NULL DEFAULT 0,
                     UNIQUE(source_id, remote_uid, email)
                 );
@@ -276,6 +282,16 @@ impl GlobalDb {
             ("user_contacts", "job_title", "TEXT NOT NULL DEFAULT ''"),
             ("user_contacts", "birthday", "TEXT NOT NULL DEFAULT ''"),
             ("user_contacts", "groups_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("remote_contacts", "href", "TEXT NOT NULL DEFAULT ''"),
+            ("remote_contacts", "etag", "TEXT NOT NULL DEFAULT ''"),
+            ("remote_contacts", "notes", "TEXT NOT NULL DEFAULT ''"),
+            (
+                "remote_contacts",
+                "organization",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            ("remote_contacts", "job_title", "TEXT NOT NULL DEFAULT ''"),
+            ("remote_contacts", "birthday", "TEXT NOT NULL DEFAULT ''"),
         ] {
             ensure_column(&self.conn, table, col, def)?;
         }
@@ -1596,13 +1612,35 @@ impl GlobalDb {
     }
 }
 
-/// 一条待写入 `remote_contacts` 的远端联系人（`remote_uid` 为 CardDAV 资源地址）。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct RemoteContactRow {
+/// 一条待写入 `remote_contacts` 的远端联系人（`remote_uid` 为 CardDAV vCard UID 或资源地址）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RemoteContactRow {
     pub remote_uid: String,
+    pub href: String,
+    pub etag: String,
     pub display_name: String,
     pub email: String,
     pub phone: String,
+    pub notes: String,
+    pub organization: String,
+    pub job_title: String,
+    pub birthday: String,
+}
+
+/// 从 `remote_contacts` 读取的完整远端联系人记录（含来源 ID 与同步元数据）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RemoteContactRecord {
+    pub source_id: u32,
+    pub remote_uid: String,
+    pub href: String,
+    pub etag: String,
+    pub display_name: String,
+    pub email: String,
+    pub phone: String,
+    pub notes: String,
+    pub organization: String,
+    pub job_title: String,
+    pub birthday: String,
 }
 
 impl GlobalDb {
@@ -1632,16 +1670,23 @@ impl GlobalDb {
                 .execute(
                     "
                     INSERT OR IGNORE INTO remote_contacts (
-                        source_id, remote_uid, display_name, email, phone, updated_at
+                        source_id, remote_uid, href, etag, display_name, email, phone,
+                        notes, organization, job_title, birthday, updated_at
                     )
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                     ",
                     params![
                         source_id,
                         row.remote_uid.trim(),
+                        row.href.trim(),
+                        row.etag.trim(),
                         row.display_name.trim(),
                         email,
                         row.phone.trim(),
+                        row.notes.trim(),
+                        row.organization.trim(),
+                        row.job_title.trim(),
+                        row.birthday.trim(),
                         now
                     ],
                 )
@@ -1695,6 +1740,134 @@ impl GlobalDb {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("解析远端联系人失败: {e}"))?;
         Ok(rows)
+    }
+
+    /// 读取给定启用来源集合的完整远端联系人记录（含 `href` / `etag` 等同步元数据）。
+    pub(crate) fn list_remote_contact_records(
+        &self,
+        enabled_source_ids: &[u32],
+    ) -> Result<Vec<RemoteContactRecord>, String> {
+        if enabled_source_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut unique_ids: Vec<u32> = enabled_source_ids.to_vec();
+        unique_ids.sort_unstable();
+        unique_ids.dedup();
+        let placeholders = vec!["?"; unique_ids.len()].join(", ");
+        let sql = format!(
+            "
+            SELECT source_id, remote_uid, href, etag, display_name, email, phone,
+                   notes, organization, job_title, birthday
+            FROM remote_contacts
+            WHERE source_id IN ({placeholders})
+            ORDER BY source_id ASC, remote_uid ASC, email ASC
+            "
+        );
+        let args: Vec<rusqlite::types::Value> = unique_ids
+            .into_iter()
+            .map(|id| i64::from(id).into())
+            .collect();
+        let mut stmt = self
+            .conn
+            .prepare(&sql)
+            .map_err(|e| format!("查询远端联系人记录失败: {e}"))?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(args.iter()), |row| {
+                Ok(RemoteContactRecord {
+                    source_id: row.get::<_, i64>(0)?.max(0) as u32,
+                    remote_uid: row.get::<_, String>(1)?,
+                    href: row.get::<_, String>(2)?,
+                    etag: row.get::<_, String>(3)?,
+                    display_name: row.get::<_, String>(4)?,
+                    email: row.get::<_, String>(5)?,
+                    phone: row.get::<_, String>(6)?,
+                    notes: row.get::<_, String>(7)?,
+                    organization: row.get::<_, String>(8)?,
+                    job_title: row.get::<_, String>(9)?,
+                    birthday: row.get::<_, String>(10)?,
+                })
+            })
+            .map_err(|e| format!("读取远端联系人记录失败: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("解析远端联系人记录失败: {e}"))?;
+        Ok(rows)
+    }
+
+    /// 按 `(source_id, remote_uid)` 或 `(source_id, href)` 更新/替换单条远端联系人记录。
+    pub(crate) fn upsert_remote_contact_row(
+        &mut self,
+        source_id: u32,
+        row: &RemoteContactRow,
+    ) -> Result<(), String> {
+        let email = row.email.trim();
+        if !email.contains('@') {
+            return Err("邮箱地址不合法".to_string());
+        }
+        let remote_uid = row.remote_uid.trim();
+        let href = row.href.trim();
+        let now = chrono::Utc::now().timestamp();
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| format!("开启更新远端联系人事务失败: {e}"))?;
+        if !href.is_empty() || !remote_uid.is_empty() {
+            tx.execute(
+                "
+                DELETE FROM remote_contacts
+                WHERE source_id = ?1
+                  AND ((?2 != '' AND href = ?2) OR (?3 != '' AND remote_uid = ?3))
+                ",
+                params![source_id, href, remote_uid],
+            )
+            .map_err(|e| format!("清理旧远端联系人记录失败: {e}"))?;
+        }
+        tx.execute(
+            "
+            INSERT OR REPLACE INTO remote_contacts (
+                source_id, remote_uid, href, etag, display_name, email, phone,
+                notes, organization, job_title, birthday, updated_at
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            ",
+            params![
+                source_id,
+                remote_uid,
+                href,
+                row.etag.trim(),
+                row.display_name.trim(),
+                email,
+                row.phone.trim(),
+                row.notes.trim(),
+                row.organization.trim(),
+                row.job_title.trim(),
+                row.birthday.trim(),
+                now
+            ],
+        )
+        .map_err(|e| format!("写入远端联系人记录失败: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("提交更新远端联系人事务失败: {e}"))?;
+        Ok(())
+    }
+
+    /// 按 `(source_id, href)` 删除单条远端联系人缓存记录，返回是否实际删除。
+    pub(crate) fn delete_remote_contact_row(
+        &mut self,
+        source_id: u32,
+        href: &str,
+    ) -> Result<bool, String> {
+        let href = href.trim();
+        if href.is_empty() {
+            return Ok(false);
+        }
+        let affected = self
+            .conn
+            .execute(
+                "DELETE FROM remote_contacts WHERE source_id = ?1 AND href = ?2",
+                params![source_id, href],
+            )
+            .map_err(|e| format!("删除远端联系人记录失败: {e}"))?;
+        Ok(affected > 0)
     }
 
     /// 删除某个来源的全部远端联系人缓存（删除来源时调用）。
