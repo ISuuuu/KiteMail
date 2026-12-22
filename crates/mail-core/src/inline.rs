@@ -58,8 +58,85 @@ fn find_tag_end_quote_aware(bytes: &[u8], start: usize) -> Option<usize> {
 /// 返回改写后的 HTML 和要去重发送的图片；相同字节只保留一张。非图片
 /// `data:`、解不出来的 base64、过大的图片与 `image/svg+xml` 一律保持原样。
 pub fn extract_data_images(html: &str) -> (String, Vec<InlineImage>) {
-    let mut out = String::with_capacity(html.len());
     let mut images: Vec<InlineImage> = Vec::new();
+    let out = rewrite_html_attrs(html, |kind, value| match kind {
+        Attr::Src => image_from_data_uri(value)
+            .map(|(mime, data)| format!("cid:{}", add_image(mime, data, &mut images))),
+        Attr::Style => {
+            let mut found: Vec<InlineImage> = Vec::new();
+            let rewritten = rewrite_css_urls_with(value, |uri| {
+                let (mime, data) = image_from_data_uri(uri)?;
+                Some(format!("cid:{}", add_image(mime, data, &mut found)))
+            })?;
+            for image in found {
+                if !images.iter().any(|img| img.content_id == image.content_id) {
+                    images.push(image);
+                }
+            }
+            Some(rewritten)
+        }
+    });
+    (out, images)
+}
+
+/// 将 HTML 标签属性中的 `kitemail-inline://<id>` 占位符替换为 `data:<mime>;base64,...`。
+///
+/// - 仅扫描真实标签的 `src` 与 `style` 的 `url(...)`（跳过 `<pre>` / `<code>` 与注释）；
+/// - 仅允许安全位图 MIME（`image/png`、`image/jpeg`、`image/gif`、`image/webp`，拦截 `image/svg+xml`）；
+/// - 校验 `bytes.len() <= MAX_INLINE_BYTES` 且非空；
+/// - 供后续 [`extract_data_images`] 统一提取为 `cid:` 并去重。
+pub fn resolve_inline_placeholders<'a, F>(html: &str, mut lookup: F) -> String
+where
+    F: FnMut(&str) -> Option<(&'a str, &'a [u8])>,
+{
+    rewrite_html_attrs(html, |kind, value| match kind {
+        Attr::Src => data_uri_from_placeholder(value, &mut lookup),
+        Attr::Style => {
+            rewrite_css_urls_with(value, |uri| data_uri_from_placeholder(uri, &mut lookup))
+        }
+    })
+}
+
+const INLINE_PLACEHOLDER_SCHEME: &str = "kitemail-inline://";
+
+fn data_uri_from_placeholder<'a, F>(value: &str, lookup: &mut F) -> Option<String>
+where
+    F: FnMut(&str) -> Option<(&'a str, &'a [u8])>,
+{
+    let v = value.trim();
+    let prefix = v.get(..INLINE_PLACEHOLDER_SCHEME.len())?;
+    if !prefix.eq_ignore_ascii_case(INLINE_PLACEHOLDER_SCHEME) {
+        return None;
+    }
+    let id = &v[INLINE_PLACEHOLDER_SCHEME.len()..];
+    if id.is_empty()
+        || id
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return None;
+    }
+    let (mime, bytes) = lookup(id)?;
+    let mime = allowed_placeholder_mime(mime)?;
+    if bytes.is_empty() || bytes.len() > MAX_INLINE_BYTES {
+        return None;
+    }
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    Some(format!("data:{mime};base64,{encoded}"))
+}
+
+fn allowed_placeholder_mime(mime: &str) -> Option<&'static str> {
+    match mime.trim().to_ascii_lowercase().as_str() {
+        "image/png" => Some("image/png"),
+        "image/jpeg" | "image/jpg" => Some("image/jpeg"),
+        "image/gif" => Some("image/gif"),
+        "image/webp" => Some("image/webp"),
+        _ => None,
+    }
+}
+
+fn rewrite_html_attrs(html: &str, mut rewrite: impl FnMut(Attr, &str) -> Option<String>) -> String {
+    let mut out = String::with_capacity(html.len());
     let bytes = html.as_bytes();
     let mut cursor = 0usize;
     let mut pre_depth = 0usize;
@@ -158,15 +235,18 @@ pub fn extract_data_images(html: &str) -> (String, Vec<InlineImage>) {
             out.push_str(&html[tag_start..=tag_end]);
         } else {
             out.push('<');
-            out.push_str(&rewrite_tag_attrs(inner, &mut images));
+            out.push_str(&rewrite_tag_attrs(inner, &mut rewrite));
             out.push('>');
         }
         cursor = tag_end + 1;
     }
-    (out, images)
+    out
 }
 
-fn rewrite_tag_attrs(inner: &str, images: &mut Vec<InlineImage>) -> String {
+fn rewrite_tag_attrs(
+    inner: &str,
+    rewrite: &mut impl FnMut(Attr, &str) -> Option<String>,
+) -> String {
     let bytes = inner.as_bytes();
     let len = bytes.len();
     let mut out = String::with_capacity(len);
@@ -230,12 +310,7 @@ fn rewrite_tag_attrs(inner: &str, images: &mut Vec<InlineImage>) -> String {
             let value_end = value_start + rel_close;
             let value = &inner[value_start..value_end];
             if let Some(kind) = kind {
-                let rewritten = match kind {
-                    Attr::Src => image_from_data_uri(value)
-                        .map(|(mime, data)| format!("cid:{}", add_image(mime, data, images))),
-                    Attr::Style => rewrite_css_urls(value, images),
-                };
-                if let Some(rewritten) = rewritten {
+                if let Some(rewritten) = rewrite(kind, value) {
                     out.push_str(&inner[emitted..value_start]);
                     out.push_str(&rewritten);
                     out.push(quote as char);
@@ -263,12 +338,14 @@ enum Attr {
     Style,
 }
 
-/// style 里每个 `url(data:image/…)` 换成 `url(cid:…)`；没有可换的返回 `None`。
+/// style 里每个匹配到的 `url(...)` 用 `rewrite_uri` 替换；没有可换的返回 `None`。
 ///
 /// 解析到一半失败时整段放弃（调用方写回原值），不会留下只换了一半的 style。
-fn rewrite_css_urls(style: &str, images: &mut Vec<InlineImage>) -> Option<String> {
+fn rewrite_css_urls_with(
+    style: &str,
+    mut rewrite_uri: impl FnMut(&str) -> Option<String>,
+) -> Option<String> {
     let lower = style.to_ascii_lowercase();
-    let mut found: Vec<InlineImage> = Vec::new();
     let mut out = String::with_capacity(style.len());
     let mut pos = 0usize;
     let mut changed = false;
@@ -287,11 +364,10 @@ fn rewrite_css_urls(style: &str, images: &mut Vec<InlineImage>) -> Option<String
             Some(quote) => rest.find(quote)?,
             None => rest.find(')')?,
         };
-        match image_from_data_uri(&rest[..end]) {
-            Some((mime, data)) => {
+        match rewrite_uri(&rest[..end]) {
+            Some(replacement) => {
                 out.push_str(&style[pos..body_start]);
-                out.push_str("cid:");
-                out.push_str(&add_image(mime, data, &mut found));
+                out.push_str(&replacement);
                 changed = true;
             }
             None => out.push_str(&style[pos..body_start + end]),
@@ -300,15 +376,7 @@ fn rewrite_css_urls(style: &str, images: &mut Vec<InlineImage>) -> Option<String
     }
     out.push_str(&style[pos..]);
 
-    if !changed {
-        return None;
-    }
-    for image in found {
-        if !images.iter().any(|img| img.content_id == image.content_id) {
-            images.push(image);
-        }
-    }
-    Some(out)
+    changed.then_some(out)
 }
 
 /// 记录一张图片并返回它的 Content-ID；相同字节复用同一个 id。
@@ -495,5 +563,102 @@ mod tests {
         assert!(out.contains(&format!("src=\"cid:{cid}\"")), "{out}");
         assert!(out.contains(&format!("url(cid:{cid})")), "{out}");
         assert!(out.contains("<pre>if a < b && s == \"foo</pre>"), "{out}");
+    }
+
+    #[test]
+    fn resolve_inline_placeholders_chains_into_extract_data_images() {
+        let png_bytes = base64::engine::general_purpose::STANDARD
+            .decode(PNG)
+            .unwrap();
+        let mut store: std::collections::HashMap<&str, (&str, Vec<u8>)> =
+            std::collections::HashMap::new();
+        store.insert("a", ("image/png", png_bytes.clone()));
+        store.insert("b", ("image/png", png_bytes));
+        store.insert("missing", ("image/webp", vec![1, 2, 3]));
+        let _ = store.remove("missing");
+
+        let html = concat!(
+            "<p><img src=\"kitemail-inline://a\" alt=\"图1\">",
+            "<img src='kitemail-inline://b' alt=\"图2\">",
+            "<img src=\"kitemail-inline://missing\" alt=\"缺\"></p>",
+            "<div style=\"background-image:url(kitemail-inline://a)\">bg</div>"
+        );
+        let resolved =
+            resolve_inline_placeholders(html, |id| store.get(id).map(|(m, d)| (*m, d.as_slice())));
+        assert!(
+            resolved.contains(&format!("src=\"data:image/png;base64,{PNG}\"")),
+            "{resolved}"
+        );
+        assert!(
+            resolved.contains(&format!("src='data:image/png;base64,{PNG}'")),
+            "{resolved}"
+        );
+        assert!(
+            resolved.contains(&format!("url(data:image/png;base64,{PNG})")),
+            "{resolved}"
+        );
+        assert!(
+            resolved.contains("src=\"kitemail-inline://missing\""),
+            "{resolved}"
+        );
+
+        let (cid_html, images) = extract_data_images(&resolved);
+        assert_eq!(images.len(), 1, "{cid_html}");
+        assert_eq!(images[0].mime, "image/png");
+        assert_eq!(cid_html.matches("cid:").count(), 3, "{cid_html}");
+        assert!(
+            cid_html.contains("src=\"kitemail-inline://missing\""),
+            "{cid_html}"
+        );
+    }
+
+    #[test]
+    fn resolve_inline_placeholders_blocks_svg_oversized_and_code_blocks() {
+        let png_bytes = base64::engine::general_purpose::STANDARD
+            .decode(PNG)
+            .unwrap();
+        let oversized = vec![0u8; MAX_INLINE_BYTES + 1];
+        let svg_bytes = b"<svg xmlns='http://www.w3.org/2000/svg'/>".to_vec();
+        let html = concat!(
+            "<img src=\"kitemail-inline://svg\">",
+            "<img src=\"kitemail-inline://big\">",
+            "<img src=\"kitemail-inline://bmp\">",
+            "<img src=\"kitemail-inline://empty\">",
+            "<pre><img src=\"kitemail-inline://ok\"></pre>",
+            "<code><img src=\"kitemail-inline://ok\"></code>",
+            "<p>kitemail-inline://ok</p>",
+            "<img alt=\"src='kitemail-inline://ok'\" src=\"kitemail-inline://ok\">"
+        );
+        let mut ok_calls = 0usize;
+        let out = resolve_inline_placeholders(html, |id| match id {
+            "svg" => Some(("image/svg+xml", svg_bytes.as_slice())),
+            "big" => Some(("image/png", oversized.as_slice())),
+            "bmp" => Some(("image/bmp", png_bytes.as_slice())),
+            "empty" => Some(("image/png", &[])),
+            "ok" => {
+                ok_calls += 1;
+                Some(("image/jpeg", png_bytes.as_slice()))
+            }
+            _ => None,
+        });
+        assert_eq!(ok_calls, 1, "{out}");
+        assert!(out.contains("src=\"kitemail-inline://svg\""), "{out}");
+        assert!(out.contains("src=\"kitemail-inline://big\""), "{out}");
+        assert!(out.contains("src=\"kitemail-inline://bmp\""), "{out}");
+        assert!(out.contains("src=\"kitemail-inline://empty\""), "{out}");
+        assert!(
+            out.contains("<pre><img src=\"kitemail-inline://ok\"></pre>"),
+            "{out}"
+        );
+        assert!(
+            out.contains("<code><img src=\"kitemail-inline://ok\"></code>"),
+            "{out}"
+        );
+        assert!(out.contains("<p>kitemail-inline://ok</p>"), "{out}");
+        assert!(out.contains("alt=\"src='kitemail-inline://ok'\""), "{out}");
+        assert!(
+            out.contains(&format!("src=\"data:image/jpeg;base64,{PNG}\"")),
+            "{out}"
+        );
     }
 }
