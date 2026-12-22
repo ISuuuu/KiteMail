@@ -228,6 +228,31 @@ impl CacheStore {
         self.global.delete_remote_contacts_for_source(source_id)
     }
 
+    /// 读取给定启用来源集合的完整远端联系人记录（含 `href` / `etag` 等同步元数据）。
+    pub fn list_remote_contact_records(
+        &self,
+        enabled_source_ids: &[u32],
+    ) -> Result<Vec<global_db::RemoteContactRecord>, String> {
+        let _lease = self.begin_global_op(StorageLeaseKind::ReadOnly)?;
+        self.global.list_remote_contact_records(enabled_source_ids)
+    }
+
+    /// 新增或更新单条 CardDAV 远端联系人缓存记录（按 `href` 或 `(source_id, remote_uid)` 替换）。
+    pub fn upsert_remote_contact(
+        &mut self,
+        source_id: u32,
+        row: &global_db::RemoteContactRow,
+    ) -> Result<(), String> {
+        let _lease = self.begin_global_op(StorageLeaseKind::ReadWrite)?;
+        self.global.upsert_remote_contact_row(source_id, row)
+    }
+
+    /// 按 `(source_id, href)` 删除单条 CardDAV 远端联系人缓存记录，返回是否实际删除。
+    pub fn delete_remote_contact(&mut self, source_id: u32, href: &str) -> Result<bool, String> {
+        let _lease = self.begin_global_op(StorageLeaseKind::ReadWrite)?;
+        self.global.delete_remote_contact_row(source_id, href)
+    }
+
     pub fn upsert_user_contact(&mut self, contact: &UserContact) -> Result<u32, String> {
         let _lease = self.begin_global_op(StorageLeaseKind::ReadWrite)?;
         self.global.upsert_user_contact(contact)

@@ -5531,12 +5531,14 @@ fn remote_contacts_roundtrip_and_source_isolation() {
             display_name: "林晓明".into(),
             email: "xm@example.com".into(),
             phone: "+86 138 0000 0000".into(),
+            ..RemoteContactRow::default()
         },
         RemoteContactRow {
             remote_uid: "/remote.php/dav/addressbooks/u/contacts/2.vcf".into(),
             display_name: String::new(),
             email: "bare@example.com".into(),
             phone: String::new(),
+            ..RemoteContactRow::default()
         },
         // 无邮箱的名片行不入库。
         RemoteContactRow {
@@ -5544,6 +5546,7 @@ fn remote_contacts_roundtrip_and_source_isolation() {
             display_name: "无邮箱".into(),
             email: "not-an-email".into(),
             phone: String::new(),
+            ..RemoteContactRow::default()
         },
     ];
     let stored = store.replace_remote_contacts(7, &rows).expect("replace");
@@ -5986,6 +5989,7 @@ fn known_contacts_merge_sets_remote_synced_and_account_removal_cleans_filter_rec
                 display_name: "Alice Remote".into(),
                 email: "alice@example.com".into(),
                 phone: "13800001111".into(),
+                ..RemoteContactRow::default()
             }],
         )
         .unwrap();
@@ -7486,6 +7490,167 @@ fn store_message_body_with_html_keeps_existing_pgp_status() {
         .unwrap();
     assert_eq!(detail.body_text, "updated body");
     assert_eq!(detail.pgp_status.as_ref(), Some(&status));
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn remote_contacts_legacy_table_migration_adds_six_columns_and_preserves_rows() {
+    let dir = temp_cache_dir("remote-contacts-migration");
+    let global_path = dir.join("global.db");
+    {
+        let conn = Connection::open(&global_path).expect("create legacy global.db");
+        conn.execute_batch(
+            "
+            CREATE TABLE remote_contacts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source_id INTEGER NOT NULL,
+                remote_uid TEXT NOT NULL,
+                display_name TEXT NOT NULL DEFAULT '',
+                email TEXT NOT NULL DEFAULT '',
+                phone TEXT NOT NULL DEFAULT '',
+                updated_at INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(source_id, remote_uid, email)
+            );
+            INSERT INTO remote_contacts (source_id, remote_uid, display_name, email, phone, updated_at)
+            VALUES (7, 'legacy-uid-1', '旧联系人', 'legacy@example.com', '13900001111', 123);
+            PRAGMA user_version = 1;
+            ",
+        )
+        .expect("seed legacy remote_contacts");
+    }
+
+    let store = CacheStore::open_for_data_dir_existing(&dir).expect("migrate legacy db");
+    let records = store
+        .list_remote_contact_records(&[7])
+        .expect("list migrated records");
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].source_id, 7);
+    assert_eq!(records[0].remote_uid, "legacy-uid-1");
+    assert_eq!(records[0].display_name, "旧联系人");
+    assert_eq!(records[0].email, "legacy@example.com");
+    assert_eq!(records[0].phone, "13900001111");
+    assert_eq!(records[0].href, "");
+    assert_eq!(records[0].etag, "");
+    assert_eq!(records[0].notes, "");
+    assert_eq!(records[0].organization, "");
+    assert_eq!(records[0].job_title, "");
+    assert_eq!(records[0].birthday, "");
+
+    let mut stmt = store
+        .global
+        .conn
+        .prepare("PRAGMA table_info(remote_contacts)")
+        .unwrap();
+    let cols: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    for expected in [
+        "href",
+        "etag",
+        "notes",
+        "organization",
+        "job_title",
+        "birthday",
+    ] {
+        assert!(
+            cols.iter().any(|c| c == expected),
+            "missing migrated column {expected} in {cols:?}"
+        );
+    }
+    drop(stmt);
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn remote_contact_upsert_and_delete_by_href_or_uid() {
+    use crate::cache::global_db::RemoteContactRow;
+    let dir = temp_cache_dir("remote-contacts-upsert-delete");
+    let mut store = CacheStore::open_for_data_dir(&dir).expect("open store");
+
+    let initial = RemoteContactRow {
+        remote_uid: "uid-1".into(),
+        href: "https://dav.example.com/book/uid-1.vcf".into(),
+        etag: "\"v1\"".into(),
+        display_name: "Alice".into(),
+        email: "alice@example.com".into(),
+        phone: "13800000001".into(),
+        notes: "line1\nline2".into(),
+        organization: "Acme".into(),
+        job_title: "Engineer".into(),
+        birthday: "1990-01-02".into(),
+    };
+    store.upsert_remote_contact(1, &initial).expect("insert 1");
+    store
+        .upsert_remote_contact(2, &initial)
+        .expect("insert same in source 2");
+
+    let recs = store.list_remote_contact_records(&[1]).unwrap();
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].etag, "\"v1\"");
+    assert_eq!(recs[0].notes, "line1\nline2");
+    assert_eq!(recs[0].organization, "Acme");
+    assert_eq!(recs[0].job_title, "Engineer");
+    assert_eq!(recs[0].birthday, "1990-01-02");
+
+    // 同 remote_uid 更新 href 与 email：不应留下旧行。
+    let updated_by_uid = RemoteContactRow {
+        href: "https://dav.example.com/book/uid-1-renamed.vcf".into(),
+        etag: "\"v2\"".into(),
+        email: "alice.new@example.com".into(),
+        ..initial.clone()
+    };
+    store
+        .upsert_remote_contact(1, &updated_by_uid)
+        .expect("update by uid");
+    let recs = store.list_remote_contact_records(&[1]).unwrap();
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].href, updated_by_uid.href);
+    assert_eq!(recs[0].email, "alice.new@example.com");
+    assert_eq!(recs[0].etag, "\"v2\"");
+
+    // 同 href 更新 remote_uid 与 etag：同样原地替换。
+    let updated_by_href = RemoteContactRow {
+        remote_uid: "uid-1-new".into(),
+        etag: "\"v3\"".into(),
+        ..updated_by_uid.clone()
+    };
+    store
+        .upsert_remote_contact(1, &updated_by_href)
+        .expect("update by href");
+    let recs = store.list_remote_contact_records(&[1]).unwrap();
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].remote_uid, "uid-1-new");
+    assert_eq!(recs[0].etag, "\"v3\"");
+
+    // 非法邮箱拒绝写入。
+    assert!(store
+        .upsert_remote_contact(
+            1,
+            &RemoteContactRow {
+                email: "not-an-email".into(),
+                ..initial.clone()
+            }
+        )
+        .is_err());
+
+    // 空 href 不误删。
+    assert!(!store.delete_remote_contact(1, "   ").unwrap());
+    assert_eq!(store.list_remote_contact_records(&[1]).unwrap().len(), 1);
+
+    // 按 (source_id, href) 删除且隔离其他来源。
+    assert!(store
+        .delete_remote_contact(1, &updated_by_href.href)
+        .unwrap());
+    assert!(!store
+        .delete_remote_contact(1, &updated_by_href.href)
+        .unwrap());
+    assert!(store.list_remote_contact_records(&[1]).unwrap().is_empty());
+    assert_eq!(store.list_remote_contact_records(&[2]).unwrap().len(), 1);
 
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);

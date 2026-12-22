@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 use crate::cache::global_db::RemoteContactRow;
 use crate::cache::CacheStore;
 use crate::config::ContactSourceEntry;
+use crate::UserContact;
 
 /// 探测/枚举请求超时；联系人集合通常不大，全量拉取放宽到 2 分钟。
 const PROBE_TIMEOUT_SECS: u64 = 30;
@@ -379,12 +380,200 @@ pub fn unescape_xml(s: &str) -> String {
 // vCard 解析（FN / N / EMAIL / TEL 最小子集）
 // ---------------------------------------------------------------------------
 
-/// 从一张 vCard 解析出的最小联系人信息。
+/// 从一张 vCard 解析出的联系人信息。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ParsedVCard {
+    pub uid: String,
     pub display_name: String,
     pub emails: Vec<String>,
     pub phone: String,
+    pub organization: String,
+    pub job_title: String,
+    pub notes: String,
+    pub birthday: String,
+}
+
+/// 从 CardDAV `addressbook-query` 应答提取的单张 vCard 及其元数据。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FetchedVCard {
+    pub href: String,
+    pub etag: String,
+    pub vcard: String,
+}
+
+/// 剥离单行字段中的控制字符（`\r`、`\n`、`\0`）并去除首尾空白，防 CRLF 注入。
+fn sanitize_single_line(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| c != '\r' && c != '\n' && c != '\0')
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// 按 RFC 2426 / 6350 转义 vCard 文本值中的 `\`、`,`、`;` 与换行，并彻底过滤 `\r` / `\0` 防 CRLF 注入。
+fn escape_vcard_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            ',' => out.push_str("\\,"),
+            ';' => out.push_str("\\;"),
+            '\n' => out.push_str("\\n"),
+            '\r' | '\0' => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// 反转义 vCard 文本值中的 `\\`、`\n`/`\N`、`\,`、`\;`、`\:`。
+fn unescape_vcard_text(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n' | 'N') => out.push('\n'),
+                Some('\\') => out.push('\\'),
+                Some(',') => out.push(','),
+                Some(';') => out.push(';'),
+                Some(':') => out.push(':'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// 从原始 vCard 文本中提取 `UID` 属性值（支持 RFC 6350/2426 折行与群组前缀）。
+fn extract_vcard_uid(text: &str) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for raw in text.split('\n') {
+        let raw = raw.trim_end_matches('\r');
+        if (raw.starts_with(' ') || raw.starts_with('\t')) && !lines.is_empty() {
+            if let Some(last) = lines.last_mut() {
+                last.push_str(raw[1..].trim_end());
+            }
+        } else {
+            lines.push(raw.trim_end().to_string());
+        }
+    }
+    for line in lines {
+        let Some((prop, raw_val)) = line.split_once(':') else {
+            continue;
+        };
+        let prop_name = prop.split(';').next().unwrap_or("").trim();
+        let base_prop = prop_name
+            .rsplit_once('.')
+            .map(|(_, p)| p)
+            .unwrap_or(prop_name);
+        if base_prop.eq_ignore_ascii_case("UID") {
+            return sanitize_single_line(&unescape_vcard_text(raw_val));
+        }
+    }
+    String::new()
+}
+
+/// 构造用于 CardDAV `PUT` 回写的标准 vCard 3.0 文本。
+///
+/// 包含 `UID` / `FN` / `N` / `EMAIL` / `TEL` / `ORG` / `TITLE` / `NOTE` / `BDAY`，
+/// 规范转义 `,` `;` `\` `\n` 并过滤 `\r` / `\0` 防止 CRLF 注入。
+pub fn build_vcard_for_carddav(uid: &str, contact: &UserContact) -> String {
+    let clean_uid = sanitize_single_line(uid);
+    let display_name = sanitize_single_line(&contact.display_name);
+    let (given, family) = match display_name.split_once(' ') {
+        Some((first, rest)) => (first.trim(), rest.trim()),
+        None => ("", display_name.as_str()),
+    };
+    let email = sanitize_single_line(&contact.email);
+    let phone = sanitize_single_line(&contact.phone);
+    let organization = sanitize_single_line(&contact.organization);
+    let job_title = sanitize_single_line(&contact.job_title);
+    let notes = escape_vcard_text(contact.notes.trim());
+    let birthday = sanitize_single_line(&contact.birthday);
+
+    let mut out = String::new();
+    out.push_str("BEGIN:VCARD\r\n");
+    out.push_str("VERSION:3.0\r\n");
+    if !clean_uid.is_empty() {
+        out.push_str("UID:");
+        out.push_str(&escape_vcard_text(&clean_uid));
+        out.push_str("\r\n");
+    }
+    out.push_str("FN:");
+    out.push_str(&escape_vcard_text(&display_name));
+    out.push_str("\r\n");
+    out.push_str("N:");
+    out.push_str(&escape_vcard_text(family));
+    out.push(';');
+    out.push_str(&escape_vcard_text(given));
+    out.push_str(";;;\r\n");
+    if !email.is_empty() {
+        out.push_str("EMAIL;TYPE=INTERNET:");
+        out.push_str(&escape_vcard_text(&email));
+        out.push_str("\r\n");
+    }
+    if !phone.is_empty() {
+        out.push_str("TEL;TYPE=CELL:");
+        out.push_str(&escape_vcard_text(&phone));
+        out.push_str("\r\n");
+    }
+    if !organization.is_empty() {
+        out.push_str("ORG:");
+        out.push_str(&escape_vcard_text(&organization));
+        out.push_str("\r\n");
+    }
+    if !job_title.is_empty() {
+        out.push_str("TITLE:");
+        out.push_str(&escape_vcard_text(&job_title));
+        out.push_str("\r\n");
+    }
+    if !notes.is_empty() {
+        out.push_str("NOTE:");
+        out.push_str(&notes);
+        out.push_str("\r\n");
+    }
+    if !birthday.is_empty() {
+        out.push_str("BDAY:");
+        out.push_str(&escape_vcard_text(&birthday));
+        out.push_str("\r\n");
+    }
+    out.push_str("END:VCARD\r\n");
+    out
+}
+
+/// 生成 RFC 4122 v4 随机 UUID，用作新建联系人的 CardDAV `UID` 与文件名。
+fn generate_vcard_uid() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    getrandom::getrandom(&mut bytes).map_err(|e| format!("生成联系人 UID 失败：{e}"))?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Ok(format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3],
+        bytes[4], bytes[5],
+        bytes[6], bytes[7],
+        bytes[8], bytes[9],
+        bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+    ))
+}
+
+/// 从资源 URL 末段提取联系人 UID（去除 `.vcf` 后缀）。
+fn uid_from_href(href: &str) -> Option<String> {
+    let parsed = url::Url::parse(href).ok()?;
+    let last = parsed.path_segments()?.rfind(|s| !s.is_empty())?;
+    let stem = last
+        .strip_suffix(".vcf")
+        .or_else(|| last.strip_suffix(".VCF"))
+        .unwrap_or(last);
+    let clean = sanitize_single_line(stem);
+    (!clean.is_empty()).then_some(clean)
 }
 
 /// 解析单张 vCard 文本：支持折叠行（续行以空格 / 制表符开头）、
@@ -417,9 +606,14 @@ pub fn parse_vcard(text: &str) -> Option<ParsedVCard> {
     }
 
     Some(ParsedVCard {
+        uid: extract_vcard_uid(text),
         display_name,
         emails,
         phone: raw.phone,
+        organization: raw.organization,
+        job_title: raw.job_title,
+        notes: raw.notes.join("\n"),
+        birthday: raw.birthday,
     })
 }
 
@@ -672,39 +866,121 @@ pub fn discover_addressbooks(
     Ok(books)
 }
 
+const CONFLICT_412_MSG: &str = "联系人已在服务器上被修改（412 冲突），请先刷新通讯录后再重试";
+
+/// 发送 CardDAV `PUT` / `DELETE` 写请求并支持最多 3 次安全重定向（拦截 HTTPS 降级且仅对同注册主域转发认证头）。
+///
+/// 返回 `(HTTP 状态码, 最终生效 URL, 响应 ETag)`。
+#[allow(clippy::too_many_arguments)]
+fn dav_write_request(
+    method: &str,
+    url: &str,
+    base_url: &url::Url,
+    authz: &str,
+    content_type: Option<&str>,
+    if_match: Option<&str>,
+    if_none_match: Option<&str>,
+    body: Option<&str>,
+    timeout_secs: u64,
+) -> Result<(u16, String, String), String> {
+    let resolved_initial = ensure_trusted_dav_target(base_url, url)?;
+    let initial_url =
+        url::Url::parse(&resolved_initial).map_err(|_| "CardDAV 请求地址格式无效".to_string())?;
+    let mut current_url = resolved_initial;
+
+    for hop in 0..=MAX_REDIRECTS {
+        let current_parsed =
+            url::Url::parse(&current_url).map_err(|_| "CardDAV 请求地址格式无效".to_string())?;
+        let agent = http_agent(&current_url, timeout_secs);
+
+        let mut req = agent.request(method, &current_url);
+        if let Some(ct) = content_type {
+            req = req.set("Content-Type", ct);
+        }
+        if let Some(etag) = if_match.map(str::trim).filter(|s| !s.is_empty()) {
+            req = req.set("If-Match", etag);
+        }
+        if let Some(inm) = if_none_match.map(str::trim).filter(|s| !s.is_empty()) {
+            req = req.set("If-None-Match", inm);
+        }
+        if hop == 0 || should_forward_auth(&initial_url, &current_parsed) {
+            req = req.set("Authorization", authz);
+        }
+
+        let send_res = match body {
+            Some(payload) => req.send_string(payload),
+            None => req.call(),
+        };
+        let resp = match send_res {
+            Ok(resp) => resp,
+            Err(ureq::Error::Status(code, resp)) if (300..400).contains(&code) => resp,
+            Err(ureq::Error::Status(401, _)) => return Err("用户名或密码不正确".to_string()),
+            Err(ureq::Error::Status(412, _)) => return Err(CONFLICT_412_MSG.to_string()),
+            Err(ureq::Error::Status(status @ (404 | 410), _)) if method == "DELETE" => {
+                return Ok((status, current_url, String::new()));
+            }
+            Err(ureq::Error::Status(404, _)) => {
+                return Err(format!("服务端未找到该联系人地址（404）：{current_url}"))
+            }
+            Err(ureq::Error::Status(code, _)) => {
+                return Err(format!("{method} 请求失败（HTTP {code}）"))
+            }
+            Err(ureq::Error::Transport(t)) => return Err(format!("{method} 请求失败：{t}")),
+        };
+
+        let status = resp.status();
+        if (300..400).contains(&status) {
+            let Some(location) = resp.header("Location") else {
+                return Err(format!(
+                    "{method} 重定向响应缺少 Location 头（HTTP {status}）"
+                ));
+            };
+            if hop == MAX_REDIRECTS {
+                return Err(format!(
+                    "{method} 请求重定向次数超过上限（最多 {MAX_REDIRECTS} 次）"
+                ));
+            }
+            let next = validate_redirect_target(&initial_url, &current_parsed, location)?;
+            ensure_trusted_dav_target(base_url, next.as_str())?;
+            current_url = next.to_string();
+            continue;
+        }
+
+        let etag = resp.header("ETag").unwrap_or("").trim().to_string();
+        if (200..300).contains(&status) {
+            return Ok((status, current_url, etag));
+        }
+        return Err(format!("{method} 请求返回非成功状态码（HTTP {status}）"));
+    }
+
+    Err(format!(
+        "{method} 请求重定向次数超过上限（最多 {MAX_REDIRECTS} 次）"
+    ))
+}
+
 const ADDRESSBOOK_QUERY_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <c:addressbook-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav">
   <d:prop>
     <d:getetag/>
     <c:address-data>
+      <c:prop name="UID"/>
       <c:prop name="FN"/>
       <c:prop name="N"/>
       <c:prop name="EMAIL"/>
       <c:prop name="TEL"/>
+      <c:prop name="ORG"/>
+      <c:prop name="TITLE"/>
+      <c:prop name="NOTE"/>
+      <c:prop name="BDAY"/>
     </c:address-data>
   </d:prop>
 </c:addressbook-query>"#;
 
-/// 用 `addressbook-query` REPORT 拉取地址簿全量 vCard，返回 `(资源 UID, vCard 文本)`。
-pub fn fetch_vcards(
-    addressbook_url: &str,
-    username: &str,
-    password: &str,
-) -> Result<Vec<(String, String)>, String> {
-    let (validated_url, _) = validate_server_url(addressbook_url)?;
-    let authz = basic_auth_header(username, password);
-    let (body, _) = dav_request(
-        &http_agent(&validated_url, FETCH_TIMEOUT_SECS),
-        FETCH_TIMEOUT_SECS,
-        "REPORT",
-        &validated_url,
-        &authz,
-        "1",
-        ADDRESSBOOK_QUERY_BODY,
-    )?;
+/// 从 `addressbook-query` REPORT 的 XML 应答解析出带 `href`、`etag` 与正文文本的 vCard 列表。
+fn parse_fetched_vcards(xml: &str, base_url: &str) -> Vec<FetchedVCard> {
     let mut out = Vec::new();
-    for block in find_elements(&body, "response") {
-        let Some(href) = first_inner(&block, "href") else {
+    for block in find_elements(xml, "response") {
+        let Some(raw_href) = first_inner(&block, "href") else {
             continue;
         };
         let Some(vcard) = first_inner(&block, "address-data") else {
@@ -713,9 +989,191 @@ pub fn fetch_vcards(
         if vcard.trim().is_empty() {
             continue;
         }
-        out.push((href, vcard));
+        let href = resolve_href(base_url, &raw_href);
+        let etag = first_inner(&block, "getetag").unwrap_or_default();
+        out.push(FetchedVCard { href, etag, vcard });
     }
-    Ok(out)
+    out
+}
+
+/// 用 `addressbook-query` REPORT 拉取地址簿全量 vCard（含 `href` / `etag`）。
+pub fn fetch_vcard_entries(
+    addressbook_url: &str,
+    username: &str,
+    password: &str,
+) -> Result<Vec<FetchedVCard>, String> {
+    let (validated_url, _) = validate_server_url(addressbook_url)?;
+    let authz = basic_auth_header(username, password);
+    let (body, effective_url) = dav_request(
+        &http_agent(&validated_url, FETCH_TIMEOUT_SECS),
+        FETCH_TIMEOUT_SECS,
+        "REPORT",
+        &validated_url,
+        &authz,
+        "1",
+        ADDRESSBOOK_QUERY_BODY,
+    )?;
+    Ok(parse_fetched_vcards(&body, &effective_url))
+}
+
+/// 用 `addressbook-query` REPORT 拉取地址簿全量 vCard，返回 `(资源 URL, vCard 文本)`。
+pub fn fetch_vcards(
+    addressbook_url: &str,
+    username: &str,
+    password: &str,
+) -> Result<Vec<(String, String)>, String> {
+    Ok(fetch_vcard_entries(addressbook_url, username, password)?
+        .into_iter()
+        .map(|entry| (entry.href, entry.vcard))
+        .collect())
+}
+
+/// 在指定 URL 执行 CardDAV `PUT`（新建带 `If-None-Match: *`，更新带可选 `If-Match`）。
+#[allow(clippy::too_many_arguments)]
+fn put_vcard_request(
+    target_url: &str,
+    base_url: &url::Url,
+    username: &str,
+    password: &str,
+    is_create: bool,
+    existing_etag: Option<&str>,
+    vcard: &str,
+) -> Result<(String, String), String> {
+    let authz = basic_auth_header(username, password);
+    let (if_match, if_none_match) = if is_create {
+        (None, Some("*"))
+    } else {
+        (existing_etag.map(str::trim).filter(|s| !s.is_empty()), None)
+    };
+    let (_, final_url, etag) = dav_write_request(
+        "PUT",
+        target_url,
+        base_url,
+        &authz,
+        Some("text/vcard; charset=utf-8"),
+        if_match,
+        if_none_match,
+        Some(vcard),
+        PROBE_TIMEOUT_SECS,
+    )?;
+    Ok((final_url, etag))
+}
+
+/// 在指定 URL 执行 CardDAV `DELETE`（可选 `If-Match`，`404` / `410` 视为已删除）。
+fn delete_vcard_request(
+    target_url: &str,
+    base_url: &url::Url,
+    username: &str,
+    password: &str,
+    etag: Option<&str>,
+) -> Result<(), String> {
+    let authz = basic_auth_header(username, password);
+    dav_write_request(
+        "DELETE",
+        target_url,
+        base_url,
+        &authz,
+        None,
+        etag.map(str::trim).filter(|s| !s.is_empty()),
+        None,
+        None,
+        PROBE_TIMEOUT_SECS,
+    )?;
+    Ok(())
+}
+
+/// 向指定 CardDAV 来源新建或更新联系人。
+///
+/// - 新建（`existing_href` 为空或 `None`）：发现首个地址簿后 `PUT {book_url}/{uid}.vcf` 并带 `If-None-Match: *`；
+/// - 更新（有 `existing_href`）：经 `ensure_trusted_dav_target` 校验同主域后发 `PUT`，
+///   若 `existing_etag` 非空则附带 `If-Match`，遇到 `412` 返回明确冲突提示。
+pub fn put_contact_in_source(
+    source: &ContactSourceEntry,
+    existing_href: Option<&str>,
+    existing_etag: Option<&str>,
+    contact: &UserContact,
+) -> Result<RemoteContactRow, String> {
+    let email = sanitize_single_line(&contact.email);
+    if !email.contains('@') {
+        return Err("联系人邮箱地址不合法".to_string());
+    }
+    let src = CardDavSource::from_entry(source);
+    let (base, base_url) = validate_server_url(&src.server_url)?;
+    let password =
+        crate::secrets::load_carddav_secret_bound(src.id, &src.server_url, &src.username)?
+            .unwrap_or_default();
+
+    let clean_existing_href = existing_href.map(str::trim).filter(|s| !s.is_empty());
+    let (target_url, uid, is_create) = match clean_existing_href {
+        Some(raw_href) => {
+            let resolved = resolve_href(&base, raw_href);
+            let trusted = ensure_trusted_dav_target(&base_url, &resolved)?;
+            let uid = match uid_from_href(&trusted) {
+                Some(u) => u,
+                None => generate_vcard_uid()?,
+            };
+            (trusted, uid, false)
+        }
+        None => {
+            let books = discover_addressbooks(&src.server_url, &src.username, &password)?;
+            let Some((book_url, _)) = books.into_iter().next() else {
+                return Err("服务器上未发现可用的地址簿".to_string());
+            };
+            let trusted_book = ensure_trusted_dav_target(&base_url, &book_url)?;
+            let uid = generate_vcard_uid()?;
+            let target = format!("{}/{uid}.vcf", trusted_book.trim_end_matches('/'));
+            let trusted_target = ensure_trusted_dav_target(&base_url, &target)?;
+            (trusted_target, uid, true)
+        }
+    };
+
+    let vcard = build_vcard_for_carddav(&uid, contact);
+    let (final_url, etag) = put_vcard_request(
+        &target_url,
+        &base_url,
+        &src.username,
+        &password,
+        is_create,
+        existing_etag,
+        &vcard,
+    )?;
+
+    Ok(RemoteContactRow {
+        remote_uid: uid,
+        href: final_url,
+        etag,
+        display_name: sanitize_single_line(&contact.display_name),
+        email,
+        phone: sanitize_single_line(&contact.phone),
+        notes: contact.notes.trim().to_string(),
+        organization: sanitize_single_line(&contact.organization),
+        job_title: sanitize_single_line(&contact.job_title),
+        birthday: sanitize_single_line(&contact.birthday),
+    })
+}
+
+/// 从指定 CardDAV 来源删除联系人。
+///
+/// 经 `ensure_trusted_dav_target` 校验后发送 `DELETE`（有 `etag` 则带 `If-Match`）；
+/// `404` / `410` 视为远端已删除返回 `Ok(())`，`412` 返回冲突错误提示。
+pub fn delete_contact_in_source(
+    source: &ContactSourceEntry,
+    href: &str,
+    etag: Option<&str>,
+) -> Result<(), String> {
+    let raw_href = href.trim();
+    if raw_href.is_empty() {
+        return Err("缺少要删除的远端联系人地址".to_string());
+    }
+    let src = CardDavSource::from_entry(source);
+    let (base, base_url) = validate_server_url(&src.server_url)?;
+    let resolved = resolve_href(&base, raw_href);
+    let trusted = ensure_trusted_dav_target(&base_url, &resolved)?;
+    let password =
+        crate::secrets::load_carddav_secret_bound(src.id, &src.server_url, &src.username)?
+            .unwrap_or_default();
+
+    delete_vcard_request(&trusted, &base_url, &src.username, &password, etag)
 }
 
 // ---------------------------------------------------------------------------
@@ -748,17 +1206,28 @@ fn fetch_remote_rows(
     let mut rows = Vec::new();
     for (book_url, _) in &books {
         let book_url = ensure_trusted_dav_target(&base_url, book_url)?;
-        let vcards = fetch_vcards(&book_url, &source.username, password)?;
-        for (uid, text) in vcards {
-            let Some(card) = parse_vcard(&text) else {
+        let vcards = fetch_vcard_entries(&book_url, &source.username, password)?;
+        for entry in vcards {
+            let Some(card) = parse_vcard(&entry.vcard) else {
                 continue;
+            };
+            let remote_uid = if card.uid.trim().is_empty() {
+                entry.href.clone()
+            } else {
+                card.uid.clone()
             };
             for email in card.emails {
                 rows.push(RemoteContactRow {
-                    remote_uid: uid.clone(),
+                    remote_uid: remote_uid.clone(),
+                    href: entry.href.clone(),
+                    etag: entry.etag.clone(),
                     display_name: card.display_name.clone(),
                     email,
                     phone: card.phone.clone(),
+                    notes: card.notes.clone(),
+                    organization: card.organization.clone(),
+                    job_title: card.job_title.clone(),
+                    birthday: card.birthday.clone(),
                 });
             }
         }
@@ -1150,8 +1619,16 @@ mod tests {
             extract_principal_href(xml).as_deref(),
             Some("/principals/users/alice/")
         );
-        assert!(ADDRESSBOOK_QUERY_BODY.contains(r#"name="FN""#));
-        assert!(ADDRESSBOOK_QUERY_BODY.contains(r#"name="EMAIL""#));
+        assert!(ADDRESSBOOK_QUERY_BODY.contains("<d:getetag/>"));
+        for prop in [
+            "UID", "FN", "N", "EMAIL", "TEL", "ORG", "TITLE", "NOTE", "BDAY",
+        ] {
+            let needle = format!(r#"name="{prop}""#);
+            assert!(
+                ADDRESSBOOK_QUERY_BODY.contains(&needle),
+                "missing {needle} in ADDRESSBOOK_QUERY_BODY"
+            );
+        }
         assert!(!ADDRESSBOOK_QUERY_BODY.contains("PHOTO"));
     }
 
@@ -1350,5 +1827,274 @@ mod tests {
         let err = verify_credentials(&base2, "alice", "secret").unwrap_err();
         assert!(err.contains("重定向次数超过上限"), "unexpected err: {err}");
         handle2.join().unwrap();
+    }
+
+    #[test]
+    fn parse_fetched_vcards_extracts_resolved_href_etag_and_vcard() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav">
+  <d:response>
+    <d:href>/dav/addressbooks/alice/contacts/card-1.vcf</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:getetag>&quot;etag-1&quot;</d:getetag>
+        <c:address-data>BEGIN:VCARD
+VERSION:3.0
+UID:uid-1
+FN:Alice
+EMAIL:alice@example.com
+END:VCARD</c:address-data>
+      </d:prop>
+    </d:propstat>
+  </d:response>
+  <d:response>
+    <d:href>/dav/addressbooks/alice/contacts/empty.vcf</d:href>
+    <d:propstat><d:prop><c:address-data>   </c:address-data></d:prop></d:propstat>
+  </d:response>
+</d:multistatus>"#;
+
+        let entries = parse_fetched_vcards(
+            xml,
+            "https://dav.example.com/dav/addressbooks/alice/contacts/",
+        );
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].href,
+            "https://dav.example.com/dav/addressbooks/alice/contacts/card-1.vcf"
+        );
+        assert_eq!(entries[0].etag, "\"etag-1\"");
+        let parsed = parse_vcard(&entries[0].vcard).expect("valid vcard");
+        assert_eq!(parsed.uid, "uid-1");
+        assert_eq!(parsed.display_name, "Alice");
+    }
+
+    #[test]
+    fn build_vcard_for_carddav_roundtrips_with_parse_vcard_and_escapes_special_chars() {
+        let contact = UserContact {
+            id: 0,
+            email: "alice@example.com".into(),
+            display_name: "Alice Doe, PhD; Jr\\".into(),
+            notes: "第一行, 含; 分号\\反斜杠\n第二行".into(),
+            phone: "+86 138 0000 0000".into(),
+            organization: "Acme; Labs, Inc\\".into(),
+            job_title: "Staff, Engineer; Lead".into(),
+            birthday: "1990-05-20".into(),
+            groups: vec![],
+        };
+        let vcard = build_vcard_for_carddav("uid-roundtrip-1", &contact);
+        assert!(vcard.contains("BEGIN:VCARD\r\n"));
+        assert!(vcard.contains("VERSION:3.0\r\n"));
+        assert!(vcard.contains("UID:uid-roundtrip-1\r\n"));
+        assert!(vcard.contains("NOTE:第一行\\, 含\\; 分号\\\\反斜杠\\n第二行\r\n"));
+        assert!(vcard.contains("END:VCARD\r\n"));
+
+        let parsed = parse_vcard(&vcard).expect("roundtrip parse");
+        assert_eq!(parsed.uid, "uid-roundtrip-1");
+        assert_eq!(parsed.display_name, "Alice Doe, PhD; Jr\\");
+        assert_eq!(parsed.emails, vec!["alice@example.com"]);
+        assert_eq!(parsed.phone, "+86 138 0000 0000");
+        assert_eq!(parsed.organization, "Acme; Labs, Inc\\");
+        assert_eq!(parsed.job_title, "Staff, Engineer; Lead");
+        assert_eq!(parsed.notes, "第一行, 含; 分号\\反斜杠\n第二行");
+        assert_eq!(parsed.birthday, "1990-05-20");
+    }
+
+    #[test]
+    fn build_vcard_for_carddav_filters_crlf_injection() {
+        let injected = "legit\r\nEMAIL:evil@attacker.com\r\nEND:VCARD";
+        let contact = UserContact {
+            id: 0,
+            email: "safe@example.com\r\nEMAIL:evil@attacker.com".into(),
+            display_name: injected.into(),
+            notes: "ok\r\nEMAIL:evil@attacker.com\nline2".into(),
+            phone: "13800001111\r\nTEL:999".into(),
+            organization: "Org\r\nORG:Evil".into(),
+            job_title: "Title\r\nTITLE:Evil".into(),
+            birthday: "2000-01-01\r\nBDAY:1999-01-01".into(),
+            groups: vec![],
+        };
+        let vcard = build_vcard_for_carddav("uid-1\r\nUID:evil", &contact);
+        assert!(
+            !vcard
+                .lines()
+                .any(|line| line.starts_with("EMAIL:evil@attacker.com")),
+            "CRLF injection leaked EMAIL line:\n{vcard}"
+        );
+        assert!(
+            !vcard.lines().any(|line| line.starts_with("UID:evil")),
+            "CRLF injection leaked UID line:\n{vcard}"
+        );
+        assert!(
+            !vcard.lines().any(|line| line.starts_with("TEL:999")),
+            "CRLF injection leaked TEL line:\n{vcard}"
+        );
+        assert_eq!(
+            vcard.lines().filter(|line| *line == "END:VCARD").count(),
+            1,
+            "CRLF injection broke VCARD envelope:\n{vcard}"
+        );
+        // 合法解析结果中不应出现第二个 EMAIL 行。
+        let parsed = parse_vcard(&vcard).expect("should parse");
+        assert_eq!(parsed.emails.len(), 1);
+    }
+
+    #[test]
+    fn put_and_delete_vcard_requests_handle_if_none_match_if_match_412_404_410() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        fn read_full_http_request(stream: &mut std::net::TcpStream) -> String {
+            let mut buf: Vec<u8> = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+                let text = String::from_utf8_lossy(&buf).into_owned();
+                let Some(head_end) = text.find("\r\n\r\n") else {
+                    continue;
+                };
+                let content_length = text[..head_end]
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                if buf.len() >= head_end + 4 + content_length {
+                    break;
+                }
+            }
+            String::from_utf8_lossy(&buf).into_owned()
+        }
+
+        fn header_value<'a>(req: &'a str, name: &str) -> Option<&'a str> {
+            let head = req.split("\r\n\r\n").next()?;
+            head.lines().skip(1).find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.eq_ignore_ascii_case(name).then(|| v.trim())
+            })
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_str = format!("http://{addr}/dav");
+        let base_url = url::Url::parse(&base_str).unwrap();
+        let target_url = format!("http://{addr}/dav/book/u1.vcf");
+
+        let server = std::thread::spawn(move || {
+            let mut captured = Vec::new();
+            let responses = [
+                // 1. PUT create -> 201 + ETag
+                "HTTP/1.1 201 Created\r\nETag: \"etag-v1\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                // 2. PUT update -> 204 + ETag
+                "HTTP/1.1 204 No Content\r\nETag: \"etag-v2\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                // 3. PUT conflict -> 412
+                "HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                // 4. DELETE ok -> 204
+                "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                // 5. DELETE 404 -> idempotent Ok
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                // 6. DELETE 410 -> idempotent Ok
+                "HTTP/1.1 410 Gone\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                // 7. DELETE 412 -> conflict Err
+                "HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ];
+            for resp in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let req = read_full_http_request(&mut stream);
+                captured.push(req);
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+            captured
+        });
+
+        let vcard = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:u1\r\nFN:Alice\r\nN:Alice;;;;\r\nEMAIL:alice@example.com\r\nEND:VCARD\r\n";
+
+        // 1. 新建 PUT
+        let (created_url, etag1) =
+            put_vcard_request(&target_url, &base_url, "alice", "secret", true, None, vcard)
+                .expect("create PUT");
+        assert_eq!(created_url, target_url);
+        assert_eq!(etag1, "\"etag-v1\"");
+
+        // 2. 更新 PUT
+        let (_, etag2) = put_vcard_request(
+            &target_url,
+            &base_url,
+            "alice",
+            "secret",
+            false,
+            Some("\"etag-v1\""),
+            vcard,
+        )
+        .expect("update PUT");
+        assert_eq!(etag2, "\"etag-v2\"");
+
+        // 3. 更新 PUT 412 冲突
+        let err = put_vcard_request(
+            &target_url,
+            &base_url,
+            "alice",
+            "secret",
+            false,
+            Some("\"stale\""),
+            vcard,
+        )
+        .unwrap_err();
+        assert!(err.contains("412"), "expected 412 conflict msg, got: {err}");
+
+        // 4. DELETE 成功
+        delete_vcard_request(
+            &target_url,
+            &base_url,
+            "alice",
+            "secret",
+            Some("\"etag-v2\""),
+        )
+        .expect("delete 204");
+        // 5. DELETE 404 幂等成功
+        delete_vcard_request(&target_url, &base_url, "alice", "secret", None)
+            .expect("delete 404 should succeed");
+        // 6. DELETE 410 幂等成功
+        delete_vcard_request(&target_url, &base_url, "alice", "secret", None)
+            .expect("delete 410 should succeed");
+        // 7. DELETE 412 冲突
+        let err =
+            delete_vcard_request(&target_url, &base_url, "alice", "secret", Some("\"stale\""))
+                .unwrap_err();
+        assert!(err.contains("412"), "expected 412 conflict msg, got: {err}");
+
+        // 跨源目标直接拦截，不发请求
+        let cross_err = put_vcard_request(
+            "https://evil.example/book/u1.vcf",
+            &base_url,
+            "alice",
+            "secret",
+            false,
+            None,
+            vcard,
+        )
+        .unwrap_err();
+        assert!(cross_err.contains("跨源"), "unexpected err: {cross_err}");
+
+        let captured = server.join().unwrap();
+        assert!(captured[0].starts_with("PUT /dav/book/u1.vcf "));
+        assert_eq!(
+            header_value(&captured[0], "Content-Type"),
+            Some("text/vcard; charset=utf-8")
+        );
+        assert_eq!(header_value(&captured[0], "If-None-Match"), Some("*"));
+        assert!(header_value(&captured[0], "If-Match").is_none());
+
+        assert!(captured[1].starts_with("PUT /dav/book/u1.vcf "));
+        assert_eq!(header_value(&captured[1], "If-Match"), Some("\"etag-v1\""));
+        assert!(header_value(&captured[1], "If-None-Match").is_none());
+
+        assert!(captured[3].starts_with("DELETE /dav/book/u1.vcf "));
+        assert_eq!(header_value(&captured[3], "If-Match"), Some("\"etag-v2\""));
     }
 }
