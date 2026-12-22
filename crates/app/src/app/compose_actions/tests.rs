@@ -132,6 +132,7 @@ fn resolve_new_compose_account_uses_viewed_account_when_default_from_empty() {
         receipt_answer: None,
         sender_check: None,
         pgp_status: Default::default(),
+        invite: None,
     };
     assert_eq!(
         resolve_new_compose_account_id(

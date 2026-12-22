@@ -292,6 +292,10 @@ impl AccountDb {
             };
             self.receipt_answer_for_key(&crate::receipt::answer_key(key_mid, local_id))
         });
+        let invite = match thread_messages.iter().find(|m| m.id == ext_id) {
+            Some(anchor) => anchor.invite.clone(),
+            None => self.detect_invite(&body_text, &attachments),
+        };
         let detail = MessageDetail {
             id: ext_id,
             account_id: self.account_id,
@@ -317,8 +321,33 @@ impl AccountDb {
             receipt_answer,
             sender_check: decode_sender_check(&sender_check_raw),
             pgp_status: decode_pgp_status(&pgp_status_raw),
+            invite,
         };
         Ok(Some((detail, uid, body_loaded)))
+    }
+
+    pub(super) fn detect_invite(
+        &self,
+        body_text: &str,
+        attachments: &[crate::AttachmentMeta],
+    ) -> Option<crate::invite::Invite> {
+        let mut ics_payloads: Vec<Vec<u8>> = Vec::new();
+        for att in attachments {
+            let is_ics = att.filename.to_ascii_lowercase().ends_with(".ics")
+                || att.mime_type.eq_ignore_ascii_case("text/calendar");
+            if !is_ics || !att.downloaded || att.size_bytes > crate::invite::MAX_ICS {
+                continue;
+            }
+            let Some((_, local_att_id)) = crate::cache::decode_scoped_id(att.id) else {
+                continue;
+            };
+            // 读取附件失败时安全跳过，避免影响整封邮件加载。
+            if let Ok(Some((_, _, bytes))) = self.get_attachment_bytes(local_att_id) {
+                ics_payloads.push(bytes);
+            }
+        }
+        let slices: Vec<&[u8]> = ics_payloads.iter().map(Vec::as_slice).collect();
+        crate::invite::detect_from_body_and_ics_bytes(body_text, &slices)
     }
 
     pub(crate) fn get_message_remote_id(

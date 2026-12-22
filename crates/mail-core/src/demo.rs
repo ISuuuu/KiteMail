@@ -1038,6 +1038,7 @@ impl DemoStore {
                     receipt: None,
                     receipt_answer: None,
                     pgp_status: None,
+                    invite: None,
                 },
                 ThreadMessage {
                     id: 90_001,
@@ -1059,6 +1060,7 @@ impl DemoStore {
                     receipt: None,
                     receipt_answer: None,
                     pgp_status: None,
+                    invite: None,
                 },
             ],
             3 => vec![
@@ -1082,6 +1084,7 @@ impl DemoStore {
                     receipt: None,
                     receipt_answer: None,
                     pgp_status: None,
+                    invite: None,
                 },
                 ThreadMessage {
                     id: 90_002,
@@ -1103,6 +1106,7 @@ impl DemoStore {
                     receipt: None,
                     receipt_answer: None,
                     pgp_status: None,
+                    invite: None,
                 },
             ],
             _ => Vec::new(),
@@ -1145,6 +1149,7 @@ impl DemoStore {
             // 演示数据没有真实信头缓存；UI 缺头时按「未核验」回退计算。
             sender_check: None,
             pgp_status: None,
+            invite: None,
         })
     }
 }

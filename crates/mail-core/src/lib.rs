@@ -192,9 +192,10 @@ pub struct ThreadMessage {
     /// OpenPGP 收件处理状态（检测/解密/验签结果；旧缓存或未命中为 `None`）。
     #[serde(default)]
     pub pgp_status: Option<crate::pgp::PgpInboundStatus>,
+    /// 结构化日历会议邀请（从正文或已缓存 `.ics` 附件解析；无邀请或无法解析为 `None`）。
+    #[serde(default)]
+    pub invite: Option<crate::invite::Invite>,
 }
-
-/// Full message payload shown in the reading pane.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageDetail {
     pub id: u32,
@@ -247,6 +248,9 @@ pub struct MessageDetail {
     /// OpenPGP 收件处理状态（检测/解密/验签结果；旧缓存或未命中为 `None`）。
     #[serde(default)]
     pub pgp_status: Option<crate::pgp::PgpInboundStatus>,
+    /// 结构化日历会议邀请（从正文或已缓存 `.ics` 附件解析；无邀请或无法解析为 `None`）。
+    #[serde(default)]
+    pub invite: Option<crate::invite::Invite>,
 }
 
 /// 一次完整正文抓取（IMAP `RFC822` / Graph 消息）解析出的载荷；
