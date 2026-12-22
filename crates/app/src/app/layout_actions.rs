@@ -1,6 +1,7 @@
 //! 主窗口布局渲染、三栏拖拽、主题与专注模式、托盘/通知、应用锁屏与 Toast 队列。
 
 use super::*;
+use gpui_kit::rems;
 
 // Ctrl+S：保存当前写信草稿（不退出写信页）。动作定义放在布局动作模块，
 // 与主窗口根节点的处理内聚；独立写信窗口在 compose_window.rs 中同样监听。
@@ -1925,7 +1926,8 @@ impl HylkiApp {
             (ratio, pct_label)
         });
         h_flex()
-            .h(px(24.0))
+            .min_h(px(24.0))
+            .py_0p5()
             .flex_shrink_0()
             .px_3()
             .gap_3()
@@ -2209,11 +2211,9 @@ impl Render for HylkiApp {
                             h_flex()
                                 .absolute()
                                 .top_0()
-                                .left(px(300.0))
                                 .right_0()
                                 .h(px(window_controls::HEADER_HEIGHT))
                                 .items_center()
-                                .child(window_controls::drag_spacer())
                                 .child(win_controls),
                         )
                         .into_any_element(),
@@ -3952,7 +3952,7 @@ pub(super) fn about_modal(
         .gap_2p5()
         .child(
             div()
-                .text_size(px(28.0))
+                .text_size(rems(1.75))
                 .font_weight(gpui_kit::FontWeight::BOLD)
                 .text_color(text)
                 .child("KiteMail"),

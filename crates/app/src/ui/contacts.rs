@@ -1854,21 +1854,36 @@ impl Render for ContactsState {
                     // 右栏：选中联系人卡片。
                     .child(
                         v_flex()
-                            .id("contact-detail-pane")
                             .flex_1()
                             .min_w_0()
                             .h_full()
-                            .max_h_full()
-                            .min_h_0()
-                            .overflow_y_scrollbar()
-                            .p_4()
+                            .child(
+                                h_flex()
+                                    .h(px(crate::ui::window_controls::HEADER_HEIGHT))
+                                    .flex_shrink_0()
+                                    .w_full()
+                                    .items_center()
+                                    .border_b_1()
+                                    .border_color(border)
+                                    .pr(px(140.0))
+                                    .child(crate::ui::window_controls::drag_spacer()),
+                            )
                             .child(
                                 v_flex()
-                                    .w_full()
-                                    .min_h_full()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(detail_card),
+                                    .id("contact-detail-pane")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .min_h_0()
+                                    .overflow_y_scrollbar()
+                                    .p_4()
+                                    .child(
+                                        v_flex()
+                                            .w_full()
+                                            .min_h_full()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(detail_card),
+                                    ),
                             ),
                     ),
             )
