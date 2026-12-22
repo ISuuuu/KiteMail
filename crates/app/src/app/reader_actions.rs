@@ -1005,6 +1005,7 @@ impl HylkiApp {
             receipt_answer: None,
             sender_check: None,
             pgp_status: None,
+            invite: None,
         };
         self.reader_session.selected_message_is_placeholder = true;
         self.selected_message = Some(Arc::new(placeholder));
@@ -3473,6 +3474,10 @@ pub(crate) fn build_thread_card_detail(
             .pgp_status
             .clone()
             .or_else(|| is_anchor.then(|| detail.pgp_status.clone()).flatten()),
+        invite: tm
+            .invite
+            .clone()
+            .or_else(|| is_anchor.then(|| detail.invite.clone()).flatten()),
         receipt: tm.receipt.clone(),
         receipt_answer: tm.receipt_answer,
     }
@@ -3822,6 +3827,7 @@ mod tests {
             receipt: None,
             receipt_answer: None,
             pgp_status: None,
+            invite: None,
         };
         let mut msg2 = msg1.clone();
         msg2.id = 2;
@@ -3851,6 +3857,7 @@ mod tests {
             auth_results: None,
             sender_check: None,
             pgp_status: None,
+            invite: None,
             receipt: None,
             receipt_answer: None,
         };

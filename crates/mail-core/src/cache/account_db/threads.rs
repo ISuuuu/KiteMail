@@ -1238,6 +1238,7 @@ impl AccountDb {
                 (row.preview, None)
             };
             let attachments = attachments_map.remove(&row.id).unwrap_or_default();
+            let invite = self.detect_invite(&body_text, &attachments);
             let receipt = decode_receipt_request(&row.receipt_request);
             let receipt_answer = receipt.as_ref().and_then(|r| {
                 let key_mid = if r.message_id.trim().is_empty() {
@@ -1269,6 +1270,7 @@ impl AccountDb {
                 receipt,
                 receipt_answer,
                 pgp_status: decode_pgp_status(&row.pgp_status),
+                invite,
             });
         }
         Ok(out)

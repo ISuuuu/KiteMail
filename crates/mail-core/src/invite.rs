@@ -4,7 +4,7 @@
 use chrono::{Datelike, FixedOffset, Local, NaiveDate, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 
-const MAX_ICS: usize = 256 * 1024;
+pub(crate) const MAX_ICS: usize = 256 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InvitePerson {
@@ -92,6 +92,30 @@ pub fn detect(parsed: &mail_parser::Message) -> Option<Invite> {
             }
             return Some(invite);
         }
+    }
+    None
+}
+
+/// Detect a calendar invitation from cached `.ics` attachment bytes first,
+/// falling back to an inline `VCALENDAR` document in `body_text`.
+pub fn detect_from_body_and_ics_bytes(
+    body_text: &str,
+    ics_attachments: &[&[u8]],
+) -> Option<Invite> {
+    for bytes in ics_attachments {
+        if bytes.len() > MAX_ICS {
+            continue;
+        }
+        let text = String::from_utf8_lossy(bytes);
+        if let Some(mut invite) = parse(&text) {
+            if invite.method.is_empty() {
+                invite.method = "PUBLISH".to_string();
+            }
+            return Some(invite);
+        }
+    }
+    if body_text.contains("BEGIN:VCALENDAR") {
+        return parse(body_text);
     }
     None
 }
@@ -796,5 +820,53 @@ mod tests {
         assert!(!reply.contains("\nATTENDEE:evil"), "{reply}");
         assert!(!reply.contains("\nX-Inject:"), "{reply}");
         assert!(!reply.contains("METHOD:CANCEL"), "{reply}");
+    }
+
+    #[test]
+    fn detect_from_body_and_ics_bytes_handles_attachment_fallback_and_guards() {
+        let valid_request = "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\n\
+            UID:att-1\r\nSUMMARY:Review\r\nDTSTART:20261102T080000Z\r\n\
+            DTEND:20261102T090000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let no_method = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\n\
+            UID:att-no-method\r\nSUMMARY:Publish Event\r\n\
+            DTSTART:20261102T080000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let malformed = b"BEGIN:VCALENDAR\r\nNOT-AN-EVENT\r\nEND:VCALENDAR\r\n";
+        let oversized = format!(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:{}\r\nEND:VEVENT\r\nEND:VCALENDAR",
+            "X".repeat(MAX_ICS + 1)
+        );
+
+        // 纯 .ics 附件（正文不含 BEGIN:VCALENDAR）。
+        let inv =
+            detect_from_body_and_ics_bytes("Plain body", &[valid_request.as_bytes()]).unwrap();
+        assert_eq!(inv.uid, "att-1");
+        assert_eq!(inv.method, "REQUEST");
+
+        // 附件优先于正文内联内容。
+        let inline_inv = "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\n\
+            UID:inline-1\r\nSUMMARY:Inline\r\nDTSTART:20261102T100000Z\r\n\
+            END:VEVENT\r\nEND:VCALENDAR\r\n";
+        let preferred =
+            detect_from_body_and_ics_bytes(inline_inv, &[valid_request.as_bytes()]).unwrap();
+        assert_eq!(preferred.uid, "att-1");
+
+        // 畸形附件与超长附件跳过后，回退到正文内联 VCALENDAR。
+        let from_body =
+            detect_from_body_and_ics_bytes(inline_inv, &[oversized.as_bytes(), malformed]).unwrap();
+        assert_eq!(from_body.uid, "inline-1");
+
+        // 畸形 .ics 且正文无邀请返回 None。
+        assert!(detect_from_body_and_ics_bytes("no invite here", &[malformed]).is_none());
+
+        // 超过 MAX_ICS 的合法附件被跳过。
+        assert!(
+            detect_from_body_and_ics_bytes("no invite here", &[oversized.as_bytes()]).is_none()
+        );
+
+        // method 为空的 .ics 附件回退为 PUBLISH。
+        let published =
+            detect_from_body_and_ics_bytes("plain body", &[no_method.as_bytes()]).unwrap();
+        assert_eq!(published.uid, "att-no-method");
+        assert_eq!(published.method, "PUBLISH");
     }
 }

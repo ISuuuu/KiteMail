@@ -684,6 +684,7 @@ fn compute_default_collapsed_cards_keeps_newest_and_current_expanded() {
         receipt: None,
         receipt_answer: None,
         pgp_status: None,
+        invite: None,
     };
     let detail = MessageDetail {
         id: 2,
@@ -716,6 +717,7 @@ fn compute_default_collapsed_cards_keeps_newest_and_current_expanded() {
         receipt_answer: None,
         sender_check: None,
         pgp_status: None,
+        invite: None,
     };
 
     let folded_all = compute_default_collapsed_cards(&detail, true, "all_but_newest");
@@ -1118,6 +1120,7 @@ fn compose_demo_eml_includes_headers_and_body() {
         receipt_answer: None,
         sender_check: None,
         pgp_status: None,
+        invite: None,
     };
     let bytes = compose_demo_eml(&detail);
     let text = String::from_utf8(bytes).unwrap();
@@ -1288,6 +1291,7 @@ fn same_folder_unread_thread_targets_filters_self_read_and_other_folders() {
             receipt: None,
             receipt_answer: None,
             pgp_status: None,
+            invite: None,
         };
     let detail = MessageDetail {
         id: 30,
@@ -1321,6 +1325,7 @@ fn same_folder_unread_thread_targets_filters_self_read_and_other_folders() {
         receipt_answer: None,
         sender_check: None,
         pgp_status: None,
+        invite: None,
     };
     let targets = collect_same_folder_unread_thread_targets(&detail);
     assert_eq!(
@@ -1376,6 +1381,7 @@ fn resolve_selected_list_index_falls_back_to_collapsed_thread_head() {
         receipt: None,
         receipt_answer: None,
         pgp_status: None,
+        invite: None,
     };
     let items = vec![mk_summary(100, 1), mk_summary(200, 3), mk_summary(300, 1)];
     let selected_old_card = MessageDetail {
@@ -1403,6 +1409,7 @@ fn resolve_selected_list_index_falls_back_to_collapsed_thread_head() {
         receipt_answer: None,
         sender_check: None,
         pgp_status: None,
+        invite: None,
     };
     let selected_direct = MessageDetail {
         id: 300,
@@ -2058,6 +2065,7 @@ fn notification_reference_validation_requires_cached_detail_and_matching_folder(
         auth_results: None,
         sender_check: None,
         pgp_status: None,
+        invite: None,
         receipt: None,
         receipt_answer: None,
     };
@@ -3106,6 +3114,7 @@ fn non_anchor_decrypted_thread_card_stays_encrypted_and_keeps_pgp_status() {
         receipt: None,
         receipt_answer: None,
         pgp_status: Some(status1.clone()),
+        invite: None,
     };
     let tm2 = kitemail_mail_core::ThreadMessage {
         id: 102,
@@ -3127,6 +3136,7 @@ fn non_anchor_decrypted_thread_card_stays_encrypted_and_keeps_pgp_status() {
         receipt: None,
         receipt_answer: None,
         pgp_status: None,
+        invite: None,
     };
     let detail = MessageDetail {
         id: 102,
@@ -3153,6 +3163,7 @@ fn non_anchor_decrypted_thread_card_stays_encrypted_and_keeps_pgp_status() {
         receipt_answer: None,
         sender_check: None,
         pgp_status: None,
+        invite: None,
     };
 
     assert!(super::reader_actions::message_is_encrypted(&detail, 101));

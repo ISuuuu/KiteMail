@@ -560,3 +560,89 @@ fn pop3_uidls_cursor_migration_and_local_move_preserve_body_and_attachments() {
     assert_eq!(inbox_after.total_count, 0);
     assert_eq!(archive_after.total_count, 1);
 }
+
+#[test]
+fn get_message_detail_extracts_invite_from_cached_ics_attachment() {
+    let mut db = AccountDb::open_in_memory(1, 1).unwrap();
+    let folders = db
+        .sync_folders_with_flags(&[(
+            RemoteFolder {
+                name: "收件箱".to_string(),
+                path: "INBOX".to_string(),
+                unread_count: 0,
+                total_count: 0,
+            },
+            true,
+        )])
+        .unwrap();
+    let (_, inbox_local_id) = decode_scoped_id(folders[0].id).unwrap();
+
+    let mut header = mk_header(1, "<ics-att@example.com>", "Weekly Sync Invite");
+    header.has_attachment = true;
+    db.commit_folder_headers_with_remote_at(
+        inbox_local_id,
+        1,
+        &[(header, String::new())],
+        None,
+        1_700_000_100,
+    )
+    .unwrap();
+    let local_msg_id: u32 = db
+        .mail_conn
+        .query_row(
+            "SELECT id FROM messages WHERE folder_id = ?1 AND uid = 1",
+            params![inbox_local_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+
+    let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\n\
+        BEGIN:VEVENT\r\nUID:cached-ics-1\r\nSEQUENCE:1\r\n\
+        SUMMARY:Weekly Sync\r\nLOCATION:Room 3A\r\n\
+        DTSTART:20261102T080000Z\r\nDTEND:20261102T090000Z\r\n\
+        ORGANIZER;CN=\"Alice\":mailto:alice@example.org\r\n\
+        END:VEVENT\r\nEND:VCALENDAR\r\n";
+    let empty_meta = super::MessageBodyMeta {
+        unsubscribe_url: None,
+        unsubscribe_one_click: false,
+        auth_results: None,
+        receipt: None,
+        sender_check: None,
+        pgp_status: super::PgpStatusUpdate::Keep,
+    };
+    db.store_message_body_with_html(
+        local_msg_id,
+        "Please find the meeting invitation attached.",
+        None,
+        &[crate::cache::CachedAttachmentInput::downloaded(
+            "invite.ics",
+            "text/calendar",
+            ics.as_bytes().to_vec(),
+        )],
+        &empty_meta,
+    )
+    .unwrap();
+
+    let (detail, _, body_loaded) = db
+        .get_message_detail_ordered(local_msg_id, true)
+        .unwrap()
+        .unwrap();
+    assert!(body_loaded);
+    assert!(!detail.body_text.contains("BEGIN:VCALENDAR"));
+
+    let detail_invite = detail
+        .invite
+        .as_ref()
+        .expect("detail.invite should be parsed");
+    assert_eq!(detail_invite.uid, "cached-ics-1");
+    assert_eq!(detail_invite.method, "REQUEST");
+    assert_eq!(detail_invite.summary, "Weekly Sync");
+    assert_eq!(detail_invite.location, "Room 3A");
+
+    assert_eq!(detail.thread_messages.len(), 1);
+    let tm_invite = detail.thread_messages[0]
+        .invite
+        .as_ref()
+        .expect("thread_messages[0].invite should be parsed");
+    assert_eq!(tm_invite, detail_invite);
+}

@@ -978,6 +978,7 @@ mod tests {
             auth_results: None,
             sender_check: None,
             pgp_status: None,
+            invite: None,
             receipt: None,
             receipt_answer: None,
         };
