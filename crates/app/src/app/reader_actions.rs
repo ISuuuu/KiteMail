@@ -591,7 +591,7 @@ impl HylkiApp {
                         let has_ics_attachment = tm
                             .attachments
                             .iter()
-                            .any(|a| a.filename.to_ascii_lowercase().ends_with(".ics"));
+                            .any(crate::ui::reader_shared::is_ics_attachment);
                         let msg = if has_ics_attachment || tm.body_text.contains("BEGIN:VCALENDAR")
                         {
                             "暂无法在线回复此附件，请保存 .ics 后在日历应用中处理"
@@ -1701,6 +1701,7 @@ impl HylkiApp {
                     undo_requested: false,
                     commit_requested: false,
                     sending_now: false,
+                    inline_images: Vec::new(),
                     enqueue_failed: None,
                 });
                 app.push_toast(

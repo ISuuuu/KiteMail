@@ -625,13 +625,14 @@ impl HylkiApp {
         let ext = inline_image_ext_from_mime(mime);
         let filename = format!("截图-{next_id}.{ext}");
         let alt = format!("截图-{next_id}");
-        match push_compose_inline_image(
+        match push_compose_inline_image_for_format(
             &mut self.compose_session.inline_images,
             &mut self.compose_session.next_inline_image_id,
             filename,
             alt,
             mime,
             bytes,
+            self.compose_format,
         ) {
             Ok((_id, placeholder)) => {
                 self.compose_body.update(cx, |state, cx| {
@@ -720,13 +721,14 @@ impl HylkiApp {
                         }
                         match result {
                             Ok((filename, alt, mime, bytes)) => {
-                                match push_compose_inline_image(
+                                match push_compose_inline_image_for_format(
                                     &mut app.compose_session.inline_images,
                                     &mut app.compose_session.next_inline_image_id,
                                     filename,
                                     alt,
                                     mime,
                                     bytes,
+                                    app.compose_format,
                                 ) {
                                     Ok((_id, placeholder)) => {
                                         app.compose_body.update(cx, |state, cx| {
@@ -848,13 +850,38 @@ pub(crate) fn sanitize_inline_image_alt(raw: &str) -> String {
     }
 }
 
-pub(crate) fn push_compose_inline_image(
+fn escape_html_attr(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+pub(crate) fn format_inline_image_placeholder(format: ComposeFormat, id: u32, alt: &str) -> String {
+    if format == ComposeFormat::Html {
+        let escaped_alt = escape_html_attr(alt);
+        format!("<img src=\"kitemail-inline://{id}\" alt=\"{escaped_alt}\">")
+    } else {
+        format!("![{alt}](kitemail-inline://{id})")
+    }
+}
+
+pub(crate) fn push_compose_inline_image_for_format(
     images: &mut Vec<ComposeInlineImage>,
     next_id: &mut u32,
     filename: String,
     alt: String,
     mime: &str,
     bytes: Vec<u8>,
+    format: ComposeFormat,
 ) -> Result<(u32, String), &'static str> {
     let Some(mime) = safe_inline_image_mime(mime) else {
         return Err("仅支持 PNG、JPEG、WebP 或 GIF 内联图片");
@@ -874,10 +901,162 @@ pub(crate) fn push_compose_inline_image(
         mime: mime.to_string(),
         bytes,
     });
-    Ok((id, format!("![{alt}](kitemail-inline://{id})")))
+    Ok((id, format_inline_image_placeholder(format, id, &alt)))
 }
 
-/// 删除正文中精确匹配 `id` 的 `![...](kitemail-inline://{id})` 占位符（不影响其他 ID，如 `1` 不会误删 `10`）。
+#[cfg(test)]
+pub(crate) fn push_compose_inline_image(
+    images: &mut Vec<ComposeInlineImage>,
+    next_id: &mut u32,
+    filename: String,
+    alt: String,
+    mime: &str,
+    bytes: Vec<u8>,
+) -> Result<(u32, String), &'static str> {
+    push_compose_inline_image_for_format(
+        images,
+        next_id,
+        filename,
+        alt,
+        mime,
+        bytes,
+        ComposeFormat::Markdown,
+    )
+}
+
+fn find_img_tag_end_quote_aware(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(i),
+            None => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn is_img_open_tag(tag_inner: &str) -> bool {
+    let bytes = tag_inner.as_bytes();
+    if bytes.len() < 3 || !bytes[..3].eq_ignore_ascii_case(b"img") {
+        return false;
+    }
+    match bytes.get(3) {
+        None => true,
+        Some(b) => b.is_ascii_whitespace() || *b == b'/',
+    }
+}
+
+/// 在 `<img ...>` 的 `tag_inner` 中查找指定属性（忽略大小写）值的字节范围（不含引号）。
+fn find_html_attr_value_span(tag_inner: &str, attr_name: &str) -> Option<(usize, usize)> {
+    let bytes = tag_inner.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    // 跳过标签名（例如 `img`）。
+    while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'/' {
+        i += 1;
+    }
+    while i < len {
+        while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let name_start = i;
+        while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' && bytes[i] != b'/' {
+            i += 1;
+        }
+        let name_end = i;
+        if name_start == name_end {
+            i += 1;
+            continue;
+        }
+        let name = &tag_inner[name_start..name_end];
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let (val_start, val_end, next_i) = if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let quote = bytes[i];
+            let vs = i + 1;
+            let mut j = vs;
+            while j < len && bytes[j] != quote {
+                j += 1;
+            }
+            if j >= len {
+                return None;
+            }
+            (vs, j, j + 1)
+        } else {
+            let vs = i;
+            let mut j = vs;
+            while j < len && !bytes[j].is_ascii_whitespace() && bytes[j] != b'>' {
+                j += 1;
+            }
+            // 无引号属性结尾的 `/>` 不属于属性值的一部分。
+            let ve = if j > vs && bytes[j - 1] == b'/' {
+                j - 1
+            } else {
+                j
+            };
+            (vs, ve, j)
+        };
+        if name.eq_ignore_ascii_case(attr_name) {
+            return Some((val_start, val_end));
+        }
+        i = next_i;
+    }
+    None
+}
+
+fn strip_html_inline_image_tags(body: &str, id: u32) -> String {
+    let target = format!("kitemail-inline://{id}");
+    let bytes = body.as_bytes();
+    let mut out = String::with_capacity(body.len());
+    let mut cursor = 0usize;
+    while cursor < body.len() {
+        let Some(rel_lt) = body[cursor..].find('<') else {
+            out.push_str(&body[cursor..]);
+            break;
+        };
+        let tag_start = cursor + rel_lt;
+        out.push_str(&body[cursor..tag_start]);
+        let Some(tag_end) = find_img_tag_end_quote_aware(bytes, tag_start + 1) else {
+            out.push_str(&body[tag_start..]);
+            break;
+        };
+        let inner = &body[tag_start + 1..tag_end];
+        if is_img_open_tag(inner) {
+            if let Some((vs, ve)) = find_html_attr_value_span(inner, "src") {
+                if inner[vs..ve].trim().eq_ignore_ascii_case(&target) {
+                    cursor = tag_end + 1;
+                    continue;
+                }
+            }
+        }
+        out.push_str(&body[tag_start..=tag_end]);
+        cursor = tag_end + 1;
+    }
+    out
+}
+
+/// 删除正文中精确匹配 `id` 的 Markdown 占位符（`![...](kitemail-inline://{id})`）
+/// 与 HTML `<img ... src="kitemail-inline://{id}">` 标签（不影响其他 ID，如 `1` 不会误删 `10`）。
 pub(crate) fn strip_inline_image_placeholders(body: &str, id: u32) -> String {
     let needle = format!("](kitemail-inline://{id})");
     let mut out = String::with_capacity(body.len());
@@ -897,7 +1076,183 @@ pub(crate) fn strip_inline_image_placeholders(body: &str, id: u32) -> String {
         rest = &rest[end..];
     }
     out.push_str(rest);
+    strip_html_inline_image_tags(&out, id)
+}
+
+/// 保存本地草稿前把内存中的 `kitemail-inline://{id}` 占位符物化为 `data:` URI，
+/// 避免关闭/重开草稿后内联图片字节丢失变成死链。
+pub(crate) fn materialize_inline_images_for_draft(
+    body: &str,
+    format: ComposeFormat,
+    images: &[ComposeInlineImage],
+) -> String {
+    if images.is_empty() {
+        return body.to_string();
+    }
+    if format == ComposeFormat::Html {
+        return resolve_inline_images_in_html(body, images);
+    }
+    const PREFIX: &str = "](kitemail-inline://";
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body;
+    while let Some(mid_pos) = rest.find(PREFIX) {
+        let before = &rest[..mid_pos];
+        let after_prefix = &rest[mid_pos + PREFIX.len()..];
+        let Some(close_rel) = after_prefix.find(')') else {
+            out.push_str(rest);
+            return out;
+        };
+        let raw_id = after_prefix[..close_rel].trim();
+        let after_close = &after_prefix[close_rel + 1..];
+        let valid_md_image = before.rfind("![").is_some_and(|open| {
+            !before[open + 2..].contains('\n') && !before[open + 2..].contains(']')
+        });
+        if valid_md_image {
+            if let Ok(id) = raw_id.parse::<u32>() {
+                if let Some(img) = images.iter().find(|img| img.id == id) {
+                    if let Some(data_uri) =
+                        kitemail_mail_core::inline::encode_inline_data_uri(&img.mime, &img.bytes)
+                    {
+                        out.push_str(before);
+                        out.push_str("](");
+                        out.push_str(&data_uri);
+                        out.push(')');
+                        rest = after_close;
+                        continue;
+                    }
+                }
+            }
+        }
+        let end = mid_pos + PREFIX.len() + close_rel + 1;
+        out.push_str(&rest[..end]);
+        rest = after_close;
+    }
+    out.push_str(rest);
     out
+}
+
+/// 打开本地草稿时把正文里的安全位图 `data:` URI 还原为内存 `inline_images` 与
+/// `kitemail-inline://{id}` 占位符，避免编辑区充满超长 base64 文本。
+pub(crate) fn hydrate_inline_images_from_draft(
+    body: &str,
+    format: ComposeFormat,
+) -> (String, Vec<ComposeInlineImage>, u32) {
+    if format == ComposeFormat::Plain {
+        return (body.to_string(), Vec::new(), 1);
+    }
+    let mut images: Vec<ComposeInlineImage> = Vec::new();
+    let mut next_id: u32 = 1;
+    let mut push_decoded = |mime: &'static str, bytes: Vec<u8>| -> u32 {
+        let id = next_id;
+        next_id = id.saturating_add(1);
+        let ext = inline_image_ext_from_mime(mime);
+        images.push(ComposeInlineImage {
+            id,
+            filename: format!("内联图片-{id}.{ext}"),
+            mime: mime.to_string(),
+            bytes,
+        });
+        id
+    };
+
+    if format == ComposeFormat::Html {
+        let bytes = body.as_bytes();
+        let mut out = String::with_capacity(body.len());
+        let mut cursor = 0usize;
+        while cursor < body.len() {
+            let Some(rel_lt) = body[cursor..].find('<') else {
+                out.push_str(&body[cursor..]);
+                break;
+            };
+            let tag_start = cursor + rel_lt;
+            out.push_str(&body[cursor..tag_start]);
+            let Some(tag_end) = find_img_tag_end_quote_aware(bytes, tag_start + 1) else {
+                out.push_str(&body[tag_start..]);
+                break;
+            };
+            let inner = &body[tag_start + 1..tag_end];
+            if is_img_open_tag(inner) {
+                if let Some((vs, ve)) = find_html_attr_value_span(inner, "src") {
+                    let src_val = inner[vs..ve].trim();
+                    if let Some((mime, data)) =
+                        kitemail_mail_core::inline::decode_inline_data_uri(src_val)
+                    {
+                        let id = push_decoded(mime, data);
+                        out.push('<');
+                        out.push_str(&inner[..vs]);
+                        out.push_str(&format!("kitemail-inline://{id}"));
+                        out.push_str(&inner[ve..]);
+                        out.push('>');
+                        cursor = tag_end + 1;
+                        continue;
+                    }
+                }
+            }
+            out.push_str(&body[tag_start..=tag_end]);
+            cursor = tag_end + 1;
+        }
+        return (out, images, next_id);
+    }
+
+    const PREFIX: &str = "](data:";
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body;
+    while let Some(mid_pos) = rest.find(PREFIX) {
+        let before = &rest[..mid_pos];
+        let uri_start = mid_pos + 2; // 指向 `data:`
+        let after_marker = &rest[uri_start..];
+        let Some(close_rel) = after_marker.find(')') else {
+            out.push_str(rest);
+            return (out, images, next_id);
+        };
+        let raw_uri = &after_marker[..close_rel];
+        let after_close = &after_marker[close_rel + 1..];
+        let valid_md_image = before.rfind("![").is_some_and(|open| {
+            !before[open + 2..].contains('\n') && !before[open + 2..].contains(']')
+        });
+        if valid_md_image {
+            if let Some((mime, data)) =
+                kitemail_mail_core::inline::decode_inline_data_uri(raw_uri.trim())
+            {
+                let id = push_decoded(mime, data);
+                out.push_str(before);
+                out.push_str(&format!("](kitemail-inline://{id})"));
+                rest = after_close;
+                continue;
+            }
+        }
+        out.push_str(&rest[..uri_start + close_rel + 1]);
+        rest = after_close;
+    }
+    out.push_str(rest);
+    (out, images, next_id)
+}
+
+/// 校验 PNG 魔数并按 chunk 结构裁剪到 `IEND` 结束位置（去除 Windows 剪贴板 `GlobalSize` 的尾随填充字节）。
+pub(crate) fn trim_valid_png_bytes(raw: &[u8]) -> Option<Vec<u8>> {
+    const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if raw.len() < PNG_SIG.len() || &raw[..PNG_SIG.len()] != PNG_SIG {
+        return None;
+    }
+    let mut offset = PNG_SIG.len();
+    while offset + 12 <= raw.len() {
+        let data_len = u32::from_be_bytes([
+            raw[offset],
+            raw[offset + 1],
+            raw[offset + 2],
+            raw[offset + 3],
+        ]) as usize;
+        let chunk_type = &raw[offset + 4..offset + 8];
+        let chunk_end = offset.checked_add(12)?.checked_add(data_len)?;
+        if chunk_end > raw.len() {
+            return None;
+        }
+        if chunk_type == b"IEND" {
+            return Some(raw[..chunk_end].to_vec());
+        }
+        offset = chunk_end;
+    }
+    None
 }
 
 /// 调用 `kitemail_mail_core::inline::resolve_inline_placeholders` 将 HTML 里的占位符替换为 `data:` URI。
@@ -960,9 +1315,13 @@ fn read_windows_clipboard_png() -> ClipboardPngRead {
     if ptr.is_null() {
         return ClipboardPngRead::NotFound;
     }
-    let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, size) }.to_vec();
+    let slice = unsafe { std::slice::from_raw_parts(ptr as *const u8, size) };
+    let valid_png = trim_valid_png_bytes(slice);
     unsafe {
         let _ = GlobalUnlock(hglobal);
     }
-    ClipboardPngRead::Ok(bytes)
+    match valid_png {
+        Some(bytes) => ClipboardPngRead::Ok(bytes),
+        None => ClipboardPngRead::NotFound,
+    }
 }

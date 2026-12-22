@@ -531,7 +531,11 @@ impl HylkiApp {
             cc_addr: self.compose_field_text(ComposeAddressField::Cc, cx),
             bcc_addr: self.compose_field_text(ComposeAddressField::Bcc, cx),
             subject: self.compose_subject.read(cx).value().to_string(),
-            body_text: self.compose_body.read(cx).value().to_string(),
+            body_text: materialize_inline_images_for_draft(
+                self.compose_body.read(cx).value().as_ref(),
+                self.compose_format,
+                &self.compose_session.inline_images,
+            ),
             in_reply_to: self.compose_session.compose_in_reply_to.clone(),
             from_addr: self.compose_from_addr.clone(),
             reply_to: self.compose_reply_to.read(cx).value().to_string(),
@@ -1120,7 +1124,6 @@ impl HylkiApp {
         self.compose_session.compose_draft_id = Some(draft.id);
         self.compose_session.compose_in_reply_to = draft.in_reply_to.clone();
         self.compose_attachments = draft.attachment_paths.clone();
-        self.clear_compose_inline_images();
         self.compose_confirm_discard = false;
         self.compose_attachment_reminder = None;
         self.compose_session.pending_forward_msg_id = None;
@@ -1138,8 +1141,12 @@ impl HylkiApp {
         // WP-10-3：草稿里记着正文格式，按原格式打开，避免把 Markdown 源当成纯文本。
         self.compose_format = ComposeFormat::from_str_lossy(&draft.body_format);
         self.compose_quoted_html = None;
+        let (hydrated_body, hydrated_images, next_inline_id) =
+            hydrate_inline_images_from_draft(&draft.body_text, self.compose_format);
+        self.compose_session.inline_images = hydrated_images;
+        self.compose_session.next_inline_image_id = next_inline_id;
         self.compose_body
-            .update(cx, |s, cx| s.set_value(draft.body_text.clone(), window, cx));
+            .update(cx, |s, cx| s.set_value(hydrated_body, window, cx));
         // WP-10-4：草稿自带头与正文，整栏呈现。
         self.begin_compose_session(false, cx);
         self.right_mode = RightPaneMode::Compose;

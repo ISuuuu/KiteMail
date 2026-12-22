@@ -814,6 +814,12 @@ pub(crate) fn render_receipt_card<V: 'static>(
         )
 }
 
+/// 判定附件是否为日历邀请（扩展名 `.ics` 或 MIME 为 `text/calendar`，均忽略大小写）。
+pub(crate) fn is_ics_attachment(att: &AttachmentMeta) -> bool {
+    att.filename.to_ascii_lowercase().ends_with(".ics")
+        || att.mime_type.eq_ignore_ascii_case("text/calendar")
+}
+
 /// 解析日历邀请：优先使用已由核心层提取的结构化 `invite`，仅当为空且正文包含
 /// `BEGIN:VCALENDAR` 时回退解析正文文本。
 pub(crate) fn resolve_detected_invite<'a>(
@@ -1408,6 +1414,34 @@ mod tests {
             invite_disabled_reason(Some(&no_org)),
             "此日程邀请缺少组织者邮箱，无法直接发送回复"
         );
+    }
+
+    #[test]
+    fn is_ics_attachment_matches_extension_and_text_calendar_mime() {
+        let by_ext = AttachmentMeta {
+            id: 1,
+            filename: "invite.ICS".to_string(),
+            mime_type: "application/octet-stream".to_string(),
+            size_bytes: 100,
+            downloaded: false,
+        };
+        let by_mime = AttachmentMeta {
+            id: 2,
+            filename: "calendar_part".to_string(),
+            mime_type: "Text/Calendar".to_string(),
+            size_bytes: 100,
+            downloaded: false,
+        };
+        let plain = AttachmentMeta {
+            id: 3,
+            filename: "notes.txt".to_string(),
+            mime_type: "text/plain".to_string(),
+            size_bytes: 100,
+            downloaded: true,
+        };
+        assert!(is_ics_attachment(&by_ext));
+        assert!(is_ics_attachment(&by_mime));
+        assert!(!is_ics_attachment(&plain));
     }
 
     #[test]

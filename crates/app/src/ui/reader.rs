@@ -31,8 +31,8 @@ use crate::theme;
 use crate::ui::attachment_drawer::{self, AttachmentDrawerDrag, DrawerAttachment};
 use crate::ui::preferences::PrefTab;
 use crate::ui::reader_shared::{
-    self, action_button, render_attachment_chip, render_find_bar, render_invite_banner,
-    render_pgp_status_banner, render_quote_section, render_receipt_card,
+    self, action_button, is_ics_attachment, render_attachment_chip, render_find_bar,
+    render_invite_banner, render_pgp_status_banner, render_quote_section, render_receipt_card,
     render_remote_images_banner, render_spoof_banner, render_trust_badge, resolve_detected_invite,
     resolve_reader_body, trust_badge_info, LinkPreviewTooltip, ReaderBodyInput,
     ToolbarMenuOpenHandler,
@@ -358,9 +358,7 @@ fn render_message_card(
     let trust_badge = trust_badge_info(&spoof, p);
     let spoof_banner = spoof.banner;
     let detected_invite = resolve_detected_invite(invite, body_text).map(|c| c.into_owned());
-    let has_ics_attachment = attachments
-        .iter()
-        .any(|a| a.filename.to_ascii_lowercase().ends_with(".ics"));
+    let has_ics_attachment = attachments.iter().any(is_ics_attachment);
 
     // 折叠态：紧凑显示展开箭头 + 头像 + 发件人 + 单行摘要 + 时间 + 更多菜单。
     if is_collapsed {

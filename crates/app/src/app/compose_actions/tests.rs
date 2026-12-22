@@ -718,3 +718,150 @@ fn compose_markup_heading_hr_table_and_inline_image() {
     assert_eq!(format_inline_image_size(1025), "2 KB");
     assert_eq!(format_inline_image_size(2 * 1024 * 1024), "2.0 MB");
 }
+
+#[test]
+fn html_mode_inline_image_insert_resolve_and_strip_exact_id() {
+    let mut images = Vec::new();
+    let mut next_id = 1u32;
+    let (id1, tag1) = push_compose_inline_image_for_format(
+        &mut images,
+        &mut next_id,
+        "a.png".to_string(),
+        "图 \"1\" & <x>".to_string(),
+        "image/png",
+        vec![1, 2, 3],
+        ComposeFormat::Html,
+    )
+    .expect("insert id 1");
+    assert_eq!(id1, 1);
+    assert_eq!(
+        tag1,
+        "<img src=\"kitemail-inline://1\" alt=\"图 &quot;1&quot; &amp; &lt;x&gt;\">"
+    );
+    // 再插一个 id=10 验证精确剥离不会误删
+    let mut next_id_10 = 10u32;
+    let (id10, tag10) = push_compose_inline_image_for_format(
+        &mut images,
+        &mut next_id_10,
+        "b.png".to_string(),
+        "图10".to_string(),
+        "image/png",
+        vec![4, 5, 6],
+        ComposeFormat::Html,
+    )
+    .expect("insert id 10");
+    assert_eq!(id10, 10);
+
+    let body = format!(
+        "<p>{tag1}<img alt='x' src='kitemail-inline://1'/><img src=kitemail-inline://1>{tag10}![md](kitemail-inline://1)![md10](kitemail-inline://10)</p>"
+    );
+    let resolved = resolve_inline_images_in_html(&body, &images);
+    let (_, cid_images) = kitemail_mail_core::inline::extract_data_images(&resolved);
+    assert_eq!(cid_images.len(), 2);
+
+    let stripped = strip_inline_image_placeholders(&body, 1);
+    assert!(!stripped.contains("kitemail-inline://1\""), "{stripped}");
+    assert!(!stripped.contains("kitemail-inline://1'"), "{stripped}");
+    assert!(!stripped.contains("src=kitemail-inline://1>"), "{stripped}");
+    assert!(
+        !stripped.contains("![md](kitemail-inline://1)"),
+        "{stripped}"
+    );
+    assert!(stripped.contains(&tag10), "{stripped}");
+    assert!(
+        stripped.contains("![md10](kitemail-inline://10)"),
+        "{stripped}"
+    );
+}
+
+#[test]
+fn inline_images_round_trip_through_draft_materialize_and_hydrate() {
+    let png_bytes = vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4];
+    let images = vec![ComposeInlineImage {
+        id: 7,
+        filename: "shot.png".to_string(),
+        mime: "image/png".to_string(),
+        bytes: png_bytes.clone(),
+    }];
+
+    // Markdown 模式往返 + SVG 不被还原
+    let md_body =
+        "前文 ![截图](kitemail-inline://7) ![svg](data:image/svg+xml;base64,PHN2Zy8+) 后文";
+    let saved_md = materialize_inline_images_for_draft(md_body, ComposeFormat::Markdown, &images);
+    assert!(saved_md.contains("data:image/png;base64,"), "{saved_md}");
+    assert!(!saved_md.contains("kitemail-inline://7"), "{saved_md}");
+
+    let (hydrated_md, restored_md, next_md) =
+        hydrate_inline_images_from_draft(&saved_md, ComposeFormat::Markdown);
+    assert_eq!(next_md, 2);
+    assert_eq!(restored_md.len(), 1);
+    assert_eq!(restored_md[0].id, 1);
+    assert_eq!(restored_md[0].mime, "image/png");
+    assert_eq!(restored_md[0].bytes, png_bytes);
+    assert!(
+        hydrated_md.contains("![截图](kitemail-inline://1)"),
+        "{hydrated_md}"
+    );
+    assert!(
+        hydrated_md.contains("data:image/svg+xml;base64,PHN2Zy8+"),
+        "{hydrated_md}"
+    );
+
+    // HTML 模式往返 + SVG 不被还原
+    let html_body =
+        "<p><img src=\"kitemail-inline://7\" alt=\"截图\"><img src=\"data:image/svg+xml;base64,PHN2Zy8+\"></p>";
+    let saved_html = materialize_inline_images_for_draft(html_body, ComposeFormat::Html, &images);
+    assert!(
+        saved_html.contains("src=\"data:image/png;base64,"),
+        "{saved_html}"
+    );
+    let (hydrated_html, restored_html, next_html) =
+        hydrate_inline_images_from_draft(&saved_html, ComposeFormat::Html);
+    assert_eq!(next_html, 2);
+    assert_eq!(restored_html.len(), 1);
+    assert_eq!(restored_html[0].bytes, png_bytes);
+    assert!(
+        hydrated_html.contains("src=\"kitemail-inline://1\""),
+        "{hydrated_html}"
+    );
+    assert!(
+        hydrated_html.contains("data:image/svg+xml;base64,PHN2Zy8+"),
+        "{hydrated_html}"
+    );
+
+    // Plain 模式直接透传，不解析 data URI
+    let (plain_out, plain_imgs, plain_next) =
+        hydrate_inline_images_from_draft(&saved_md, ComposeFormat::Plain);
+    assert_eq!(plain_out, saved_md);
+    assert!(plain_imgs.is_empty());
+    assert_eq!(plain_next, 1);
+}
+
+#[test]
+fn trim_valid_png_bytes_trims_trailing_padding_and_rejects_invalid_data() {
+    let mut valid = Vec::from(b"\x89PNG\r\n\x1a\n".as_slice());
+    // IHDR chunk (0 data bytes for minimal structural test)
+    valid.extend_from_slice(&0u32.to_be_bytes());
+    valid.extend_from_slice(b"IHDR");
+    valid.extend_from_slice(&[0, 0, 0, 0]);
+    // IEND chunk (0 data bytes)
+    valid.extend_from_slice(&0u32.to_be_bytes());
+    valid.extend_from_slice(b"IEND");
+    valid.extend_from_slice(&[0xae, 0x42, 0x60, 0x82]);
+    let expected_len = valid.len();
+
+    // 追加 Windows GlobalSize 可能带的尾随填充字节
+    let mut padded = valid.clone();
+    padded.extend_from_slice(&[0u8; 23]);
+    assert_eq!(trim_valid_png_bytes(&padded), Some(valid));
+    assert_eq!(expected_len, 8 + 12 + 12);
+
+    // 非 PNG 头 / 缺少 IEND / chunk 越界
+    assert!(trim_valid_png_bytes(b"not a png at all").is_none());
+    assert!(trim_valid_png_bytes(&padded[..expected_len - 1]).is_none());
+    let mut truncated = Vec::from(b"\x89PNG\r\n\x1a\n".as_slice());
+    truncated.extend_from_slice(&100u32.to_be_bytes());
+    truncated.extend_from_slice(b"IHDR");
+    truncated.extend_from_slice(&[0u8; 4]);
+    assert!(trim_valid_png_bytes(&truncated).is_none());
+}

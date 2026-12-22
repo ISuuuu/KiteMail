@@ -181,10 +181,11 @@ fn remote_contact_source_id(contact: &KnownContact) -> Option<u32> {
 
 fn remote_edit_target(contact: &KnownContact) -> Option<ContactSaveTarget> {
     let source_id = remote_contact_source_id(contact)?;
-    let existing_href = {
-        let trimmed = contact.remote_href.trim();
-        (!trimmed.is_empty()).then(|| trimmed.to_string())
-    };
+    let trimmed_href = contact.remote_href.trim();
+    if trimmed_href.is_empty() {
+        return None;
+    }
+    let existing_href = Some(trimmed_href.to_string());
     let existing_etag = {
         let trimmed = contact.remote_etag.trim();
         (!trimmed.is_empty()).then(|| trimmed.to_string())
@@ -313,6 +314,23 @@ struct ContactsFeedback {
     message: SharedString,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContactBadgeKind {
+    Custom,
+    Cloud,
+    Count(usize),
+}
+
+impl ContactBadgeKind {
+    fn label(self) -> SharedString {
+        match self {
+            Self::Custom => SharedString::from(tr("自定义", "Custom")),
+            Self::Cloud => SharedString::from(tr("云端", "Cloud")),
+            Self::Count(n) => SharedString::from(n.to_string()),
+        }
+    }
+}
+
 /// 预计算的联系人列表虚拟行视图模型，避免滚动/重绘热路径重复构造字符串。
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ContactRowViewModel {
@@ -320,7 +338,7 @@ struct ContactRowViewModel {
     name: SharedString,
     email: SharedString,
     custom: bool,
-    badge_text: SharedString,
+    badge: ContactBadgeKind,
 }
 
 /// 联系人视图状态（独立 Entity，由 HylkiApp 挂载）。
@@ -779,7 +797,7 @@ impl ContactsState {
                     organization,
                     job_title,
                     birthday,
-                    groups,
+                    groups: Vec::new(),
                 });
             }
         }
@@ -950,19 +968,19 @@ fn build_row_view_models(
         .iter()
         .filter_map(|&contact_ix| {
             let contact = contacts.get(contact_ix)?;
-            let badge_text = if contact.custom {
-                SharedString::from(tr("自定义", "Custom"))
+            let badge = if contact.custom {
+                ContactBadgeKind::Custom
             } else if remote_contact_source_id(contact).is_some() && contact.message_count == 0 {
-                SharedString::from(tr("云端", "Cloud"))
+                ContactBadgeKind::Cloud
             } else {
-                SharedString::from(contact.message_count.to_string())
+                ContactBadgeKind::Count(contact.message_count)
             };
             Some(ContactRowViewModel {
                 contact_ix,
                 name: SharedString::from(contact.name.clone()),
                 email: SharedString::from(contact.email.clone()),
                 custom: contact.custom,
-                badge_text,
+                badge,
             })
         })
         .collect()
@@ -1032,7 +1050,7 @@ fn contact_row(
                     pill.bg(accent_soft).text_color(muted_fg)
                 })
                 // F-5：自定义联系人以「自定义」徽标标注来源（替代邮件数胶囊）。
-                .child(row.badge_text.clone()),
+                .child(row.badge.label()),
         )
 }
 
@@ -1695,7 +1713,13 @@ impl Render for ContactsState {
                                         .compact()
                                         .label(tr("编辑（同步至服务器）", "Edit (Sync to Server)"))
                                         .icon(IconName::Pencil)
-                                        .disabled(self.demo_mode)
+                                        .disabled(self.demo_mode || remote_href.is_empty())
+                                        .when(remote_href.is_empty(), |b| {
+                                            b.tooltip(tr(
+                                                "缺少远端资源地址，请先刷新通讯录",
+                                                "Missing remote address; refresh contacts first",
+                                            ))
+                                        })
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.open_remote_edit_editor(
                                                 &remote_edit_contact,
@@ -2015,20 +2039,22 @@ impl Render for ContactsState {
                                                             .child(Input::new(&editor.title_input)),
                                                     ),
                                             )
-                                            .child(
-                                                v_flex()
-                                                    .gap_1()
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(p.text_muted)
-                                                            .child(tr(
-                                                                "分组标签（逗号分隔）",
-                                                                "Groups (comma-separated)",
-                                                            )),
-                                                    )
-                                                    .child(Input::new(&editor.groups_input)),
-                                            )
+                                            .when(!is_remote_target, |col| {
+                                                col.child(
+                                                    v_flex()
+                                                        .gap_1()
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(p.text_muted)
+                                                                .child(tr(
+                                                                    "分组标签（逗号分隔）",
+                                                                    "Groups (comma-separated)",
+                                                                )),
+                                                        )
+                                                        .child(Input::new(&editor.groups_input)),
+                                                )
+                                            })
                                             .child(
                                                 v_flex()
                                                     .gap_1()
@@ -2554,10 +2580,10 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].contact_ix, 1);
         assert_eq!(rows[0].name.as_ref(), "Alice");
-        assert_eq!(rows[0].badge_text.as_ref(), "12");
+        assert_eq!(rows[0].badge.label().as_ref(), "12");
         assert!(!rows[0].custom);
         assert_eq!(rows[1].contact_ix, 0);
-        assert_eq!(rows[1].badge_text.as_ref(), "自定义");
+        assert_eq!(rows[1].badge.label().as_ref(), "自定义");
         assert!(rows[1].custom);
     }
 
@@ -2683,9 +2709,15 @@ mod tests {
         };
         let list = [local_custom, remote_a.clone(), remote_b, mail_only.clone()];
 
-        // 仅 remote_synced && remote_source_id.is_some() 识别为远端可同步联系人。
+        // 仅 remote_synced && remote_source_id.is_some() 识别为远端可同步联系人；
+        // 旧缓存缺少 remote_href 时不得返回新建目标，避免误造重复联系人。
         assert_eq!(remote_contact_source_id(&mail_only), None);
         assert_eq!(remote_edit_target(&mail_only), None);
+        let remote_missing_href = KnownContact {
+            remote_href: "   ".to_string(),
+            ..remote_a.clone()
+        };
+        assert_eq!(remote_edit_target(&remote_missing_href), None);
         assert_eq!(
             remote_edit_target(&remote_a),
             Some(ContactSaveTarget::Remote {
@@ -2757,9 +2789,9 @@ mod tests {
 
         // 行视图模型：纯远端且无往来邮件时显示「云端」。
         let rows = build_row_view_models(&list, &[0, 1, 3]);
-        assert_eq!(rows[0].badge_text.as_ref(), "自定义");
-        assert_eq!(rows[1].badge_text.as_ref(), "云端");
-        assert_eq!(rows[2].badge_text.as_ref(), "5");
+        assert_eq!(rows[0].badge.label().as_ref(), "自定义");
+        assert_eq!(rows[1].badge.label().as_ref(), "云端");
+        assert_eq!(rows[2].badge.label().as_ref(), "5");
     }
 
     #[test]

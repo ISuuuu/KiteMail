@@ -407,6 +407,7 @@ impl HylkiApp {
             undo_requested: false,
             commit_requested: false,
             sending_now: false,
+            inline_images: self.compose_session.inline_images.clone(),
             enqueue_failed: None,
         };
 
@@ -934,7 +935,14 @@ impl HylkiApp {
         self.compose_session.compose_draft_id = None;
         self.compose_session.compose_in_reply_to = pending.draft.in_reply_to.clone();
         self.compose_attachments = pending.draft.attachment_paths.clone();
-        self.clear_compose_inline_images();
+        self.compose_session.inline_images = pending.inline_images.clone();
+        self.compose_session.next_inline_image_id = pending
+            .inline_images
+            .iter()
+            .map(|img| img.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
         self.begin_compose_autosave_tracking();
         self.compose_show_cc_bcc = !pending.draft.cc.trim().is_empty()
             || !pending.draft.bcc.trim().is_empty()

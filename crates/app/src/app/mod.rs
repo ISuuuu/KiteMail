@@ -2963,6 +2963,11 @@ impl HylkiApp {
         crate::i18n::set_language_pref(&self.prefs.language);
         let next_locale = crate::i18n::current_locale();
         if self.prefs.language != prev.language || prev_locale != next_locale {
+            if let Some(ref tray) = self.tray {
+                tray.set_tooltip(crate::tray::format_tray_tooltip(
+                    self.unified_unread_count(),
+                ));
+            }
             cx.refresh_windows();
             self.with_settings_window(cx, |_, _, cx| cx.notify());
         }

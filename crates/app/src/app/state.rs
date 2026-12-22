@@ -1165,6 +1165,8 @@ pub(crate) struct PendingSend {
     pub(crate) commit_requested: bool,
     /// 已点击立即发送或倒计时到期，等待 Worker 确认。
     pub(crate) sending_now: bool,
+    /// 随发件保留的内联图片字节（撤销发送回填编辑区时恢复，避免占位符失效）。
+    pub(crate) inline_images: Vec<ComposeInlineImage>,
     /// 入队失败且无法写回草稿表时的内存兜底错误文案；存在时阻断退出。
     pub(crate) enqueue_failed: Option<SharedString>,
 }

@@ -99,6 +99,29 @@ where
 
 const INLINE_PLACEHOLDER_SCHEME: &str = "kitemail-inline://";
 
+/// 将安全位图 MIME 与字节编码为 `data:<mime>;base64,...`（供草稿持久化与占位符替换共用）。
+///
+/// 仅允许 `image/png`、`image/jpeg`（含 `image/jpg` 归一化）、`image/gif`、`image/webp`，
+/// 且要求字节数在 `1..=MAX_INLINE_BYTES` 范围内。
+pub fn encode_inline_data_uri(mime: &str, bytes: &[u8]) -> Option<String> {
+    let mime = allowed_placeholder_mime(mime)?;
+    if bytes.is_empty() || bytes.len() > MAX_INLINE_BYTES {
+        return None;
+    }
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    Some(format!("data:{mime};base64,{encoded}"))
+}
+
+/// 将 `data:image/...;base64,...` 解码为安全位图 `(mime, bytes)`（供草稿重开还原内联图片使用）。
+///
+/// 仅允许 `image/png`、`image/jpeg`、`image/gif`、`image/webp`，拦截 `image/svg+xml`、
+/// 非法 base64 以及空或超限（`> MAX_INLINE_BYTES`）数据。
+pub fn decode_inline_data_uri(uri: &str) -> Option<(&'static str, Vec<u8>)> {
+    let (mime, data) = image_from_data_uri(uri)?;
+    let static_mime = allowed_placeholder_mime(&mime)?;
+    Some((static_mime, data))
+}
+
 fn data_uri_from_placeholder<'a, F>(value: &str, lookup: &mut F) -> Option<String>
 where
     F: FnMut(&str) -> Option<(&'a str, &'a [u8])>,
@@ -117,12 +140,7 @@ where
         return None;
     }
     let (mime, bytes) = lookup(id)?;
-    let mime = allowed_placeholder_mime(mime)?;
-    if bytes.is_empty() || bytes.len() > MAX_INLINE_BYTES {
-        return None;
-    }
-    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
-    Some(format!("data:{mime};base64,{encoded}"))
+    encode_inline_data_uri(mime, bytes)
 }
 
 fn allowed_placeholder_mime(mime: &str) -> Option<&'static str> {
@@ -660,5 +678,35 @@ mod tests {
             out.contains(&format!("src=\"data:image/jpeg;base64,{PNG}\"")),
             "{out}"
         );
+    }
+
+    #[test]
+    fn encode_and_decode_inline_data_uri_round_trips_and_guards() {
+        let png_bytes = base64::engine::general_purpose::STANDARD
+            .decode(PNG)
+            .unwrap();
+        let uri = encode_inline_data_uri("image/jpg", &png_bytes).expect("encode jpeg");
+        assert!(uri.starts_with("data:image/jpeg;base64,"), "{uri}");
+        let (mime, decoded) = decode_inline_data_uri(&uri).expect("decode jpeg");
+        assert_eq!(mime, "image/jpeg");
+        assert_eq!(decoded, png_bytes);
+
+        let png_uri = encode_inline_data_uri("image/png", &png_bytes).expect("encode png");
+        let (mime, decoded) = decode_inline_data_uri(&png_uri).expect("decode png");
+        assert_eq!(mime, "image/png");
+        assert_eq!(decoded, png_bytes);
+
+        let oversized = vec![1u8; MAX_INLINE_BYTES + 1];
+        assert!(encode_inline_data_uri("image/png", &oversized).is_none());
+        assert!(encode_inline_data_uri("image/png", &[]).is_none());
+        assert!(encode_inline_data_uri("image/svg+xml", b"<svg/>").is_none());
+        assert!(encode_inline_data_uri("image/bmp", &png_bytes).is_none());
+
+        assert!(decode_inline_data_uri("data:image/svg+xml;base64,PHN2Zy8+").is_none());
+        assert!(decode_inline_data_uri("data:image/bmp;base64,AAAA").is_none());
+        assert!(decode_inline_data_uri("data:image/png;base64,!!!!").is_none());
+        assert!(decode_inline_data_uri("data:image/png;base64,").is_none());
+        let big_b64 = base64::engine::general_purpose::STANDARD.encode(&oversized);
+        assert!(decode_inline_data_uri(&format!("data:image/png;base64,{big_b64}")).is_none());
     }
 }

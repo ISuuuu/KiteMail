@@ -32,11 +32,11 @@ use crate::app::{
 use crate::theme;
 use crate::ui::preferences::PrefTab;
 use crate::ui::reader_shared::{
-    self, apply_find_highlights, build_toolbar_menu, render_attachment_chip, render_find_bar,
-    render_invite_banner, render_pgp_status_banner, render_quote_section, render_receipt_card,
-    render_remote_images_banner, render_spoof_banner, render_trust_badge, resolve_detected_invite,
-    resolve_reader_body, trust_badge_info, CachedReaderBody, LinkPreviewTooltip, ReaderBodyInput,
-    ToolbarMenuOpenHandler, WebViewController,
+    self, apply_find_highlights, build_toolbar_menu, is_ics_attachment, render_attachment_chip,
+    render_find_bar, render_invite_banner, render_pgp_status_banner, render_quote_section,
+    render_receipt_card, render_remote_images_banner, render_spoof_banner, render_trust_badge,
+    resolve_detected_invite, resolve_reader_body, trust_badge_info, CachedReaderBody,
+    LinkPreviewTooltip, ReaderBodyInput, ToolbarMenuOpenHandler, WebViewController,
 };
 use crate::ui::toast::{self, ToastAction, ToastActionKind, ToastKind, WindowToastQueue};
 use crate::ui::{
@@ -1611,17 +1611,12 @@ impl Render for MessageWindow {
             .when(
                 d.invite.is_some()
                     || d.body_text.contains("BEGIN:VCALENDAR")
-                    || d.attachments
-                        .iter()
-                        .any(|a| a.filename.to_ascii_lowercase().ends_with(".ics")),
+                    || d.attachments.iter().any(is_ics_attachment),
                 |root| {
                     let detected_invite =
                         resolve_detected_invite(d.invite.as_ref(), &d.body_text)
                             .map(|c| c.into_owned());
-                    let has_ics_attachment = d
-                        .attachments
-                        .iter()
-                        .any(|a| a.filename.to_ascii_lowercase().ends_with(".ics"));
+                    let has_ics_attachment = d.attachments.iter().any(is_ics_attachment);
                     if detected_invite.is_none() && !has_ics_attachment {
                         return root;
                     }

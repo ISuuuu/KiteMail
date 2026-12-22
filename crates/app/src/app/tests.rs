@@ -1457,6 +1457,7 @@ fn send_toast_model_supports_multi_token_and_prioritizes_failed_recovery() {
         undo_requested: false,
         commit_requested: false,
         sending_now: false,
+        inline_images: Vec::new(),
         enqueue_failed: None,
     };
 

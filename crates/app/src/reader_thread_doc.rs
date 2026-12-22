@@ -22,7 +22,9 @@ use crate::app::{split_sender, ReceiptCardState};
 use crate::theme::{self, css_hex_color, HylkiPalette};
 use crate::ui::avatar::avatar_badge_spec;
 use crate::ui::reader::{first_snippet_line, format_raw_source, recipient_list};
-use crate::ui::reader_shared::{invite_can_reply, invite_disabled_reason, resolve_detected_invite};
+use crate::ui::reader_shared::{
+    invite_can_reply, invite_disabled_reason, is_ics_attachment, resolve_detected_invite,
+};
 use crate::ui::translate::{
     effective_thread_card_body, thread_card_tr_menu_attr, ReaderTranslationState,
 };
@@ -519,10 +521,7 @@ pub(crate) fn build_thread_document(ctx: &ThreadDocContext<'_>) -> (Vec<u8>, boo
         });
         let spoof_banner = card.spoof.banner.clone();
         let detected_invite = resolve_detected_invite(tm.invite.as_ref(), &tm.body_text);
-        let has_ics_attachment = tm
-            .attachments
-            .iter()
-            .any(|a| a.filename.to_ascii_lowercase().ends_with(".ics"));
+        let has_ics_attachment = tm.attachments.iter().any(is_ics_attachment);
 
         let (body_html_block, blocked_images) = if card.show_raw_source {
             let raw = format_raw_source(
