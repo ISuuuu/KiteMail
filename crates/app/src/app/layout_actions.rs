@@ -1,6 +1,7 @@
 //! 主窗口布局渲染、三栏拖拽、主题与专注模式、托盘/通知、应用锁屏与 Toast 队列。
 
 use super::*;
+use crate::i18n::{current_locale, tr, UiLocale};
 use gpui_kit::rems;
 
 // Ctrl+S：保存当前写信草稿（不退出写信页）。动作定义放在布局动作模块，
@@ -30,7 +31,11 @@ const UNLOCK_ATTEMPTS_BEFORE_COOLDOWN: u32 = 5;
 /// 密码错误尚未触发冷却时的反馈文案：明确提示剩余可尝试次数。
 fn failed_unlock_feedback(failed_attempts: u32) -> String {
     let remaining = UNLOCK_ATTEMPTS_BEFORE_COOLDOWN.saturating_sub(failed_attempts);
-    format!("锁屏密码错误，还可尝试 {remaining} 次")
+    if current_locale() == UiLocale::EnUs {
+        format!("Incorrect passcode; {remaining} attempts remaining")
+    } else {
+        format!("锁屏密码错误，还可尝试 {remaining} 次")
+    }
 }
 
 /// 在系统层面隐藏 / 恢复并前置一个 GPUI 独立窗口（用于锁屏时保护设置窗口）。
@@ -330,7 +335,11 @@ impl HylkiApp {
                     path.clone()
                 };
                 let error = if !dir.is_dir() {
-                    Some(format!("文件夹不存在: {}", dir.display()))
+                    Some(if current_locale() == UiLocale::EnUs {
+                        format!("Folder does not exist: {}", dir.display())
+                    } else {
+                        format!("文件夹不存在: {}", dir.display())
+                    })
                 } else {
                     #[cfg(windows)]
                     let res = std::process::Command::new(
@@ -340,8 +349,13 @@ impl HylkiApp {
                     .spawn();
                     #[cfg(not(windows))]
                     let res = std::process::Command::new("xdg-open").arg(&dir).spawn();
-                    res.err()
-                        .map(|e| format!("打开文件夹失败 ({}): {e}", dir.display()))
+                    res.err().map(|e| {
+                        if current_locale() == UiLocale::EnUs {
+                            format!("Failed to open folder ({}): {e}", dir.display())
+                        } else {
+                            format!("打开文件夹失败 ({}): {e}", dir.display())
+                        }
+                    })
                 };
                 if let Some(message) = error {
                     self.push_settings_or_main_toast(
@@ -546,7 +560,10 @@ impl HylkiApp {
             self.push_toast(
                 "notify-action-locked",
                 ToastKind::Info,
-                "应用已锁定，通知操作已忽略",
+                tr(
+                    "应用已锁定，通知操作已忽略",
+                    "App is locked; notification action ignored",
+                ),
                 None,
                 cx,
             );
@@ -606,7 +623,10 @@ impl HylkiApp {
         self.push_toast(
             "notify-action-stale",
             ToastKind::Info,
-            "通知引用的邮件已移动或失效",
+            tr(
+                "通知引用的邮件已移动或失效",
+                "The referenced message was moved or is unavailable",
+            ),
             None,
             cx,
         );
@@ -683,7 +703,7 @@ impl HylkiApp {
         self.push_toast(
             "notify-action-done",
             ToastKind::Success,
-            "已标记为已读",
+            tr("已标记为已读", "Marked as read"),
             None,
             cx,
         );
@@ -766,7 +786,10 @@ impl HylkiApp {
                         this.push_toast(
                             "notify-action-reply",
                             ToastKind::Info,
-                            "邮件正文尚未加载，请在阅读器中回复",
+                            tr(
+                                "邮件正文尚未加载，请在阅读器中回复",
+                                "Message body not loaded yet. Please reply in the reader.",
+                            ),
                             None,
                             cx,
                         );
@@ -1023,9 +1046,11 @@ impl HylkiApp {
                 let secs = d
                     .as_secs()
                     .saturating_add(if d.subsec_nanos() > 0 { 1 } else { 0 });
-                self.lock_error = Some(SharedString::from(format!(
-                    "密码错误次数过多，请 {secs} 秒后再试"
-                )));
+                self.lock_error = Some(SharedString::from(if current_locale() == UiLocale::EnUs {
+                    format!("Too many failed attempts. Try again in {secs}s")
+                } else {
+                    format!("密码错误次数过多，请 {secs} 秒后再试")
+                }));
                 cx.notify();
                 return;
             }
@@ -1033,7 +1058,10 @@ impl HylkiApp {
         }
         let passcode = self.lock_passcode_input.read(cx).value().to_string();
         if passcode.is_empty() {
-            self.lock_error = Some(SharedString::from("请输入锁屏密码"));
+            self.lock_error = Some(SharedString::from(tr(
+                "请输入锁屏密码",
+                "Please enter your lock passcode",
+            )));
             self.lock_input_needs_focus = true;
             cx.notify();
             return;
@@ -1090,9 +1118,12 @@ impl HylkiApp {
                     if cooldown > 0 {
                         app.lock_cooldown_until =
                             Some(Instant::now() + Duration::from_secs(cooldown));
-                        app.lock_error = Some(SharedString::from(format!(
-                            "密码错误次数过多，请 {cooldown} 秒后再试"
-                        )));
+                        app.lock_error =
+                            Some(SharedString::from(if current_locale() == UiLocale::EnUs {
+                                format!("Too many failed attempts. Try again in {cooldown}s")
+                            } else {
+                                format!("密码错误次数过多，请 {cooldown} 秒后再试")
+                            }));
                     } else {
                         app.lock_error = Some(SharedString::from(failed_unlock_feedback(
                             app.app_lock.lock_failed_attempts,
@@ -1386,7 +1417,10 @@ impl HylkiApp {
             self.push_toast(
                 "reader-hidden",
                 ToastKind::Info,
-                "阅读器已隐藏，按 Ctrl+Alt+1 重新打开",
+                tr(
+                    "阅读器已隐藏，按 Ctrl+Alt+1 重新打开",
+                    "Reader hidden. Press Ctrl+Alt+1 to reopen.",
+                ),
                 None,
                 cx,
             );
@@ -1537,7 +1571,10 @@ impl HylkiApp {
             self.push_toast(
                 "focus-mode",
                 ToastKind::Info,
-                "专注模式已开启（Ctrl+Shift+F 恢复）",
+                tr(
+                    "专注模式已开启（Ctrl+Shift+F 恢复）",
+                    "Focus Mode enabled (Ctrl+Shift+F to exit)",
+                ),
                 None,
                 cx,
             );
@@ -1622,7 +1659,10 @@ impl HylkiApp {
         let raw = self.pgp_passphrase_input.read(cx).value().to_string();
         if raw.is_empty() {
             if let Some(p) = self.pgp_passphrase_prompt.as_mut() {
-                p.error = Some(SharedString::from("请输入 OpenPGP 私钥口令"));
+                p.error = Some(SharedString::from(tr(
+                    "请输入 OpenPGP 私钥口令",
+                    "Please enter your OpenPGP passphrase",
+                )));
             }
             self.clear_pgp_passphrase_input(true, cx);
             cx.notify();
@@ -2342,15 +2382,22 @@ impl Render for HylkiApp {
                                             .text_base()
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                             .text_color(p.text)
-                                            .child(SharedString::from(format!(
-                                                "清空文件夹「{name}」？"
-                                            ))),
+                                            .child(SharedString::from(
+                                                if current_locale() == UiLocale::EnUs {
+                                                    format!("Empty folder \"{name}\"?")
+                                                } else {
+                                                    format!("清空文件夹「{name}」？")
+                                                },
+                                            )),
                                     )
                                     .child(
                                         div()
                                             .text_xs()
                                             .text_color(p.text_muted)
-                                            .child("其中的全部邮件将被永久删除，且无法恢复。"),
+                                            .child(tr(
+                                                "其中的全部邮件将被永久删除，且无法恢复。",
+                                                "All messages inside will be permanently deleted and cannot be recovered.",
+                                            )),
                                     )
                                     .child(
                                         h_flex()
@@ -2361,7 +2408,7 @@ impl Render for HylkiApp {
                                                 Button::new("empty-folder-cancel")
                                                     .outline()
                                                     .compact()
-                                                    .label("取消")
+                                                    .label(tr("取消", "Cancel"))
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.cancel_empty_folder(cx);
                                                     })),
@@ -2370,7 +2417,7 @@ impl Render for HylkiApp {
                                                 Button::new("empty-folder-confirm")
                                                     .danger()
                                                     .compact()
-                                                    .label("确认清空")
+                                                    .label(tr("确认清空", "Empty"))
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.confirm_empty_folder(cx);
                                                     })),
@@ -2420,13 +2467,18 @@ impl Render for HylkiApp {
                                             .text_base()
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                             .text_color(p.text)
-                                            .child(SharedString::from(format!(
-                                                "移除邮箱账号「{label}」？"
-                                            ))),
+                                            .child(SharedString::from(
+                                                if current_locale() == UiLocale::EnUs {
+                                                    format!("Remove mail account \"{label}\"?")
+                                                } else {
+                                                    format!("移除邮箱账号「{label}」？")
+                                                },
+                                            )),
                                     )
-                                    .child(div().text_xs().text_color(p.text_muted).child(
+                                    .child(div().text_xs().text_color(p.text_muted).child(tr(
                                         "将删除本地邮件缓存、配置与凭据管理器中的密钥，不影响服务器上的邮件。",
-                                    ))
+                                        "Local mail cache, settings, and stored credentials will be removed. Server messages are unaffected.",
+                                    )))
                                     .child(
                                         h_flex()
                                             .pt_2()
@@ -2436,7 +2488,7 @@ impl Render for HylkiApp {
                                                 Button::new("remove-account-cancel")
                                                     .outline()
                                                     .compact()
-                                                    .label("取消")
+                                                    .label(tr("取消", "Cancel"))
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.cancel_remove_account(cx);
                                                     })),
@@ -2445,7 +2497,7 @@ impl Render for HylkiApp {
                                                 Button::new("remove-account-confirm")
                                                     .danger()
                                                     .compact()
-                                                    .label("确认移除")
+                                                    .label(tr("确认移除", "Remove"))
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.confirm_remove_account(cx);
                                                     })),
@@ -3146,7 +3198,10 @@ impl Render for HylkiApp {
                                         div()
                                             .text_xs()
                                             .text_color(p.text_muted)
-                                            .child("口令仅经 --pinentry-mode loopback 瞬时传入本机 gpg，绝不落盘；也可交由系统 gpg-agent 缓存"),
+                                            .child(tr(
+                                                "口令仅经 --pinentry-mode loopback 瞬时传入本机 gpg，绝不落盘；也可交由系统 gpg-agent 缓存",
+                                                "Passphrase is passed transiently via --pinentry-mode loopback and never saved to disk.",
+                                            )),
                                     )
                                     .child(
                                         h_flex()
@@ -3157,7 +3212,7 @@ impl Render for HylkiApp {
                                                 Button::new("pgp-passphrase-cancel")
                                                     .outline()
                                                     .compact()
-                                                    .label("取消")
+                                                    .label(tr("取消", "Cancel"))
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.cancel_pgp_passphrase_prompt(cx);
                                                     })),
@@ -3166,7 +3221,7 @@ impl Render for HylkiApp {
                                                 Button::new("pgp-passphrase-submit")
                                                     .primary()
                                                     .compact()
-                                                    .label("解锁并继续")
+                                                    .label(tr("解锁并继续", "Unlock & Continue"))
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.submit_pgp_passphrase(cx);
                                                     })),
@@ -3225,7 +3280,7 @@ impl Render for HylkiApp {
                         div()
                             .text_xs()
                             .text_color(p.text_muted)
-                            .child("正在加载图片预览..."),
+                            .child(tr("正在加载图片预览...", "Loading image preview...")),
                     )
                     .into_any_element(),
                 DrawerImagePreviewStatus::Unsupported => v_flex()
@@ -3243,9 +3298,15 @@ impl Render for HylkiApp {
                             .text_xs()
                             .text_color(p.text_muted)
                             .child(if demo_mode {
-                                "演示模式下不支持内联图片预览"
+                                tr(
+                                    "演示模式下不支持内联图片预览",
+                                    "Inline image preview is unavailable in demo mode",
+                                )
                             } else {
-                                "当前图片格式暂不支持内联预览"
+                                tr(
+                                    "当前图片格式暂不支持内联预览",
+                                    "Inline preview is not supported for this image format",
+                                )
                             }),
                     )
                     .into_any_element(),
@@ -3348,7 +3409,7 @@ impl Render for HylkiApp {
                                                 .ghost()
                                                 .compact()
                                                 .icon(IconName::ArrowLeft)
-                                                .tooltip("上一张图片")
+                                                .tooltip(tr("上一张图片", "Previous Image"))
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.step_drawer_image_preview(-1, cx);
                                                 })),
@@ -3358,7 +3419,7 @@ impl Render for HylkiApp {
                                                 .ghost()
                                                 .compact()
                                                 .icon(IconName::ArrowRight)
-                                                .tooltip("下一张图片")
+                                                .tooltip(tr("下一张图片", "Next Image"))
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.step_drawer_image_preview(1, cx);
                                                 })),
@@ -3373,7 +3434,7 @@ impl Render for HylkiApp {
                                                     Button::new("drawer-lightbox-retry")
                                                         .primary()
                                                         .compact()
-                                                        .label("重试")
+                                                        .label(tr("重试", "Retry"))
                                                         .on_click(cx.listener(|this, _, _, cx| {
                                                             this.retry_drawer_image_preview(cx);
                                                         })),
@@ -3385,11 +3446,20 @@ impl Render for HylkiApp {
                                                     .compact()
                                                     .disabled(demo_mode)
                                                     .icon(IconName::FolderOpen)
-                                                    .label("用默认应用打开")
+                                                    .label(tr(
+                                                        "用默认应用打开",
+                                                        "Open with Default App",
+                                                    ))
                                                     .tooltip(if demo_mode {
-                                                        "演示模式下不支持打开附件"
+                                                        tr(
+                                                            "演示模式下不支持打开附件",
+                                                            "Opening attachments is unavailable in demo mode",
+                                                        )
                                                     } else {
-                                                        "使用系统默认应用打开"
+                                                        tr(
+                                                            "使用系统默认应用打开",
+                                                            "Open with the system default app",
+                                                        )
                                                     })
                                                     .on_click(cx.listener(
                                                         move |this, _, _, cx| {
@@ -3406,16 +3476,19 @@ impl Render for HylkiApp {
                                                     .disabled(demo_mode || saving)
                                                     .icon(IconName::Download)
                                                     .label(if saving {
-                                                        "保存中…"
+                                                        tr("保存中…", "Saving…")
                                                     } else {
-                                                        "保存"
+                                                        tr("保存", "Save")
                                                     })
                                                     .tooltip(if demo_mode {
-                                                        "演示模式下不支持导出真实附件"
+                                                        tr(
+                                                            "演示模式下不支持导出真实附件",
+                                                            "Saving attachments is unavailable in demo mode",
+                                                        )
                                                     } else if saving {
-                                                        "正在保存附件…"
+                                                        tr("正在保存附件…", "Saving attachment…")
                                                     } else {
-                                                        "保存附件"
+                                                        tr("保存附件", "Save attachment")
                                                     })
                                                     .on_click(cx.listener(
                                                         move |this, _, _, cx| {
@@ -3432,7 +3505,10 @@ impl Render for HylkiApp {
         }
         if self.mail_dir_switching {
             let label = if self.mail_dir_switching_label.is_empty() {
-                SharedString::from("正在切换邮件存储目录并重新加载...")
+                SharedString::from(tr(
+                    "正在切换邮件存储目录并重新加载...",
+                    "Switching mail storage directory and reloading...",
+                ))
             } else {
                 self.mail_dir_switching_label.clone()
             };
@@ -3479,7 +3555,10 @@ impl Render for HylkiApp {
                                     div()
                                         .text_xs()
                                         .text_color(p.text_muted)
-                                        .child("正在关闭旧数据库连接并重新加载邮件数据，请稍候…"),
+                                        .child(tr(
+                                            "正在关闭旧数据库连接并重新加载邮件数据，请稍候…",
+                                            "Closing the previous database connection and reloading mail data…",
+                                        )),
                                 ),
                         ),
                     ),
@@ -3560,6 +3639,12 @@ pub(super) fn shortcuts_modal(
         .py_3()
         .gap_1p5();
     for (group_title, rows) in SHORTCUT_GROUPS {
+        let localized_group = match *group_title {
+            "移动" => tr("移动", "Navigation"),
+            "对邮件的操作" => tr("对邮件的操作", "Message Actions"),
+            "全局快捷键（始终可用）" => tr("全局快捷键（始终可用）", "Global Shortcuts"),
+            other => other,
+        };
         list = list
             .child(
                 div()
@@ -3568,9 +3653,53 @@ pub(super) fn shortcuts_modal(
                     .text_sm()
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                     .text_color(accent)
-                    .child(SharedString::from(*group_title)),
+                    .child(SharedString::from(localized_group)),
             )
             .children(rows.iter().map(|(desc, keys)| {
+                let localized_desc = match *desc {
+                    "上一条邮件" => tr("上一条邮件", "Previous message"),
+                    "返回邮件列表" => tr("返回邮件列表", "Back to list"),
+                    "会话内下一张卡片" => tr("会话内下一张卡片", "Next card in thread"),
+                    "会话内上一张卡片" => tr("会话内上一张卡片", "Previous card in thread"),
+                    "搜索邮件列表" => tr("搜索邮件列表", "Search message list"),
+                    "写邮件" => tr("写邮件", "Compose"),
+                    "本清单" => tr("本清单", "This list"),
+                    "删除选中邮件" => tr("删除选中邮件", "Delete selected message"),
+                    "回复" => tr("回复", "Reply"),
+                    "回复全部" => tr("回复全部", "Reply all"),
+                    "转发" => tr("转发", "Forward"),
+                    "归档" => tr("归档", "Archive"),
+                    "删除" => tr("删除", "Delete"),
+                    "标记为垃圾邮件" => tr("标记为垃圾邮件", "Mark as spam"),
+                    "加星标 / 取消星标" => tr("加星标 / 取消星标", "Toggle star"),
+                    "已读 / 未读切换" => tr("已读 / 未读切换", "Toggle read/unread"),
+                    "写新邮件" => tr("写新邮件", "New message"),
+                    "命令面板" => tr("命令面板", "Command palette"),
+                    "命令面板（仅操作）" => {
+                        tr("命令面板（仅操作）", "Command palette (actions)")
+                    }
+                    "回复当前邮件" => tr("回复当前邮件", "Reply to message"),
+                    "查看邮件原文" => tr("查看邮件原文", "View message source"),
+                    "检查新邮件" => tr("检查新邮件", "Check for new mail"),
+                    "阅读器页内查找（无邮件时搜列表）" => tr(
+                        "阅读器页内查找（无邮件时搜列表）",
+                        "Find in message (or search list)",
+                    ),
+                    "显示 / 隐藏侧栏账号列表" => {
+                        tr("显示 / 隐藏侧栏账号列表", "Show / hide sidebar accounts")
+                    }
+                    "阅读器移到右侧 / 下方 / 关闭" => tr(
+                        "阅读器移到右侧 / 下方 / 关闭",
+                        "Reader right / below / hidden",
+                    ),
+                    "专注模式" => tr("专注模式", "Focus Mode"),
+                    "全屏切换" => tr("全屏切换", "Toggle fullscreen"),
+                    "打开偏好设置" => tr("打开偏好设置", "Open Preferences"),
+                    "立即锁定应用" => tr("立即锁定应用", "Lock app now"),
+                    "退出 KiteMail" => tr("退出 KiteMail", "Quit KiteMail"),
+                    "关闭浮层 / 返回" => tr("关闭浮层 / 返回", "Close overlay / Back"),
+                    other => other,
+                };
                 h_flex()
                     .justify_between()
                     .items_center()
@@ -3581,7 +3710,7 @@ pub(super) fn shortcuts_modal(
                             .text_sm()
                             .text_color(text)
                             .truncate()
-                            .child(SharedString::from(*desc)),
+                            .child(SharedString::from(localized_desc)),
                     )
                     .child(
                         div()
@@ -3615,7 +3744,7 @@ pub(super) fn shortcuts_modal(
                             .text_base()
                             .font_weight(gpui_kit::FontWeight::BOLD)
                             .text_color(text)
-                            .child("键盘快捷键"),
+                            .child(tr("键盘快捷键", "Keyboard Shortcuts")),
                     ),
                 )
                 .child(
@@ -3638,7 +3767,10 @@ pub(super) fn shortcuts_modal(
                 .border_color(border)
                 .text_xs()
                 .text_color(muted_fg)
-                .child("单键快捷键可在 偏好设置 → 常规 → 「启用单键快捷键」关闭；关闭后上表单键（j / k / r / a 等）停用，Ctrl 组合键与 Delete / F5 不受影响。"),
+                .child(tr(
+                    "单键快捷键可在 偏好设置 → 常规 → 「启用单键快捷键」关闭；关闭后上表单键（j / k / r / a 等）停用，Ctrl 组合键与 Delete / F5 不受影响。",
+                    "Single-key shortcuts can be disabled in Preferences → General → Enable single-key shortcuts. Ctrl combinations, Delete, and F5 stay active.",
+                )),
         )
         .into_any_element()
 }
@@ -3755,32 +3887,47 @@ pub(crate) fn format_update_download_progress(
     progress: Option<kitemail_mail_core::update::DownloadProgress>,
 ) -> (SharedString, Option<f32>) {
     let Some(progress) = progress else {
-        return (SharedString::from("正在准备下载…"), None);
+        return (
+            SharedString::from(tr("正在准备下载…", "Preparing download…")),
+            None,
+        );
     };
     if let Some(total) = progress.total_bytes.filter(|&t| t > 0) {
         let clamped = progress.downloaded_bytes.min(total);
         let ratio = (clamped as f64 / total as f64).clamp(0.0, 1.0) as f32;
         let percent = ((ratio * 100.0).round() as u32).min(100);
-        return (
-            SharedString::from(format!(
+        let text = if current_locale() == UiLocale::EnUs {
+            format!(
+                "{} / {} ({}%)",
+                config::format_bytes(clamped),
+                config::format_bytes(total),
+                percent
+            )
+        } else {
+            format!(
                 "{} / {}（{}%）",
                 config::format_bytes(clamped),
                 config::format_bytes(total),
                 percent
-            )),
-            Some(ratio),
-        );
+            )
+        };
+        return (SharedString::from(text), Some(ratio));
     }
     if progress.downloaded_bytes > 0 {
-        (
-            SharedString::from(format!(
-                "已下载 {}",
+        let text = if current_locale() == UiLocale::EnUs {
+            format!(
+                "Downloaded {}",
                 config::format_bytes(progress.downloaded_bytes)
-            )),
+            )
+        } else {
+            format!("已下载 {}", config::format_bytes(progress.downloaded_bytes))
+        };
+        (SharedString::from(text), None)
+    } else {
+        (
+            SharedString::from(tr("正在连接下载服务器…", "Connecting to download server…")),
             None,
         )
-    } else {
-        (SharedString::from("正在连接下载服务器…"), None)
     }
 }
 
@@ -3832,23 +3979,29 @@ pub(super) fn about_modal(
         gpui_kit::Hsla,
     ) = if let Some((ref progress_text, _)) = download_progress_display {
         let title = match &app.update.info {
-            Some(info) => format!("正在下载 v{}…", info.version).into(),
-            None => "正在下载更新包…".into(),
+            Some(info) => {
+                if current_locale() == UiLocale::EnUs {
+                    format!("Downloading v{}…", info.version).into()
+                } else {
+                    format!("正在下载 v{}…", info.version).into()
+                }
+            }
+            None => tr("正在下载更新包…", "Downloading update…").into(),
         };
         (title, text, progress_text.clone(), muted_fg)
     } else if app.update.checking {
         (
-            "正在检查更新…".into(),
+            tr("正在检查更新…", "Checking for updates…").into(),
             text,
-            "正在获取最新发布信息".into(),
+            tr("正在获取最新发布信息", "Fetching latest release info").into(),
             muted_fg,
         )
     } else if let Some(error) = &app.update.error {
         (
             if has_update {
-                "更新下载失败"
+                tr("更新下载失败", "Update download failed")
             } else {
-                "更新检查失败"
+                tr("更新检查失败", "Update check failed")
             }
             .into(),
             p.danger,
@@ -3856,30 +4009,44 @@ pub(super) fn about_modal(
             p.danger.opacity(0.85),
         )
     } else if let Some(info) = &app.update.info {
+        let title = if current_locale() == UiLocale::EnUs {
+            format!("New version v{} available", info.version)
+        } else {
+            format!("发现新版本 v{}", info.version)
+        };
+        let subtitle = if current_locale() == UiLocale::EnUs {
+            format!("Installed version v{}", info.current_version)
+        } else {
+            format!("当前安装版本 v{}", info.current_version)
+        };
+        (title.into(), accent, subtitle.into(), muted_fg)
+    } else if let Some(status) = &app.update.status {
         (
-            format!("发现新版本 v{}", info.version).into(),
-            accent,
-            format!("当前安装版本 v{}", info.current_version).into(),
+            tr("软件更新", "Software Updates").into(),
+            text,
+            status.clone(),
             muted_fg,
         )
-    } else if let Some(status) = &app.update.status {
-        ("软件更新".into(), text, status.clone(), muted_fg)
     } else {
         (
-            "软件更新".into(),
+            tr("软件更新", "Software Updates").into(),
             text,
-            "点击右侧按钮检查新版本".into(),
+            tr(
+                "点击右侧按钮检查新版本",
+                "Click the button to check for updates",
+            )
+            .into(),
             muted_fg,
         )
     };
     let update_button = if app.update.downloading {
-        "正在下载…"
+        tr("正在下载…", "Downloading…")
     } else if app.update.checking {
-        "检查中…"
+        tr("检查中…", "Checking…")
     } else if has_update {
-        "下载并安装"
+        tr("下载并安装", "Download & Install")
     } else {
-        "检查更新"
+        tr("检查更新", "Check for Updates")
     };
     let new_version_badge: Option<SharedString> = app
         .update
@@ -3926,7 +4093,7 @@ pub(super) fn about_modal(
                     .outline()
                     .compact()
                     .icon(IconName::ExternalLink)
-                    .label("打开")
+                    .label(tr("打开", "Open"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_link(url, cx);
                     })),
@@ -3968,7 +4135,11 @@ pub(super) fn about_modal(
                 .text_xs()
                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                 .text_color(accent)
-                .child(SharedString::from(format!("版本 v{}", app_version()))),
+                .child(SharedString::from(if current_locale() == UiLocale::EnUs {
+                    format!("Version v{}", app_version())
+                } else {
+                    format!("版本 v{}", app_version())
+                })),
         )
         .child(
             div()
@@ -3979,7 +4150,10 @@ pub(super) fn about_modal(
                 .text_sm()
                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                 .text_color(text)
-                .child("快速、注重隐私的原生 Windows 桌面邮件客户端"),
+                .child(tr(
+                    "快速、注重隐私的原生 Windows 桌面邮件客户端",
+                    "Fast, privacy-focused native Windows desktop email client",
+                )),
         );
 
     let scroll_inner = v_flex()
@@ -3997,7 +4171,7 @@ pub(super) fn about_modal(
                         .text_xs()
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .text_color(accent)
-                        .child("项目"),
+                        .child(tr("项目", "Project")),
                 )
                 .child(
                     v_flex()
@@ -4011,16 +4185,22 @@ pub(super) fn about_modal(
                         .child(link_row(
                             cx,
                             "about-link-repo",
-                            "源代码",
-                            "GitHub 仓库 · ISuuuu/KiteMail",
+                            tr("源代码", "Source Code"),
+                            tr(
+                                "GitHub 仓库 · ISuuuu/KiteMail",
+                                "GitHub repository · ISuuuu/KiteMail",
+                            ),
                             repo,
                         ))
                         .child(row_divider())
                         .child(link_row(
                             cx,
                             "about-link-issues",
-                            "问题反馈",
-                            "提交 Bug 报告或功能建议",
+                            tr("问题反馈", "Report an Issue"),
+                            tr(
+                                "提交 Bug 报告或功能建议",
+                                "Submit bug reports or feature requests",
+                            ),
                             issues,
                         )),
                 ),
@@ -4036,7 +4216,7 @@ pub(super) fn about_modal(
                         .text_xs()
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .text_color(accent)
-                        .child("更新"),
+                        .child(tr("更新", "Updates")),
                 )
                 .child(
                     v_flex()
@@ -4115,7 +4295,7 @@ pub(super) fn about_modal(
                                                     .text_xs()
                                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                     .text_color(text)
-                                                    .child("更新日志"),
+                                                    .child(tr("更新日志", "Release Notes")),
                                             )
                                             .when_some(new_version_badge, |hdr, ver| {
                                                 hdr.child(
@@ -4201,7 +4381,10 @@ pub(super) fn about_modal(
                         .text_center()
                         .text_xs()
                         .text_color(muted_fg.opacity(0.9))
-                        .child("基于 Rust、GPUI 与 WebView2 构建 · GNU AGPL-3.0 开源协议"),
+                        .child(tr(
+                            "基于 Rust、GPUI 与 WebView2 构建 · GNU AGPL-3.0 开源协议",
+                            "Built with Rust, GPUI, and WebView2 · Licensed under GNU AGPL-3.0",
+                        )),
                 )
                 .child(
                     div()
@@ -4210,7 +4393,10 @@ pub(super) fn about_modal(
                         .text_center()
                         .text_xs()
                         .text_color(muted_fg.opacity(0.8))
-                        .child("感谢上游 Hylki 及所有贡献者与翻译者"),
+                        .child(tr(
+                            "感谢上游 Hylki 及所有贡献者与翻译者",
+                            "Thanks to upstream Hylki and all contributors and translators",
+                        )),
                 )
                 .child(
                     div()

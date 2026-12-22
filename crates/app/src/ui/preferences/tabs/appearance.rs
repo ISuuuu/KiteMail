@@ -15,6 +15,7 @@ use kitemail_mail_core::config::{
 };
 
 use crate::app::HylkiApp;
+use crate::i18n::{current_locale, tr, UiLocale};
 use crate::theme::{self, HylkiPalette};
 use crate::ui::preferences::widgets::{
     bool_switch, is_hit, lookup_label, segmented_control, setting_group, setting_row, status_badge,
@@ -24,23 +25,53 @@ use crate::ui::preferences::SettingsWindow;
 use crate::ui::reader_toolbar::{item_spec as toolbar_item_spec, ToolbarContext};
 
 /// 明暗外观分段选项（浅色 / 深色 / 跟随系统）。
-const DARK_MODE_OPTIONS: &[(&str, Option<IconName>, Option<bool>)] = &[
-    ("浅色", Some(IconName::Sun), Some(false)),
-    ("深色", Some(IconName::Moon), Some(true)),
-    ("跟随系统", Some(IconName::Settings), None),
-];
+fn dark_mode_options() -> [(&'static str, Option<IconName>, Option<bool>); 3] {
+    [
+        (tr("浅色", "Light"), Some(IconName::Sun), Some(false)),
+        (tr("深色", "Dark"), Some(IconName::Moon), Some(true)),
+        (tr("跟随系统", "System"), Some(IconName::Settings), None),
+    ]
+}
+
+/// 按当前语言返回阅读器工具栏配置项的本地化标签。
+fn toolbar_item_label(item: ToolbarItem) -> &'static str {
+    match item {
+        ToolbarItem::Reply => tr("回复", "Reply"),
+        ToolbarItem::ReplyAll => tr("全部回复", "Reply All"),
+        ToolbarItem::Forward => tr("转发", "Forward"),
+        ToolbarItem::Star => tr("星标", "Star"),
+        ToolbarItem::Archive => tr("归档", "Archive"),
+        ToolbarItem::Snooze => tr("稍后处理", "Snooze"),
+        ToolbarItem::Delete => tr("删除", "Delete"),
+        ToolbarItem::Spam => tr("垃圾邮件", "Spam"),
+        ToolbarItem::ReadUnread => tr("已读 / 未读", "Read / Unread"),
+        ToolbarItem::Tags => tr("标签", "Tags"),
+        ToolbarItem::MoveTo => tr("移动到", "Move To"),
+        ToolbarItem::Find => tr("查找", "Find"),
+        ToolbarItem::Print => tr("打印", "Print"),
+    }
+}
 
 /// 按「始终折叠右侧工具栏辅助按钮」开关返回区域下拉选项。
 fn toolbar_zone_options(fold_right: bool) -> [(&'static str, Option<ToolbarSide>); 3] {
     let right_label = if fold_right {
-        "右组（当前已始终折叠进 ⋯）"
+        tr(
+            "右组（当前已始终折叠进 ⋯）",
+            "Right group (always folded into ⋯)",
+        )
     } else {
-        "右组（窄时折叠进 ⋯）"
+        tr(
+            "右组（窄时折叠进 ⋯）",
+            "Right group (folds into ⋯ when narrow)",
+        )
     };
     [
-        ("左组（固定显示）", Some(ToolbarSide::Left)),
+        (
+            tr("左组（固定显示）", "Left group (pinned)"),
+            Some(ToolbarSide::Left),
+        ),
         (right_label, Some(ToolbarSide::Right)),
-        ("不显示", None),
+        (tr("不显示", "Hidden"), None),
     ]
 }
 
@@ -52,11 +83,26 @@ fn toolbar_section_title(
     left_full: bool,
     fold_right: bool,
 ) -> String {
+    let en = current_locale() == UiLocale::EnUs;
     match side {
         Some(ToolbarSide::Left) => {
             if left_full {
+                if en {
+                    format!(
+                        "Left group (pinned · {}/{}, max 7 items — remove one to add)",
+                        left_count,
+                        ReaderToolbarLayout::LEFT_MAX
+                    )
+                } else {
+                    format!(
+                        "左组（固定显示 · {}/{}，已达上限 7 项，移入需先腾出空位）",
+                        left_count,
+                        ReaderToolbarLayout::LEFT_MAX
+                    )
+                }
+            } else if en {
                 format!(
-                    "左组（固定显示 · {}/{}，已达上限 7 项，移入需先腾出空位）",
+                    "Left group (pinned · {}/{})",
                     left_count,
                     ReaderToolbarLayout::LEFT_MAX
                 )
@@ -70,12 +116,24 @@ fn toolbar_section_title(
         }
         Some(ToolbarSide::Right) => {
             if fold_right {
-                format!("右组（当前已始终折叠进 ⋯ · {zone_len} 项）")
+                if en {
+                    format!("Right group (always folded into ⋯ · {zone_len} items)")
+                } else {
+                    format!("右组（当前已始终折叠进 ⋯ · {zone_len} 项）")
+                }
+            } else if en {
+                format!("Right group (folds into ⋯ when narrow · {zone_len} items)")
             } else {
                 format!("右组（窄时折叠进 ⋯ · {zone_len} 项）")
             }
         }
-        None => format!("未显示池（{zone_len} 项）"),
+        None => {
+            if en {
+                format!("Hidden pool ({zone_len} items)")
+            } else {
+                format!("未显示池（{zone_len} 项）")
+            }
+        }
     }
 }
 
@@ -185,8 +243,22 @@ fn toolbar_preview_strip(
     p: &HylkiPalette,
 ) -> AnyElement {
     let summary = if fold_right {
+        if current_locale() == UiLocale::EnUs {
+            format!(
+                "Left {} · Right folded into ⋯ ({})",
+                layout.left.len(),
+                layout.right.len()
+            )
+        } else {
+            format!(
+                "左组 {} 项 · 右组已折叠进 ⋯ ({} 项)",
+                layout.left.len(),
+                layout.right.len()
+            )
+        }
+    } else if current_locale() == UiLocale::EnUs {
         format!(
-            "左组 {} 项 · 右组已折叠进 ⋯ ({} 项)",
+            "Left {} · Right {} (folds into ⋯ when narrow)",
             layout.left.len(),
             layout.right.len()
         )
@@ -203,7 +275,7 @@ fn toolbar_preview_strip(
             .px_1p5()
             .text_xs()
             .text_color(p.text_muted)
-            .child("左组为空")
+            .child(tr("左组为空", "Left group is empty"))
             .into_any_element()
     } else {
         h_flex()
@@ -224,7 +296,7 @@ fn toolbar_preview_strip(
                 .px_1p5()
                 .text_xs()
                 .text_color(p.text_muted)
-                .child("右组为空")
+                .child(tr("右组为空", "Right group is empty"))
                 .into_any_element()
         } else {
             h_flex()
@@ -251,7 +323,7 @@ fn toolbar_preview_strip(
             .px_1p5()
             .text_xs()
             .text_color(p.text_muted)
-            .child("右组为空")
+            .child(tr("右组为空", "Right group is empty"))
             .into_any_element()
     } else {
         h_flex()
@@ -283,7 +355,7 @@ fn toolbar_preview_strip(
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.text_muted)
-                        .child("实时预览"),
+                        .child(tr("实时预览", "Live Preview")),
                 )
                 .child(div().text_xs().text_color(p.text_muted).child(summary)),
         )
@@ -307,12 +379,30 @@ fn toolbar_preview_strip(
 }
 
 /// 可选应用图标变体元数据：`(id, 标题, 说明)`。
-const APP_ICON_VARIANTS: &[(&str, &str, &str)] = &[
-    ("default", "经典默认", "默认蓝白信封图标"),
-    ("midnight", "深海夜色", "深邃暗蓝风格"),
-    ("emerald", "翡翠青", "清新青绿风格"),
-    ("amber", "暖琥珀", "温润暖橙风格"),
-];
+fn app_icon_variants() -> [(&'static str, &'static str, &'static str); 4] {
+    [
+        (
+            "default",
+            tr("经典默认", "Classic Default"),
+            tr("默认蓝白信封图标", "Default blue and white envelope icon"),
+        ),
+        (
+            "midnight",
+            tr("深海夜色", "Midnight"),
+            tr("深邃暗蓝风格", "Deep dark blue style"),
+        ),
+        (
+            "emerald",
+            tr("翡翠青", "Emerald"),
+            tr("清新青绿风格", "Fresh teal-green style"),
+        ),
+        (
+            "amber",
+            tr("暖琥珀", "Amber"),
+            tr("温润暖橙风格", "Warm orange style"),
+        ),
+    ]
+}
 
 /// 按变体 ID 渲染与窗口、任务栏、托盘同源的 40×40 应用图标图形并缓存 `Image`。
 fn app_icon_preview_graphic(variant_id: &str, p: &HylkiPalette) -> AnyElement {
@@ -383,7 +473,8 @@ fn app_icon_selector(
                 .bg(p.accent.opacity(0.18))
         });
 
-    for chunk in APP_ICON_VARIANTS.chunks(2) {
+    let variants = app_icon_variants();
+    for chunk in variants.chunks(2) {
         let mut row = h_flex().w_full().gap_2p5();
         for &(variant_id, title, subtitle) in chunk {
             let selected = normalized_active == variant_id;
@@ -456,7 +547,11 @@ fn app_icon_selector(
                                             .child(title),
                                     )
                                     .when(selected, |el| {
-                                        el.child(status_badge("当前", BadgeTone::Accent, p))
+                                        el.child(status_badge(
+                                            tr("当前", "Active"),
+                                            BadgeTone::Accent,
+                                            p,
+                                        ))
                                     }),
                             )
                             .child(
@@ -489,9 +584,10 @@ pub(crate) fn render_appearance(
     let app_open_acc = app_entity.clone();
     let app_fold = app_entity.clone();
 
+    let dark_mode_opts = dark_mode_options();
     let dark_mode_control = segmented_control(
         "dm-seg",
-        DARK_MODE_OPTIONS,
+        &dark_mode_opts,
         prefs.dark_mode,
         false,
         p,
@@ -548,7 +644,12 @@ pub(crate) fn render_appearance(
                 .min_w_0()
                 .gap_2()
                 .items_baseline()
-                .child(div().text_xs().text_color(p.text_muted).child("字号示例"))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_muted)
+                        .child(tr("字号示例", "Size Sample")),
+                )
                 .child(
                     div()
                         .flex_1()
@@ -557,11 +658,18 @@ pub(crate) fn render_appearance(
                         .text_size(px(14.0 * scale_factor))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(p.text)
-                        .child("收件箱有 3 封新邮件 · KiteMail 界面排版预览"),
+                        .child(tr(
+                            "收件箱有 3 封新邮件 · KiteMail 界面排版预览",
+                            "3 new messages in Inbox · KiteMail UI typography preview",
+                        )),
                 ),
         )
         .child(status_badge(
-            format!("正文 {sample_body_px}px ({current_scale}%)"),
+            if current_locale() == UiLocale::EnUs {
+                format!("Body {sample_body_px}px ({current_scale}%)")
+            } else {
+                format!("正文 {sample_body_px}px ({current_scale}%)")
+            },
             if current_scale == 100 {
                 BadgeTone::Muted
             } else {
@@ -577,13 +685,16 @@ pub(crate) fn render_appearance(
         .gap_5()
         .items_center()
         .child(setting_group(
-            "明暗外观",
+            tr("明暗外观", "Color Scheme"),
             None,
             CARD_MAX_WIDTH,
             vec![setting_row(
                 "pref-dark-mode",
-                "外观模式",
-                Some("控制主窗口与设置窗口使用浅色、深色或跟随 Windows 系统设置"),
+                tr("外观模式", "Appearance Mode"),
+                Some(tr(
+                    "控制主窗口与设置窗口使用浅色、深色或跟随 Windows 系统设置",
+                    "Use light, dark, or follow Windows system appearance for main and settings windows",
+                )),
                 dark_mode_control,
                 false,
                 is_hit(win, "pref-dark-mode"),
@@ -599,8 +710,11 @@ pub(crate) fn render_appearance(
             cx,
         ))
         .child(setting_group(
-            "应用图标",
-            Some("选择应用窗口、任务栏与系统托盘图标样式，点击卡片立即生效"),
+            tr("应用图标", "App Icon"),
+            Some(tr(
+                "选择应用窗口、任务栏与系统托盘图标样式，点击卡片立即生效",
+                "Choose the window, taskbar, and tray icon style; changes take effect immediately",
+            )),
             CARD_MAX_WIDTH,
             vec![app_icon_selector(
                 &prefs.app_icon,
@@ -611,14 +725,17 @@ pub(crate) fn render_appearance(
             p,
         ))
         .child(setting_group(
-            "界面缩放与启动默认页",
+            tr("界面缩放与启动默认页", "UI Scaling & Startup Tab"),
             None,
             CARD_MAX_WIDTH,
             vec![
                 setting_row(
                     "pref-ui-text-scale",
-                    "界面字体缩放",
-                    Some("调整全应用控件字号比例（不影响操作系统 DPI）"),
+                    tr("界面字体缩放", "UI Text Scale"),
+                    Some(tr(
+                        "调整全应用控件字号比例（不影响操作系统 DPI）",
+                        "Adjust control text scaling across the app without changing OS DPI",
+                    )),
                     scale_stepper,
                     false,
                     is_hit(win, "pref-ui-text-scale"),
@@ -627,7 +744,10 @@ pub(crate) fn render_appearance(
                 scale_preview_strip,
                 setting_row(
                     "pref-settings-open-accounts",
-                    "打开偏好设置时优先显示「邮箱账号」",
+                    tr(
+                        "打开偏好设置时优先显示「邮箱账号」",
+                        "Open Preferences on Mail Accounts",
+                    ),
                     None,
                     bool_switch(
                         "sw-open-acc",
@@ -647,10 +767,11 @@ pub(crate) fn render_appearance(
             p,
         ))
         .child(setting_group(
-            "阅读器工具栏",
-            Some(
+            tr("阅读器工具栏", "Reader Toolbar"),
+            Some(tr(
                 "每个按钮可选择左组（固定显示，最多 7 项）/ 右组 / 不显示，并在组内用 ↑/↓ 调整顺序",
-            ),
+                "Assign each button to Left (pinned, up to 7), Right, or Hidden, and reorder with ↑/↓",
+            )),
             CARD_MAX_WIDTH,
             {
                 let layout = prefs.reader_toolbar();
@@ -663,8 +784,11 @@ pub(crate) fn render_appearance(
                 rows.push(toolbar_preview_strip(&layout, fold_right, p));
                 rows.push(setting_row(
                     "pref-reader-fold-right",
-                    "始终折叠右侧工具栏辅助按钮",
-                    Some("将已读切换、原文预览、导出 EML、一键退订等收敛至更多菜单"),
+                    tr("始终折叠右侧工具栏辅助按钮", "Always fold right toolbar buttons"),
+                    Some(tr(
+                        "将已读切换、原文预览、导出 EML、一键退订等收敛至更多菜单",
+                        "Keep secondary actions inside the overflow menu",
+                    )),
                     bool_switch("sw-rd-fold", fold_right, false, move |val, _, cx| {
                         app_fold.update(cx, |app, cx| {
                             app.mutate_preferences(cx, |p| p.reader_toolbar_fold_right = val);
@@ -696,9 +820,9 @@ pub(crate) fn render_appearance(
                     let a_up = app_entity.clone();
                     let a_down = app_entity.clone();
                     let zone_label = if side.is_none() {
-                        "加入分组"
+                        tr("加入分组", "Add to group")
                     } else {
-                        lookup_label(&zone_options, &side, "不显示")
+                        lookup_label(&zone_options, &side, tr("不显示", "Hidden"))
                     };
                     let zone_btn = Button::new(SharedString::from(format!("tb-zone-{item_key}")))
                         .outline()
@@ -711,7 +835,7 @@ pub(crate) fn render_appearance(
                                     && left_full
                                     && side != Some(ToolbarSide::Left);
                                 let item_label = if disabled {
-                                    "左组（已达上限 7 项）"
+                                    tr("左组（已达上限 7 项）", "Left group (max 7 items)")
                                 } else {
                                     label
                                 };
@@ -743,7 +867,7 @@ pub(crate) fn render_appearance(
                                     .compact()
                                     .disabled(row.index_in_zone == 0)
                                     .icon(IconName::ArrowUp)
-                                    .tooltip("上移")
+                                    .tooltip(tr("上移", "Move Up"))
                                     .on_click(move |_, _, cx| {
                                         a_up.update(cx, |app, cx| {
                                             app.mutate_preferences(cx, |p| {
@@ -760,7 +884,7 @@ pub(crate) fn render_appearance(
                                     .compact()
                                     .disabled(row.index_in_zone + 1 >= row.zone_len)
                                     .icon(IconName::ArrowDown)
-                                    .tooltip("下移")
+                                    .tooltip(tr("下移", "Move Down"))
                                     .on_click(move |_, _, cx| {
                                         a_down.update(cx, |app, cx| {
                                             app.mutate_preferences(cx, |p| {
@@ -780,7 +904,7 @@ pub(crate) fn render_appearance(
                     let highlighted = is_hit(win, &row_id);
                     rows.push(setting_row(
                         SharedString::from(row_id),
-                        item.label(),
+                        toolbar_item_label(item),
                         None,
                         controls,
                         false,
@@ -798,7 +922,7 @@ pub(crate) fn render_appearance(
                             Button::new("btn-toolbar-restore")
                                 .outline()
                                 .compact()
-                                .label("恢复默认布局")
+                                .label(tr("恢复默认布局", "Restore Default Layout"))
                                 .on_click(move |_, _, cx| {
                                     a_restore.update(cx, |app, cx| {
                                         app.mutate_preferences(cx, |p| {

@@ -28,6 +28,7 @@ use gpui_kit::{
 };
 use kitemail_mail_core::cache::KnownContact;
 
+use crate::i18n::{current_locale, tr, UiLocale};
 use crate::ui::avatar;
 
 /// 左栏宽度。
@@ -361,8 +362,12 @@ impl EventEmitter<ContactsEvent> for ContactsState {}
 
 impl ContactsState {
     pub fn new(window: &mut gpui_kit::Window, cx: &mut Context<Self>) -> Self {
-        let search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("搜索姓名、邮箱、组织或分组..."));
+        let search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(
+                "搜索姓名、邮箱、组织或分组...",
+                "Search name, email, org, or group...",
+            ))
+        });
         cx.subscribe(&search_input, |this, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 let query = input.read(cx).value().to_string();
@@ -520,23 +525,59 @@ impl ContactsState {
             })
         };
         let email_input = make(
-            "邮箱地址（必填，如 user@example.com）",
+            tr(
+                "邮箱地址（必填，如 user@example.com）",
+                "Email address (required, e.g. user@example.com)",
+            ),
             &initial.email,
             window,
             cx,
         );
-        let name_input = make("显示名称（可选）", &initial.name, window, cx);
-        let phone_input = make("电话号码（可选）", &initial.phone, window, cx);
-        let org_input = make("公司 / 组织（可选）", &initial.organization, window, cx);
-        let title_input = make("职位（可选）", &initial.job_title, window, cx);
-        let birthday_input = make("生日，如 1995-01-02", &initial.birthday, window, cx);
+        let name_input = make(
+            tr("显示名称（可选）", "Display name (optional)"),
+            &initial.name,
+            window,
+            cx,
+        );
+        let phone_input = make(
+            tr("电话号码（可选）", "Phone number (optional)"),
+            &initial.phone,
+            window,
+            cx,
+        );
+        let org_input = make(
+            tr("公司 / 组织（可选）", "Company / Organization (optional)"),
+            &initial.organization,
+            window,
+            cx,
+        );
+        let title_input = make(
+            tr("职位（可选）", "Job title (optional)"),
+            &initial.job_title,
+            window,
+            cx,
+        );
+        let birthday_input = make(
+            tr("生日，如 1995-01-02", "Birthday, e.g. 1995-01-02"),
+            &initial.birthday,
+            window,
+            cx,
+        );
         let groups_input = make(
-            "分组标签，逗号分隔（如 工作, 客户）",
+            tr(
+                "分组标签，逗号分隔（如 工作, 客户）",
+                "Groups, comma-separated (e.g. Work, Clients)",
+            ),
             &initial.groups,
             window,
             cx,
         );
-        let notes_input = make("备注（可选）", &initial.notes, window, cx);
+        let notes_input = make(
+            tr("备注（可选）", "Notes (optional)"),
+            &initial.notes,
+            window,
+            cx,
+        );
 
         Self::subscribe_editor_field(&email_input, window, cx, |s, v| s.email = v);
         Self::subscribe_editor_field(&name_input, window, cx, |s, v| s.name = v);
@@ -592,9 +633,16 @@ impl ContactsState {
         let editor = self.editor.as_ref()?;
         let email = editor.email_input.read(cx).value().trim().to_string();
         if email.is_empty() || !email.contains('@') {
-            Some(SharedString::from("请填写有效的邮箱地址（需包含 @）"))
+            Some(SharedString::from(tr(
+                "请填写有效的邮箱地址（需包含 @）",
+                "Please enter a valid email address (must contain @)",
+            )))
         } else if email_conflicts_with_existing(&self.contacts, &email, editor.id, &editor.target) {
-            Some(SharedString::from(format!("已存在邮箱为 {email} 的联系人")))
+            Some(SharedString::from(if current_locale() == UiLocale::EnUs {
+                format!("A contact with email {email} already exists")
+            } else {
+                format!("已存在邮箱为 {email} 的联系人")
+            }))
         } else {
             None
         }
@@ -903,9 +951,9 @@ fn build_row_view_models(
         .filter_map(|&contact_ix| {
             let contact = contacts.get(contact_ix)?;
             let badge_text = if contact.custom {
-                SharedString::from("自定义")
+                SharedString::from(tr("自定义", "Custom"))
             } else if remote_contact_source_id(contact).is_some() && contact.message_count == 0 {
-                SharedString::from("云端")
+                SharedString::from(tr("云端", "Cloud"))
             } else {
                 SharedString::from(contact.message_count.to_string())
             };
@@ -1022,18 +1070,25 @@ impl Render for ContactsState {
             .ghost()
             .compact()
             .icon(IconName::Upload)
-            .tooltip("导入联系人（vCard / CSV）")
+            .tooltip(tr(
+                "导入联系人（vCard / CSV）",
+                "Import contacts (vCard / CSV)",
+            ))
             .disabled(self.demo_mode)
             .dropdown_menu(move |menu, _, _| {
                 let entity = entity.clone();
-                menu.item(PopupMenuItem::new("导入 vCard / CSV 文件...").on_click(
-                    move |_, _, cx| {
+                menu.item(
+                    PopupMenuItem::new(tr(
+                        "导入 vCard / CSV 文件...",
+                        "Import vCard / CSV File...",
+                    ))
+                    .on_click(move |_, _, cx| {
                         entity.update(cx, |_this, cx| {
                             cx.emit(ContactsEvent::ImportContacts);
                             cx.notify();
                         });
-                    },
-                ))
+                    }),
+                )
             });
 
         // F-5：「导出 ▾」下拉，导出当前过滤后的联系人列表（点击时再按需组装）。
@@ -1044,26 +1099,29 @@ impl Render for ContactsState {
             .icon(IconName::Download)
             .disabled(visible_len == 0)
             .tooltip(if visible_len == 0 {
-                "暂无可导出的联系人"
+                tr("暂无可导出的联系人", "No contacts to export")
             } else {
-                "导出联系人"
+                tr("导出联系人", "Export contacts")
             })
             .dropdown_menu(move |menu, _, _| {
                 let entity_vcf = entity.clone();
                 let entity_csv = entity.clone();
                 menu.item(
-                    PopupMenuItem::new("导出为 vCard (.vcf)").on_click(move |_, _, cx| {
-                        entity_vcf.update(cx, |this, cx| {
-                            this.emit_export(ContactExportKind::Vcard, cx);
-                        });
-                    }),
+                    PopupMenuItem::new(tr("导出为 vCard (.vcf)", "Export as vCard (.vcf)"))
+                        .on_click(move |_, _, cx| {
+                            entity_vcf.update(cx, |this, cx| {
+                                this.emit_export(ContactExportKind::Vcard, cx);
+                            });
+                        }),
                 )
                 .item(
-                    PopupMenuItem::new("导出为 CSV (.csv)").on_click(move |_, _, cx| {
-                        entity_csv.update(cx, |this, cx| {
-                            this.emit_export(ContactExportKind::Csv, cx);
-                        });
-                    }),
+                    PopupMenuItem::new(tr("导出为 CSV (.csv)", "Export as CSV (.csv)")).on_click(
+                        move |_, _, cx| {
+                            entity_csv.update(cx, |this, cx| {
+                                this.emit_export(ContactExportKind::Csv, cx);
+                            });
+                        },
+                    ),
                 )
             });
 
@@ -1081,9 +1139,12 @@ impl Render for ContactsState {
                     )
                     .child(div().text_sm().text_color(muted_fg).child(
                         if self.contacts.is_empty() {
-                            "暂无联系人（同步邮件后自动聚合）"
+                            tr(
+                                "暂无联系人（同步邮件后自动聚合）",
+                                "No contacts yet (auto-collected after syncing mail)",
+                            )
                         } else {
-                            "无匹配的联系人"
+                            tr("无匹配的联系人", "No matching contacts")
                         },
                     ))
             }
@@ -1159,7 +1220,7 @@ impl Render for ContactsState {
                                     Button::new("contact-set-photo")
                                         .outline()
                                         .compact()
-                                        .label("设置照片")
+                                        .label(tr("设置照片", "Set Photo"))
                                         .icon(IconName::Image)
                                         .disabled(self.photo_busy || !valid_photo_email)
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -1178,9 +1239,12 @@ impl Render for ContactsState {
                                                     .background_executor()
                                                     .spawn(async move {
                                                         let path = rfd::FileDialog::new()
-                                                            .set_title("选择联系人照片")
+                                                            .set_title(tr(
+                                                                "选择联系人照片",
+                                                                "Choose Contact Photo",
+                                                            ))
                                                             .add_filter(
-                                                                "图片文件",
+                                                                tr("图片文件", "Image Files"),
                                                                 &[
                                                                     "png", "jpg", "jpeg", "webp",
                                                                     "gif", "bmp",
@@ -1214,9 +1278,10 @@ impl Render for ContactsState {
                                                                 if same_contact {
                                                                     this.photo_feedback = Some((
                                                                         true,
-                                                                        SharedString::from(
+                                                                        SharedString::from(tr(
                                                                             "已更新联系人照片",
-                                                                        ),
+                                                                            "Contact photo updated",
+                                                                        )),
                                                                     ));
                                                                 }
                                                             }
@@ -1241,7 +1306,7 @@ impl Render for ContactsState {
                                         Button::new("contact-clear-photo")
                                             .ghost()
                                             .compact()
-                                            .label("清除照片")
+                                            .label(tr("清除照片", "Remove Photo"))
                                             .icon(IconName::Trash)
                                             .disabled(self.photo_busy)
                                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1282,9 +1347,10 @@ impl Render for ContactsState {
                                                                 if same_contact {
                                                                     this.photo_feedback = Some((
                                                                         true,
-                                                                        SharedString::from(
+                                                                        SharedString::from(tr(
                                                                             "已清除联系人照片",
-                                                                        ),
+                                                                            "Contact photo removed",
+                                                                        )),
                                                                     ));
                                                                 }
                                                             }
@@ -1346,7 +1412,7 @@ impl Render for ContactsState {
                                             .bg(accent_soft)
                                             .text_xs()
                                             .text_color(muted_fg)
-                                            .child("自定义"),
+                                            .child(tr("自定义", "Custom")),
                                     )
                                 })
                                 .when_some(remote_source_label, |el, label| {
@@ -1361,9 +1427,11 @@ impl Render for ContactsState {
                                     )
                                 })
                                 .child(div().text_xs().text_color(muted_fg).child(
-                                    SharedString::from(format!(
-                                        "往来 {count} 封 · 发信 {sent_count} 封"
-                                    )),
+                                    SharedString::from(if current_locale() == UiLocale::EnUs {
+                                        format!("{count} exchanged · {sent_count} sent")
+                                    } else {
+                                        format!("往来 {count} 封 · 发信 {sent_count} 封")
+                                    }),
                                 )),
                         )
                         .when(!groups.is_empty(), |el| {
@@ -1403,7 +1471,7 @@ impl Render for ContactsState {
                                                         div()
                                                             .text_xs()
                                                             .text_color(muted_fg)
-                                                            .child("组织 / 职位"),
+                                                            .child(tr("组织 / 职位", "Organization / Title")),
                                                     )
                                                     .child(
                                                         div()
@@ -1422,7 +1490,7 @@ impl Render for ContactsState {
                                                         div()
                                                             .text_xs()
                                                             .text_color(muted_fg)
-                                                            .child("电话"),
+                                                            .child(tr("电话", "Phone")),
                                                     )
                                                     .child(
                                                         div()
@@ -1441,7 +1509,7 @@ impl Render for ContactsState {
                                                         div()
                                                             .text_xs()
                                                             .text_color(muted_fg)
-                                                            .child("生日"),
+                                                            .child(tr("生日", "Birthday")),
                                                     )
                                                     .child(
                                                         div()
@@ -1460,7 +1528,7 @@ impl Render for ContactsState {
                                                         div()
                                                             .text_xs()
                                                             .text_color(muted_fg)
-                                                            .child("备注"),
+                                                            .child(tr("备注", "Notes")),
                                                     )
                                                     .child(
                                                         div()
@@ -1476,7 +1544,7 @@ impl Render for ContactsState {
                         .child(
                             Button::new("contact-compose")
                                 .primary()
-                                .label("给 TA 写信")
+                                .label(tr("给 TA 写信", "Send Email"))
                                 .icon(IconName::Mail)
                                 .rounded(px(8.0))
                                 .on_click(cx.listener(move |_, _, _, cx| {
@@ -1500,13 +1568,17 @@ impl Render for ContactsState {
                                 .gap_1p5()
                                 .items_center()
                                 .child(div().text_xs().text_color(text).child(SharedString::from(
-                                    format!("确认删除「{delete_target}」？"),
+                                    if current_locale() == UiLocale::EnUs {
+                                        format!("Delete \"{delete_target}\"?")
+                                    } else {
+                                        format!("确认删除「{delete_target}」？")
+                                    },
                                 )))
                                 .child(
                                     Button::new("contact-delete-no")
                                         .outline()
                                         .compact()
-                                        .label("取消")
+                                        .label(tr("取消", "Cancel"))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.confirm_delete = None;
                                             cx.notify();
@@ -1516,7 +1588,7 @@ impl Render for ContactsState {
                                     Button::new("contact-delete-yes")
                                         .danger()
                                         .compact()
-                                        .label("确认删除")
+                                        .label(tr("确认删除", "Delete"))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.confirm_delete = None;
                                             cx.emit(ContactsEvent::DeleteContact(delete_id));
@@ -1530,7 +1602,7 @@ impl Render for ContactsState {
                                     Button::new("contact-edit")
                                         .outline()
                                         .compact()
-                                        .label("编辑")
+                                        .label(tr("编辑", "Edit"))
                                         .icon(IconName::Pencil)
                                         .disabled(self.demo_mode)
                                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -1541,7 +1613,7 @@ impl Render for ContactsState {
                                     Button::new("contact-delete")
                                         .outline()
                                         .compact()
-                                        .label("删除")
+                                        .label(tr("删除", "Delete"))
                                         .icon(IconName::Trash)
                                         .disabled(self.demo_mode)
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -1581,13 +1653,17 @@ impl Render for ContactsState {
                                 .items_center()
                                 .justify_center()
                                 .child(div().text_xs().text_color(text).child(SharedString::from(
-                                    format!("确认从服务器删除「{delete_target}」？"),
+                                    if current_locale() == UiLocale::EnUs {
+                                        format!("Delete \"{delete_target}\" from server?")
+                                    } else {
+                                        format!("确认从服务器删除「{delete_target}」？")
+                                    },
                                 )))
                                 .child(
                                     Button::new("contact-remote-delete-no")
                                         .outline()
                                         .compact()
-                                        .label("取消")
+                                        .label(tr("取消", "Cancel"))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.confirm_delete = None;
                                             cx.notify();
@@ -1597,7 +1673,7 @@ impl Render for ContactsState {
                                     Button::new("contact-remote-delete-yes")
                                         .danger()
                                         .compact()
-                                        .label("确认删除")
+                                        .label(tr("确认删除", "Delete"))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.confirm_delete = None;
                                             cx.emit(ContactsEvent::DeleteRemoteContact {
@@ -1617,7 +1693,7 @@ impl Render for ContactsState {
                                     Button::new("contact-remote-edit")
                                         .outline()
                                         .compact()
-                                        .label("编辑（同步至服务器）")
+                                        .label(tr("编辑（同步至服务器）", "Edit (Sync to Server)"))
                                         .icon(IconName::Pencil)
                                         .disabled(self.demo_mode)
                                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -1632,13 +1708,19 @@ impl Render for ContactsState {
                                     Button::new("contact-remote-delete")
                                         .outline()
                                         .compact()
-                                        .label("删除（同步至服务器）")
+                                        .label(tr("删除（同步至服务器）", "Delete (Sync to Server)"))
                                         .icon(IconName::Trash)
                                         .disabled(!can_delete_remote)
                                         .tooltip(if remote_href.is_empty() {
-                                            "缺少远端资源地址，请先刷新通讯录"
+                                            tr(
+                                                "缺少远端资源地址，请先刷新通讯录",
+                                                "Missing remote address; refresh contacts first",
+                                            )
                                         } else {
-                                            "从 CardDAV 服务器删除此联系人"
+                                            tr(
+                                                "从 CardDAV 服务器删除此联系人",
+                                                "Delete this contact from the CardDAV server",
+                                            )
                                         })
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.confirm_delete = Some(PendingDelete::Remote {
@@ -1662,7 +1744,7 @@ impl Render for ContactsState {
                                 Button::new("contact-save-to-book")
                                     .outline()
                                     .compact()
-                                    .label("保存到通讯录并编辑")
+                                    .label(tr("保存到通讯录并编辑", "Save to Contacts & Edit"))
                                     .icon(IconName::UserPlus)
                                     .disabled(self.demo_mode)
                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -1684,7 +1766,7 @@ impl Render for ContactsState {
             let is_new = editor.id.is_none() && matches!(editor.target, ContactSaveTarget::Local);
             let is_remote_target = matches!(editor.target, ContactSaveTarget::Remote { .. });
             let modal_title = if editor.id.is_some() {
-                "编辑联系人"
+                tr("编辑联系人", "Edit Contact")
             } else if matches!(
                 editor.target,
                 ContactSaveTarget::Remote {
@@ -1692,25 +1774,34 @@ impl Render for ContactsState {
                     ..
                 }
             ) {
-                "编辑联系人（同步至服务器）"
+                tr(
+                    "编辑联系人（同步至服务器）",
+                    "Edit Contact (Sync to Server)",
+                )
             } else if is_new || matches!(editor.target, ContactSaveTarget::Remote { .. }) {
-                "新建联系人"
+                tr("新建联系人", "New Contact")
             } else {
-                "编辑联系人"
+                tr("编辑联系人", "Edit Contact")
             };
             let save_label = if is_remote_target {
-                "保存并同步"
+                tr("保存并同步", "Save & Sync")
             } else {
-                "保存"
+                tr("保存", "Save")
             };
             let target_picker = if editor.show_target_picker {
                 let current_label = match &editor.target {
-                    ContactSaveTarget::Local => "本机通讯录".to_string(),
+                    ContactSaveTarget::Local => tr("本机通讯录", "Local Address Book").to_string(),
                     ContactSaveTarget::Remote { source_id, .. } => self
                         .remote_sources
                         .iter()
                         .find(|s| s.id == *source_id)
-                        .map(|s| format!("CardDAV：{}", s.name))
+                        .map(|s| {
+                            if current_locale() == UiLocale::EnUs {
+                                format!("CardDAV: {}", s.name)
+                            } else {
+                                format!("CardDAV：{}", s.name)
+                            }
+                        })
                         .unwrap_or_else(|| format!("CardDAV (#{source_id})")),
                 };
                 let sources = self.remote_sources.clone();
@@ -1718,7 +1809,12 @@ impl Render for ContactsState {
                 Some(
                     v_flex()
                         .gap_1()
-                        .child(div().text_xs().text_color(p.text_muted).child("保存位置"))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.text_muted)
+                                .child(tr("保存位置", "Save Location")),
+                        )
                         .child(
                             Button::new("contact-editor-target")
                                 .outline()
@@ -1727,21 +1823,25 @@ impl Render for ContactsState {
                                 .label(SharedString::from(current_label))
                                 .dropdown_menu(move |menu, _, _| {
                                     let entity_local = entity.clone();
-                                    let mut menu =
-                                        menu.item(PopupMenuItem::new("本机通讯录").on_click(
-                                            move |_, _, cx| {
+                                    let mut menu = menu.item(
+                                        PopupMenuItem::new(tr("本机通讯录", "Local Address Book"))
+                                            .on_click(move |_, _, cx| {
                                                 entity_local.update(cx, |this, cx| {
                                                     this.set_editor_target(
                                                         ContactSaveTarget::Local,
                                                         cx,
                                                     );
                                                 });
-                                            },
-                                        ));
+                                            }),
+                                    );
                                     for src in &sources {
                                         let entity_src = entity.clone();
                                         let sid = src.id;
-                                        let label = format!("CardDAV：{}", src.name);
+                                        let label = if current_locale() == UiLocale::EnUs {
+                                            format!("CardDAV: {}", src.name)
+                                        } else {
+                                            format!("CardDAV：{}", src.name)
+                                        };
                                         menu = menu.item(PopupMenuItem::new(label).on_click(
                                             move |_, _, cx| {
                                                 entity_src.update(cx, |this, cx| {
@@ -1828,7 +1928,10 @@ impl Render for ContactsState {
                                                         div()
                                                             .text_xs()
                                                             .text_color(p.text_muted)
-                                                            .child("邮箱（必填）"),
+                                                            .child(tr(
+                                                                "邮箱（必填）",
+                                                                "Email (required)",
+                                                            )),
                                                     )
                                                     .child(Input::new(&editor.email_input))
                                                     .when_some(error_text, |col, err| {
@@ -1847,7 +1950,7 @@ impl Render for ContactsState {
                                                         div()
                                                             .text_xs()
                                                             .text_color(p.text_muted)
-                                                            .child("显示名称"),
+                                                            .child(tr("显示名称", "Display Name")),
                                                     )
                                                     .child(Input::new(&editor.name_input)),
                                             )
@@ -1862,7 +1965,7 @@ impl Render for ContactsState {
                                                                 div()
                                                                     .text_xs()
                                                                     .text_color(p.text_muted)
-                                                                    .child("电话"),
+                                                                    .child(tr("电话", "Phone")),
                                                             )
                                                             .child(Input::new(&editor.phone_input)),
                                                     )
@@ -1874,7 +1977,7 @@ impl Render for ContactsState {
                                                                 div()
                                                                     .text_xs()
                                                                     .text_color(p.text_muted)
-                                                                    .child("生日"),
+                                                                    .child(tr("生日", "Birthday")),
                                                             )
                                                             .child(Input::new(
                                                                 &editor.birthday_input,
@@ -1892,7 +1995,10 @@ impl Render for ContactsState {
                                                                 div()
                                                                     .text_xs()
                                                                     .text_color(p.text_muted)
-                                                                    .child("组织 / 公司"),
+                                                                    .child(tr(
+                                                                        "组织 / 公司",
+                                                                        "Organization / Company",
+                                                                    )),
                                                             )
                                                             .child(Input::new(&editor.org_input)),
                                                     )
@@ -1904,7 +2010,7 @@ impl Render for ContactsState {
                                                                 div()
                                                                     .text_xs()
                                                                     .text_color(p.text_muted)
-                                                                    .child("职位"),
+                                                                    .child(tr("职位", "Job Title")),
                                                             )
                                                             .child(Input::new(&editor.title_input)),
                                                     ),
@@ -1916,7 +2022,10 @@ impl Render for ContactsState {
                                                         div()
                                                             .text_xs()
                                                             .text_color(p.text_muted)
-                                                            .child("分组标签（逗号分隔）"),
+                                                            .child(tr(
+                                                                "分组标签（逗号分隔）",
+                                                                "Groups (comma-separated)",
+                                                            )),
                                                     )
                                                     .child(Input::new(&editor.groups_input)),
                                             )
@@ -1927,7 +2036,7 @@ impl Render for ContactsState {
                                                         div()
                                                             .text_xs()
                                                             .text_color(p.text_muted)
-                                                            .child("备注"),
+                                                            .child(tr("备注", "Notes")),
                                                     )
                                                     .child(Input::new(&editor.notes_input)),
                                             ),
@@ -1950,7 +2059,10 @@ impl Render for ContactsState {
                                                 .text_xs()
                                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                 .text_color(p.text)
-                                                .child("有未保存的改动，确定放弃？"),
+                                                .child(tr(
+                                                    "有未保存的改动，确定放弃？",
+                                                    "Discard unsaved changes?",
+                                                )),
                                         )
                                         .child(
                                             h_flex()
@@ -1960,7 +2072,7 @@ impl Render for ContactsState {
                                                     Button::new("contact-editor-discard-keep")
                                                         .outline()
                                                         .compact()
-                                                        .label("继续编辑")
+                                                        .label(tr("继续编辑", "Keep Editing"))
                                                         .on_click(cx.listener(|this, _, _, cx| {
                                                             if let Some(ref mut ed) = this.editor {
                                                                 ed.confirm_discard = false;
@@ -1972,7 +2084,7 @@ impl Render for ContactsState {
                                                     Button::new("contact-editor-discard-drop")
                                                         .danger()
                                                         .compact()
-                                                        .label("放弃改动")
+                                                        .label(tr("放弃改动", "Discard"))
                                                         .on_click(cx.listener(|this, _, _, cx| {
                                                             this.editor = None;
                                                             cx.notify();
@@ -1988,7 +2100,7 @@ impl Render for ContactsState {
                                             Button::new("contact-editor-cancel")
                                                 .outline()
                                                 .compact()
-                                                .label("取消")
+                                                .label(tr("取消", "Cancel"))
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.request_close_editor(
                                                         CloseTrigger::BackdropOrCancel,
@@ -2117,7 +2229,7 @@ impl Render for ContactsState {
                                             .text_base()
                                             .font_weight(gpui_kit::FontWeight::BOLD)
                                             .text_color(text)
-                                            .child("联系人"),
+                                            .child(tr("联系人", "Contacts")),
                                     )
                                     .child(
                                         div()
@@ -2126,7 +2238,13 @@ impl Render for ContactsState {
                                             .text_xs()
                                             .text_color(muted_fg)
                                             .truncate()
-                                            .child(SharedString::from(format!("{visible_len} 人"))),
+                                            .child(SharedString::from(
+                                                if current_locale() == UiLocale::EnUs {
+                                                    format!("{visible_len}")
+                                                } else {
+                                                    format!("{visible_len} 人")
+                                                },
+                                            )),
                                     )
                                     // F-5：新建 / 导入 / 导出入口；demo 模式下新建与导入禁用。
                                     .child(
@@ -2134,7 +2252,7 @@ impl Render for ContactsState {
                                             .outline()
                                             .compact()
                                             .icon(IconName::UserPlus)
-                                            .tooltip("新建联系人")
+                                            .tooltip(tr("新建联系人", "New Contact"))
                                             .disabled(self.demo_mode)
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.open_new_editor(window, cx);
@@ -2163,7 +2281,7 @@ impl Render for ContactsState {
                                                 .ghost()
                                                 .compact()
                                                 .selected(selected_group.is_none())
-                                                .label("全部")
+                                                .label(tr("全部", "All"))
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.selected_group = None;
                                                     this.rebuild_visible_cache();
@@ -2204,9 +2322,9 @@ impl Render for ContactsState {
                                                 .text_xs()
                                                 .text_color(muted_fg)
                                                 .child(if self.contacts.is_empty() {
-                                                    "暂无联系人"
+                                                    tr("暂无联系人", "No contacts")
                                                 } else {
-                                                    "无匹配的联系人"
+                                                    tr("无匹配的联系人", "No matching contacts")
                                                 }),
                                         )
                                     })
