@@ -22,6 +22,7 @@ use gpui_kit::{
 use kitemail_mail_core::config::{self, AccountConfig, AppPreferences};
 
 use crate::app::{CloseOverlay, CloseSettingsWindow, FocusSearch, HylkiApp, LockApp};
+use crate::i18n::tr;
 use crate::theme::{self, HylkiPalette};
 use crate::ui::accounts::{self, AccountsPanel};
 use crate::ui::preferences::search::{filter_search_items, PrefSearchItem};
@@ -139,8 +140,8 @@ pub(crate) enum NavGroup {
 impl NavGroup {
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Accounts => "账号",
-            Self::Settings => "设置",
+            Self::Accounts => tr("账号", "Accounts"),
+            Self::Settings => tr("设置", "Settings"),
         }
     }
 }
@@ -215,57 +216,118 @@ impl PrefTab {
 
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::MailAccounts => "邮箱账号",
-            Self::Tags => "标签",
-            Self::Filters => "过滤器",
-            Self::SmartFolders => "智能文件夹",
-            Self::Senders => "发件人",
-            Self::OpenPgp => "OpenPGP 密钥",
-            Self::CloudStorage => "云存储",
-            Self::Translation => "翻译",
-            Self::ContactsSources => "通讯录源",
-            Self::General => "常规",
-            Self::Appearance => "外观",
-            Self::FocusMode => "专注模式",
-            Self::Sidebar => "侧边栏",
-            Self::MessageList => "邮件列表",
-            Self::Conversations => "会话",
-            Self::Reading => "阅读",
-            Self::Composing => "写信",
-            Self::Privacy => "隐私",
-            Self::Mcp => "MCP 服务",
-            Self::DateTime => "日期和时间",
-            Self::System => "系统",
-            Self::Backup => "备份",
+            Self::MailAccounts => tr("邮箱账号", "Mail Accounts"),
+            Self::Tags => tr("标签", "Tags"),
+            Self::Filters => tr("过滤器", "Filters"),
+            Self::SmartFolders => tr("智能文件夹", "Smart Folders"),
+            Self::Senders => tr("发件人", "Senders"),
+            Self::OpenPgp => tr("OpenPGP 密钥", "OpenPGP Keys"),
+            Self::CloudStorage => tr("云存储", "Cloud Storage"),
+            Self::Translation => tr("翻译", "Translation"),
+            Self::ContactsSources => tr("通讯录源", "Contacts Sources"),
+            Self::General => tr("常规", "General"),
+            Self::Appearance => tr("外观", "Appearance"),
+            Self::FocusMode => tr("专注模式", "Focus Mode"),
+            Self::Sidebar => tr("侧边栏", "Sidebar"),
+            Self::MessageList => tr("邮件列表", "Message List"),
+            Self::Conversations => tr("会话", "Conversations"),
+            Self::Reading => tr("阅读", "Reading"),
+            Self::Composing => tr("写信", "Composing"),
+            Self::Privacy => tr("隐私", "Privacy"),
+            Self::Mcp => tr("MCP 服务", "MCP Server"),
+            Self::DateTime => tr("日期和时间", "Date & Time"),
+            Self::System => tr("系统", "System"),
+            Self::Backup => tr("备份", "Backup"),
         }
     }
 
     pub(crate) fn subtitle(self) -> &'static str {
         match self {
-            Self::MailAccounts => "添加与管理 IMAP / SMTP / Outlook OAuth2 邮箱账号",
-            Self::Tags => "增删改自定义邮件标签、调色板颜色与快捷键 1..9 绑定",
-            Self::Filters => "创建自动化邮件过滤规则，并在现有缓存邮件上立即执行",
-            Self::SmartFolders => "基于搜索表达式创建动态虚拟文件夹",
-            Self::Senders => "管理发件人黑名单",
-            Self::OpenPgp => "管理本地 OpenPGP 密钥信息与按邮箱绑定的签名/加密策略",
-            Self::CloudStorage => {
-                "配置超大附件自动转存网盘（支持 Nextcloud / WebDAV / Amazon S3 / Dropbox）"
-            }
-            Self::Translation => "配置阅读器与写信器一键翻译引擎及目标语言",
-            Self::ContactsSources => "管理 CardDAV 远程通讯录同步源与自动收集发件人开关",
-            Self::General => "分页加载、自动同步、桌面通知与提示音",
-            Self::Appearance => "明暗模式、主题配色、界面文字缩放与阅读器工具栏",
-            Self::FocusMode => "沉浸阅读时自动调整边栏、列表、简化视图及工具栏",
-            Self::Sidebar => "控制导航区段与统一文件夹入口的显示及折叠记忆",
-            Self::MessageList => "紧凑列表、头像、日期分组及搜索 / 批量操作栏位置",
-            Self::Conversations => "对话线程排序方向、自动折叠策略与卡片附件",
-            Self::Reading => "自动标为已读时机、阅读器布局位置、信纸主题与顶栏开关",
-            Self::Composing => "默认发件人、签名位置、撤销发送秒数、回复头与附件检测",
-            Self::Privacy => "应用锁屏密码、远程图片拦截、链接隐私、头像与已读回执",
-            Self::Mcp => "管理本地 MCP Server 开关、命名管道路径与 AI 工具权限",
-            Self::DateTime => "统一配置日期年月顺序与 12 / 24 小时时间格式",
-            Self::System => "查看本地配置/缓存根目录、清理缓存与版本引擎信息",
-            Self::Backup => "导出或导入便携 TOML 配置备份，以及管理本机 Mbox / Maildir 邮件归档",
+            Self::MailAccounts => tr(
+                "添加与管理 IMAP / SMTP / Outlook OAuth2 邮箱账号",
+                "Add and manage IMAP, SMTP, and Outlook OAuth2 mail accounts",
+            ),
+            Self::Tags => tr(
+                "增删改自定义邮件标签、调色板颜色与快捷键 1..9 绑定",
+                "Create, edit, and delete custom mail tags, colors, and 1..9 shortcuts",
+            ),
+            Self::Filters => tr(
+                "创建自动化邮件过滤规则，并在现有缓存邮件上立即执行",
+                "Create automated mail filter rules and apply them to cached messages",
+            ),
+            Self::SmartFolders => tr(
+                "基于搜索表达式创建动态虚拟文件夹",
+                "Create dynamic virtual folders from search expressions",
+            ),
+            Self::Senders => tr("管理发件人黑名单", "Manage blocked senders"),
+            Self::OpenPgp => tr(
+                "管理本地 OpenPGP 密钥信息与按邮箱绑定的签名/加密策略",
+                "Manage local OpenPGP keys and per-address signing/encryption policies",
+            ),
+            Self::CloudStorage => tr(
+                "配置超大附件自动转存网盘（支持 Nextcloud / WebDAV / Amazon S3 / Dropbox）",
+                "Configure cloud storage for large attachments (Nextcloud / WebDAV / Amazon S3 / Dropbox)",
+            ),
+            Self::Translation => tr(
+                "配置阅读器与写信器一键翻译引擎及目标语言",
+                "Configure translation engine and target language for reader and composer",
+            ),
+            Self::ContactsSources => tr(
+                "管理 CardDAV 远程通讯录同步源与自动收集发件人开关",
+                "Manage CardDAV remote address books and automatic sender collection",
+            ),
+            Self::General => tr(
+                "分页加载、自动同步、桌面通知与提示音",
+                "Pagination, automatic sync, desktop notifications, and sounds",
+            ),
+            Self::Appearance => tr(
+                "明暗模式、主题配色、界面文字缩放与阅读器工具栏",
+                "Color scheme, theme palette, UI text scale, and reader toolbar",
+            ),
+            Self::FocusMode => tr(
+                "沉浸阅读时自动调整边栏、列表、简化视图及工具栏",
+                "Automatically adjust sidebar, list, reading view, and toolbar in Focus Mode",
+            ),
+            Self::Sidebar => tr(
+                "控制导航区段与统一文件夹入口的显示及折叠记忆",
+                "Control navigation sections, unified folders, and collapse state",
+            ),
+            Self::MessageList => tr(
+                "紧凑列表、头像、日期分组及搜索 / 批量操作栏位置",
+                "Compact rows, avatars, date groups, and search/bulk bar placement",
+            ),
+            Self::Conversations => tr(
+                "对话线程排序方向、自动折叠策略与卡片附件",
+                "Thread sort order, automatic collapsing, and card attachments",
+            ),
+            Self::Reading => tr(
+                "自动标为已读时机、阅读器布局位置、信纸主题与顶栏开关",
+                "Mark-as-read delay, reader layout, message theme, and header toggles",
+            ),
+            Self::Composing => tr(
+                "默认发件人、签名位置、撤销发送秒数、回复头与附件检测",
+                "Default sender, signature placement, undo send delay, reply headers, and attachment checks",
+            ),
+            Self::Privacy => tr(
+                "应用锁屏密码、远程图片拦截、链接隐私、头像与已读回执",
+                "App lock passcode, remote images, link privacy, avatars, and read receipts",
+            ),
+            Self::Mcp => tr(
+                "管理本地 MCP Server 开关、命名管道路径与 AI 工具权限",
+                "Manage local MCP Server, named pipe path, and AI tool permissions",
+            ),
+            Self::DateTime => tr(
+                "统一配置日期年月顺序与 12 / 24 小时时间格式",
+                "Configure date format order and 12/24-hour clock style",
+            ),
+            Self::System => tr(
+                "查看本地配置/缓存根目录、清理缓存与版本引擎信息",
+                "Inspect config/cache paths, clear caches, and view version info",
+            ),
+            Self::Backup => tr(
+                "导出或导入便携 TOML 配置备份，以及管理本机 Mbox / Maildir 邮件归档",
+                "Export/import portable TOML backups and manage Mbox/Maildir archives",
+            ),
         }
     }
 
@@ -496,7 +558,10 @@ impl SettingsWindow {
         .detach();
 
         let search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("搜索设置项，如 字体 / 托盘 / 签名...")
+            InputState::new(window, cx).placeholder(tr(
+                "搜索设置项，如 字体 / 托盘 / 签名...",
+                "Search settings, e.g. font / tray / signature...",
+            ))
         });
         cx.subscribe_in(
             &search_input,
@@ -1166,7 +1231,7 @@ impl SettingsWindow {
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.text)
-                                    .child("偏好设置"),
+                                    .child(tr("偏好设置", "Preferences")),
                             ),
                     )
                     .child(
@@ -1178,7 +1243,7 @@ impl SettingsWindow {
                             } else {
                                 IconName::Search
                             })
-                            .tooltip("搜索设置 (Ctrl+F)")
+                            .tooltip(tr("搜索设置 (Ctrl+F)", "Search settings (Ctrl+F)"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 if this.search_open {
                                     this.close_search(window, cx);
@@ -1228,7 +1293,7 @@ impl SettingsWindow {
                     div()
                         .text_xs()
                         .text_color(p.text_muted)
-                        .child("未找到匹配的设置项"),
+                        .child(tr("未找到匹配的设置项", "No matching settings found")),
                 )
                 .into_any_element();
         }
@@ -1364,7 +1429,7 @@ impl SettingsWindow {
                     .ghost()
                     .compact()
                     .icon(IconName::Minus)
-                    .tooltip("最小化")
+                    .tooltip(tr("最小化", "Minimize"))
                     .on_click(|_, window, _| window.minimize_window()),
             )
             .child(
@@ -1377,7 +1442,11 @@ impl SettingsWindow {
                         } else {
                             IconName::Maximize
                         })
-                        .tooltip(if is_maximized { "还原" } else { "最大化" }),
+                        .tooltip(if is_maximized {
+                            tr("还原", "Restore")
+                        } else {
+                            tr("最大化", "Maximize")
+                        }),
                 ),
             )
             .child(
@@ -1385,7 +1454,10 @@ impl SettingsWindow {
                     .ghost()
                     .compact()
                     .icon(IconName::Close)
-                    .tooltip("关闭设置 (Esc / Ctrl+W)")
+                    .tooltip(tr(
+                        "关闭设置 (Esc / Ctrl+W)",
+                        "Close Settings (Esc / Ctrl+W)",
+                    ))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.close_window(window, cx);
                     })),
@@ -1402,14 +1474,32 @@ impl SettingsWindow {
         let is_saving = self.app.read(cx).account_saving;
         let (title, subtitle) = match active_tab {
             PrefTab::Composing => (
-                "当前写信设置存在未保存的更改",
-                "是否保存已修改的回复头或附件检测关键词后再离开？",
+                tr(
+                    "当前写信设置存在未保存的更改",
+                    "Unsaved changes in Composing settings",
+                ),
+                tr(
+                    "是否保存已修改的回复头或附件检测关键词后再离开？",
+                    "Save modified reply headers or attachment keywords before leaving?",
+                ),
             ),
             PrefTab::Privacy => (
-                "应用锁屏密码表单存在未保存的输入",
-                "是否先提交或放弃当前密码表单后再离开？",
+                tr(
+                    "应用锁屏密码表单存在未保存的输入",
+                    "Unsaved input in App Lock passcode form",
+                ),
+                tr(
+                    "是否先提交或放弃当前密码表单后再离开？",
+                    "Submit or discard the passcode form before leaving?",
+                ),
             ),
-            _ => ("当前账号有未保存的更改", "是否保存更改后再离开编辑页面？"),
+            _ => (
+                tr("当前账号有未保存的更改", "Unsaved changes for this account"),
+                tr(
+                    "是否保存更改后再离开编辑页面？",
+                    "Save changes before leaving the editor?",
+                ),
+            ),
         };
         let can_save_here = active_tab != PrefTab::MailAccounts || !demo_mode;
         h_flex()
@@ -1447,7 +1537,7 @@ impl SettingsWindow {
                             .outline()
                             .compact()
                             .flex_shrink_0()
-                            .label("取消")
+                            .label(tr("取消", "Cancel"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.pending_leave_action = None;
                                 cx.notify();
@@ -1458,7 +1548,7 @@ impl SettingsWindow {
                             .danger()
                             .compact()
                             .flex_shrink_0()
-                            .label("放弃更改")
+                            .label(tr("放弃更改", "Discard"))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 match this.active_tab {
                                     PrefTab::Composing => {
@@ -1475,9 +1565,9 @@ impl SettingsWindow {
                     .when(can_save_here, |el| {
                         let save_disabled = active_tab == PrefTab::MailAccounts && is_saving;
                         let save_label = if save_disabled {
-                            "保存中…"
+                            tr("保存中…", "Saving…")
                         } else {
-                            "保存"
+                            tr("保存", "Save")
                         };
                         el.child(
                             Button::new("acct-leave-save")
@@ -1537,14 +1627,12 @@ impl SettingsWindow {
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.danger)
-                            .child("确定移除此邮箱账号？"),
+                            .child(tr("确定移除此邮箱账号？", "Remove this mail account?")),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.text_muted)
-                            .child("将删除本地邮件缓存、配置与凭据管理器中的密钥。"),
-                    ),
+                    .child(div().text_xs().text_color(p.text_muted).child(tr(
+                        "将删除本地邮件缓存、配置与凭据管理器中的密钥。",
+                        "Local mail cache, settings, and stored credentials will be removed.",
+                    ))),
             )
             .child(
                 h_flex()
@@ -1556,7 +1644,7 @@ impl SettingsWindow {
                             .outline()
                             .compact()
                             .flex_shrink_0()
-                            .label("取消")
+                            .label(tr("取消", "Cancel"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.set_confirm_remove_in_editor(false, cx);
                                 cx.notify();
@@ -1568,7 +1656,7 @@ impl SettingsWindow {
                             .compact()
                             .flex_shrink_0()
                             .icon(IconName::Trash)
-                            .label("确认移除")
+                            .label(tr("确认移除", "Remove"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.set_confirm_remove_in_editor(false, cx);
                                 this.app.update(cx, |app, cx| {
@@ -1595,9 +1683,9 @@ impl SettingsWindow {
         let can_save = in_editor && !demo_mode;
         let header_title: SharedString = if in_editor {
             if editing_id.is_some() {
-                "编辑账号".into()
+                tr("编辑账号", "Edit Account").into()
             } else {
-                "添加账号".into()
+                tr("添加账号", "Add Account").into()
             }
         } else {
             SharedString::from(self.active_tab.label())
@@ -1626,7 +1714,7 @@ impl SettingsWindow {
                                 .ghost()
                                 .compact()
                                 .icon(IconName::ArrowLeft)
-                                .label("返回")
+                                .label(tr("返回", "Back"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.request_leave_editor(
                                         EditorLeaveAction::BackToAccountList,
@@ -1642,7 +1730,7 @@ impl SettingsWindow {
                                 .ghost()
                                 .compact()
                                 .icon(IconName::ArrowLeft)
-                                .label("返回")
+                                .label(tr("返回", "Back"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.narrow_show_content = false;
                                     cx.notify();
@@ -1676,7 +1764,7 @@ impl SettingsWindow {
                                 .danger()
                                 .compact()
                                 .icon(IconName::Trash)
-                                .label("移除")
+                                .label(tr("移除", "Remove"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     let next = !this.is_confirm_remove_in_editor(cx);
                                     this.set_confirm_remove_in_editor(next, cx);
@@ -1692,7 +1780,11 @@ impl SettingsWindow {
                                 .primary()
                                 .compact()
                                 .disabled(is_saving)
-                                .label(if is_saving { "保存中…" } else { "保存" })
+                                .label(if is_saving {
+                                    tr("保存中…", "Saving…")
+                                } else {
+                                    tr("保存", "Save")
+                                })
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.commit_account_editor_save(
                                         Some(EditorLeaveAction::BackToAccountList),

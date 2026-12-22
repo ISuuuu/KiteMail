@@ -24,9 +24,50 @@ use crate::app::{
     format_inline_image_size, ComposeAddressField, ComposeInlineImage, ComposeMarkup,
     ComposeSendConfirmKind, HylkiApp, PopupOcclusionSource, RecipientPill,
 };
+use crate::i18n::{current_locale, tr, UiLocale};
 use crate::theme;
 use kitemail_mail_core::imap_client::sanitize_html_for_display;
 use kitemail_mail_core::markup::ComposeFormat;
+
+/// 按当前语言返回收件人字段标签。
+fn address_field_label(field: ComposeAddressField) -> &'static str {
+    let zh = field.label();
+    match field {
+        ComposeAddressField::To => tr(zh, "To"),
+        ComposeAddressField::Cc => tr(zh, "Cc"),
+        ComposeAddressField::Bcc => tr(zh, "Bcc"),
+    }
+}
+
+/// 按当前语言返回写信正文格式标签。
+fn compose_format_label(format: ComposeFormat) -> &'static str {
+    match format {
+        ComposeFormat::Rich => tr("富文本", "Rich Text"),
+        ComposeFormat::Markdown => "Markdown",
+        ComposeFormat::Html => tr("HTML 源码", "HTML Source"),
+        ComposeFormat::Plain => tr("纯文本", "Plain Text"),
+    }
+}
+
+/// 按当前语言返回格式化工具条按钮提示。
+fn markup_hint(kind: ComposeMarkup) -> &'static str {
+    let zh = kind.hint();
+    match kind {
+        ComposeMarkup::Heading => tr(zh, "Heading (## Heading)"),
+        ComposeMarkup::Bold => tr(zh, "Bold (**text**)"),
+        ComposeMarkup::Italic => tr(zh, "Italic (*text*)"),
+        ComposeMarkup::Strike => tr(zh, "Strikethrough (~~text~~)"),
+        ComposeMarkup::InlineCode => tr(zh, "Inline code (`code`)"),
+        ComposeMarkup::BulletList => tr(zh, "Bulleted list (- item)"),
+        ComposeMarkup::NumberedList => tr(zh, "Numbered list (1. item)"),
+        ComposeMarkup::Quote => tr(zh, "Quote (> quote)"),
+        ComposeMarkup::CodeBlock => tr(zh, "Code block (```)"),
+        ComposeMarkup::HorizontalRule => tr(zh, "Horizontal rule (---)"),
+        ComposeMarkup::Table => tr(zh, "Insert 2×2 table"),
+        ComposeMarkup::Link => tr(zh, "Insert link ([text](https://))"),
+        ComposeMarkup::InlineImage => tr(zh, "Insert inline image (PNG/JPEG/WebP/GIF)"),
+    }
+}
 
 /// 信头行标签宽度。
 const LABEL_WIDTH: f32 = 56.0;
@@ -178,7 +219,7 @@ fn recipient_row(
                 .flex_shrink_0()
                 .text_sm()
                 .text_color(muted_fg)
-                .child(field.label()),
+                .child(address_field_label(field)),
         )
         .child(
             h_flex()
@@ -517,7 +558,7 @@ fn compose_from_control(
                     .ghost()
                     .compact()
                     .text_xs()
-                    .label("用账号身份")
+                    .label(tr("用账号身份", "Use Account Identity"))
                     .on_click(move |_, _, cx| {
                         ent_back.update(cx, |this, cx| this.end_custom_compose_from(cx));
                     }),
@@ -560,7 +601,7 @@ fn compose_from_control(
             }
             let ent_custom = ent_menu.clone();
             menu.item(
-                PopupMenuItem::new("自定义发件人…")
+                PopupMenuItem::new(tr("自定义发件人…", "Custom Sender…"))
                     .icon(Icon::new(IconName::Pencil))
                     .on_click(move |_, window, cx| {
                         ent_custom
@@ -614,7 +655,12 @@ fn compose_format_bar(
 ) -> gpui_kit::AnyElement {
     let current = app.compose_format;
     let accent = p.accent;
-    let format_label = format!("正文格式：{}", current.label());
+    let current_label = compose_format_label(current);
+    let format_label = if current_locale() == UiLocale::EnUs {
+        format!("Format: {current_label}")
+    } else {
+        format!("正文格式：{current_label}")
+    };
 
     let ent_menu = cx.entity();
     let ent_fmt_popup = ent_menu.clone();
@@ -622,7 +668,7 @@ fn compose_format_bar(
         .ghost()
         .compact()
         .icon(format_icon(current))
-        .label(current.label())
+        .label(current_label)
         .accessibility_label(format_label.clone())
         .tooltip(format_label)
         .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
@@ -630,7 +676,7 @@ fn compose_format_bar(
                 let selected = format == current;
                 let ent_item = ent_menu.clone();
                 menu = menu.item(
-                    PopupMenuItem::new(format.label())
+                    PopupMenuItem::new(compose_format_label(format))
                         .when(selected, |item| {
                             item.icon(Icon::new(IconName::Check).text_color(accent))
                         })
@@ -659,7 +705,7 @@ fn compose_format_bar(
                     .ghost()
                     .compact()
                     .icon(markup_icon(kind))
-                    .tooltip(kind.hint())
+                    .tooltip(markup_hint(kind))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.insert_compose_markup(kind, window, cx);
                     }))
@@ -695,13 +741,10 @@ fn compose_format_bar(
                 .when(
                     app.compose_quoted_html.is_some() && current != ComposeFormat::Plain,
                     |el| {
-                        el.child(
-                            div()
-                                .text_xs()
-                                .text_color(p.text_muted)
-                                .px_1p5()
-                                .child("已保留原邮件 HTML 格式"),
-                        )
+                        el.child(div().text_xs().text_color(p.text_muted).px_1p5().child(tr(
+                            "已保留原邮件 HTML 格式",
+                            "Original HTML formatting preserved",
+                        )))
                     },
                 )
                 .when(current != ComposeFormat::Plain, |el| {
@@ -712,9 +755,9 @@ fn compose_format_bar(
                             .icon(IconName::Eye)
                             .selected(app.compose_preview)
                             .label(if app.compose_preview {
-                                "继续编辑"
+                                tr("继续编辑", "Edit")
                             } else {
-                                "预览"
+                                tr("预览", "Preview")
                             })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.toggle_compose_preview(window, cx);
@@ -733,7 +776,7 @@ fn compose_format_bar(
                                 .ghost()
                                 .compact()
                                 .icon(IconName::Globe)
-                                .label("还原原文")
+                                .label(tr("还原原文", "Restore Original"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.undo_compose_translation(window, cx);
                                 })),
@@ -762,7 +805,7 @@ fn compose_format_bar(
                                 .compact()
                                 .icon(IconName::Globe)
                                 .disabled(is_loading)
-                                .label("翻译正文")
+                                .label(tr("翻译正文", "Translate"))
                                 .dropdown_menu_with_anchor(
                                     Anchor::TopRight,
                                     move |mut menu, _, _| {
@@ -770,10 +813,13 @@ fn compose_format_bar(
                                         if let Some(ref lang) = quote_lang {
                                             has_recommended = true;
                                             let code = lang.clone();
-                                            let label = format!(
-                                                "{}（引用邮件语种）",
-                                                kitemail_mail_core::translate::target_label(&code)
-                                            );
+                                            let target_label =
+                                                kitemail_mail_core::translate::target_label(&code);
+                                            let label = if current_locale() == UiLocale::EnUs {
+                                                format!("{target_label} (quoted language)")
+                                            } else {
+                                                format!("{target_label}（引用邮件语种）")
+                                            };
                                             let e = ent_tr.clone();
                                             menu = menu.item(
                                                 PopupMenuItem::new(label)
@@ -798,12 +844,15 @@ fn compose_format_bar(
                                             if !same_as_quote {
                                                 has_recommended = true;
                                                 let code = last.clone();
-                                                let label = format!(
-                                                    "{}（上次使用）",
+                                                let target_label =
                                                     kitemail_mail_core::translate::target_label(
-                                                        &code
-                                                    )
-                                                );
+                                                        &code,
+                                                    );
+                                                let label = if current_locale() == UiLocale::EnUs {
+                                                    format!("{target_label} (last used)")
+                                                } else {
+                                                    format!("{target_label}（上次使用）")
+                                                };
                                                 let e = ent_tr.clone();
                                                 menu = menu.item(
                                                     PopupMenuItem::new(label)
@@ -1000,7 +1049,7 @@ fn compose_editor(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::AnyEl
         .child(
             Textarea::new(&app.compose_body)
                 .h_full()
-                .aria_label("邮件正文")
+                .aria_label(tr("邮件正文", "Message body"))
                 .when(
                     matches!(
                         app.compose_format,
@@ -1105,29 +1154,41 @@ fn compose_openpgp_badge_with_override(
     let overridden = override_opts.sign.is_some() || override_opts.encrypt.is_some();
 
     match (policy, sign_on, encrypt_on) {
-        (PgpOutboundPolicy::Require, true, _) => Some(("🔐 OpenPGP: 签名+必须加密", true)),
-        (PgpOutboundPolicy::Require, false, _) => Some(("🔐 OpenPGP: 必须加密", true)),
+        (PgpOutboundPolicy::Require, true, _) => Some((
+            tr(
+                "🔐 OpenPGP: 签名+必须加密",
+                "🔐 OpenPGP: Sign + Encrypt Required",
+            ),
+            true,
+        )),
+        (PgpOutboundPolicy::Require, false, _) => Some((
+            tr("🔐 OpenPGP: 必须加密", "🔐 OpenPGP: Encrypt Required"),
+            true,
+        )),
         (PgpOutboundPolicy::Auto, true, true) => Some((
             if overridden {
-                "🔐 OpenPGP: 签名+加密"
+                tr("🔐 OpenPGP: 签名+加密", "🔐 OpenPGP: Sign + Encrypt")
             } else {
-                "🔐 OpenPGP: 自动签名+加密"
+                tr(
+                    "🔐 OpenPGP: 自动签名+加密",
+                    "🔐 OpenPGP: Auto Sign + Encrypt",
+                )
             },
             true,
         )),
         (PgpOutboundPolicy::Auto, false, true) => Some((
             if overridden {
-                "🔐 OpenPGP: 仅加密"
+                tr("🔐 OpenPGP: 仅加密", "🔐 OpenPGP: Encrypt Only")
             } else {
-                "🔐 OpenPGP: 自动加密"
+                tr("🔐 OpenPGP: 自动加密", "🔐 OpenPGP: Auto Encrypt")
             },
             true,
         )),
         (PgpOutboundPolicy::Auto, true, false) => Some((
             if overridden {
-                "✒ OpenPGP: 仅签名"
+                tr("✒ OpenPGP: 仅签名", "✒ OpenPGP: Sign Only")
             } else {
-                "✒ OpenPGP: 默认签名"
+                tr("✒ OpenPGP: 默认签名", "✒ OpenPGP: Default Sign")
             },
             false,
         )),
@@ -1231,9 +1292,15 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.danger)
                             .child(SharedString::from(if has_enabled_account {
-                                "当前所选发件账号已停用，请点击上方发件人选择可用账号后再发送"
+                                tr(
+                                    "当前所选发件账号已停用，请点击上方发件人选择可用账号后再发送",
+                                    "The selected sender account is disabled. Choose an enabled account above before sending.",
+                                )
                             } else {
-                                "所有邮箱账号均已停用，请先在偏好设置中启用一个账号后再发送"
+                                tr(
+                                    "所有邮箱账号均已停用，请先在偏好设置中启用一个账号后再发送",
+                                    "All mail accounts are disabled. Enable an account in Preferences before sending.",
+                                )
                             })),
                     ),
             )
@@ -1256,7 +1323,10 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.text)
-                            .child("有未保存的邮件内容，确定要离开吗？"),
+                            .child(tr(
+                                "有未保存的邮件内容，确定要离开吗？",
+                                "You have unsaved changes. Leave composer?",
+                            )),
                     )
                     .child(
                         h_flex()
@@ -1266,7 +1336,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                 Button::new("compose-discard-save")
                                     .primary()
                                     .compact()
-                                    .label("保存为草稿")
+                                    .label(tr("保存为草稿", "Save Draft"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.save_draft_and_close_compose(cx);
                                     })),
@@ -1275,7 +1345,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                 Button::new("compose-discard-drop")
                                     .outline()
                                     .compact()
-                                    .label("放弃")
+                                    .label(tr("放弃", "Discard"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.discard_compose(cx);
                                     })),
@@ -1284,7 +1354,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                 Button::new("compose-discard-keep")
                                     .ghost()
                                     .compact()
-                                    .label("继续编辑")
+                                    .label(tr("继续编辑", "Keep Editing"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.compose_confirm_discard = false;
                                         cx.notify();
@@ -1297,25 +1367,33 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
         .when_some(app.compose_attachment_reminder.as_ref(), |el, reminder| {
             let is_scheduled = reminder.schedule_at.is_some();
             let send_label = if is_scheduled {
-                "仍要定时发送"
+                tr("仍要定时发送", "Schedule Anyway")
             } else {
-                "仍要发送"
+                tr("仍要发送", "Send Anyway")
             };
             let (prompt_text, action_btn) = match &reminder.kind {
                 ComposeSendConfirmKind::MissingAttachment { keyword } => (
-                    format!(
-                        "正文中提到了「{keyword}」，但尚未添加任何附件，是否{}？",
+                    if current_locale() == UiLocale::EnUs {
                         if is_scheduled {
-                            "仍要定时发送"
+                            format!("Your message mentions \"{keyword}\" without any attachments. Schedule anyway?")
                         } else {
-                            "仍要发送"
+                            format!("Your message mentions \"{keyword}\" without any attachments. Send anyway?")
                         }
-                    ),
+                    } else {
+                        format!(
+                            "正文中提到了「{keyword}」，但尚未添加任何附件，是否{}？",
+                            if is_scheduled {
+                                "仍要定时发送"
+                            } else {
+                                "仍要发送"
+                            }
+                        )
+                    },
                     Button::new("compose-rem-attach")
                         .primary()
                         .compact()
                         .icon(IconName::Paperclip)
-                        .label("添加附件")
+                        .label(tr("添加附件", "Add Attachment"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.compose_attachment_reminder = None;
                             this.pick_attachments(cx);
@@ -1323,15 +1401,23 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                 ),
                 ComposeSendConfirmKind::EmptySubject => (
                     if is_scheduled {
-                        "邮件主题为空，确定仍要定时发送吗？".to_string()
+                        tr(
+                            "邮件主题为空，确定仍要定时发送吗？",
+                            "The subject is empty. Schedule this message anyway?",
+                        )
+                        .to_string()
                     } else {
-                        "邮件主题为空，确定仍要发送吗？".to_string()
+                        tr(
+                            "邮件主题为空，确定仍要发送吗？",
+                            "The subject is empty. Send this message anyway?",
+                        )
+                        .to_string()
                     },
                     Button::new("compose-rem-subject")
                         .primary()
                         .compact()
                         .icon(IconName::Pencil)
-                        .label("填写主题")
+                        .label(tr("填写主题", "Add Subject"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.compose_attachment_reminder = None;
                             this.compose_subject.focus_handle(cx).focus(window, cx);
@@ -1375,7 +1461,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                 Button::new("compose-rem-dismiss")
                                     .ghost()
                                     .compact()
-                                    .label("取消")
+                                    .label(tr("取消", "Cancel"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.compose_attachment_reminder = None;
                                         cx.notify();
@@ -1396,11 +1482,27 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                 });
             let account_name = account
                 .map(|a| a.name.clone())
-                .unwrap_or_else(|| "云盘".to_string());
+                .unwrap_or_else(|| tr("云盘", "Cloud Storage").to_string());
             let count = paths.len();
             let size_text = cached_cloud_prompt_total_bytes(paths, cx)
-                .map(|total| format!("共 {}", kitemail_mail_core::cloud_nextcloud::human_size(total)))
-                .unwrap_or_else(|| "正在计算大小".to_string());
+                .map(|total| {
+                    let human = kitemail_mail_core::cloud_nextcloud::human_size(total);
+                    if current_locale() == UiLocale::EnUs {
+                        format!("{human} total")
+                    } else {
+                        format!("共 {human}")
+                    }
+                })
+                .unwrap_or_else(|| tr("正在计算大小", "calculating size").to_string());
+            let cloud_msg = if current_locale() == UiLocale::EnUs {
+                format!(
+                    "{count} new attachment(s) ({size_text}) exceed the auto-upload threshold. Upload to \"{account_name}\" and insert read-only links instead?"
+                )
+            } else {
+                format!(
+                    "新增 {count} 个附件（{size_text}）超过自动上传阈值：将上传到云盘「{account_name}」并替换为只读分享链接插入正文，原附件不再随邮件发送。"
+                )
+            };
             el.child(
                 h_flex()
                     .px_3()
@@ -1417,9 +1519,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.text)
-                            .child(SharedString::from(format!(
-                                "新增 {count} 个附件（{size_text}）超过自动上传阈值：将上传到云盘「{account_name}」并替换为只读分享链接插入正文，原附件不再随邮件发送。",
-                            ))),
+                            .child(SharedString::from(cloud_msg)),
                     )
                     .child(
                         h_flex()
@@ -1429,7 +1529,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                 Button::new("compose-cloud-confirm")
                                     .primary()
                                     .compact()
-                                    .label("上传并替换为链接")
+                                    .label(tr("上传并替换为链接", "Upload & Replace with Links"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.confirm_cloud_upload(cx);
                                     })),
@@ -1438,7 +1538,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                 Button::new("compose-cloud-dismiss")
                                     .ghost()
                                     .compact()
-                                    .label("保留附件")
+                                    .label(tr("保留附件", "Keep Attachments"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.dismiss_cloud_upload(cx);
                                     })),
@@ -1462,7 +1562,10 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                         div()
                             .text_xs()
                             .text_color(p.text_muted)
-                            .child("正在上传附件到云盘，完成后将自动插入分享链接…"),
+                            .child(tr(
+                                "正在上传附件到云盘，完成后将自动插入分享链接…",
+                                "Uploading attachments to cloud storage; share links will be inserted automatically…",
+                            )),
                     ),
             )
         })
@@ -1484,9 +1587,13 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                         div()
                             .text_xs()
                             .text_color(p.text_muted)
-                            .child(SharedString::from(format!(
-                                "正在翻译正文…（{label}，签名与引用保持原样）"
-                            ))),
+                            .child(SharedString::from(if current_locale() == UiLocale::EnUs {
+                                format!(
+                                    "Translating message… ({label}, signature and quote kept untouched)"
+                                )
+                            } else {
+                                format!("正在翻译正文…（{label}，签名与引用保持原样）")
+                            })),
                     ),
                 crate::ui::translate::ComposeRunState::Failed(err) => h_flex()
                     .px_3()
@@ -1502,7 +1609,11 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                         div()
                             .text_xs()
                             .text_color(p.danger)
-                            .child(SharedString::from(format!("正文翻译失败：{err}"))),
+                            .child(SharedString::from(if current_locale() == UiLocale::EnUs {
+                                format!("Translation failed: {err}")
+                            } else {
+                                format!("正文翻译失败：{err}")
+                            })),
                     )
                     .child(
                         h_flex()
@@ -1511,7 +1622,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                 Button::new("compose-translate-retry")
                                     .outline()
                                     .compact()
-                                    .label("重试")
+                                    .label(tr("重试", "Retry"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.request_compose_translation(
                                             Some(retry_target.clone()),
@@ -1523,7 +1634,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                 Button::new("compose-translate-dismiss")
                                     .ghost()
                                     .compact()
-                                    .label("关闭")
+                                    .label(tr("关闭", "Close"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.dismiss_compose_translation(cx);
                                     })),
@@ -1548,9 +1659,15 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                 div()
                                     .text_xs()
                                     .text_color(p.accent)
-                                    .child(SharedString::from(format!(
-                                        "已应用译文（{label}），签名与引用保持原样"
-                                    ))),
+                                    .child(SharedString::from(
+                                        if current_locale() == UiLocale::EnUs {
+                                            format!(
+                                                "Translation applied ({label}); signature and quote unchanged"
+                                            )
+                                        } else {
+                                            format!("已应用译文（{label}），签名与引用保持原样")
+                                        },
+                                    )),
                             )
                             .child(
                                 h_flex()
@@ -1559,7 +1676,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                         Button::new("compose-translate-undo")
                                             .outline()
                                             .compact()
-                                            .label("撤销（恢复原文）")
+                                            .label(tr("撤销（恢复原文）", "Undo (Restore Original)"))
                                             .on_click(cx.listener(
                                                 |this, _, window, cx| {
                                                     this.undo_compose_translation(
@@ -1572,7 +1689,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                         Button::new("compose-translate-dismiss-applied")
                                             .ghost()
                                             .compact()
-                                            .label("关闭")
+                                            .label(tr("关闭", "Close"))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.dismiss_compose_translation(cx);
                                             })),
@@ -1597,9 +1714,17 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                             .text_xs()
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(p.accent)
-                                            .child(SharedString::from(format!(
-                                                "译文预览（{label}）——确认无误后应用，签名与引用不会翻译",
-                                            ))),
+                                            .child(SharedString::from(
+                                                if current_locale() == UiLocale::EnUs {
+                                                    format!(
+                                                        "Translation preview ({label}) — signature and quote will not be translated"
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "译文预览（{label}）——确认无误后应用，签名与引用不会翻译"
+                                                    )
+                                                },
+                                            )),
                                     ),
                             )
                             .when_some(translated_subject.clone(), |el, subj| {
@@ -1608,7 +1733,13 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                         .text_xs()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(p.text)
-                                        .child(SharedString::from(format!("主题：{subj}"))),
+                                        .child(SharedString::from(
+                                            if current_locale() == UiLocale::EnUs {
+                                                format!("Subject: {subj}")
+                                            } else {
+                                                format!("主题：{subj}")
+                                            },
+                                        )),
                                 )
                             })
                             .child(
@@ -1632,7 +1763,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                         Button::new("compose-translate-apply")
                                             .primary()
                                             .compact()
-                                            .label("应用译文")
+                                            .label(tr("应用译文", "Apply"))
                                             .on_click(cx.listener(
                                                 |this, _, window, cx| {
                                                     this.apply_compose_translation(
@@ -1645,7 +1776,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                         Button::new("compose-translate-discard")
                                             .outline()
                                             .compact()
-                                            .label("放弃")
+                                            .label(tr("放弃", "Discard"))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.dismiss_compose_translation(cx);
                                             })),
@@ -1683,13 +1814,16 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                 div()
                                     .text_xs()
                                     .text_color(p.danger)
-                                    .child("尚未配置可用邮箱账号，可继续编辑并保存草稿"),
+                                    .child(tr(
+                                        "尚未配置可用邮箱账号，可继续编辑并保存草稿",
+                                        "No mail account configured yet. You can still edit and save a draft.",
+                                    )),
                             )
                             .child(
                                 Button::new("compose-open-accounts")
                                     .outline()
                                     .compact()
-                                    .label("设置邮箱账号")
+                                    .label(tr("设置邮箱账号", "Set Up Account"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.open_settings_on_tab(
                                             crate::ui::preferences::PrefTab::MailAccounts,
@@ -1718,35 +1852,44 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                     let encrypt_disabled =
                         pgp_policy != kitemail_mail_core::pgp::PgpOutboundPolicy::Auto;
                     let sign_tooltip = match (pgp_policy, pgp_sign_on) {
-                        (kitemail_mail_core::pgp::PgpOutboundPolicy::Never, _) => {
-                            "全局策略为「从不」，签名已强制禁用（可在设置中修改全局策略）"
-                        }
-                        (kitemail_mail_core::pgp::PgpOutboundPolicy::Require, true) => {
-                            "全局策略为「必须加密」；本封已开启签名（点击可单封关闭）"
-                        }
-                        (kitemail_mail_core::pgp::PgpOutboundPolicy::Require, false) => {
-                            "全局策略为「必须加密」；本封未开启签名（点击可单封开启）"
-                        }
-                        (kitemail_mail_core::pgp::PgpOutboundPolicy::Auto, true) => {
-                            "全局策略为「自动」；本封将执行 OpenPGP 签名（点击可单封关闭）"
-                        }
-                        (kitemail_mail_core::pgp::PgpOutboundPolicy::Auto, false) => {
-                            "全局策略为「自动」；本封不进行 OpenPGP 签名（点击可单封开启）"
-                        }
+                        (kitemail_mail_core::pgp::PgpOutboundPolicy::Never, _) => tr(
+                            "全局策略为「从不」，签名已强制禁用（可在设置中修改全局策略）",
+                            "Global policy is Never; signing is disabled (change in Preferences)",
+                        ),
+                        (kitemail_mail_core::pgp::PgpOutboundPolicy::Require, true) => tr(
+                            "全局策略为「必须加密」；本封已开启签名（点击可单封关闭）",
+                            "Global policy is Require Encrypt; signing enabled for this message (click to disable)",
+                        ),
+                        (kitemail_mail_core::pgp::PgpOutboundPolicy::Require, false) => tr(
+                            "全局策略为「必须加密」；本封未开启签名（点击可单封开启）",
+                            "Global policy is Require Encrypt; signing disabled for this message (click to enable)",
+                        ),
+                        (kitemail_mail_core::pgp::PgpOutboundPolicy::Auto, true) => tr(
+                            "全局策略为「自动」；本封将执行 OpenPGP 签名（点击可单封关闭）",
+                            "Global policy is Auto; OpenPGP signing enabled (click to disable)",
+                        ),
+                        (kitemail_mail_core::pgp::PgpOutboundPolicy::Auto, false) => tr(
+                            "全局策略为「自动」；本封不进行 OpenPGP 签名（点击可单封开启）",
+                            "Global policy is Auto; OpenPGP signing disabled (click to enable)",
+                        ),
                     };
                     let encrypt_tooltip = match (pgp_policy, pgp_encrypt_on) {
-                        (kitemail_mail_core::pgp::PgpOutboundPolicy::Never, _) => {
-                            "全局策略为「从不」，加密已强制禁用（可在设置中修改全局策略）"
-                        }
-                        (kitemail_mail_core::pgp::PgpOutboundPolicy::Require, _) => {
-                            "全局策略为「必须加密」，加密已强制开启且不可单封关闭"
-                        }
-                        (kitemail_mail_core::pgp::PgpOutboundPolicy::Auto, true) => {
-                            "全局策略为「自动」；本封将尝试 OpenPGP 加密（收件人缺公钥时按自动策略回退；点击可单封关闭）"
-                        }
-                        (kitemail_mail_core::pgp::PgpOutboundPolicy::Auto, false) => {
-                            "全局策略为「自动」；本封不进行 OpenPGP 加密（点击可单封开启）"
-                        }
+                        (kitemail_mail_core::pgp::PgpOutboundPolicy::Never, _) => tr(
+                            "全局策略为「从不」，加密已强制禁用（可在设置中修改全局策略）",
+                            "Global policy is Never; encryption is disabled (change in Preferences)",
+                        ),
+                        (kitemail_mail_core::pgp::PgpOutboundPolicy::Require, _) => tr(
+                            "全局策略为「必须加密」，加密已强制开启且不可单封关闭",
+                            "Global policy is Require Encrypt; encryption cannot be disabled per message",
+                        ),
+                        (kitemail_mail_core::pgp::PgpOutboundPolicy::Auto, true) => tr(
+                            "全局策略为「自动」；本封将尝试 OpenPGP 加密（收件人缺公钥时按自动策略回退；点击可单封关闭）",
+                            "Global policy is Auto; OpenPGP encryption enabled (falls back if key missing; click to disable)",
+                        ),
+                        (kitemail_mail_core::pgp::PgpOutboundPolicy::Auto, false) => tr(
+                            "全局策略为「自动」；本封不进行 OpenPGP 加密（点击可单封开启）",
+                            "Global policy is Auto; OpenPGP encryption disabled (click to enable)",
+                        ),
                     };
                     form.child(
                         v_flex()
@@ -1767,7 +1910,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                             .flex_shrink_0()
                                             .text_sm()
                                             .text_color(muted_fg)
-                                            .child("发件人"),
+                                            .child(tr("发件人", "From")),
                                     )
                                     .child(
                                         h_flex()
@@ -1799,11 +1942,11 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                             })
                                             .tooltip(sign_tooltip)
                                             .label(if sign_disabled {
-                                                "✒ 签名(已禁用)"
+                                                tr("✒ 签名(已禁用)", "✒ Sign (Disabled)")
                                             } else if pgp_sign_on {
-                                                "✒ 签名 ✓"
+                                                tr("✒ 签名 ✓", "✒ Sign ✓")
                                             } else {
-                                                "✒ 签名"
+                                                tr("✒ 签名", "✒ Sign")
                                             })
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.toggle_compose_pgp_sign(cx);
@@ -1819,11 +1962,11 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                             .when(pgp_encrypt_on, |b| b.text_color(p.accent))
                                             .tooltip(encrypt_tooltip)
                                             .label(if sign_disabled {
-                                                "🔐 加密(已禁用)"
+                                                tr("🔐 加密(已禁用)", "🔐 Encrypt (Disabled)")
                                             } else if pgp_encrypt_on {
-                                                "🔐 加密 ✓"
+                                                tr("🔐 加密 ✓", "🔐 Encrypt ✓")
                                             } else {
-                                                "🔐 加密"
+                                                tr("🔐 加密", "🔐 Encrypt")
                                             })
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.toggle_compose_pgp_encrypt(cx);
@@ -1835,7 +1978,10 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                                 .outline()
                                                 .compact()
                                                 .text_xs()
-                                                .tooltip("点击打开 OpenPGP 设置")
+                                                .tooltip(tr(
+                                                    "点击打开 OpenPGP 设置",
+                                                    "Open OpenPGP settings",
+                                                ))
                                                 .when(is_encrypt, |b| b.text_color(p.accent))
                                                 .label(label)
                                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -1870,9 +2016,9 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                 .compact()
                                 .text_xs()
                                 .label(if app.compose_show_cc_bcc {
-                                    "收起抄送/密送/Reply-To"
+                                    tr("收起抄送/密送/Reply-To", "Hide Cc / Bcc / Reply-To")
                                 } else {
-                                    "抄送 / 密送 / Reply-To"
+                                    tr("抄送 / 密送 / Reply-To", "Cc / Bcc / Reply-To")
                                 })
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.toggle_compose_cc_bcc(cx);
@@ -1883,8 +2029,11 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                 .ghost()
                                 .compact()
                                 .text_xs()
-                                .label("CSV 邮件合并")
-                                .tooltip("导入 CSV 表格并使用 {{字段}} 占位符批量生成个性化邮件")
+                                .label(tr("CSV 邮件合并", "CSV Mail Merge"))
+                                .tooltip(tr(
+                                    "导入 CSV 表格并使用 {{字段}} 占位符批量生成个性化邮件",
+                                    "Import a CSV table and generate personalized messages using {{field}} placeholders",
+                                ))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.pick_mail_merge_csv(cx);
                                 })),
@@ -1939,7 +2088,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                             )
                         })
                 })
-                .child(header_row("主题", &app.compose_subject, &p)),
+                .child(header_row(tr("主题", "Subject"), &app.compose_subject, &p)),
         )
         // WP-10-5 定时发送：自定义时间输入行（预设时间直接从顶栏时钟下拉里选）。
         .when(app.compose_schedule_open, |el| {
@@ -1954,7 +2103,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                             .flex_shrink_0()
                             .text_sm()
                             .text_color(p.text_muted)
-                            .child("定时发送"),
+                            .child(tr("定时发送", "Schedule")),
                     )
                     .child(
                         div()
@@ -1966,8 +2115,11 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                         Button::new("compose-schedule-confirm")
                             .primary()
                             .compact()
-                            .label("确定")
-                            .tooltip("按这个时间排入发件箱（YYYY-MM-DD HH:MM）")
+                            .label(tr("确定", "OK"))
+                            .tooltip(tr(
+                                "按这个时间排入发件箱（YYYY-MM-DD HH:MM）",
+                                "Queue in Outbox for this time (YYYY-MM-DD HH:MM)",
+                            ))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.confirm_custom_compose_schedule_with_window(window, cx);
                             })),
@@ -1976,7 +2128,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                         Button::new("compose-schedule-cancel")
                             .ghost()
                             .compact()
-                            .label("取消")
+                            .label(tr("取消", "Cancel"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.cancel_custom_compose_schedule(cx);
                             })),
@@ -2009,7 +2161,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                     .flex_shrink_0()
                                     .text_sm()
                                     .text_color(p.text_muted)
-                                    .child("模板名称"),
+                                    .child(tr("模板名称", "Template Name")),
                             )
                             .child(
                                 div()
@@ -2021,7 +2173,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                 Button::new("compose-template-save-confirm")
                                     .primary()
                                     .compact()
-                                    .label("保存")
+                                    .label(tr("保存", "Save"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.confirm_save_compose_template(cx);
                                     })),
@@ -2030,7 +2182,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                 Button::new("compose-template-save-cancel")
                                     .ghost()
                                     .compact()
-                                    .label("取消")
+                                    .label(tr("取消", "Cancel"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.cancel_save_compose_template(cx);
                                     })),
@@ -2063,7 +2215,11 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                         div()
                             .text_xs()
                             .text_color(muted_fg)
-                            .child(SharedString::from(format!("草稿已自动保存 {saved_at}"))),
+                            .child(SharedString::from(if current_locale() == UiLocale::EnUs {
+                                format!("Draft auto-saved {saved_at}")
+                            } else {
+                                format!("草稿已自动保存 {saved_at}")
+                            })),
                     ),
             )
         })

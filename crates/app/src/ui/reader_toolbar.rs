@@ -12,6 +12,8 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{AnyElement, App, Context, IntoElement, SharedString, Styled, Window};
 use kitemail_mail_core::config::{ReaderToolbarLayout, ToolbarItem};
 
+use crate::i18n::tr;
+
 /// 单个紧凑图标按钮（含间距）在顶栏里占的宽度估算。
 const ITEM_PITCH: f32 = 34.0;
 /// 顶栏固定开销：内边距、拖拽空白与窗口控制按钮。
@@ -209,9 +211,27 @@ pub(crate) fn item_spec(item: ToolbarItem, ctx: &ToolbarContext) -> Option<Toolb
     };
     let has_message = ctx.has_message;
     Some(match item {
-        T::Reply => spec(IconName::Reply, "回复", has_message, false, false),
-        T::ReplyAll => spec(IconName::ReplyAll, "回复全部", has_message, false, false),
-        T::Forward => spec(IconName::Forward, "转发", has_message, false, false),
+        T::Reply => spec(
+            IconName::Reply,
+            tr("回复", "Reply"),
+            has_message,
+            false,
+            false,
+        ),
+        T::ReplyAll => spec(
+            IconName::ReplyAll,
+            tr("回复全部", "Reply All"),
+            has_message,
+            false,
+            false,
+        ),
+        T::Forward => spec(
+            IconName::Forward,
+            tr("转发", "Forward"),
+            has_message,
+            false,
+            false,
+        ),
         T::Star => spec(
             if ctx.flagged {
                 IconName::StarFill
@@ -219,9 +239,9 @@ pub(crate) fn item_spec(item: ToolbarItem, ctx: &ToolbarContext) -> Option<Toolb
                 IconName::Star
             },
             if ctx.flagged {
-                "取消星标"
+                tr("取消星标", "Unstar")
             } else {
-                "加星标"
+                tr("加星标", "Star")
             },
             has_message,
             false,
@@ -229,22 +249,28 @@ pub(crate) fn item_spec(item: ToolbarItem, ctx: &ToolbarContext) -> Option<Toolb
         ),
         T::Archive => spec(
             IconName::Archive,
-            "归档",
+            tr("归档", "Archive"),
             has_message && !ctx.demo_mode,
             false,
             false,
         ),
-        T::Snooze => spec(IconName::AlarmClock, "稍后处理", has_message, true, false),
+        T::Snooze => spec(
+            IconName::AlarmClock,
+            tr("稍后处理", "Snooze"),
+            has_message,
+            true,
+            false,
+        ),
         T::Delete => spec(
             IconName::Trash,
-            "删除",
+            tr("删除", "Delete"),
             has_message && !ctx.demo_mode,
             false,
             false,
         ),
         T::Spam => spec(
             IconName::Ban,
-            "标记为垃圾邮件",
+            tr("标记为垃圾邮件", "Mark as Spam"),
             has_message && !ctx.demo_mode,
             false,
             false,
@@ -256,9 +282,9 @@ pub(crate) fn item_spec(item: ToolbarItem, ctx: &ToolbarContext) -> Option<Toolb
                 IconName::Mail
             },
             if ctx.unread {
-                "标记为已读"
+                tr("标记为已读", "Mark as Read")
             } else {
-                "标记为未读"
+                tr("标记为未读", "Mark as Unread")
             },
             has_message,
             false,
@@ -269,7 +295,7 @@ pub(crate) fn item_spec(item: ToolbarItem, ctx: &ToolbarContext) -> Option<Toolb
             if !ctx.has_tags {
                 return None;
             }
-            spec(IconName::Tag, "标签", has_message, true, false)
+            spec(IconName::Tag, tr("标签", "Tags"), has_message, true, false)
         }
         T::MoveTo => {
             if !ctx.has_folders || ctx.demo_mode {
@@ -277,7 +303,7 @@ pub(crate) fn item_spec(item: ToolbarItem, ctx: &ToolbarContext) -> Option<Toolb
             }
             spec(
                 IconName::FolderClosed,
-                "移动到文件夹...",
+                tr("移动到文件夹...", "Move to Folder..."),
                 has_message,
                 true,
                 false,
@@ -285,14 +311,14 @@ pub(crate) fn item_spec(item: ToolbarItem, ctx: &ToolbarContext) -> Option<Toolb
         }
         T::Find => spec(
             IconName::Search,
-            "页内查找 (Ctrl+F)",
+            tr("页内查找 (Ctrl+F)", "Find in Message (Ctrl+F)"),
             has_message || ctx.find_open,
             false,
             ctx.find_open,
         ),
         T::Print => spec(
             IconName::FileText,
-            "打印 / 导出 PDF",
+            tr("打印 / 导出 PDF", "Print / Export PDF"),
             has_message,
             false,
             false,
