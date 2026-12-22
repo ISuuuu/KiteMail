@@ -407,7 +407,8 @@ impl Render for CommandPaletteState {
                 let command = *command;
                 h_flex()
                     .id(("palette-row", ix))
-                    .h(px(36.0))
+                    .min_h(px(36.0))
+                    .py_1()
                     .mx_2()
                     .px_2()
                     .gap_2()

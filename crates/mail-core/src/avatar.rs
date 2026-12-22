@@ -258,7 +258,7 @@ pub fn favicon_candidates(domain: &str) -> Vec<String> {
 /// 只有后两个来源受 `use_gravatar` / `sender_logos` 开关控制。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AvatarSource {
-    /// 本地联系人照片（不联网，应用内暂未存储照片，保留该层）。
+    /// 本地联系人照片（不联网，存储于 <data_dir>/avatars/contacts/）。
     ContactPhoto,
     /// 随应用打包的内置品牌占位（不联网）。
     BuiltinBrand,

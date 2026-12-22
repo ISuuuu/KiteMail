@@ -1,6 +1,6 @@
 use gpui_kit::{
-    div, img, px, rgb, white, AnyElement, FontWeight, Hsla, IntoElement, ObjectFit, ParentElement,
-    SharedString, Styled, StyledImage,
+    div, img, px, rems, rgb, white, AnyElement, FontWeight, Hsla, IntoElement, ObjectFit,
+    ParentElement, SharedString, Styled, StyledImage,
 };
 use kitemail_mail_core::config::{AccountConfig, AuthBackend};
 
@@ -499,14 +499,15 @@ pub(super) fn render_brand_mark_for_protocol(
     } else {
         div()
             .w(px(38.0))
-            .h(px(22.0))
+            .min_h(px(22.0))
+            .py(px(1.0))
             .rounded(px(6.0))
             .bg(pill_blue)
             .flex()
             .items_center()
             .justify_center()
             .text_color(white())
-            .text_size(px(10.0))
+            .text_size(rems(0.625))
             .font_weight(FontWeight::BOLD)
             .child(protocol_label)
             .into_any_element()

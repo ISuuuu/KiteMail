@@ -4,8 +4,8 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{h_flex, v_flex, Disableable, Icon, Sizable};
 use gpui_kit::{
-    div, px, rgb, AnyElement, Context, Entity, FontWeight, Hsla, IntoElement, ParentElement,
-    SharedString, Styled,
+    div, px, AnyElement, Context, Entity, FontWeight, IntoElement, ParentElement, SharedString,
+    Styled,
 };
 use kitemail_mail_core::config::ListColumn;
 
@@ -284,7 +284,7 @@ pub(crate) fn render_message_list(
             {
                 let mut rows: Vec<AnyElement> = Vec::new();
                 if !is_wide {
-                    let warn_color = Hsla::from(rgb(0xd9_77_06));
+                    let warn_color = p.warning;
                     rows.push(
                         h_flex()
                             .w_full()

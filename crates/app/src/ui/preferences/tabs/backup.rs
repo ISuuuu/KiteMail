@@ -10,8 +10,8 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, Disableable, Icon, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, rgb, AnyElement, AppContext, Context, Entity, FontWeight, Hsla, InteractiveElement,
-    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
+    div, px, AnyElement, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use kitemail_mail_core::config::{self, AccountConfig, SettingsBackupBundle};
 use kitemail_mail_core::{
@@ -738,7 +738,7 @@ pub(crate) fn render_backup(
     let demo_mode = app_entity.read(cx).demo_mode;
     win.ensure_backup_archive_initialized(demo_mode, window, cx);
     let tab = win.tabs.backup_ref().expect("backup tab state initialized");
-    let warn_color = Hsla::from(rgb(0xd9_77_06));
+    let warn_color = p.warning;
 
     let app_apply = app_entity.clone();
     let mut stack = v_flex().w_full().max_w(px(CARD_MAX_WIDTH)).gap_5();
