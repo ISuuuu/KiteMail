@@ -1272,7 +1272,7 @@ impl Render for MessageWindow {
             // 邮件头部信息区：主题、发件人头像/姓名/邮箱/认证状态/时间、收件人/抄送、附件列表。
             .child({
                 let spoof = self.spoof.clone();
-                let trust_badge = trust_badge_info(&spoof, p.danger);
+                let trust_badge = trust_badge_info(&spoof, &p);
                 let app_for_att = self.app_entity.clone();
                 let has_recipients = !d.recipients.trim().is_empty();
                 let has_cc = !d.cc.trim().is_empty();
@@ -1302,7 +1302,7 @@ impl Render for MessageWindow {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .text_size(px(20.0))
+                                    .text_xl()
                                     .font_weight(gpui_kit::FontWeight::BOLD)
                                     .text_color(p.text)
                                     .child(SharedString::from(if shown_subject.trim().is_empty() {

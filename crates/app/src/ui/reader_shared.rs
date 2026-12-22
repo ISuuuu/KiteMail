@@ -631,13 +631,13 @@ pub(crate) fn body_loading(
 /// 由 `SpoofWarning` 映射到信任徽标的文案与语义色。
 pub(crate) fn trust_badge_info(
     spoof: &SpoofWarning,
-    danger_color: Hsla,
+    p: &HylkiPalette,
 ) -> Option<(&'static str, Hsla)> {
     spoof.badge.map(|label| {
         let color = match spoof.trust {
-            SenderTrust::Pass => hsla(0.38, 0.65, 0.36, 1.0),
-            SenderTrust::Suspicious => hsla(0.10, 0.85, 0.45, 1.0),
-            _ => danger_color,
+            SenderTrust::Pass => p.success,
+            SenderTrust::Suspicious => p.warning,
+            _ => p.danger,
         };
         (label, color)
     })

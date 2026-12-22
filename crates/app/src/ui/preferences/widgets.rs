@@ -10,7 +10,7 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{h_flex, v_flex, Disableable, Icon, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, rgb, AnyElement, App, ClipboardItem, Context, ElementId, Entity, FontWeight, Hsla,
+    div, px, AnyElement, App, ClipboardItem, Context, ElementId, Entity, FontWeight,
     InteractiveElement, IntoElement, ParentElement, ScrollAnchor, SharedString,
     StatefulInteractiveElement, Styled, Window,
 };
@@ -594,6 +594,9 @@ pub(crate) fn theme_gallery(
                     ),
             );
         }
+        for _ in chunk.len()..3 {
+            row = row.child(div().flex_1().min_w_0());
+        }
         rows = rows.child(row);
     }
 
@@ -752,14 +755,8 @@ pub(crate) fn status_badge(
     let (bg, fg, border) = match tone {
         BadgeTone::Accent => (p.accent_soft(), p.accent, p.accent.opacity(0.28)),
         BadgeTone::Muted => (p.surface, p.text_muted, p.border),
-        BadgeTone::Success => {
-            let c = Hsla::from(rgb(0x2e_a0_43));
-            (c.opacity(0.14), c, c.opacity(0.32))
-        }
-        BadgeTone::Warning => {
-            let c = Hsla::from(rgb(0xd9_77_06));
-            (c.opacity(0.14), c, c.opacity(0.32))
-        }
+        BadgeTone::Success => (p.success.opacity(0.14), p.success, p.success.opacity(0.32)),
+        BadgeTone::Warning => (p.warning.opacity(0.14), p.warning, p.warning.opacity(0.32)),
         BadgeTone::Danger => (p.danger.opacity(0.12), p.danger, p.danger.opacity(0.32)),
     };
     div()
