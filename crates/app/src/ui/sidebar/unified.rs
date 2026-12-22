@@ -257,7 +257,8 @@ pub(super) fn favorites_section(
         .child(
             h_flex()
                 .id("fav-header")
-                .h(px(NAV_ROW_HEIGHT))
+                .min_h(px(NAV_ROW_HEIGHT))
+                .py_0p5()
                 .px_2()
                 .gap_2()
                 .items_center()
@@ -305,7 +306,8 @@ pub(super) fn favorites_section(
                 let folder_name = name.clone();
                 h_flex()
                     .id(SharedString::from(format!("fav-{acc_id}-{folder_id}")))
-                    .h(px(NAV_ROW_HEIGHT))
+                    .min_h(px(NAV_ROW_HEIGHT))
+                    .py_0p5()
                     .pl(px(24.0))
                     .pr_2()
                     .gap_2()
@@ -436,7 +438,8 @@ pub(super) fn filtered_section(
         .child(
             h_flex()
                 .id("filtered-section-header")
-                .h(px(30.0))
+                .min_h(px(30.0))
+                .py_0p5()
                 .px_2()
                 .gap_2()
                 .items_center()
@@ -475,7 +478,8 @@ pub(super) fn filtered_section(
                 let selected = current_q.eq_ignore_ascii_case(query);
                 h_flex()
                     .id(id)
-                    .h(px(NAV_ROW_HEIGHT))
+                    .min_h(px(NAV_ROW_HEIGHT))
+                    .py_0p5()
                     .pl(px(24.0))
                     .pr_2()
                     .gap_2()
@@ -529,7 +533,8 @@ pub(super) fn smart_folders_section(
         .child(
             h_flex()
                 .id("smart-section-header")
-                .h(px(30.0))
+                .min_h(px(30.0))
+                .py_0p5()
                 .px_2()
                 .gap_2()
                 .items_center()
@@ -572,7 +577,8 @@ pub(super) fn smart_folders_section(
                 let selected = app.active_smart_folder_id == Some(folder_id);
                 h_flex()
                     .id(("smart-folder", folder_id))
-                    .h(px(NAV_ROW_HEIGHT))
+                    .min_h(px(NAV_ROW_HEIGHT))
+                    .py_0p5()
                     .pl(px(24.0))
                     .pr_2()
                     .gap_2()
@@ -621,7 +627,8 @@ pub(super) fn tags_section(
         .child(
             h_flex()
                 .id("tags-section-header")
-                .h(px(30.0))
+                .min_h(px(30.0))
+                .py_0p5()
                 .px_2()
                 .gap_2()
                 .items_center()
@@ -664,7 +671,8 @@ pub(super) fn tags_section(
                 let click_name = name.clone();
                 h_flex()
                     .id(("sidebar-tag", tag.id))
-                    .h(px(NAV_ROW_HEIGHT))
+                    .min_h(px(NAV_ROW_HEIGHT))
+                    .py_0p5()
                     .pl(px(24.0))
                     .pr_2()
                     .gap_2()

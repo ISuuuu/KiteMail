@@ -1317,7 +1317,8 @@ impl SettingsWindow {
                 section = section.child(
                     h_flex()
                         .id(SharedString::from(format!("nav-tab-{tab:?}")))
-                        .h(px(34.0))
+                        .min_h(px(34.0))
+                        .py_1()
                         .px_2p5()
                         .gap_2()
                         .rounded(px(8.0))

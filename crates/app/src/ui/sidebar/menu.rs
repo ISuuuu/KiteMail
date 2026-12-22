@@ -315,7 +315,8 @@ fn menu_segmented<T: Copy + PartialEq + 'static>(
                 .compact()
                 .label(*label)
                 .flex_1()
-                .h(px(26.0))
+                .min_h(px(26.0))
+                .py_0p5()
                 .text_xs()
                 .when(active, |btn| btn.primary())
                 .when(!active, |btn| {
@@ -350,7 +351,8 @@ fn menu_theme_grid(s: &MenuPanelState, entity: &Entity<HylkiApp>) -> Div {
         grid = grid.child(
             h_flex()
                 .id(("mm-theme-swatch", idx))
-                .h(px(26.0))
+                .min_h(px(26.0))
+                .py_0p5()
                 .px(px(7.0))
                 .gap(px(5.0))
                 .items_center()
@@ -410,7 +412,8 @@ fn menu_row(
     };
     let mut row = h_flex()
         .id(id)
-        .h(px(30.0))
+        .min_h(px(30.0))
+        .py_0p5()
         .px(px(8.0))
         .gap(px(8.0))
         .items_center()
