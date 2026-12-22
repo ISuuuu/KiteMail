@@ -13,6 +13,7 @@ use kitemail_mail_core::config;
 use kitemail_mail_core::{FolderSummary, OutboxStatus};
 
 use crate::app::{CurrentView, HylkiApp, MainContentView};
+use crate::i18n::{current_locale, tr, UiLocale};
 use crate::theme;
 use crate::ui::avatar;
 
@@ -85,7 +86,7 @@ pub(crate) fn render_collapsed(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gp
                 Button::new("rail-compose")
                     .primary()
                     .icon(IconName::Plus)
-                    .tooltip("写邮件")
+                    .tooltip(tr("写邮件", "Compose"))
                     .rounded(px(8.0))
                     .h(px(38.0))
                     .w_full()
@@ -105,7 +106,7 @@ pub(crate) fn render_collapsed(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gp
                                 .ghost()
                                 .compact()
                                 .icon(IconName::Inbox)
-                                .tooltip("统一收件箱")
+                                .tooltip(tr("统一收件箱", "Unified Inbox"))
                                 .selected(is_unified_selected)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.select_unified_view(CurrentView::UnifiedInbox, cx);
@@ -168,7 +169,11 @@ pub(crate) fn render_collapsed(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gp
                                 .ghost()
                                 .compact()
                                 .icon(IconName::TriangleAlert)
-                                .tooltip(format!("发件箱待处理：{outbox_pending} 封"))
+                                .tooltip(if current_locale() == UiLocale::EnUs {
+                                    format!("Outbox pending: {outbox_pending}")
+                                } else {
+                                    format!("发件箱待处理：{outbox_pending} 封")
+                                })
                                 .selected(app.outbox_expanded && app.sidebar_peek_open)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     if this.auto_rail_active || this.focus_mode {
@@ -367,7 +372,7 @@ pub(crate) fn render_collapsed(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gp
                                 .ghost()
                                 .compact()
                                 .icon(IconName::CircleUser)
-                                .tooltip("联系人")
+                                .tooltip(tr("联系人", "Contacts"))
                                 .selected(app.main_view == MainContentView::Contacts)
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.open_contacts(window, cx);
@@ -380,7 +385,7 @@ pub(crate) fn render_collapsed(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gp
                                 .ghost()
                                 .compact()
                                 .icon(IconName::Paperclip)
-                                .tooltip("附件")
+                                .tooltip(tr("附件", "Attachments"))
                                 .selected(app.main_view == MainContentView::Gallery)
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.open_gallery(window, cx);

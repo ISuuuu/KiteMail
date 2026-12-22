@@ -22,6 +22,8 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled,
 };
 
+use crate::i18n::{current_locale, tr, UiLocale};
+
 /// 命令面板可执行的命令（由集成者构造并传入）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PaletteCommand {
@@ -67,31 +69,37 @@ impl PaletteCommand {
     /// 命令显示名（GoFolder 为通用名，动态名见 [`Self::label_with`]）。
     pub fn label(&self) -> &'static str {
         match self {
-            PaletteCommand::NewCompose => "写新邮件",
-            PaletteCommand::RefreshAll => "刷新全部",
-            PaletteCommand::ToggleUnifiedInbox => "切换统一收件箱",
-            PaletteCommand::OpenAccountSettings => "打开账号管理",
-            PaletteCommand::OpenPreferences => "打开偏好设置",
-            PaletteCommand::ToggleTheme => "切换亮暗主题",
-            PaletteCommand::GoFolder { .. } => "跳转到文件夹",
-            PaletteCommand::GoStarred => "跳转到已加星标",
-            PaletteCommand::GoSent => "跳转到已发送",
-            PaletteCommand::GoDrafts => "跳转到草稿箱",
-            PaletteCommand::GoArchive => "跳转到归档",
-            PaletteCommand::OpenContacts => "打开联系人",
-            PaletteCommand::OpenGallery => "打开附件总览",
-            PaletteCommand::ReplySelected => "回复当前邮件",
-            PaletteCommand::ArchiveSelected => "归档当前邮件",
-            PaletteCommand::DeleteSelected => "删除当前邮件",
-            PaletteCommand::MarkUnreadSelected => "标当前邮件为未读",
-            PaletteCommand::ToggleStarSelected => "切换当前邮件星标",
+            PaletteCommand::NewCompose => tr("写新邮件", "New message"),
+            PaletteCommand::RefreshAll => tr("刷新全部", "Refresh all"),
+            PaletteCommand::ToggleUnifiedInbox => tr("切换统一收件箱", "Unified Inbox"),
+            PaletteCommand::OpenAccountSettings => tr("打开账号管理", "Manage accounts"),
+            PaletteCommand::OpenPreferences => tr("打开偏好设置", "Open settings"),
+            PaletteCommand::ToggleTheme => tr("切换亮暗主题", "Toggle light/dark theme"),
+            PaletteCommand::GoFolder { .. } => tr("跳转到文件夹", "Go to folder"),
+            PaletteCommand::GoStarred => tr("跳转到已加星标", "Go to Starred"),
+            PaletteCommand::GoSent => tr("跳转到已发送", "Go to Sent"),
+            PaletteCommand::GoDrafts => tr("跳转到草稿箱", "Go to Drafts"),
+            PaletteCommand::GoArchive => tr("跳转到归档", "Go to Archive"),
+            PaletteCommand::OpenContacts => tr("打开联系人", "Open Contacts"),
+            PaletteCommand::OpenGallery => tr("打开附件总览", "Open Attachments"),
+            PaletteCommand::ReplySelected => tr("回复当前邮件", "Reply to message"),
+            PaletteCommand::ArchiveSelected => tr("归档当前邮件", "Archive message"),
+            PaletteCommand::DeleteSelected => tr("删除当前邮件", "Delete message"),
+            PaletteCommand::MarkUnreadSelected => tr("标当前邮件为未读", "Mark message as unread"),
+            PaletteCommand::ToggleStarSelected => tr("切换当前邮件星标", "Toggle message star"),
         }
     }
 
     /// 带文件夹名的显示名（非 GoFolder 命令与 [`Self::label`] 相同）。
     pub fn label_with(&self, folder_name: &str) -> String {
         match self {
-            PaletteCommand::GoFolder { .. } => format!("跳转到 {folder_name}"),
+            PaletteCommand::GoFolder { .. } => {
+                if current_locale() == UiLocale::EnUs {
+                    format!("Go to {folder_name}")
+                } else {
+                    format!("跳转到 {folder_name}")
+                }
+            }
             _ => self.label().to_string(),
         }
     }
@@ -213,7 +221,10 @@ impl CommandPaletteState {
         actions_only: bool,
     ) -> Self {
         let search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("输入命令、文件夹或 > 仅筛选操作...")
+            InputState::new(window, cx).placeholder(tr(
+                "输入命令、文件夹或 > 仅筛选操作...",
+                "Type a command, folder, or > for actions only...",
+            ))
         });
         cx.subscribe(
             &search_input,
@@ -348,7 +359,7 @@ fn filter_commands(
                     } => folder_names
                         .iter()
                         .find(|(acc, folder, _)| acc == account_id && folder == folder_id)
-                        .map(|(_, _, name)| format!("跳转到 {name}"))
+                        .map(|(_, _, name)| command.label_with(name))
                         .unwrap_or_else(|| command.label().to_string()),
                     _ => command.label().to_string(),
                 };
@@ -396,11 +407,11 @@ impl Render for CommandPaletteState {
                     .map(SharedString::from)
                     .unwrap_or_else(|| {
                         SharedString::from(if command.is_folder() {
-                            "文件夹"
+                            tr("文件夹", "Folder")
                         } else if command.is_view() {
-                            "视图"
+                            tr("视图", "View")
                         } else {
-                            "操作"
+                            tr("操作", "Action")
                         })
                     });
                 let icon = command.icon();
@@ -542,9 +553,9 @@ impl Render for CommandPaletteState {
                                 )
                                 .child(div().text_sm().text_color(muted_fg).child(
                                     if self.query.starts_with('>') {
-                                        "没有匹配的操作"
+                                        tr("没有匹配的操作", "No matching actions")
                                     } else {
-                                        "没有匹配的命令"
+                                        tr("没有匹配的命令", "No matching commands")
                                     },
                                 )),
                         )
@@ -570,12 +581,10 @@ impl Render for CommandPaletteState {
                                     .with_size(px(12.0))
                                     .text_color(muted_fg),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted_fg)
-                                    .child("↑↓ 选择  Enter 执行  Esc 关闭  > 仅操作"),
-                            ),
+                            .child(div().text_xs().text_color(muted_fg).child(tr(
+                                "↑↓ 选择  Enter 执行  Esc 关闭  > 仅操作",
+                                "↑↓ Select  Enter Run  Esc Close  > Actions",
+                            ))),
                     )
                     .child(
                         h_flex().gap_1().items_center().child(

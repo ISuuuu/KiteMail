@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use kitemail_mail_core::config::NotificationButton;
 
+use crate::i18n::{current_locale, tr, UiLocale};
 use crate::sysnotify::MailNotificationRef;
 
 /// 一条待展示的新邮件通知载荷。带动作按钮 + 邮件引用时优先走系统
@@ -57,6 +58,12 @@ pub(crate) enum TrayCommand {
 pub(crate) fn format_tray_tooltip(unread: u32) -> String {
     if unread == 0 {
         "KiteMail".to_string()
+    } else if current_locale() == UiLocale::EnUs {
+        if unread == 1 {
+            "KiteMail - 1 unread message".to_string()
+        } else {
+            format!("KiteMail - {unread} unread messages")
+        }
     } else {
         format!("KiteMail - {unread} 封未读邮件")
     }
@@ -70,26 +77,73 @@ pub(crate) fn format_new_mail_notification(
     account_label: Option<&str>,
     show_content: bool,
 ) -> (String, String) {
-    let title = if delta <= 1 {
+    let is_en = current_locale() == UiLocale::EnUs;
+    let title = if is_en {
+        if delta <= 1 {
+            "KiteMail: New message".to_string()
+        } else {
+            format!("KiteMail: {delta} new messages")
+        }
+    } else if delta <= 1 {
         "KiteMail 收到新邮件".to_string()
     } else {
         format!("KiteMail 收到 {delta} 封新邮件")
     };
     if !show_content {
         let count = delta.max(1);
-        let body = format!("您有 {count} 封新未读邮件");
+        let body = if is_en {
+            if count == 1 {
+                "You have 1 new unread message".to_string()
+            } else {
+                format!("You have {count} new unread messages")
+            }
+        } else {
+            format!("您有 {count} 封新未读邮件")
+        };
         return (title, body);
     }
     let sender = latest_sender.map(str::trim).filter(|s| !s.is_empty());
     let subject = latest_subject.map(str::trim).filter(|s| !s.is_empty());
     let body = match (sender, subject) {
         (Some(from), Some(subj)) if delta <= 1 => format!("{from}\n{subj}"),
-        (Some(from), Some(subj)) => format!("{from}: {subj}（共 {delta} 封新未读）"),
-        (Some(from), None) => format!("来自 {from}"),
+        (Some(from), Some(subj)) => {
+            if is_en {
+                format!("{from}: {subj} ({delta} new unread)")
+            } else {
+                format!("{from}: {subj}（共 {delta} 封新未读）")
+            }
+        }
+        (Some(from), None) => {
+            if is_en {
+                format!("From {from}")
+            } else {
+                format!("来自 {from}")
+            }
+        }
         (None, Some(subj)) => subj.to_string(),
         (None, None) => match account_label.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(acc) => format!("{acc} 有 {delta} 封新未读邮件"),
-            None => format!("收件箱新增 {delta} 封未读邮件"),
+            Some(acc) => {
+                if is_en {
+                    if delta == 1 {
+                        format!("{acc}: 1 new unread message")
+                    } else {
+                        format!("{acc}: {delta} new unread messages")
+                    }
+                } else {
+                    format!("{acc} 有 {delta} 封新未读邮件")
+                }
+            }
+            None => {
+                if is_en {
+                    if delta == 1 {
+                        "1 new unread message in Inbox".to_string()
+                    } else {
+                        format!("{delta} new unread messages in Inbox")
+                    }
+                } else {
+                    format!("收件箱新增 {delta} 封未读邮件")
+                }
+            }
         },
     };
     (title, body)
@@ -389,11 +443,11 @@ mod win {
         let Ok(hmenu) = CreatePopupMenu() else {
             return;
         };
-        let open_label = to_wide_null("打开 KiteMail");
-        let compose_label = to_wide_null("写新邮件");
-        let sync_label = to_wide_null("同步所有账号");
-        let lock_label = to_wide_null("立即锁定");
-        let quit_label = to_wide_null("退出 KiteMail");
+        let open_label = to_wide_null(tr("打开 KiteMail", "Open KiteMail"));
+        let compose_label = to_wide_null(tr("写新邮件", "New message"));
+        let sync_label = to_wide_null(tr("同步所有账号", "Sync all accounts"));
+        let lock_label = to_wide_null(tr("立即锁定", "Lock now"));
+        let quit_label = to_wide_null(tr("退出 KiteMail", "Quit KiteMail"));
 
         let _ = AppendMenuW(
             hmenu,

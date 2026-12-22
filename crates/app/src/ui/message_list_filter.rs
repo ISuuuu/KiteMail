@@ -24,6 +24,7 @@ use gpui_kit::{
 use kitemail_mail_core::{MessageSort, QuickFilterSet};
 
 use crate::app::{DateEnd, HylkiApp, PopupOcclusionSource};
+use crate::i18n::{current_locale, tr, UiLocale};
 use crate::theme;
 
 /// 三列并排所需的最小窗口宽度（低于此值按同一顺序纵向堆叠）。
@@ -56,24 +57,105 @@ pub(crate) fn is_filter_funnel_active(
     !filters.is_empty() || active_tag_filter.is_some()
 }
 
+fn sort_display_label(sort: MessageSort) -> &'static str {
+    match sort {
+        MessageSort::DateNewest => tr("日期（最新优先）", "Date (newest first)"),
+        MessageSort::DateOldest => tr("日期（最早优先）", "Date (oldest first)"),
+        MessageSort::SenderAsc => tr("发件人（A-Z）", "Sender (A-Z)"),
+        MessageSort::SenderDesc => tr("发件人（Z-A）", "Sender (Z-A)"),
+        MessageSort::SubjectAsc => tr("主题（A-Z）", "Subject (A-Z)"),
+        MessageSort::SubjectDesc => tr("主题（Z-A）", "Subject (Z-A)"),
+        MessageSort::UnreadFirst => tr("未读优先", "Unread first"),
+        MessageSort::StarredFirst => tr("星标优先", "Starred first"),
+        MessageSort::AccountAsc => tr("账号（A-Z）", "Account (A-Z)"),
+        MessageSort::AccountDesc => tr("账号（Z-A）", "Account (Z-A)"),
+        MessageSort::AttachmentFirst => tr("含附件优先", "With attachments first"),
+        MessageSort::ImportanceFirst => tr("高优先级优先", "High priority first"),
+        MessageSort::TagsAsc => tr("标签（A-Z）", "Tags (A-Z)"),
+        MessageSort::DueAsc => tr("截止日期（较早优先）", "Due date (earliest first)"),
+        MessageSort::DueDesc => tr("截止日期（较晚优先）", "Due date (latest first)"),
+        MessageSort::RecipientsAsc => tr("收件人（A-Z）", "Recipients (A-Z)"),
+        MessageSort::RecipientsDesc => tr("收件人（Z-A）", "Recipients (Z-A)"),
+        MessageSort::RepliedFirst => tr("已回复优先", "Replied first"),
+    }
+}
+
+fn quick_filter_display_labels(filters: QuickFilterSet) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if filters.unread {
+        out.push(tr("仅未读", "Unread only"));
+    }
+    if filters.starred {
+        out.push(tr("仅星标", "Starred only"));
+    }
+    if filters.has_attachment {
+        out.push(tr("含附件", "Has attachments"));
+    }
+    if filters.to_me {
+        out.push(tr("直接发给我", "To me"));
+    }
+    if filters.from_contacts {
+        out.push(tr("来自联系人", "From contacts"));
+    }
+    if filters.high_importance {
+        out.push(tr("高优先级", "High priority"));
+    }
+    if filters.tagged {
+        out.push(tr("含标签", "Tagged"));
+    }
+    if filters.today {
+        out.push(tr("今天", "Today"));
+    }
+    out
+}
+
+fn en_month_name(month: u32) -> &'static str {
+    match month {
+        1 => "Jan",
+        2 => "Feb",
+        3 => "Mar",
+        4 => "Apr",
+        5 => "May",
+        6 => "Jun",
+        7 => "Jul",
+        8 => "Aug",
+        9 => "Sep",
+        10 => "Oct",
+        11 => "Nov",
+        12 => "Dec",
+        _ => "",
+    }
+}
+
 /// 漏斗按钮悬停提示文案（包含排序与已激活筛选/标签条件）。
 pub(crate) fn filter_funnel_tooltip(
     sort: MessageSort,
     filters: &QuickFilterSet,
     active_tag_filter: Option<&str>,
 ) -> String {
-    let mut labels: Vec<String> = filters
-        .active_labels()
+    let is_en = current_locale() == UiLocale::EnUs;
+    let sort_label = sort_display_label(sort);
+    let mut labels: Vec<String> = quick_filter_display_labels(*filters)
         .into_iter()
         .map(str::to_string)
         .collect();
     if let Some(tag) = active_tag_filter.filter(|t| !t.trim().is_empty()) {
-        labels.push(format!("标签：{tag}"));
+        labels.push(if is_en {
+            format!("Tag: {tag}")
+        } else {
+            format!("标签：{tag}")
+        });
     }
     if labels.is_empty() {
-        format!("排序与筛选（{}）", sort.label())
+        if is_en {
+            format!("Sort & Filter ({sort_label})")
+        } else {
+            format!("排序与筛选（{sort_label}）")
+        }
+    } else if is_en {
+        format!("Sort: {sort_label} | Filtered: {}", labels.join(", "))
     } else {
-        format!("排序：{}｜已筛选：{}", sort.label(), labels.join("、"))
+        format!("排序：{sort_label}｜已筛选：{}", labels.join("、"))
     }
 }
 
@@ -168,9 +250,9 @@ fn panel(s: PanelState, entity: Entity<HylkiApp>) -> AnyElement {
                         .compact()
                         .icon(IconName::Search)
                         .label(if s.search_open {
-                            "收起搜索栏"
+                            tr("收起搜索栏", "Hide search bar")
                         } else {
-                            "搜索邮件（Ctrl+F）"
+                            tr("搜索邮件（Ctrl+F）", "Search mail (Ctrl+F)")
                         })
                         .on_click(move |_, window, cx| {
                             search_entity.update(cx, |app, cx| {
@@ -258,10 +340,13 @@ fn block_sort(s: &PanelState, entity: &Entity<HylkiApp>) -> Div {
         .w(px(204.0))
         .flex_shrink_0()
         .gap(px(1.0))
-        .child(section_title(s, "显示"));
-    for (idx, (label, want_recipients)) in [("发件人", false), ("收件人", true)]
-        .into_iter()
-        .enumerate()
+        .child(section_title(s, tr("显示", "Show")));
+    for (idx, (label, want_recipients)) in [
+        (tr("发件人", "Senders"), false),
+        (tr("收件人", "Recipients"), true),
+    ]
+    .into_iter()
+    .enumerate()
     {
         let checked = s.show_recipients == want_recipients;
         col = col.child(check_row(
@@ -275,14 +360,14 @@ fn block_sort(s: &PanelState, entity: &Entity<HylkiApp>) -> Div {
         ));
     }
     col = col.child(div().h(px(1.0)).my(px(4.0)).mx(px(6.0)).bg(p.border));
-    col = col.child(section_title(s, "排序"));
+    col = col.child(section_title(s, tr("排序", "Sort by")));
     for (idx, sort) in MessageSort::ALL.into_iter().enumerate() {
         let checked = s.sort == sort;
         col = col.child(check_row(
             p,
             entity.clone(),
             ("filter-sort", idx),
-            sort.label(),
+            sort_display_label(sort),
             checked,
             !checked,
             move |app, cx| app.set_list_sort(sort, cx),
@@ -312,7 +397,7 @@ fn block_sort(s: &PanelState, entity: &Entity<HylkiApp>) -> Div {
                         });
                     })
             })
-            .child("应用于所有文件夹"),
+            .child(tr("应用于所有文件夹", "Apply to all folders")),
     )
 }
 
@@ -321,20 +406,20 @@ fn block_filters(s: &PanelState, entity: &Entity<HylkiApp>) -> Div {
     let p = s.p;
     let f = s.filters;
     let items: [(&'static str, bool); 8] = [
-        ("未读", f.unread),
-        ("星标", f.starred),
-        ("含附件", f.has_attachment),
-        ("发给我", f.to_me),
-        ("来自联系人", f.from_contacts),
-        ("高优先级", f.high_importance),
-        ("含标签", f.tagged),
-        ("今天", f.today),
+        (tr("未读", "Unread"), f.unread),
+        (tr("星标", "Starred"), f.starred),
+        (tr("含附件", "Has attachments"), f.has_attachment),
+        (tr("发给我", "To me"), f.to_me),
+        (tr("来自联系人", "From contacts"), f.from_contacts),
+        (tr("高优先级", "High priority"), f.high_importance),
+        (tr("含标签", "Tagged"), f.tagged),
+        (tr("今天", "Today"), f.today),
     ];
     let mut col = v_flex()
         .w(px(172.0))
         .flex_shrink_0()
         .gap(px(1.0))
-        .child(section_title(s, "仅显示"));
+        .child(section_title(s, tr("仅显示", "Show only")));
     for (idx, (label, checked)) in items.into_iter().enumerate() {
         col = col.child(check_row(
             p,
@@ -379,7 +464,7 @@ fn block_filters(s: &PanelState, entity: &Entity<HylkiApp>) -> Div {
                         });
                     })
             })
-            .child("清除筛选"),
+            .child(tr("清除筛选", "Clear filters")),
     )
 }
 
@@ -391,11 +476,11 @@ fn block_dates(s: &PanelState, entity: &Entity<HylkiApp>) -> Div {
         .flex_1()
         .min_w_0()
         .gap(px(1.0))
-        .child(section_title(s, "日期"));
+        .child(section_title(s, tr("日期", "Date")));
     // 起始／结束两端：点击切换日历编辑端，当前编辑端描边高亮。
     let end_rows = [
-        ("起始日期", from, DateEnd::From),
-        ("结束日期", to, DateEnd::To),
+        (tr("起始日期", "From"), from, DateEnd::From),
+        (tr("结束日期", "To"), to, DateEnd::To),
     ];
     for (idx, (label, day, end)) in end_rows.into_iter().enumerate() {
         let active = s.editing == Some(end);
@@ -403,7 +488,7 @@ fn block_dates(s: &PanelState, entity: &Entity<HylkiApp>) -> Div {
         let value_color = if day.is_some() { p.text } else { p.text_muted };
         let value = match day {
             Some(d) => format!("{}/{:02}/{:02}", d.year(), d.month(), d.day()),
-            None => "不限日期".to_string(),
+            None => tr("不限日期", "Any date").to_string(),
         };
         let entity_row = entity.clone();
         col = col.child(
@@ -459,7 +544,7 @@ fn block_dates(s: &PanelState, entity: &Entity<HylkiApp>) -> Div {
                         });
                     })
             })
-            .child("清除日期"),
+            .child(tr("清除日期", "Clear dates")),
     )
 }
 
@@ -486,12 +571,21 @@ fn calendar(s: &PanelState, entity: &Entity<HylkiApp>) -> Div {
                 .text_xs()
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                 .text_color(p.text)
-                .child(format!("{year}年{month}月")),
+                .child(if current_locale() == UiLocale::EnUs {
+                    format!("{} {year}", en_month_name(month))
+                } else {
+                    format!("{year}年{month}月")
+                }),
         )
         .child(nav_button(p, entity.clone(), ("cal-next", 1), "›", 1));
 
     let mut grid = div().grid().grid_cols(7).gap(px(1.0)).w_full();
-    for w in ["一", "二", "三", "四", "五", "六", "日"] {
+    let weekdays = if current_locale() == UiLocale::EnUs {
+        ["M", "T", "W", "T", "F", "S", "S"]
+    } else {
+        ["一", "二", "三", "四", "五", "六", "日"]
+    };
+    for w in weekdays {
         grid = grid.child(
             div()
                 .min_h(px(20.0))
