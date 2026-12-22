@@ -337,6 +337,16 @@ fn build_card_frame_html_with_clean_links(
     (doc, blocked_images)
 }
 
+pub(crate) fn ui_scale_css_vars(ui_text_scale_percent: u32) -> String {
+    let ui_scale = config::clamp_ui_text_scale(ui_text_scale_percent) as f32 / 100.0;
+    let small_px = 12.0 * ui_scale;
+    let xs_px = (11.0 * ui_scale).max(10.0);
+    let menu_px = (13.0 * ui_scale).max(11.0);
+    format!(
+        "--km-ui-xs:{xs_px:.2}px;--km-ui-small:{small_px:.2}px;--km-ui-menu:{menu_px:.2}px;--km-font-sans:{WEBVIEW_SANS_FONT};"
+    )
+}
+
 fn container_css(ctx: &ThreadDocContext<'_>) -> String {
     let p = ctx.palette;
     let scheme = if ctx.app_dark_mode { "dark" } else { "light" };
@@ -356,8 +366,7 @@ fn container_css(ctx: &ThreadDocContext<'_>) -> String {
     let ui_scale = config::clamp_ui_text_scale(ctx.ui_text_scale_percent) as f32 / 100.0;
     let base_px = 14.0 * ui_scale;
     let small_px = 12.0 * ui_scale;
-    let xs_px = (11.0 * ui_scale).max(10.0);
-    let menu_px = (13.0 * ui_scale).max(11.0);
+    let ui_vars = ui_scale_css_vars(ctx.ui_text_scale_percent);
     let zoom_scale = ctx.zoom_percent.clamp(50, 250) as f32 / 100.0;
     let raw_font_px = (12.0 * zoom_scale).max(10.0);
     let star_hex = format!("#{:06x}", theme::STAR_GOLD);
@@ -378,7 +387,7 @@ fn container_css(ctx: &ThreadDocContext<'_>) -> String {
 --km-border:{border};--km-text:{text};--km-muted:{muted};--km-accent:{accent};\
 --km-accent-border:{accent_border};--km-accent-soft:{accent_soft};--km-danger:{danger};\
 --km-danger-border:{danger_border};--km-danger-bg:{danger_bg};--km-star:{star_hex};\
---km-ui-xs:{xs_px:.2}px;--km-ui-small:{small_px:.2}px;--km-ui-menu:{menu_px:.2}px;--km-font-sans:{WEBVIEW_SANS_FONT};}}\
+{ui_vars}}}\
 *{{box-sizing:border-box;}}\
 html,body{{margin:0;padding:0;background:var(--km-canvas);color:var(--km-text);\
 font:{base_px:.2}px/1.5 var(--km-font-sans);}}\

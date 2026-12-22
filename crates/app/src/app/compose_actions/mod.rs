@@ -420,6 +420,7 @@ impl HylkiApp {
         let appearance = DocumentAppearance {
             dark: self.dark_mode,
             zoom_percent: self.prefs.reader_zoom_percent,
+            ui_text_scale_percent: self.prefs.ui_text_scale_percent,
             background,
             foreground,
         };

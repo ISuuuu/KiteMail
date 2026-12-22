@@ -775,6 +775,7 @@ impl Render for MessageWindow {
         let appearance = DocumentAppearance {
             dark,
             zoom_percent,
+            ui_text_scale_percent: scale_percent,
             background,
             foreground,
         };

@@ -348,9 +348,21 @@ var __kmBridge = (() => {
         nodeSetText.call(btn, "⋯ 显示引用内容");
         const btnStyle = getElStyle(btn);
         if (btnStyle) {
+            let quoteFontSize = "12px";
+            let quoteFontFamily = "\"Segoe UI\",\"Microsoft YaHei UI\",system-ui,sans-serif";
+            try {
+                const rootEl = docGetElement ? docGetElement.call(document) : null;
+                const rootCs = rootEl && winGetComputedStyle ? winGetComputedStyle.call(window, rootEl) : null;
+                if (rootCs && cssGetPropertyValue) {
+                    const s = cssGetPropertyValue.call(rootCs, "--km-ui-small").trim();
+                    const f = cssGetPropertyValue.call(rootCs, "--km-font-sans").trim();
+                    if (s) quoteFontSize = s;
+                    if (f) quoteFontFamily = f;
+                }
+            } catch (_) {}
             cssSetCssText.call(
                 btnStyle,
-                "display:inline-flex;align-items:center;margin:10px 0 6px;padding:3px 10px;border-radius:999px;border:1px solid rgba(128,128,128,0.35);background:rgba(128,128,128,0.12);color:inherit;font:var(--km-ui-small,12px)/1.4 var(--km-font-sans,\"Segoe UI\",\"Microsoft YaHei UI\",system-ui,sans-serif);cursor:pointer;"
+                "display:inline-flex;align-items:center;margin:10px 0 6px;padding:3px 10px;border-radius:999px;border:1px solid rgba(128,128,128,0.35);background:rgba(128,128,128,0.12);color:inherit;font:" + quoteFontSize + "/1.4 " + quoteFontFamily + ";cursor:pointer;"
             );
         }
         nodeInsertBefore.call(root, btn, box);

@@ -1208,6 +1208,7 @@ pub(crate) fn render_with_pane_top(
         let appearance = DocumentAppearance {
             dark,
             zoom_percent,
+            ui_text_scale_percent: app.prefs.ui_text_scale_percent,
             background,
             foreground,
         };

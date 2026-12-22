@@ -436,6 +436,7 @@ pub(crate) enum WebViewAction {
 pub(crate) struct DocumentAppearance {
     pub dark: bool,
     pub zoom_percent: u32,
+    pub ui_text_scale_percent: u32,
     pub background: Hsla,
     pub foreground: Hsla,
 }
@@ -495,6 +496,7 @@ fn make_document(
     let fg = crate::theme::css_hex_color(appearance.foreground);
     let scheme = if appearance.dark { "dark" } else { "light" };
     let font = crate::reader_thread_doc::WEBVIEW_SANS_FONT;
+    let ui_vars = crate::reader_thread_doc::ui_scale_css_vars(appearance.ui_text_scale_percent);
     let style = format!(
         "<style>:root{{color-scheme:{scheme};zoom:{}%}}:where(body){{background-color:{bg};color:{fg};font-family:{font}}}</style>",
         appearance.zoom_percent.clamp(50, 250)
@@ -511,7 +513,7 @@ fn make_document(
             )
         })
         .unwrap_or_default();
-    format!("<!doctype html><meta charset=utf-8><style>:root{{color-scheme:{scheme}}}html,body{{height:100%;margin:0}}body{{display:flex;flex-direction:column;font:14px {font};background:{bg};color:{fg}}}header{{padding:24px 24px 12px}}h1{{font-size:20px;margin:0 0 12px}}iframe{{flex:1;width:100%;border:0;min-height:0}}</style>{header}<iframe sandbox=\"allow-same-origin\" srcdoc=\"{escaped}\"></iframe>").into_bytes()
+    format!("<!doctype html><meta charset=utf-8><style>:root{{color-scheme:{scheme};{ui_vars}}}html,body{{height:100%;margin:0}}body{{display:flex;flex-direction:column;font:14px {font};background:{bg};color:{fg}}}header{{padding:24px 24px 12px}}h1{{font-size:20px;margin:0 0 12px}}iframe{{flex:1;width:100%;border:0;min-height:0}}</style>{header}<iframe sandbox=\"allow-same-origin\" srcdoc=\"{escaped}\"></iframe>").into_bytes()
 }
 
 #[derive(Clone)]
@@ -3899,6 +3901,7 @@ mod tests {
         let light = DocumentAppearance {
             dark: false,
             zoom_percent: 100,
+            ui_text_scale_percent: 100,
             background,
             foreground,
         };
@@ -3914,6 +3917,9 @@ mod tests {
         assert!(document.contains("title=&quot;x&quot;"));
         assert!(document.contains("&lt;subject&gt;"));
         assert!(document.contains("sender &amp; co"));
+        assert!(document.contains(
+            ":root{color-scheme:light;--km-ui-xs:11.00px;--km-ui-small:12.00px;--km-ui-menu:13.00px;--km-font-sans:\"Segoe UI\", \"Microsoft YaHei UI\", system-ui, sans-serif;}"
+        ));
         assert!(document.contains(
             "font:14px \"Segoe UI\", \"Microsoft YaHei UI\", system-ui, sans-serif;background:#ffffff;color:#202124"
         ));
@@ -3935,10 +3941,12 @@ mod tests {
             DocumentAppearance {
                 dark: true,
                 zoom_percent: 150,
+                ui_text_scale_percent: 150,
                 background,
                 foreground,
             },
         )).unwrap();
+        assert!(dark.contains("--km-ui-xs:16.50px;--km-ui-small:18.00px;--km-ui-menu:19.50px;"));
         assert!(dark.contains("color-scheme:dark;zoom:150%"));
         assert!(dark.contains(":where(body){background-color:#202124;color:#e8eaed;font-family:&quot;Segoe UI&quot;, &quot;Microsoft YaHei UI&quot;, system-ui, sans-serif}"));
         assert!(dark.contains("&lt;!doctype html&gt;&lt;style&gt;"));
@@ -3960,6 +3968,7 @@ mod tests {
         let light = DocumentAppearance {
             dark: false,
             zoom_percent: 100,
+            ui_text_scale_percent: 100,
             background,
             foreground,
         };
@@ -4095,6 +4104,7 @@ mod tests {
         let light = DocumentAppearance {
             dark: false,
             zoom_percent: 100,
+            ui_text_scale_percent: 100,
             background,
             foreground,
         };
@@ -4189,6 +4199,7 @@ mod tests {
         let light = DocumentAppearance {
             dark: false,
             zoom_percent: 100,
+            ui_text_scale_percent: 100,
             background,
             foreground,
         };
@@ -4234,6 +4245,7 @@ mod tests {
         let light = DocumentAppearance {
             dark: false,
             zoom_percent: 100,
+            ui_text_scale_percent: 100,
             background: gpui_kit::hsla(0.0, 0.0, 1.0, 1.0),
             foreground: gpui_kit::hsla(0.0, 0.0, 0.1, 1.0),
         };
@@ -4409,6 +4421,7 @@ mod tests {
             DocumentAppearance {
                 dark: false,
                 zoom_percent: 100,
+                ui_text_scale_percent: 100,
                 background: light_bg,
                 foreground: light_fg,
             },
@@ -4418,6 +4431,7 @@ mod tests {
             DocumentAppearance {
                 dark: true,
                 zoom_percent: 150,
+                ui_text_scale_percent: 100,
                 background: dark_bg,
                 foreground: dark_fg,
             },
@@ -4427,6 +4441,7 @@ mod tests {
             DocumentAppearance {
                 dark: false,
                 zoom_percent: 100,
+                ui_text_scale_percent: 100,
                 background: light_bg,
                 foreground: light_fg,
             },
