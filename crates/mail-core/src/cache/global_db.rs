@@ -1699,6 +1699,7 @@ impl GlobalDb {
     }
 
     /// 读取给定启用来源集合的远端联系人（按来源 + UID + 邮箱排序保证稳定）。
+    #[cfg(test)]
     pub(crate) fn list_remote_contacts(
         &self,
         enabled_source_ids: &[u32],

@@ -1000,6 +1000,196 @@ async fn enabled_carddav_source_ids_async(data_dir: &Path) -> Vec<u32> {
     contact_scope_prefs_async(data_dir).await.1
 }
 
+fn find_enabled_contact_source(
+    sources: &[config::ContactSourceEntry],
+    source_id: u32,
+) -> Result<config::ContactSourceEntry, String> {
+    let Some(source) = sources.iter().find(|s| s.id == source_id) else {
+        return Err(format!("未找到 CardDAV 通讯录源（ID: {source_id}）"));
+    };
+    if !source.enabled {
+        let label = if source.name.trim().is_empty() {
+            source.server_url.as_str()
+        } else {
+            source.name.as_str()
+        };
+        return Err(format!(
+            "CardDAV 通讯录源「{label}」已禁用，请先在设置中启用"
+        ));
+    }
+    Ok(source.clone())
+}
+
+async fn handle_save_remote_contact(
+    ctx: &WorkerContext,
+    source_id: u32,
+    existing_href: Option<String>,
+    existing_etag: Option<String>,
+    contact: crate::UserContact,
+) {
+    let prefs = match load_preferences_async(&ctx.data_dir).await {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = ctx.evt_tx.send(WorkerEvent::RemoteContactWriteFailed {
+                source_id,
+                message: format!("读取通讯录源配置失败：{e}"),
+            });
+            return;
+        }
+    };
+    let source = match find_enabled_contact_source(&prefs.contact_sources, source_id) {
+        Ok(s) => s,
+        Err(message) => {
+            let _ = ctx
+                .evt_tx
+                .send(WorkerEvent::RemoteContactWriteFailed { source_id, message });
+            return;
+        }
+    };
+    let auto_collect = prefs.contacts_auto_collect_senders;
+    let enabled_remote: Vec<u32> = prefs
+        .contact_sources
+        .iter()
+        .filter(|s| s.enabled)
+        .map(|s| s.id)
+        .collect();
+
+    let result = tokio::task::spawn_blocking(move || {
+        crate::carddav::put_contact_in_source(
+            &source,
+            existing_href.as_deref(),
+            existing_etag.as_deref(),
+            &contact,
+        )
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("远端联系人同步任务异常：{e}")));
+
+    let row = match result {
+        Ok(row) => row,
+        Err(message) => {
+            let _ = ctx
+                .evt_tx
+                .send(WorkerEvent::RemoteContactWriteFailed { source_id, message });
+            return;
+        }
+    };
+
+    let saved_email = row.email.clone();
+    let saved_name = row.display_name.clone();
+    match ctx
+        .main_cache
+        .run(move |cache| {
+            cache.upsert_remote_contact(source_id, &row)?;
+            Ok(cache
+                .list_known_contacts_scoped("", 0, 500, auto_collect, &enabled_remote)
+                .unwrap_or_default())
+        })
+        .await
+    {
+        Ok(items) => {
+            let _ = ctx.evt_tx.send(WorkerEvent::KnownContactsLoaded {
+                request_id: 0,
+                items,
+            });
+            let _ = ctx.evt_tx.send(WorkerEvent::RemoteContactSaved {
+                source_id,
+                email: saved_email,
+                display_name: saved_name,
+            });
+        }
+        Err(e) => {
+            let _ = ctx.evt_tx.send(WorkerEvent::RemoteContactWriteFailed {
+                source_id,
+                message: format!("服务器已保存，但更新本地缓存失败：{e}"),
+            });
+        }
+    }
+}
+
+async fn handle_delete_remote_contact(
+    ctx: &WorkerContext,
+    source_id: u32,
+    href: String,
+    etag: Option<String>,
+) {
+    if href.trim().is_empty() {
+        let _ = ctx.evt_tx.send(WorkerEvent::RemoteContactWriteFailed {
+            source_id,
+            message: "缺少要删除的远端联系人地址".to_string(),
+        });
+        return;
+    }
+    let prefs = match load_preferences_async(&ctx.data_dir).await {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = ctx.evt_tx.send(WorkerEvent::RemoteContactWriteFailed {
+                source_id,
+                message: format!("读取通讯录源配置失败：{e}"),
+            });
+            return;
+        }
+    };
+    let source = match find_enabled_contact_source(&prefs.contact_sources, source_id) {
+        Ok(s) => s,
+        Err(message) => {
+            let _ = ctx
+                .evt_tx
+                .send(WorkerEvent::RemoteContactWriteFailed { source_id, message });
+            return;
+        }
+    };
+    let auto_collect = prefs.contacts_auto_collect_senders;
+    let enabled_remote: Vec<u32> = prefs
+        .contact_sources
+        .iter()
+        .filter(|s| s.enabled)
+        .map(|s| s.id)
+        .collect();
+
+    let href_for_req = href.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        crate::carddav::delete_contact_in_source(&source, &href_for_req, etag.as_deref())
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("远端联系人删除任务异常：{e}")));
+
+    if let Err(message) = result {
+        let _ = ctx
+            .evt_tx
+            .send(WorkerEvent::RemoteContactWriteFailed { source_id, message });
+        return;
+    }
+
+    let href_for_cache = href.clone();
+    match ctx
+        .main_cache
+        .run(move |cache| {
+            cache.delete_remote_contact(source_id, &href_for_cache)?;
+            Ok(cache
+                .list_known_contacts_scoped("", 0, 500, auto_collect, &enabled_remote)
+                .unwrap_or_default())
+        })
+        .await
+    {
+        Ok(items) => {
+            let _ = ctx.evt_tx.send(WorkerEvent::KnownContactsLoaded {
+                request_id: 0,
+                items,
+            });
+            let _ = ctx
+                .evt_tx
+                .send(WorkerEvent::RemoteContactDeleted { source_id, href });
+        }
+        Err(e) => {
+            let _ = ctx.evt_tx.send(WorkerEvent::RemoteContactWriteFailed {
+                source_id,
+                message: format!("服务器已删除，但更新本地缓存失败：{e}"),
+            });
+        }
+    }
+}
+
 fn open_existing_or_create_cache(data_dir: &Path) -> Result<CacheStore, String> {
     if config::global_db_in(data_dir).exists() {
         if let Ok(c) = CacheStore::open_for_data_dir_existing(data_dir) {
@@ -1091,6 +1281,9 @@ fn critical_event_label(evt: &WorkerEvent) -> Option<&'static str> {
         WorkerEvent::AccountSaved { .. } => Some("AccountSaved"),
         WorkerEvent::OAuthReauthorized { .. } => Some("OAuthReauthorized"),
         WorkerEvent::OAuthRebindRejected { .. } => Some("OAuthRebindRejected"),
+        WorkerEvent::RemoteContactSaved { .. } => Some("RemoteContactSaved"),
+        WorkerEvent::RemoteContactDeleted { .. } => Some("RemoteContactDeleted"),
+        WorkerEvent::RemoteContactWriteFailed { .. } => Some("RemoteContactWriteFailed"),
         _ => None,
     }
 }
@@ -2173,6 +2366,30 @@ fn dispatch_request(ctx: &WorkerContext, req: MailRequest) {
 
         MailRequest::ImportUserContacts { contacts } => {
             dispatch_local_write(ctx, LocalWriteCmd::ImportUserContacts { contacts });
+        }
+
+        MailRequest::SaveRemoteContact {
+            source_id,
+            existing_href,
+            existing_etag,
+            contact,
+        } => {
+            let ctx = ctx.clone();
+            ctx.tasks.clone().spawn(async move {
+                handle_save_remote_contact(&ctx, source_id, existing_href, existing_etag, contact)
+                    .await;
+            });
+        }
+
+        MailRequest::DeleteRemoteContact {
+            source_id,
+            href,
+            etag,
+        } => {
+            let ctx = ctx.clone();
+            ctx.tasks.clone().spawn(async move {
+                handle_delete_remote_contact(&ctx, source_id, href, etag).await;
+            });
         }
 
         MailRequest::FetchAttachmentBytes { attachment_id } => {

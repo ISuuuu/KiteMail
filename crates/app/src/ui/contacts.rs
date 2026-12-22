@@ -44,6 +44,27 @@ pub enum ContactExportKind {
     Csv,
 }
 
+/// 可选的已启用 CardDAV 同步源（供新建联系人「保存位置」选择器与远端标签展示）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteSourceOption {
+    pub id: u32,
+    pub name: String,
+}
+
+/// 联系人编辑/保存目标。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ContactSaveTarget {
+    /// 保存到本机 SQLite `user_contacts`。
+    #[default]
+    Local,
+    /// 同步保存到指定已启用 CardDAV 源；`existing_href` 非空表示更新已有远端联系人。
+    Remote {
+        source_id: u32,
+        existing_href: Option<String>,
+        existing_etag: Option<String>,
+    },
+}
+
 /// 联系人页事件。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContactsEvent {
@@ -63,8 +84,28 @@ pub enum ContactsEvent {
         birthday: String,
         groups: Vec<String>,
     },
+    /// 保存远端 CardDAV 联系人（`existing_href` 为空表示新建并回写服务器）。
+    SaveRemoteContact {
+        source_id: u32,
+        existing_href: Option<String>,
+        existing_etag: Option<String>,
+        email: String,
+        display_name: String,
+        notes: String,
+        phone: String,
+        organization: String,
+        job_title: String,
+        birthday: String,
+        groups: Vec<String>,
+    },
     /// F-5 删除自定义联系人（参数为 user_contacts 行 ID）。
     DeleteContact(u32),
+    /// 删除远端 CardDAV 联系人（回写服务器并同步清理本地缓存）。
+    DeleteRemoteContact {
+        source_id: u32,
+        href: String,
+        etag: Option<String>,
+    },
     /// F-5 请求导入 vCard / CSV 文件（对话框由集成者打开）。
     ImportContacts,
     /// F-5 请求把当前列表导出为 vCard / CSV。
@@ -129,6 +170,83 @@ fn custom_contact_editor_id(contact: &KnownContact) -> Option<u32> {
     (contact.custom && contact.id > 0).then_some(contact.id)
 }
 
+fn remote_contact_source_id(contact: &KnownContact) -> Option<u32> {
+    if contact.remote_synced {
+        contact.remote_source_id
+    } else {
+        None
+    }
+}
+
+fn remote_edit_target(contact: &KnownContact) -> Option<ContactSaveTarget> {
+    let source_id = remote_contact_source_id(contact)?;
+    let existing_href = {
+        let trimmed = contact.remote_href.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    };
+    let existing_etag = {
+        let trimmed = contact.remote_etag.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    };
+    Some(ContactSaveTarget::Remote {
+        source_id,
+        existing_href,
+        existing_etag,
+    })
+}
+
+fn email_conflicts_with_existing(
+    contacts: &[KnownContact],
+    email: &str,
+    editor_id: Option<u32>,
+    target: &ContactSaveTarget,
+) -> bool {
+    contacts.iter().any(|c| {
+        if !c.email.eq_ignore_ascii_case(email) {
+            return false;
+        }
+        match target {
+            ContactSaveTarget::Local => c.id != editor_id.unwrap_or(0),
+            ContactSaveTarget::Remote {
+                source_id,
+                existing_href: Some(href),
+                ..
+            } => {
+                let is_self = c.remote_synced
+                    && c.remote_source_id == Some(*source_id)
+                    && !href.is_empty()
+                    && c.remote_href == *href;
+                if is_self {
+                    false
+                } else {
+                    c.id != 0 || (c.remote_synced && c.remote_source_id == Some(*source_id))
+                }
+            }
+            ContactSaveTarget::Remote {
+                source_id,
+                existing_href: None,
+                ..
+            } => c.remote_synced && c.remote_source_id == Some(*source_id),
+        }
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PendingDelete {
+    Local {
+        id: u32,
+        name: String,
+        email: String,
+    },
+    Remote {
+        source_id: u32,
+        href: String,
+        etag: Option<String>,
+        name: String,
+        email: String,
+    },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CloseTrigger {
     BackdropOrCancel,
@@ -161,8 +279,12 @@ fn resolve_editor_close_action(
 
 /// F-5 新建 / 编辑联系人的模态表单状态。
 struct ContactEditor {
-    /// 编辑的自定义联系人行 ID；`None` 表示新建。
+    /// 编辑的自定义联系人行 ID；`None` 表示新建或远端编辑。
     id: Option<u32>,
+    /// 保存目标（本机通讯录或指定 CardDAV 源）。
+    target: ContactSaveTarget,
+    /// 是否在表单中展示「保存位置」选择器（仅新建且存在已启用 CardDAV 源时为 true）。
+    show_target_picker: bool,
     name_input: gpui_kit::Entity<InputState>,
     email_input: gpui_kit::Entity<InputState>,
     phone_input: gpui_kit::Entity<InputState>,
@@ -223,8 +345,10 @@ pub struct ContactsState {
     demo_mode: bool,
     /// F-5 当前打开的新建 / 编辑表单（`None` 表示未打开）。
     editor: Option<ContactEditor>,
-    /// F-5 待确认删除的自定义联系人（行 ID + 显示名 + 邮箱）。
-    confirm_delete: Option<(u32, String, String)>,
+    /// F-5 待确认删除的联系人（区分本机与远端 CardDAV）。
+    confirm_delete: Option<PendingDelete>,
+    /// 当前已启用的 CardDAV 同步源列表（供新建弹窗「保存位置」选择器使用）。
+    remote_sources: Vec<RemoteSourceOption>,
     /// 导入/导出及局部操作反馈。
     feedback: Option<ContactsFeedback>,
     /// 联系人自定义照片操作反馈 `(成功与否, 提示文本)`。
@@ -265,6 +389,7 @@ impl ContactsState {
             demo_mode: false,
             editor: None,
             confirm_delete: None,
+            remote_sources: Vec::new(),
             feedback: None,
             photo_feedback: None,
             photo_busy: false,
@@ -290,6 +415,11 @@ impl ContactsState {
     /// 注入演示模式标记（CRUD / 导入按钮禁用，与全局 demo 惯例一致）。
     pub fn set_demo_mode(&mut self, demo: bool) {
         self.demo_mode = demo;
+    }
+
+    /// 注入已启用的 CardDAV 通讯录源（用于新建弹窗「保存位置」选择器与远端标签展示）。
+    pub fn set_remote_sources(&mut self, sources: Vec<RemoteSourceOption>) {
+        self.remote_sources = sources;
     }
 
     pub fn set_feedback(&mut self, ok: bool, message: impl Into<SharedString>) {
@@ -368,6 +498,8 @@ impl ContactsState {
     fn init_editor(
         &mut self,
         id: Option<u32>,
+        target: ContactSaveTarget,
+        show_target_picker: bool,
         initial: EditorSnapshot,
         window: &mut gpui_kit::Window,
         cx: &mut Context<Self>,
@@ -422,6 +554,8 @@ impl ContactsState {
 
         self.editor = Some(ContactEditor {
             id,
+            target,
+            show_target_picker,
             name_input,
             email_input,
             phone_input,
@@ -438,16 +572,28 @@ impl ContactsState {
         cx.notify();
     }
 
+    fn set_editor_target(&mut self, target: ContactSaveTarget, cx: &mut Context<Self>) {
+        let should_revalidate = if let Some(ref mut ed) = self.editor {
+            ed.target = target;
+            ed.error.is_some()
+        } else {
+            return;
+        };
+        if should_revalidate {
+            let err = self.validate_editor_email(cx);
+            if let Some(ref mut ed) = self.editor {
+                ed.error = err;
+            }
+        }
+        cx.notify();
+    }
+
     fn validate_editor_email(&self, cx: &Context<Self>) -> Option<SharedString> {
         let editor = self.editor.as_ref()?;
         let email = editor.email_input.read(cx).value().trim().to_string();
         if email.is_empty() || !email.contains('@') {
             Some(SharedString::from("请填写有效的邮箱地址（需包含 @）"))
-        } else if self
-            .contacts
-            .iter()
-            .any(|c| c.email.eq_ignore_ascii_case(&email) && c.id != editor.id.unwrap_or(0))
-        {
+        } else if email_conflicts_with_existing(&self.contacts, &email, editor.id, &editor.target) {
             Some(SharedString::from(format!("已存在邮箱为 {email} 的联系人")))
         } else {
             None
@@ -456,7 +602,15 @@ impl ContactsState {
 
     /// 打开新建联系人表单。
     fn open_new_editor(&mut self, window: &mut gpui_kit::Window, cx: &mut Context<Self>) {
-        self.init_editor(None, EditorSnapshot::default(), window, cx);
+        let show_picker = !self.remote_sources.is_empty();
+        self.init_editor(
+            None,
+            ContactSaveTarget::Local,
+            show_picker,
+            EditorSnapshot::default(),
+            window,
+            cx,
+        );
     }
 
     /// 打开编辑联系人表单（预填当前值）。
@@ -468,6 +622,28 @@ impl ContactsState {
     ) {
         self.init_editor(
             custom_contact_editor_id(contact),
+            ContactSaveTarget::Local,
+            false,
+            EditorSnapshot::from_contact(contact),
+            window,
+            cx,
+        );
+    }
+
+    /// 打开远端 CardDAV 联系人编辑表单（提交后同步至服务器）。
+    fn open_remote_edit_editor(
+        &mut self,
+        contact: &KnownContact,
+        window: &mut gpui_kit::Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = remote_edit_target(contact) else {
+            return;
+        };
+        self.init_editor(
+            None,
+            target,
+            false,
             EditorSnapshot::from_contact(contact),
             window,
             cx,
@@ -481,8 +657,11 @@ impl ContactsState {
         window: &mut gpui_kit::Window,
         cx: &mut Context<Self>,
     ) {
+        let show_picker = !self.remote_sources.is_empty();
         self.init_editor(
             None,
+            ContactSaveTarget::Local,
+            show_picker,
             EditorSnapshot::from_aggregated_contact(contact),
             window,
             cx,
@@ -520,18 +699,42 @@ impl ContactsState {
             .collect();
         let notes = editor.notes_input.read(cx).value().trim().to_string();
         let id = editor.id;
+        let target = editor.target.clone();
         self.editor = None;
-        cx.emit(ContactsEvent::SaveContact {
-            id,
-            email,
-            display_name: name,
-            notes,
-            phone,
-            organization,
-            job_title,
-            birthday,
-            groups,
-        });
+        match target {
+            ContactSaveTarget::Local => {
+                cx.emit(ContactsEvent::SaveContact {
+                    id,
+                    email,
+                    display_name: name,
+                    notes,
+                    phone,
+                    organization,
+                    job_title,
+                    birthday,
+                    groups,
+                });
+            }
+            ContactSaveTarget::Remote {
+                source_id,
+                existing_href,
+                existing_etag,
+            } => {
+                cx.emit(ContactsEvent::SaveRemoteContact {
+                    source_id,
+                    existing_href,
+                    existing_etag,
+                    email,
+                    display_name: name,
+                    notes,
+                    phone,
+                    organization,
+                    job_title,
+                    birthday,
+                    groups,
+                });
+            }
+        }
         cx.notify();
     }
 
@@ -701,6 +904,8 @@ fn build_row_view_models(
             let contact = contacts.get(contact_ix)?;
             let badge_text = if contact.custom {
                 SharedString::from("自定义")
+            } else if remote_contact_source_id(contact).is_some() && contact.message_count == 0 {
+                SharedString::from("云端")
             } else {
                 SharedString::from(contact.message_count.to_string())
             };
@@ -894,12 +1099,29 @@ impl Render for ContactsState {
                 let birthday = contact.birthday.clone();
                 let groups = contact.groups.clone();
                 let is_custom = contact.custom && contact.id > 0;
+                let remote_source_id = remote_contact_source_id(contact);
+                let is_remote = remote_source_id.is_some();
+                let remote_source_label = remote_source_id.map(|sid| {
+                    self.remote_sources
+                        .iter()
+                        .find(|s| s.id == sid)
+                        .map(|s| format!("CardDAV · {}", s.name))
+                        .unwrap_or_else(|| "CardDAV".to_string())
+                });
+                let remote_href = contact.remote_href.trim().to_string();
+                let remote_etag = {
+                    let t = contact.remote_etag.trim();
+                    (!t.is_empty()).then(|| t.to_string())
+                };
+                let remote_edit_contact = contact.clone();
                 let compose_email = email.clone();
                 let edit_contact = contact.clone();
                 let save_aggregated_contact = contact.clone();
                 let delete_id = contact.id;
                 let delete_name = contact.name.clone();
                 let delete_email = contact.email.clone();
+                let remote_delete_name = contact.name.clone();
+                let remote_delete_email = contact.email.clone();
                 let has_custom_photo = kitemail_mail_core::avatar::contact_photo_path(
                     &kitemail_mail_core::config::data_dir(),
                     &email,
@@ -1127,6 +1349,17 @@ impl Render for ContactsState {
                                             .child("自定义"),
                                     )
                                 })
+                                .when_some(remote_source_label, |el, label| {
+                                    el.child(
+                                        div()
+                                            .rounded_full()
+                                            .px_1p5()
+                                            .bg(accent_soft)
+                                            .text_xs()
+                                            .text_color(muted_fg)
+                                            .child(SharedString::from(label)),
+                                    )
+                                })
                                 .child(div().text_xs().text_color(muted_fg).child(
                                     SharedString::from(format!(
                                         "往来 {count} 封 · 发信 {sent_count} 封"
@@ -1254,10 +1487,10 @@ impl Render for ContactsState {
                         // F-5：自定义联系人的「编辑 / 删除」；删除带内联二次确认；
                         // demo 模式禁用。
                         .when(is_custom, |el| {
-                            let confirming_delete = self
-                                .confirm_delete
-                                .as_ref()
-                                .is_some_and(|(id, _, _)| *id == delete_id);
+                            let confirming_delete = matches!(
+                                &self.confirm_delete,
+                                Some(PendingDelete::Local { id, .. }) if *id == delete_id
+                            );
                             let delete_target = if delete_name.trim().is_empty() {
                                 delete_email.clone()
                             } else {
@@ -1312,11 +1545,11 @@ impl Render for ContactsState {
                                         .icon(IconName::Trash)
                                         .disabled(self.demo_mode)
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.confirm_delete = Some((
-                                                delete_id,
-                                                delete_name.clone(),
-                                                delete_email.clone(),
-                                            ));
+                                            this.confirm_delete = Some(PendingDelete::Local {
+                                                id: delete_id,
+                                                name: delete_name.clone(),
+                                                email: delete_email.clone(),
+                                            });
                                             cx.notify();
                                         })),
                                 );
@@ -1326,7 +1559,105 @@ impl Render for ContactsState {
                                 action_bar
                             })
                         })
-                        .when(!is_custom, |el| {
+                        .when_some(remote_source_id, |el, sid| {
+                            let confirming_remote_delete = matches!(
+                                &self.confirm_delete,
+                                Some(PendingDelete::Remote { source_id, href, .. })
+                                    if *source_id == sid && *href == remote_href
+                            );
+                            let delete_target = if remote_delete_name.trim().is_empty() {
+                                remote_delete_email.clone()
+                            } else {
+                                format!("{remote_delete_name} ({remote_delete_email})")
+                            };
+                            let confirm_href = remote_href.clone();
+                            let confirm_etag = remote_etag.clone();
+                            let ask_href = remote_href.clone();
+                            let ask_etag = remote_etag.clone();
+                            let can_delete_remote = !self.demo_mode && !remote_href.is_empty();
+                            let confirm_bar = h_flex()
+                                .gap_1p5()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_center()
+                                .child(div().text_xs().text_color(text).child(SharedString::from(
+                                    format!("确认从服务器删除「{delete_target}」？"),
+                                )))
+                                .child(
+                                    Button::new("contact-remote-delete-no")
+                                        .outline()
+                                        .compact()
+                                        .label("取消")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.confirm_delete = None;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("contact-remote-delete-yes")
+                                        .danger()
+                                        .compact()
+                                        .label("确认删除")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.confirm_delete = None;
+                                            cx.emit(ContactsEvent::DeleteRemoteContact {
+                                                source_id: sid,
+                                                href: confirm_href.clone(),
+                                                etag: confirm_etag.clone(),
+                                            });
+                                            cx.notify();
+                                        })),
+                                );
+                            let action_bar = h_flex()
+                                .gap_1p5()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    Button::new("contact-remote-edit")
+                                        .outline()
+                                        .compact()
+                                        .label("编辑（同步至服务器）")
+                                        .icon(IconName::Pencil)
+                                        .disabled(self.demo_mode)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.open_remote_edit_editor(
+                                                &remote_edit_contact,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new("contact-remote-delete")
+                                        .outline()
+                                        .compact()
+                                        .label("删除（同步至服务器）")
+                                        .icon(IconName::Trash)
+                                        .disabled(!can_delete_remote)
+                                        .tooltip(if remote_href.is_empty() {
+                                            "缺少远端资源地址，请先刷新通讯录"
+                                        } else {
+                                            "从 CardDAV 服务器删除此联系人"
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.confirm_delete = Some(PendingDelete::Remote {
+                                                source_id: sid,
+                                                href: ask_href.clone(),
+                                                etag: ask_etag.clone(),
+                                                name: remote_delete_name.clone(),
+                                                email: remote_delete_email.clone(),
+                                            });
+                                            cx.notify();
+                                        })),
+                                );
+                            el.child(if confirming_remote_delete {
+                                confirm_bar
+                            } else {
+                                action_bar
+                            })
+                        })
+                        .when(!is_custom && !is_remote, |el| {
                             el.child(
                                 Button::new("contact-save-to-book")
                                     .outline()
@@ -1350,7 +1681,89 @@ impl Render for ContactsState {
         // CloseOverlay 处理；有未保存改动时拦截遮罩 / 取消 / Esc 并二次确认）。
         let editor_overlay = if let Some(editor) = self.editor.as_ref() {
             let p = &p;
-            let is_new = editor.id.is_none();
+            let is_new = editor.id.is_none() && matches!(editor.target, ContactSaveTarget::Local);
+            let is_remote_target = matches!(editor.target, ContactSaveTarget::Remote { .. });
+            let modal_title = if editor.id.is_some() {
+                "编辑联系人"
+            } else if matches!(
+                editor.target,
+                ContactSaveTarget::Remote {
+                    existing_href: Some(_),
+                    ..
+                }
+            ) {
+                "编辑联系人（同步至服务器）"
+            } else if is_new || matches!(editor.target, ContactSaveTarget::Remote { .. }) {
+                "新建联系人"
+            } else {
+                "编辑联系人"
+            };
+            let save_label = if is_remote_target {
+                "保存并同步"
+            } else {
+                "保存"
+            };
+            let target_picker = if editor.show_target_picker {
+                let current_label = match &editor.target {
+                    ContactSaveTarget::Local => "本机通讯录".to_string(),
+                    ContactSaveTarget::Remote { source_id, .. } => self
+                        .remote_sources
+                        .iter()
+                        .find(|s| s.id == *source_id)
+                        .map(|s| format!("CardDAV：{}", s.name))
+                        .unwrap_or_else(|| format!("CardDAV (#{source_id})")),
+                };
+                let sources = self.remote_sources.clone();
+                let entity = cx.entity();
+                Some(
+                    v_flex()
+                        .gap_1()
+                        .child(div().text_xs().text_color(p.text_muted).child("保存位置"))
+                        .child(
+                            Button::new("contact-editor-target")
+                                .outline()
+                                .compact()
+                                .w_full()
+                                .label(SharedString::from(current_label))
+                                .dropdown_menu(move |menu, _, _| {
+                                    let entity_local = entity.clone();
+                                    let mut menu =
+                                        menu.item(PopupMenuItem::new("本机通讯录").on_click(
+                                            move |_, _, cx| {
+                                                entity_local.update(cx, |this, cx| {
+                                                    this.set_editor_target(
+                                                        ContactSaveTarget::Local,
+                                                        cx,
+                                                    );
+                                                });
+                                            },
+                                        ));
+                                    for src in &sources {
+                                        let entity_src = entity.clone();
+                                        let sid = src.id;
+                                        let label = format!("CardDAV：{}", src.name);
+                                        menu = menu.item(PopupMenuItem::new(label).on_click(
+                                            move |_, _, cx| {
+                                                entity_src.update(cx, |this, cx| {
+                                                    this.set_editor_target(
+                                                        ContactSaveTarget::Remote {
+                                                            source_id: sid,
+                                                            existing_href: None,
+                                                            existing_etag: None,
+                                                        },
+                                                        cx,
+                                                    );
+                                                });
+                                            },
+                                        ));
+                                    }
+                                    menu
+                                }),
+                        ),
+                )
+            } else {
+                None
+            };
             let error_text = editor.error.clone();
             let confirm_discard = editor.confirm_discard;
             div()
@@ -1396,11 +1809,7 @@ impl Render for ContactsState {
                                         .text_base()
                                         .font_weight(gpui_kit::FontWeight::BOLD)
                                         .text_color(p.text)
-                                        .child(if is_new {
-                                            "新建联系人"
-                                        } else {
-                                            "编辑联系人"
-                                        }),
+                                        .child(modal_title),
                                 )
                                 .child(
                                     div().flex_1().min_h_0().overflow_hidden().child(
@@ -1409,6 +1818,9 @@ impl Render for ContactsState {
                                             .size_full()
                                             .overflow_y_scrollbar()
                                             .gap_2()
+                                            .when_some(target_picker, |col, picker| {
+                                                col.child(picker)
+                                            })
                                             .child(
                                                 v_flex()
                                                     .gap_1()
@@ -1588,7 +2000,7 @@ impl Render for ContactsState {
                                             Button::new("contact-editor-save")
                                                 .primary()
                                                 .compact()
-                                                .label("保存")
+                                                .label(save_label)
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.submit_editor(window, cx);
                                                 })),
@@ -2096,6 +2508,7 @@ mod tests {
             groups: vec!["工作".to_string()],
             notes: "自动聚合".to_string(),
             remote_synced: true,
+            ..KnownContact::default()
         };
         assert_eq!(custom_contact_editor_id(&aggregated), None);
         let snap = EditorSnapshot::from_aggregated_contact(&aggregated);
@@ -2115,6 +2528,120 @@ mod tests {
         let full = EditorSnapshot::from_contact(&custom);
         assert_eq!(full.phone, "123456");
         assert_eq!(full.groups, "工作");
+    }
+
+    #[test]
+    fn remote_contact_helpers_and_conflict_checks_handle_remote_and_local_targets() {
+        let local_custom = KnownContact {
+            id: 10,
+            name: "Local".to_string(),
+            email: "alice@example.com".to_string(),
+            custom: true,
+            ..KnownContact::default()
+        };
+        let remote_a = KnownContact {
+            name: "Remote A".to_string(),
+            email: "bob@example.com".to_string(),
+            remote_synced: true,
+            remote_source_id: Some(7),
+            remote_href: "https://dav.example.com/books/bob.vcf".to_string(),
+            remote_etag: "\"etag-1\"".to_string(),
+            ..KnownContact::default()
+        };
+        let remote_b = KnownContact {
+            name: "Remote B".to_string(),
+            email: "carol@example.com".to_string(),
+            remote_synced: true,
+            remote_source_id: Some(7),
+            remote_href: "https://dav.example.com/books/carol.vcf".to_string(),
+            remote_etag: "\"etag-2\"".to_string(),
+            ..KnownContact::default()
+        };
+        let mail_only = KnownContact {
+            name: "Mail Only".to_string(),
+            email: "dave@example.com".to_string(),
+            message_count: 5,
+            ..KnownContact::default()
+        };
+        let list = [local_custom, remote_a.clone(), remote_b, mail_only.clone()];
+
+        // 仅 remote_synced && remote_source_id.is_some() 识别为远端可同步联系人。
+        assert_eq!(remote_contact_source_id(&mail_only), None);
+        assert_eq!(remote_edit_target(&mail_only), None);
+        assert_eq!(
+            remote_edit_target(&remote_a),
+            Some(ContactSaveTarget::Remote {
+                source_id: 7,
+                existing_href: Some("https://dav.example.com/books/bob.vcf".to_string()),
+                existing_etag: Some("\"etag-1\"".to_string()),
+            })
+        );
+
+        // 编辑远端联系人本身时不应被判定为邮箱重复，但改成同源他人邮箱应冲突。
+        let edit_target = remote_edit_target(&remote_a).unwrap();
+        assert!(!email_conflicts_with_existing(
+            &list,
+            "BOB@example.com",
+            None,
+            &edit_target
+        ));
+        assert!(email_conflicts_with_existing(
+            &list,
+            "carol@example.com",
+            None,
+            &edit_target
+        ));
+        assert!(email_conflicts_with_existing(
+            &list,
+            "alice@example.com",
+            None,
+            &edit_target
+        ));
+
+        // 新建远端联系人到同一源时校验同源重复；非远端聚合邮箱仍允许新建。
+        let new_remote_target = ContactSaveTarget::Remote {
+            source_id: 7,
+            existing_href: None,
+            existing_etag: None,
+        };
+        assert!(email_conflicts_with_existing(
+            &list,
+            "bob@example.com",
+            None,
+            &new_remote_target
+        ));
+        assert!(!email_conflicts_with_existing(
+            &list,
+            "dave@example.com",
+            None,
+            &new_remote_target
+        ));
+
+        // 本机联系人校验保持原行为不变。
+        assert!(email_conflicts_with_existing(
+            &list,
+            "alice@example.com",
+            None,
+            &ContactSaveTarget::Local
+        ));
+        assert!(!email_conflicts_with_existing(
+            &list,
+            "alice@example.com",
+            Some(10),
+            &ContactSaveTarget::Local
+        ));
+        assert!(!email_conflicts_with_existing(
+            &list,
+            "dave@example.com",
+            None,
+            &ContactSaveTarget::Local
+        ));
+
+        // 行视图模型：纯远端且无往来邮件时显示「云端」。
+        let rows = build_row_view_models(&list, &[0, 1, 3]);
+        assert_eq!(rows[0].badge_text.as_ref(), "自定义");
+        assert_eq!(rows[1].badge_text.as_ref(), "云端");
+        assert_eq!(rows[2].badge_text.as_ref(), "5");
     }
 
     #[test]

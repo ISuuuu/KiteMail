@@ -79,7 +79,7 @@ use crate::ui::attachment_drawer::{
 };
 use crate::ui::command_palette::{CommandPaletteEvent, CommandPaletteState, PaletteCommand};
 use crate::ui::compose_window::ComposeWindow;
-use crate::ui::contacts::{ContactExportKind, ContactsEvent, ContactsState};
+use crate::ui::contacts::{ContactExportKind, ContactsEvent, ContactsState, RemoteSourceOption};
 use crate::ui::gallery::{GalleryEvent, GalleryState};
 use crate::ui::message_window::MessageWindow;
 use crate::ui::preferences::{PrefTab, SettingsWindow, SettingsWindowLaunch};
@@ -2116,8 +2116,43 @@ impl HylkiApp {
                             cx,
                         );
                     }
+                    ContactsEvent::SaveRemoteContact {
+                        source_id,
+                        existing_href,
+                        existing_etag,
+                        email,
+                        display_name,
+                        notes,
+                        phone,
+                        organization,
+                        job_title,
+                        birthday,
+                        groups,
+                    } => {
+                        this.save_remote_contact(
+                            *source_id,
+                            existing_href.clone(),
+                            existing_etag.clone(),
+                            email.clone(),
+                            display_name.clone(),
+                            notes.clone(),
+                            phone.clone(),
+                            organization.clone(),
+                            job_title.clone(),
+                            birthday.clone(),
+                            groups.clone(),
+                            cx,
+                        );
+                    }
                     ContactsEvent::DeleteContact(contact_id) => {
                         this.delete_user_contact(*contact_id, cx);
+                    }
+                    ContactsEvent::DeleteRemoteContact {
+                        source_id,
+                        href,
+                        etag,
+                    } => {
+                        this.delete_remote_contact(*source_id, href.clone(), etag.clone(), cx);
                     }
                     ContactsEvent::ImportContacts => {
                         this.import_contacts_file(cx);
@@ -2131,7 +2166,11 @@ impl HylkiApp {
             self.contacts_sub = Some(sub);
         }
         if let Some(ref c) = self.contacts {
-            c.update(cx, |state, _cx| state.set_demo_mode(self.demo_mode));
+            let sources = self.enabled_contact_source_options();
+            c.update(cx, |state, _cx| {
+                state.set_demo_mode(self.demo_mode);
+                state.set_remote_sources(sources);
+            });
         }
         self.clear_unmounted_panel_occlusion();
         self.main_view = MainContentView::Contacts;
@@ -2216,6 +2255,117 @@ impl HylkiApp {
                 None,
                 cx,
             );
+        }
+        cx.notify();
+    }
+
+    fn enabled_contact_source_options(&self) -> Vec<RemoteSourceOption> {
+        self.prefs
+            .contact_sources
+            .iter()
+            .filter(|s| s.enabled)
+            .map(|s| RemoteSourceOption {
+                id: s.id,
+                name: if s.name.trim().is_empty() {
+                    s.server_url.clone()
+                } else {
+                    s.name.clone()
+                },
+            })
+            .collect()
+    }
+
+    /// 向指定 CardDAV 源新建或更新联系人（结果经 WorkerEvent 异步回执）。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn save_remote_contact(
+        &mut self,
+        source_id: u32,
+        existing_href: Option<String>,
+        existing_etag: Option<String>,
+        email: String,
+        display_name: String,
+        notes: String,
+        phone: String,
+        organization: String,
+        job_title: String,
+        birthday: String,
+        groups: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.demo_mode {
+            if let Some(ref c) = self.contacts {
+                c.update(cx, |state, cx| {
+                    state.set_feedback(false, "演示模式下不支持同步远端联系人");
+                    cx.notify();
+                });
+            }
+            self.push_toast(
+                "contacts-demo",
+                ToastKind::Info,
+                "演示模式下不支持同步远端联系人",
+                None,
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+        if let Some(ref w) = self.worker {
+            w.send(MailRequest::SaveRemoteContact {
+                source_id,
+                existing_href,
+                existing_etag,
+                contact: UserContact {
+                    id: 0,
+                    email,
+                    display_name,
+                    notes,
+                    phone,
+                    organization,
+                    job_title,
+                    birthday,
+                    groups,
+                },
+            });
+            if let Some(ref c) = self.contacts {
+                c.update(cx, |state, cx| {
+                    state.set_feedback(true, "正在同步保存联系人至服务器...");
+                    cx.notify();
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    /// 从指定 CardDAV 源删除联系人（结果经 WorkerEvent 异步回执）。
+    pub(super) fn delete_remote_contact(
+        &mut self,
+        source_id: u32,
+        href: String,
+        etag: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.demo_mode {
+            if let Some(ref c) = self.contacts {
+                c.update(cx, |state, cx| {
+                    state.set_feedback(false, "演示模式下不支持删除远端联系人");
+                    cx.notify();
+                });
+            }
+            cx.notify();
+            return;
+        }
+        if let Some(ref w) = self.worker {
+            w.send(MailRequest::DeleteRemoteContact {
+                source_id,
+                href,
+                etag,
+            });
+            if let Some(ref c) = self.contacts {
+                c.update(cx, |state, cx| {
+                    state.set_feedback(true, "正在从服务器删除联系人...");
+                    cx.notify();
+                });
+            }
         }
         cx.notify();
     }
@@ -2878,6 +3028,18 @@ impl HylkiApp {
                 &self.prefs.date_style,
                 &self.prefs.clock_style,
             );
+        }
+        if self.prefs.contact_sources != prev.contact_sources {
+            if let Some(ref c) = self.contacts {
+                let sources = self.enabled_contact_source_options();
+                c.update(cx, |state, cx| {
+                    state.set_remote_sources(sources);
+                    cx.notify();
+                });
+            }
+            if self.main_view == MainContentView::Contacts {
+                self.request_known_contacts(cx);
+            }
         }
         if self.prefs.clean_links != prev.clean_links {
             crate::webview_host::set_clean_links_enabled(self.prefs.clean_links);

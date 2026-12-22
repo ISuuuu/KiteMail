@@ -148,6 +148,7 @@ impl CacheStore {
                     groups: user.groups,
                     sent_count: 0,
                     remote_synced: false,
+                    ..KnownContact::default()
                 });
                 index_by_email.insert(key, idx);
             }
@@ -157,7 +158,7 @@ impl CacheStore {
         // 手工 / 导入与本地数据优先，远端只补充缺失的邮箱条目或回填空缺字段。
         let remote = self
             .global
-            .list_remote_contacts(enabled_remote_source_ids)?;
+            .list_remote_contact_records(enabled_remote_source_ids)?;
         for rc in remote {
             let key = rc.email.trim().to_lowercase();
             if key.is_empty() {
@@ -166,11 +167,28 @@ impl CacheStore {
             if let Some(&idx) = index_by_email.get(&key) {
                 let existing = &mut contacts[idx];
                 existing.remote_synced = true;
+                if existing.remote_source_id.is_none() {
+                    existing.remote_source_id = Some(rc.source_id);
+                    existing.remote_href = rc.href.clone();
+                    existing.remote_etag = rc.etag.clone();
+                }
                 if existing.name.trim().is_empty() && !rc.display_name.trim().is_empty() {
                     existing.name = rc.display_name.clone();
                 }
                 if existing.phone.trim().is_empty() && !rc.phone.trim().is_empty() {
                     existing.phone = rc.phone.clone();
+                }
+                if existing.notes.trim().is_empty() && !rc.notes.trim().is_empty() {
+                    existing.notes = rc.notes.clone();
+                }
+                if existing.organization.trim().is_empty() && !rc.organization.trim().is_empty() {
+                    existing.organization = rc.organization.clone();
+                }
+                if existing.job_title.trim().is_empty() && !rc.job_title.trim().is_empty() {
+                    existing.job_title = rc.job_title.clone();
+                }
+                if existing.birthday.trim().is_empty() && !rc.birthday.trim().is_empty() {
+                    existing.birthday = rc.birthday.clone();
                 }
             } else {
                 let idx = contacts.len();
@@ -178,8 +196,15 @@ impl CacheStore {
                     name: rc.display_name.clone(),
                     email: rc.email.clone(),
                     message_count: 0,
+                    notes: rc.notes.clone(),
                     phone: rc.phone.clone(),
+                    organization: rc.organization.clone(),
+                    job_title: rc.job_title.clone(),
+                    birthday: rc.birthday.clone(),
                     remote_synced: true,
+                    remote_source_id: Some(rc.source_id),
+                    remote_href: rc.href.clone(),
+                    remote_etag: rc.etag.clone(),
                     ..KnownContact::default()
                 });
                 index_by_email.insert(key, idx);

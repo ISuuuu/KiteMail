@@ -1115,6 +1115,19 @@ pub enum MailRequest {
     ImportUserContacts {
         contacts: Vec<UserContact>,
     },
+    /// 向指定已启用 CardDAV 源新建或更新联系人（`existing_href` 为空表示新建）。
+    SaveRemoteContact {
+        source_id: u32,
+        existing_href: Option<String>,
+        existing_etag: Option<String>,
+        contact: UserContact,
+    },
+    /// 从指定已启用 CardDAV 源删除联系人。
+    DeleteRemoteContact {
+        source_id: u32,
+        href: String,
+        etag: Option<String>,
+    },
     /// F-6 附件总览图片预览：读取本地缓存的附件字节。
     FetchAttachmentBytes {
         attachment_id: u32,
@@ -1599,6 +1612,22 @@ pub enum WorkerEvent {
         exported: usize,
         failed: usize,
         errors: Vec<String>,
+    },
+    /// CardDAV 远端联系人保存成功（本地缓存与联系人列表已同步刷新）。
+    RemoteContactSaved {
+        source_id: u32,
+        email: String,
+        display_name: String,
+    },
+    /// CardDAV 远端联系人删除成功（本地缓存与联系人列表已同步刷新）。
+    RemoteContactDeleted {
+        source_id: u32,
+        href: String,
+    },
+    /// CardDAV 远端联系人写入/删除失败（含 412 版本冲突等）。
+    RemoteContactWriteFailed {
+        source_id: u32,
+        message: String,
     },
     Status {
         account_id: Option<u32>,
