@@ -22,6 +22,7 @@ use crate::app::{split_sender, ReceiptCardState};
 use crate::theme::{self, css_hex_color, HylkiPalette};
 use crate::ui::avatar::avatar_badge_spec;
 use crate::ui::reader::{first_snippet_line, format_raw_source, recipient_list};
+use crate::ui::reader_shared::{invite_can_reply, invite_disabled_reason, resolve_detected_invite};
 use crate::ui::translate::{
     effective_thread_card_body, thread_card_tr_menu_attr, ReaderTranslationState,
 };
@@ -444,7 +445,8 @@ border-radius:8px;font-size:{small_px:.2}px;background:var(--km-canvas);border:1
 .km-btn-group{{display:flex;align-items:center;gap:6px;flex:none;flex-wrap:wrap;}}\
 .km-btn{{appearance:none;border:1px solid var(--km-border);background:var(--km-card);color:var(--km-text);\
 border-radius:6px;padding:4px 10px;font-size:{small_px:.2}px;cursor:pointer;line-height:1.35;}}\
-.km-btn:hover{{background:var(--km-accent-soft);border-color:var(--km-accent-border);}}\
+.km-btn:hover:not(:disabled){{background:var(--km-accent-soft);border-color:var(--km-accent-border);}}\
+.km-btn:disabled{{opacity:0.5;cursor:default;}}\
 .km-btn.ghost{{border-color:transparent;background:transparent;color:var(--km-muted);}}\
 .km-btn.ghost:hover{{background:var(--km-accent-soft);color:var(--km-text);}}\
 .km-pan{{overflow-x:auto;border-radius:6px;}}\
@@ -516,11 +518,7 @@ pub(crate) fn build_thread_document(ctx: &ThreadDocContext<'_>) -> (Vec<u8>, boo
             )
         });
         let spoof_banner = card.spoof.banner.clone();
-        let detected_invite = if tm.body_text.contains("BEGIN:VCALENDAR") {
-            kitemail_mail_core::invite::parse(&tm.body_text)
-        } else {
-            None
-        };
+        let detected_invite = resolve_detected_invite(tm.invite.as_ref(), &tm.body_text);
         let has_ics_attachment = tm
             .attachments
             .iter()
@@ -799,12 +797,19 @@ pub(crate) fn build_thread_document(ctx: &ThreadDocContext<'_>) -> (Vec<u8>, boo
                     }
                 })
                 .unwrap_or_default();
+            let can_reply = invite_can_reply(detected_invite.as_deref());
+            let disabled_reason = invite_disabled_reason(detected_invite.as_deref());
+            let disabled_attr = if can_reply {
+                String::new()
+            } else {
+                format!(" disabled title=\"{}\"", escape_html(disabled_reason))
+            };
             let _ = write!(
                 cards_html,
                 "<div class=\"km-banner km-banner-col\"><div class=\"km-banner-row\"><strong>{}</strong><div class=\"km-btn-group\">\
-                <button type=\"button\" class=\"km-btn\" data-action=\"ics\" data-status=\"ACCEPTED\" data-msg-id=\"{}\">接受</button>\
-                <button type=\"button\" class=\"km-btn\" data-action=\"ics\" data-status=\"TENTATIVE\" data-msg-id=\"{}\">暂定</button>\
-                <button type=\"button\" class=\"km-btn\" data-action=\"ics\" data-status=\"DECLINED\" data-msg-id=\"{}\">拒绝</button>\
+                <button type=\"button\" class=\"km-btn\"{disabled_attr} data-action=\"ics\" data-status=\"ACCEPTED\" data-msg-id=\"{}\">接受</button>\
+                <button type=\"button\" class=\"km-btn\"{disabled_attr} data-action=\"ics\" data-status=\"TENTATIVE\" data-msg-id=\"{}\">暂定</button>\
+                <button type=\"button\" class=\"km-btn\"{disabled_attr} data-action=\"ics\" data-status=\"DECLINED\" data-msg-id=\"{}\">拒绝</button>\
                 </div></div>",
                 escape_html(title),
                 tm.id,
@@ -823,6 +828,13 @@ pub(crate) fn build_thread_document(ctx: &ThreadDocContext<'_>) -> (Vec<u8>, boo
                     cards_html,
                     "<div style=\"color:var(--km-muted)\">{}</div>",
                     escape_html(&meta.join(" · "))
+                );
+            }
+            if !can_reply {
+                let _ = write!(
+                    cards_html,
+                    "<div style=\"color:var(--km-muted)\">{}</div>",
+                    escape_html(disabled_reason)
                 );
             }
             cards_html.push_str("</div>");
@@ -1777,6 +1789,120 @@ mod tests {
         let html_always_rcpts = String::from_utf8(bytes_always_rcpts).unwrap();
         assert!(!html_always_rcpts.contains("data-rcpts-toggle=\"1\""));
         assert!(html_always_rcpts.contains("<div class=\"km-rcpts\"><div>收件人："));
+    }
+
+    #[test]
+    fn ics_banner_enables_for_structured_invite_and_disables_for_unparsed_attachment() {
+        use kitemail_mail_core::invite::{Invite, InvitePerson};
+
+        let palette = crate::theme::palette_for("system", false);
+        let structured_invite = Invite {
+            method: "REQUEST".to_string(),
+            uid: "evt-1@example.com".to_string(),
+            sequence: 0,
+            summary: "周例会".to_string(),
+            location: "会议室 A".to_string(),
+            start: 1_700_000_000,
+            end: 1_700_003_600,
+            all_day: false,
+            recurrence_id: String::new(),
+            repeats: String::new(),
+            organizer: Some(InvitePerson {
+                name: "Alice".to_string(),
+                email: "alice@example.com".to_string(),
+                status: String::new(),
+                rsvp: false,
+                resource: false,
+            }),
+            attendees: Vec::new(),
+            cancelled: false,
+            ics: String::new(),
+        };
+
+        let mut msg_ok = sample_thread_msg(1, Some("<p>See attached invite</p>"), "See attached");
+        msg_ok.invite = Some(structured_invite.clone());
+
+        let mut msg_unparsed =
+            sample_thread_msg(2, Some("<p>Broken attachment</p>"), "Broken attachment");
+        msg_unparsed.attachments.push(AttachmentMeta {
+            id: 99,
+            filename: "invite.ics".to_string(),
+            mime_type: "text/calendar".to_string(),
+            size_bytes: 512,
+            downloaded: false,
+        });
+
+        let mut msg_no_org = sample_thread_msg(3, Some("<p>No organizer</p>"), "No organizer");
+        msg_no_org.invite = Some(Invite {
+            summary: "无组织者日程".to_string(),
+            organizer: None,
+            ..structured_invite
+        });
+
+        let msgs = vec![msg_ok, msg_unparsed, msg_no_org];
+        let detail = sample_detail(msgs.clone());
+        let inputs: Vec<ThreadCardRenderInput<'_>> = msgs
+            .iter()
+            .map(|m| ThreadCardRenderInput {
+                message: m,
+                is_current: m.id == 1,
+                is_collapsed: false,
+                show_raw_source: false,
+                block_remote: true,
+                card_dark: false,
+                card_pending: false,
+                eml_exporting: false,
+                spoof: SpoofWarning::unverified(),
+                unsubscribe_url: None,
+                receipt_card: ReceiptCardState::default(),
+                translation: None,
+                encrypted: false,
+            })
+            .collect();
+        let ctx = ThreadDocContext {
+            detail: &detail,
+            cards: &inputs,
+            palette: &palette,
+            app_dark_mode: false,
+            zoom_percent: 100,
+            ui_text_scale_percent: 100,
+            date_style: "relative",
+            clock_style: "24h",
+            show_remote_banner: true,
+            always_show_recipients: false,
+            card_attachments: true,
+            demo_mode: false,
+            initial_anchor: None,
+            translation_engine: None,
+        };
+        let (bytes, _) = build_thread_document(&ctx);
+        let html = String::from_utf8(bytes).unwrap();
+
+        // 卡片 1：纯 .ics 附件（tm.invite = Some(...)）启用 RSVP 按钮并展示元信息
+        assert!(html.contains("<strong>周例会</strong>"));
+        assert!(html.contains("组织者：Alice &lt;alice@example.com&gt; · 地点：会议室 A"));
+        assert!(html.contains(
+            "<button type=\"button\" class=\"km-btn\" data-action=\"ics\" data-status=\"ACCEPTED\" data-msg-id=\"1\">接受</button>"
+        ));
+        assert!(html.contains(
+            "<button type=\"button\" class=\"km-btn\" data-action=\"ics\" data-status=\"TENTATIVE\" data-msg-id=\"1\">暂定</button>"
+        ));
+        assert!(html.contains(
+            "<button type=\"button\" class=\"km-btn\" data-action=\"ics\" data-status=\"DECLINED\" data-msg-id=\"1\">拒绝</button>"
+        ));
+
+        // 卡片 2：无法解析 / 未下载 .ics 附件禁用按钮并展示提示
+        assert!(html.contains(" disabled title=\"暂无法在线回复此附件，请保存 .ics 后在日历应用中处理\" data-action=\"ics\" data-status=\"ACCEPTED\" data-msg-id=\"2\""));
+        assert!(html.contains(
+            "<div style=\"color:var(--km-muted)\">暂无法在线回复此附件，请保存 .ics 后在日历应用中处理</div>"
+        ));
+
+        // 卡片 3：缺少组织者邮箱禁用按钮并展示对应提示
+        assert!(html.contains("<strong>无组织者日程</strong>"));
+        assert!(html.contains(" disabled title=\"此日程邀请缺少组织者邮箱，无法直接发送回复\" data-action=\"ics\" data-status=\"ACCEPTED\" data-msg-id=\"3\""));
+        assert!(html.contains(
+            "<div style=\"color:var(--km-muted)\">此日程邀请缺少组织者邮箱，无法直接发送回复</div>"
+        ));
     }
 
     #[test]

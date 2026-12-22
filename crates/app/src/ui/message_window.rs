@@ -33,9 +33,9 @@ use crate::theme;
 use crate::ui::preferences::PrefTab;
 use crate::ui::reader_shared::{
     self, apply_find_highlights, build_toolbar_menu, render_attachment_chip, render_find_bar,
-    render_pgp_status_banner, render_quote_section, render_receipt_card,
-    render_remote_images_banner, render_spoof_banner, render_trust_badge, resolve_reader_body,
-    trust_badge_info, CachedReaderBody, LinkPreviewTooltip, ReaderBodyInput,
+    render_invite_banner, render_pgp_status_banner, render_quote_section, render_receipt_card,
+    render_remote_images_banner, render_spoof_banner, render_trust_badge, resolve_detected_invite,
+    resolve_reader_body, trust_badge_info, CachedReaderBody, LinkPreviewTooltip, ReaderBodyInput,
     ToolbarMenuOpenHandler, WebViewController,
 };
 use crate::ui::toast::{self, ToastAction, ToastActionKind, ToastKind, WindowToastQueue};
@@ -1607,6 +1607,48 @@ impl Render for MessageWindow {
                     .mb_3(),
                 )
             })
+            // 日历会议邀请横幅：与主阅读器共用渲染与 RSVP 入口。
+            .when(
+                d.invite.is_some()
+                    || d.body_text.contains("BEGIN:VCALENDAR")
+                    || d.attachments
+                        .iter()
+                        .any(|a| a.filename.to_ascii_lowercase().ends_with(".ics")),
+                |root| {
+                    let detected_invite =
+                        resolve_detected_invite(d.invite.as_ref(), &d.body_text)
+                            .map(|c| c.into_owned());
+                    let has_ics_attachment = d
+                        .attachments
+                        .iter()
+                        .any(|a| a.filename.to_ascii_lowercase().ends_with(".ics"));
+                    if detected_invite.is_none() && !has_ics_attachment {
+                        return root;
+                    }
+                    let account_id = d.account_id;
+                    let msg_id = d.id;
+                    root.child(
+                        render_invite_banner(
+                            ("popout-ics-accept", msg_id),
+                            ("popout-ics-tentative", msg_id),
+                            ("popout-ics-decline", msg_id),
+                            detected_invite,
+                            &p,
+                            move |this: &mut MessageWindow, inv, status, cx| {
+                                let _ = this.app_entity.update(cx, |app, cx| {
+                                    app.reply_to_calendar_invite(
+                                        account_id, msg_id, &inv, status, cx,
+                                    );
+                                });
+                            },
+                            cx,
+                        )
+                        .flex_shrink_0()
+                        .mx_6()
+                        .mb_3(),
+                    )
+                },
+            )
             // 邮件正文滚动区。
             .when(body_view == BodyView::Loading, |root| {
                 root.child(
@@ -1616,16 +1658,23 @@ impl Render for MessageWindow {
                 )
             })
             .when(body_view == BodyView::Html, |root| {
-                let host = self.webview.host.as_ref().unwrap().clone();
-                let (visible, show_snapshot) =
-                    webview_slot_state(body_view, host.popup_settled());
-                root.child(reader_shared::render_webview_slot(
-                    host,
-                    visible,
-                    window.scale_factor(),
-                    None,
-                    show_snapshot,
-                ))
+                if let Some(host) = self.webview.host.as_ref().cloned() {
+                    let (visible, show_snapshot) =
+                        webview_slot_state(body_view, host.popup_settled());
+                    root.child(reader_shared::render_webview_slot(
+                        host,
+                        visible,
+                        window.scale_factor(),
+                        None,
+                        show_snapshot,
+                    ))
+                } else {
+                    root.child(
+                        reader::body_loading(background, body_muted, false)
+                            .flex_1()
+                            .min_h_0(),
+                    )
+                }
             })
             .when_some(text_state, |root, text_state| {
                 root.child(
