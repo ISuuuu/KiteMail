@@ -494,8 +494,9 @@ fn make_document(
     let bg = crate::theme::css_hex_color(appearance.background);
     let fg = crate::theme::css_hex_color(appearance.foreground);
     let scheme = if appearance.dark { "dark" } else { "light" };
+    let font = crate::reader_thread_doc::WEBVIEW_SANS_FONT;
     let style = format!(
-        "<style>:root{{color-scheme:{scheme};zoom:{}%}}:where(body){{background-color:{bg};color:{fg}}}</style>",
+        "<style>:root{{color-scheme:{scheme};zoom:{}%}}:where(body){{background-color:{bg};color:{fg};font-family:{font}}}</style>",
         appearance.zoom_percent.clamp(50, 250)
     );
     let insertion = crate::reader_thread_doc::top_insertion_offset(&html);
@@ -510,7 +511,7 @@ fn make_document(
             )
         })
         .unwrap_or_default();
-    format!("<!doctype html><meta charset=utf-8><style>:root{{color-scheme:{scheme}}}html,body{{height:100%;margin:0}}body{{display:flex;flex-direction:column;font:14px system-ui;background:{bg};color:{fg}}}header{{padding:24px 24px 12px}}h1{{font-size:20px;margin:0 0 12px}}iframe{{flex:1;width:100%;border:0;min-height:0}}</style>{header}<iframe sandbox=\"allow-same-origin\" srcdoc=\"{escaped}\"></iframe>").into_bytes()
+    format!("<!doctype html><meta charset=utf-8><style>:root{{color-scheme:{scheme}}}html,body{{height:100%;margin:0}}body{{display:flex;flex-direction:column;font:14px {font};background:{bg};color:{fg}}}header{{padding:24px 24px 12px}}h1{{font-size:20px;margin:0 0 12px}}iframe{{flex:1;width:100%;border:0;min-height:0}}</style>{header}<iframe sandbox=\"allow-same-origin\" srcdoc=\"{escaped}\"></iframe>").into_bytes()
 }
 
 #[derive(Clone)]
@@ -3913,8 +3914,10 @@ mod tests {
         assert!(document.contains("title=&quot;x&quot;"));
         assert!(document.contains("&lt;subject&gt;"));
         assert!(document.contains("sender &amp; co"));
-        assert!(document.contains("background:#ffffff;color:#202124"));
-        assert!(document.contains(":where(body){background-color:#ffffff;color:#202124}"));
+        assert!(document.contains(
+            "font:14px \"Segoe UI\", \"Microsoft YaHei UI\", system-ui, sans-serif;background:#ffffff;color:#202124"
+        ));
+        assert!(document.contains(":where(body){background-color:#ffffff;color:#202124;font-family:&quot;Segoe UI&quot;, &quot;Microsoft YaHei UI&quot;, system-ui, sans-serif}"));
         assert!(supports_document(
             "<p><a href='https://example.com'>link</a></p>"
         ));
@@ -3937,7 +3940,7 @@ mod tests {
             },
         )).unwrap();
         assert!(dark.contains("color-scheme:dark;zoom:150%"));
-        assert!(dark.contains(":where(body){background-color:#202124;color:#e8eaed}"));
+        assert!(dark.contains(":where(body){background-color:#202124;color:#e8eaed;font-family:&quot;Segoe UI&quot;, &quot;Microsoft YaHei UI&quot;, system-ui, sans-serif}"));
         assert!(dark.contains("&lt;!doctype html&gt;&lt;style&gt;"));
         assert!(dark.contains("&lt;html&gt;&lt;head&gt;&lt;style&gt;p{color:"));
         let clamped = String::from_utf8(build_body_document(

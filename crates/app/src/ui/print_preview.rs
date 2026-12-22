@@ -285,7 +285,7 @@ pub(crate) fn build_print_html(
 <title>{title}</title>
 <style>
   @page {{ size: {page_size}; margin: 15mm 15mm 18mm {left_mm}mm; }}
-  body {{ font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif; color: #1f2328; line-height: 1.6; max-width: 780px; margin: 0 auto; padding: 16px; }}
+  body {{ font-family: "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif; color: #1f2328; line-height: 1.6; max-width: 780px; margin: 0 auto; padding: 16px; }}
   .headers {{ border-bottom: 1px solid #d0d7de; padding-bottom: 12px; margin-bottom: 16px; font-size: 13px; }}
   .headers h1 {{ font-size: 20px; margin: 0 0 8px 0; }}
   .body img {{ max-width: 100%; height: auto; }}
@@ -778,7 +778,7 @@ pub(crate) fn render_modal(
                                             .gap_1()
                                             .child(
                                                 div()
-                                                    .text_size(px(18.0))
+                                                    .text_lg()
                                                     .font_weight(gpui_kit::FontWeight::BOLD)
                                                     .child(SharedString::from(d.subject.clone())),
                                             )
@@ -799,7 +799,7 @@ pub(crate) fn render_modal(
                                     )
                                 })
                                 .child(
-                                    div().text_size(px(14.0)).text_color(paper_fg).child(
+                                    div().text_sm().text_color(paper_fg).child(
                                         TextView::html(
                                             SharedString::from(format!(
                                                 "print-preview-body-{}",
@@ -951,5 +951,39 @@ mod tests {
     fn print_html_accepts_html_only_body() {
         let clean = safe_print_html("<html><body><p>HTML only &amp; readable</p></body></html>");
         assert!(clean.contains("<p>HTML only &amp; readable</p>"));
+    }
+
+    #[test]
+    fn print_html_uses_unified_windows_font_stack() {
+        let detail = MessageDetail {
+            id: 1,
+            account_id: 1,
+            folder_id: 1,
+            folder_path: "INBOX".to_string(),
+            uid: 1,
+            rfc_message_id: "<p1@example.com>".to_string(),
+            sender: "Alice <alice@example.com>".to_string(),
+            recipients: "bob@example.com".to_string(),
+            cc: String::new(),
+            subject: "Font Test".to_string(),
+            date_ts: 1_700_000_000,
+            date_display: "10:00".to_string(),
+            body_text: "Body".to_string(),
+            body_html: Some("<p>Body</p>".to_string()),
+            flagged: false,
+            attachments: Vec::new(),
+            thread_messages: Vec::new(),
+            unsubscribe_url: None,
+            unsubscribe_one_click: false,
+            auth_results: None,
+            sender_check: None,
+            pgp_status: None,
+            receipt: None,
+            receipt_answer: None,
+        };
+        let state = PrintPreviewState::new(detail);
+        let html = build_print_html(&state, "relative", "24h", false);
+        assert!(html
+            .contains(r#"font-family: "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;"#));
     }
 }
