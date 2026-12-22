@@ -42,6 +42,7 @@ use kitemail_mail_core::{LocalDraft, MessageSort, MessageSummary, QuickFilterSet
 use crate::app::{
     ColumnResizeDrag, CurrentView, HylkiApp, PendingRowAction, ReaderPosition, RightPaneMode,
 };
+use crate::i18n::{current_locale, tr, UiLocale};
 use crate::theme;
 use crate::ui::effective_state::EffectiveList;
 use crate::ui::preferences::PrefTab;
@@ -62,6 +63,34 @@ const ROW_HEIGHT: f32 = 82.0;
 const COMPACT_ROW_HEIGHT: f32 = 64.0;
 
 const DATE_GROUP_LABELS: [&str; 5] = ["今天", "昨天", "最近 7 天", "最近 14 天", "更早"];
+
+fn date_group_display_label(group: &'static str) -> &'static str {
+    match group {
+        "今天" => tr("今天", "Today"),
+        "昨天" => tr("昨天", "Yesterday"),
+        "最近 7 天" => tr("最近 7 天", "Last 7 days"),
+        "最近 14 天" => tr("最近 14 天", "Last 14 days"),
+        "更早" => tr("更早", "Older"),
+        _ => group,
+    }
+}
+
+fn list_column_display_label(col: ListColumn) -> &'static str {
+    match col {
+        ListColumn::Star => "★",
+        ListColumn::Replied => "↩",
+        ListColumn::Attachment => "📎",
+        ListColumn::Importance => "!",
+        ListColumn::Sender => tr("发件人", "Sender"),
+        ListColumn::Recipients => tr("收件人", "Recipients"),
+        ListColumn::Correspondents => tr("往来联系人", "Correspondents"),
+        ListColumn::Subject => tr("主题", "Subject"),
+        ListColumn::Tags => tr("标签", "Tags"),
+        ListColumn::Account => tr("账号", "Account"),
+        ListColumn::Due => tr("截止日期", "Due"),
+        ListColumn::Date => tr("日期", "Date"),
+    }
+}
 
 /// 邮件列表行拖拽载荷：携带单封或当前多选快照的 `(账号 ID, 邮件 ID)` 列表。
 #[derive(Clone)]
@@ -719,24 +748,28 @@ fn row_context_menu(
             let entity_for_popout = entity.clone();
             let draft_for_popout = draft.clone();
             return menu
-                .item(
-                    PopupMenuItem::new("打开草稿").on_click(move |_, window, cx| {
+                .item(PopupMenuItem::new(tr("打开草稿", "Open draft")).on_click(
+                    move |_, window, cx| {
                         entity_for_open.update(cx, |this, cx| {
                             this.open_local_draft(&draft_for_open, window, cx);
                         });
-                    }),
-                )
+                    },
+                ))
                 .item(
-                    PopupMenuItem::new("在独立窗口中编辑").on_click(move |_, window, cx| {
-                        entity_for_popout.update(cx, |this, cx| {
-                            this.open_local_draft(&draft_for_popout, window, cx);
-                            this.pop_out_compose(cx);
-                        });
-                    }),
+                    PopupMenuItem::new(tr("在独立窗口中编辑", "Edit in new window")).on_click(
+                        move |_, window, cx| {
+                            entity_for_popout.update(cx, |this, cx| {
+                                this.open_local_draft(&draft_for_popout, window, cx);
+                                this.pop_out_compose(cx);
+                            });
+                        },
+                    ),
                 )
-                .item(PopupMenuItem::new("删除草稿").on_click(move |_, _, cx| {
-                    entity.update(cx, |this, cx| this.delete_row_draft(draft_id, cx));
-                }));
+                .item(PopupMenuItem::new(tr("删除草稿", "Delete draft")).on_click(
+                    move |_, _, cx| {
+                        entity.update(cx, |this, cx| this.delete_row_draft(draft_id, cx));
+                    },
+                ));
         }
         let entity_for_flag = entity.clone();
         let entity_for_archive = entity.clone();
@@ -839,36 +872,40 @@ fn row_context_menu(
             menu
         } else {
             menu.item(
-                PopupMenuItem::new("在独立窗口中打开").on_click(move |_, _, cx| {
-                    entity_for_popout.update(cx, |this, cx| {
-                        this.open_message_in_window(
+                PopupMenuItem::new(tr("在独立窗口中打开", "Open in new window")).on_click(
+                    move |_, _, cx| {
+                        entity_for_popout.update(cx, |this, cx| {
+                            this.open_message_in_window(
+                                account_id,
+                                message_id,
+                                uid,
+                                unread,
+                                &folder_path_for_popout,
+                                cx,
+                            );
+                        });
+                    },
+                ),
+            )
+            .separator()
+            .item(
+                PopupMenuItem::new(tr("回复", "Reply")).on_click(move |_, window, cx| {
+                    entity_for_reply.update(cx, |this, cx| {
+                        this.begin_row_action(
+                            PendingRowAction::Reply,
                             account_id,
                             message_id,
                             uid,
                             unread,
-                            &folder_path_for_popout,
+                            &folder_path_for_reply,
+                            window,
                             cx,
                         );
                     });
                 }),
             )
-            .separator()
-            .item(PopupMenuItem::new("回复").on_click(move |_, window, cx| {
-                entity_for_reply.update(cx, |this, cx| {
-                    this.begin_row_action(
-                        PendingRowAction::Reply,
-                        account_id,
-                        message_id,
-                        uid,
-                        unread,
-                        &folder_path_for_reply,
-                        window,
-                        cx,
-                    );
-                });
-            }))
             .item(
-                PopupMenuItem::new("回复全部").on_click(move |_, window, cx| {
+                PopupMenuItem::new(tr("回复全部", "Reply all")).on_click(move |_, window, cx| {
                     entity_for_reply_all.update(cx, |this, cx| {
                         this.begin_row_action(
                             PendingRowAction::ReplyAll,
@@ -883,35 +920,39 @@ fn row_context_menu(
                     });
                 }),
             )
-            .item(PopupMenuItem::new("转发").on_click(move |_, window, cx| {
-                entity_for_forward.update(cx, |this, cx| {
-                    this.begin_row_action(
-                        PendingRowAction::Forward,
-                        account_id,
-                        message_id,
-                        uid,
-                        unread,
-                        &folder_path_for_forward,
-                        window,
-                        cx,
-                    );
-                });
-            }))
             .item(
-                PopupMenuItem::new("作为新邮件编辑").on_click(move |_, window, cx| {
-                    entity_for_edit_new.update(cx, |this, cx| {
+                PopupMenuItem::new(tr("转发", "Forward")).on_click(move |_, window, cx| {
+                    entity_for_forward.update(cx, |this, cx| {
                         this.begin_row_action(
-                            PendingRowAction::EditAsNew,
+                            PendingRowAction::Forward,
                             account_id,
                             message_id,
                             uid,
                             unread,
-                            &folder_path_for_edit_new,
+                            &folder_path_for_forward,
                             window,
                             cx,
                         );
                     });
                 }),
+            )
+            .item(
+                PopupMenuItem::new(tr("作为新邮件编辑", "Edit as new")).on_click(
+                    move |_, window, cx| {
+                        entity_for_edit_new.update(cx, |this, cx| {
+                            this.begin_row_action(
+                                PendingRowAction::EditAsNew,
+                                account_id,
+                                message_id,
+                                uid,
+                                unread,
+                                &folder_path_for_edit_new,
+                                window,
+                                cx,
+                            );
+                        });
+                    },
+                ),
             )
             .separator()
         };
@@ -919,9 +960,9 @@ fn row_context_menu(
             .item(
                 PopupMenuItem::new(format_menu_label(
                     if unread {
-                        "标记为已读"
+                        tr("标记为已读", "Mark as read")
                     } else {
-                        "标记为未读"
+                        tr("标记为未读", "Mark as unread")
                     },
                     bulk_count,
                 ))
@@ -938,7 +979,11 @@ fn row_context_menu(
             )
             .item(
                 PopupMenuItem::new(format_menu_label(
-                    if flagged { "取消星标" } else { "加星标" },
+                    if flagged {
+                        tr("取消星标", "Remove star")
+                    } else {
+                        tr("加星标", "Add star")
+                    },
                     bulk_count,
                 ))
                 .on_click(move |_, _, cx| {
@@ -953,7 +998,7 @@ fn row_context_menu(
                 }),
             )
             .submenu(
-                format_menu_label("标签", bulk_count),
+                format_menu_label(tr("标签", "Tags"), bulk_count),
                 window,
                 cx,
                 move |sub, _, _| {
@@ -991,7 +1036,7 @@ fn row_context_menu(
                 },
             )
             .submenu(
-                format_menu_label("稍后提醒", bulk_count),
+                format_menu_label(tr("稍后提醒", "Snooze"), bulk_count),
                 window,
                 cx,
                 move |sub, _, _| {
@@ -1017,7 +1062,7 @@ fn row_context_menu(
         // 归档 / 标垃圾 / 移动 / 删除仅真实账号可用。
         if !demo_mode {
             menu = menu.separator().item(
-                PopupMenuItem::new(format_menu_label("归档", bulk_count)).on_click(
+                PopupMenuItem::new(format_menu_label(tr("归档", "Archive"), bulk_count)).on_click(
                     move |_, _, cx| {
                         entity_for_archive.update(cx, |this, cx| {
                             if is_bulk {
@@ -1036,7 +1081,7 @@ fn row_context_menu(
                 menu = menu
                     .item(
                         PopupMenuItem::new(format_menu_label(
-                            "非垃圾邮件（移回收件箱）",
+                            tr("非垃圾邮件（移回收件箱）", "Not spam (move to Inbox)"),
                             bulk_count,
                         ))
                         .on_click(move |_, _, cx| {
@@ -1051,40 +1096,47 @@ fn row_context_menu(
                         }),
                     )
                     .item(
-                        PopupMenuItem::new(format_menu_label("移回收件箱", bulk_count)).on_click(
-                            move |_, _, cx| {
-                                let p = inbox_target.clone();
-                                entity_for_move.update(cx, |this, cx| {
-                                    if is_bulk {
-                                        this.batch_move(p, cx);
-                                    } else {
-                                        this.move_message(account_id, message_id, p, cx);
-                                    }
-                                });
-                            },
-                        ),
+                        PopupMenuItem::new(format_menu_label(
+                            tr("移回收件箱", "Move to Inbox"),
+                            bulk_count,
+                        ))
+                        .on_click(move |_, _, cx| {
+                            let p = inbox_target.clone();
+                            entity_for_move.update(cx, |this, cx| {
+                                if is_bulk {
+                                    this.batch_move(p, cx);
+                                } else {
+                                    this.move_message(account_id, message_id, p, cx);
+                                }
+                            });
+                        }),
                     );
             } else {
                 menu = menu.item(
-                    PopupMenuItem::new(format_menu_label("标记为垃圾邮件", bulk_count)).on_click(
-                        move |_, _, cx| {
-                            entity_for_spam.update(cx, |this, cx| {
-                                if is_bulk {
-                                    this.batch_mark_spam(cx);
-                                } else {
-                                    this.mark_spam_message(account_id, message_id, cx);
-                                }
-                            });
-                        },
-                    ),
+                    PopupMenuItem::new(format_menu_label(
+                        tr("标记为垃圾邮件", "Mark as spam"),
+                        bulk_count,
+                    ))
+                    .on_click(move |_, _, cx| {
+                        entity_for_spam.update(cx, |this, cx| {
+                            if is_bulk {
+                                this.batch_mark_spam(cx);
+                            } else {
+                                this.mark_spam_message(account_id, message_id, cx);
+                            }
+                        });
+                    }),
                 );
                 menu = menu.submenu(
-                    format_menu_label("移动到文件夹...", bulk_count),
+                    format_menu_label(tr("移动到文件夹...", "Move to folder..."), bulk_count),
                     window,
                     cx,
                     move |mut sub, _, _| {
                         if folders_for_move.is_empty() {
-                            sub = sub.item(PopupMenuItem::new("暂无可用文件夹").disabled(true));
+                            sub = sub.item(
+                                PopupMenuItem::new(tr("暂无可用文件夹", "No folders available"))
+                                    .disabled(true),
+                            );
                             return sub;
                         }
                         for (fname, fpath) in &folders_for_move {
@@ -1113,12 +1165,15 @@ fn row_context_menu(
                 );
             }
             menu = menu.submenu(
-                format_menu_label("复制到文件夹...", bulk_count),
+                format_menu_label(tr("复制到文件夹...", "Copy to folder..."), bulk_count),
                 window,
                 cx,
                 move |mut sub, _, _| {
                     if all_folders_for_copy.is_empty() {
-                        return sub.item(PopupMenuItem::new("暂无可用文件夹").disabled(true));
+                        return sub.item(
+                            PopupMenuItem::new(tr("暂无可用文件夹", "No folders available"))
+                                .disabled(true),
+                        );
                     }
                     for (target_acc_id, acc_label, folders) in &all_folders_for_copy {
                         let target_acc_id = *target_acc_id;
@@ -1154,7 +1209,7 @@ fn row_context_menu(
                 },
             );
             menu = menu.item(
-                PopupMenuItem::new(format_menu_label("删除", bulk_count)).on_click(
+                PopupMenuItem::new(format_menu_label(tr("删除", "Delete"), bulk_count)).on_click(
                     move |_, _, cx| {
                         entity_for_delete.update(cx, |this, cx| {
                             if is_bulk {
@@ -1169,28 +1224,35 @@ fn row_context_menu(
         }
         if is_bulk {
             menu = menu.separator().item(
-                PopupMenuItem::new(format_menu_label("取消选择", bulk_count)).on_click(
-                    move |_, _, cx| {
-                        entity_for_clear.update(cx, |this, cx| {
-                            this.clear_message_selection(cx);
-                        });
-                    },
-                ),
+                PopupMenuItem::new(format_menu_label(
+                    tr("取消选择", "Clear selection"),
+                    bulk_count,
+                ))
+                .on_click(move |_, _, cx| {
+                    entity_for_clear.update(cx, |this, cx| {
+                        this.clear_message_selection(cx);
+                    });
+                }),
             );
         } else {
             // B-2 + WP-08 底部：添加联系人 / 创建过滤器 / 复制正文 / 查看原文 / 导出 .eml。
             menu = menu
                 .separator()
                 .item(
-                    PopupMenuItem::new("添加发件人到通讯录").on_click(move |_, _, cx| {
-                        let s = sender_for_contact.clone();
-                        entity_for_add_contact.update(cx, |this, cx| {
-                            this.add_sender_to_contacts(&s, cx);
-                        });
-                    }),
+                    PopupMenuItem::new(tr("添加发件人到通讯录", "Add sender to Contacts"))
+                        .on_click(move |_, _, cx| {
+                            let s = sender_for_contact.clone();
+                            entity_for_add_contact.update(cx, |this, cx| {
+                                this.add_sender_to_contacts(&s, cx);
+                            });
+                        }),
                 )
                 .item(
-                    PopupMenuItem::new("以此邮件创建过滤器...").on_click(move |_, _, cx| {
+                    PopupMenuItem::new(tr(
+                        "以此邮件创建过滤器...",
+                        "Create filter from message...",
+                    ))
+                    .on_click(move |_, _, cx| {
                         let s = sender_for_filter.clone();
                         let sub = subject_for_filter.clone();
                         entity_for_filter.update(cx, |this, cx| {
@@ -1200,42 +1262,46 @@ fn row_context_menu(
                 )
                 .separator()
                 .item(
-                    PopupMenuItem::new("复制邮件正文").on_click(move |_, window, cx| {
-                        entity_for_copy.update(cx, |this, cx| {
-                            this.begin_row_action(
-                                PendingRowAction::CopyBody,
-                                account_id,
-                                message_id,
-                                uid,
-                                unread,
-                                &folder_path_for_copy,
-                                window,
-                                cx,
-                            );
-                        });
-                    }),
+                    PopupMenuItem::new(tr("复制邮件正文", "Copy message body")).on_click(
+                        move |_, window, cx| {
+                            entity_for_copy.update(cx, |this, cx| {
+                                this.begin_row_action(
+                                    PendingRowAction::CopyBody,
+                                    account_id,
+                                    message_id,
+                                    uid,
+                                    unread,
+                                    &folder_path_for_copy,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        },
+                    ),
                 )
                 .item(
-                    PopupMenuItem::new("查看邮件原文").on_click(move |_, window, cx| {
-                        entity_for_source.update(cx, |this, cx| {
-                            this.begin_row_action(
-                                PendingRowAction::ViewSource,
-                                account_id,
-                                message_id,
-                                uid,
-                                unread,
-                                &folder_path_for_source,
-                                window,
-                                cx,
-                            );
-                        });
-                    }),
+                    PopupMenuItem::new(tr("查看邮件原文", "View message source")).on_click(
+                        move |_, window, cx| {
+                            entity_for_source.update(cx, |this, cx| {
+                                this.begin_row_action(
+                                    PendingRowAction::ViewSource,
+                                    account_id,
+                                    message_id,
+                                    uid,
+                                    unread,
+                                    &folder_path_for_source,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        },
+                    ),
                 )
                 .item(
                     PopupMenuItem::new(if exporting_eml {
-                        "导出中..."
+                        tr("导出中...", "Exporting...")
                     } else {
-                        "导出为 .eml"
+                        tr("导出为 .eml", "Export as .eml")
                     })
                     .disabled(exporting_eml)
                     .on_click(move |_, _, cx| {
@@ -1495,12 +1561,8 @@ fn render_headings_bar(
         let is_sorted = arrow.is_some();
         let next_sort = column_sort_for(col, current_sort, show_recipients);
         let label_text = match col {
-            ListColumn::Sender if show_recipients => "收件人",
-            ListColumn::Star => "★",
-            ListColumn::Replied => "↩",
-            ListColumn::Attachment => "📎",
-            ListColumn::Importance => "!",
-            _ => col.label(),
+            ListColumn::Sender if show_recipients => tr("收件人", "Recipients"),
+            _ => list_column_display_label(col),
         };
         let heading_text = format!("{label_text}{}", arrow.unwrap_or(""));
 
@@ -1612,7 +1674,11 @@ fn message_row(
     let show_recipients = shared.show_recipients;
     let recipients_text = msg.recipients.trim();
     let first_line = if show_recipients && !recipients_text.is_empty() {
-        format!("致：{recipients_text}")
+        if current_locale() == UiLocale::EnUs {
+            format!("To: {recipients_text}")
+        } else {
+            format!("致：{recipients_text}")
+        }
     } else {
         display_name.clone()
     };
@@ -1658,9 +1724,13 @@ fn message_row(
         }
         let count = targets.len();
         let label = if count > 1 {
-            format!("{count} 封邮件")
+            if current_locale() == UiLocale::EnUs {
+                format!("{count} messages")
+            } else {
+                format!("{count} 封邮件")
+            }
         } else if msg.subject.trim().is_empty() {
-            "(无主题)".to_string()
+            tr("(无主题)", "(No subject)").to_string()
         } else {
             msg.subject.clone()
         };
@@ -2410,12 +2480,18 @@ pub(crate) fn render(
 
     let count_text = if drafts_view {
         if total == 0 {
-            "暂无草稿".to_string()
+            tr("暂无草稿", "No drafts").to_string()
+        } else if current_locale() == UiLocale::EnUs {
+            if total == 1 {
+                "1 draft".to_string()
+            } else {
+                format!("{total} drafts")
+            }
         } else {
             format!("共 {total} 条草稿")
         }
     } else if total == 0 {
-        "暂无邮件".to_string()
+        tr("暂无邮件", "No messages").to_string()
     } else if has_more_remote {
         format!("{total}+")
     } else {
@@ -2426,19 +2502,32 @@ pub(crate) fn render(
     let (empty_icon, empty_title, empty_hint) = if drafts_view {
         (
             IconName::FilePen,
-            "暂无本地草稿",
-            "在写信面板点击「存草稿」后显示在这里",
+            tr("暂无本地草稿", "No local drafts"),
+            tr(
+                "在写信面板点击「存草稿」后显示在这里",
+                "Click Save Draft while composing to see drafts here",
+            ),
         )
     } else if has_search_query {
         (
             IconName::Search,
-            "未找到匹配的邮件",
-            "可尝试切换「全部文件夹」或按回车「搜服务器」",
+            tr("未找到匹配的邮件", "No matching messages"),
+            tr(
+                "可尝试切换「全部文件夹」或按回车「搜服务器」",
+                "Try All folders or press Enter to search the server",
+            ),
         )
     } else if !quick_filters.is_empty() || app.active_tag_filter.is_some() {
-        (IconName::ListFilter, "当前筛选条件下暂无邮件", "")
+        (
+            IconName::ListFilter,
+            tr(
+                "当前筛选条件下暂无邮件",
+                "No messages match the current filters",
+            ),
+            "",
+        )
     } else {
-        (IconName::Inbox, "暂无邮件", "")
+        (IconName::Inbox, tr("暂无邮件", "No messages"), "")
     };
 
     // 顶部「排序与筛选」三块式弹层（对齐 Linux 原版，宽窗三列 / 窄窗堆叠）。
@@ -2497,7 +2586,10 @@ pub(crate) fn render(
                             .ghost()
                             .compact()
                             .icon(IconName::X)
-                            .tooltip("退出专注模式（Ctrl+Shift+F）")
+                            .tooltip(tr(
+                                "退出专注模式（Ctrl+Shift+F）",
+                                "Exit Focus Mode (Ctrl+Shift+F)",
+                            ))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.toggle_focus_mode(cx);
                             })),
@@ -2514,7 +2606,7 @@ pub(crate) fn render(
                         } else {
                             IconName::PanelLeftClose
                         })
-                        .tooltip("折叠 / 展开左栏")
+                        .tooltip(tr("折叠 / 展开左栏", "Toggle sidebar"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.toggle_sidebar(cx);
                         })),
@@ -2527,9 +2619,9 @@ pub(crate) fn render(
                         .compact()
                         .icon(IconName::RefreshCw)
                         .tooltip(if app.demo_mode {
-                            "刷新演示数据"
+                            tr("刷新演示数据", "Refresh demo data")
                         } else {
-                            "同步所有账号"
+                            tr("同步所有账号", "Sync all accounts")
                         })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.refresh_all(cx);
@@ -2543,7 +2635,7 @@ pub(crate) fn render(
                             .ghost()
                             .compact()
                             .icon(IconName::Search)
-                            .tooltip("搜索邮件（Ctrl+F）")
+                            .tooltip(tr("搜索邮件（Ctrl+F）", "Search mail (Ctrl+F)"))
                             .selected(search_open)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 if this.search_open {
@@ -2661,7 +2753,12 @@ pub(crate) fn render(
                                     .with_size(px(24.0))
                                     .text_color(muted_fg),
                             )
-                            .child(div().text_sm().text_color(muted_fg).child("正在加载邮件…")),
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(muted_fg)
+                                    .child(tr("正在加载邮件…", "Loading messages…")),
+                            ),
                     )
                 })
                 .when(!has_visible_rows && !is_initial_loading, |el| {
@@ -2693,7 +2790,7 @@ pub(crate) fn render(
                                                 Button::new("empty-clear-search")
                                                     .ghost()
                                                     .compact()
-                                                    .label("清除搜索")
+                                                    .label(tr("清除搜索", "Clear search"))
                                                     .on_click(cx.listener(
                                                         |this, _, window, cx| {
                                                             this.clear_and_close_search(window, cx);
@@ -2706,7 +2803,7 @@ pub(crate) fn render(
                                                 Button::new("empty-clear-filters")
                                                     .ghost()
                                                     .compact()
-                                                    .label("清除筛选")
+                                                    .label(tr("清除筛选", "Clear filters"))
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.clear_all_list_filters(cx);
                                                     })),
@@ -2809,7 +2906,9 @@ pub(crate) fn render(
                                                                     gpui_kit::FontWeight::SEMIBOLD,
                                                                 )
                                                                 .text_color(p.text_muted)
-                                                                .child(group),
+                                                                .child(date_group_display_label(
+                                                                    group,
+                                                                )),
                                                         ),
                                                 )
                                                 .child(
@@ -2825,20 +2924,26 @@ pub(crate) fn render(
                                                     let e1 = entity_menu.clone();
                                                     let e2 = entity_menu.clone();
                                                     menu.item(
-                                                        PopupMenuItem::new("折叠所有日期分组")
-                                                            .on_click(move |_, _, cx| {
-                                                                e1.update(cx, |this, cx| {
-                                                                    this.collapse_all_day_groups(cx)
-                                                                });
-                                                            }),
+                                                        PopupMenuItem::new(tr(
+                                                            "折叠所有日期分组",
+                                                            "Collapse all date groups",
+                                                        ))
+                                                        .on_click(move |_, _, cx| {
+                                                            e1.update(cx, |this, cx| {
+                                                                this.collapse_all_day_groups(cx)
+                                                            });
+                                                        }),
                                                     )
                                                     .item(
-                                                        PopupMenuItem::new("展开所有日期分组")
-                                                            .on_click(move |_, _, cx| {
-                                                                e2.update(cx, |this, cx| {
-                                                                    this.expand_all_day_groups(cx)
-                                                                });
-                                                            }),
+                                                        PopupMenuItem::new(tr(
+                                                            "展开所有日期分组",
+                                                            "Expand all date groups",
+                                                        ))
+                                                        .on_click(move |_, _, cx| {
+                                                            e2.update(cx, |this, cx| {
+                                                                this.expand_all_day_groups(cx)
+                                                            });
+                                                        }),
                                                     )
                                                 }),
                                         )
@@ -3013,7 +3118,7 @@ pub(crate) fn render(
                                         .with_size(px(12.0))
                                         .text_color(muted_fg),
                                 )
-                                .child("正在加载更多邮件…"),
+                                .child(tr("正在加载更多邮件…", "Loading more messages…")),
                         )
                     })
                 })
@@ -3086,7 +3191,7 @@ fn render_search_bar(
                     .ghost()
                     .compact()
                     .icon(IconName::X)
-                    .tooltip("清除搜索（Esc）")
+                    .tooltip(tr("清除搜索（Esc）", "Clear search (Esc)"))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.clear_and_close_search(window, cx);
                     })),
@@ -3114,7 +3219,7 @@ fn render_search_bar(
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.set_search_scope(SearchScope::ThisFolder, cx);
                 }))
-                .child("当前视图"),
+                .child(tr("当前视图", "This folder")),
         )
         .child(
             div()
@@ -3138,7 +3243,7 @@ fn render_search_bar(
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.set_search_scope(SearchScope::AllFolders, cx);
                 }))
-                .child("全部文件夹"),
+                .child(tr("全部文件夹", "All folders")),
         )
         .when(can_search_server, |bar| {
             bar.child(
@@ -3146,9 +3251,9 @@ fn render_search_bar(
                     .ghost()
                     .compact()
                     .label(if server_loading {
-                        "搜索中..."
+                        tr("搜索中...", "Searching...")
                     } else {
-                        "搜服务器"
+                        tr("搜服务器", "Search server")
                     })
                     .disabled(server_loading)
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -3183,7 +3288,11 @@ fn render_bulk_bar(
                 .text_xs()
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                 .text_color(p.accent)
-                .child(SharedString::from(format!("已选 {count} 封"))),
+                .child(SharedString::from(if current_locale() == UiLocale::EnUs {
+                    format!("{count} selected")
+                } else {
+                    format!("已选 {count} 封")
+                })),
         )
         .child(
             h_flex()
@@ -3194,7 +3303,7 @@ fn render_bulk_bar(
                         .ghost()
                         .compact()
                         .text_xs()
-                        .label("标为已读")
+                        .label(tr("标为已读", "Mark read"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.batch_mark_read(cx);
                         })),
@@ -3204,7 +3313,7 @@ fn render_bulk_bar(
                         .ghost()
                         .compact()
                         .text_xs()
-                        .label("加星标")
+                        .label(tr("加星标", "Star"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.batch_toggle_flagged(cx);
                         })),
@@ -3215,7 +3324,7 @@ fn render_bulk_bar(
                             .ghost()
                             .compact()
                             .text_xs()
-                            .label("归档")
+                            .label(tr("归档", "Archive"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.batch_archive(cx);
                             })),
@@ -3225,7 +3334,7 @@ fn render_bulk_bar(
                             .ghost()
                             .compact()
                             .text_xs()
-                            .label("删除")
+                            .label(tr("删除", "Delete"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.batch_delete(cx);
                             })),
@@ -3236,7 +3345,7 @@ fn render_bulk_bar(
                         .ghost()
                         .compact()
                         .text_xs()
-                        .label("取消选择")
+                        .label(tr("取消选择", "Clear"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.clear_message_selection(cx);
                         })),
@@ -3731,27 +3840,48 @@ pub(crate) fn extract_active_filter_chips(
     date_range: [Option<chrono::NaiveDate>; 2],
 ) -> Vec<ActiveFilterChip> {
     let mut chips = Vec::new();
+    let is_en = current_locale() == UiLocale::EnUs;
     let bool_items = [
-        (filters.unread, ActiveFilterChipKind::Unread, "仅未读"),
-        (filters.starred, ActiveFilterChipKind::Starred, "仅星标"),
+        (
+            filters.unread,
+            ActiveFilterChipKind::Unread,
+            tr("仅未读", "Unread only"),
+        ),
+        (
+            filters.starred,
+            ActiveFilterChipKind::Starred,
+            tr("仅星标", "Starred only"),
+        ),
         (
             filters.has_attachment,
             ActiveFilterChipKind::HasAttachment,
-            "含附件",
+            tr("含附件", "Has attachments"),
         ),
-        (filters.to_me, ActiveFilterChipKind::ToMe, "直接发给我"),
+        (
+            filters.to_me,
+            ActiveFilterChipKind::ToMe,
+            tr("直接发给我", "To me"),
+        ),
         (
             filters.from_contacts,
             ActiveFilterChipKind::FromContacts,
-            "来自联系人",
+            tr("来自联系人", "From contacts"),
         ),
         (
             filters.high_importance,
             ActiveFilterChipKind::HighImportance,
-            "高优先级",
+            tr("高优先级", "High priority"),
         ),
-        (filters.tagged, ActiveFilterChipKind::Tagged, "含标签"),
-        (filters.today, ActiveFilterChipKind::Today, "今天"),
+        (
+            filters.tagged,
+            ActiveFilterChipKind::Tagged,
+            tr("含标签", "Tagged"),
+        ),
+        (
+            filters.today,
+            ActiveFilterChipKind::Today,
+            tr("今天", "Today"),
+        ),
     ];
     for (enabled, kind, label) in bool_items {
         if enabled {
@@ -3766,9 +3896,21 @@ pub(crate) fn extract_active_filter_chips(
             [Some(from), Some(to)] => {
                 format!("{} ~ {}", from.format("%Y-%m-%d"), to.format("%Y-%m-%d"))
             }
-            [Some(from), None] => format!("{} 起", from.format("%Y-%m-%d")),
-            [None, Some(to)] => format!("至 {}", to.format("%Y-%m-%d")),
-            [None, None] => "日期范围".to_string(),
+            [Some(from), None] => {
+                if is_en {
+                    format!("From {}", from.format("%Y-%m-%d"))
+                } else {
+                    format!("{} 起", from.format("%Y-%m-%d"))
+                }
+            }
+            [None, Some(to)] => {
+                if is_en {
+                    format!("Until {}", to.format("%Y-%m-%d"))
+                } else {
+                    format!("至 {}", to.format("%Y-%m-%d"))
+                }
+            }
+            [None, None] => tr("日期范围", "Date range").to_string(),
         };
         chips.push(ActiveFilterChip {
             kind: ActiveFilterChipKind::DateRange,
@@ -3778,7 +3920,11 @@ pub(crate) fn extract_active_filter_chips(
     if let Some(tag) = active_tag_filter.filter(|t| !t.trim().is_empty()) {
         chips.push(ActiveFilterChip {
             kind: ActiveFilterChipKind::Tag(tag.to_string()),
-            label: format!("标签：{tag}"),
+            label: if is_en {
+                format!("Tag: {tag}")
+            } else {
+                format!("标签：{tag}")
+            },
         });
     }
     chips
@@ -3853,7 +3999,7 @@ fn render_active_filter_bar(
             Button::new("active-filter-clear-all")
                 .ghost()
                 .compact()
-                .label("全部清除")
+                .label(tr("全部清除", "Clear all"))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.clear_all_list_filters(cx);
                 })),

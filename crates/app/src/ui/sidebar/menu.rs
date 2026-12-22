@@ -10,6 +10,7 @@ use gpui_kit::{
 };
 
 use crate::app::{CurrentView, HylkiApp, ReaderPosition};
+use crate::i18n::tr;
 use crate::theme;
 
 pub(super) fn main_menu_button_ids(id_prefix: &str) -> (String, String) {
@@ -121,7 +122,7 @@ fn main_menu_panel(s: MenuPanelState, entity: Entity<HylkiApp>, window: &mut Win
             &s,
             &entity,
             "mm-accounts",
-            "账号管理",
+            tr("账号管理", "Manage Accounts"),
             None,
             if s.demo_mode { None } else { Some(()) },
             Some(IconName::Settings),
@@ -132,9 +133,9 @@ fn main_menu_panel(s: MenuPanelState, entity: Entity<HylkiApp>, window: &mut Win
             &entity,
             "mm-show-accounts",
             if s.show_accounts {
-                "隐藏账号列表"
+                tr("隐藏账号列表", "Hide Accounts")
             } else {
-                "显示账号列表"
+                tr("显示账号列表", "Show Accounts")
             },
             Some("Ctrl+Shift+A"),
             Some(()),
@@ -145,7 +146,7 @@ fn main_menu_panel(s: MenuPanelState, entity: Entity<HylkiApp>, window: &mut Win
             &s,
             &entity,
             "mm-preferences",
-            "设置",
+            tr("设置", "Settings"),
             Some("Ctrl+,"),
             Some(()),
             Some(IconName::Settings2),
@@ -156,7 +157,7 @@ fn main_menu_panel(s: MenuPanelState, entity: Entity<HylkiApp>, window: &mut Win
                 &s,
                 &entity,
                 "mm-export-selected-mbox",
-                "导出选中邮件为 .mbox…",
+                tr("导出选中邮件为 .mbox…", "Export selected as .mbox…"),
                 None,
                 if s.demo_mode { None } else { Some(()) },
                 Some(IconName::Download),
@@ -164,14 +165,14 @@ fn main_menu_panel(s: MenuPanelState, entity: Entity<HylkiApp>, window: &mut Win
             ))
         })
         .child(menu_divider(&s.p))
-        .child(menu_section_label(&s.p, "阅读布局"))
+        .child(menu_section_label(&s.p, tr("阅读布局", "Reading Layout")))
         .child(menu_segmented(
             &entity,
             "mm-reader-pos",
             &[
-                ("右侧", ReaderPosition::Right),
-                ("下方", ReaderPosition::Below),
-                ("关闭", ReaderPosition::Hidden),
+                (tr("右侧", "Right"), ReaderPosition::Right),
+                (tr("下方", "Below"), ReaderPosition::Below),
+                (tr("关闭", "Off"), ReaderPosition::Hidden),
             ],
             s.reader_position,
             &s.p,
@@ -182,9 +183,9 @@ fn main_menu_panel(s: MenuPanelState, entity: Entity<HylkiApp>, window: &mut Win
             &entity,
             "mm-focus",
             if s.focus_mode {
-                "关闭专注模式"
+                tr("关闭专注模式", "Exit Focus Mode")
             } else {
-                "专注模式"
+                tr("专注模式", "Focus Mode")
             },
             Some("Ctrl+Shift+F"),
             Some(()),
@@ -195,21 +196,21 @@ fn main_menu_panel(s: MenuPanelState, entity: Entity<HylkiApp>, window: &mut Win
             &s,
             &entity,
             "mm-fullscreen",
-            "全屏切换",
+            tr("全屏切换", "Toggle Fullscreen"),
             Some("F11"),
             Some(()),
             Some(IconName::Maximize),
             move |app, window, cx| app.toggle_fullscreen(window, cx),
         ))
         .child(menu_divider(&s.p))
-        .child(menu_section_label(&s.p, "应用主题"))
+        .child(menu_section_label(&s.p, tr("应用主题", "Theme")))
         .child(menu_segmented(
             &entity,
             "mm-dark-mode",
             &[
-                ("跟随系统", None),
-                ("浅色", Some(false)),
-                ("深色", Some(true)),
+                (tr("跟随系统", "System"), None),
+                (tr("浅色", "Light"), Some(false)),
+                (tr("深色", "Dark"), Some(true)),
             ],
             s.dark_pref,
             &s.p,
@@ -221,7 +222,7 @@ fn main_menu_panel(s: MenuPanelState, entity: Entity<HylkiApp>, window: &mut Win
             &s,
             &entity,
             "mm-palette",
-            "命令面板",
+            tr("命令面板", "Command Palette"),
             Some("Ctrl+K"),
             Some(()),
             Some(IconName::Command),
@@ -231,7 +232,7 @@ fn main_menu_panel(s: MenuPanelState, entity: Entity<HylkiApp>, window: &mut Win
             &s,
             &entity,
             "mm-shortcuts",
-            "键盘快捷键",
+            tr("键盘快捷键", "Keyboard Shortcuts"),
             Some("F1"),
             Some(()),
             Some(IconName::Keyboard),
@@ -241,7 +242,7 @@ fn main_menu_panel(s: MenuPanelState, entity: Entity<HylkiApp>, window: &mut Win
             &s,
             &entity,
             "mm-about",
-            "关于 KiteMail",
+            tr("关于 KiteMail", "About KiteMail"),
             None,
             Some(()),
             Some(IconName::Info),
@@ -253,7 +254,7 @@ fn main_menu_panel(s: MenuPanelState, entity: Entity<HylkiApp>, window: &mut Win
             &s,
             &entity,
             "mm-lock",
-            "立即锁定",
+            tr("立即锁定", "Lock Now"),
             Some("Ctrl+Shift+L"),
             Some(()),
             Some(IconName::Ban),
@@ -267,7 +268,7 @@ fn main_menu_panel(s: MenuPanelState, entity: Entity<HylkiApp>, window: &mut Win
             &s,
             &entity,
             "mm-quit",
-            "退出 KiteMail",
+            tr("退出 KiteMail", "Quit KiteMail"),
             None,
             Some(()),
             Some(IconName::LogOut),
@@ -334,6 +335,19 @@ fn menu_segmented<T: Copy + PartialEq + 'static>(
     row
 }
 
+fn theme_display_label(id: &'static str, fallback: &'static str) -> &'static str {
+    match id {
+        "system" => tr("系统", "System"),
+        "default" => tr("经典蓝", "Classic Blue"),
+        "midnight" => tr("子夜", "Midnight"),
+        "tidal" => tr("海潮", "Tidal"),
+        "rose" => tr("玫瑰", "Rose"),
+        "earth" => tr("大地", "Earth"),
+        "forest" => tr("森林", "Forest"),
+        _ => fallback,
+    }
+}
+
 /// 双列配色色块（对齐 Tauri `km-theme-grid` / `km-theme-swatch-btn`）：
 /// 每项圆形 accent 色点 + 名称，选中态 accent 描边、软底、加粗与对勾。
 fn menu_theme_grid(s: &MenuPanelState, entity: &Entity<HylkiApp>) -> Div {
@@ -348,6 +362,7 @@ fn menu_theme_grid(s: &MenuPanelState, entity: &Entity<HylkiApp>) -> Div {
         let swatch_accent = theme::palette_for(id, s.dark).accent;
         let entity = entity.clone();
         let theme_id = *id;
+        let display_label = theme_display_label(id, label);
         grid = grid.child(
             h_flex()
                 .id(("mm-theme-swatch", idx))
@@ -376,7 +391,7 @@ fn menu_theme_grid(s: &MenuPanelState, entity: &Entity<HylkiApp>) -> Div {
                         .flex_shrink_0()
                         .bg(swatch_accent),
                 )
-                .child(div().flex_1().truncate().child(*label))
+                .child(div().flex_1().truncate().child(display_label))
                 .when(active, |el| el.child(Icon::new(IconName::Check).size_3()))
                 .on_click(move |_, _, cx| {
                     entity.update(cx, |app, cx| {

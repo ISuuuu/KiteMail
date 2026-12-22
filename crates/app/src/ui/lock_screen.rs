@@ -12,17 +12,22 @@ use gpui_kit::{
 };
 
 use crate::app::{HylkiApp, QuitApp};
+use crate::i18n::{current_locale, tr, UiLocale};
 use crate::theme;
 use crate::ui::window_controls;
 
 /// 根据验证与冷却状态生成解锁按钮文案。
 fn unlock_button_label(verifying: bool, cooldown_secs: Option<u64>) -> SharedString {
     if verifying {
-        "正在验证...".into()
+        tr("正在验证...", "Verifying...").into()
     } else if let Some(secs) = cooldown_secs.filter(|&s| s > 0) {
-        SharedString::from(format!("请等待 {secs} 秒"))
+        if current_locale() == UiLocale::EnUs {
+            SharedString::from(format!("Wait {secs}s"))
+        } else {
+            SharedString::from(format!("请等待 {secs} 秒"))
+        }
     } else {
-        "解锁".into()
+        tr("解锁", "Unlock").into()
     }
 }
 
@@ -32,9 +37,13 @@ fn lock_feedback_text(
     lock_error: Option<SharedString>,
 ) -> Option<SharedString> {
     if let Some(secs) = cooldown_secs.filter(|&s| s > 0) {
-        Some(SharedString::from(format!(
-            "密码错误次数过多，请 {secs} 秒后再试"
-        )))
+        Some(if current_locale() == UiLocale::EnUs {
+            SharedString::from(format!(
+                "Too many incorrect attempts. Try again in {secs}s."
+            ))
+        } else {
+            SharedString::from(format!("密码错误次数过多，请 {secs} 秒后再试"))
+        })
     } else {
         lock_error
     }
@@ -48,16 +57,19 @@ fn is_credential_error_lock_state(app_locked: bool, has_passcode: bool) -> bool 
 /// 凭据读取失败场景下的「重试读取凭据」按钮文案。
 fn retry_credential_button_label(retrying: bool) -> SharedString {
     if retrying {
-        "正在读取凭据...".into()
+        tr("正在读取凭据...", "Reading credentials...").into()
     } else {
-        "重试读取凭据".into()
+        tr("重试读取凭据", "Retry reading credentials").into()
     }
 }
 
 /// 凭据读取失败场景下的错误提示文案。
 fn credential_error_message(lock_error: Option<SharedString>) -> SharedString {
     lock_error.unwrap_or_else(|| {
-        SharedString::from("无法读取 Windows 凭据管理器中的锁屏密码，当前保持锁定状态。")
+        SharedString::from(tr(
+            "无法读取 Windows 凭据管理器中的锁屏密码，当前保持锁定状态。",
+            "Unable to read the lock passcode from Windows Credential Manager. Staying locked.",
+        ))
     })
 }
 
@@ -156,7 +168,7 @@ pub(crate) fn render(
                                         .text_sm()
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(p.text_muted)
-                                        .child("应用已锁定"),
+                                        .child(tr("应用已锁定", "App Locked")),
                                 ),
                         )
                         .child(if credential_unavailable {
@@ -186,7 +198,10 @@ pub(crate) fn render(
                                                 .text_xs()
                                                 .text_color(p.text_muted)
                                                 .text_center()
-                                                .child("为保护本地数据安全，当前禁止跳过锁屏；请恢复凭据管理器后重试读取。"),
+                                                .child(tr(
+                                                    "为保护本地数据安全，当前禁止跳过锁屏；请恢复凭据管理器后重试读取。",
+                                                    "To protect local data, bypassing the lock screen is disabled. Restore Credential Manager and retry.",
+                                                )),
                                         ),
                                 )
                                 .child(
@@ -241,7 +256,7 @@ pub(crate) fn render(
                                 Button::new("app-lock-quit-btn")
                                     .ghost()
                                     .w_full()
-                                    .label("退出 KiteMail")
+                                    .label(tr("退出 KiteMail", "Quit KiteMail"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.quit_app(cx);
                                     })),

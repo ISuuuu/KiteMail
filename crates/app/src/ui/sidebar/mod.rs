@@ -57,6 +57,7 @@ use kitemail_mail_core::{FolderSummary, OutboxItem, OutboxStatus};
 use crate::app::{
     CurrentView, HylkiApp, MainContentView, PopupOcclusionSource, SidebarDrag, SidebarSplitDrag,
 };
+use crate::i18n::{current_locale, tr, UiLocale};
 use crate::theme;
 
 /// 左栏默认宽度（方案文档：230 ~ 250px；L-2 起可拖拽调整为 180~280，持久化到偏好）。
@@ -430,7 +431,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                     div().flex_1().child(
                         Button::new("sb-compose")
                             .primary()
-                            .label("写邮件")
+                            .label(tr("写邮件", "Compose"))
                             .icon(IconName::Plus)
                             .rounded(px(8.0))
                             .min_h(px(38.0))
@@ -506,7 +507,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                     cx,
                                     "nav-inbox",
                                     IconName::Inbox,
-                                    "收件箱",
+                                    tr("收件箱", "Inbox"),
                                     sb.unread_counts.then_some((unified_unread, false)),
                                     sb.unread_counts,
                                     is_unified_selected,
@@ -526,9 +527,10 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                             });
                                             let menu_entity = menu_entity.clone();
                                             menu.item(
-                                                PopupMenuItem::new(
+                                                PopupMenuItem::new(tr(
                                                     "全部标为已读（所有账号收件箱）",
-                                                )
+                                                    "Mark all as read (all inboxes)",
+                                                ))
                                                 .disabled(demo_mode)
                                                 .on_click(move |_, _, cx| {
                                                     menu_entity.update(cx, |this, cx| {
@@ -549,7 +551,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                     cx,
                                     "nav-unread",
                                     IconName::Mail,
-                                    "未读",
+                                    tr("未读", "Unread"),
                                     None,
                                     sb.unread_counts,
                                     is_unread_selected,
@@ -568,7 +570,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                     cx,
                                     "nav-starred",
                                     IconName::Star,
-                                    "已加星标",
+                                    tr("已加星标", "Starred"),
                                     None,
                                     sb.unread_counts,
                                     is_starred_selected,
@@ -589,7 +591,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                     cx,
                                     "nav-sent",
                                     IconName::Send,
-                                    "已发送",
+                                    tr("已发送", "Sent"),
                                     None,
                                     sb.unread_counts,
                                     is_sent_selected,
@@ -612,7 +614,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                     cx,
                                     "nav-drafts",
                                     IconName::FilePen,
-                                    "草稿箱",
+                                    tr("草稿箱", "Drafts"),
                                     sb.unread_counts.then_some((drafts_count, false)),
                                     sb.unread_counts,
                                     is_drafts_selected,
@@ -633,7 +635,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                     cx,
                                     "nav-archive",
                                     IconName::Archive,
-                                    "归档",
+                                    tr("归档", "Archive"),
                                     None,
                                     sb.unread_counts,
                                     is_archive_selected,
@@ -654,7 +656,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                     cx,
                                     "nav-junk",
                                     IconName::TriangleAlert,
-                                    "垃圾邮件",
+                                    tr("垃圾邮件", "Spam"),
                                     None,
                                     sb.unread_counts,
                                     is_junk_selected,
@@ -675,7 +677,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                     cx,
                                     "nav-trash",
                                     IconName::Trash,
-                                    "已删除",
+                                    tr("已删除", "Trash"),
                                     None,
                                     sb.unread_counts,
                                     is_trash_selected,
@@ -694,7 +696,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                     cx,
                                     "nav-snoozed",
                                     IconName::AlarmClock,
-                                    "稍后处理",
+                                    tr("稍后处理", "Snoozed"),
                                     None,
                                     sb.unread_counts,
                                     is_snoozed_selected,
@@ -712,7 +714,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                     nav_row(
                                         "nav-outbox",
                                         IconName::TriangleAlert,
-                                        "发件箱待处理",
+                                        tr("发件箱待处理", "Outbox"),
                                         Some((outbox_pending.max(outbox_items.len() as u32), true)),
                                         app.outbox_expanded,
                                         &p,
@@ -756,29 +758,60 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                         );
                                         let (label, subline) = match item.status {
                                             OutboxStatus::Uncertain => (
-                                                "发送结果待确认".to_string(),
+                                                tr("发送结果待确认", "Delivery uncertain")
+                                                    .to_string(),
                                                 Some(
-                                                    "请先核对已发送文件夹或收件人，避免重复发送"
-                                                        .to_string(),
+                                                    tr(
+                                                        "请先核对已发送文件夹或收件人，避免重复发送",
+                                                        "Check Sent folder or recipient first to avoid duplicate sends",
+                                                    )
+                                                    .to_string(),
                                                 ),
                                             ),
-                                            OutboxStatus::Failed => ("发送失败".to_string(), None),
-                                            OutboxStatus::Sending => ("正在发送".to_string(), None),
+                                            OutboxStatus::Failed => (
+                                                tr("发送失败", "Failed to send").to_string(),
+                                                None,
+                                            ),
+                                            OutboxStatus::Sending => {
+                                                (tr("正在发送", "Sending").to_string(), None)
+                                            }
                                             OutboxStatus::Queued => match item.send_at {
-                                                Some(ts) if !in_active_undo && ts > now_utc => (
-                                                    "已定时".to_string(),
-                                                    Some(format!(
-                                                        "计划于 {} 发送",
-                                                        crate::compose_schedule::schedule_label(ts)
-                                                    )),
-                                                ),
-                                                Some(ts) if in_active_undo && ts > now_utc => (
-                                                    "等待发送".to_string(),
-                                                    Some(format!("剩余 {} 秒", ts - now_utc)),
-                                                ),
+                                                Some(ts) if !in_active_undo && ts > now_utc => {
+                                                    let scheduled =
+                                                        crate::compose_schedule::schedule_label(ts);
+                                                    let detail =
+                                                        if current_locale() == UiLocale::EnUs {
+                                                            format!("Scheduled for {scheduled}")
+                                                        } else {
+                                                            format!("计划于 {scheduled} 发送")
+                                                        };
+                                                    (
+                                                        tr("已定时", "Scheduled").to_string(),
+                                                        Some(detail),
+                                                    )
+                                                }
+                                                Some(ts) if in_active_undo && ts > now_utc => {
+                                                    let secs = ts - now_utc;
+                                                    let detail =
+                                                        if current_locale() == UiLocale::EnUs {
+                                                            format!("Sending in {secs}s")
+                                                        } else {
+                                                            format!("剩余 {secs} 秒")
+                                                        };
+                                                    (
+                                                        tr("等待发送", "Queued").to_string(),
+                                                        Some(detail),
+                                                    )
+                                                }
                                                 _ => (
-                                                    "等待发送".to_string(),
-                                                    Some("已到投递时刻，等待后台处理".to_string()),
+                                                    tr("等待发送", "Queued").to_string(),
+                                                    Some(
+                                                        tr(
+                                                            "已到投递时刻，等待后台处理",
+                                                            "Due now, waiting for background delivery",
+                                                        )
+                                                        .to_string(),
+                                                    ),
                                                 ),
                                             },
                                         };
@@ -790,7 +823,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                             OutboxStatus::Queued => p.accent,
                                         };
                                         let subj_text = if item.subject.trim().is_empty() {
-                                            "(无主题)".to_string()
+                                            tr("(无主题)", "(No subject)").to_string()
                                         } else {
                                             item.subject.clone()
                                         };
@@ -836,7 +869,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                                     .ghost()
                                                     .compact()
                                                     .icon(IconName::X)
-                                                    .tooltip("移除此记录")
+                                                    .tooltip(tr("移除此记录", "Dismiss"))
                                                     .on_click(cx.listener(
                                                         move |this, _, _, cx| {
                                                             this.delete_outbox_item_from_sidebar(
@@ -860,9 +893,13 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                                         .text_xs()
                                                         .text_color(muted_fg)
                                                         .truncate()
-                                                        .child(SharedString::from(format!(
-                                                            "致：{to_text}"
-                                                        ))),
+                                                        .child(SharedString::from(
+                                                            if current_locale() == UiLocale::EnUs {
+                                                                format!("To: {to_text}")
+                                                            } else {
+                                                                format!("致：{to_text}")
+                                                            },
+                                                        )),
                                                 )
                                             })
                                             .when_some(subline, |col, s| {
@@ -897,9 +934,9 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                                             .compact()
                                                             .text_xs()
                                                             .label(if is_detail_open {
-                                                                "收起"
+                                                                tr("收起", "Collapse")
                                                             } else {
-                                                                "展开错误"
+                                                                tr("展开错误", "Show error")
                                                             })
                                                             .on_click(cx.listener(
                                                                 move |this, _, _, cx| {
@@ -922,9 +959,9 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                                     .outline()
                                                     .compact()
                                                     .label(if in_active_undo {
-                                                        "撤销发送"
+                                                        tr("撤销发送", "Undo send")
                                                     } else {
-                                                        "恢复草稿"
+                                                        tr("恢复草稿", "Restore draft")
                                                     })
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
@@ -938,7 +975,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                                 Button::new(("send-now-outbox-sidebar", outbox_id))
                                                     .ghost()
                                                     .compact()
-                                                    .label("立即发送")
+                                                    .label(tr("立即发送", "Send now"))
                                                     .on_click(cx.listener(
                                                         move |this, _, _, cx| {
                                                             this.retry_outbox_item_from_sidebar(
@@ -959,7 +996,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                                     Button::new(("edit-failed-outbox", outbox_id))
                                                         .primary()
                                                         .compact()
-                                                        .label("编辑重发")
+                                                        .label(tr("编辑重发", "Edit & resend"))
                                                         .on_click(cx.listener(
                                                             move |this, _, window, cx| {
                                                                 this.undo_outbox_item_from_sidebar(
@@ -976,7 +1013,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                                     ))
                                                     .ghost()
                                                     .compact()
-                                                    .label("移除")
+                                                    .label(tr("移除", "Remove"))
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.delete_outbox_item_from_sidebar(
                                                             account_id, outbox_id, cx,
@@ -989,7 +1026,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                                     Button::new(("retry-outbox", outbox_id))
                                                         .primary()
                                                         .compact()
-                                                        .label("重试")
+                                                        .label(tr("重试", "Retry"))
                                                         .on_click(cx.listener(
                                                             move |this, _, _, cx| {
                                                                 this.retry_outbox_item_from_sidebar(
@@ -1002,7 +1039,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                                     Button::new(("edit-failed-outbox", outbox_id))
                                                         .outline()
                                                         .compact()
-                                                        .label("编辑")
+                                                        .label(tr("编辑", "Edit"))
                                                         .on_click(cx.listener(
                                                             move |this, _, window, cx| {
                                                                 this.undo_outbox_item_from_sidebar(
@@ -1024,7 +1061,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                                 Button::new(("view-sent-uncertain", outbox_id))
                                                     .outline()
                                                     .compact()
-                                                    .label("核对已发送")
+                                                    .label(tr("核对已发送", "Check Sent"))
                                                     .on_click(cx.listener(
                                                         move |this, _, _, cx| {
                                                             this.select_unified_view(
@@ -1041,7 +1078,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                                 ))
                                                 .ghost()
                                                 .compact()
-                                                .label("已核对移除")
+                                                .label(tr("已核对移除", "Dismiss"))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.delete_outbox_item_from_sidebar(
                                                         account_id, outbox_id, cx,
@@ -1138,7 +1175,10 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                             .pt_1()
                                             .text_xs()
                                             .text_color(muted_fg)
-                                            .child("尚未配置邮箱，请在右侧添加账号。"),
+                                            .child(tr(
+                                                "尚未配置邮箱，请在右侧添加账号。",
+                                                "No email accounts yet. Add an account on the right.",
+                                            )),
                                     )
                                 })
                                 .children(account_sections)
@@ -1162,7 +1202,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                             nav_row(
                                 "nav-contacts",
                                 IconName::CircleUser,
-                                "联系人",
+                                tr("联系人", "Contacts"),
                                 None,
                                 app.main_view == MainContentView::Contacts,
                                 &p,
@@ -1179,7 +1219,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                             nav_row(
                                 "nav-attachments",
                                 IconName::Paperclip,
-                                "附件",
+                                tr("附件", "Attachments"),
                                 None,
                                 app.main_view == MainContentView::Gallery,
                                 &p,

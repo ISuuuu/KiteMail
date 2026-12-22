@@ -10,6 +10,7 @@ use kitemail_mail_core::config::AccountConfig;
 use kitemail_mail_core::FolderSummary;
 
 use crate::app::{CurrentView, HylkiApp};
+use crate::i18n::tr;
 use crate::theme;
 use crate::ui::avatar;
 
@@ -280,7 +281,7 @@ pub(super) fn favorites_section(
                         .text_sm()
                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                         .text_color(text)
-                        .child("收藏"),
+                        .child(tr("收藏", "Favorites")),
                 )
                 .child(
                     Icon::new(if collapsed {
@@ -347,9 +348,18 @@ pub(super) fn favorites_section(
                         let menu_entity = menu_entity.clone();
                         if demo_mode {
                             let menu = menu
-                                .item(PopupMenuItem::new("全部标为已读").disabled(true))
-                                .item(PopupMenuItem::new("刷新此文件夹").disabled(true))
-                                .item(PopupMenuItem::new("移出收藏").disabled(true));
+                                .item(
+                                    PopupMenuItem::new(tr("全部标为已读", "Mark all as read"))
+                                        .disabled(true),
+                                )
+                                .item(
+                                    PopupMenuItem::new(tr("刷新此文件夹", "Refresh folder"))
+                                        .disabled(true),
+                                )
+                                .item(
+                                    PopupMenuItem::new(tr("移出收藏", "Remove from Favorites"))
+                                        .disabled(true),
+                                );
                             return append_folder_export_menu_items(
                                 menu,
                                 menu_entity,
@@ -360,42 +370,57 @@ pub(super) fn favorites_section(
                             );
                         }
                         let menu = menu
-                            .item(PopupMenuItem::new("全部标为已读").on_click({
-                                let e = menu_entity.clone();
-                                let path = path.clone();
-                                move |_, _, cx| {
-                                    e.update(cx, |this, cx| {
-                                        this.mark_folder_all_read(
-                                            acc_id,
-                                            folder_id,
-                                            path.clone(),
-                                            cx,
-                                        );
-                                    });
-                                }
-                            }))
-                            .item(PopupMenuItem::new("刷新此文件夹").on_click({
-                                let e = menu_entity.clone();
-                                let path = path.clone();
-                                move |_, _, cx| {
-                                    e.update(cx, |this, cx| {
-                                        this.refresh_folder(acc_id, folder_id, path.clone(), cx);
-                                    });
-                                }
-                            }))
-                            .item(PopupMenuItem::new("移出收藏").on_click({
-                                let e = menu_entity.clone();
-                                let path = path.clone();
-                                move |_, _, cx| {
-                                    e.update(cx, |this, cx| {
-                                        this.mutate_preferences(cx, |prefs| {
-                                            prefs.sidebar_favorite_folders.retain(|r| {
-                                                !(r.account_id == acc_id && r.path == path)
+                            .item(
+                                PopupMenuItem::new(tr("全部标为已读", "Mark all as read"))
+                                    .on_click({
+                                        let e = menu_entity.clone();
+                                        let path = path.clone();
+                                        move |_, _, cx| {
+                                            e.update(cx, |this, cx| {
+                                                this.mark_folder_all_read(
+                                                    acc_id,
+                                                    folder_id,
+                                                    path.clone(),
+                                                    cx,
+                                                );
                                             });
-                                        });
-                                    });
-                                }
-                            }));
+                                        }
+                                    }),
+                            )
+                            .item(
+                                PopupMenuItem::new(tr("刷新此文件夹", "Refresh folder")).on_click(
+                                    {
+                                        let e = menu_entity.clone();
+                                        let path = path.clone();
+                                        move |_, _, cx| {
+                                            e.update(cx, |this, cx| {
+                                                this.refresh_folder(
+                                                    acc_id,
+                                                    folder_id,
+                                                    path.clone(),
+                                                    cx,
+                                                );
+                                            });
+                                        }
+                                    },
+                                ),
+                            )
+                            .item(
+                                PopupMenuItem::new(tr("移出收藏", "Remove from Favorites"))
+                                    .on_click({
+                                        let e = menu_entity.clone();
+                                        let path = path.clone();
+                                        move |_, _, cx| {
+                                            e.update(cx, |this, cx| {
+                                                this.mutate_preferences(cx, |prefs| {
+                                                    prefs.sidebar_favorite_folders.retain(|r| {
+                                                        !(r.account_id == acc_id && r.path == path)
+                                                    });
+                                                });
+                                            });
+                                        }
+                                    }),
+                            );
                         append_folder_export_menu_items(
                             menu,
                             menu_entity,
@@ -422,14 +447,24 @@ pub(super) fn filtered_section(
     let muted = p.text_muted;
     let accent = p.accent;
     let items: [(&'static str, IconName, &'static str, &'static str); 3] = [
-        ("filt-unread", IconName::Mail, "未读邮件", "is:unread"),
+        (
+            "filt-unread",
+            IconName::Mail,
+            tr("未读邮件", "Unread"),
+            "is:unread",
+        ),
         (
             "filt-attachment",
             IconName::Paperclip,
-            "带附件",
+            tr("带附件", "Has attachments"),
             "has:attachment",
         ),
-        ("filt-starred", IconName::Star, "已加星标", "is:starred"),
+        (
+            "filt-starred",
+            IconName::Star,
+            tr("已加星标", "Starred"),
+            "is:starred",
+        ),
     ];
     let current_q = app.search_query.trim();
     v_flex()
@@ -461,7 +496,7 @@ pub(super) fn filtered_section(
                         .text_sm()
                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                         .text_color(text)
-                        .child("筛选文件夹"),
+                        .child(tr("筛选文件夹", "Filters")),
                 )
                 .child(
                     Icon::new(if collapsed {
@@ -556,7 +591,7 @@ pub(super) fn smart_folders_section(
                         .text_sm()
                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                         .text_color(text)
-                        .child("智能文件夹"),
+                        .child(tr("智能文件夹", "Smart Folders")),
                 )
                 .child(
                     Icon::new(if collapsed {
@@ -650,7 +685,7 @@ pub(super) fn tags_section(
                         .text_sm()
                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                         .text_color(text)
-                        .child("标签"),
+                        .child(tr("标签", "Tags")),
                 )
                 .child(
                     Icon::new(if collapsed {
