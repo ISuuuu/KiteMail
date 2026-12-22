@@ -34,7 +34,7 @@ fn subrow_expander(
     div()
         .id(SharedString::from(format!("exp-{row_id}")))
         .w(px(18.0))
-        .h(px(NAV_ROW_HEIGHT))
+        .min_h(px(NAV_ROW_HEIGHT))
         .flex_shrink_0()
         .flex()
         .items_center()
@@ -69,7 +69,7 @@ fn subrow_expander(
 /// 无子行的统一行的箭头占位（保持图标列对齐，对齐 Linux `TREE_EXPANDER_WIDTH`
 /// 叶子占位的做法）。
 fn expander_spacer() -> Div {
-    div().w(px(18.0)).h(px(NAV_ROW_HEIGHT)).flex_shrink_0()
+    div().w(px(18.0)).min_h(px(NAV_ROW_HEIGHT)).flex_shrink_0()
 }
 
 /// 统一行的账号子行（账号彩色圆点 + 名称 + 未读数；点击选中该账号对应文件夹）。
@@ -93,7 +93,8 @@ fn unified_subrow(
         .id(SharedString::from(format!(
             "unified-subrow-{acc_id}-{folder_id}"
         )))
-        .h(px(26.0))
+        .min_h(px(26.0))
+        .py_0p5()
         .pl(px(34.0))
         .pr_2()
         .gap_2()

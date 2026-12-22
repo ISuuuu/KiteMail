@@ -6,7 +6,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, Selectable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
+    div, px, rems, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled,
 };
 use kitemail_mail_core::config;
@@ -34,8 +34,14 @@ pub(crate) const RAIL_WIDTH: f32 = 80.0;
 pub(crate) fn render_collapsed(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::AnyElement {
     // 避坑清单第 4 条：render 开头先把语义色 Copy 出来。
     let p = theme::current(cx);
-    let (sidebar_bg, border, accent, accent_fg, danger) =
-        (p.sidebar, p.border, p.accent, p.accent_fg, p.danger);
+    let (sidebar_bg, border, accent, accent_fg, danger, danger_fg) = (
+        p.sidebar,
+        p.border,
+        p.accent,
+        p.accent_fg,
+        p.danger,
+        p.danger_fg,
+    );
     let demo_mode = app.demo_mode;
     let data_dir = config::data_dir();
     let unified_unread = app.unified_unread_count();
@@ -129,7 +135,7 @@ pub(crate) fn render_collapsed(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gp
                                         .right(px(-6.0))
                                         .rounded_full()
                                         .min_w(px(16.0))
-                                        .h(px(16.0))
+                                        .min_h(px(16.0))
                                         .bg(accent)
                                         .border_1()
                                         .border_color(sidebar_bg)
@@ -137,7 +143,7 @@ pub(crate) fn render_collapsed(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gp
                                         .items_center()
                                         .justify_center()
                                         .px_0p5()
-                                        .text_size(px(10.0))
+                                        .text_size(rems(0.625))
                                         .text_color(accent_fg)
                                         .font_weight(gpui_kit::FontWeight::BOLD)
                                         .child(SharedString::from(if unified_unread > 99 {
@@ -184,7 +190,7 @@ pub(crate) fn render_collapsed(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gp
                                 .right(px(-6.0))
                                 .rounded_full()
                                 .min_w(px(16.0))
-                                .h(px(16.0))
+                                .min_h(px(16.0))
                                 .bg(danger)
                                 .border_1()
                                 .border_color(sidebar_bg)
@@ -192,8 +198,8 @@ pub(crate) fn render_collapsed(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gp
                                 .items_center()
                                 .justify_center()
                                 .px_0p5()
-                                .text_size(px(10.0))
-                                .text_color(accent_fg)
+                                .text_size(rems(0.625))
+                                .text_color(danger_fg)
                                 .font_weight(gpui_kit::FontWeight::BOLD)
                                 .child(SharedString::from(if outbox_pending > 99 {
                                     "99+".to_string()
