@@ -31,7 +31,7 @@ use gpui_kit::component::Icon;
 use gpui_kit::component::{h_flex, v_flex, Disableable, Selectable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, list, px, AppContext, Context, Div, DragMoveEvent, InteractiveElement, IntoElement,
+    div, list, px, rems, AppContext, Context, Div, DragMoveEvent, InteractiveElement, IntoElement,
     KeyDownEvent, ListSizingBehavior, ListState, MouseButton, ParentElement, Pixels, Render,
     SharedString, Stateful, StatefulInteractiveElement, Styled, Window, WindowControlArea,
 };
@@ -1444,7 +1444,7 @@ fn tag_pills(
                 .px_1p5()
                 .py_0p5()
                 .rounded_full()
-                .text_size(px(10.0))
+                .text_size(rems(0.6875))
                 .bg(bg)
                 .text_color(fg)
                 .child(SharedString::from(t.clone()))
@@ -2045,7 +2045,7 @@ fn message_row(
                                 } else {
                                     p.text.opacity(0.10)
                                 })
-                                .text_size(px(10.0))
+                                .text_size(rems(0.6875))
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(if active_sel {
                                     p.accent
@@ -2186,7 +2186,7 @@ fn message_row(
                                                 } else {
                                                     p.text.opacity(0.10)
                                                 })
-                                                .text_size(px(10.0))
+                                                .text_size(rems(0.6875))
                                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                 .text_color(if active_sel {
                                                     p.accent
@@ -2284,12 +2284,12 @@ fn message_row(
                                             )))
                                             .overflow_hidden()
                                         })
-                                        // 摘要 50% 透明度（原版 .message-preview）；
-                                        // WP-01：聚焦选中行反白 accent_fg。
+                                        // 摘要使用语义 text_muted（保可读性与主题一致性）；
+                                        // 聚焦选中行反白 accent_fg 并略微降透以拉开与标题的层次。
                                         .text_color(if active_sel {
-                                            p.accent_fg
+                                            p.accent_fg.opacity(0.88)
                                         } else {
-                                            p.text.opacity(0.5)
+                                            p.text_muted
                                         })
                                         .child(SharedString::from(msg.preview.clone())),
                                 )
@@ -2302,16 +2302,20 @@ fn message_row(
                                             .px_1p5()
                                             .py_0p5()
                                             .rounded_full()
-                                            .text_size(px(10.0))
-                                            // P3：选中行账号标签反转为中性胶囊（Linux 无
-                                            // 对应规则；accent 药丸上沿用账号彩色会沉底，
-                                            // 改为正文色弱底和正文色文字保层级）。
-                                            .bg(if is_selected {
+                                            .text_size(rems(0.6875))
+                                            // 选中行账号胶囊双态：聚焦选中（实心 accent 底）
+                                            // 反白为 accent_fg 弱底与文字；失焦选中（中性灰底）
+                                            // 用正文色弱底与正文色文字保层级；未选中保留账号色。
+                                            .bg(if active_sel {
+                                                p.accent_fg.opacity(0.18)
+                                            } else if inactive_sel {
                                                 p.text.opacity(0.12)
                                             } else {
                                                 acc_color.opacity(0.14)
                                             })
-                                            .text_color(if is_selected {
+                                            .text_color(if active_sel {
+                                                p.accent_fg
+                                            } else if inactive_sel {
                                                 p.text
                                             } else {
                                                 acc_color
@@ -3189,7 +3193,7 @@ fn render_bulk_bar(
                     Button::new("batch-mark-read")
                         .ghost()
                         .compact()
-                        .text_size(px(11.0))
+                        .text_xs()
                         .label("标为已读")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.batch_mark_read(cx);
@@ -3199,7 +3203,7 @@ fn render_bulk_bar(
                     Button::new("batch-star")
                         .ghost()
                         .compact()
-                        .text_size(px(11.0))
+                        .text_xs()
                         .label("加星标")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.batch_toggle_flagged(cx);
@@ -3210,7 +3214,7 @@ fn render_bulk_bar(
                         Button::new("batch-archive")
                             .ghost()
                             .compact()
-                            .text_size(px(11.0))
+                            .text_xs()
                             .label("归档")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.batch_archive(cx);
@@ -3220,7 +3224,7 @@ fn render_bulk_bar(
                         Button::new("batch-delete")
                             .ghost()
                             .compact()
-                            .text_size(px(11.0))
+                            .text_xs()
                             .label("删除")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.batch_delete(cx);
@@ -3231,7 +3235,7 @@ fn render_bulk_bar(
                     Button::new("batch-clear")
                         .ghost()
                         .compact()
-                        .text_size(px(11.0))
+                        .text_xs()
                         .label("取消选择")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.clear_message_selection(cx);
