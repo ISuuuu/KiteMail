@@ -934,6 +934,7 @@ impl HylkiApp {
         self.compose_session.compose_draft_id = None;
         self.compose_session.compose_in_reply_to = pending.draft.in_reply_to.clone();
         self.compose_attachments = pending.draft.attachment_paths.clone();
+        self.clear_compose_inline_images();
         self.begin_compose_autosave_tracking();
         self.compose_show_cc_bcc = !pending.draft.cc.trim().is_empty()
             || !pending.draft.bcc.trim().is_empty()

@@ -252,6 +252,7 @@ fn snapshot_hash_prevents_false_dirty_on_unedited_signature_or_reply_and_detects
     use super::drafts::{compose_dirty_against_snapshot, compute_compose_snapshot_hash};
 
     let attachments: Vec<String> = Vec::new();
+    let inline_images: Vec<ComposeInlineImage> = Vec::new();
     let base = compute_compose_snapshot_hash(
         1,
         "",
@@ -263,12 +264,13 @@ fn snapshot_hash_prevents_false_dirty_on_unedited_signature_or_reply_and_detects
         "\n\n--\nBob\n\nOn Mon Alice wrote:\n> hi",
         ComposeFormat::Plain,
         &attachments,
+        &inline_images,
     );
 
     // 刚打开带签名/引用的回复未编辑时：虽然表单非空，但快照哈希一致，不判定为未保存修改。
     assert!(!compose_dirty_against_snapshot(true, Some(base), base));
 
-    // 编辑任意字段（主题/正文/格式/附件等）后哈希变化，判定为脏。
+    // 编辑任意字段（主题/正文/格式/附件/内联图片等）后哈希变化，判定为脏。
     let edited_body = compute_compose_snapshot_hash(
         1,
         "",
@@ -280,6 +282,7 @@ fn snapshot_hash_prevents_false_dirty_on_unedited_signature_or_reply_and_detects
         "收到，马上处理。\n\n--\nBob\n\nOn Mon Alice wrote:\n> hi",
         ComposeFormat::Plain,
         &attachments,
+        &inline_images,
     );
     assert!(compose_dirty_against_snapshot(
         true,
@@ -298,8 +301,33 @@ fn snapshot_hash_prevents_false_dirty_on_unedited_signature_or_reply_and_detects
         "\n\n--\nBob\n\nOn Mon Alice wrote:\n> hi",
         ComposeFormat::Plain,
         &["/tmp/a.pdf".to_string()],
+        &inline_images,
     );
     assert!(compose_dirty_against_snapshot(true, Some(base), edited_att));
+
+    let edited_inline = compute_compose_snapshot_hash(
+        1,
+        "",
+        "",
+        "alice@example.com",
+        "",
+        "",
+        "Re: 周报",
+        "\n\n--\nBob\n\nOn Mon Alice wrote:\n> hi",
+        ComposeFormat::Plain,
+        &attachments,
+        &[ComposeInlineImage {
+            id: 1,
+            filename: "截图-1.png".to_string(),
+            mime: "image/png".to_string(),
+            bytes: vec![1, 2, 3, 4],
+        }],
+    );
+    assert!(compose_dirty_against_snapshot(
+        true,
+        Some(base),
+        edited_inline
+    ));
 
     // 删空所有内容后不弹出放弃确认。
     assert!(!compose_dirty_against_snapshot(
@@ -469,4 +497,224 @@ fn cloud_prompt_cumulative_size_and_attachment_sync_helpers() {
 
     remove_attachment_from_cloud_prompt(&mut prompt, "b.bin");
     assert_eq!(prompt, None);
+}
+
+#[test]
+fn inline_image_insert_validation_and_exact_placeholder_removal() {
+    let mut images = Vec::new();
+    let mut next_id = 1u32;
+
+    // 拦截 SVG、空字节、超 8MB
+    assert!(push_compose_inline_image(
+        &mut images,
+        &mut next_id,
+        "a.svg".to_string(),
+        "a".to_string(),
+        "image/svg+xml",
+        b"<svg/>".to_vec(),
+    )
+    .is_err());
+    assert!(push_compose_inline_image(
+        &mut images,
+        &mut next_id,
+        "empty.png".to_string(),
+        "empty".to_string(),
+        "image/png",
+        Vec::new(),
+    )
+    .is_err());
+    assert!(push_compose_inline_image(
+        &mut images,
+        &mut next_id,
+        "big.png".to_string(),
+        "big".to_string(),
+        "image/png",
+        vec![0u8; MAX_COMPOSE_INLINE_IMAGE_BYTES + 1],
+    )
+    .is_err());
+    assert!(images.is_empty());
+    assert_eq!(next_id, 1);
+
+    // 正常插入（alt 中的 Markdown 定界符会被清洗）
+    let (id1, p1) = push_compose_inline_image(
+        &mut images,
+        &mut next_id,
+        "截图-1.png".to_string(),
+        "截图-1".to_string(),
+        "image/png",
+        vec![1, 2, 3],
+    )
+    .unwrap();
+    assert_eq!(id1, 1);
+    assert_eq!(p1, "![截图-1](kitemail-inline://1)");
+
+    let (id2, p2) = push_compose_inline_image(
+        &mut images,
+        &mut next_id,
+        "photo(1).webp".to_string(),
+        "photo[1](x)".to_string(),
+        "image/webp",
+        vec![4, 5, 6],
+    )
+    .unwrap();
+    assert_eq!(id2, 2);
+    assert_eq!(p2, "![photo1x](kitemail-inline://2)");
+
+    // 精确移除 id=1，不影响 id=10、id=2 与跨行/非法括号文本
+    let body = format!(
+        "前文 {p1} 中间 ![十号](kitemail-inline://10) {p2}\n![broken]\n文本](kitemail-inline://1)"
+    );
+    let stripped = strip_inline_image_placeholders(&body, 1);
+    assert!(
+        !stripped.contains("![截图-1](kitemail-inline://1)"),
+        "{stripped}"
+    );
+    assert!(
+        stripped.contains("![十号](kitemail-inline://10)"),
+        "{stripped}"
+    );
+    assert!(stripped.contains(&p2), "{stripped}");
+    assert!(
+        stripped.contains("文本](kitemail-inline://1)"),
+        "{stripped}"
+    );
+}
+
+#[test]
+fn inline_image_placeholder_resolves_through_markdown_to_cid() {
+    let png_bytes = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4];
+    let images = vec![
+        ComposeInlineImage {
+            id: 1,
+            filename: "截图-1.png".to_string(),
+            mime: "image/png".to_string(),
+            bytes: png_bytes.clone(),
+        },
+        ComposeInlineImage {
+            id: 2,
+            filename: "截图-2.png".to_string(),
+            mime: "image/png".to_string(),
+            bytes: png_bytes,
+        },
+    ];
+
+    let md = "你好：\n\n![图一](kitemail-inline://1)\n\n![图二](kitemail-inline://2)\n\n`![示例](kitemail-inline://1)`";
+    let raw_html = kitemail_mail_core::markup::markdown_to_html(md);
+    assert!(raw_html.contains("kitemail-inline://1"), "{raw_html}");
+    let resolved = resolve_inline_images_in_html(&raw_html, &images);
+    assert!(resolved.contains("data:image/png;base64,"), "{resolved}");
+    // 行内代码中的占位符示例保持原样
+    assert!(
+        resolved.contains("<code>") || resolved.contains("<code "),
+        "{resolved}"
+    );
+    assert!(
+        resolved.contains("![示例](kitemail-inline://1)</code>"),
+        "{resolved}"
+    );
+
+    let (cid_html, inline_parts) = kitemail_mail_core::inline::extract_data_images(&resolved);
+    // 相同字节只作为一张 cid 附件发送，正文两处 img 均引用 cid:
+    assert_eq!(inline_parts.len(), 1, "{cid_html}");
+    assert_eq!(inline_parts[0].mime, "image/png");
+    assert_eq!(cid_html.matches("cid:").count(), 2, "{cid_html}");
+}
+
+#[test]
+fn inline_image_snapshot_hash_tracks_id_filename_and_size() {
+    use super::drafts::compute_compose_snapshot_hash;
+
+    let img_a = ComposeInlineImage {
+        id: 1,
+        filename: "a.png".to_string(),
+        mime: "image/png".to_string(),
+        bytes: vec![1, 2, 3],
+    };
+    let h1 = compute_compose_snapshot_hash(
+        1,
+        "",
+        "",
+        "a@b.com",
+        "",
+        "",
+        "s",
+        "b",
+        ComposeFormat::Rich,
+        &[],
+        std::slice::from_ref(&img_a),
+    );
+    let h_diff_id = compute_compose_snapshot_hash(
+        1,
+        "",
+        "",
+        "a@b.com",
+        "",
+        "",
+        "s",
+        "b",
+        ComposeFormat::Rich,
+        &[],
+        &[ComposeInlineImage {
+            id: 2,
+            ..img_a.clone()
+        }],
+    );
+    let h_diff_name = compute_compose_snapshot_hash(
+        1,
+        "",
+        "",
+        "a@b.com",
+        "",
+        "",
+        "s",
+        "b",
+        ComposeFormat::Rich,
+        &[],
+        &[ComposeInlineImage {
+            filename: "b.png".to_string(),
+            ..img_a.clone()
+        }],
+    );
+    let h_diff_len = compute_compose_snapshot_hash(
+        1,
+        "",
+        "",
+        "a@b.com",
+        "",
+        "",
+        "s",
+        "b",
+        ComposeFormat::Rich,
+        &[],
+        &[ComposeInlineImage {
+            bytes: vec![1, 2, 3, 4],
+            ..img_a
+        }],
+    );
+    assert_ne!(h1, h_diff_id);
+    assert_ne!(h1, h_diff_name);
+    assert_ne!(h1, h_diff_len);
+}
+
+#[test]
+fn compose_markup_heading_hr_table_and_inline_image() {
+    assert_eq!(ComposeMarkup::Heading.wrap(""), "## 标题");
+    assert_eq!(ComposeMarkup::Heading.wrap("工作总结"), "## 工作总结");
+    assert_eq!(ComposeMarkup::HorizontalRule.wrap(""), "\n---\n");
+    let table = ComposeMarkup::Table.wrap("");
+    assert!(table.contains("| 列1 | 列2 |"), "{table}");
+    assert!(table.contains("| --- | --- |"), "{table}");
+    assert!(table.contains("| 内容1 | 内容2 |"), "{table}");
+    assert!(table.contains("| 内容3 | 内容4 |"), "{table}");
+    // 插入的表格模板可以被 markdown_to_html 正确渲染为 <table>
+    let html = kitemail_mail_core::markup::markdown_to_html(&table);
+    assert!(html.contains("<table"), "{html}");
+    assert!(html.contains("<th>") || html.contains("<th "), "{html}");
+    assert_eq!(
+        ComposeMarkup::InlineImage.wrap("截图"),
+        "![截图](kitemail-inline://)"
+    );
+    assert_eq!(format_inline_image_size(512), "512 B");
+    assert_eq!(format_inline_image_size(1025), "2 KB");
+    assert_eq!(format_inline_image_size(2 * 1024 * 1024), "2.0 MB");
 }

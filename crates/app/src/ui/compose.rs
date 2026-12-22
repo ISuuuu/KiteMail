@@ -21,8 +21,8 @@ use gpui_kit::{
 };
 
 use crate::app::{
-    ComposeAddressField, ComposeMarkup, ComposeSendConfirmKind, HylkiApp, PopupOcclusionSource,
-    RecipientPill,
+    format_inline_image_size, ComposeAddressField, ComposeInlineImage, ComposeMarkup,
+    ComposeSendConfirmKind, HylkiApp, PopupOcclusionSource, RecipientPill,
 };
 use crate::theme;
 use kitemail_mail_core::imap_client::sanitize_html_for_display;
@@ -580,6 +580,7 @@ fn compose_from_control(
 /// WP-10-3：工具条按钮对应的图标。
 fn markup_icon(kind: ComposeMarkup) -> IconName {
     match kind {
+        ComposeMarkup::Heading => IconName::Heading,
         ComposeMarkup::Bold => IconName::Bold,
         ComposeMarkup::Italic => IconName::Italic,
         ComposeMarkup::Strike => IconName::Strikethrough,
@@ -588,7 +589,10 @@ fn markup_icon(kind: ComposeMarkup) -> IconName {
         ComposeMarkup::NumberedList => IconName::ListOrdered,
         ComposeMarkup::Quote => IconName::TextQuote,
         ComposeMarkup::CodeBlock => IconName::SquareCode,
+        ComposeMarkup::HorizontalRule => IconName::SeparatorHorizontal,
+        ComposeMarkup::Table => IconName::Table,
         ComposeMarkup::Link => IconName::Link,
+        ComposeMarkup::InlineImage => IconName::Image,
     }
 }
 
@@ -860,6 +864,7 @@ struct CachedComposePreview {
     format: ComposeFormat,
     raw_body: String,
     quoted_html: Option<String>,
+    inline_images_key: Vec<(u32, usize)>,
     sanitized_html: String,
 }
 
@@ -869,7 +874,7 @@ fn compose_preview_cache() -> &'static std::sync::Mutex<Option<CachedComposePrev
     CACHE.get_or_init(|| std::sync::Mutex::new(None))
 }
 
-fn compose_editor(app: &HylkiApp, cx: &Context<HylkiApp>) -> gpui_kit::AnyElement {
+fn compose_editor(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::AnyElement {
     if app.compose_preview {
         #[cfg(windows)]
         if app.compose_format != ComposeFormat::Plain {
@@ -934,6 +939,12 @@ fn compose_editor(app: &HylkiApp, cx: &Context<HylkiApp>) -> gpui_kit::AnyElemen
             app.compose_body.read(cx).value().to_string()
         };
         let current_quoted_html = app.compose_quoted_html.as_ref().map(|q| q.html.clone());
+        let inline_images_key: Vec<(u32, usize)> = app
+            .compose_session
+            .inline_images
+            .iter()
+            .map(|img| (img.id, img.bytes.len()))
+            .collect();
         let cached = compose_preview_cache().lock().ok().and_then(|guard| {
             guard
                 .as_ref()
@@ -941,6 +952,7 @@ fn compose_editor(app: &HylkiApp, cx: &Context<HylkiApp>) -> gpui_kit::AnyElemen
                     c.format == format
                         && c.raw_body == raw_body
                         && c.quoted_html == current_quoted_html
+                        && c.inline_images_key == inline_images_key
                 })
                 .map(|c| c.sanitized_html.clone())
         });
@@ -954,6 +966,7 @@ fn compose_editor(app: &HylkiApp, cx: &Context<HylkiApp>) -> gpui_kit::AnyElemen
                     format,
                     raw_body,
                     quoted_html: current_quoted_html,
+                    inline_images_key,
                     sanitized_html: clean.clone(),
                 });
             }
@@ -968,15 +981,98 @@ fn compose_editor(app: &HylkiApp, cx: &Context<HylkiApp>) -> gpui_kit::AnyElemen
             .into_any_element();
     }
 
-    Textarea::new(&app.compose_body)
-        .h_full()
-        .aria_label("邮件正文")
-        .when(
-            matches!(
-                app.compose_format,
-                ComposeFormat::Markdown | ComposeFormat::Html
-            ),
-            |editor| editor.font_family("Consolas"),
+    div()
+        .size_full()
+        .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+            let mods = &event.keystroke.modifiers;
+            if event.keystroke.key.eq_ignore_ascii_case("v")
+                && mods.control
+                && !mods.alt
+                && !mods.platform
+                && !mods.shift
+                && this.compose_format != ComposeFormat::Plain
+                && this.paste_clipboard_image_into_compose(window, cx)
+            {
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+        }))
+        .child(
+            Textarea::new(&app.compose_body)
+                .h_full()
+                .aria_label("邮件正文")
+                .when(
+                    matches!(
+                        app.compose_format,
+                        ComposeFormat::Markdown | ComposeFormat::Html
+                    ),
+                    |editor| editor.font_family("Consolas"),
+                ),
+        )
+        .into_any_element()
+}
+
+/// 内联图片胶囊（图标 + 文件名 + 可读大小 + 移除 ×）。
+fn inline_image_pill(
+    img: &ComposeInlineImage,
+    p: &theme::HylkiPalette,
+    cx: &mut Context<HylkiApp>,
+) -> gpui_kit::AnyElement {
+    let id = img.id;
+    let filename = img.filename.clone();
+    let size_label = format_inline_image_size(img.bytes.len());
+    let bg = p.accent_soft();
+    let fg = p.text;
+    let muted_fg = p.text_muted;
+    let border = p.border;
+    let hover_bg = p.accent.opacity(0.24);
+    h_flex()
+        .id(("inline-img-pill", id as usize))
+        .items_center()
+        .gap_1()
+        .pl_2()
+        .pr_1()
+        .py_0p5()
+        .rounded(px(9999.0))
+        .border_1()
+        .border_color(border)
+        .bg(bg)
+        .child(
+            Icon::new(IconName::Image)
+                .with_size(px(12.0))
+                .text_color(muted_fg),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(fg)
+                .max_w(px(180.0))
+                .truncate()
+                .child(SharedString::from(filename)),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(muted_fg)
+                .child(SharedString::from(format!("({size_label})"))),
+        )
+        .child(
+            div()
+                .id(("inline-img-remove", id as usize))
+                .px_1()
+                .rounded(px(4.0))
+                .text_xs()
+                .text_color(fg)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        this.remove_compose_inline_image(id, window, cx);
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(SharedString::from("×")),
         )
         .into_any_element()
 }
@@ -1082,6 +1178,13 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
         .iter()
         .enumerate()
         .map(|(idx, path)| attachment_chip(idx, path, cx).into_any_element())
+        .collect();
+
+    let inline_image_pills: Vec<gpui_kit::AnyElement> = app
+        .compose_session
+        .inline_images
+        .iter()
+        .map(|img| inline_image_pill(img, &p, cx))
         .collect();
 
     // 任务一：当前所选发件账号已停用（或不存在）时的提示条；发送入口同时阻断，
@@ -2004,7 +2107,21 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                         .min_h_0()
                         .p_2()
                         .child(compose_editor(app, cx)),
-                ),
+                )
+                .when(!inline_image_pills.is_empty(), |card| {
+                    card.child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1p5()
+                            .px_2()
+                            .py_1p5()
+                            .border_t_1()
+                            .border_color(p.border)
+                            .children(inline_image_pills),
+                    )
+                }),
         )
         .into_any_element()
 }
