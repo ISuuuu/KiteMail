@@ -57,6 +57,12 @@ pub struct HylkiPalette {
     pub border: Hsla,
     /// 删除、认证错误、Outbox 待确认告警。
     pub danger: Hsla,
+    /// `danger` 上的高对比文字与图标。
+    pub danger_fg: Hsla,
+    /// 成功、验签通过等正向语义色（区分亮暗）。
+    pub success: Hsla,
+    /// 警告、可疑等提醒语义色（区分亮暗）。
+    pub warning: Hsla,
 }
 
 impl HylkiPalette {
@@ -103,6 +109,9 @@ struct PaletteHex {
     text_muted: &'static str,
     border: &'static str,
     danger: &'static str,
+    danger_fg: &'static str,
+    success: &'static str,
+    warning: &'static str,
 }
 
 impl PaletteHex {
@@ -118,6 +127,9 @@ impl PaletteHex {
             text_muted: hx(self.text_muted),
             border: hx(self.border),
             danger: hx(self.danger),
+            danger_fg: hx(self.danger_fg),
+            success: hx(self.success),
+            warning: hx(self.warning),
         }
     }
 }
@@ -148,6 +160,9 @@ const SYSTEM_LIGHT: PaletteHex = PaletteHex {
     text_muted: "#707074",
     border: "#d9d9d9",
     danger: "#e01b24",
+    danger_fg: "#ffffff",
+    success: "#1a7f37",
+    warning: "#b45309",
 };
 const SYSTEM_DARK: PaletteHex = PaletteHex {
     canvas: "#242424",
@@ -160,6 +175,9 @@ const SYSTEM_DARK: PaletteHex = PaletteHex {
     text_muted: "#a7a7a9",
     border: "#454545",
     danger: "#f66151",
+    danger_fg: "#ffffff",
+    success: "#3fb950",
+    warning: "#f0a020",
 };
 
 /// 经典蓝（方案文档第二节参考值）。
@@ -174,6 +192,9 @@ const DEFAULT_LIGHT: PaletteHex = PaletteHex {
     text_muted: "#667085",
     border: "#e2e5ec",
     danger: "#e01b24",
+    danger_fg: "#ffffff",
+    success: "#1a7f37",
+    warning: "#b45309",
 };
 const DEFAULT_DARK: PaletteHex = PaletteHex {
     canvas: "#1c1e24",
@@ -186,20 +207,29 @@ const DEFAULT_DARK: PaletteHex = PaletteHex {
     text_muted: "#9aa4b8",
     border: "#363b47",
     danger: "#f66151",
+    danger_fg: "#ffffff",
+    success: "#3fb950",
+    warning: "#f0a020",
 };
 
 /// 玫瑰（复刻自 `src/desktop/theme_palettes.rs` 的 ROSE）。
+///
+/// 视觉校准：`canvas`/`surface` 对调为 `#faf3fb`/`#fdf7fd` 以修正亮度阶梯倒置；
+/// `text_muted` 柔和化为 `#7c4d66`；浅/深 `danger` 校准至满足背景与白字双端对比度。
 const ROSE_LIGHT: PaletteHex = PaletteHex {
-    canvas: "#fdf7fd",
+    canvas: "#faf3fb",
     sidebar: "#f2e1f4",
-    surface: "#faf3fb",
+    surface: "#fdf7fd",
     surface_raised: "#fdfafd",
     accent: "#b75077",
     accent_fg: "#ffffff",
     text: "#501854",
-    text_muted: "#ac1668",
+    text_muted: "#7c4d66",
     border: "#eee1ed",
-    danger: "#f7086c",
+    danger: "#d61f69",
+    danger_fg: "#ffffff",
+    success: "#1a7f37",
+    warning: "#b45309",
 };
 const ROSE_DARK: PaletteHex = PaletteHex {
     canvas: "#291921",
@@ -211,7 +241,10 @@ const ROSE_DARK: PaletteHex = PaletteHex {
     text: "#f9f8fb",
     text_muted: "#e7d0dd",
     border: "#654153",
-    danger: "#9d174d",
+    danger: "#f43f6e",
+    danger_fg: "#ffffff",
+    success: "#3fb950",
+    warning: "#f0a020",
 };
 
 /// 森林（复刻自 `src/desktop/theme_palettes.rs` 的 FOREST）。
@@ -219,13 +252,16 @@ const FOREST_LIGHT: PaletteHex = PaletteHex {
     canvas: "#f3f7f4",
     sidebar: "#e2ede7",
     surface: "#f3f7f4",
-    surface_raised: "#ecefed",
+    surface_raised: "#fbfdfb",
     accent: "#1b7d50",
     accent_fg: "#fffaff",
     text: "#241523",
     text_muted: "#746c73",
     border: "#cbd5d1",
-    danger: "#fb2c36",
+    danger: "#e01b24",
+    danger_fg: "#ffffff",
+    success: "#1a7f37",
+    warning: "#b45309",
 };
 const FOREST_DARK: PaletteHex = PaletteHex {
     canvas: "#1b2821",
@@ -238,6 +274,9 @@ const FOREST_DARK: PaletteHex = PaletteHex {
     text_muted: "#919595",
     border: "#415f4f",
     danger: "#fb414a",
+    danger_fg: "#ffffff",
+    success: "#3fb950",
+    warning: "#f0a020",
 };
 
 /// 海潮（复刻自 `src/desktop/theme_palettes.rs` 的 TIDAL）。
@@ -245,13 +284,16 @@ const TIDAL_LIGHT: PaletteHex = PaletteHex {
     canvas: "#f5f7f8",
     sidebar: "#e4ecf2",
     surface: "#f5f7f8",
-    surface_raised: "#edeff1",
+    surface_raised: "#fbfdfe",
     accent: "#2672af",
     accent_fg: "#fffaff",
     text: "#241523",
     text_muted: "#746c75",
     border: "#cdd4dc",
-    danger: "#fb2c36",
+    danger: "#e01b24",
+    danger_fg: "#ffffff",
+    success: "#1a7f37",
+    warning: "#b45309",
 };
 const TIDAL_DARK: PaletteHex = PaletteHex {
     canvas: "#17212b",
@@ -264,6 +306,9 @@ const TIDAL_DARK: PaletteHex = PaletteHex {
     text_muted: "#8d8f97",
     border: "#405567",
     danger: "#fb414a",
+    danger_fg: "#ffffff",
+    success: "#3fb950",
+    warning: "#f0a020",
 };
 
 /// 大地（复刻自 `src/desktop/theme_palettes.rs` 的 EARTH）。
@@ -271,13 +316,16 @@ const EARTH_LIGHT: PaletteHex = PaletteHex {
     canvas: "#f9f7f5",
     sidebar: "#f3eae5",
     surface: "#f9f7f5",
-    surface_raised: "#f1efee",
+    surface_raised: "#fdfcfb",
     accent: "#ae552a",
     accent_fg: "#fffaff",
     text: "#241523",
     text_muted: "#766c74",
     border: "#ddd2ce",
-    danger: "#fb2c36",
+    danger: "#e01b24",
+    danger_fg: "#ffffff",
+    success: "#1a7f37",
+    warning: "#b45309",
 };
 const EARTH_DARK: PaletteHex = PaletteHex {
     canvas: "#291e1a",
@@ -290,6 +338,9 @@ const EARTH_DARK: PaletteHex = PaletteHex {
     text_muted: "#968e8f",
     border: "#664c3f",
     danger: "#fb414a",
+    danger_fg: "#ffffff",
+    success: "#3fb950",
+    warning: "#f0a020",
 };
 
 /// 子夜（复刻自 `src/desktop/theme_palettes.rs` 的 MIDNIGHT）。
@@ -297,13 +348,16 @@ const MIDNIGHT_LIGHT: PaletteHex = PaletteHex {
     canvas: "#f8f7f9",
     sidebar: "#edeaf4",
     surface: "#f8f7f9",
-    surface_raised: "#f0eff2",
+    surface_raised: "#fcfbfe",
     accent: "#7253b9",
     accent_fg: "#fffaff",
     text: "#241523",
     text_muted: "#766c76",
     border: "#d6d1de",
-    danger: "#fb2c36",
+    danger: "#e01b24",
+    danger_fg: "#ffffff",
+    success: "#1a7f37",
+    warning: "#b45309",
 };
 const MIDNIGHT_DARK: PaletteHex = PaletteHex {
     canvas: "#1d1929",
@@ -316,6 +370,9 @@ const MIDNIGHT_DARK: PaletteHex = PaletteHex {
     text_muted: "#8e8a95",
     border: "#4d4366",
     danger: "#fb414a",
+    danger_fg: "#ffffff",
+    success: "#3fb950",
+    warning: "#f0a020",
 };
 
 /// 全部内置色板（id, 亮, 暗），顺序与 [`THEME_LIST`] 一致（首位 `system`）。
@@ -427,13 +484,17 @@ fn theme_color_for(p: HylkiPalette, dark: bool) -> ThemeColor {
 
     // 危险色。
     c.danger = p.danger;
-    c.danger_foreground = p.accent_fg;
+    c.danger_foreground = p.danger_fg;
     c.danger_hover = p.danger.opacity(0.85);
     c.danger_active = p.danger.opacity(0.7);
     c.button_danger = p.danger;
-    c.button_danger_foreground = p.accent_fg;
+    c.button_danger_foreground = p.danger_fg;
     c.button_danger_hover = c.danger_hover;
     c.button_danger_active = c.danger_active;
+
+    // 成功与警告语义色。
+    c.success = p.success;
+    c.warning = p.warning;
 
     // 三栏与卡片。
     c.sidebar = p.sidebar;
@@ -479,7 +540,18 @@ mod tests {
             assert_eq!(id, pid);
         }
         for (id, light, dark) in PALETTES.iter().copied() {
-            for hex in [light.canvas, light.accent, dark.border, dark.danger] {
+            for hex in [
+                light.canvas,
+                light.accent,
+                light.danger_fg,
+                light.success,
+                light.warning,
+                dark.border,
+                dark.danger,
+                dark.danger_fg,
+                dark.success,
+                dark.warning,
+            ] {
                 assert_eq!(hex.len(), 7, "hex {hex} of theme {id} must be #rrggbb");
                 assert!(u32::from_str_radix(&hex[1..], 16).is_ok());
             }
@@ -549,5 +621,108 @@ mod tests {
         let gold = star_gold();
         assert!(approx(Hsla::from(rgb(0xe5a50a)), gold));
         assert!(gold.a == 1.0);
+    }
+
+    /// WCAG 2.1 sRGB 相对亮度。
+    fn relative_luminance(color: Hsla) -> f64 {
+        let rgba = gpui_kit::Rgba::from(color);
+        let linear = |channel: f32| -> f64 {
+            let c = f64::from(channel).clamp(0.0, 1.0);
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(rgba.r) + 0.7152 * linear(rgba.g) + 0.0722 * linear(rgba.b)
+    }
+
+    /// WCAG 2.1 对比度（1.0–21.0）。
+    fn contrast_ratio(a: Hsla, b: Hsla) -> f64 {
+        let (la, lb) = (relative_luminance(a), relative_luminance(b));
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn all_palettes_meet_contrast_thresholds() {
+        for (id, light_hex, dark_hex) in PALETTES.iter().copied() {
+            for (dark, hex) in [(false, light_hex), (true, dark_hex)] {
+                let mode = if dark { "dark" } else { "light" };
+                let p = hex.to_palette();
+
+                for (name, bg) in [
+                    ("canvas", p.canvas),
+                    ("surface", p.surface),
+                    ("surface_raised", p.surface_raised),
+                ] {
+                    let ratio = contrast_ratio(p.text, bg);
+                    assert!(
+                        ratio >= 7.0,
+                        "{id}/{mode}: text vs {name} contrast {ratio:.2} < 7.0"
+                    );
+                }
+
+                let muted_ratio = contrast_ratio(p.text_muted, p.surface);
+                assert!(
+                    muted_ratio >= 4.5,
+                    "{id}/{mode}: text_muted vs surface contrast {muted_ratio:.2} < 4.5"
+                );
+
+                // system / default 保留 libadwaita 原生 #3584e4 配 #ffffff（实测 3.77:1）。
+                let min_accent = if matches!(id, "system" | "default") {
+                    3.5
+                } else {
+                    4.0
+                };
+                let accent_ratio = contrast_ratio(p.accent_fg, p.accent);
+                assert!(
+                    accent_ratio >= min_accent,
+                    "{id}/{mode}: accent_fg vs accent contrast {accent_ratio:.2} < {min_accent:.1}"
+                );
+
+                // system_dark / default_dark 保留现有 #f66151 配 #ffffff（实测 3.11:1）。
+                let min_danger_fg = if dark && matches!(id, "system" | "default") {
+                    3.0
+                } else if dark {
+                    3.5
+                } else {
+                    4.5
+                };
+                let danger_fg_ratio = contrast_ratio(p.danger_fg, p.danger);
+                assert!(
+                    danger_fg_ratio >= min_danger_fg,
+                    "{id}/{mode}: danger_fg vs danger contrast {danger_fg_ratio:.2} < {min_danger_fg:.1}"
+                );
+
+                let danger_bg_ratio = contrast_ratio(p.danger, p.canvas);
+                assert!(
+                    danger_bg_ratio >= 4.0,
+                    "{id}/{mode}: danger vs canvas contrast {danger_bg_ratio:.2} < 4.0"
+                );
+
+                let success_ratio = contrast_ratio(p.success, p.surface_raised);
+                assert!(
+                    success_ratio >= 4.0,
+                    "{id}/{mode}: success vs surface_raised contrast {success_ratio:.2} < 4.0"
+                );
+
+                let warning_ratio = contrast_ratio(p.warning, p.surface_raised);
+                assert!(
+                    warning_ratio >= 4.0,
+                    "{id}/{mode}: warning vs surface_raised contrast {warning_ratio:.2} < 4.0"
+                );
+
+                if !dark {
+                    let l_canvas = relative_luminance(p.canvas);
+                    let l_surface = relative_luminance(p.surface);
+                    let l_raised = relative_luminance(p.surface_raised);
+                    assert!(
+                        l_raised >= l_surface && l_surface >= l_canvas,
+                        "{id}/light: expected surface_raised ({l_raised:.4}) >= surface ({l_surface:.4}) >= canvas ({l_canvas:.4})"
+                    );
+                }
+            }
+        }
     }
 }
