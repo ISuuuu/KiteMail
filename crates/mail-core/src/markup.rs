@@ -191,6 +191,61 @@ fn render_markdown(md: &str, hard_breaks: bool) -> String {
             continue;
         }
 
+        // GFM 表格：表头行 + 分隔行（可选后续数据行）。
+        if let Some(table) = parse_table_start(&lines, i) {
+            i = table.body_start;
+            let mut body_rows: Vec<Vec<String>> = Vec::new();
+            while i < lines.len() {
+                let cur = lines[i];
+                let t = cur.trim_start();
+                if t.is_empty()
+                    || !t.contains('|')
+                    || fence_open(t).is_some()
+                    || is_hr(t)
+                    || heading(t).is_some()
+                    || t.starts_with('>')
+                    || bullet_item(t).is_some()
+                    || ordered_item(t).is_some()
+                {
+                    break;
+                }
+                body_rows.push(split_table_row(cur));
+                i += 1;
+            }
+            let col_count = table.headers.len();
+            out.push_str(
+                "<table style=\"border-collapse:collapse;margin:0 0 12px\">\n<thead>\n<tr>",
+            );
+            for (col, cell) in table.headers.iter().enumerate() {
+                let align = table.aligns.get(col).copied().flatten().unwrap_or("left");
+                let _ = write!(
+                    out,
+                    "<th style=\"border:1px solid #d4d4d8;padding:6px 10px;background:#f4f4f5;text-align:{align}\">{}</th>",
+                    inline(cell)
+                );
+            }
+            out.push_str("</tr>\n</thead>\n");
+            if !body_rows.is_empty() {
+                out.push_str("<tbody>\n");
+                for row in &body_rows {
+                    out.push_str("<tr>");
+                    for col in 0..col_count {
+                        let cell = row.get(col).map(String::as_str).unwrap_or("");
+                        let align = table.aligns.get(col).copied().flatten().unwrap_or("left");
+                        let _ = write!(
+                            out,
+                            "<td style=\"border:1px solid #d4d4d8;padding:6px 10px;text-align:{align}\">{}</td>",
+                            inline(cell)
+                        );
+                    }
+                    out.push_str("</tr>\n");
+                }
+                out.push_str("</tbody>\n");
+            }
+            out.push_str("</table>\n");
+            continue;
+        }
+
         // 标题。
         if let Some((level, text)) = heading(trimmed) {
             out.push_str(&format!("<h{level}>{}</h{level}>\n", inline(text)));
@@ -265,6 +320,7 @@ fn render_markdown(md: &str, hard_breaks: bool) -> String {
             if t.is_empty()
                 || fence_open(t).is_some()
                 || is_hr(t)
+                || parse_table_start(&lines, i).is_some()
                 || heading(t).is_some()
                 || t.starts_with('>')
                 || bullet_item(t).is_some()
@@ -308,6 +364,121 @@ fn is_hr(line: &str) -> bool {
         && ['-', '*', '_']
             .iter()
             .any(|ch| compact.chars().all(|c| c == *ch))
+}
+
+/// 拆分一行 Markdown 表格单元格（忽略反斜杠转义的 `\|`）。
+fn split_table_row(line: &str) -> Vec<String> {
+    let mut s = line.trim();
+    if let Some(rest) = s.strip_prefix('|') {
+        s = rest;
+    }
+    if let Some(rest) = s.strip_suffix('|') {
+        // 避免去掉转义的 `\|`。
+        let backslashes = rest.bytes().rev().take_while(|&b| b == b'\\').count();
+        if backslashes % 2 == 0 {
+            s = rest;
+        }
+    }
+    let mut cells = Vec::new();
+    let mut cur = String::new();
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(&'|') = chars.peek() {
+                chars.next();
+                cur.push('|');
+                continue;
+            }
+        }
+        if ch == '|' {
+            cells.push(cur.trim().to_string());
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+    }
+    cells.push(cur.trim().to_string());
+    cells
+}
+
+/// 解析 GFM 表格分隔行（如 `| --- | :---: | ---: |`），返回每列对齐方式。
+fn parse_table_separator(line: &str) -> Option<Vec<Option<&'static str>>> {
+    let trimmed = line.trim();
+    if !trimmed.contains('|') {
+        return None;
+    }
+    let cells = split_table_row(trimmed);
+    if cells.is_empty() {
+        return None;
+    }
+    let mut aligns = Vec::with_capacity(cells.len());
+    for cell in cells {
+        if cell.is_empty() {
+            return None;
+        }
+        let left_colon = cell.starts_with(':');
+        let right_colon = cell.ends_with(':');
+        let inner = cell.strip_prefix(':').unwrap_or(&cell);
+        let dashes = inner.strip_suffix(':').unwrap_or(inner);
+        if dashes.is_empty() || !dashes.bytes().all(|b| b == b'-') {
+            return None;
+        }
+        let align = match (left_colon, right_colon) {
+            (true, true) => Some("center"),
+            (true, false) => Some("left"),
+            (false, true) => Some("right"),
+            (false, false) => None,
+        };
+        aligns.push(align);
+    }
+    Some(aligns)
+}
+
+struct TableStart {
+    headers: Vec<String>,
+    aligns: Vec<Option<&'static str>>,
+    body_start: usize,
+}
+
+/// 检测 `lines[idx]` 是否是 GFM 表格开头（表头行 + 分隔行），成功时返回表头、列对齐与数据行起始下标。
+fn parse_table_start(lines: &[&str], idx: usize) -> Option<TableStart> {
+    let header_line = lines.get(idx)?;
+    let sep_line = lines.get(idx + 1)?;
+    if !header_line.contains('|') {
+        return None;
+    }
+    let aligns = parse_table_separator(sep_line)?;
+    let headers = split_table_row(header_line);
+    if headers.len() != aligns.len() || headers.is_empty() {
+        return None;
+    }
+    Some(TableStart {
+        headers,
+        aligns,
+        body_start: idx + 2,
+    })
+}
+
+/// 写信 Markdown 图片 URI 白名单：在 `html_sanitize::is_safe_markdown_image_uri`
+/// （`http://` / `https://` / 安全位图 `data:image/*`）之外，额外允许本地内联图片占位协议
+/// `kitemail-inline://<id>`（仅限安全标识符字符）。
+fn is_safe_markdown_image_src(raw: &str) -> bool {
+    if html_sanitize::is_safe_markdown_image_uri(raw) {
+        return true;
+    }
+    let trimmed = raw.trim();
+    const SCHEME: &str = "kitemail-inline://";
+    let Some(prefix) = trimmed.get(..SCHEME.len()) else {
+        return false;
+    };
+    if !prefix.eq_ignore_ascii_case(SCHEME) {
+        return false;
+    }
+    let id = &trimmed[SCHEME.len()..];
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 /// ATX 标题：`## 文本`。
@@ -387,7 +558,7 @@ fn inline(text: &str) -> String {
     // 避免后续 replace_wrapped(..., "_", ...) 破坏 URL 或属性中的下划线。
     out = replace_pairs(&out, "![", "](", ")", |alt, src| {
         let trimmed = src.trim();
-        if html_sanitize::is_safe_markdown_image_uri(trimmed) {
+        if is_safe_markdown_image_src(trimmed) {
             let html = format!("<img src=\"{}\" alt=\"{}\">", trimmed, alt.trim());
             let idx = codes.len();
             codes.push(html);
@@ -545,6 +716,8 @@ trait Sink {
     fn open_block(&mut self, kind: BlockKind);
     fn close_block(&mut self, kind: BlockKind);
     fn image(&mut self, alt: &str, src: &str);
+    fn table(&mut self, rows: &[Vec<String>]);
+    fn is_markdown(&self) -> bool;
     fn finish(self: Box<Self>) -> String;
 }
 
@@ -707,7 +880,7 @@ impl Sink for MarkdownSink {
             }
             BlockKind::Rule => {
                 self.ensure_line_start();
-                self.out.push_str("---\n");
+                self.out.push_str("---");
             }
             BlockKind::Pre => {
                 self.ensure_line_start();
@@ -734,6 +907,41 @@ impl Sink for MarkdownSink {
 
     fn image(&mut self, alt: &str, src: &str) {
         self.out.push_str(&format!("![{alt}]({src})"));
+    }
+
+    fn table(&mut self, rows: &[Vec<String>]) {
+        let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+        if cols == 0 || rows.is_empty() {
+            return;
+        }
+        let format_row = |row: &[String]| {
+            let mut line = String::from("|");
+            for col in 0..cols {
+                let raw = row.get(col).map(String::as_str).unwrap_or("");
+                let escaped = raw.replace('|', "\\|");
+                line.push(' ');
+                line.push_str(&escaped);
+                line.push_str(" |");
+            }
+            line
+        };
+        self.ensure_line_start();
+        self.out.push_str(&format_row(&rows[0]));
+        self.out.push('\n');
+        self.push_quote_prefix();
+        self.out.push('|');
+        for _ in 0..cols {
+            self.out.push_str(" --- |");
+        }
+        for row in &rows[1..] {
+            self.out.push('\n');
+            self.push_quote_prefix();
+            self.out.push_str(&format_row(row));
+        }
+    }
+
+    fn is_markdown(&self) -> bool {
+        true
     }
 
     fn finish(mut self: Box<Self>) -> String {
@@ -807,7 +1015,7 @@ impl Sink for PlainSink {
             BlockKind::Heading(_) | BlockKind::Item(_) => self.ensure_line_start(),
             BlockKind::Rule => {
                 self.ensure_line_start();
-                self.out.push_str("---\n");
+                self.out.push_str("---");
             }
             _ => {}
         }
@@ -815,6 +1023,19 @@ impl Sink for PlainSink {
 
     fn image(&mut self, alt: &str, _src: &str) {
         self.out.push_str(alt);
+    }
+
+    fn table(&mut self, rows: &[Vec<String>]) {
+        for (idx, row) in rows.iter().enumerate() {
+            if idx > 0 {
+                self.ensure_line_start();
+            }
+            self.out.push_str(&row.join("\t"));
+        }
+    }
+
+    fn is_markdown(&self) -> bool {
+        false
     }
 
     fn finish(mut self: Box<Self>) -> String {
@@ -891,8 +1112,20 @@ fn scan_html(html: &str, writer: &mut BlockWriter) {
                     "hr" => {
                         writer.block_boundary();
                         writer.sink.open_block(BlockKind::Rule);
-                        writer.at_line_start = true;
+                        writer.sink.close_block(BlockKind::Rule);
+                        writer.at_line_start = false;
                         writer.block_boundary();
+                    }
+                    "table" => {
+                        let as_md = writer.sink.is_markdown();
+                        let mut rows: Vec<Vec<String>> = Vec::new();
+                        collect_table_rows(node, &mut rows, as_md, remaining_depth - 1);
+                        if !rows.is_empty() {
+                            writer.block_boundary();
+                            writer.sink.table(&rows);
+                            writer.at_line_start = false;
+                            writer.block_boundary();
+                        }
                     }
                     "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                         writer.block_boundary();
@@ -1029,6 +1262,182 @@ fn scan_html(html: &str, writer: &mut BlockWriter) {
         &mut state,
         html_sanitize::MAX_DOM_DEPTH,
     );
+}
+
+fn render_table_cell(cell_node: &Handle, as_markdown: bool, remaining_depth: usize) -> String {
+    fn walk_cell(
+        node: &Handle,
+        writer: &mut BlockWriter,
+        pre_depth: &mut usize,
+        remaining_depth: usize,
+    ) {
+        if remaining_depth == 0 {
+            return;
+        }
+        match &node.data {
+            NodeData::Document | NodeData::Doctype { .. } => {
+                for child in node.children.borrow().iter() {
+                    walk_cell(child, writer, pre_depth, remaining_depth - 1);
+                }
+            }
+            NodeData::Comment { .. } | NodeData::ProcessingInstruction { .. } => {}
+            NodeData::Text { contents } => {
+                let raw = contents.borrow();
+                let text = if *pre_depth == 0 {
+                    collapse_whitespace(&raw)
+                } else {
+                    raw.replace('\u{00A0}', " ")
+                };
+                if !text.is_empty() {
+                    writer.text(&text);
+                }
+            }
+            NodeData::Element { name, attrs, .. } => {
+                let tag = name.local.as_ref().to_ascii_lowercase();
+                if matches!(
+                    tag.as_str(),
+                    "script"
+                        | "style"
+                        | "head"
+                        | "noscript"
+                        | "template"
+                        | "svg"
+                        | "math"
+                        | "iframe"
+                        | "object"
+                ) {
+                    return;
+                }
+                match tag.as_str() {
+                    "br" => writer.text(" "),
+                    "p" | "div" | "section" | "article" => {
+                        for child in node.children.borrow().iter() {
+                            walk_cell(child, writer, pre_depth, remaining_depth - 1);
+                        }
+                        writer.text(" ");
+                    }
+                    "strong" | "b" => {
+                        writer.sink.open_inline(InlineKind::Strong);
+                        for child in node.children.borrow().iter() {
+                            walk_cell(child, writer, pre_depth, remaining_depth - 1);
+                        }
+                        writer.sink.close_inline(InlineKind::Strong);
+                    }
+                    "em" | "i" => {
+                        writer.sink.open_inline(InlineKind::Em);
+                        for child in node.children.borrow().iter() {
+                            walk_cell(child, writer, pre_depth, remaining_depth - 1);
+                        }
+                        writer.sink.close_inline(InlineKind::Em);
+                    }
+                    "s" | "del" | "strike" => {
+                        writer.sink.open_inline(InlineKind::Strike);
+                        for child in node.children.borrow().iter() {
+                            walk_cell(child, writer, pre_depth, remaining_depth - 1);
+                        }
+                        writer.sink.close_inline(InlineKind::Strike);
+                    }
+                    "code" => {
+                        writer.sink.open_inline(InlineKind::Code);
+                        *pre_depth += 1;
+                        for child in node.children.borrow().iter() {
+                            walk_cell(child, writer, pre_depth, remaining_depth - 1);
+                        }
+                        *pre_depth = pre_depth.saturating_sub(1);
+                        writer.sink.close_inline(InlineKind::Code);
+                    }
+                    "a" => {
+                        let href =
+                            html_sanitize::find_attr(&attrs.borrow(), "href").map(str::to_string);
+                        writer.sink.open_inline(InlineKind::Link);
+                        for child in node.children.borrow().iter() {
+                            walk_cell(child, writer, pre_depth, remaining_depth - 1);
+                        }
+                        writer.sink.close_inline(InlineKind::Link);
+                        if let Some(href) = href {
+                            if !href.is_empty() {
+                                writer.sink.text(&format!("({href})"));
+                            }
+                        }
+                    }
+                    "img" => {
+                        let attrs_ref = attrs.borrow();
+                        let src = html_sanitize::find_attr(&attrs_ref, "src").unwrap_or_default();
+                        let alt = html_sanitize::find_attr(&attrs_ref, "alt").unwrap_or_default();
+                        writer.sink.image(alt, src);
+                    }
+                    _ => {
+                        for child in node.children.borrow().iter() {
+                            walk_cell(child, writer, pre_depth, remaining_depth - 1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut cell_writer = if as_markdown {
+        BlockWriter::new(MarkdownSink::default())
+    } else {
+        BlockWriter::new(PlainSink::default())
+    };
+    let mut pre_depth = 0usize;
+    for child in cell_node.children.borrow().iter() {
+        walk_cell(
+            child,
+            &mut cell_writer,
+            &mut pre_depth,
+            remaining_depth.saturating_sub(1),
+        );
+    }
+    cell_writer
+        .finish()
+        .replace(['\r', '\n'], " ")
+        .trim()
+        .to_string()
+}
+
+fn collect_table_rows(
+    node: &Handle,
+    rows: &mut Vec<Vec<String>>,
+    as_markdown: bool,
+    remaining_depth: usize,
+) {
+    if remaining_depth == 0 {
+        return;
+    }
+    for child in node.children.borrow().iter() {
+        if let NodeData::Element { name, .. } = &child.data {
+            let tag = name.local.as_ref().to_ascii_lowercase();
+            match tag.as_str() {
+                "thead" | "tbody" | "tfoot" => {
+                    collect_table_rows(child, rows, as_markdown, remaining_depth - 1);
+                }
+                "tr" => {
+                    let mut cells = Vec::new();
+                    for cell in child.children.borrow().iter() {
+                        if let NodeData::Element {
+                            name: cell_name, ..
+                        } = &cell.data
+                        {
+                            let cell_tag = cell_name.local.as_ref().to_ascii_lowercase();
+                            if matches!(cell_tag.as_str(), "th" | "td") {
+                                cells.push(render_table_cell(
+                                    cell,
+                                    as_markdown,
+                                    remaining_depth - 1,
+                                ));
+                            }
+                        }
+                    }
+                    if !cells.is_empty() {
+                        rows.push(cells);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 /// HTML 空白折叠：连续空白合成一个空格。
@@ -1742,5 +2151,92 @@ mod tests {
         );
         assert!(!html.contains("a<em>b</em>c"), "{html}");
         assert!(!html.contains("x<em>y</em>z"), "{html}");
+    }
+
+    #[test]
+    fn markdown_table_renders_and_round_trips() {
+        let md = "| 名称 | 数值 | 备注 |\n| --- | ---: | :---: |\n| **A** | 10 | `x` |\n| B\\|2 | <script> | [链接](https://a.com) |";
+        let html = markdown_to_html(md);
+        assert!(html.contains("<table "), "{html}");
+        assert!(html.contains("border-collapse:collapse"), "{html}");
+        assert!(html.contains("<thead>"), "{html}");
+        assert!(html.contains("<tbody>"), "{html}");
+        assert!(html.contains("<th "), "{html}");
+        assert!(html.contains("<td "), "{html}");
+        assert!(html.contains("text-align:right"), "{html}");
+        assert!(html.contains("text-align:center"), "{html}");
+        assert!(html.contains("<strong>A</strong>"), "{html}");
+        assert!(html.contains("x</code>"), "{html}");
+        assert!(html.contains("&lt;script&gt;"), "{html}");
+        assert!(!html.contains("<script>"), "{html}");
+        assert!(html.contains("B|2"), "{html}");
+        assert!(
+            html.contains("<a href=\"https://a.com\">链接</a>"),
+            "{html}"
+        );
+
+        let back = html_to_markdown(&html);
+        assert!(back.contains("| 名称 | 数值 | 备注 |"), "{back}");
+        assert!(back.contains("| --- | --- | --- |"), "{back}");
+        assert!(back.contains("| **A** | 10 | `x` |"), "{back}");
+        assert!(
+            back.contains("| B\\|2 | <script> | [链接](https://a.com) |"),
+            "{back}"
+        );
+
+        let plain = html_to_plain(&html);
+        assert!(plain.contains("名称\t数值\t备注"), "{plain}");
+        assert!(plain.contains("A\t10\tx"), "{plain}");
+    }
+
+    #[test]
+    fn markdown_table_without_trailing_blank_line_stops_paragraph() {
+        let md = "前文\n| 列1 | 列2 |\n| --- | --- |\n| 值1 | 值2 |\n\n后文";
+        let html = markdown_to_html(md);
+        assert!(
+            html.contains("<p style=\"margin:0 0 12px\">前文</p>"),
+            "{html}"
+        );
+        assert!(html.contains("<table "), "{html}");
+        assert!(html.contains("值1</td>"), "{html}");
+        assert!(
+            html.contains("<p style=\"margin:0 0 12px\">后文</p>"),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn markdown_hr_round_trips_with_blank_lines() {
+        let md = "第一段\n\n---\n\n第二段";
+        let html = markdown_to_html(md);
+        assert!(html.contains("<hr>"), "{html}");
+        let back = html_to_markdown(&html);
+        assert_eq!(back, "第一段\n\n---\n\n第二段");
+    }
+
+    #[test]
+    fn markdown_inline_placeholder_scheme_allowed_and_dangerous_blocked() {
+        let md = "![截图](kitemail-inline://paste_01-a.png) ![png](data:image/png;base64,AA==) ![bad](javascript:alert(1)) ![vb](vbscript:msgbox(1)) ![svg](data:image/svg+xml;base64,AA==) ![inject](kitemail-inline://a\"onerror=\"alert(1))";
+        let html = markdown_to_html(md);
+        assert!(
+            html.contains("<img src=\"kitemail-inline://paste_01-a.png\" alt=\"截图\">"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<img src=\"data:image/png;base64,AA==\" alt=\"png\">"),
+            "{html}"
+        );
+        assert!(!html.contains("javascript:"), "{html}");
+        assert!(!html.contains("vbscript:"), "{html}");
+        assert!(!html.contains("image/svg+xml"), "{html}");
+        assert!(!html.contains("onerror"), "{html}");
+        assert!(!html.contains("a<em>"), "{html}");
+
+        // 往返 HTML -> Markdown 应保留占位符。
+        let back = html_to_markdown(&html);
+        assert!(
+            back.contains("![截图](kitemail-inline://paste_01-a.png)"),
+            "{back}"
+        );
     }
 }
