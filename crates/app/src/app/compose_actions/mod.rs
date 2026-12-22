@@ -87,6 +87,12 @@ impl HylkiApp {
             compose_schedule_error: self.compose_schedule_error.clone(),
             compose_template_save_open: self.compose_template_save_open,
             compose_attachments: self.compose_attachments.clone(),
+            inline_images_summary: self
+                .compose_session
+                .inline_images
+                .iter()
+                .map(|img| (img.id, img.filename.clone(), img.bytes.len()))
+                .collect(),
             compose_confirm_discard: self.compose_confirm_discard,
             compose_autocomplete_field: self.compose_autocomplete_field,
             compose_autocomplete_selected: self.compose_autocomplete_selected,
@@ -514,4 +520,449 @@ impl HylkiApp {
             });
         }
     }
+
+    pub(in crate::app) fn clear_compose_inline_images(&mut self) {
+        self.compose_session.inline_images.clear();
+        self.compose_session.next_inline_image_id = 1;
+    }
+
+    /// 尝试把剪贴板中的图片作为内联图片插入写信正文光标处。
+    ///
+    /// 返回 `true` 表示已拦截本次 `Ctrl+V`（成功插入，或剪贴板仅有不受支持/超限图片）；
+    /// 返回 `false` 表示剪贴板无图片，不拦截原生文本粘贴。
+    pub(crate) fn paste_clipboard_image_into_compose(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.compose_format == ComposeFormat::Plain {
+            return false;
+        }
+        let Some(item) = cx.read_from_clipboard() else {
+            return false;
+        };
+        let has_text = item
+            .entries()
+            .iter()
+            .any(|e| matches!(e, gpui_kit::ClipboardEntry::String(_)));
+        let Some(image) = item.entries().iter().find_map(|e| match e {
+            gpui_kit::ClipboardEntry::Image(img) => Some(img),
+            _ => None,
+        }) else {
+            return false;
+        };
+
+        let (mime, bytes) = match image.format {
+            gpui_kit::ImageFormat::Png => ("image/png", image.bytes().to_vec()),
+            gpui_kit::ImageFormat::Jpeg => ("image/jpeg", image.bytes().to_vec()),
+            gpui_kit::ImageFormat::Gif => ("image/gif", image.bytes().to_vec()),
+            gpui_kit::ImageFormat::Webp => ("image/webp", image.bytes().to_vec()),
+            gpui_kit::ImageFormat::Bmp => {
+                #[cfg(windows)]
+                {
+                    match read_windows_clipboard_png() {
+                        ClipboardPngRead::Ok(png) => ("image/png", png),
+                        ClipboardPngRead::TooLarge => {
+                            self.push_compose_or_main_toast(
+                                "compose-inline-img-too-large",
+                                ToastKind::Warning,
+                                "粘贴的图片超过 8 MB 上限，无法作为内联图片插入",
+                                None,
+                                cx,
+                            );
+                            cx.notify();
+                            return true;
+                        }
+                        ClipboardPngRead::NotFound => {
+                            if has_text {
+                                return false;
+                            }
+                            self.push_compose_or_main_toast(
+                                "compose-inline-img-unsupported",
+                                ToastKind::Warning,
+                                "剪贴板图片格式不受支持，请改用工具栏「插入图片」选择 PNG/JPEG/WebP/GIF 文件",
+                                None,
+                                cx,
+                            );
+                            cx.notify();
+                            return true;
+                        }
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    if has_text {
+                        return false;
+                    }
+                    self.push_compose_or_main_toast(
+                        "compose-inline-img-unsupported",
+                        ToastKind::Warning,
+                        "剪贴板图片格式不受支持，请改用工具栏「插入图片」选择 PNG/JPEG/WebP/GIF 文件",
+                        None,
+                        cx,
+                    );
+                    cx.notify();
+                    return true;
+                }
+            }
+            _ => {
+                if has_text {
+                    return false;
+                }
+                self.push_compose_or_main_toast(
+                    "compose-inline-img-unsupported",
+                    ToastKind::Warning,
+                    "剪贴板图片格式不受支持，请改用工具栏「插入图片」选择 PNG/JPEG/WebP/GIF 文件",
+                    None,
+                    cx,
+                );
+                cx.notify();
+                return true;
+            }
+        };
+
+        let next_id = self.compose_session.next_inline_image_id.max(1);
+        let ext = inline_image_ext_from_mime(mime);
+        let filename = format!("截图-{next_id}.{ext}");
+        let alt = format!("截图-{next_id}");
+        match push_compose_inline_image(
+            &mut self.compose_session.inline_images,
+            &mut self.compose_session.next_inline_image_id,
+            filename,
+            alt,
+            mime,
+            bytes,
+        ) {
+            Ok((_id, placeholder)) => {
+                self.compose_body.update(cx, |state, cx| {
+                    state.replace(placeholder, window, cx);
+                });
+                self.schedule_draft_autosave(cx);
+                cx.notify();
+            }
+            Err(msg) => {
+                self.push_compose_or_main_toast(
+                    "compose-inline-img-error",
+                    ToastKind::Warning,
+                    msg,
+                    None,
+                    cx,
+                );
+                cx.notify();
+            }
+        }
+        true
+    }
+
+    /// 打开文件选择器，插入本地 PNG/JPEG/WebP/GIF 内联图片到正文光标处。
+    pub(crate) fn pick_inline_image(&mut self, cx: &mut Context<Self>) {
+        if self.file_dialog_open || !self.compose_format.has_format_toolbar() {
+            return;
+        }
+        self.file_dialog_open = true;
+        let generation = self.compose_session.compose_session_generation;
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    let path = rfd::FileDialog::new()
+                        .add_filter("图片文件", &["png", "jpg", "jpeg", "webp", "gif"])
+                        .pick_file()?;
+                    let ext = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    let Some(mime) = inline_image_mime_from_ext(&ext) else {
+                        return Some(Err("仅支持插入 PNG、JPEG、WebP 或 GIF 图片".to_string()));
+                    };
+                    let meta = match std::fs::metadata(&path) {
+                        Ok(m) => m,
+                        Err(err) => return Some(Err(format!("无法读取图片信息：{err}"))),
+                    };
+                    if meta.len() == 0 {
+                        return Some(Err("所选图片文件为空".to_string()));
+                    }
+                    if meta.len() > MAX_COMPOSE_INLINE_IMAGE_BYTES as u64 {
+                        return Some(Err(
+                            "所选图片超过 8 MB 上限，请改用「附件」或压缩后重试".to_string()
+                        ));
+                    }
+                    let bytes = match std::fs::read(&path) {
+                        Ok(b) => b,
+                        Err(err) => return Some(Err(format!("读取图片失败：{err}"))),
+                    };
+                    let filename = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("image")
+                        .to_string();
+                    let alt = path
+                        .file_stem()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("图片")
+                        .to_string();
+                    Some(Ok((filename, alt, mime, bytes)))
+                })
+                .await;
+            cx.update(|cx| {
+                let Ok(handle) = this.update(cx, |app, _| {
+                    app.file_dialog_open = false;
+                    app.compose_window.unwrap_or(app.window_handle)
+                }) else {
+                    return;
+                };
+                let Some(result) = picked else { return };
+                let _ = handle.update(cx, |_, window, cx| {
+                    let _ = this.update(cx, |app, cx| {
+                        if app.compose_session.compose_session_generation != generation {
+                            return;
+                        }
+                        match result {
+                            Ok((filename, alt, mime, bytes)) => {
+                                match push_compose_inline_image(
+                                    &mut app.compose_session.inline_images,
+                                    &mut app.compose_session.next_inline_image_id,
+                                    filename,
+                                    alt,
+                                    mime,
+                                    bytes,
+                                ) {
+                                    Ok((_id, placeholder)) => {
+                                        app.compose_body.update(cx, |state, cx| {
+                                            state.replace(placeholder, window, cx);
+                                        });
+                                        app.schedule_draft_autosave(cx);
+                                        app.compose_body.focus_handle(cx).focus(window, cx);
+                                    }
+                                    Err(msg) => {
+                                        app.push_compose_or_main_toast(
+                                            "compose-inline-img-error",
+                                            ToastKind::Warning,
+                                            msg,
+                                            None,
+                                            cx,
+                                        );
+                                    }
+                                }
+                            }
+                            Err(msg) => {
+                                app.push_compose_or_main_toast(
+                                    "compose-inline-img-error",
+                                    ToastKind::Warning,
+                                    msg,
+                                    None,
+                                    cx,
+                                );
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// 移除指定的内联图片并同步清理正文中对应的 `![...](kitemail-inline://{id})` 占位符。
+    pub(crate) fn remove_compose_inline_image(
+        &mut self,
+        id: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let before = self.compose_session.inline_images.len();
+        self.compose_session
+            .inline_images
+            .retain(|img| img.id != id);
+        if self.compose_session.inline_images.len() == before {
+            return;
+        }
+        let current = self.compose_body.read(cx).value().to_string();
+        let next = strip_inline_image_placeholders(&current, id);
+        if next != current {
+            self.compose_body
+                .update(cx, |state, cx| state.replace_all(next, window, cx));
+        }
+        self.schedule_draft_autosave(cx);
+        cx.notify();
+    }
+}
+
+pub(crate) const MAX_COMPOSE_INLINE_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+
+pub(crate) fn safe_inline_image_mime(mime: &str) -> Option<&'static str> {
+    match mime.trim().to_ascii_lowercase().as_str() {
+        "image/png" => Some("image/png"),
+        "image/jpeg" | "image/jpg" => Some("image/jpeg"),
+        "image/gif" => Some("image/gif"),
+        "image/webp" => Some("image/webp"),
+        _ => None,
+    }
+}
+
+pub(crate) fn inline_image_mime_from_ext(ext: &str) -> Option<&'static str> {
+    match ext
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        _ => None,
+    }
+}
+
+pub(crate) fn inline_image_ext_from_mime(mime: &str) -> &'static str {
+    match mime.trim().to_ascii_lowercase().as_str() {
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        _ => "png",
+    }
+}
+
+pub(crate) fn format_inline_image_size(bytes: usize) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{} KB", bytes.div_ceil(1024))
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+pub(crate) fn sanitize_inline_image_alt(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !matches!(c, '[' | ']' | '(' | ')' | '\r' | '\n'))
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "图片".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub(crate) fn push_compose_inline_image(
+    images: &mut Vec<ComposeInlineImage>,
+    next_id: &mut u32,
+    filename: String,
+    alt: String,
+    mime: &str,
+    bytes: Vec<u8>,
+) -> Result<(u32, String), &'static str> {
+    let Some(mime) = safe_inline_image_mime(mime) else {
+        return Err("仅支持 PNG、JPEG、WebP 或 GIF 内联图片");
+    };
+    if bytes.is_empty() {
+        return Err("图片数据为空，无法插入");
+    }
+    if bytes.len() > MAX_COMPOSE_INLINE_IMAGE_BYTES {
+        return Err("图片超过 8 MB 上限，无法作为内联图片插入");
+    }
+    let id = (*next_id).max(1);
+    *next_id = id.saturating_add(1);
+    let alt = sanitize_inline_image_alt(&alt);
+    images.push(ComposeInlineImage {
+        id,
+        filename,
+        mime: mime.to_string(),
+        bytes,
+    });
+    Ok((id, format!("![{alt}](kitemail-inline://{id})")))
+}
+
+/// 删除正文中精确匹配 `id` 的 `![...](kitemail-inline://{id})` 占位符（不影响其他 ID，如 `1` 不会误删 `10`）。
+pub(crate) fn strip_inline_image_placeholders(body: &str, id: u32) -> String {
+    let needle = format!("](kitemail-inline://{id})");
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body;
+    while let Some(mid_pos) = rest.find(&needle) {
+        let before = &rest[..mid_pos];
+        if let Some(open_pos) = before.rfind("![") {
+            let alt = &before[open_pos + 2..];
+            if !alt.contains('\n') && !alt.contains(']') {
+                out.push_str(&before[..open_pos]);
+                rest = &rest[mid_pos + needle.len()..];
+                continue;
+            }
+        }
+        let end = mid_pos + needle.len();
+        out.push_str(&rest[..end]);
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// 调用 `kitemail_mail_core::inline::resolve_inline_placeholders` 将 HTML 里的占位符替换为 `data:` URI。
+pub(crate) fn resolve_inline_images_in_html(html: &str, images: &[ComposeInlineImage]) -> String {
+    kitemail_mail_core::inline::resolve_inline_placeholders(html, |raw_id| {
+        let id = raw_id.parse::<u32>().ok()?;
+        let img = images.iter().find(|img| img.id == id)?;
+        Some((img.mime.as_str(), img.bytes.as_slice()))
+    })
+}
+
+#[cfg(windows)]
+enum ClipboardPngRead {
+    Ok(Vec<u8>),
+    TooLarge,
+    NotFound,
+}
+
+#[cfg(windows)]
+fn read_windows_clipboard_png() -> ClipboardPngRead {
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+        RegisterClipboardFormatW,
+    };
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+
+    struct ClipboardGuard;
+    impl Drop for ClipboardGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseClipboard();
+            }
+        }
+    }
+
+    let png_format = unsafe { RegisterClipboardFormatW(windows::core::w!("PNG")) };
+    if png_format == 0 {
+        return ClipboardPngRead::NotFound;
+    }
+    if unsafe { IsClipboardFormatAvailable(png_format) }.is_err() {
+        return ClipboardPngRead::NotFound;
+    }
+    if unsafe { OpenClipboard(None) }.is_err() {
+        return ClipboardPngRead::NotFound;
+    }
+    let _guard = ClipboardGuard;
+    let Ok(handle) = (unsafe { GetClipboardData(png_format) }) else {
+        return ClipboardPngRead::NotFound;
+    };
+    let hglobal = HGLOBAL(handle.0);
+    let size = unsafe { GlobalSize(hglobal) };
+    if size == 0 {
+        return ClipboardPngRead::NotFound;
+    }
+    if size > MAX_COMPOSE_INLINE_IMAGE_BYTES {
+        return ClipboardPngRead::TooLarge;
+    }
+    let ptr = unsafe { GlobalLock(hglobal) };
+    if ptr.is_null() {
+        return ClipboardPngRead::NotFound;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, size) }.to_vec();
+    unsafe {
+        let _ = GlobalUnlock(hglobal);
+    }
+    ClipboardPngRead::Ok(bytes)
 }

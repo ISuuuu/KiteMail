@@ -25,6 +25,7 @@ impl HylkiApp {
         self.compose_format = ComposeFormat::from_str_lossy(&template.body_format);
         self.compose_quoted_html = None;
         self.compose_preview = false;
+        self.clear_compose_inline_images();
         self.compose_body.update(cx, |s, cx| {
             s.set_value(template.body_text.clone(), window, cx)
         });
@@ -326,6 +327,7 @@ impl HylkiApp {
         // 因代际号变化会被丢弃。
         self.compose_translation = None;
         self.compose_session.compose_translation_generation += 1;
+        self.clear_compose_inline_images();
         #[cfg(windows)]
         {
             if let Some((_, ref host)) = self.compose_preview_webview {
@@ -383,6 +385,7 @@ impl HylkiApp {
         self.compose_session.compose_draft_id = None;
         self.compose_session.compose_in_reply_to.clear();
         self.compose_attachments.clear();
+        self.clear_compose_inline_images();
         self.compose_confirm_discard = false;
         // WP-10-3：正文格式属于会话状态，离开或新开写信一律回到默认格式。
         self.compose_format = ComposeFormat::default();
@@ -701,6 +704,7 @@ impl HylkiApp {
         self.compose_session.compose_draft_id = None;
         self.compose_session.compose_in_reply_to.clear();
         self.compose_attachments.clear();
+        self.clear_compose_inline_images();
         self.compose_confirm_discard = false;
         // WP-10-3：正文格式属于会话状态，离开或新开写信一律回到默认格式。
         self.compose_format = ComposeFormat::default();
@@ -830,6 +834,7 @@ impl HylkiApp {
         self.compose_session.compose_draft_id = None;
         self.compose_session.compose_in_reply_to.clear();
         self.compose_attachments.clear();
+        self.clear_compose_inline_images();
         self.compose_confirm_discard = false;
         // WP-10-3：正文格式属于会话状态，离开或新开写信一律回到默认格式。
         self.compose_format = ComposeFormat::default();
@@ -891,6 +896,7 @@ impl HylkiApp {
         self.compose_session.compose_draft_id = None;
         self.compose_session.compose_in_reply_to = detail.rfc_message_id.clone();
         self.compose_attachments.clear();
+        self.clear_compose_inline_images();
         self.compose_confirm_discard = false;
         // WP-10-3：正文格式属于会话状态，离开或新开写信一律回到默认格式。
         self.compose_format = ComposeFormat::default();
@@ -971,6 +977,7 @@ impl HylkiApp {
             self.compose_body.read(cx).value().as_ref(),
             self.compose_format,
             &self.compose_attachments,
+            &self.compose_session.inline_images,
         )
     }
 
@@ -988,7 +995,7 @@ impl HylkiApp {
             &self.compose_field_text(ComposeAddressField::Bcc, cx),
             self.compose_subject.read(cx).value().as_ref(),
             self.compose_body.read(cx).value().as_ref(),
-            self.compose_attachments.len(),
+            self.compose_attachments.len() + self.compose_session.inline_images.len(),
         );
         compose_dirty_against_snapshot(
             has_content,
@@ -1113,6 +1120,7 @@ impl HylkiApp {
         self.compose_session.compose_draft_id = Some(draft.id);
         self.compose_session.compose_in_reply_to = draft.in_reply_to.clone();
         self.compose_attachments = draft.attachment_paths.clone();
+        self.clear_compose_inline_images();
         self.compose_confirm_discard = false;
         self.compose_attachment_reminder = None;
         self.compose_session.pending_forward_msg_id = None;
@@ -1252,6 +1260,7 @@ pub(crate) fn compute_compose_snapshot_hash(
     body: &str,
     body_format: ComposeFormat,
     attachments: &[String],
+    inline_images: &[ComposeInlineImage],
 ) -> u64 {
     use std::hash::{Hash, Hasher};
 
@@ -1266,6 +1275,12 @@ pub(crate) fn compute_compose_snapshot_hash(
     body.trim().hash(&mut hasher);
     body_format.as_str().hash(&mut hasher);
     attachments.hash(&mut hasher);
+    inline_images.len().hash(&mut hasher);
+    for img in inline_images {
+        img.id.hash(&mut hasher);
+        img.filename.hash(&mut hasher);
+        img.bytes.len().hash(&mut hasher);
+    }
     hasher.finish()
 }
 

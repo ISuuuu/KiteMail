@@ -1070,6 +1070,8 @@ impl HylkiApp {
                 last_compose_translate_target: None,
                 pgp_sign_override: None,
                 pgp_encrypt_override: None,
+                inline_images: Vec::new(),
+                next_inline_image_id: 1,
             },
             reader_session: ReaderSession {
                 selected_detail_rev: 0,

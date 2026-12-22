@@ -853,8 +853,18 @@ pub(crate) struct ComposeQuotedHtml {
     pub(crate) trailing_signature: Option<String>,
 }
 
+/// 写信正文内联图片（剪贴板粘贴或本地插入），发送与预览时按 `kitemail-inline://{id}` 解析。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ComposeInlineImage {
+    pub(crate) id: u32,
+    pub(crate) filename: String,
+    pub(crate) mime: String,
+    pub(crate) bytes: Vec<u8>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ComposeMarkup {
+    Heading,
     Bold,
     Italic,
     Strike,
@@ -863,12 +873,16 @@ pub(crate) enum ComposeMarkup {
     NumberedList,
     Quote,
     CodeBlock,
+    HorizontalRule,
+    Table,
     Link,
+    InlineImage,
 }
 
 impl ComposeMarkup {
     /// 工具条从左到右的排列顺序。
-    pub(crate) const ALL: [ComposeMarkup; 9] = [
+    pub(crate) const ALL: [ComposeMarkup; 13] = [
+        ComposeMarkup::Heading,
         ComposeMarkup::Bold,
         ComposeMarkup::Italic,
         ComposeMarkup::Strike,
@@ -877,12 +891,16 @@ impl ComposeMarkup {
         ComposeMarkup::NumberedList,
         ComposeMarkup::Quote,
         ComposeMarkup::CodeBlock,
+        ComposeMarkup::HorizontalRule,
+        ComposeMarkup::Table,
         ComposeMarkup::Link,
+        ComposeMarkup::InlineImage,
     ];
 
     /// 按钮气泡提示。
     pub(crate) fn hint(self) -> &'static str {
         match self {
+            Self::Heading => "标题 (## 标题)",
             Self::Bold => "加粗 (**文字**)",
             Self::Italic => "斜体 (*文字*)",
             Self::Strike => "删除线 (~~文字~~)",
@@ -891,7 +909,10 @@ impl ComposeMarkup {
             Self::NumberedList => "有序列表 (1. 条目)",
             Self::Quote => "引用 (> 引用)",
             Self::CodeBlock => "代码块 (```)",
+            Self::HorizontalRule => "分割线 (---)",
+            Self::Table => "插入 2×2 表格",
             Self::Link => "插入链接 ([文字](https://))",
+            Self::InlineImage => "插入内联图片 (PNG/JPEG/WebP/GIF)",
         }
     }
 
@@ -899,6 +920,7 @@ impl ComposeMarkup {
     pub(crate) fn wrap(self, selected: &str) -> String {
         let text = if selected.is_empty() {
             match self {
+                Self::Heading => "标题",
                 Self::Bold => "粗体",
                 Self::Italic => "斜体",
                 Self::Strike => "删除线",
@@ -907,12 +929,16 @@ impl ComposeMarkup {
                 Self::NumberedList => "列表项",
                 Self::Quote => "引用内容",
                 Self::CodeBlock => "",
+                Self::HorizontalRule => "",
+                Self::Table => "",
                 Self::Link => "链接文字",
+                Self::InlineImage => "图片",
             }
         } else {
             selected
         };
         match self {
+            Self::Heading => format!("## {text}"),
             Self::Bold => format!("**{text}**"),
             Self::Italic => format!("*{text}*"),
             Self::Strike => format!("~~{text}~~"),
@@ -921,7 +947,12 @@ impl ComposeMarkup {
             Self::NumberedList => number_lines(text),
             Self::Quote => prefix_lines(text, "> "),
             Self::CodeBlock => format!("```\n{text}\n```"),
+            Self::HorizontalRule => "\n---\n".to_string(),
+            Self::Table => {
+                "| 列1 | 列2 |\n| --- | --- |\n| 内容1 | 内容2 |\n| 内容3 | 内容4 |".to_string()
+            }
             Self::Link => format!("[{text}](https://)"),
+            Self::InlineImage => format!("![{text}](kitemail-inline://)"),
         }
     }
 }
@@ -1319,6 +1350,7 @@ pub(crate) struct ComposeWindowSnapshot {
     pub(super) compose_schedule_error: Option<SharedString>,
     pub(super) compose_template_save_open: bool,
     pub(super) compose_attachments: Vec<String>,
+    pub(super) inline_images_summary: Vec<(u32, String, usize)>,
     pub(super) compose_confirm_discard: bool,
     pub(super) compose_autocomplete_field: Option<ComposeAddressField>,
     pub(super) compose_autocomplete_selected: Option<usize>,
@@ -1478,6 +1510,9 @@ pub(crate) struct ComposeSession {
     /// D-04：逐封 OpenPGP 覆盖开关（`None` 沿用账号默认与全局策略；新会话/切换账号时重置）。
     pub(crate) pgp_sign_override: Option<bool>,
     pub(crate) pgp_encrypt_override: Option<bool>,
+    /// 本次写信会话内存中的内联图片列表（发送与预览时按 `kitemail-inline://{id}` 解析）。
+    pub(crate) inline_images: Vec<ComposeInlineImage>,
+    pub(crate) next_inline_image_id: u32,
 }
 
 /// 附件抽屉图片灯箱的加载状态机（对齐附件总览预览，避免失败后永久停在加载中）。

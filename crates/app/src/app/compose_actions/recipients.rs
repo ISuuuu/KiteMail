@@ -44,21 +44,26 @@ impl HylkiApp {
         if body.trim().is_empty() {
             return None;
         }
-        if let Some(ref quoted) = self.compose_quoted_html {
-            return Some(kitemail_mail_core::markup::compose_with_quoted_html(
+        let raw_html = if let Some(ref quoted) = self.compose_quoted_html {
+            kitemail_mail_core::markup::compose_with_quoted_html(
                 &body,
                 self.compose_format,
                 &quoted.separator,
                 &quoted.html,
                 quoted.is_forward,
                 quoted.trailing_signature.as_deref(),
-            ));
+            )
+        } else {
+            kitemail_mail_core::markup::convert(&body, self.compose_format, ComposeFormat::Html)
+        };
+        if self.compose_session.inline_images.is_empty() {
+            Some(raw_html)
+        } else {
+            Some(resolve_inline_images_in_html(
+                &raw_html,
+                &self.compose_session.inline_images,
+            ))
         }
-        Some(kitemail_mail_core::markup::convert(
-            &body,
-            self.compose_format,
-            ComposeFormat::Html,
-        ))
     }
 
     /// WP-10-3：切换正文格式。
@@ -121,6 +126,10 @@ impl HylkiApp {
         cx: &mut Context<Self>,
     ) {
         if !self.compose_format.has_format_toolbar() {
+            return;
+        }
+        if kind == ComposeMarkup::InlineImage {
+            self.pick_inline_image(cx);
             return;
         }
         self.compose_body.update(cx, |state, cx| {
