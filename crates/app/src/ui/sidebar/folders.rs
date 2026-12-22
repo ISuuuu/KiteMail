@@ -554,7 +554,8 @@ fn account_folder_row(
     let drop_folder_path = folder_path.clone();
     h_flex()
         .id(("folder", folder_id))
-        .h(px(NAV_ROW_HEIGHT))
+        .min_h(px(NAV_ROW_HEIGHT))
+        .py_1()
         .pl(px(folder_row_left_padding(depth, has_leading_chevron)))
         .pr_2()
         .gap_2()

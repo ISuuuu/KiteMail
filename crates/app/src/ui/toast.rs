@@ -508,7 +508,7 @@ pub(crate) fn render_send_toast(
                         Button::new(("send-toast-outbox", model.token))
                             .ghost()
                             .compact()
-                            .text_size(px(11.0))
+                            .text_xs()
                             .label("查看发件箱")
                             .on_click(move |_, window, cx| on_view_outbox(window, cx)),
                     ),
@@ -572,12 +572,14 @@ pub(crate) fn render_toast_stack(
         .map(|(idx, toast)| {
             let (icon_name, accent_color, bg_color, border_color) = match toast.kind {
                 ToastKind::Info => (IconName::Info, p.accent, p.surface_raised, p.border),
-                ToastKind::Success => (IconName::CircleCheck, p.accent, p.surface_raised, p.border),
+                ToastKind::Success => {
+                    (IconName::CircleCheck, p.success, p.surface_raised, p.border)
+                }
                 ToastKind::Warning => (
                     IconName::TriangleAlert,
-                    p.danger,
+                    p.warning,
                     p.surface_raised,
-                    p.danger.opacity(0.45),
+                    p.warning.opacity(0.45),
                 ),
                 ToastKind::Error => (
                     IconName::CircleX,

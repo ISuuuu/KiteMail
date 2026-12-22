@@ -69,7 +69,7 @@ pub(super) const NAV_ROW_HEIGHT: f32 = 34.0;
 /// 未读 / 计数胶囊（柔和区分普通与告警状态）。
 pub(super) fn count_pill(
     n: u32,
-    selected: bool,
+    _selected: bool,
     danger: bool,
     palette: &theme::HylkiPalette,
 ) -> gpui_kit::Div {
@@ -77,7 +77,8 @@ pub(super) fn count_pill(
         .rounded_full()
         .px_1p5()
         .min_w(px(20.0))
-        .h(px(18.0))
+        .min_h(px(18.0))
+        .py(px(1.0))
         .flex()
         .items_center()
         .justify_center()
@@ -89,12 +90,9 @@ pub(super) fn count_pill(
             n.to_string()
         }))
         .when(danger, |pill| {
-            pill.bg(palette.danger).text_color(palette.accent_fg)
+            pill.bg(palette.danger).text_color(palette.danger_fg)
         })
-        .when(!danger && selected, |pill| {
-            pill.bg(palette.accent).text_color(palette.accent_fg)
-        })
-        .when(!danger && !selected, |pill| {
+        .when(!danger, |pill| {
             pill.bg(palette.accent).text_color(palette.accent_fg)
         })
 }
@@ -145,7 +143,8 @@ pub(super) fn nav_row(
 ) -> Stateful<Div> {
     let mut row = h_flex()
         .id(id)
-        .h(px(NAV_ROW_HEIGHT))
+        .min_h(px(NAV_ROW_HEIGHT))
+        .py_1()
         .px_2()
         .gap_2()
         .items_center()
@@ -434,7 +433,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                             .label("写邮件")
                             .icon(IconName::Plus)
                             .rounded(px(8.0))
-                            .h(px(38.0))
+                            .min_h(px(38.0))
                             .w_full()
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.start_new_compose(window, cx);
@@ -449,7 +448,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                             .primary()
                             .icon(IconName::ChevronDown)
                             .rounded(px(8.0))
-                            .h(px(38.0))
+                            .min_h(px(38.0))
                             .w(px(28.0))
                             .dropdown_menu(move |menu, _, _| {
                                 let entity_for_templates = entity_for_templates.clone();
@@ -896,7 +895,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                                             ))
                                                             .ghost()
                                                             .compact()
-                                                            .text_size(px(11.0))
+                                                            .text_xs()
                                                             .label(if is_detail_open {
                                                                 "收起"
                                                             } else {

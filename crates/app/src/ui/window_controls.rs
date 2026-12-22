@@ -31,7 +31,7 @@ pub(crate) fn render_standalone_window_controls(
     cx: &App,
 ) -> gpui_kit::AnyElement {
     let p = theme::current(cx);
-    let (text, hover_bg, danger, danger_fg) = (p.text, p.accent_soft(), p.danger, p.accent_fg);
+    let (text, hover_bg, danger, danger_fg) = (p.text, p.accent_soft(), p.danger, p.danger_fg);
     let is_maximized = window.is_maximized();
 
     h_flex()
@@ -103,7 +103,7 @@ pub(crate) fn render_window_controls(
     cx: &mut Context<HylkiApp>,
 ) -> gpui_kit::AnyElement {
     let p = theme::current(cx);
-    let (text, hover_bg, danger, danger_fg) = (p.text, p.accent_soft(), p.danger, p.accent_fg);
+    let (text, hover_bg, danger, danger_fg) = (p.text, p.accent_soft(), p.danger, p.danger_fg);
     let is_maximized = window.is_maximized();
 
     h_flex()
