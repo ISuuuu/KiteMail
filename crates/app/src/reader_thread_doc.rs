@@ -27,6 +27,10 @@ use crate::ui::translate::{
 };
 use crate::webview_dark::{adapt_colors_for_dark, pin_color_scheme};
 
+pub(crate) const WEBVIEW_SANS_FONT: &str =
+    "\"Segoe UI\", \"Microsoft YaHei UI\", system-ui, sans-serif";
+const WEBVIEW_MONO_FONT: &str = "\"Cascadia Mono\", Consolas, ui-monospace, monospace";
+
 pub(crate) struct ThreadCardRenderInput<'a> {
     pub message: &'a ThreadMessage,
     pub is_current: bool,
@@ -319,7 +323,7 @@ fn build_card_frame_html_with_clean_links(
         "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src {img_src}; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\">"
     );
     let style = format!(
-        "<style>:root{{color-scheme:{scheme};zoom:{}%}}html{{display:flow-root!important;height:auto!important;min-height:0!important;overflow-y:hidden!important}}body{{height:auto!important;min-height:0!important}}:where(body){{margin:0;background-color:{bg};color:{fg};font:14px/1.6 system-ui,\"Segoe UI\",sans-serif}}img{{max-width:100%;height:auto}}</style>",
+        "<style>:root{{color-scheme:{scheme};zoom:{}%}}html{{display:flow-root!important;height:auto!important;min-height:0!important;overflow-y:hidden!important}}body{{height:auto!important;min-height:0!important}}:where(body){{margin:0;background-color:{bg};color:{fg};font:14px/1.6 {WEBVIEW_SANS_FONT}}}img{{max-width:100%;height:auto}}</style>",
         zoom_percent.clamp(50, 250)
     );
     let insertion = top_insertion_offset(&html);
@@ -352,6 +356,8 @@ fn container_css(ctx: &ThreadDocContext<'_>) -> String {
     let ui_scale = config::clamp_ui_text_scale(ctx.ui_text_scale_percent) as f32 / 100.0;
     let base_px = 14.0 * ui_scale;
     let small_px = 12.0 * ui_scale;
+    let xs_px = (11.0 * ui_scale).max(10.0);
+    let menu_px = (13.0 * ui_scale).max(11.0);
     let zoom_scale = ctx.zoom_percent.clamp(50, 250) as f32 / 100.0;
     let raw_font_px = (12.0 * zoom_scale).max(10.0);
     let star_hex = format!("#{:06x}", theme::STAR_GOLD);
@@ -371,10 +377,11 @@ fn container_css(ctx: &ThreadDocContext<'_>) -> String {
 :root{{color-scheme:{scheme};--km-canvas:{canvas};--km-card:{card_bg};--km-raised:{raised};\
 --km-border:{border};--km-text:{text};--km-muted:{muted};--km-accent:{accent};\
 --km-accent-border:{accent_border};--km-accent-soft:{accent_soft};--km-danger:{danger};\
---km-danger-border:{danger_border};--km-danger-bg:{danger_bg};--km-star:{star_hex};}}\
+--km-danger-border:{danger_border};--km-danger-bg:{danger_bg};--km-star:{star_hex};\
+--km-ui-xs:{xs_px:.2}px;--km-ui-small:{small_px:.2}px;--km-ui-menu:{menu_px:.2}px;--km-font-sans:{WEBVIEW_SANS_FONT};}}\
 *{{box-sizing:border-box;}}\
 html,body{{margin:0;padding:0;background:var(--km-canvas);color:var(--km-text);\
-font:{base_px:.2}px/1.5 system-ui,\"Segoe UI\",sans-serif;}}\
+font:{base_px:.2}px/1.5 var(--km-font-sans);}}\
 body{{padding:12px 24px 24px;}}\
 ::-webkit-scrollbar{{width:8px;height:8px;}}\
 ::-webkit-scrollbar-thumb{{background:{scroll_thumb};border-radius:4px;}}\
@@ -436,7 +443,7 @@ border-radius:6px;padding:4px 10px;font-size:{small_px:.2}px;cursor:pointer;line
 iframe.km-frame{{width:100%;border:0;display:block;min-height:24px;visibility:hidden;}}\
 iframe.km-frame.km-live{{visibility:visible;}}\
 .km-raw{{margin:0;padding:12px;border-radius:8px;background:var(--km-canvas);border:1px solid var(--km-border);\
-font-family:ui-monospace,Consolas,monospace;font-size:{raw_font_px:.2}px;white-space:pre-wrap;overflow-wrap:anywhere;}}\
+font-family:{WEBVIEW_MONO_FONT};font-size:{raw_font_px:.2}px;white-space:pre-wrap;overflow-wrap:anywhere;}}\
 .km-loading{{padding:20px 0;text-align:center;font-size:{base_px:.2}px;color:var(--km-muted);}}\
 .km-atts{{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding-top:10px;border-top:1px solid var(--km-border);}}\
 .km-att-chip{{display:inline-flex;align-items:center;gap:8px;padding:4px 8px;border-radius:8px;\
@@ -454,7 +461,7 @@ padding:6px 10px;border-radius:6px;font-size:{small_px:.2}px;cursor:pointer;line
 .km-menu-sep{{height:1px;background:var(--km-border);margin:3px 6px;}}\
 .km-link-preview{{position:fixed;left:12px;bottom:10px;z-index:9998;max-width:75vw;\
 padding:4px 10px;border-radius:6px;background:var(--km-raised);border:1px solid var(--km-border);\
-color:var(--km-muted);font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;\
+color:var(--km-muted);font-size:var(--km-ui-xs,11px);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;\
 pointer-events:none;opacity:0;transition:opacity 100ms ease;}}\
 .km-link-preview.on{{opacity:1;}}\
 "
@@ -1759,5 +1766,64 @@ mod tests {
         let html_always_rcpts = String::from_utf8(bytes_always_rcpts).unwrap();
         assert!(!html_always_rcpts.contains("data-rcpts-toggle=\"1\""));
         assert!(html_always_rcpts.contains("<div class=\"km-rcpts\"><div>收件人："));
+    }
+
+    #[test]
+    fn thread_doc_uses_unified_windows_fonts_and_scaled_ui_css_vars() {
+        let palette = crate::theme::palette_for("system", false);
+        let msg = sample_thread_msg(7, Some("<p>Font test</p>"), "Font test");
+        let detail = sample_detail(vec![msg.clone()]);
+        let input = ThreadCardRenderInput {
+            message: &msg,
+            is_current: true,
+            is_collapsed: false,
+            show_raw_source: false,
+            block_remote: true,
+            card_dark: false,
+            card_pending: false,
+            eml_exporting: false,
+            spoof: SpoofWarning::unverified(),
+            unsubscribe_url: None,
+            receipt_card: ReceiptCardState::default(),
+            translation: None,
+            encrypted: false,
+        };
+        let inputs = [input];
+        let render = |scale: u32| -> String {
+            let ctx = ThreadDocContext {
+                detail: &detail,
+                cards: &inputs,
+                palette: &palette,
+                app_dark_mode: false,
+                zoom_percent: 100,
+                ui_text_scale_percent: scale,
+                date_style: "relative",
+                clock_style: "24h",
+                show_remote_banner: true,
+                always_show_recipients: false,
+                card_attachments: true,
+                demo_mode: false,
+                initial_anchor: None,
+                translation_engine: None,
+            };
+            String::from_utf8(build_thread_document(&ctx).0).unwrap()
+        };
+
+        let html_100 = render(100);
+        assert!(html_100.contains("--km-ui-xs:11.00px;"));
+        assert!(html_100.contains("--km-ui-small:12.00px;"));
+        assert!(html_100.contains("--km-ui-menu:13.00px;"));
+        assert!(html_100.contains(&format!("--km-font-sans:{WEBVIEW_SANS_FONT};")));
+        assert!(html_100.contains("font:14.00px/1.5 var(--km-font-sans);"));
+        assert!(html_100.contains(&format!("font-family:{WEBVIEW_MONO_FONT};")));
+        assert!(html_100.contains("font-size:var(--km-ui-xs,11px);"));
+
+        let html_150 = render(150);
+        assert!(html_150.contains("--km-ui-xs:16.50px;"));
+        assert!(html_150.contains("--km-ui-small:18.00px;"));
+        assert!(html_150.contains("--km-ui-menu:19.50px;"));
+
+        let (frame_doc, _) = build_card_frame_html("Hi", Some("<p>Hi</p>"), true, false, 100);
+        assert!(frame_doc.contains(&format!("font:14px/1.6 {WEBVIEW_SANS_FONT}}}")));
     }
 }

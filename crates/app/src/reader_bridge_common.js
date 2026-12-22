@@ -168,7 +168,7 @@ var __kmBridge = (() => {
             "padding:4px 10px;border-radius:6px;background:var(--km-raised,Canvas);" +
             "border:1px solid var(--km-border,rgba(128,128,128,.35));" +
             "box-shadow:0 2px 8px rgba(0,0,0,.15);color:var(--km-muted,CanvasText);" +
-            "font:11px/1.35 system-ui,sans-serif;white-space:nowrap;overflow:hidden;" +
+            "font:var(--km-ui-xs,11px)/1.35 var(--km-font-sans,\"Segoe UI\",\"Microsoft YaHei UI\",system-ui,sans-serif);white-space:nowrap;overflow:hidden;" +
             "text-overflow:ellipsis;pointer-events:none;opacity:0;transition:opacity 100ms ease;}" +
             ".km-link-preview.on{opacity:1;}";
         (document.documentElement || document.body).appendChild(style);
@@ -350,7 +350,7 @@ var __kmBridge = (() => {
         if (btnStyle) {
             cssSetCssText.call(
                 btnStyle,
-                "display:inline-flex;align-items:center;margin:10px 0 6px;padding:3px 10px;border-radius:999px;border:1px solid rgba(128,128,128,0.35);background:rgba(128,128,128,0.12);color:inherit;font:12px/1.4 system-ui,sans-serif;cursor:pointer;"
+                "display:inline-flex;align-items:center;margin:10px 0 6px;padding:3px 10px;border-radius:999px;border:1px solid rgba(128,128,128,0.35);background:rgba(128,128,128,0.12);color:inherit;font:var(--km-ui-small,12px)/1.4 var(--km-font-sans,\"Segoe UI\",\"Microsoft YaHei UI\",system-ui,sans-serif);cursor:pointer;"
             );
         }
         nodeInsertBefore.call(root, btn, box);
@@ -433,7 +433,7 @@ var __kmBridge = (() => {
             ".km-ctx-menu{position:fixed;z-index:99999;min-width:116px;padding:4px;border-radius:8px;" +
             "display:flex;flex-direction:column;gap:2px;background:Canvas;color:CanvasText;" +
             "border:1px solid rgba(128,128,128,.4);box-shadow:0 6px 20px rgba(0,0,0,.22);" +
-            "font:13px/1.35 system-ui,sans-serif;}" +
+            "font:var(--km-ui-menu,13px)/1.35 var(--km-font-sans,\"Segoe UI\",\"Microsoft YaHei UI\",system-ui,sans-serif);}" +
             ".km-ctx-menu button{appearance:none;border:0;background:transparent;color:inherit;" +
             "text-align:left;padding:6px 12px;border-radius:6px;font:inherit;cursor:pointer;white-space:nowrap;}" +
             ".km-ctx-menu button:hover{background:rgba(128,128,128,.18);}" +
