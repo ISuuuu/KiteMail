@@ -2565,6 +2565,206 @@ fn worker_propagates_request_id_on_query_responses() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn find_enabled_contact_source_validates_existence_and_enabled_state() {
+    let sources = vec![
+        config::ContactSourceEntry {
+            id: 1,
+            name: "工作地址簿".to_string(),
+            server_url: "https://dav.example.com/work".to_string(),
+            enabled: true,
+            ..config::ContactSourceEntry::default()
+        },
+        config::ContactSourceEntry {
+            id: 2,
+            name: "停用源".to_string(),
+            server_url: "https://dav.example.com/old".to_string(),
+            enabled: false,
+            ..config::ContactSourceEntry::default()
+        },
+        config::ContactSourceEntry {
+            id: 3,
+            name: "   ".to_string(),
+            server_url: "https://dav.example.com/unnamed".to_string(),
+            enabled: false,
+            ..config::ContactSourceEntry::default()
+        },
+    ];
+
+    let found = find_enabled_contact_source(&sources, 1).expect("enabled source");
+    assert_eq!(found.name, "工作地址簿");
+
+    let missing = find_enabled_contact_source(&sources, 99).unwrap_err();
+    assert!(missing.contains("99"));
+
+    let disabled = find_enabled_contact_source(&sources, 2).unwrap_err();
+    assert!(disabled.contains("停用源"));
+    assert!(disabled.contains("已禁用"));
+
+    let disabled_unnamed = find_enabled_contact_source(&sources, 3).unwrap_err();
+    assert!(disabled_unnamed.contains("https://dav.example.com/unnamed"));
+}
+
+#[test]
+fn worker_rejects_remote_contact_writes_for_missing_disabled_or_empty_href() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "hylki-worker-carddav-write-{}-{unique}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut prefs = config::AppPreferences::default();
+    prefs.contact_sources.push(config::ContactSourceEntry {
+        id: 2,
+        name: "已停用测试源".to_string(),
+        server_url: "https://dav.example.com".to_string(),
+        enabled: false,
+        ..config::ContactSourceEntry::default()
+    });
+    config::save_preferences_in(&dir, &prefs).unwrap();
+
+    let worker = MailWorkerHandle::spawn(dir.clone()).unwrap();
+    worker
+        .send_checked(MailRequest::SaveRemoteContact {
+            source_id: 999,
+            existing_href: None,
+            existing_etag: None,
+            contact: crate::UserContact {
+                email: "alice@example.com".to_string(),
+                display_name: "Alice".to_string(),
+                ..crate::UserContact::default()
+            },
+        })
+        .unwrap();
+    worker
+        .send_checked(MailRequest::SaveRemoteContact {
+            source_id: 2,
+            existing_href: None,
+            existing_etag: None,
+            contact: crate::UserContact {
+                email: "bob@example.com".to_string(),
+                display_name: "Bob".to_string(),
+                ..crate::UserContact::default()
+            },
+        })
+        .unwrap();
+    worker
+        .send_checked(MailRequest::DeleteRemoteContact {
+            source_id: 2,
+            href: "   ".to_string(),
+            etag: None,
+        })
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut failures = Vec::new();
+    while failures.len() < 3 {
+        assert!(Instant::now() < deadline, "等待远端联系人校验失败事件超时");
+        for evt in worker.drain_events() {
+            if let WorkerEvent::RemoteContactWriteFailed { source_id, message } = evt {
+                failures.push((source_id, message));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    assert!(failures
+        .iter()
+        .any(|(id, m)| *id == 999 && m.contains("未找到")));
+    assert!(failures
+        .iter()
+        .any(|(id, m)| *id == 2 && m.contains("已禁用")));
+    assert!(failures
+        .iter()
+        .any(|(id, m)| *id == 2 && m.contains("缺少要删除的远端联系人地址")));
+
+    worker.send_checked(MailRequest::PrepareQuit).unwrap();
+    let quit_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < quit_deadline {
+        if worker
+            .drain_events()
+            .into_iter()
+            .any(|e| matches!(e, WorkerEvent::QuitPrepared { .. }))
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(worker);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn list_known_contacts_scoped_populates_remote_metadata_and_extended_fields() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir =
+        std::env::temp_dir().join(format!("hylki-remote-meta-{}-{unique}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut cache = CacheStore::open_for_data_dir(&dir).unwrap();
+    cache
+        .upsert_remote_contact(
+            7,
+            &crate::cache::global_db::RemoteContactRow {
+                remote_uid: "uid-1".to_string(),
+                href: "https://dav.example.com/books/alice.vcf".to_string(),
+                etag: "\"etag-v1\"".to_string(),
+                display_name: "Alice Remote".to_string(),
+                email: "alice@example.com".to_string(),
+                phone: "13800001111".to_string(),
+                notes: "远端备注".to_string(),
+                organization: "Acme Corp".to_string(),
+                job_title: "Lead Engineer".to_string(),
+                birthday: "1992-05-06".to_string(),
+            },
+        )
+        .unwrap();
+    cache
+        .upsert_user_contact(&crate::UserContact {
+            id: 0,
+            email: "local@example.com".to_string(),
+            display_name: "Local User".to_string(),
+            notes: "本地备注".to_string(),
+            ..crate::UserContact::default()
+        })
+        .unwrap();
+
+    let items = cache
+        .list_known_contacts_scoped("", 0, 50, false, &[7])
+        .unwrap();
+    let alice = items
+        .iter()
+        .find(|c| c.email == "alice@example.com")
+        .expect("remote contact should be present");
+    assert!(alice.remote_synced);
+    assert_eq!(alice.remote_source_id, Some(7));
+    assert_eq!(alice.remote_href, "https://dav.example.com/books/alice.vcf");
+    assert_eq!(alice.remote_etag, "\"etag-v1\"");
+    assert_eq!(alice.notes, "远端备注");
+    assert_eq!(alice.organization, "Acme Corp");
+    assert_eq!(alice.job_title, "Lead Engineer");
+    assert_eq!(alice.birthday, "1992-05-06");
+
+    let local = items
+        .iter()
+        .find(|c| c.email == "local@example.com")
+        .expect("local contact should be present");
+    assert!(!local.remote_synced);
+    assert_eq!(local.remote_source_id, None);
+    assert!(local.remote_href.is_empty());
+    assert!(local.remote_etag.is_empty());
+
+    drop(cache);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn event_sender_guarantees_critical_events_under_backpressure() {
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);

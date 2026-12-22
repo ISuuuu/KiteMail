@@ -183,6 +183,15 @@ pub struct KnownContact {
     /// 审计第 20 项：来自 CardDAV 远端同步（`remote_contacts` 缓存，非邮件派生）。
     #[serde(default)]
     pub remote_synced: bool,
+    /// CardDAV 远端同步来源 ID（仅来自 `remote_contacts` 的联系人有值）。
+    #[serde(default)]
+    pub remote_source_id: Option<u32>,
+    /// CardDAV 远端资源地址（href）。
+    #[serde(default)]
+    pub remote_href: String,
+    /// CardDAV 远端版本标签（ETag，用于 `If-Match` 并发冲突保护）。
+    #[serde(default)]
+    pub remote_etag: String,
 }
 
 /// 审计第 20 项：联系人聚合来源。自动收集开关只控制「邮件派生」是否进入

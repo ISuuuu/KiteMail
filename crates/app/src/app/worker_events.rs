@@ -1775,6 +1775,58 @@ impl HylkiApp {
                     self.push_toast("contacts-imported", ToastKind::Success, msg, None, cx);
                     cx.notify();
                 }
+                WorkerEvent::RemoteContactSaved {
+                    source_id: _,
+                    email,
+                    display_name,
+                } => {
+                    let who = if display_name.trim().is_empty() {
+                        email
+                    } else {
+                        format!("{display_name} ({email})")
+                    };
+                    let msg = format!("已同步保存联系人至服务器：{who}");
+                    if let Some(ref c) = self.contacts {
+                        let m = msg.clone();
+                        c.update(cx, |state, cx| {
+                            state.set_feedback(true, m);
+                            cx.notify();
+                        });
+                    }
+                    self.push_toast("remote-contact-saved", ToastKind::Success, msg, None, cx);
+                    cx.notify();
+                }
+                WorkerEvent::RemoteContactDeleted { .. } => {
+                    let msg = "已从服务器删除联系人".to_string();
+                    if let Some(ref c) = self.contacts {
+                        let m = msg.clone();
+                        c.update(cx, |state, cx| {
+                            state.set_feedback(true, m);
+                            cx.notify();
+                        });
+                    }
+                    self.push_toast("remote-contact-deleted", ToastKind::Success, msg, None, cx);
+                    cx.notify();
+                }
+                WorkerEvent::RemoteContactWriteFailed {
+                    source_id: _,
+                    message,
+                } => {
+                    let kind = if message.contains("412") {
+                        ToastKind::Warning
+                    } else {
+                        ToastKind::Error
+                    };
+                    if let Some(ref c) = self.contacts {
+                        let m = message.clone();
+                        c.update(cx, |state, cx| {
+                            state.set_feedback(false, m);
+                            cx.notify();
+                        });
+                    }
+                    self.push_toast("remote-contact-failed", kind, message, None, cx);
+                    cx.notify();
+                }
                 WorkerEvent::ThreadChildrenLoaded {
                     head_message_id,
                     children,
