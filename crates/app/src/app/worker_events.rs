@@ -32,9 +32,7 @@ impl HylkiApp {
         let mut folders_updated = false;
         let mut reload_view_after_folder_sync = false;
         let mut refresh_thread_accounts: HashSet<u32> = HashSet::new();
-        let mut total_new_unread: u32 = 0;
-        let mut notify_account_id: Option<u32> = None;
-        let mut latest_unread_preview: Option<NotifyPreview> = None;
+        let mut incoming_new_mails: Vec<kitemail_mail_core::NewInboxMail> = Vec::new();
 
         for evt in events {
             // 发信提示音只在 worker 确认服务端已接收（`DraftSent`）后播放一次；
@@ -142,7 +140,9 @@ impl HylkiApp {
                     self.list_session.poll_last_sync.remove(&account_id);
                     self.folders_by_account.remove(&account_id);
                     self.outbox_by_account.remove(&account_id);
-                    self.list_session.last_unread_by_account.remove(&account_id);
+                    self.list_session
+                        .notified_inbox_dedup
+                        .remove_account(account_id);
                     self.list_session
                         .unread_session_retained_ids
                         .retain(|_, aid| *aid != account_id);
@@ -253,22 +253,6 @@ impl HylkiApp {
                     account_id,
                     folders,
                 } => {
-                    let inbox_unread: u32 = folders
-                        .iter()
-                        .filter(|f| {
-                            f.path.eq_ignore_ascii_case("INBOX") || f.name.contains("收件箱")
-                        })
-                        .map(|f| f.unread_count)
-                        .sum();
-                    let delta = detect_new_unread(
-                        &mut self.list_session.last_unread_by_account,
-                        account_id,
-                        inbox_unread,
-                    );
-                    if delta > 0 {
-                        total_new_unread = total_new_unread.saturating_add(delta);
-                        notify_account_id = Some(account_id);
-                    }
                     let selected_removed = folder_selection_removed(
                         self.current_view,
                         self.selected_folder_id,
@@ -309,31 +293,18 @@ impl HylkiApp {
                     self.list_session.backfill.on_scope_refresh();
                     self.with_settings_window(cx, |_, _, cx| cx.notify());
                 }
+                WorkerEvent::NewInboxMessages {
+                    account_id: _,
+                    folder_id: _,
+                    messages,
+                } => {
+                    let fresh = self
+                        .list_session
+                        .notified_inbox_dedup
+                        .filter_and_record(messages);
+                    incoming_new_mails.extend(fresh);
+                }
                 WorkerEvent::MessagesPageLoaded { request_id, page } => {
-                    if latest_unread_preview.is_none() {
-                        if let Some(msg) = page.items.iter().find(|m| m.unread) {
-                            let (name, email) = split_sender(&msg.sender);
-                            let from = if name.is_empty() {
-                                if email.is_empty() {
-                                    msg.sender.clone()
-                                } else {
-                                    email
-                                }
-                            } else {
-                                name
-                            };
-                            latest_unread_preview = Some(NotifyPreview {
-                                sender: from,
-                                subject: msg.subject.clone(),
-                                reference: MailNotificationRef::new(
-                                    msg.account_id,
-                                    msg.folder_id,
-                                    msg.id,
-                                    msg.uid,
-                                ),
-                            });
-                        }
-                    }
                     let cross_folder_search = !self.effective_list_query().trim().is_empty()
                         && self.search_scope == SearchScope::AllFolders;
                     let unsolicited_matches = !cross_folder_search
@@ -2095,7 +2066,7 @@ impl HylkiApp {
                     if ok {
                         self.folders_by_account.clear();
                         self.outbox_by_account.clear();
-                        self.list_session.last_unread_by_account.clear();
+                        self.list_session.notified_inbox_dedup.clear();
                         self.clear_selected_message();
                         self.reader_session.selected_message_is_placeholder = false;
                         self.selected_message_ids.clear();
@@ -2291,72 +2262,88 @@ impl HylkiApp {
         if folders_updated {
             if let Some(ref tray) = self.tray {
                 tray.set_tooltip(tray::format_tray_tooltip(self.unified_unread_count()));
-                if total_new_unread > 0 && self.prefs.desktop_notifications && !self.demo_mode {
-                    let account_label = notify_account_id
-                        .map(|id| self.account_email_for(id))
-                        .filter(|s| !s.is_empty());
-                    let (sender, subject) = match latest_unread_preview.as_ref() {
-                        Some(preview) => (
-                            Some(preview.sender.as_str()),
-                            Some(preview.subject.as_str()),
-                        ),
-                        None => (None, None),
-                    };
-                    let (title, body) = tray::format_new_mail_notification(
-                        total_new_unread,
-                        sender,
-                        subject,
-                        account_label,
-                        self.prefs.notification_show_content && !self.app_locked,
-                    );
-                    // 提示音按通知批次播放一次：`total_new_unread` 已把本批多封
-                    // 新信合并成一条气泡，这里不再逐封触发。气泡恒要求系统静音，
-                    // 声音只由应用按随包音源播放（开关关闭时完全不出声）。
-                    let sound_plan = sound::new_mail_plan(self.prefs.notification_sound_enabled);
-                    // 审计第 16 项：单封新邮件且引用与通知账号一致时走 WinRT toast；
-                    // 与动作按钮解耦（无按钮 / 锁定时仍走 Toast，点击主体可直达或
-                    // 唤起锁屏密码框）。动作按钮按偏好、单封与未锁定独立裁剪
-                    // （最多 3 个）；多封合并通知只显示摘要、不带动作。
-                    let actions = sysnotify::select_notification_actions(
-                        &NotificationButtons::from_list(&self.prefs.notification_buttons),
-                    );
-                    let reference = latest_unread_preview.as_ref().and_then(|preview| {
-                        if notify_account_id == Some(preview.reference.account_id) {
-                            Some(preview.reference.clone())
-                        } else {
-                            None
-                        }
-                    });
-                    let use_toast = reference
-                        .as_ref()
-                        .is_some_and(|r| sysnotify::should_use_toast(total_new_unread, Some(r)));
-                    let toast_actions: Vec<NotificationButton> =
-                        if reference.as_ref().is_some_and(|r| {
-                            sysnotify::should_render_action_buttons(
-                                total_new_unread,
-                                Some(r),
-                                self.app_locked,
-                                &actions,
-                            )
-                        }) {
-                            actions
-                        } else {
-                            Vec::new()
-                        };
-                    if let (true, Some(reference)) = (use_toast, reference.as_ref()) {
-                        tray.show_notification_with_actions(
-                            &title,
-                            &body,
-                            sound_plan.balloon_silent,
-                            &toast_actions,
-                            reference,
-                        );
+            }
+        }
+        if !incoming_new_mails.is_empty() && self.prefs.desktop_notifications && !self.demo_mode {
+            if let Some(ref tray) = self.tray {
+                let delta = incoming_new_mails.len().min(u32::MAX as usize) as u32;
+                let newest = incoming_new_mails
+                    .iter()
+                    .max_by_key(|m| (m.date_ts, m.uid))
+                    .expect("incoming_new_mails non-empty");
+                let (name, email) = split_sender(&newest.sender);
+                let from = if name.is_empty() {
+                    if email.is_empty() {
+                        newest.sender.as_str()
                     } else {
-                        tray.show_notification(&title, &body, sound_plan.balloon_silent);
+                        email.as_str()
                     }
-                    if sound_plan.play {
-                        sound::play_new_mail(&self.prefs.notification_sound);
-                    }
+                } else {
+                    name.as_str()
+                };
+                let account_label =
+                    Some(self.account_email_for(newest.account_id)).filter(|s| !s.is_empty());
+                let (title, body) = tray::format_new_mail_notification(
+                    delta,
+                    Some(from),
+                    Some(newest.subject.as_str()),
+                    account_label,
+                    self.prefs.notification_show_content && !self.app_locked,
+                );
+                // 提示音按通知批次播放一次：`delta` 已把本批多封
+                // 新信合并成一条通知，这里不再逐封触发。气泡恒要求系统静音，
+                // 声音只由应用按随包音源播放（开关关闭时完全不出声）。
+                let sound_plan = sound::new_mail_plan(self.prefs.notification_sound_enabled);
+                // 审计第 16 项：单封新邮件走 WinRT toast；
+                // 与动作按钮解耦（无按钮 / 锁定时仍走 Toast，点击主体可直达或
+                // 唤起锁屏密码框）。动作按钮按偏好、单封与未锁定独立裁剪
+                // （最多 3 个）；多封合并通知只显示摘要、不带动作。
+                let actions = sysnotify::select_notification_actions(
+                    &NotificationButtons::from_list(&self.prefs.notification_buttons),
+                );
+                let reference = MailNotificationRef::new(
+                    newest.account_id,
+                    newest.folder_id,
+                    newest.message_id,
+                    newest.uid,
+                );
+                let use_toast = sysnotify::should_use_toast(delta, Some(&reference));
+                let toast_actions: Vec<NotificationButton> =
+                    if sysnotify::should_render_action_buttons(
+                        delta,
+                        Some(&reference),
+                        self.app_locked,
+                        &actions,
+                    ) {
+                        actions
+                    } else {
+                        Vec::new()
+                    };
+                crate::app_log::log(
+                    "INFO",
+                    "sysnotify",
+                    &format!(
+                        "触发新邮件通知: account_id={}, folder_id={}, uid={}, count={}, channel={}",
+                        newest.account_id,
+                        newest.folder_id,
+                        newest.uid,
+                        delta,
+                        if use_toast { "toast" } else { "balloon" }
+                    ),
+                );
+                if use_toast {
+                    tray.show_notification_with_actions(
+                        &title,
+                        &body,
+                        sound_plan.balloon_silent,
+                        &toast_actions,
+                        &reference,
+                    );
+                } else {
+                    tray.show_notification(&title, &body, sound_plan.balloon_silent);
+                }
+                if sound_plan.play {
+                    sound::play_new_mail(&self.prefs.notification_sound);
                 }
             }
         }
@@ -2782,19 +2769,6 @@ pub(crate) fn refresh_poll_schedule(
         }
     }
     next
-}
-
-pub(crate) fn detect_new_unread(
-    prev_by_account: &mut BTreeMap<u32, u32>,
-    account_id: u32,
-    current_inbox_unread: u32,
-) -> u32 {
-    let delta = match prev_by_account.get(&account_id).copied() {
-        Some(prev) if current_inbox_unread > prev => current_inbox_unread - prev,
-        _ => 0,
-    };
-    prev_by_account.insert(account_id, current_inbox_unread);
-    delta
 }
 
 /// 该事件是否为「worker 已确认服务端接收」的发信终态。

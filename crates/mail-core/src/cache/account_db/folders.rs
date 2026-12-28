@@ -4,8 +4,9 @@ use rusqlite::{params, OptionalExtension};
 
 use super::{delete_attachment_files, AccountDb, FolderRoleKind};
 use crate::cache::{
-    collect_attachment_paths, is_junk_folder, is_trash_folder, RemoteFolder, ARCHIVE_FOLDER_MATCH,
-    JUNK_FOLDER_MATCH, SENT_FOLDER_MATCH, SPAM_FOLDER_MATCH, TRASH_FOLDER_MATCH,
+    collect_attachment_paths, is_junk_folder, is_trash_folder, InboxNotifyBaseline, RemoteFolder,
+    ARCHIVE_FOLDER_MATCH, JUNK_FOLDER_MATCH, SENT_FOLDER_MATCH, SPAM_FOLDER_MATCH,
+    TRASH_FOLDER_MATCH,
 };
 use crate::config::SpecialFoldersConfig;
 use crate::FolderSummary;
@@ -449,6 +450,134 @@ impl AccountDb {
             .map_err(|e| format!("读取缓存 UID 失败: {e}"))?;
         rows.collect::<Result<HashSet<u32>, _>>()
             .map_err(|e| format!("读取缓存 UID 失败: {e}"))
+    }
+
+    pub(crate) fn inbox_notify_baseline(
+        &self,
+        local_folder_id: u32,
+    ) -> Result<Option<InboxNotifyBaseline>, String> {
+        let folder_row: Option<(u32, bool)> = self
+            .mail_conn
+            .query_row(
+                "SELECT uid_validity, (UPPER(path) = 'INBOX' OR is_inbox = 1 OR name = '收件箱') FROM folders WHERE id = ?1",
+                params![local_folder_id],
+                |row| Ok((row.get::<_, u32>(0)?, row.get::<_, i32>(1)? != 0)),
+            )
+            .optional()
+            .map_err(|e| format!("读取文件夹 UIDVALIDITY 失败: {e}"))?;
+        let Some((uid_validity, is_inbox)) = folder_row else {
+            return Ok(None);
+        };
+        if !is_inbox {
+            return Ok(None);
+        }
+        let mut stmt = self
+            .mail_conn
+            .prepare("SELECT id, uid, date_ts FROM messages WHERE folder_id = ?1")
+            .map_err(|e| format!("读取新信通知基线失败: {e}"))?;
+        let rows = stmt
+            .query_map(params![local_folder_id], |row| {
+                Ok((
+                    row.get::<_, u32>(0)?,
+                    row.get::<_, u32>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(|e| format!("遍历新信通知基线失败: {e}"))?;
+        let mut existing_local_ids = HashSet::new();
+        let mut max_uid = 0u32;
+        let mut min_date_ts = 0i64;
+        for row in rows {
+            let (local_id, uid, date_ts) = row.map_err(|e| format!("解析新信通知基线失败: {e}"))?;
+            existing_local_ids.insert(local_id);
+            if uid > max_uid {
+                max_uid = uid;
+            }
+            if date_ts > 0 && (min_date_ts == 0 || date_ts < min_date_ts) {
+                min_date_ts = date_ts;
+            }
+        }
+        Ok(Some(InboxNotifyBaseline {
+            uid_validity,
+            max_uid,
+            min_date_ts,
+            existing_local_ids,
+        }))
+    }
+
+    pub(crate) fn list_new_unread_inbox_mails(
+        &self,
+        local_folder_id: u32,
+        global_folder_id: u32,
+        baseline: &InboxNotifyBaseline,
+        require_uid_gt_max: bool,
+        min_allowed_date_ts: Option<i64>,
+    ) -> Result<Vec<crate::NewInboxMail>, String> {
+        let after_validity: Option<u32> = self
+            .mail_conn
+            .query_row(
+                "SELECT uid_validity FROM folders WHERE id = ?1",
+                params![local_folder_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("读取同步后文件夹 UIDVALIDITY 失败: {e}"))?;
+        let Some(after_validity) = after_validity else {
+            return Ok(Vec::new());
+        };
+        if baseline.uid_validity != 0 && after_validity != baseline.uid_validity {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self
+            .mail_conn
+            .prepare(
+                "
+                SELECT id, uid, message_id, remote_id, sender, subject, date_ts
+                FROM messages
+                WHERE folder_id = ?1 AND unread = 1
+                ORDER BY date_ts DESC, uid DESC
+                ",
+            )
+            .map_err(|e| format!("查询新未读邮件失败: {e}"))?;
+        let rows = stmt
+            .query_map(params![local_folder_id], |row| {
+                Ok((
+                    row.get::<_, u32>(0)?,
+                    row.get::<_, u32>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, i64>(6)?,
+                ))
+            })
+            .map_err(|e| format!("遍历新未读邮件失败: {e}"))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (local_id, uid, rfc_message_id, remote_id, sender, subject, date_ts) =
+                row.map_err(|e| format!("解析新未读邮件失败: {e}"))?;
+            if baseline.existing_local_ids.contains(&local_id) {
+                continue;
+            }
+            if require_uid_gt_max && baseline.max_uid > 0 && uid <= baseline.max_uid {
+                continue;
+            }
+            if min_allowed_date_ts.is_some_and(|floor| date_ts > 0 && date_ts < floor) {
+                continue;
+            }
+            out.push(crate::NewInboxMail {
+                account_id: self.account_id,
+                folder_id: global_folder_id,
+                message_id: self.encode(local_id)?,
+                uid,
+                rfc_message_id,
+                remote_id,
+                sender,
+                subject,
+                date_ts,
+            });
+        }
+        Ok(out)
     }
 
     /// 列出本账号某文件夹内已缓存邮件的 `(邮件 ID, 发件人)`，供屏蔽名单存量扫描使用。

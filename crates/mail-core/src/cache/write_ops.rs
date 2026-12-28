@@ -5,7 +5,8 @@ use super::account_db;
 use super::coordinator::StorageLeaseKind;
 use super::id_codec::decode_scoped_id;
 use super::types::{
-    AttachmentRecord, CachedAttachmentInput, CachedHeaderInput, FilterCandidateRow, RemoteFolder,
+    AttachmentRecord, CachedAttachmentInput, CachedHeaderInput, FilterCandidateRow,
+    InboxNotifyBaseline, RemoteFolder,
 };
 use super::{CacheStore, FolderRemoteCursor};
 use crate::{AttachmentMeta, FolderSummary};
@@ -201,6 +202,41 @@ impl CacheStore {
             return Ok(HashSet::new());
         };
         db.folder_cached_uids(local_fid)
+    }
+
+    pub(crate) fn inbox_notify_baseline(
+        &self,
+        folder_id: u32,
+    ) -> Result<Option<InboxNotifyBaseline>, String> {
+        let Some((account_id, local_fid)) = self.resolve_scoped_account(folder_id)? else {
+            return Ok(None);
+        };
+        let Some(db) = self.open_existing_account_for_read(account_id)? else {
+            return Ok(None);
+        };
+        db.inbox_notify_baseline(local_fid)
+    }
+
+    pub(crate) fn list_new_unread_inbox_mails(
+        &self,
+        folder_id: u32,
+        baseline: &InboxNotifyBaseline,
+        require_uid_gt_max: bool,
+        min_allowed_date_ts: Option<i64>,
+    ) -> Result<Vec<crate::NewInboxMail>, String> {
+        let Some((account_id, local_fid)) = self.resolve_scoped_account(folder_id)? else {
+            return Ok(Vec::new());
+        };
+        let Some(db) = self.open_existing_account_for_read(account_id)? else {
+            return Ok(Vec::new());
+        };
+        db.list_new_unread_inbox_mails(
+            local_fid,
+            folder_id,
+            baseline,
+            require_uid_gt_max,
+            min_allowed_date_ts,
+        )
     }
 
     /// 列出 `folder_id` 内已缓存邮件的 `(message_id, sender)`（屏蔽名单存量扫描用）。

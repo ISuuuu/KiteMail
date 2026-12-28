@@ -1,4 +1,15 @@
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
+
+/// 收件箱同步前的新信通知基线快照（仅用于识别本轮真正新到达的未读邮件）。
+#[derive(Clone, Debug, Default)]
+pub(crate) struct InboxNotifyBaseline {
+    pub(crate) uid_validity: u32,
+    pub(crate) max_uid: u32,
+    pub(crate) min_date_ts: i64,
+    pub(crate) existing_local_ids: HashSet<u32>,
+}
 
 /// Remote folder metadata returned by IMAP LIST/STATUS.
 #[derive(Clone, Debug, PartialEq, Eq)]

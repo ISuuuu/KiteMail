@@ -1271,6 +1271,20 @@ pub enum MailRequest {
 }
 
 /// Events emitted from the mail worker back to the GPUI frontend.
+/// 一次收件箱同步中确认新到达且仍保持未读的邮件摘要，用于驱动桌面新邮件通知。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewInboxMail {
+    pub account_id: u32,
+    pub folder_id: u32,
+    pub message_id: u32,
+    pub uid: u32,
+    pub rfc_message_id: String,
+    pub remote_id: String,
+    pub sender: String,
+    pub subject: String,
+    pub date_ts: i64,
+}
+
 #[derive(Clone, Debug)]
 pub enum WorkerEvent {
     AccountVerified {
@@ -1290,6 +1304,13 @@ pub enum WorkerEvent {
     FoldersLoaded {
         account_id: u32,
         folders: Vec<FolderSummary>,
+    },
+    /// 收件箱同步（排除首次建库、UIDVALIDITY 重置、历史回溯与撤销移动）确认有真正新到达的未读邮件。
+    /// `messages` 按 `date_ts DESC, uid DESC` 排序（最新在前），已完成屏蔽名单与过滤规则处理。
+    NewInboxMessages {
+        account_id: u32,
+        folder_id: u32,
+        messages: Vec<NewInboxMail>,
     },
     MessagesPageLoaded {
         request_id: u64,

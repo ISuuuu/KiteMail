@@ -479,18 +479,108 @@ fn last_view_strings_map_back_to_views() {
 }
 
 #[test]
-fn detect_new_unread_skips_initial_load_and_reports_subsequent_growth() {
-    let mut baseline = BTreeMap::new();
-    // 首次启动加载缓存或初始同步：只记录基线，不触发新邮件通知。
-    assert_eq!(detect_new_unread(&mut baseline, 1, 10), 0);
-    // 未读数不变：不触发通知。
-    assert_eq!(detect_new_unread(&mut baseline, 1, 10), 0);
-    // 后台同步新增 3 封未读：返回增量 3。
-    assert_eq!(detect_new_unread(&mut baseline, 1, 13), 3);
-    // 用户阅读后未读下降：更新基线且不触发通知。
-    assert_eq!(detect_new_unread(&mut baseline, 1, 8), 0);
-    // 再次收到 1 封新邮件：基于最新基线 8 返回 1。
-    assert_eq!(detect_new_unread(&mut baseline, 1, 9), 1);
+fn inbox_notification_dedup_filters_by_uid_message_id_remote_id_and_evicts_fifo() {
+    use kitemail_mail_core::NewInboxMail;
+
+    let mail = |account_id: u32,
+                folder_id: u32,
+                message_id: u32,
+                uid: u32,
+                rfc_message_id: &str,
+                remote_id: &str| NewInboxMail {
+        account_id,
+        folder_id,
+        message_id,
+        uid,
+        rfc_message_id: rfc_message_id.to_string(),
+        remote_id: remote_id.to_string(),
+        sender: "Alice <alice@example.com>".to_string(),
+        subject: "Hello".to_string(),
+        date_ts: 1_700_000_000 + i64::from(uid),
+    };
+
+    let mut dedup = InboxNotificationDedup::default();
+
+    // 首次到达放行。
+    let first = mail(1, 10, 100, 1, "<ABC@Example.COM>", "rem-1");
+    assert_eq!(dedup.filter_and_record(vec![first.clone()]).len(), 1);
+
+    // 同 (account_id, folder_id, uid) 重复到达被拦截。
+    assert!(dedup.filter_and_record(vec![first]).is_empty());
+
+    // 同 account_id + 相同规范化 rfc_message_id（大小写 / 尖括号差异）但不同 uid 被拦截。
+    assert!(dedup
+        .filter_and_record(vec![mail(1, 10, 101, 2, "abc@example.com", "rem-2")])
+        .is_empty());
+
+    // 不同 account_id 收到相同 rfc_message_id 各自正常通知。
+    let other_acc = mail(2, 20, 200, 1, " <abc@example.com> ", "rem-1");
+    assert_eq!(dedup.filter_and_record(vec![other_acc]).len(), 1);
+
+    // 空 rfc_message_id 时按 remote_id 或 (account_id, folder_id, uid) 正确去重且不碰撞。
+    assert_eq!(
+        dedup
+            .filter_and_record(vec![
+                mail(1, 10, 102, 3, "", "rem-empty-1"),
+                mail(1, 10, 103, 4, "   ", "rem-empty-2"),
+            ])
+            .len(),
+        2
+    );
+    assert!(dedup
+        .filter_and_record(vec![mail(1, 10, 104, 5, "", "rem-empty-1")])
+        .is_empty());
+    assert!(dedup
+        .filter_and_record(vec![mail(1, 10, 103, 4, "", "rem-empty-new")])
+        .is_empty());
+
+    // remove_account 仅清除指定账号。
+    dedup.remove_account(1);
+    assert_eq!(
+        dedup
+            .filter_and_record(vec![mail(1, 10, 100, 1, "<ABC@Example.COM>", "rem-1")])
+            .len(),
+        1
+    );
+    assert!(dedup
+        .filter_and_record(vec![mail(2, 20, 200, 1, "<ABC@Example.COM>", "rem-1")])
+        .is_empty());
+
+    // clear 全清。
+    dedup.clear();
+    assert_eq!(
+        dedup
+            .filter_and_record(vec![mail(2, 20, 200, 1, "<ABC@Example.COM>", "rem-1")])
+            .len(),
+        1
+    );
+
+    // 超容量按 FIFO 淘汰旧键（每封纯 UID 邮件占 1 个键，上限 4096）。
+    let mut fifo = InboxNotificationDedup::default();
+    for uid in 1..=4096 {
+        assert_eq!(
+            fifo.filter_and_record(vec![mail(1, 10, uid, uid, "", "")])
+                .len(),
+            1
+        );
+    }
+    assert!(fifo
+        .filter_and_record(vec![mail(1, 10, 1, 1, "", "")])
+        .is_empty());
+    // 插入第 4097 个键会淘汰最早的 uid=1，保留 uid=2。
+    assert_eq!(
+        fifo.filter_and_record(vec![mail(1, 10, 4097, 4097, "", "")])
+            .len(),
+        1
+    );
+    assert!(fifo
+        .filter_and_record(vec![mail(1, 10, 2, 2, "", "")])
+        .is_empty());
+    assert_eq!(
+        fifo.filter_and_record(vec![mail(1, 10, 1, 1, "", "")])
+            .len(),
+        1
+    );
 }
 
 /// 发信提示音只认 worker 确认投递成功这一终态：撤销、仅落盘排队、投递
@@ -2622,7 +2712,7 @@ fn cleanup_expired_invite_reply_files_removes_only_expired_ics_files() {
 fn list_session_unread_retention_records_prunes_by_account_and_clears() {
     use crate::app::state::{BackfillDriveState, ListSession};
     use kitemail_mail_core::MessageSummary;
-    use std::collections::{BTreeMap, HashMap, HashSet};
+    use std::collections::{HashMap, HashSet};
 
     let mut session = ListSession {
         loaded_limit: 50,
@@ -2639,7 +2729,7 @@ fn list_session_unread_retention_records_prunes_by_account_and_clears() {
         page_request_generation: 0,
         inflight_page_requests: HashMap::new(),
         poll_last_sync: HashMap::new(),
-        last_unread_by_account: BTreeMap::new(),
+        notified_inbox_dedup: InboxNotificationDedup::default(),
         list_width: 360.0,
         layout_save_deadline: None,
         layout_save_scheduled: false,

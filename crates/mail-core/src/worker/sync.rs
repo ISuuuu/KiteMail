@@ -99,6 +99,10 @@ impl FolderSyncCoordinator {
         self.dirty.insert(folder_id);
     }
 
+    pub(super) fn has_synced(&self, folder_id: u32) -> bool {
+        self.last_synced.contains_key(&folder_id)
+    }
+
     pub(super) fn try_begin_sync(&mut self, folder_id: u32, force: bool, now: Instant) -> bool {
         if self.in_flight.contains(&folder_id) {
             return false;
@@ -436,6 +440,10 @@ impl BackgroundJob {
                     user_initiated,
                     force,
                 } = *job;
+                let previously_synced = sync_coord
+                    .lock()
+                    .map(|c| c.has_synced(folder_id))
+                    .unwrap_or(false);
                 let Some(guard) =
                     FolderSyncGuard::try_acquire(sync_coord, folder_id, force, Instant::now())
                 else {
@@ -458,6 +466,7 @@ impl BackgroundJob {
                     &folder_path,
                     page_size,
                     user_initiated,
+                    InboxNotifyMode::Notify { previously_synced },
                     evt_tx,
                 )
                 .await;
@@ -494,6 +503,10 @@ impl BackgroundJob {
                     let Some(account) = account_map.get(&account_id) else {
                         continue;
                     };
+                    let previously_synced = sync_coord
+                        .lock()
+                        .map(|c| c.has_synced(folder_id))
+                        .unwrap_or(false);
                     let Some(guard) =
                         FolderSyncGuard::try_acquire(sync_coord, folder_id, false, Instant::now())
                     else {
@@ -508,6 +521,7 @@ impl BackgroundJob {
                         &folder_path,
                         page_size,
                         false,
+                        InboxNotifyMode::Notify { previously_synced },
                         evt_tx,
                     )
                     .await;
@@ -1639,6 +1653,9 @@ pub(super) async fn sync_account_inner(
         .or_else(|| folders.first())
     {
         let page_size = pref_page_size_async(data_dir).await;
+        let previously_synced = sync_coord
+            .and_then(|c| c.lock().ok().map(|g| g.has_synced(inbox.id)))
+            .unwrap_or(false);
         let folder_guard = sync_coord
             .and_then(|coord| FolderSyncGuard::try_acquire(coord, inbox.id, true, Instant::now()));
         if sync_coord.is_some() && folder_guard.is_none() {
@@ -1654,6 +1671,7 @@ pub(super) async fn sync_account_inner(
                 &inbox.path,
                 page_size,
                 user_initiated,
+                InboxNotifyMode::Notify { previously_synced },
                 evt_tx,
             )
             .await;
@@ -1755,6 +1773,128 @@ pub(super) fn is_imap_nonexistent_mailbox_error(err: &str) -> bool {
         || lower.contains("mailbox does not exist")
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InboxNotifyMode {
+    /// 静默同步，不发新邮件通知（撤销移动、历史回溯重同步等）。
+    Silent,
+    /// 正常收件箱同步：仅对基线之后新到达的未读邮件发 `NewInboxMessages`。
+    /// `previously_synced` 供 POP3 空收件箱首次同步完成后识别后续新信。
+    Notify { previously_synced: bool },
+}
+
+pub(super) async fn capture_inbox_notify_baseline(
+    cache: &CacheHandle,
+    account: &AccountConfig,
+    folder_id: u32,
+    notify_mode: InboxNotifyMode,
+) -> Option<crate::cache::InboxNotifyBaseline> {
+    let InboxNotifyMode::Notify { previously_synced } = notify_mode else {
+        return None;
+    };
+    let account_id = account.id;
+    let is_pop3 = account.auth_backend == AuthBackend::Pop3Smtp;
+    cache
+        .run(move |c| {
+            let baseline = c.inbox_notify_baseline(folder_id).ok().flatten();
+            let seen_pop3_count = if is_pop3 && baseline.is_some() {
+                c.list_seen_pop3_uidls(account_id)
+                    .map(|s| s.len())
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            Ok((baseline, seen_pop3_count))
+        })
+        .await
+        .ok()
+        .and_then(|(baseline, seen_pop3_count)| {
+            if is_pop3 {
+                (seen_pop3_count > 0 || previously_synced)
+                    .then_some(baseline)
+                    .flatten()
+            } else {
+                baseline.filter(|b| b.uid_validity != 0)
+            }
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn emit_post_sync_folder_events(
+    cache: &CacheHandle,
+    account: &AccountConfig,
+    folder_id: u32,
+    page_size: usize,
+    user_initiated: bool,
+    window_today: chrono::NaiveDate,
+    notify_baseline: Option<crate::cache::InboxNotifyBaseline>,
+    evt_tx: &EventSender,
+) {
+    let account_id = account.id;
+    let require_uid_gt_max = account.auth_backend == AuthBackend::Password;
+    let min_allowed_date_ts = if matches!(
+        account.auth_backend,
+        AuthBackend::MicrosoftGraphOAuth2 | AuthBackend::Jmap
+    ) {
+        notify_baseline.as_ref().and_then(|baseline| {
+            let existing_floor = (baseline.min_date_ts > 0).then_some(baseline.min_date_ts);
+            let window_floor = (user_initiated && account.download_window_days > 0)
+                .then(|| {
+                    crate::download_window::floor_timestamp(
+                        account.download_window_days,
+                        window_today,
+                    )
+                })
+                .flatten();
+            match (existing_floor, window_floor) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            }
+        })
+    } else {
+        None
+    };
+    if let Ok((page, folders, new_mails)) = cache
+        .run(move |c| {
+            let page = c.list_messages_page(folder_id, "", 0, page_size).ok();
+            let folders = c.list_folders(account_id).ok();
+            let new_mails = notify_baseline
+                .as_ref()
+                .and_then(|baseline| {
+                    c.list_new_unread_inbox_mails(
+                        folder_id,
+                        baseline,
+                        require_uid_gt_max,
+                        min_allowed_date_ts,
+                    )
+                    .ok()
+                })
+                .unwrap_or_default();
+            Ok((page, folders, new_mails))
+        })
+        .await
+    {
+        if let Some(page) = page {
+            let _ = evt_tx.send(WorkerEvent::MessagesPageLoaded {
+                request_id: 0,
+                page,
+            });
+        }
+        if let Some(folders) = folders {
+            let _ = evt_tx.send(WorkerEvent::FoldersLoaded {
+                account_id: account.id,
+                folders,
+            });
+        }
+        if !new_mails.is_empty() {
+            let _ = evt_tx.send(WorkerEvent::NewInboxMessages {
+                account_id: account.id,
+                folder_id,
+                messages: new_mails,
+            });
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn sync_folder_inner(
     data_dir: &Path,
@@ -1765,6 +1905,7 @@ pub(super) async fn sync_folder_inner(
     folder_path: &str,
     page_size: usize,
     user_initiated: bool,
+    notify_mode: InboxNotifyMode,
     evt_tx: &EventSender,
 ) -> Result<(), String> {
     let account_id = account.id;
@@ -1778,6 +1919,8 @@ pub(super) async fn sync_folder_inner(
         .ok()
         .flatten()
         .unwrap_or_else(|| folder_path.to_string());
+    let notify_baseline =
+        capture_inbox_notify_baseline(cache, account, folder_id, notify_mode).await;
     // 历史下载窗口（审计第 6 项）：自动同步（启动、定时轮询、推送、后台索引）
     // 只按账号的 `download_window_days` 拉取邮件头，`0` 表示全部历史。用户显式
     // 同步与主动查看更早邮件不传下限，因此既有缓存与旧信分页都不受影响。
@@ -2158,28 +2301,17 @@ pub(super) async fn sync_folder_inner(
                     });
                 }
             }
-            if let Ok((page, folders)) = cache
-                .run(move |c| {
-                    Ok((
-                        c.list_messages_page(folder_id, "", 0, page_size).ok(),
-                        c.list_folders(account_id).ok(),
-                    ))
-                })
-                .await
-            {
-                if let Some(page) = page {
-                    let _ = evt_tx.send(WorkerEvent::MessagesPageLoaded {
-                        request_id: 0,
-                        page,
-                    });
-                }
-                if let Some(folders) = folders {
-                    let _ = evt_tx.send(WorkerEvent::FoldersLoaded {
-                        account_id: account.id,
-                        folders,
-                    });
-                }
-            }
+            emit_post_sync_folder_events(
+                cache,
+                account,
+                folder_id,
+                page_size,
+                user_initiated,
+                window_today,
+                notify_baseline,
+                evt_tx,
+            )
+            .await;
             let _ = evt_tx.send(WorkerEvent::FolderSynced {
                 account_id: account.id,
                 folder_id,
@@ -2434,6 +2566,7 @@ async fn fetch_older_batch_for_folder(
                                         &folder_path,
                                         batch,
                                         false,
+                                        InboxNotifyMode::Silent,
                                         &background_events,
                                     )
                                     .await;
@@ -2688,6 +2821,7 @@ async fn backfill_history_batch_inner(
                 path,
                 BACKFILL_HISTORY_BATCH,
                 false,
+                InboxNotifyMode::Silent,
                 &background_events,
             )
             .await;
@@ -2946,6 +3080,7 @@ async fn backfill_history_batch_inner(
                 path,
                 BACKFILL_HISTORY_BATCH,
                 false,
+                InboxNotifyMode::Silent,
                 &background_events,
             )
             .await;

@@ -3,7 +3,7 @@ use super::*;
 use super::send::{is_plain_directory, send_outbox_item};
 use super::sync::{
     build_pop3_client_config, refresh_account_watcher, resolve_move_dest_folder_id,
-    sync_account_inner, sync_folder_inner, BackfillIndexState,
+    sync_account_inner, sync_folder_inner, BackfillIndexState, InboxNotifyMode,
 };
 
 pub(super) async fn handle_change_mail_data_dir(
@@ -1908,6 +1908,7 @@ pub(super) async fn handle_undo_message_move(
                             &folder.path.clone(),
                             page_size,
                             false,
+                            InboxNotifyMode::Silent,
                             &ctx.evt_tx,
                         )
                         .await

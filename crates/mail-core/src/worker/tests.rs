@@ -4031,4 +4031,426 @@ mod pop3_worker_tests {
         ctx.main_cache.checkpoint_and_close(true, true).await;
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[tokio::test]
+    async fn inbox_sync_events_emit_new_mail_once_and_ignore_flag_flip_silent_and_non_inbox() {
+        use crate::cache::{CachedHeaderInput, RemoteFolder};
+        use crate::worker::sync::{
+            capture_inbox_notify_baseline, emit_post_sync_folder_events, InboxNotifyMode,
+        };
+
+        let (root, ctx, mut rx) = setup_pop3_ctx("inbox-notify-events");
+        let today = chrono::Utc::now().date_naive();
+
+        let mk_hdr = |uid: u32, subject: &str, unread: bool, date_ts: i64| CachedHeaderInput {
+            uid,
+            message_id: format!("<w-{uid}@example.com>"),
+            in_reply_to: String::new(),
+            references_header: String::new(),
+            sender: "Alice <alice@example.com>".to_string(),
+            recipients: "me@example.com".to_string(),
+            cc: String::new(),
+            subject: subject.to_string(),
+            preview: "preview".to_string(),
+            date_ts,
+            date_display: "10:00".to_string(),
+            unread,
+            flagged: false,
+            has_attachment: false,
+        };
+
+        let drain = |rx: &mut tokio::sync::mpsc::Receiver<WorkerEvent>| {
+            let mut out = Vec::new();
+            while let Ok(evt) = rx.try_recv() {
+                out.push(evt);
+            }
+            out
+        };
+
+        // 账号 1：IMAP，验证首次建库、增量新信、翻回未读竞态、静默模式。
+        let imap_acc = AccountConfig {
+            id: 1,
+            auth_backend: AuthBackend::Password,
+            email: "imap@example.com".to_string(),
+            ..Default::default()
+        };
+        let imap_acc_cl = imap_acc.clone();
+        let imap_folders = ctx
+            .main_cache
+            .run(move |c| {
+                c.sync_account_registry(&[imap_acc_cl])?;
+                c.sync_folders(
+                    1,
+                    &[RemoteFolder {
+                        name: "收件箱".to_string(),
+                        path: "INBOX".to_string(),
+                        unread_count: 0,
+                        total_count: 0,
+                    }],
+                )
+            })
+            .await
+            .unwrap();
+        let imap_inbox_id = imap_folders[0].id;
+
+        // 1. 首次建库（uid_validity == 0）：不发 NewInboxMessages。
+        let base_initial = capture_inbox_notify_baseline(
+            &ctx.main_cache,
+            &imap_acc,
+            imap_inbox_id,
+            InboxNotifyMode::Notify {
+                previously_synced: false,
+            },
+        )
+        .await;
+        assert!(base_initial.is_none());
+        let h1 = mk_hdr(10, "Initial", true, 1_000);
+        ctx.main_cache
+            .run(move |c| c.commit_folder_headers(1, imap_inbox_id, 50, &[h1], None))
+            .await
+            .unwrap();
+        emit_post_sync_folder_events(
+            &ctx.main_cache,
+            &imap_acc,
+            imap_inbox_id,
+            50,
+            false,
+            today,
+            base_initial,
+            &ctx.evt_tx,
+        )
+        .await;
+        let evts = drain(&mut rx);
+        assert!(evts
+            .iter()
+            .any(|e| matches!(e, WorkerEvent::MessagesPageLoaded { .. })));
+        assert!(evts
+            .iter()
+            .any(|e| matches!(e, WorkerEvent::FoldersLoaded { .. })));
+        assert!(!evts
+            .iter()
+            .any(|e| matches!(e, WorkerEvent::NewInboxMessages { .. })));
+
+        // 2. 增量新信到达：精确发出 1 条 NewInboxMessages。
+        let base_inc = capture_inbox_notify_baseline(
+            &ctx.main_cache,
+            &imap_acc,
+            imap_inbox_id,
+            InboxNotifyMode::Notify {
+                previously_synced: true,
+            },
+        )
+        .await;
+        assert!(base_inc.is_some());
+        let h2 = mk_hdr(11, "Fresh Mail", true, 2_000);
+        ctx.main_cache
+            .run(move |c| c.commit_folder_headers(1, imap_inbox_id, 50, &[h2], None))
+            .await
+            .unwrap();
+        emit_post_sync_folder_events(
+            &ctx.main_cache,
+            &imap_acc,
+            imap_inbox_id,
+            50,
+            false,
+            today,
+            base_inc,
+            &ctx.evt_tx,
+        )
+        .await;
+        let evts = drain(&mut rx);
+        let new_batches: Vec<_> = evts
+            .iter()
+            .filter_map(|e| match e {
+                WorkerEvent::NewInboxMessages {
+                    account_id,
+                    folder_id,
+                    messages,
+                } => Some((*account_id, *folder_id, messages)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(new_batches.len(), 1);
+        assert_eq!(new_batches[0].0, 1);
+        assert_eq!(new_batches[0].1, imap_inbox_id);
+        assert_eq!(new_batches[0].2.len(), 1);
+        assert_eq!(new_batches[0].2[0].uid, 11);
+        assert_eq!(new_batches[0].2[0].subject, "Fresh Mail");
+        let fresh_msg_id = new_batches[0].2[0].message_id;
+
+        // 3. 本地标已读 + 服务端对账翻回未读竞态：FoldersLoaded 未读回升但 0 条 NewInboxMessages。
+        ctx.main_cache
+            .run(move |c| c.set_message_seen(fresh_msg_id, true))
+            .await
+            .unwrap();
+        let base_race = capture_inbox_notify_baseline(
+            &ctx.main_cache,
+            &imap_acc,
+            imap_inbox_id,
+            InboxNotifyMode::Notify {
+                previously_synced: true,
+            },
+        )
+        .await;
+        assert!(base_race.is_some());
+        ctx.main_cache
+            .run(move |c| {
+                let unseen: HashSet<u32> = [10, 11].into_iter().collect();
+                c.reconcile_folder_flags(imap_inbox_id, &HashSet::new(), &unseen)
+            })
+            .await
+            .unwrap();
+        emit_post_sync_folder_events(
+            &ctx.main_cache,
+            &imap_acc,
+            imap_inbox_id,
+            50,
+            false,
+            today,
+            base_race,
+            &ctx.evt_tx,
+        )
+        .await;
+        let evts = drain(&mut rx);
+        let unread_after_flip = evts.iter().find_map(|e| match e {
+            WorkerEvent::FoldersLoaded { folders, .. } => folders
+                .iter()
+                .find(|f| f.id == imap_inbox_id)
+                .map(|f| f.unread_count),
+            _ => None,
+        });
+        assert_eq!(unread_after_flip, Some(2));
+        assert!(!evts
+            .iter()
+            .any(|e| matches!(e, WorkerEvent::NewInboxMessages { .. })));
+
+        // 4. 静默模式（如撤销移动）：即使有新 UID 未读，也不发 NewInboxMessages。
+        let base_silent = capture_inbox_notify_baseline(
+            &ctx.main_cache,
+            &imap_acc,
+            imap_inbox_id,
+            InboxNotifyMode::Silent,
+        )
+        .await;
+        assert!(base_silent.is_none());
+        let h3 = mk_hdr(12, "Silent Undo", true, 3_000);
+        ctx.main_cache
+            .run(move |c| c.commit_folder_headers(1, imap_inbox_id, 50, &[h3], None))
+            .await
+            .unwrap();
+        emit_post_sync_folder_events(
+            &ctx.main_cache,
+            &imap_acc,
+            imap_inbox_id,
+            50,
+            false,
+            today,
+            base_silent,
+            &ctx.evt_tx,
+        )
+        .await;
+        let evts = drain(&mut rx);
+        assert!(!evts
+            .iter()
+            .any(|e| matches!(e, WorkerEvent::NewInboxMessages { .. })));
+
+        // 5. Graph 本地化收件箱（is_inbox = 1, name = "Posteingang"）与非收件箱区分。
+        let graph_acc = AccountConfig {
+            id: 2,
+            auth_backend: AuthBackend::MicrosoftGraphOAuth2,
+            email: "graph@example.com".to_string(),
+            ..Default::default()
+        };
+        let graph_acc_cl = graph_acc.clone();
+        let graph_folders = ctx
+            .main_cache
+            .run(move |c| {
+                c.sync_account_registry(&[graph_acc_cl])?;
+                c.sync_folders_with_flags(
+                    2,
+                    &[
+                        (
+                            RemoteFolder {
+                                name: "Posteingang".to_string(),
+                                path: "graph-inbox-id".to_string(),
+                                unread_count: 0,
+                                total_count: 0,
+                            },
+                            true,
+                        ),
+                        (
+                            RemoteFolder {
+                                name: "Archive".to_string(),
+                                path: "graph-archive-id".to_string(),
+                                unread_count: 0,
+                                total_count: 0,
+                            },
+                            false,
+                        ),
+                    ],
+                )
+            })
+            .await
+            .unwrap();
+        let g_inbox_id = graph_folders
+            .iter()
+            .find(|f| f.path == "graph-inbox-id")
+            .unwrap()
+            .id;
+        let g_archive_id = graph_folders
+            .iter()
+            .find(|f| f.path == "graph-archive-id")
+            .unwrap()
+            .id;
+
+        // 种子数据使 uid_validity != 0。
+        let g_seed_in = mk_hdr(1, "Graph Seed", false, 1_000);
+        let g_seed_ar = mk_hdr(1, "Archive Seed", false, 1_000);
+        ctx.main_cache
+            .run(move |c| {
+                c.commit_folder_headers(2, g_inbox_id, 1, &[g_seed_in], None)?;
+                c.commit_folder_headers(2, g_archive_id, 1, &[g_seed_ar], None)
+            })
+            .await
+            .unwrap();
+
+        // 非收件箱：capture 返回 None，0 条 NewInboxMessages。
+        let ar_base = capture_inbox_notify_baseline(
+            &ctx.main_cache,
+            &graph_acc,
+            g_archive_id,
+            InboxNotifyMode::Notify {
+                previously_synced: true,
+            },
+        )
+        .await;
+        assert!(ar_base.is_none());
+        let g_ar_new = mk_hdr(2, "Archive New", true, 2_000);
+        ctx.main_cache
+            .run(move |c| c.commit_folder_headers(2, g_archive_id, 1, &[g_ar_new], None))
+            .await
+            .unwrap();
+        emit_post_sync_folder_events(
+            &ctx.main_cache,
+            &graph_acc,
+            g_archive_id,
+            50,
+            false,
+            today,
+            ar_base,
+            &ctx.evt_tx,
+        )
+        .await;
+        assert!(!drain(&mut rx)
+            .iter()
+            .any(|e| matches!(e, WorkerEvent::NewInboxMessages { .. })));
+
+        // 本地化名称收件箱（is_inbox = 1）：精确发出 1 条 NewInboxMessages。
+        let in_base = capture_inbox_notify_baseline(
+            &ctx.main_cache,
+            &graph_acc,
+            g_inbox_id,
+            InboxNotifyMode::Notify {
+                previously_synced: true,
+            },
+        )
+        .await;
+        assert!(in_base.is_some());
+        let g_in_new = mk_hdr(2, "Posteingang Neu", true, 2_000);
+        ctx.main_cache
+            .run(move |c| c.commit_folder_headers(2, g_inbox_id, 1, &[g_in_new], None))
+            .await
+            .unwrap();
+        emit_post_sync_folder_events(
+            &ctx.main_cache,
+            &graph_acc,
+            g_inbox_id,
+            50,
+            false,
+            today,
+            in_base,
+            &ctx.evt_tx,
+        )
+        .await;
+        let g_evts = drain(&mut rx);
+        let g_new: Vec<_> = g_evts
+            .iter()
+            .filter_map(|e| match e {
+                WorkerEvent::NewInboxMessages { messages, .. } => Some(messages),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(g_new.len(), 1);
+        assert_eq!(g_new[0][0].subject, "Posteingang Neu");
+
+        // 6. POP3 空收件箱首轮（previously_synced = false）vs 次轮（previously_synced = true）。
+        let pop3_acc = make_pop3_account(3, 995, true, None);
+        let pop3_acc_cl = pop3_acc.clone();
+        let pop3_folders = ctx
+            .main_cache
+            .run(move |c| {
+                c.sync_account_registry(&[pop3_acc_cl])?;
+                c.ensure_pop3_standard_folders(3)
+            })
+            .await
+            .unwrap();
+        let pop3_inbox_id = pop3_folders.iter().find(|f| f.path == "INBOX").unwrap().id;
+        let pop3_first = capture_inbox_notify_baseline(
+            &ctx.main_cache,
+            &pop3_acc,
+            pop3_inbox_id,
+            InboxNotifyMode::Notify {
+                previously_synced: false,
+            },
+        )
+        .await;
+        assert!(pop3_first.is_none());
+
+        let pop3_second = capture_inbox_notify_baseline(
+            &ctx.main_cache,
+            &pop3_acc,
+            pop3_inbox_id,
+            InboxNotifyMode::Notify {
+                previously_synced: true,
+            },
+        )
+        .await;
+        assert!(pop3_second.is_some());
+        let raw = b"From: bob@example.com\r\nTo: pop@example.com\r\nSubject: POP3 Fresh\r\nMessage-ID: <pop3-fresh@example.com>\r\n\r\nBody\r\n";
+        let (p_hdr, p_body) = parse_rfc822_for_local_cache(raw, &[], true, 1_700_000_100, false)
+            .await
+            .unwrap();
+        ctx.main_cache
+            .run(move |c| {
+                c.commit_pop3_message(3, pop3_inbox_id, p_hdr, &p_body, "uid-1", 1_700_000_100)
+            })
+            .await
+            .unwrap();
+        emit_post_sync_folder_events(
+            &ctx.main_cache,
+            &pop3_acc,
+            pop3_inbox_id,
+            50,
+            false,
+            today,
+            pop3_second,
+            &ctx.evt_tx,
+        )
+        .await;
+        let p_evts = drain(&mut rx);
+        let p_new: Vec<_> = p_evts
+            .iter()
+            .filter_map(|e| match e {
+                WorkerEvent::NewInboxMessages { messages, .. } => Some(messages),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(p_new.len(), 1);
+        assert_eq!(p_new[0][0].subject, "POP3 Fresh");
+
+        ctx.imap_sessions.close_all().await;
+        ctx.tasks.abort_all();
+        ctx.main_cache.checkpoint_and_close(true, true).await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

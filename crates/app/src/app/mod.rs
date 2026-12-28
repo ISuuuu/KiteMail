@@ -1130,7 +1130,7 @@ impl HylkiApp {
                 page_request_generation: 0,
                 inflight_page_requests: HashMap::new(),
                 poll_last_sync: HashMap::new(),
-                last_unread_by_account: BTreeMap::new(),
+                notified_inbox_dedup: InboxNotificationDedup::default(),
                 list_width: initial_list_width,
                 layout_save_deadline: None,
                 layout_save_scheduled: false,

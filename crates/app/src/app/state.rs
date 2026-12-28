@@ -139,13 +139,86 @@ pub(super) fn should_use_compose_split(
     split && reply_inline && has_selected_message
 }
 
-/// 新邮件通知的预览信息（审计第 16 项）：文案（发件人 / 主题）之外，
-/// 携带最新一封未读邮件的本地引用（账号 + 文件夹 + 邮件 ID + UID），
-/// 单封通知的动作按钮据此把激活路由回对应邮件。
-pub(super) struct NotifyPreview {
-    pub(super) sender: String,
-    pub(super) subject: String,
-    pub(super) reference: MailNotificationRef,
+const MAX_NOTIFIED_MAIL_KEYS: usize = 4096;
+
+/// 会话级新邮件通知去重器（有界 FIFO 淘汰）。
+/// 按 `(account_id, folder_id, uid)`、规范化 `(account_id, rfc_message_id)` 与
+/// `(account_id, remote_id)` 三重身份键去重，防止同一封邮件因重复同步、
+/// UID 重排或并发事件再次弹出通知。
+#[derive(Clone, Debug, Default)]
+pub(crate) struct InboxNotificationDedup {
+    keys: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+impl InboxNotificationDedup {
+    fn normalize_rfc_message_id(raw: &str) -> Option<String> {
+        let stripped = raw
+            .trim()
+            .trim_start_matches('<')
+            .trim_end_matches('>')
+            .trim();
+        (!stripped.is_empty()).then(|| stripped.to_ascii_lowercase())
+    }
+
+    fn keys_for(mail: &kitemail_mail_core::NewInboxMail) -> Vec<String> {
+        let mut out = Vec::with_capacity(3);
+        out.push(format!(
+            "u:{}:{}:{}",
+            mail.account_id, mail.folder_id, mail.uid
+        ));
+        if let Some(mid) = Self::normalize_rfc_message_id(&mail.rfc_message_id) {
+            out.push(format!("m:{}:{mid}", mail.account_id));
+        }
+        let remote_id = mail.remote_id.trim();
+        if !remote_id.is_empty() {
+            out.push(format!("r:{}:{remote_id}", mail.account_id));
+        }
+        out
+    }
+
+    pub(crate) fn filter_and_record(
+        &mut self,
+        incoming: Vec<kitemail_mail_core::NewInboxMail>,
+    ) -> Vec<kitemail_mail_core::NewInboxMail> {
+        let mut fresh = Vec::new();
+        for mail in incoming {
+            let mail_keys = Self::keys_for(&mail);
+            if mail_keys.iter().any(|k| self.keys.contains(k)) {
+                continue;
+            }
+            for key in mail_keys {
+                if self.keys.insert(key.clone()) {
+                    self.order.push_back(key);
+                }
+            }
+            while self.order.len() > MAX_NOTIFIED_MAIL_KEYS {
+                if let Some(evicted) = self.order.pop_front() {
+                    self.keys.remove(&evicted);
+                }
+            }
+            fresh.push(mail);
+        }
+        fresh
+    }
+
+    pub(crate) fn remove_account(&mut self, account_id: u32) {
+        let uid_prefix = format!("u:{account_id}:");
+        let mid_prefix = format!("m:{account_id}:");
+        let remote_prefix = format!("r:{account_id}:");
+        let belongs_to_account = |key: &String| {
+            key.starts_with(&uid_prefix)
+                || key.starts_with(&mid_prefix)
+                || key.starts_with(&remote_prefix)
+        };
+        self.keys.retain(|k| !belongs_to_account(k));
+        self.order.retain(|k| !belongs_to_account(k));
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.keys.clear();
+        self.order.clear();
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1633,8 +1706,8 @@ pub(crate) struct ListSession {
     /// 各账号上一轮同步完成时刻，供按账号轮询周期判定到期（审计第 6 项；
     /// demo 模式不轮询）。停用 / 删除的账号不保留。
     pub(super) poll_last_sync: HashMap<u32, Instant>,
-    /// 各账号最近一次收件箱未读数基线（首次加载只建基线不弹窗，后续增长才触发桌面通知）。
-    pub(super) last_unread_by_account: BTreeMap<u32, u32>,
+    /// 会话级新邮件通知去重器，按 UID / Message-ID / remote_id 防止同一封邮件重复弹出通知。
+    pub(super) notified_inbox_dedup: InboxNotificationDedup,
     /// 中栏列表宽度（≥280；Hidden / Welcome 模式下列表可能占满或保持该宽度）。
     pub(crate) list_width: f32,
     /// 宽度落盘防抖截止时刻（`None` 表示无待写入）。

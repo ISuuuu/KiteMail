@@ -7655,3 +7655,159 @@ fn remote_contact_upsert_and_delete_by_href_or_uid() {
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn list_new_unread_inbox_mails_filters_flag_flips_history_uidvalidity_and_date_floor() {
+    let dir = temp_cache_dir("inbox-notify-baseline");
+    let mut store = CacheStore::open_for_data_dir(&dir).unwrap();
+    let folders = store.sync_folders(1, &[folder("收件箱", "INBOX")]).unwrap();
+    let inbox_id = folders[0].id;
+
+    // 初始写入 UID 10 (unread) 和 UID 20 (unread)。
+    store
+        .commit_folder_headers(
+            1,
+            inbox_id,
+            100,
+            &[
+                header_with(
+                    10,
+                    "旧邮件",
+                    "a@example.com",
+                    "b@example.com",
+                    false,
+                    true,
+                    1_000,
+                ),
+                header_with(
+                    20,
+                    "基线邮件",
+                    "a@example.com",
+                    "b@example.com",
+                    false,
+                    true,
+                    2_000,
+                ),
+            ],
+            None,
+        )
+        .unwrap();
+
+    let baseline = store.inbox_notify_baseline(inbox_id).unwrap().unwrap();
+    assert_eq!(baseline.uid_validity, 100);
+    assert_eq!(baseline.max_uid, 20);
+    assert_eq!(baseline.min_date_ts, 1_000);
+    assert_eq!(baseline.existing_local_ids.len(), 2);
+
+    // 模拟竞态：用户先将 UID 20 标为已读，随后服务端状态对账又把它翻回未读。
+    let msg_20 = store
+        .list_messages_page(inbox_id, "", 0, 10)
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|m| m.uid == 20)
+        .unwrap()
+        .id;
+    store.set_message_seen(msg_20, true).unwrap();
+    let unseen: HashSet<u32> = [10, 20].into_iter().collect();
+    store
+        .reconcile_folder_flags(inbox_id, &HashSet::new(), &unseen)
+        .unwrap();
+
+    // 再写入：历史补拉 UID 5 (unread)、新已读 UID 25 (read)、新未读 UID 30 和 UID 31 (unread)。
+    store
+        .commit_folder_headers(
+            1,
+            inbox_id,
+            100,
+            &[
+                header_with(
+                    5,
+                    "历史补拉",
+                    "a@example.com",
+                    "b@example.com",
+                    false,
+                    true,
+                    500,
+                ),
+                header_with(
+                    25,
+                    "新已读",
+                    "a@example.com",
+                    "b@example.com",
+                    false,
+                    false,
+                    2_500,
+                ),
+                header_with(
+                    30,
+                    "新未读1",
+                    "a@example.com",
+                    "b@example.com",
+                    false,
+                    true,
+                    3_000,
+                ),
+                header_with(
+                    31,
+                    "新未读2",
+                    "a@example.com",
+                    "b@example.com",
+                    false,
+                    true,
+                    3_500,
+                ),
+            ],
+            None,
+        )
+        .unwrap();
+
+    // IMAP 模式（require_uid_gt_max = true）：只检出 UID 31, 30，排除 UID 20 翻回未读、UID 5 历史补拉、UID 25 已读。
+    let imap_new = store
+        .list_new_unread_inbox_mails(inbox_id, &baseline, true, None)
+        .unwrap();
+    assert_eq!(
+        imap_new.iter().map(|m| m.uid).collect::<Vec<_>>(),
+        vec![31, 30]
+    );
+    assert_eq!(imap_new[0].subject, "新未读2");
+    assert_eq!(imap_new[1].subject, "新未读1");
+    assert_eq!(imap_new[0].folder_id, inbox_id);
+    assert_eq!(imap_new[0].account_id, 1);
+
+    // Graph/JMAP 模式（require_uid_gt_max = false, min_allowed_date_ts = Some(1_000)）：
+    // 过滤掉 date_ts < 1_000 的 UID 5，保留 UID 31, 30。
+    let graph_new = store
+        .list_new_unread_inbox_mails(inbox_id, &baseline, false, Some(baseline.min_date_ts))
+        .unwrap();
+    assert_eq!(
+        graph_new.iter().map(|m| m.uid).collect::<Vec<_>>(),
+        vec![31, 30]
+    );
+
+    // UIDVALIDITY 变更后：返回空列表，避免重建索引时触发通知风暴。
+    store
+        .commit_folder_headers(
+            1,
+            inbox_id,
+            101,
+            &[header_with(
+                1,
+                "重置后新信",
+                "a@example.com",
+                "b@example.com",
+                false,
+                true,
+                9_000,
+            )],
+            None,
+        )
+        .unwrap();
+    let after_reset = store
+        .list_new_unread_inbox_mails(inbox_id, &baseline, true, None)
+        .unwrap();
+    assert!(after_reset.is_empty());
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}

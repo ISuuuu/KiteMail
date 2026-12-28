@@ -57,6 +57,7 @@ pub use migrate::{
     inspect_mail_data_dir_with_app_dir, merge_imported_accounts, validate_target_mail_dir,
     DiscoveredAccountDir, MailDirInspection, MailDirSwitchMode,
 };
+pub(crate) use types::InboxNotifyBaseline;
 pub use types::{
     allowed_contact_origins, contact_origins, contact_visible_for_compose, AttachmentRecord,
     CachedAttachment, CachedAttachmentInput, CachedHeaderInput, ContactOrigin, FilterCandidateRow,
