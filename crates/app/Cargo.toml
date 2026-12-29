@@ -10,6 +10,7 @@ chrono = { workspace = true }
 data-url = "0.3"
 futures = { workspace = true }
 gpui-kit = { workspace = true }
+image = { version = "0.25", default-features = false, features = ["bmp", "png", "jpeg", "gif", "webp"] }
 kitemail-mail-core = { path = "../mail-core" }
 html5ever = "0.27"
 markup5ever_rcdom = "0.3"
