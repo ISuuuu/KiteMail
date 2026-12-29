@@ -566,18 +566,6 @@ impl HylkiApp {
         self.compose_session.next_inline_image_id = 1;
     }
 
-    /// 兼容旧调用入口（`ui/compose.rs` 接线将在 `C-05` 迁移至 `Textarea::on_paste`）。
-    pub(crate) fn paste_clipboard_image_into_compose(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let Some(item) = cx.read_from_clipboard() else {
-            return false;
-        };
-        self.handle_compose_body_paste(&item, window, cx)
-    }
-
     /// 供 `Textarea::on_paste` 调用的统一粘贴入口（覆盖 Ctrl+V、右键粘贴与 Shift+Insert）。
     /// 返回 `true` 表示事件已消费（阻止默认文本粘贴）；返回 `false` 放行原生文本粘贴。
     pub(crate) fn handle_compose_body_paste(
@@ -1290,7 +1278,6 @@ impl HylkiApp {
 
     /// 将指定内联图片转为普通附件（后台写盘至 `%TEMP%/kitemail-compose-att/`，
     /// 同步从正文移除占位符并加入 `compose_attachments`，触发云盘阈值检查）。
-    #[allow(dead_code)]
     pub(crate) fn convert_inline_image_to_attachment(
         &mut self,
         id: u32,
@@ -1385,7 +1372,6 @@ impl HylkiApp {
 
     /// 将指定图片附件转为正文内联图片（后台读取并缩放至 ≤ 1600px 后插入光标处，
     /// 同步从 `compose_attachments` 移除并清理 `compose_cloud_prompt`）。
-    #[allow(dead_code)]
     pub(crate) fn convert_attachment_to_inline_image(
         &mut self,
         idx: usize,
@@ -1580,14 +1566,12 @@ impl HylkiApp {
     }
 
     /// 切换 OpenPGP 签名/加密控制行的展开态（无密钥时默认折叠，点击发件人行右侧图标切换）。
-    #[allow(dead_code)]
     pub(crate) fn toggle_compose_pgp_expanded(&mut self, cx: &mut Context<Self>) {
         self.compose_session.compose_pgp_expanded = !self.compose_session.compose_pgp_expanded;
         cx.notify();
     }
 
     /// 打开或关闭内联图片的灯箱预览。
-    #[allow(dead_code)]
     pub(crate) fn set_compose_inline_image_preview(
         &mut self,
         id: Option<u32>,

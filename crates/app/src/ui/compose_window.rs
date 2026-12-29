@@ -125,7 +125,13 @@ impl Render for ComposeWindow {
                 this.app.update(cx, |app, cx| app.request_close_compose(cx));
             }))
             .on_action(cx.listener(|this, _: &CloseOverlay, _, cx| {
-                this.app.update(cx, |app, cx| app.request_close_compose(cx));
+                this.app.update(cx, |app, cx| {
+                    if app.compose_session.inline_image_preview_id.is_some() {
+                        app.set_compose_inline_image_preview(None, cx);
+                    } else {
+                        app.request_close_compose(cx);
+                    }
+                });
             }))
             .child(v_flex().flex_1().min_h_0().w_full().child(pane));
         if let Some(el) = toasts_el {
