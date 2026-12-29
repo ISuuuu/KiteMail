@@ -313,13 +313,29 @@ pub(crate) fn clean_html_links(html: &str) -> String {
     out
 }
 
-fn document_headers(allow_remote_images: bool) -> String {
-    let image_sources = if allow_remote_images {
-        "data: http: https:"
-    } else {
-        "data:"
+fn document_headers_for_mode(mode: DocumentMode, allow_remote_images: bool) -> String {
+    let image_sources = match (mode, allow_remote_images) {
+        (DocumentMode::ComposeEditor, true) => "https://kitemail.invalid data: http: https:",
+        (DocumentMode::ComposeEditor, false) => "https://kitemail.invalid data:",
+        (_, true) => "data: http: https:",
+        (_, false) => "data:",
     };
     format!("Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; img-src {image_sources}; style-src 'unsafe-inline'; frame-src 'self'; base-uri 'none'; form-action 'none'\r\n")
+}
+
+fn document_headers(allow_remote_images: bool) -> String {
+    document_headers_for_mode(DocumentMode::SingleBody, allow_remote_images)
+}
+
+fn parse_compose_inline_route(url: &str) -> Option<(u64, u32)> {
+    let rest = url.strip_prefix("https://kitemail.invalid/compose-inline/")?;
+    let (gen_str, id_str) = rest.split_once('/')?;
+    if id_str.contains('/') {
+        return None;
+    }
+    let session_gen = gen_str.parse::<u64>().ok()?;
+    let id = id_str.parse::<u32>().ok()?;
+    Some((session_gen, id))
 }
 
 fn allow_remote_request(
@@ -384,6 +400,57 @@ pub(crate) enum DocumentMode {
     #[default]
     SingleBody,
     ThreadContainer,
+    ComposeEditor,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub(crate) struct ComposeEditorFormatState {
+    pub(crate) bold: bool,
+    pub(crate) italic: bool,
+    pub(crate) underline: bool,
+    pub(crate) strike: bool,
+    pub(crate) ul: bool,
+    pub(crate) ol: bool,
+    pub(crate) blockquote: bool,
+    pub(crate) code_block: bool,
+    pub(crate) heading: u8,
+    pub(crate) has_selection: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ComposeEditorEvent {
+    Ready,
+    Failed,
+    Changed {
+        doc_version: u64,
+        html: String,
+        text_len: usize,
+    },
+    FormatState {
+        state: ComposeEditorFormatState,
+        selected_text: String,
+    },
+    RequestSend,
+    RequestSaveDraft,
+    RequestOpenLink {
+        selected_text: String,
+    },
+    RequestNativePaste {
+        plain_only: bool,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct ComposeEditorAppearance {
+    pub dark: bool,
+    pub zoom_percent: u32,
+    pub ui_text_scale_percent: u32,
+    pub locale_en: bool,
+    pub background: Hsla,
+    pub foreground: Hsla,
+    pub muted: Hsla,
+    pub border: Hsla,
+    pub accent: Hsla,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -565,6 +632,12 @@ struct State {
     capturing: bool,
     capture_seq: u64,
     snapshot: Option<(u64, PopupSnapshot)>,
+    compose_inline_images: std::collections::HashMap<u32, (String, Vec<u8>)>,
+    compose_session_gen: u64,
+    editor_events: Vec<(u64, ComposeEditorEvent)>,
+    pending_editor_init: Option<(String, u64, u64, bool)>,
+    pending_editor_appearance: Option<ComposeEditorAppearance>,
+    focus_pending: bool,
 }
 
 const SINGLE_BODY_SCROLL_CACHE_LIMIT: usize = 16;
@@ -978,7 +1051,7 @@ fn apply_navigation_completed(state: &mut State, navigation_id: u64, success: bo
     }
 }
 
-fn encode_js_string_literal(value: &str) -> String {
+pub(crate) fn encode_js_string_literal(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
     for ch in value.chars() {
@@ -1018,11 +1091,92 @@ pub(crate) fn build_clear_find_script(seq: u64) -> String {
     format!("window.__kitemailClearFind&&window.__kitemailClearFind({seq});")
 }
 
+fn build_compose_editor_document(
+    appearance: ComposeEditorAppearance,
+    placeholder: &str,
+) -> Vec<u8> {
+    let escape = |value: &str| {
+        value
+            .replace('&', "&amp;")
+            .replace('"', "&quot;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    };
+    let bg = crate::theme::css_hex_color(appearance.background);
+    let fg = crate::theme::css_hex_color(appearance.foreground);
+    let muted = crate::theme::css_hex_color(appearance.muted);
+    let border = crate::theme::css_hex_color(appearance.border);
+    let accent = crate::theme::css_hex_color(appearance.accent);
+    let scheme = if appearance.dark { "dark" } else { "light" };
+    let font = crate::reader_thread_doc::WEBVIEW_SANS_FONT;
+    let ui_vars = crate::reader_thread_doc::ui_scale_css_vars(appearance.ui_text_scale_percent);
+    let zoom = appearance.zoom_percent.clamp(50, 250);
+    let ph = escape(placeholder);
+    format!(
+        "<!doctype html><meta charset=utf-8><style>\
+:root{{color-scheme:{scheme};{ui_vars}--km-bg:{bg};--km-fg:{fg};--km-muted:{muted};--km-border:{border};--km-accent:{accent};--km-font-size:14px;zoom:{zoom}%}}\
+html,body{{height:100%;margin:0;padding:0;background:var(--km-bg);color:var(--km-fg);font-family:{font}}}\
+body{{display:flex;flex-direction:column;overflow-y:auto}}\
+#km-editor{{position:relative;flex:1;min-height:100%;box-sizing:border-box;padding:12px 14px;outline:none;font-size:var(--km-font-size);line-height:1.6;color:var(--km-fg);background:transparent;word-wrap:break-word;overflow-wrap:break-word}}\
+#km-editor.km-empty::before{{content:attr(data-placeholder);color:var(--km-muted);pointer-events:none;position:absolute;opacity:.75}}\
+#km-editor a{{color:var(--km-accent);text-decoration:underline}}\
+#km-editor blockquote{{margin:8px 0;padding:2px 0 2px 12px;border-left:3px solid var(--km-border);color:var(--km-muted)}}\
+#km-editor pre{{margin:0 0 12px;padding:8px 10px;background:rgba(128,128,128,.12);border-radius:4px;overflow:auto;font-family:Consolas,monospace}}\
+#km-editor table{{border-collapse:collapse;margin:0 0 12px}}\
+#km-editor th,#km-editor td{{border:1px solid var(--km-border);padding:6px 10px;min-width:48px}}\
+#km-editor img{{max-width:100%;height:auto;border-radius:4px}}\
+#km-editor h1{{font-size:1.5em;margin:10px 0 6px}}\
+#km-editor h2{{font-size:1.25em;margin:8px 0 6px}}\
+#km-editor h3{{font-size:1.1em;margin:6px 0 4px}}\
+.kitemail-sig{{margin-top:12px;color:var(--km-muted)}}\
+.kitemail-quote-wrap{{margin-top:14px;padding-top:10px;border-top:1px solid var(--km-border);color:var(--km-muted)}}\
+.km-ctx-menu{{position:fixed;z-index:99999;min-width:132px;padding:4px;border-radius:8px;display:flex;flex-direction:column;gap:2px;background:var(--km-bg);color:var(--km-fg);border:1px solid var(--km-border);box-shadow:0 6px 20px rgba(0,0,0,.22);font:var(--km-ui-menu,13px)/1.35 {font}}}\
+.km-ctx-menu button{{appearance:none;border:0;background:transparent;color:inherit;text-align:left;padding:6px 12px;border-radius:6px;font:inherit;cursor:pointer;white-space:nowrap}}\
+.km-ctx-menu button:hover:not(:disabled){{background:rgba(128,128,128,.16)}}\
+.km-ctx-menu button:disabled{{opacity:.45;cursor:default}}\
+.km-ctx-sep{{height:1px;background:var(--km-border);margin:3px 6px;opacity:.6}}\
+</style><body><div id=\"km-editor\" data-placeholder=\"{ph}\"></div></body>"
+    )
+    .into_bytes()
+}
+
+fn build_editor_appearance_js(appearance: ComposeEditorAppearance) -> String {
+    let dark = if appearance.dark { "true" } else { "false" };
+    let bg = encode_js_string_literal(&crate::theme::css_hex_color(appearance.background));
+    let fg = encode_js_string_literal(&crate::theme::css_hex_color(appearance.foreground));
+    let muted = encode_js_string_literal(&crate::theme::css_hex_color(appearance.muted));
+    let border = encode_js_string_literal(&crate::theme::css_hex_color(appearance.border));
+    let accent = encode_js_string_literal(&crate::theme::css_hex_color(appearance.accent));
+    let zoom = appearance.zoom_percent.clamp(50, 250);
+    let ui_scale =
+        kitemail_mail_core::config::clamp_ui_text_scale(appearance.ui_text_scale_percent);
+    let ui_menu_px = ((13.0_f32 * ui_scale as f32) / 100.0).round() as u32;
+    let locale = if appearance.locale_en { "en" } else { "zh" };
+    let placeholder = encode_js_string_literal(if appearance.locale_en {
+        "Write your message… (paste images or files directly)"
+    } else {
+        "输入邮件正文…（支持直接粘贴截图或文件）"
+    });
+    format!(
+        "window.__kmEditor&&window.__kmEditor.updateAppearance({{\"dark\":{dark},\"bg\":{bg},\"fg\":{fg},\"muted\":{muted},\"border\":{border},\"accent\":{accent},\"zoom\":{zoom},\"uiMenuPx\":{ui_menu_px},\"locale\":\"{locale}\",\"placeholder\":{placeholder}}});"
+    )
+}
+
 fn build_bridge_script(
     mode: DocumentMode,
     pending_scroll_ratio: Option<f64>,
     pending_find: Option<(&str, usize, u64)>,
 ) -> String {
+    if mode == DocumentMode::ComposeEditor {
+        return concat!(
+            include_str!("../resources/editor/purify.min.js"),
+            "\n;\n",
+            include_str!("../resources/editor/squire.min.js"),
+            "\n;\n",
+            include_str!("compose_editor.js"),
+        )
+        .to_string();
+    }
     // Run the trusted listener in the wrapper. The mail frame stays scriptless.
     let base = match mode {
         DocumentMode::SingleBody => concat!(
@@ -1035,6 +1189,7 @@ fn build_bridge_script(
             "\n",
             include_str!("reader_thread.js")
         ),
+        DocumentMode::ComposeEditor => "",
     };
     let mut prefix = String::new();
     if let (DocumentMode::SingleBody, Some(ratio)) = (mode, pending_scroll_ratio) {
@@ -1063,7 +1218,7 @@ fn build_bridge_script(
 }
 
 fn maybe_install_bridge_script(state: &Rc<RefCell<State>>, view: Option<&ICoreWebView2>) {
-    let (mode, pending_scroll_ratio, pending_find) = {
+    let (mode, pending_scroll_ratio, pending_find, pending_init, pending_appearance) = {
         let mut inner = state.borrow_mut();
         let version = inner.version;
         if inner.loaded && inner.bridge_script_version != version {
@@ -1080,14 +1235,39 @@ fn maybe_install_bridge_script(state: &Rc<RefCell<State>>, view: Option<&ICoreWe
                     inner.find_seq,
                 )
             });
-            (Some(inner.mode), ratio, find)
+            let init = if inner.mode == DocumentMode::ComposeEditor {
+                inner.pending_editor_init.take()
+            } else {
+                None
+            };
+            let appearance = if inner.mode == DocumentMode::ComposeEditor {
+                inner.pending_editor_appearance.take()
+            } else {
+                None
+            };
+            (Some(inner.mode), ratio, find, init, appearance)
         } else {
-            (None, None, None)
+            (None, None, None, None, None)
         }
     };
     if let (Some(view), Some(mode)) = (view, mode) {
         let pending_find_ref = pending_find.as_ref().map(|(q, a, s)| (q.as_str(), *a, *s));
-        let script = build_bridge_script(mode, pending_scroll_ratio, pending_find_ref);
+        let mut script = build_bridge_script(mode, pending_scroll_ratio, pending_find_ref);
+        if let Some(appearance) = pending_appearance {
+            script.push('\n');
+            script.push_str(&build_editor_appearance_js(appearance));
+        }
+        if let Some((html, session_gen, doc_version, focus_top)) = pending_init {
+            script.push_str("\nwindow.__kmEditor&&window.__kmEditor.setHtml(");
+            script.push_str(&encode_js_string_literal(&html));
+            script.push(',');
+            script.push_str(&session_gen.to_string());
+            script.push(',');
+            script.push_str(&doc_version.to_string());
+            script.push(',');
+            script.push_str(if focus_top { "true" } else { "false" });
+            script.push_str(");");
+        }
         let script: Vec<u16> = script.encode_utf16().chain(Some(0)).collect();
         unsafe {
             let _ = view.ExecuteScript(
@@ -1265,6 +1445,7 @@ impl WebViewHost {
         let mut state = self.0.borrow_mut();
         state.allow_remote_images = false;
         state.closed = true;
+        state.focus_pending = false;
         state.document.clear();
         let controller = state.controller.take();
         let clip_window = state.clip_window;
@@ -1314,6 +1495,22 @@ impl WebViewHost {
             let hwnd = HWND(raw.hwnd.get() as *mut _);
             unsafe {
                 let _ = SetFocus(Some(hwnd));
+            }
+        }
+    }
+
+    /// 仅当 Win32 键盘焦点滞留在当前宿主窗口的子窗口（如 WebView2）时将其夺回。
+    pub(crate) fn reclaim_focus_if_child(window: &Window) {
+        let Ok(handle) = HasWindowHandle::window_handle(window) else {
+            return;
+        };
+        if let RawWindowHandle::Win32(raw) = handle.as_raw() {
+            let hwnd = HWND(raw.hwnd.get() as *mut _);
+            unsafe {
+                let focused = GetFocus();
+                if !focused.is_invalid() && focused != hwnd && IsChild(hwnd, focused).as_bool() {
+                    let _ = SetFocus(Some(hwnd));
+                }
             }
         }
     }
@@ -1485,6 +1682,165 @@ impl WebViewHost {
             .filter_map(|(v, action)| (v == version).then_some(action))
             .collect()
     }
+    pub(crate) fn take_editor_events(&self) -> Vec<ComposeEditorEvent> {
+        let mut state = self.0.borrow_mut();
+        let version = state.version;
+        std::mem::take(&mut state.editor_events)
+            .into_iter()
+            .filter_map(|(v, ev)| (v == version).then_some(ev))
+            .collect()
+    }
+    /// 仅取出已到达的正文变更事件，保留其余动作事件供主事件循环继续派发。
+    pub(crate) fn drain_editor_changes(&self) -> Vec<(u64, String, usize)> {
+        let mut state = self.0.borrow_mut();
+        let version = state.version;
+        let mut changes = Vec::new();
+        let mut keep = Vec::new();
+        for (v, ev) in std::mem::take(&mut state.editor_events) {
+            if v == version {
+                if let ComposeEditorEvent::Changed {
+                    doc_version,
+                    html,
+                    text_len,
+                } = ev
+                {
+                    changes.push((doc_version, html, text_len));
+                    continue;
+                }
+            }
+            keep.push((v, ev));
+        }
+        state.editor_events = keep;
+        changes
+    }
+    pub(crate) fn sync_compose_inline_images(
+        &self,
+        session_gen: u64,
+        images: &[(u32, String, Vec<u8>)],
+    ) {
+        let mut state = self.0.borrow_mut();
+        state.compose_session_gen = session_gen;
+        state.compose_inline_images.clear();
+        for (id, mime, bytes) in images {
+            state
+                .compose_inline_images
+                .insert(*id, (mime.clone(), bytes.clone()));
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn load_compose_editor(
+        &self,
+        appearance: ComposeEditorAppearance,
+        placeholder: &str,
+        initial_html: String,
+        session_gen: u64,
+        doc_version: u64,
+        focus_top: bool,
+        allow_remote_images: bool,
+    ) -> windows::core::Result<()> {
+        {
+            let mut state = self.0.borrow_mut();
+            state.compose_session_gen = session_gen;
+            state.pending_editor_init = Some((initial_html, session_gen, doc_version, focus_top));
+            state.pending_editor_appearance = Some(appearance);
+            state.editor_events.clear();
+        }
+        let doc = build_compose_editor_document(appearance, placeholder);
+        self.load_document(doc, allow_remote_images, DocumentMode::ComposeEditor)
+    }
+    pub(crate) fn set_editor_html(
+        &self,
+        html: &str,
+        session_gen: u64,
+        doc_version: u64,
+        focus_top: bool,
+    ) {
+        let ready = {
+            let mut state = self.0.borrow_mut();
+            state.compose_session_gen = session_gen;
+            if state.closed {
+                return;
+            }
+            if state.loaded && state.bridge_script_version == state.version {
+                state.pending_editor_init = None;
+                true
+            } else {
+                state.pending_editor_init =
+                    Some((html.to_string(), session_gen, doc_version, focus_top));
+                false
+            }
+        };
+        if ready {
+            let script = format!(
+                "window.__kmEditor&&window.__kmEditor.setHtml({},{session_gen},{doc_version},{});",
+                encode_js_string_literal(html),
+                if focus_top { "true" } else { "false" }
+            );
+            self.execute_script(&script);
+        }
+    }
+    pub(crate) fn exec_editor_command(&self, cmd: &str, arg_json: &str) {
+        let script = format!(
+            "window.__kmEditor&&window.__kmEditor.exec({},{});",
+            encode_js_string_literal(cmd),
+            arg_json
+        );
+        self.execute_script(&script);
+    }
+    pub(crate) fn update_editor_appearance(&self, appearance: ComposeEditorAppearance) {
+        let ready = {
+            let mut state = self.0.borrow_mut();
+            if state.closed {
+                return;
+            }
+            if state.loaded && state.bridge_script_version == state.version {
+                state.pending_editor_appearance = None;
+                true
+            } else {
+                state.pending_editor_appearance = Some(appearance);
+                false
+            }
+        };
+        if ready {
+            let script = build_editor_appearance_js(appearance);
+            self.execute_script(&script);
+        }
+    }
+    /// 将焦点移入编辑器；若宿主尚未加载完成或尚未显示，则记录待处理请求，
+    /// 等真正可见后自动补一次聚焦，避免焦点落在隐藏的降级文本框上导致无法输入。
+    pub(crate) fn focus_editor(&self) {
+        {
+            let mut state = self.0.borrow_mut();
+            if state.closed {
+                return;
+            }
+            state.focus_pending = true;
+        }
+        self.apply_pending_focus_if_ready();
+    }
+    /// 取消尚未执行的异步聚焦请求，避免用户切回 GPUI 输入框后被晚到的 WebView2 聚焦抢回。
+    pub(crate) fn cancel_pending_focus(&self) {
+        self.0.borrow_mut().focus_pending = false;
+    }
+    fn apply_pending_focus_if_ready(&self) {
+        let controller = {
+            let mut state = self.0.borrow_mut();
+            if state.closed || state.failed || !state.focus_pending {
+                return;
+            }
+            if !state.loaded || !state.visible || !state.window_shown {
+                return;
+            }
+            state.focus_pending = false;
+            state.controller.clone()
+        };
+        if let Some(controller) = controller {
+            unsafe {
+                let _ = controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+            }
+        }
+        self.execute_script("window.__kmEditor&&window.__kmEditor.focus();");
+    }
     pub(crate) fn last_scroll_anchor(&self) -> Option<(u32, i32)> {
         let state = self.0.borrow();
         state
@@ -1644,6 +2000,7 @@ impl WebViewHost {
                 }
             }
         }
+        self.apply_pending_focus_if_ready();
     }
     pub(crate) fn set_visible(&self, visible: bool) {
         let mut state = self.0.borrow_mut();
@@ -1694,6 +2051,7 @@ impl WebViewHost {
                 }
             }
         }
+        self.apply_pending_focus_if_ready();
     }
     /// 窗口内浮层（菜单 / 弹层）开关。
     ///
@@ -2084,6 +2442,7 @@ impl WebViewHost {
             state.find_active_match = 0;
         }
         state.editable_focused = false;
+        state.focus_pending = false;
         state.js_menu_open = false;
         let version = state.version;
         let url = document_url(version);
@@ -2563,10 +2922,125 @@ fn is_modifier_vk(vk: u32) -> bool {
 fn classify_accelerator_key(
     vk: u32,
     mods: KeyModifiers,
+    mode: DocumentMode,
     editable_focused: bool,
     js_menu_open: bool,
 ) -> AcceleratorDecision {
     if is_modifier_vk(vk) || mods.win {
+        return AcceleratorDecision::AllowWebView;
+    }
+
+    if mode == DocumentMode::ComposeEditor {
+        if mods.ctrl && mods.alt {
+            if !mods.shift
+                && matches!(vk, x if x == b'1' as u32 || x == b'2' as u32 || x == b'3' as u32)
+            {
+                return AcceleratorDecision::ForwardToParent {
+                    transfer_focus: false,
+                };
+            }
+            return AcceleratorDecision::AllowWebView;
+        }
+        if mods.alt {
+            if !mods.ctrl
+                && (vk == VK_LEFT.0 as u32
+                    || vk == VK_RIGHT.0 as u32
+                    || vk == VK_HOME.0 as u32
+                    || (!mods.shift && vk == b'D' as u32))
+            {
+                return AcceleratorDecision::ConsumeOnly;
+            }
+            return AcceleratorDecision::AllowWebView;
+        }
+        if mods.ctrl {
+            return match vk {
+                // 富文本编辑快捷键与 Ctrl+Enter/Ctrl+S/Ctrl+K（由 compose_editor.js 先 flush 再通知宿主）。
+                x if !mods.shift
+                    && matches!(
+                        x,
+                        x if x == b'B' as u32
+                            || x == b'I' as u32
+                            || x == b'U' as u32
+                            || x == b'Z' as u32
+                            || x == b'Y' as u32
+                            || x == b'C' as u32
+                            || x == b'X' as u32
+                            || x == b'V' as u32
+                            || x == b'A' as u32
+                            || x == b'K' as u32
+                            || x == b'S' as u32
+                            || x == VK_RETURN.0 as u32
+                    ) =>
+                {
+                    AcceleratorDecision::AllowWebView
+                }
+                x if mods.shift && (x == b'Z' as u32 || x == b'X' as u32) => {
+                    AcceleratorDecision::AllowWebView
+                }
+                x if mods.shift && x == b'K' as u32 => AcceleratorDecision::ForwardToParent {
+                    transfer_focus: true,
+                },
+                x if mods.shift && (x == b'I' as u32 || x == b'J' as u32 || x == b'C' as u32) => {
+                    AcceleratorDecision::ConsumeOnly
+                }
+                x if x == b'R' as u32
+                    || x == b'W' as u32
+                    || x == b'N' as u32
+                    || x == b'F' as u32
+                    || x == b'P' as u32
+                    || x == b'O' as u32
+                    || x == b'G' as u32
+                    || x == b'H' as u32
+                    || x == b'J' as u32
+                    || x == b'D' as u32
+                    || x == b'L' as u32
+                    || x == b'T' as u32
+                    || x == VK_OEM_PLUS.0 as u32
+                    || x == VK_ADD.0 as u32
+                    || x == VK_OEM_MINUS.0 as u32
+                    || x == VK_SUBTRACT.0 as u32
+                    || x == b'0' as u32
+                    || x == VK_NUMPAD0.0 as u32
+                    || x == VK_F4.0 as u32
+                    || x == VK_F5.0 as u32 =>
+                {
+                    AcceleratorDecision::ConsumeOnly
+                }
+                _ => AcceleratorDecision::AllowWebView,
+            };
+        }
+        if vk == VK_ESCAPE.0 as u32 && !mods.shift {
+            return if js_menu_open {
+                AcceleratorDecision::AllowWebView
+            } else {
+                AcceleratorDecision::ForwardToParent {
+                    transfer_focus: false,
+                }
+            };
+        }
+        if vk == VK_F1.0 as u32 && !mods.shift {
+            return AcceleratorDecision::ForwardToParent {
+                transfer_focus: true,
+            };
+        }
+        if vk == VK_F11.0 as u32 && !mods.shift {
+            return AcceleratorDecision::ForwardToParent {
+                transfer_focus: false,
+            };
+        }
+        if vk == VK_F3.0 as u32
+            || vk == VK_F5.0 as u32
+            || vk == VK_F6.0 as u32
+            || vk == VK_F10.0 as u32
+            || vk == VK_F12.0 as u32
+            || vk == VK_BROWSER_BACK.0 as u32
+            || vk == VK_BROWSER_FORWARD.0 as u32
+            || vk == VK_BROWSER_REFRESH.0 as u32
+            || vk == VK_BROWSER_STOP.0 as u32
+            || vk == VK_BROWSER_HOME.0 as u32
+        {
+            return AcceleratorDecision::ConsumeOnly;
+        }
         return AcceleratorDecision::AllowWebView;
     }
 
@@ -2775,6 +3249,212 @@ fn classify_accelerator_key(
     AcceleratorDecision::AllowWebView
 }
 
+/// 在 JSON 对象字面量字符串中按顶层键名定位值的起始位置（不依赖 `serde_json`）。
+fn json_value_after_key<'a>(obj: &'a str, key: &str) -> Option<&'a str> {
+    let bytes = obj.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b'"' => {
+                let (decoded, next) = parse_json_string(obj, i)?;
+                i = next;
+                if depth == 1 && decoded == key {
+                    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    if bytes.get(i) == Some(&b':') {
+                        i += 1;
+                        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                            i += 1;
+                        }
+                        return Some(&obj[i..]);
+                    }
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+fn parse_json_string(input: &str, start: usize) -> Option<(String, usize)> {
+    let bytes = input.as_bytes();
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut i = start + 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            return Some((out, i + 1));
+        }
+        if b == b'\\' {
+            i += 1;
+            let esc = *bytes.get(i)?;
+            match esc {
+                b'"' => out.push('"'),
+                b'\\' => out.push('\\'),
+                b'/' => out.push('/'),
+                b'b' => out.push('\u{0008}'),
+                b'f' => out.push('\u{000C}'),
+                b'n' => out.push('\n'),
+                b'r' => out.push('\r'),
+                b't' => out.push('\t'),
+                b'u' => {
+                    let hex = input.get(i + 1..i + 5)?;
+                    let code = u16::from_str_radix(hex, 16).ok()?;
+                    i += 4;
+                    if (0xD800..=0xDBFF).contains(&code) {
+                        if bytes.get(i + 1) == Some(&b'\\') && bytes.get(i + 2) == Some(&b'u') {
+                            let low_hex = input.get(i + 3..i + 7)?;
+                            let low = u16::from_str_radix(low_hex, 16).ok()?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return None;
+                            }
+                            let combined = 0x10000
+                                + (((code - 0xD800) as u32) << 10)
+                                + ((low - 0xDC00) as u32);
+                            out.push(char::from_u32(combined)?);
+                            i += 6;
+                        } else {
+                            return None;
+                        }
+                    } else if (0xDC00..=0xDFFF).contains(&code) {
+                        return None;
+                    } else {
+                        out.push(char::from_u32(code as u32)?);
+                    }
+                }
+                _ => return None,
+            }
+            i += 1;
+        } else {
+            let rest = &input[i..];
+            let ch = rest.chars().next()?;
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    None
+}
+
+fn json_get_str(obj: &str, key: &str) -> Option<String> {
+    let rest = json_value_after_key(obj, key)?;
+    parse_json_string(rest, 0).map(|(s, _)| s)
+}
+
+fn json_get_u64(obj: &str, key: &str) -> Option<u64> {
+    let rest = json_value_after_key(obj, key)?;
+    let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits_len == 0 {
+        return None;
+    }
+    rest[..digits_len].parse::<u64>().ok()
+}
+
+fn json_get_bool(obj: &str, key: &str) -> Option<bool> {
+    let rest = json_value_after_key(obj, key)?;
+    if rest.starts_with("true") {
+        Some(true)
+    } else if rest.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn parse_compose_editor_message(message: &str) -> Option<ComposeEditorEvent> {
+    if let Some(json_str) = message.strip_prefix("editor-change:") {
+        let doc_version = json_get_u64(json_str, "docVersion")?;
+        let html = json_get_str(json_str, "html")?;
+        let text_len = json_get_u64(json_str, "textLen").unwrap_or(0) as usize;
+        return Some(ComposeEditorEvent::Changed {
+            doc_version,
+            html,
+            text_len,
+        });
+    }
+    if let Some(json_str) = message.strip_prefix("editor-state:") {
+        let b = |k: &str| json_get_bool(json_str, k).unwrap_or(false);
+        let heading = json_get_u64(json_str, "heading").unwrap_or(0).min(3) as u8;
+        let selected_text = json_get_str(json_str, "selectedText").unwrap_or_default();
+        return Some(ComposeEditorEvent::FormatState {
+            state: ComposeEditorFormatState {
+                bold: b("bold"),
+                italic: b("italic"),
+                underline: b("underline"),
+                strike: b("strike"),
+                ul: b("ul"),
+                ol: b("ol"),
+                blockquote: b("blockquote"),
+                code_block: b("codeBlock"),
+                heading,
+                has_selection: b("hasSelection"),
+            },
+            selected_text,
+        });
+    }
+    if let Some(action) = message.strip_prefix("editor-action:") {
+        if action == "ready" {
+            return Some(ComposeEditorEvent::Ready);
+        }
+        if action == "failed" {
+            return Some(ComposeEditorEvent::Failed);
+        }
+        if action == "send" {
+            return Some(ComposeEditorEvent::RequestSend);
+        }
+        if action == "save-draft" {
+            return Some(ComposeEditorEvent::RequestSaveDraft);
+        }
+        if action == "paste-native" {
+            return Some(ComposeEditorEvent::RequestNativePaste { plain_only: false });
+        }
+        if action == "paste-plain" {
+            return Some(ComposeEditorEvent::RequestNativePaste { plain_only: true });
+        }
+        if let Some(selected_text) = action.strip_prefix("open-link:") {
+            return Some(ComposeEditorEvent::RequestOpenLink {
+                selected_text: selected_text.to_string(),
+            });
+        }
+    }
+    None
+}
+
+fn record_compose_editor_event(state: &Rc<RefCell<State>>, source: &str, message: &str) -> bool {
+    let Some(event) = parse_compose_editor_message(message) else {
+        return false;
+    };
+    let mut inner = state.borrow_mut();
+    if inner.closed
+        || !inner.loaded
+        || inner.mode != DocumentMode::ComposeEditor
+        || !allow_main_navigation(source, inner.version)
+    {
+        return false;
+    }
+    if matches!(event, ComposeEditorEvent::Failed) {
+        inner.failed = true;
+    }
+    let version = inner.version;
+    inner.editor_events.push((version, event));
+    inner.notify_ui();
+    true
+}
+
 fn record_thread_action(state: &Rc<RefCell<State>>, source: &str, message: &str) -> bool {
     let Some(action) = parse_thread_action(message) else {
         return false;
@@ -2837,7 +3517,7 @@ unsafe fn configure(
             return Ok(());
         }
         let mods = current_key_modifiers(status.IsMenuKeyDown.as_bool());
-        let (editable_focused, js_menu_open, target_hwnd) = accel_state
+        let (mode, editable_focused, js_menu_open, target_hwnd) = accel_state
             .upgrade()
             .map(|s| {
                 let inner = s.borrow();
@@ -2847,11 +3527,11 @@ unsafe fn configure(
                 } else {
                     inner.parent_window
                 };
-                (inner.editable_focused, inner.js_menu_open, hwnd)
+                (inner.mode, inner.editable_focused, inner.js_menu_open, hwnd)
             })
-            .unwrap_or((false, false, HWND::default()));
+            .unwrap_or((DocumentMode::SingleBody, false, false, HWND::default()));
 
-        match classify_accelerator_key(vk, mods, editable_focused, js_menu_open) {
+        match classify_accelerator_key(vk, mods, mode, editable_focused, js_menu_open) {
             AcceleratorDecision::AllowWebView => {}
             AcceleratorDecision::ConsumeOnly => unsafe {
                 args.SetHandled(true)?;
@@ -2986,6 +3666,8 @@ unsafe fn configure(
                     record_js_menu_open(&state, &source, open);
                 } else if message.starts_with("find-result:") {
                     record_find_result(&state, &source, &message);
+                } else if message.starts_with("editor-") {
+                    record_compose_editor_event(&state, &source, &message);
                 } else {
                     record_thread_action(&state, &source, &message);
                 }
@@ -3020,10 +3702,19 @@ unsafe fn configure(
                 }
             }
         }
+        let (mode_for_log, version_for_log) = failure_state
+            .upgrade()
+            .map(|s| {
+                let st = s.borrow();
+                (st.mode, st.version)
+            })
+            .unwrap_or((DocumentMode::SingleBody, 0));
         crate::app_log::log(
             "WARN",
             "webview",
-            &format!("WebView2 进程异常退出/无响应: kind={failed_kind:?}, browser_exited={browser_exited}"),
+            &format!(
+                "WebView2 进程异常退出/无响应: kind={failed_kind:?}, browser_exited={browser_exited}, mode={mode_for_log:?}, version={version_for_log}"
+            ),
         );
         if let Some(state) = failure_state.upgrade() {
             let (clip_window, controller_to_close) = {
@@ -3181,12 +3872,30 @@ unsafe fn configure(
             } else {
                 String::new()
             };
-            let (current, internal, allow_external, allow_remote_images, doc_bytes) = {
+            let (
+                mode,
+                current,
+                internal,
+                inline_img,
+                allow_external,
+                allow_remote_images,
+                doc_bytes,
+            ) = {
                 let state = state.borrow();
+                let mode = state.mode;
                 let current = allow_main_navigation(&url, state.version);
                 let internal = url::Url::parse(&url).ok().is_some_and(|parsed| {
                     parsed.scheme() == "https" && parsed.host_str() == Some("kitemail.invalid")
                 });
+                let inline_img = if mode == DocumentMode::ComposeEditor {
+                    parse_compose_inline_route(&url).and_then(|(gen, id)| {
+                        (gen == state.compose_session_gen)
+                            .then(|| state.compose_inline_images.get(&id).cloned())
+                            .flatten()
+                    })
+                } else {
+                    None
+                };
                 let allow_external = !internal
                     && allow_remote_request(
                         &url,
@@ -3202,13 +3911,37 @@ unsafe fn configure(
                     None
                 };
                 (
+                    mode,
                     current,
                     internal,
+                    inline_img,
                     allow_external,
                     allow_remote_images,
                     doc_bytes,
                 )
             };
+            if let Some((mime, bytes)) = inline_img {
+                if let Some(stream) = unsafe { SHCreateMemStream(Some(&bytes)) } {
+                    let headers: Vec<u16> = format!(
+                        "Content-Type: {mime}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
+                    )
+                    .encode_utf16()
+                    .chain(Some(0))
+                    .collect();
+                    let response = unsafe {
+                        env.CreateWebResourceResponse(
+                            &stream,
+                            200,
+                            w!("OK"),
+                            windows::core::PCWSTR(headers.as_ptr()),
+                        )?
+                    };
+                    unsafe {
+                        args.SetResponse(&response)?;
+                    }
+                }
+                return Ok(());
+            }
             if allow_external
                 && request
                     .as_ref()
@@ -3218,7 +3951,7 @@ unsafe fn configure(
             }
             let stream = unsafe { SHCreateMemStream(Some(doc_bytes.as_deref().unwrap_or(&[]))) };
             if let Some(stream) = stream {
-                let headers: Vec<u16> = document_headers(allow_remote_images)
+                let headers: Vec<u16> = document_headers_for_mode(mode, allow_remote_images)
                     .encode_utf16()
                     .chain(Some(0))
                     .collect();
@@ -3401,6 +4134,714 @@ mod tests {
         drop(second);
         drop(new);
         drop(old);
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    #[ignore = "Windows WebView2 compose editor smoke; launches an isolated subprocess"]
+    fn compose_editor_webview_smoke() {
+        use std::time::{Duration, Instant};
+
+        const ONE_BY_ONE_PNG: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+
+        if std::env::var_os("KITEMAIL_COMPOSE_SMOKE_CHILD").is_none() {
+            use std::hash::{BuildHasher, Hasher};
+            let mut random = std::collections::hash_map::RandomState::new().build_hasher();
+            random.write_u32(std::process::id());
+            let dir = std::env::temp_dir().join(format!(
+                "kitemail-compose-smoke-{}-{:016x}",
+                std::process::id(),
+                random.finish()
+            ));
+            std::fs::create_dir(&dir).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "webview_host::tests::compose_editor_webview_smoke",
+                    "--nocapture",
+                ])
+                .env("KITEMAIL_COMPOSE_SMOKE_CHILD", "1")
+                .env("KITEMAIL_DATA_DIR", &dir)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let _ = std::fs::remove_dir_all(dir);
+            return;
+        }
+
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE, WS_OVERLAPPEDWINDOW,
+        };
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+        }
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!(""),
+                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                0,
+                0,
+                640,
+                480,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+
+        let host = WebViewHost::create(hwnd, None).unwrap();
+        host.set_bounds(RECT {
+            left: 0,
+            top: 0,
+            right: 640,
+            bottom: 480,
+        });
+        host.set_visible(true);
+
+        let appearance = ComposeEditorAppearance {
+            dark: false,
+            zoom_percent: 100,
+            ui_text_scale_percent: 100,
+            locale_en: false,
+            background: gpui_kit::hsla(0.0, 0.0, 1.0, 1.0),
+            foreground: gpui_kit::hsla(0.0, 0.0, 0.1, 1.0),
+            muted: gpui_kit::hsla(0.0, 0.0, 0.45, 1.0),
+            border: gpui_kit::hsla(0.0, 0.0, 0.82, 1.0),
+            accent: gpui_kit::hsla(0.6, 0.8, 0.5, 1.0),
+        };
+
+        let pump_once = || {
+            let mut msg = MSG::default();
+            unsafe {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        };
+
+        let mut events: Vec<ComposeEditorEvent> = Vec::new();
+        let pump_until = |events: &mut Vec<ComposeEditorEvent>,
+                          timeout: Duration,
+                          pred: &dyn Fn(&[ComposeEditorEvent]) -> bool|
+         -> bool {
+            let end = Instant::now() + timeout;
+            while Instant::now() < end {
+                pump_once();
+                let batch = host.take_editor_events();
+                if !batch.is_empty() {
+                    events.extend(batch);
+                }
+                if pred(events) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            false
+        };
+
+        let eval_js_json = |script: &str| -> String {
+            let view = {
+                let controller = host
+                    .0
+                    .borrow()
+                    .controller
+                    .clone()
+                    .expect("controller must exist");
+                unsafe { controller.CoreWebView2().expect("CoreWebView2 must exist") }
+            };
+            let result_slot: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+            let slot_cb = Rc::clone(&result_slot);
+            let handler =
+                webview2_com::ExecuteScriptCompletedHandler::create(Box::new(move |hr, json| {
+                    hr.expect("ExecuteScript failed");
+                    *slot_cb.borrow_mut() = Some(json);
+                    Ok(())
+                }));
+            let wide: Vec<u16> = script.encode_utf16().chain(Some(0)).collect();
+            unsafe {
+                view.ExecuteScript(windows::core::PCWSTR(wide.as_ptr()), &handler)
+                    .expect("ExecuteScript call failed");
+            }
+            let end = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < end {
+                pump_once();
+                if let Some(val) = result_slot.borrow_mut().take() {
+                    return val;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("ExecuteScript timed out for: {script}");
+        };
+
+        let latest_changed_html = |events: &[ComposeEditorEvent], version: u64| -> Option<String> {
+            events.iter().rev().find_map(|ev| match ev {
+                ComposeEditorEvent::Changed {
+                    doc_version, html, ..
+                } if *doc_version == version => Some(html.clone()),
+                _ => None,
+            })
+        };
+
+        // 1. CSP 下初始化与 XSS 防护
+        host.load_compose_editor(
+            appearance,
+            "正文占位符",
+            "<p>Hello</p><script>window.__xss=1</script><img src=x onerror=\"window.__xss=2\"><a href=\"javascript:alert(1)\">bad</a>".to_string(),
+            1,
+            1,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(
+            pump_until(&mut events, Duration::from_secs(15), &|evs| {
+                evs.iter()
+                    .any(|e| matches!(e, ComposeEditorEvent::Ready | ComposeEditorEvent::Failed))
+            }),
+            "timed out waiting for ComposeEditorEvent::Ready"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, ComposeEditorEvent::Failed)),
+            "editor emitted Failed: {events:?}"
+        );
+        let diag = eval_js_json(
+            "JSON.stringify({ purify: typeof window.DOMPurify, sanitize: typeof (window.DOMPurify && window.DOMPurify.sanitize), squire: typeof window.Squire, km: Boolean(window.__kmEditor), xss: window.__xss })"
+        );
+        assert_eq!(
+            eval_js_json(
+                "typeof window.DOMPurify === 'function' && typeof window.DOMPurify.sanitize === 'function' && typeof window.Squire === 'function' && Boolean(window.__kmEditor) && window.__xss === undefined"
+            ),
+            "true",
+            "init diag: {diag}"
+        );
+        // 1b. 粘贴图片/文件事件必须上抛 RequestNativePaste，且模拟输入/清空不触发 MutationObserver 死循环
+        events.clear();
+        assert_eq!(
+            eval_js_json("document.getElementById('km-editor').isContentEditable"),
+            "true",
+            "compose editor root must be contentEditable"
+        );
+        assert_eq!(
+            eval_js_json(
+                "(() => { const r = document.getElementById('km-editor'); const dt = new DataTransfer(); dt.items.add(new File([new Uint8Array([1,2,3])], 'shot.png', { type: 'image/png' })); const ev = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }); r.dispatchEvent(ev); return ev.defaultPrevented; })()"
+            ),
+            "true",
+            "paste with image file must be intercepted for native paste"
+        );
+        assert!(
+            pump_until(&mut events, Duration::from_secs(5), &|evs| {
+                evs.iter().any(|e| {
+                    matches!(
+                        e,
+                        ComposeEditorEvent::RequestNativePaste { plain_only: false }
+                    )
+                })
+            }),
+            "timed out waiting for RequestNativePaste: {events:?}"
+        );
+        events.clear();
+        assert_eq!(
+            eval_js_json(
+                "(() => { const r = document.getElementById('km-editor'); r.focus(); const d = document.createElement('div'); d.textContent = 'TypedOK'; r.appendChild(d); return document.activeElement === r; })()"
+            ),
+            "true",
+            "compose editor root must accept focus and DOM input without hanging"
+        );
+        assert!(
+            pump_until(&mut events, Duration::from_secs(5), &|evs| {
+                latest_changed_html(evs, 1).is_some_and(|h| h.contains("TypedOK"))
+            }),
+            "timed out waiting for Changed(TypedOK): {events:?}"
+        );
+        // 清空回空态再输入，验证 km-empty 切换也不会触发死循环
+        events.clear();
+        assert_eq!(
+            eval_js_json(
+                "(() => { const r = document.getElementById('km-editor'); r.innerHTML = '<div><br></div>'; return true; })()"
+            ),
+            "true"
+        );
+        assert!(
+            pump_until(&mut events, Duration::from_secs(5), &|evs| {
+                latest_changed_html(evs, 1).is_some()
+            }),
+            "timed out waiting for Changed after clearing: {events:?}"
+        );
+        assert_eq!(
+            eval_js_json("document.getElementById('km-editor').classList.contains('km-empty')"),
+            "true"
+        );
+        events.clear();
+        assert_eq!(
+            eval_js_json(
+                "(() => { const r = document.getElementById('km-editor'); const d = document.createElement('div'); d.textContent = 'Again'; r.appendChild(d); return true; })()"
+            ),
+            "true"
+        );
+        assert!(
+            pump_until(&mut events, Duration::from_secs(5), &|evs| {
+                latest_changed_html(evs, 1).is_some_and(|h| h.contains("Again"))
+            }),
+            "timed out waiting for Changed(Again): {events:?}"
+        );
+        assert_eq!(
+            eval_js_json("document.getElementById('km-editor').classList.contains('km-empty')"),
+            "false"
+        );
+        let sanitized_inner = eval_js_json("document.getElementById('km-editor').innerHTML");
+        assert_eq!(
+            eval_js_json(
+                "(() => { const r = document.getElementById('km-editor'); const h = (r.innerHTML || '').toLowerCase(); return !r.querySelector('script') && !h.includes('onerror') && !h.includes('javascript:'); })()"
+            ),
+            "true",
+            "XSS residue in innerHTML: {sanitized_inner}"
+        );
+
+        // 2. 虚拟内联图片加载与协议回写
+        host.sync_compose_inline_images(
+            1,
+            &[(7, "image/png".to_string(), ONE_BY_ONE_PNG.to_vec())],
+        );
+        events.clear();
+        host.exec_editor_command(
+            "insertInlineImage",
+            r#"{"id":7,"sessionGen":1,"alt":"像素图"}"#,
+        );
+        assert!(
+            pump_until(&mut events, Duration::from_secs(5), &|evs| {
+                latest_changed_html(evs, 1).is_some()
+            }),
+            "timed out waiting for inline image Changed event"
+        );
+        let inline_loaded = {
+            let end = Instant::now() + Duration::from_secs(5);
+            let mut ok = false;
+            while Instant::now() < end {
+                if eval_js_json(
+                    "(() => { const img = document.querySelector('#km-editor img[data-km-inline-id=\"7\"]'); return Boolean(img && img.complete && img.naturalWidth === 1 && img.naturalHeight === 1); })()",
+                ) == "true"
+                {
+                    ok = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            ok
+        };
+        assert!(inline_loaded, "virtual inline PNG failed to decode in DOM");
+        let img_html = latest_changed_html(&events, 1).unwrap();
+        assert!(
+            img_html.contains("kitemail-inline://7") && !img_html.contains("kitemail.invalid"),
+            "unexpected inline image exported html: {img_html}"
+        );
+
+        // 3. 富文本格式命令无报错实测（heading 块级转换、setTextColor、bold）
+        let select_text_js = |needle: &str| {
+            format!(
+                "(() => {{ const root = document.getElementById('km-editor'); root.focus(); const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT); let n; while ((n = w.nextNode())) {{ const i = n.data.indexOf({lit}); if (i >= 0) {{ const r = document.createRange(); r.setStart(n, i); r.setEnd(n, i + {len}); const s = window.getSelection(); s.removeAllRanges(); s.addRange(r); document.dispatchEvent(new Event('selectionchange')); return true; }} }} return false; }})()",
+                lit = encode_js_string_literal(needle),
+                len = needle.encode_utf16().count(),
+            )
+        };
+        let wait_doc_ready = |events: &mut Vec<ComposeEditorEvent>, needle: &str| {
+            let end = Instant::now() + Duration::from_secs(5);
+            let check = format!(
+                "document.getElementById('km-editor').textContent.includes({})",
+                encode_js_string_literal(needle)
+            );
+            while Instant::now() < end {
+                pump_once();
+                let batch = host.take_editor_events();
+                if !batch.is_empty() {
+                    events.extend(batch);
+                }
+                if eval_js_json(&check) == "true" {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            panic!("timed out waiting for DOM text: {needle}");
+        };
+
+        events.clear();
+        host.set_editor_html("<div>标题测试</div>", 1, 2, false);
+        wait_doc_ready(&mut events, "标题测试");
+        assert_eq!(eval_js_json(&select_text_js("标题测试")), "true");
+
+        events.clear();
+        host.exec_editor_command("heading", "1");
+        assert!(
+            pump_until(&mut events, Duration::from_secs(5), &|evs| {
+                evs.iter().any(|e| {
+                    matches!(
+                        e,
+                        ComposeEditorEvent::FormatState { state, .. } if state.heading == 1
+                    )
+                })
+            }),
+            "heading=1 FormatState missing: {events:?}"
+        );
+        let h1_html = eval_js_json("document.getElementById('km-editor').innerHTML");
+        assert_eq!(
+            eval_js_json(
+                "(() => { const h1 = document.querySelector('#km-editor > h1'); return Boolean(h1 && !document.querySelector('#km-editor div > h1')); })()"
+            ),
+            "true",
+            "expected #km-editor > h1, got: {h1_html}"
+        );
+
+        events.clear();
+        host.exec_editor_command("heading", "1");
+        assert!(
+            pump_until(&mut events, Duration::from_secs(5), &|evs| {
+                evs.iter().any(|e| {
+                    matches!(
+                        e,
+                        ComposeEditorEvent::FormatState { state, .. } if state.heading == 0
+                    )
+                })
+            }),
+            "heading toggle back to 0 missing: {events:?}"
+        );
+        let toggled_back_html = eval_js_json("document.getElementById('km-editor').innerHTML");
+        assert_eq!(
+            eval_js_json(
+                "(() => !document.querySelector('#km-editor h1') && Boolean(document.querySelector('#km-editor > div')))()"
+            ),
+            "true",
+            "expected h1 toggled back to div, got: {toggled_back_html}"
+        );
+
+        assert_eq!(eval_js_json(&select_text_js("标题测试")), "true");
+        events.clear();
+        host.exec_editor_command("color", "\"#dc2626\"");
+        assert!(
+            pump_until(&mut events, Duration::from_secs(5), &|evs| {
+                latest_changed_html(evs, 2).is_some()
+            }),
+            "color command did not emit Changed"
+        );
+        let colored_html = latest_changed_html(&events, 2)
+            .unwrap()
+            .to_ascii_lowercase();
+        assert!(
+            colored_html.contains("color")
+                && (colored_html.contains("#dc2626") || colored_html.contains("220, 38, 38")),
+            "expected red color in exported html: {colored_html}"
+        );
+
+        assert_eq!(eval_js_json(&select_text_js("标题测试")), "true");
+        events.clear();
+        host.exec_editor_command("color", "null");
+        assert!(
+            pump_until(&mut events, Duration::from_secs(5), &|evs| {
+                latest_changed_html(evs, 2).is_some()
+            }),
+            "clear color command did not emit Changed"
+        );
+        let cleared_color_html = latest_changed_html(&events, 2)
+            .unwrap()
+            .to_ascii_lowercase();
+        assert!(
+            !cleared_color_html.contains("#dc2626") && !cleared_color_html.contains("220, 38, 38"),
+            "expected red color to be cleared: {cleared_color_html}"
+        );
+
+        assert_eq!(eval_js_json(&select_text_js("标题测试")), "true");
+        events.clear();
+        host.exec_editor_command("bold", "null");
+        assert!(
+            pump_until(&mut events, Duration::from_secs(5), &|evs| {
+                latest_changed_html(evs, 2).is_some()
+                    && evs.iter().any(|e| {
+                        matches!(e, ComposeEditorEvent::FormatState { state, .. } if state.bold)
+                    })
+            }),
+            "bold command failed: {events:?}"
+        );
+        let bold_html = latest_changed_html(&events, 2)
+            .unwrap()
+            .to_ascii_lowercase();
+        assert!(
+            bold_html.contains("<b") || bold_html.contains("<strong"),
+            "expected bold tag in exported html: {bold_html}"
+        );
+
+        // 4. 选区书签 + 失焦后链接插入（4 场景全测）
+        // 4A: 选中文本 + 改文案
+        events.clear();
+        host.set_editor_html("<div>Visit GitHub today</div>", 1, 3, false);
+        wait_doc_ready(&mut events, "Visit GitHub today");
+        assert_eq!(eval_js_json(&select_text_js("GitHub")), "true");
+        eval_js_json(
+            "(() => { const r = document.getElementById('km-editor'); r.dispatchEvent(new FocusEvent('blur')); window.getSelection().removeAllRanges(); return true; })()",
+        );
+        events.clear();
+        host.exec_editor_command(
+            "link",
+            r#"{"url":"https://github.com","text":"GitHub 官网"}"#,
+        );
+        assert!(
+            pump_until(&mut events, Duration::from_secs(5), &|evs| {
+                latest_changed_html(evs, 3).is_some_and(|h| h.contains("<a "))
+            }),
+            "scenario 4A timed out; dom={}, events={events:?}",
+            eval_js_json("document.getElementById('km-editor').innerHTML")
+        );
+        let link_a = latest_changed_html(&events, 3).unwrap();
+        let link_a_norm = link_a.replace("&nbsp;", " ");
+        assert!(
+            link_a_norm.contains(r#"Visit <a href="https://github.com">GitHub 官网</a> today"#),
+            "scenario 4A mismatch: {link_a}"
+        );
+
+        // 4B: 选中文本 + 文案未改
+        events.clear();
+        host.set_editor_html("<div>Read Docs now</div>", 1, 4, false);
+        wait_doc_ready(&mut events, "Read Docs now");
+        assert_eq!(eval_js_json(&select_text_js("Docs")), "true");
+        eval_js_json(
+            "(() => { const r = document.getElementById('km-editor'); r.dispatchEvent(new FocusEvent('blur')); window.getSelection().removeAllRanges(); return true; })()",
+        );
+        events.clear();
+        host.exec_editor_command("link", r#"{"url":"https://docs.example","text":"Docs"}"#);
+        assert!(
+            pump_until(&mut events, Duration::from_secs(5), &|evs| {
+                latest_changed_html(evs, 4).is_some_and(|h| h.contains("<a "))
+            }),
+            "scenario 4B timed out; dom={}, events={events:?}",
+            eval_js_json("document.getElementById('km-editor').innerHTML")
+        );
+        let link_b = latest_changed_html(&events, 4).unwrap();
+        let link_b_norm = link_b.replace("&nbsp;", " ");
+        assert!(
+            link_b_norm.contains(r#"Read <a href="https://docs.example">Docs</a> now"#),
+            "scenario 4B mismatch: {link_b}"
+        );
+
+        // 4C: 折叠光标句中插入
+        events.clear();
+        host.set_editor_html("<div>Hello world</div>", 1, 5, false);
+        wait_doc_ready(&mut events, "Hello world");
+        assert_eq!(
+            eval_js_json(
+                "(() => { const root = document.getElementById('km-editor'); root.focus(); const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT); const n = w.nextNode(); const r = document.createRange(); r.setStart(n, 6); r.collapse(true); const s = window.getSelection(); s.removeAllRanges(); s.addRange(r); document.dispatchEvent(new Event('selectionchange')); root.dispatchEvent(new FocusEvent('blur')); s.removeAllRanges(); return true; })()"
+            ),
+            "true"
+        );
+        events.clear();
+        host.exec_editor_command("link", r#"{"url":"https://example.com","text":"链接"}"#);
+        assert!(
+            pump_until(&mut events, Duration::from_secs(5), &|evs| {
+                latest_changed_html(evs, 5).is_some_and(|h| h.contains("<a "))
+            }),
+            "scenario 4C timed out; dom={}, events={events:?}",
+            eval_js_json("document.getElementById('km-editor').innerHTML")
+        );
+        let link_c = latest_changed_html(&events, 5).unwrap();
+        let link_c_norm = link_c.replace("&nbsp;", " ");
+        assert!(
+            link_c_norm.contains(r#"Hello <a href="https://example.com">链接</a>world"#),
+            "scenario 4C mismatch: {link_c}"
+        );
+
+        // 4D: 无先验选区兜底在签名之前
+        events.clear();
+        host.set_editor_html(
+            r#"<div>Body</div><div data-km-sig="1">-- Sig</div>"#,
+            1,
+            6,
+            false,
+        );
+        wait_doc_ready(&mut events, "-- Sig");
+        eval_js_json("(() => { window.getSelection().removeAllRanges(); document.activeElement && document.activeElement.blur(); return true; })()");
+        events.clear();
+        host.exec_editor_command("link", r#"{"url":"https://sig.example","text":"顶部链接"}"#);
+        assert!(
+            pump_until(&mut events, Duration::from_secs(5), &|evs| {
+                latest_changed_html(evs, 6).is_some_and(|h| h.contains("<a "))
+            }),
+            "scenario 4D timed out; dom={}, events={events:?}",
+            eval_js_json("document.getElementById('km-editor').innerHTML")
+        );
+        let link_d = latest_changed_html(&events, 6).unwrap();
+        let link_pos = link_d
+            .find(r#"<a href="https://sig.example">顶部链接</a>"#)
+            .unwrap_or_else(|| panic!("scenario 4D missing link: {link_d}"));
+        let sig_pos = link_d
+            .find(r#"data-km-sig="1""#)
+            .unwrap_or_else(|| panic!("scenario 4D missing sig: {link_d}"));
+        assert!(
+            link_pos < sig_pos,
+            "scenario 4D inserted link after signature: {link_d}"
+        );
+
+        // 5. 深色网页/IDE 粘贴配色与追踪 URL 清洗（真实 ClipboardEvent("paste") 路径）
+        events.clear();
+        host.set_editor_html("<div><br></div>", 1, 7, true);
+        let ready_v7 = {
+            let end = Instant::now() + Duration::from_secs(5);
+            let mut ok = false;
+            while Instant::now() < end {
+                pump_once();
+                let batch = host.take_editor_events();
+                if !batch.is_empty() {
+                    events.extend(batch);
+                }
+                if eval_js_json("document.getElementById('km-editor').textContent.trim() === ''")
+                    == "true"
+                {
+                    ok = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            ok
+        };
+        assert!(ready_v7, "timed out waiting for empty doc v7");
+        events.clear();
+        let paste_html = concat!(
+            r#"<div style="background-color:#1e1e1e;color:#d4d4d4">VSCode</div>"#,
+            r#"<p style="background:#0d1117 none repeat;color:#c9d1d9">GitHubDark</p>"#,
+            r#"<span style="background-color:rgb(30, 30, 30);color:rgb(31, 35, 40)">NeutralRGB</span>"#,
+            r#"<span style="background:url(https://track.invalid/px.png) #18181b;color:var(--fg-default)">TrackAndVar</span>"#,
+            r##"<table><tr><td bgcolor="#282c34"><font color="#ffffff">LegacyDark</font></td></tr></table>"##,
+            r#"<span style="color:#dc2626">SemanticRed</span>"#,
+            r#"<span style="color:#2563eb">SemanticBlue</span>"#,
+            r#"<span style="background-color:#fef08a">YellowMark</span>"#,
+        );
+        host.exec_editor_command("pasteHtml", &encode_js_string_literal(paste_html));
+        assert!(
+            pump_until(&mut events, Duration::from_secs(5), &|evs| {
+                latest_changed_html(evs, 7).is_some_and(|h| h.contains("YellowMark"))
+            }),
+            "timed out waiting for pasted YellowMark; failed={}, events={events:?}",
+            host.0.borrow().failed
+        );
+        let pasted = latest_changed_html(&events, 7).unwrap();
+        let pasted_lower = pasted.to_ascii_lowercase();
+        for visible in [
+            "VSCode",
+            "GitHubDark",
+            "NeutralRGB",
+            "TrackAndVar",
+            "LegacyDark",
+            "SemanticRed",
+            "SemanticBlue",
+            "YellowMark",
+        ] {
+            assert!(
+                pasted.contains(visible),
+                "missing pasted text {visible}: {pasted}"
+            );
+        }
+        for forbidden in [
+            "#1e1e1e",
+            "rgb(30, 30, 30)",
+            "#0d1117",
+            "rgb(13, 17, 23)",
+            "#18181b",
+            "rgb(24, 24, 27)",
+            "#282c34",
+            "bgcolor",
+            "track.invalid",
+            "var(--",
+            "#c9d1d9",
+            "rgb(201, 209, 217)",
+            "#d4d4d4",
+            "rgb(212, 212, 212)",
+            "#1f2328",
+            "rgb(31, 35, 40)",
+            "color=\"#ffffff\"",
+            "#ffffff",
+            "rgb(255, 255, 255)",
+        ] {
+            assert!(
+                !pasted_lower.contains(forbidden),
+                "forbidden dark/neutral token {forbidden} leaked: {pasted}"
+            );
+        }
+        assert!(
+            pasted_lower.contains("#dc2626") || pasted_lower.contains("rgb(220, 38, 38)"),
+            "semantic red was stripped: {pasted}"
+        );
+        assert!(
+            pasted_lower.contains("#2563eb") || pasted_lower.contains("rgb(37, 99, 235)"),
+            "semantic blue was stripped: {pasted}"
+        );
+        assert!(
+            pasted_lower.contains("#fef08a") || pasted_lower.contains("rgb(254, 240, 138)"),
+            "yellow mark highlight was stripped: {pasted}"
+        );
+
+        // 6. Ctrl+Enter 冲刷顺序（FIFO：Changed 严格早于 RequestSend）
+        events.clear();
+        eval_js_json(
+            "(() => { const r = document.getElementById('km-editor'); const d = document.createElement('div'); d.textContent = 'FinalWord'; r.appendChild(d); r.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true })); return true; })()",
+        );
+        assert!(
+            pump_until(&mut events, Duration::from_secs(5), &|evs| {
+                evs.iter()
+                    .any(|e| matches!(e, ComposeEditorEvent::RequestSend))
+            }),
+            "timed out waiting for RequestSend: {events:?}"
+        );
+        let send_idx = events
+            .iter()
+            .position(|e| matches!(e, ComposeEditorEvent::RequestSend))
+            .unwrap();
+        let change_idx = events
+            .iter()
+            .position(|e| {
+                matches!(e, ComposeEditorEvent::Changed { html, .. } if html.contains("FinalWord"))
+            })
+            .unwrap_or_else(|| panic!("missing Changed(FinalWord) before RequestSend: {events:?}"));
+        assert!(
+            change_idx < send_idx,
+            "Changed({change_idx}) must precede RequestSend({send_idx}): {events:?}"
+        );
+
+        // 7. 外观热更新不丢失正文
+        host.update_editor_appearance(ComposeEditorAppearance {
+            dark: true,
+            zoom_percent: 115,
+            ..appearance
+        });
+        let appeared = {
+            let end = Instant::now() + Duration::from_secs(5);
+            let mut ok = false;
+            while Instant::now() < end {
+                if eval_js_json(
+                    "document.documentElement.style.colorScheme === 'dark' && document.documentElement.style.zoom === '115%' && document.getElementById('km-editor').textContent.includes('FinalWord')",
+                ) == "true"
+                {
+                    ok = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            ok
+        };
+        assert!(appeared, "appearance hot-update failed or dropped content");
+
+        drop(host);
         unsafe {
             let _ = DestroyWindow(hwnd);
         }
@@ -4295,22 +5736,34 @@ mod tests {
         // Ctrl+C / Ctrl+A / Ctrl+V / Ctrl+X 不得被劫持。
         for vk in [b'C' as u32, b'A' as u32, b'V' as u32, b'X' as u32] {
             assert_eq!(
-                classify_accelerator_key(vk, ctrl, false, false),
+                classify_accelerator_key(vk, ctrl, DocumentMode::SingleBody, false, false),
                 AcceleratorDecision::AllowWebView
             );
             assert_eq!(
-                classify_accelerator_key(vk, ctrl, true, false),
+                classify_accelerator_key(vk, ctrl, DocumentMode::SingleBody, true, false),
                 AcceleratorDecision::AllowWebView
             );
         }
 
         // Esc：JS 菜单打开时先交给 JS 关菜单，否则转发父窗口。
         assert_eq!(
-            classify_accelerator_key(VK_ESCAPE.0 as u32, none, false, true),
+            classify_accelerator_key(
+                VK_ESCAPE.0 as u32,
+                none,
+                DocumentMode::SingleBody,
+                false,
+                true
+            ),
             AcceleratorDecision::AllowWebView
         );
         assert_eq!(
-            classify_accelerator_key(VK_ESCAPE.0 as u32, none, false, false),
+            classify_accelerator_key(
+                VK_ESCAPE.0 as u32,
+                none,
+                DocumentMode::SingleBody,
+                false,
+                false
+            ),
             AcceleratorDecision::ForwardToParent {
                 transfer_focus: false
             }
@@ -4333,7 +5786,7 @@ mod tests {
             (b'1' as u32, ctrl_alt, false),
         ] {
             assert_eq!(
-                classify_accelerator_key(vk, mods, false, false),
+                classify_accelerator_key(vk, mods, DocumentMode::SingleBody, false, false),
                 AcceleratorDecision::ForwardToParent {
                     transfer_focus: expected_focus
                 }
@@ -4353,7 +5806,7 @@ mod tests {
             (VK_OEM_PLUS.0 as u32, ctrl_shift),
         ] {
             assert_eq!(
-                classify_accelerator_key(vk, mods, false, false),
+                classify_accelerator_key(vk, mods, DocumentMode::SingleBody, false, false),
                 AcceleratorDecision::ConsumeOnly
             );
         }
@@ -4370,43 +5823,214 @@ mod tests {
             b'B' as u32,
         ] {
             assert_eq!(
-                classify_accelerator_key(vk, none, false, false),
+                classify_accelerator_key(vk, none, DocumentMode::SingleBody, false, false),
                 AcceleratorDecision::ForwardToParent {
                     transfer_focus: false
                 }
             );
             assert_eq!(
-                classify_accelerator_key(vk, none, true, false),
+                classify_accelerator_key(vk, none, DocumentMode::SingleBody, true, false),
                 AcceleratorDecision::AllowWebView
             );
         }
         for vk in [b'R' as u32, b'F' as u32] {
             assert_eq!(
-                classify_accelerator_key(vk, none, false, false),
+                classify_accelerator_key(vk, none, DocumentMode::SingleBody, false, false),
                 AcceleratorDecision::ForwardToParent {
                     transfer_focus: true
                 }
             );
             assert_eq!(
-                classify_accelerator_key(vk, none, true, false),
+                classify_accelerator_key(vk, none, DocumentMode::SingleBody, true, false),
                 AcceleratorDecision::AllowWebView
             );
         }
         assert_eq!(
-            classify_accelerator_key(b'R' as u32, shift, false, false),
+            classify_accelerator_key(b'R' as u32, shift, DocumentMode::SingleBody, false, false),
             AcceleratorDecision::ForwardToParent {
                 transfer_focus: true
             }
         );
         assert_eq!(
-            classify_accelerator_key(b'Z' as u32, ctrl, false, false),
+            classify_accelerator_key(b'Z' as u32, ctrl, DocumentMode::SingleBody, false, false),
             AcceleratorDecision::ForwardToParent {
                 transfer_focus: false
             }
         );
         assert_eq!(
-            classify_accelerator_key(b'Z' as u32, ctrl, true, false),
+            classify_accelerator_key(b'Z' as u32, ctrl, DocumentMode::SingleBody, true, false),
             AcceleratorDecision::AllowWebView
+        );
+
+        // ComposeEditor 模式：编辑快捷键及 Ctrl+Enter/S/K 全部放行给 JS；单键绝不劫持。
+        for vk in [
+            b'B' as u32,
+            b'I' as u32,
+            b'U' as u32,
+            b'Z' as u32,
+            b'Y' as u32,
+            b'K' as u32,
+            b'S' as u32,
+            VK_RETURN.0 as u32,
+        ] {
+            assert_eq!(
+                classify_accelerator_key(vk, ctrl, DocumentMode::ComposeEditor, false, false),
+                AcceleratorDecision::AllowWebView
+            );
+        }
+        for vk in [b'Z' as u32, b'X' as u32] {
+            assert_eq!(
+                classify_accelerator_key(vk, ctrl_shift, DocumentMode::ComposeEditor, false, false),
+                AcceleratorDecision::AllowWebView
+            );
+        }
+        assert_eq!(
+            classify_accelerator_key(
+                b'K' as u32,
+                ctrl_shift,
+                DocumentMode::ComposeEditor,
+                false,
+                false
+            ),
+            AcceleratorDecision::ForwardToParent {
+                transfer_focus: true
+            }
+        );
+        assert_eq!(
+            classify_accelerator_key(
+                VK_ESCAPE.0 as u32,
+                none,
+                DocumentMode::ComposeEditor,
+                false,
+                false
+            ),
+            AcceleratorDecision::ForwardToParent {
+                transfer_focus: false
+            }
+        );
+        assert_eq!(
+            classify_accelerator_key(
+                VK_ESCAPE.0 as u32,
+                none,
+                DocumentMode::ComposeEditor,
+                false,
+                true
+            ),
+            AcceleratorDecision::AllowWebView
+        );
+        for vk in [
+            b'R' as u32,
+            b'W' as u32,
+            b'N' as u32,
+            b'F' as u32,
+            VK_OEM_PLUS.0 as u32,
+            VK_OEM_MINUS.0 as u32,
+            b'0' as u32,
+        ] {
+            assert_eq!(
+                classify_accelerator_key(vk, ctrl, DocumentMode::ComposeEditor, false, false),
+                AcceleratorDecision::ConsumeOnly
+            );
+        }
+        for vk in [b'I' as u32, b'J' as u32, b'C' as u32, b'R' as u32] {
+            assert_eq!(
+                classify_accelerator_key(vk, ctrl_shift, DocumentMode::ComposeEditor, false, false),
+                AcceleratorDecision::ConsumeOnly
+            );
+        }
+        for vk in [
+            b'R' as u32,
+            b'F' as u32,
+            b'J' as u32,
+            b'K' as u32,
+            b'1' as u32,
+        ] {
+            assert_eq!(
+                classify_accelerator_key(vk, none, DocumentMode::ComposeEditor, false, false),
+                AcceleratorDecision::AllowWebView
+            );
+        }
+    }
+
+    #[test]
+    fn compose_inline_route_and_headers_allow_virtual_images_only_in_editor_mode() {
+        assert_eq!(
+            parse_compose_inline_route("https://kitemail.invalid/compose-inline/7/42"),
+            Some((7, 42))
+        );
+        assert_eq!(
+            parse_compose_inline_route("https://kitemail.invalid/compose-inline/7/42/extra"),
+            None
+        );
+        assert_eq!(
+            parse_compose_inline_route("https://kitemail.invalid/compose-inline/bad/1"),
+            None
+        );
+        assert_eq!(
+            parse_compose_inline_route("https://example.com/compose-inline/1/2"),
+            None
+        );
+        let editor_csp = document_headers_for_mode(DocumentMode::ComposeEditor, false);
+        assert!(editor_csp.contains("img-src https://kitemail.invalid data:"));
+        assert!(editor_csp.contains("default-src 'none'"));
+        let reader_csp = document_headers_for_mode(DocumentMode::SingleBody, false);
+        assert!(reader_csp.contains("img-src data:"));
+        assert!(!reader_csp.contains("https://kitemail.invalid"));
+        assert!(
+            parse_compose_editor_message("editor-action:send")
+                == Some(ComposeEditorEvent::RequestSend)
+        );
+        assert!(
+            parse_compose_editor_message("editor-action:save-draft")
+                == Some(ComposeEditorEvent::RequestSaveDraft)
+        );
+        assert!(
+            parse_compose_editor_message("editor-action:open-link:官网")
+                == Some(ComposeEditorEvent::RequestOpenLink {
+                    selected_text: "官网".to_string()
+                })
+        );
+        let change_msg =
+            r#"editor-change:{"docVersion":9,"html":"<div>你好 \"世界\"</div>","textLen":4}"#;
+        assert_eq!(
+            parse_compose_editor_message(change_msg),
+            Some(ComposeEditorEvent::Changed {
+                doc_version: 9,
+                html: "<div>你好 \"世界\"</div>".to_string(),
+                text_len: 4,
+            })
+        );
+        let state_msg = r#"editor-state:{"bold":true,"italic":false,"underline":true,"strike":false,"ul":false,"ol":true,"blockquote":false,"codeBlock":false,"heading":2,"hasSelection":true,"selectedText":"😀ok"}"#;
+        assert_eq!(
+            parse_compose_editor_message(state_msg),
+            Some(ComposeEditorEvent::FormatState {
+                state: ComposeEditorFormatState {
+                    bold: true,
+                    italic: false,
+                    underline: true,
+                    strike: false,
+                    ul: false,
+                    ol: true,
+                    blockquote: false,
+                    code_block: false,
+                    heading: 2,
+                    has_selection: true,
+                },
+                selected_text: "😀ok".to_string(),
+            })
+        );
+        // 畸形 UTF-16 代理对必须安全返回 None，绝不 panic。
+        assert_eq!(
+            parse_compose_editor_message(
+                r#"editor-change:{"docVersion":1,"html":"\uD800\u0041","textLen":1}"#
+            ),
+            None
+        );
+        assert_eq!(
+            parse_compose_editor_message(
+                r#"editor-change:{"docVersion":1,"html":"\uDC00","textLen":1}"#
+            ),
+            None
         );
     }
 
@@ -4626,5 +6250,28 @@ mod tests {
             &document_url(4),
             "find-result:12:6:0"
         ));
+    }
+
+    #[test]
+    fn cancel_pending_focus_clears_queued_editor_focus() {
+        let state = Rc::new(RefCell::new(State {
+            version: 1,
+            loaded: false,
+            visible: false,
+            window_shown: false,
+            focus_pending: false,
+            ..State::default()
+        }));
+        let host = std::mem::ManuallyDrop::new(WebViewHost(Rc::clone(&state)));
+
+        host.focus_editor();
+        assert!(state.borrow().focus_pending);
+
+        host.cancel_pending_focus();
+        assert!(!state.borrow().focus_pending);
+
+        // 即使之后变为已加载且可见，也不应再保留待执行的异步聚焦请求。
+        host.apply_pending_focus_if_ready();
+        assert!(!state.borrow().focus_pending);
     }
 }

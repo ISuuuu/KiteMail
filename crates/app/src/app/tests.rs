@@ -244,41 +244,30 @@ fn poll_due_from_account_configs() {
     );
 }
 
-// ---- WP-10-3 正文格式与语法插入 ----
+// ---- 富文本工具栏命令 ----
 
-/// 有选区时包裹选区，无选区时用占位文案。
+/// 编辑器工具栏命令名映射正确；链接与内联图走独立流程。
 #[test]
-fn compose_markup_wraps_selection_or_uses_placeholder() {
-    assert_eq!(ComposeMarkup::Bold.wrap("重点"), "**重点**");
-    assert_eq!(ComposeMarkup::Bold.wrap(""), "**粗体**");
-    assert_eq!(ComposeMarkup::Italic.wrap("斜"), "*斜*");
-    assert_eq!(ComposeMarkup::Strike.wrap("删"), "~~删~~");
-    assert_eq!(ComposeMarkup::InlineCode.wrap("a=1"), "`a=1`");
-    assert_eq!(ComposeMarkup::Link.wrap("官网"), "[官网](https://)");
-    assert_eq!(ComposeMarkup::CodeBlock.wrap("x=1"), "```\nx=1\n```");
-}
-
-/// 列表 / 引用按行加前缀，空行原样保留；有序列表逐行递增编号。
-#[test]
-fn compose_markup_prefixes_lines() {
-    assert_eq!(ComposeMarkup::BulletList.wrap("a\nb"), "- a\n- b");
+fn compose_markup_maps_to_expected_editor_commands() {
+    assert_eq!(ComposeMarkup::Bold.editor_command(), Some("bold"));
+    assert_eq!(ComposeMarkup::Italic.editor_command(), Some("italic"));
+    assert_eq!(ComposeMarkup::Underline.editor_command(), Some("underline"));
+    assert_eq!(ComposeMarkup::Strike.editor_command(), Some("strike"));
     assert_eq!(
-        ComposeMarkup::Quote.wrap("一句\n\n两句"),
-        "> 一句\n\n> 两句"
+        ComposeMarkup::ClearFormat.editor_command(),
+        Some("clearFormat")
     );
-    assert_eq!(ComposeMarkup::NumberedList.wrap("甲\n乙"), "1. 甲\n2. 乙");
+    assert_eq!(ComposeMarkup::BulletList.editor_command(), Some("ul"));
+    assert_eq!(ComposeMarkup::NumberedList.editor_command(), Some("ol"));
+    assert_eq!(ComposeMarkup::Quote.editor_command(), Some("quote"));
+    assert_eq!(ComposeMarkup::CodeBlock.editor_command(), Some("codeBlock"));
+    assert_eq!(ComposeMarkup::HorizontalRule.editor_command(), Some("hr"));
+    assert_eq!(ComposeMarkup::Table.editor_command(), Some("table"));
+    assert_eq!(ComposeMarkup::Link.editor_command(), None);
+    assert_eq!(ComposeMarkup::InlineImage.editor_command(), None);
 }
 
-/// 富文本与 Markdown 模式共用语法工具条，HTML 源码与纯文本模式直接编辑正文。
-#[test]
-fn rich_and_markdown_offer_the_toolbar() {
-    assert!(ComposeFormat::Rich.has_format_toolbar());
-    assert!(ComposeFormat::Markdown.has_format_toolbar());
-    assert!(!ComposeFormat::Html.has_format_toolbar());
-    assert!(!ComposeFormat::Plain.has_format_toolbar());
-}
-
-/// 格式标识的存入 / 读回是可逆的，未知值退回默认格式。
+/// 历史草稿格式标识的存入 / 读回保持可逆，未知值退回默认格式。
 #[test]
 fn compose_format_round_trips_through_storage_string() {
     for format in ComposeFormat::ALL {
@@ -2620,7 +2609,8 @@ fn clear_unmounted_mail_panel_occlusion_sources_preserves_shell_sources() {
         PopupOcclusionSource::ReaderOverflow,
         PopupOcclusionSource::ReaderToolbarMenu(9),
         PopupOcclusionSource::ComposeFromMenu,
-        PopupOcclusionSource::ComposeFormatMenu,
+        PopupOcclusionSource::ComposeHeadingMenu,
+        PopupOcclusionSource::ComposeColorMenu,
         PopupOcclusionSource::ComposeTemplateMenu,
         PopupOcclusionSource::ComposeScheduleMenu,
         PopupOcclusionSource::Modal,

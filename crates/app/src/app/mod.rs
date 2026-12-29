@@ -442,6 +442,42 @@ impl HylkiApp {
                 "Write your message… (paste images or files directly)",
             ))
         });
+        let compose_link_text = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(crate::i18n::tr("显示文字（可选）", "Link text (optional)"))
+        });
+        let compose_link_url = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(crate::i18n::tr(
+                "https://example.com 或 mailto:...",
+                "https://example.com or mailto:...",
+            ))
+        });
+        cx.subscribe(
+            &compose_link_text,
+            |this, _input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    let handle = this.compose_window.unwrap_or(this.window_handle);
+                    let focus_handle = this.compose_link_url.focus_handle(cx);
+                    cx.defer(move |cx| {
+                        let _ = handle.update(cx, |_, win, cx| {
+                            focus_handle.focus(win, cx);
+                        });
+                    });
+                }
+            },
+        )
+        .detach();
+        cx.subscribe(&compose_link_url, |this, _input, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.confirm_compose_link_no_window(cx);
+            } else if matches!(event, InputEvent::Change)
+                && this.compose_session.compose_link_error.is_some()
+            {
+                this.compose_session.compose_link_error = None;
+                cx.notify();
+            }
+        })
+        .detach();
         // F-4：主题 / 正文变更同样重置 5 秒防抖自动保存定时器；主题回车自动聚焦正文。
         cx.subscribe(
             &compose_subject,
@@ -452,10 +488,12 @@ impl HylkiApp {
                 }
                 InputEvent::PressEnter { .. } => {
                     let handle = this.compose_window.unwrap_or(this.window_handle);
-                    let focus_handle = this.compose_body.focus_handle(cx);
+                    let app_entity = cx.entity();
                     cx.defer(move |cx| {
                         let _ = handle.update(cx, |_, win, cx| {
-                            focus_handle.focus(win, cx);
+                            app_entity.update(cx, |app, cx| {
+                                app.focus_compose_editor(win, cx);
+                            });
                         });
                     });
                 }
@@ -465,6 +503,13 @@ impl HylkiApp {
         .detach();
         cx.subscribe(&compose_body, |this, _input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
+                if !this.compose_editor_is_fallback_native() {
+                    return;
+                }
+                let plain = this.compose_body.read(cx).value().to_string();
+                this.compose_session.compose_html =
+                    kitemail_mail_core::markup::plain_to_html(&plain);
+                this.compose_session.compose_plain_cache = plain;
                 this.schedule_draft_autosave(cx);
                 cx.notify();
             }
@@ -933,9 +978,8 @@ impl HylkiApp {
             compose_reply_to,
             compose_subject,
             compose_body,
-            compose_format: ComposeFormat::default(),
-            compose_preview: false,
-            compose_quoted_html: None,
+            compose_link_text,
+            compose_link_url,
             compose_detached: false,
             compose_window: None,
             compose_schedule_open: false,
@@ -1004,7 +1048,7 @@ impl HylkiApp {
             collapsed_accounts: HashSet::new(),
             show_accounts: initial_show_accounts,
             #[cfg(windows)]
-            compose_preview_webview: None,
+            compose_editor_webview: None,
             reader_popup_open: false,
             main_menu_open: false,
             list_filter_open: false,
@@ -1072,7 +1116,7 @@ impl HylkiApp {
                 #[cfg(windows)]
                 reader_webview: None,
                 #[cfg(windows)]
-                compose_preview_webview_key: None,
+                compose_editor_loaded_key: None,
                 #[cfg(windows)]
                 reader_webview_key: None,
                 #[cfg(windows)]
@@ -1116,6 +1160,20 @@ impl HylkiApp {
                 compose_pgp_expanded: false,
                 inline_image_preview_id: None,
                 compose_contact_picker_field: None,
+                compose_html: String::new(),
+                compose_plain_cache: String::new(),
+                compose_editor_text_len: 0,
+                compose_editor_doc_version: 1,
+                #[cfg(windows)]
+                compose_editor_format_state: crate::webview_host::ComposeEditorFormatState::default(
+                ),
+                compose_editor_selected_text: String::new(),
+                #[cfg(windows)]
+                compose_editor_last_appearance: None,
+                compose_link_open: false,
+                compose_link_error: None,
+                compose_editor_focus_pending: false,
+                compose_editor_fallback: false,
             },
             reader_session: ReaderSession {
                 selected_detail_rev: 0,

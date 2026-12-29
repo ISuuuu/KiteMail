@@ -1668,6 +1668,7 @@ struct WorkerContext {
     tokens: SharedTokenCache,
     imap_sessions: ShortLivedImapPool,
     in_flight_bodies: Arc<std::sync::Mutex<HashSet<u32>>>,
+    retried_cid_bodies: Arc<std::sync::Mutex<HashSet<u32>>>,
     outbox_pgp_overrides: OutboxPgpOverrides,
     outbox_pgp_passphrases: OutboxPgpPassphrases,
     account_slots: SlotLocks,
@@ -1722,6 +1723,8 @@ async fn worker_loop(
     let tokens = SharedTokenCache::for_data_dir(data_dir.clone());
     let in_flight_bodies: Arc<std::sync::Mutex<HashSet<u32>>> =
         Arc::new(std::sync::Mutex::new(HashSet::new()));
+    let retried_cid_bodies: Arc<std::sync::Mutex<HashSet<u32>>> =
+        Arc::new(std::sync::Mutex::new(HashSet::new()));
     let outbox_pgp_overrides: OutboxPgpOverrides = Arc::new(std::sync::Mutex::new(HashMap::new()));
     let outbox_pgp_passphrases: OutboxPgpPassphrases =
         Arc::new(std::sync::Mutex::new(HashMap::new()));
@@ -1766,6 +1769,7 @@ async fn worker_loop(
         tokens: tokens.clone(),
         imap_sessions: imap_sessions.clone(),
         in_flight_bodies,
+        retried_cid_bodies,
         outbox_pgp_overrides: outbox_pgp_overrides.clone(),
         outbox_pgp_passphrases: outbox_pgp_passphrases.clone(),
         account_slots: account_slots.clone(),

@@ -3072,6 +3072,7 @@ impl PgpLoadTestHarness {
             tokens,
             imap_sessions,
             in_flight_bodies: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            retried_cid_bodies: Arc::new(std::sync::Mutex::new(HashSet::new())),
             outbox_pgp_overrides: Arc::new(std::sync::Mutex::new(HashMap::new())),
             outbox_pgp_passphrases: Arc::new(std::sync::Mutex::new(HashMap::new())),
             account_slots: SlotLocks::default(),
@@ -3212,6 +3213,151 @@ async fn pgp_force_reload_attempts_fetch_and_falls_back_to_cached_detail_on_fail
     ));
 
     harness.cleanup().await;
+}
+
+#[tokio::test]
+async fn cached_cid_retry_is_graph_only_and_rolls_back_on_failure() {
+    // 1. 非 Graph 账号缓存含 cid: 时不应触发远端补拉。
+    let mut non_graph = PgpLoadTestHarness::new("cid-non-graph", "cid body", None);
+    {
+        let msg_id = non_graph.msg_id;
+        non_graph
+            .ctx
+            .main_cache
+            .run(move |cache| {
+                cache
+                    .store_message_body_with_pgp_status(
+                        msg_id,
+                        "cid body",
+                        Some(r#"<img src="cid:abc@inline">"#),
+                        &[],
+                        None,
+                        false,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .unwrap();
+    }
+    handle_load_message_body(&non_graph.ctx, 1, non_graph.msg_id, false, None).await;
+    let ng_events = non_graph.drain_events();
+    assert_eq!(ng_events.len(), 1);
+    assert!(matches!(ng_events[0], WorkerEvent::MessageBodyLoaded(_)));
+    assert!(non_graph.ctx.retried_cid_bodies.lock().unwrap().is_empty());
+    non_graph.cleanup().await;
+
+    // 2. Graph 账号缓存含 cid: 失败时应回滚 retried_cid_bodies 且不发出 LoadFailed；
+    //    若已标记成功（集合中已存在），则不再重复触发补拉。
+    let mut graph = PgpLoadTestHarness::new("cid-graph-rollback", "cid body", None);
+    let graph_acc = AccountConfig {
+        id: 1,
+        email: "graph-cid@invalid.example".into(),
+        auth_backend: AuthBackend::MicrosoftGraphOAuth2,
+        ..Default::default()
+    };
+    config::save_accounts_in(&graph.root, std::slice::from_ref(&graph_acc)).unwrap();
+    let remote_msg_id = {
+        let existing_msg_id = graph.msg_id;
+        graph
+            .ctx
+            .main_cache
+            .run(move |cache| {
+                let folder_id = cache
+                    .get_message_detail(existing_msg_id)
+                    .unwrap()
+                    .unwrap()
+                    .0
+                    .folder_id;
+                cache
+                    .commit_folder_headers_with_remote(
+                        1,
+                        folder_id,
+                        1,
+                        &[(
+                            crate::cache::CachedHeaderInput {
+                                uid: 20,
+                                message_id: "<graph-cid-test@example.com>".into(),
+                                in_reply_to: String::new(),
+                                references_header: String::new(),
+                                sender: "sender@example.com".into(),
+                                recipients: "graph-cid@invalid.example".into(),
+                                cc: String::new(),
+                                subject: "CID retry test".into(),
+                                preview: String::new(),
+                                date_ts: 200,
+                                date_display: "01-01 00:02".into(),
+                                unread: false,
+                                flagged: false,
+                                has_attachment: false,
+                            },
+                            "remote-cid-1".to_string(),
+                        )],
+                        None,
+                    )
+                    .unwrap();
+                let mid = cache.list_summaries_by_uids(folder_id, &[20]).unwrap()[0].id;
+                cache
+                    .store_message_body_with_pgp_status(
+                        mid,
+                        "cid body",
+                        Some(r#"<img src="cid:abc@inline">"#),
+                        &[],
+                        None,
+                        false,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .map_err(|e| e.to_string())?;
+                Ok::<u32, String>(mid)
+            })
+            .await
+            .unwrap()
+    };
+    handle_load_message_body(&graph.ctx, 1, remote_msg_id, false, None).await;
+    let g_events = graph.drain_events();
+    assert!(
+        g_events
+            .iter()
+            .any(|e| matches!(e, WorkerEvent::MessageBodyLoaded(_))),
+        "失败应回退发送缓存正文: {g_events:?}"
+    );
+    assert!(
+        !g_events
+            .iter()
+            .any(|e| matches!(e, WorkerEvent::MessageBodyLoadFailed { .. })),
+        "后台 cid 自愈重拉失败不应弹出失败错误: {g_events:?}"
+    );
+    assert!(
+        !graph
+            .ctx
+            .retried_cid_bodies
+            .lock()
+            .unwrap()
+            .contains(&remote_msg_id),
+        "失败后必须回滚 retried_cid_bodies 以便网络恢复后重试"
+    );
+
+    // 模拟已重试成功记录后，再次打开仅直接返回缓存。
+    graph
+        .ctx
+        .retried_cid_bodies
+        .lock()
+        .unwrap()
+        .insert(remote_msg_id);
+    handle_load_message_body(&graph.ctx, 1, remote_msg_id, false, None).await;
+    let second_events = graph.drain_events();
+    assert_eq!(second_events.len(), 1);
+    assert!(matches!(
+        second_events[0],
+        WorkerEvent::MessageBodyLoaded(_)
+    ));
+    graph.cleanup().await;
 }
 
 #[tokio::test]
@@ -3563,6 +3709,7 @@ mod pop3_worker_tests {
             tokens,
             imap_sessions,
             in_flight_bodies: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            retried_cid_bodies: Arc::new(std::sync::Mutex::new(HashSet::new())),
             outbox_pgp_overrides: Arc::new(std::sync::Mutex::new(HashMap::new())),
             outbox_pgp_passphrases: Arc::new(std::sync::Mutex::new(HashMap::new())),
             account_slots: SlotLocks::default(),

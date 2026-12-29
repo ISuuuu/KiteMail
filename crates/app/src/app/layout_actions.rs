@@ -374,11 +374,7 @@ impl HylkiApp {
     pub(crate) fn uses_reserved_feedback_strip(&self) -> bool {
         let pane_has_webview = match self.right_mode {
             RightPaneMode::Reader => true,
-            RightPaneMode::Compose => {
-                !self.compose_detached
-                    && (self.compose_session.compose_split
-                        || (self.compose_preview && self.compose_format != ComposeFormat::Plain))
-            }
+            RightPaneMode::Compose => !self.compose_detached,
             RightPaneMode::Welcome => false,
         };
         self.main_view == MainContentView::Mail
@@ -1016,7 +1012,7 @@ impl HylkiApp {
                 host.set_visible(false);
                 host.try_suspend();
             }
-            if let Some((_, ref host)) = self.compose_preview_webview {
+            if let Some((_, ref host)) = self.compose_editor_webview {
                 host.set_popup_open(false, false);
                 host.set_visible(false);
                 host.try_suspend();
@@ -1723,6 +1719,8 @@ impl HylkiApp {
             || self.compose_reply_to.focus_handle(cx).is_focused(window)
             || self.compose_subject.focus_handle(cx).is_focused(window)
             || self.compose_body.focus_handle(cx).is_focused(window)
+            || self.compose_link_text.focus_handle(cx).is_focused(window)
+            || self.compose_link_url.focus_handle(cx).is_focused(window)
             || self
                 .reader_session
                 .reader_find_input
@@ -1841,7 +1839,7 @@ impl HylkiApp {
         if visible.is_empty() {
             return None;
         }
-        let preview_webview = self.compose_preview && self.compose_format != ComposeFormat::Plain;
+        let preview_webview = !self.compose_editor_is_fallback_native();
         let p = theme::current(cx);
         let ent_act = cx.entity();
         let ent_dismiss = cx.entity();
@@ -2046,7 +2044,7 @@ impl Render for HylkiApp {
             {
                 let reader_host = self.webview.reader_webview.clone();
                 let compose_host = self
-                    .compose_preview_webview
+                    .compose_editor_webview
                     .as_ref()
                     .map(|(_, host)| host.clone());
                 if reader_host.is_some() || compose_host.is_some() {
@@ -2134,15 +2132,10 @@ impl Render for HylkiApp {
                     });
                 }
             }
-            if let Some((host_window, host)) = self.compose_preview_webview.clone() {
+            if let Some((host_window, host)) = self.compose_editor_webview.clone() {
                 let in_main_window = host_window == self.window_handle;
-                let active = self.compose_preview
-                    && self.compose_format != ComposeFormat::Plain
-                    && !self.compose_confirm_discard
+                let active = self.compose_session.inline_image_preview_id.is_none()
                     && !self.reader_popup_open
-                    && self.compose_autocomplete_field.is_none()
-                    && self.compose_attachment_reminder.is_none()
-                    && self.compose_cloud_prompt.is_none()
                     && !self.mail_dir_switching
                     && !self.app_locked
                     && self.pgp_passphrase_prompt.is_none()
@@ -2325,6 +2318,14 @@ impl Render for HylkiApp {
             .size_full()
             .bg(p.canvas)
             .text_color(p.text)
+            .capture_any_mouse_down(cx.listener(|this, _, window, _cx| {
+                #[cfg(windows)]
+                {
+                    crate::webview_host::WebViewHost::reclaim_focus_if_child(window);
+                    this.cancel_compose_editor_pending_focus();
+                }
+                let _ = (this, window);
+            }))
             .when(status_top && has_status_bar, |el| {
                 el.child(self.render_status_bar(true, &p, cx))
             })

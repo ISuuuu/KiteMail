@@ -148,7 +148,10 @@ impl HylkiApp {
     pub(in crate::app) fn compose_signature_for_account(&self, account_id: u32) -> (String, bool) {
         let is_reply_or_forward = !self.compose_session.compose_in_reply_to.is_empty()
             || self.compose_session.pending_forward_msg_id.is_some()
-            || self.compose_quoted_html.is_some();
+            || self
+                .compose_session
+                .compose_html
+                .contains("data-km-quote=\"1\"");
         if is_reply_or_forward {
             self.account_reply_signature(account_id)
         } else {
@@ -163,49 +166,96 @@ impl HylkiApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.drain_compose_editor_changes();
         let old_acc_id = self.compose_account_id;
         if old_acc_id == acc_id {
             return;
         }
+        let is_reply_or_forward = !self.compose_session.compose_in_reply_to.is_empty()
+            || self.compose_session.pending_forward_msg_id.is_some()
+            || self
+                .compose_session
+                .compose_html
+                .contains("data-km-quote=\"1\"");
+        let (old_sig_body, old_is_html) = self.compose_signature_for_account(old_acc_id);
         self.compose_account_id = acc_id;
         self.reset_compose_identity(window, cx);
 
-        let (old_sig_body, old_is_html) = self.compose_signature_for_account(old_acc_id);
         let (new_sig_body, new_is_html) = self.compose_signature_for_account(acc_id);
-        let old_block = signature::signature_for(
-            self.compose_format,
-            &old_sig_body,
-            old_is_html,
-            self.prefs.signature_dashes,
-        );
-        let new_block = signature::signature_for(
-            self.compose_format,
+        if self.compose_editor_is_fallback_native() {
+            let old_block = signature::signature_for(
+                ComposeFormat::Plain,
+                &old_sig_body,
+                old_is_html,
+                self.prefs.signature_dashes,
+            );
+            let new_block = signature::signature_for(
+                ComposeFormat::Plain,
+                &new_sig_body,
+                new_is_html,
+                self.prefs.signature_dashes,
+            );
+            let current_plain = self.compose_body.read(cx).value().to_string();
+            let next_plain = swap_signature_in_body(
+                &current_plain,
+                &old_block,
+                &new_block,
+                is_reply_or_forward,
+                self.prefs.signature_above_quote,
+            );
+            if next_plain != current_plain {
+                self.compose_session.compose_html =
+                    kitemail_mail_core::markup::plain_to_html(&next_plain);
+                self.compose_session.compose_plain_cache = next_plain.clone();
+                self.compose_body
+                    .update(cx, |s, cx| s.set_value(next_plain, window, cx));
+            }
+            cx.notify();
+            return;
+        }
+
+        let new_sig_html = signature::signature_block_html_marked(
             &new_sig_body,
             new_is_html,
             self.prefs.signature_dashes,
         );
-        let is_reply_or_forward = !self.compose_session.compose_in_reply_to.is_empty()
-            || self.compose_session.pending_forward_msg_id.is_some()
-            || self.compose_quoted_html.is_some();
-
-        let current_body = self.compose_body.read(cx).value().to_string();
-        let next_body = swap_signature_in_body(
-            &current_body,
-            &old_block,
-            &new_block,
-            is_reply_or_forward,
+        let current_html = self.compose_current_html(cx);
+        let next_html = swap_html_signature_block(
+            &current_html,
+            &new_sig_html,
             self.prefs.signature_above_quote,
         );
-        if next_body != current_body {
-            self.compose_body
-                .update(cx, |s, cx| s.set_value(next_body, window, cx));
-        }
-        if let Some(ref mut qh) = self.compose_quoted_html {
-            qh.trailing_signature = if self.prefs.signature_above_quote || new_block.is_empty() {
-                None
-            } else {
-                Some(new_block)
-            };
+        if next_html != current_html {
+            self.compose_session.compose_html = next_html.clone();
+            self.compose_session.compose_plain_cache =
+                kitemail_mail_core::markup::html_to_plain(&next_html);
+            #[cfg(windows)]
+            if let Some((_, ref host)) = self.compose_editor_webview {
+                if host.load_status().1 == crate::webview_host::BodyView::Loading {
+                    self.compose_session.compose_editor_doc_version = self
+                        .compose_session
+                        .compose_editor_doc_version
+                        .wrapping_add(1)
+                        .max(1);
+                    host.set_editor_html(
+                        &next_html,
+                        self.compose_session.compose_session_generation,
+                        self.compose_session.compose_editor_doc_version,
+                        false,
+                    );
+                } else {
+                    let arg = format!(
+                        "{{\"html\":{},\"aboveQuote\":{}}}",
+                        crate::webview_host::encode_js_string_literal(&new_sig_html),
+                        if self.prefs.signature_above_quote {
+                            "true"
+                        } else {
+                            "false"
+                        },
+                    );
+                    host.exec_editor_command("replaceSignature", &arg);
+                }
+            }
         }
         cx.notify();
     }
@@ -348,4 +398,120 @@ pub(super) fn resolve_new_compose_account_id(
         .or_else(|| accounts.first())
         .map(|a| a.id)
         .unwrap_or(1)
+}
+
+/// 在 HTML 正文中精准替换或插入带 `data-km-sig="1"` 标记的签名块。
+/// - 若存在 `[data-km-sig="1"]` 节点：用 `new_sig_html` 原位替换（空串则移除）；
+/// - 若不存在且 `new_sig_html` 非空：`above_quote` 为真时插在 `[data-km-quote="1"]` 前，否则追加至末尾。
+pub(crate) fn swap_html_signature_block(
+    html: &str,
+    new_sig_html: &str,
+    above_quote: bool,
+) -> String {
+    if let Some((start, end)) = find_marked_div_span(html, "data-km-sig") {
+        let mut out = String::with_capacity(html.len() + new_sig_html.len());
+        out.push_str(&html[..start]);
+        out.push_str(new_sig_html);
+        out.push_str(&html[end..]);
+        return out;
+    }
+    if new_sig_html.trim().is_empty() {
+        return html.to_string();
+    }
+    if above_quote {
+        if let Some((q_start, _)) = find_marked_div_span(html, "data-km-quote") {
+            let mut out = String::with_capacity(html.len() + new_sig_html.len() + 16);
+            out.push_str(&html[..q_start]);
+            out.push_str(new_sig_html);
+            out.push_str("<div><br></div>");
+            out.push_str(&html[q_start..]);
+            return out;
+        }
+    }
+    format!("{html}{new_sig_html}")
+}
+
+fn find_tag_open_end_quote_aware(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start + 1;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(i),
+            None => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_marked_div_span(html: &str, attr_name: &str) -> Option<(usize, usize)> {
+    let lower = html.to_ascii_lowercase();
+    let double = format!("{attr_name}=\"1\"");
+    let single = format!("{attr_name}='1'");
+    let tag_bytes = html.as_bytes();
+    let mut search_from = 0usize;
+    let (start, open_end) = loop {
+        let next_d = lower[search_from..].find(&double).map(|p| search_from + p);
+        let next_s = lower[search_from..].find(&single).map(|p| search_from + p);
+        let marker_pos = match (next_d, next_s) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => return None,
+        };
+        let Some(tag_start) = html[..marker_pos].rfind('<') else {
+            search_from = marker_pos + attr_name.len();
+            continue;
+        };
+        // 确保 marker_pos 位于 `<...>` 开标签内部，而非正文纯文本中。
+        if let Some(end) = find_tag_open_end_quote_aware(tag_bytes, tag_start) {
+            if marker_pos < end && !html[tag_start + 1..].trim_start().starts_with('/') {
+                break (tag_start, end);
+            }
+        }
+        search_from = marker_pos + attr_name.len();
+    };
+    let tag_inner = &html[start + 1..open_end];
+    let tag_name = tag_inner
+        .split_whitespace()
+        .next()?
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    if tag_name.is_empty() {
+        return None;
+    }
+    let open_needle = format!("<{tag_name}");
+    let close_needle = format!("</{tag_name}>");
+    let mut depth = 1usize;
+    let mut cursor = open_end + 1;
+    while cursor < tag_bytes.len() {
+        let next_open = lower[cursor..].find(&open_needle).map(|o| cursor + o);
+        let next_close = lower[cursor..].find(&close_needle).map(|c| cursor + c);
+        match (next_open, next_close) {
+            (Some(o), Some(c)) if o < c => {
+                let after = tag_bytes
+                    .get(o + open_needle.len())
+                    .copied()
+                    .unwrap_or(b' ');
+                if after.is_ascii_whitespace() || after == b'>' || after == b'/' {
+                    depth += 1;
+                }
+                cursor = o + open_needle.len();
+            }
+            (_, Some(c)) => {
+                depth = depth.saturating_sub(1);
+                let end = c + close_needle.len();
+                if depth == 0 {
+                    return Some((start, end));
+                }
+                cursor = end;
+            }
+            _ => return None,
+        }
+    }
+    None
 }

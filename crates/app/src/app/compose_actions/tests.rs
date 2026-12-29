@@ -261,8 +261,7 @@ fn snapshot_hash_prevents_false_dirty_on_unedited_signature_or_reply_and_detects
         "",
         "",
         "Re: 周报",
-        "\n\n--\nBob\n\nOn Mon Alice wrote:\n> hi",
-        ComposeFormat::Plain,
+        "<div><br></div><div data-km-sig=\"1\">Bob</div>",
         &attachments,
         &inline_images,
     );
@@ -270,7 +269,7 @@ fn snapshot_hash_prevents_false_dirty_on_unedited_signature_or_reply_and_detects
     // 刚打开带签名/引用的回复未编辑时：虽然表单非空，但快照哈希一致，不判定为未保存修改。
     assert!(!compose_dirty_against_snapshot(true, Some(base), base));
 
-    // 编辑任意字段（主题/正文/格式/附件/内联图片等）后哈希变化，判定为脏。
+    // 编辑任意字段（主题/正文/附件/内联图片等）后哈希变化，判定为脏。
     let edited_body = compute_compose_snapshot_hash(
         1,
         "",
@@ -279,8 +278,7 @@ fn snapshot_hash_prevents_false_dirty_on_unedited_signature_or_reply_and_detects
         "",
         "",
         "Re: 周报",
-        "收到，马上处理。\n\n--\nBob\n\nOn Mon Alice wrote:\n> hi",
-        ComposeFormat::Plain,
+        "<div>收到，马上处理。</div><div data-km-sig=\"1\">Bob</div>",
         &attachments,
         &inline_images,
     );
@@ -298,8 +296,7 @@ fn snapshot_hash_prevents_false_dirty_on_unedited_signature_or_reply_and_detects
         "",
         "",
         "Re: 周报",
-        "\n\n--\nBob\n\nOn Mon Alice wrote:\n> hi",
-        ComposeFormat::Plain,
+        "<div><br></div><div data-km-sig=\"1\">Bob</div>",
         &["/tmp/a.pdf".to_string()],
         &inline_images,
     );
@@ -313,8 +310,7 @@ fn snapshot_hash_prevents_false_dirty_on_unedited_signature_or_reply_and_detects
         "",
         "",
         "Re: 周报",
-        "\n\n--\nBob\n\nOn Mon Alice wrote:\n> hi",
-        ComposeFormat::Plain,
+        "<div><br></div><div data-km-sig=\"1\">Bob</div>",
         &attachments,
         &[ComposeInlineImage {
             id: 1,
@@ -358,27 +354,27 @@ fn esc_layers_close_in_expected_priority_order() {
     );
     assert_eq!(
         next_compose_esc_action(false, false, false, true, true, true, true, true, true, true),
-        ComposeEscAction::CloseSchedule
+        ComposeEscAction::CloseLinkBar
     );
     assert_eq!(
         next_compose_esc_action(false, false, false, false, true, true, true, true, true, true),
-        ComposeEscAction::CloseTemplateSave
+        ComposeEscAction::CloseSchedule
     );
     assert_eq!(
         next_compose_esc_action(false, false, false, false, false, true, true, true, true, true),
-        ComposeEscAction::DismissAttachmentReminder
+        ComposeEscAction::CloseTemplateSave
     );
     assert_eq!(
         next_compose_esc_action(false, false, false, false, false, false, true, true, true, true),
-        ComposeEscAction::DismissCloudPrompt
+        ComposeEscAction::DismissAttachmentReminder
     );
     assert_eq!(
         next_compose_esc_action(false, false, false, false, false, false, false, true, true, true),
-        ComposeEscAction::DismissTranslation
+        ComposeEscAction::DismissCloudPrompt
     );
     assert_eq!(
         next_compose_esc_action(false, false, false, false, false, false, false, false, true, true),
-        ComposeEscAction::ClosePreview
+        ComposeEscAction::DismissTranslation
     );
     assert_eq!(
         next_compose_esc_action(
@@ -698,7 +694,6 @@ fn inline_image_snapshot_hash_tracks_id_filename_and_size() {
         "",
         "s",
         "b",
-        ComposeFormat::Rich,
         &[],
         std::slice::from_ref(&img_a),
     );
@@ -711,7 +706,6 @@ fn inline_image_snapshot_hash_tracks_id_filename_and_size() {
         "",
         "s",
         "b",
-        ComposeFormat::Rich,
         &[],
         &[ComposeInlineImage {
             id: 2,
@@ -727,7 +721,6 @@ fn inline_image_snapshot_hash_tracks_id_filename_and_size() {
         "",
         "s",
         "b",
-        ComposeFormat::Rich,
         &[],
         &[ComposeInlineImage {
             filename: "b.png".to_string(),
@@ -743,7 +736,6 @@ fn inline_image_snapshot_hash_tracks_id_filename_and_size() {
         "",
         "s",
         "b",
-        ComposeFormat::Rich,
         &[],
         &[ComposeInlineImage {
             bytes: vec![1, 2, 3, 4],
@@ -756,23 +748,10 @@ fn inline_image_snapshot_hash_tracks_id_filename_and_size() {
 }
 
 #[test]
-fn compose_markup_heading_hr_table_and_inline_image() {
-    assert_eq!(ComposeMarkup::Heading.wrap(""), "## 标题");
-    assert_eq!(ComposeMarkup::Heading.wrap("工作总结"), "## 工作总结");
-    assert_eq!(ComposeMarkup::HorizontalRule.wrap(""), "\n---\n");
-    let table = ComposeMarkup::Table.wrap("");
-    assert!(table.contains("| 列1 | 列2 |"), "{table}");
-    assert!(table.contains("| --- | --- |"), "{table}");
-    assert!(table.contains("| 内容1 | 内容2 |"), "{table}");
-    assert!(table.contains("| 内容3 | 内容4 |"), "{table}");
-    // 插入的表格模板可以被 markdown_to_html 正确渲染为 <table>
-    let html = kitemail_mail_core::markup::markdown_to_html(&table);
-    assert!(html.contains("<table"), "{html}");
-    assert!(html.contains("<th>") || html.contains("<th "), "{html}");
-    assert_eq!(
-        ComposeMarkup::InlineImage.wrap("截图"),
-        "![截图](kitemail-inline://)"
-    );
+fn compose_markup_hr_table_and_inline_image_sizes() {
+    assert_eq!(ComposeMarkup::HorizontalRule.editor_command(), Some("hr"));
+    assert_eq!(ComposeMarkup::Table.editor_command(), Some("table"));
+    assert_eq!(ComposeMarkup::InlineImage.editor_command(), None);
     assert_eq!(format_inline_image_size(512), "512 B");
     assert_eq!(format_inline_image_size(1025), "2 KB");
     assert_eq!(format_inline_image_size(2 * 1024 * 1024), "2.0 MB");
@@ -1113,4 +1092,87 @@ fn template_and_send_materialize_hydrate_round_trip_preserves_images() {
         !restored_body.contains("data:image/png;base64,"),
         "{restored_body}"
     );
+}
+
+#[test]
+fn swap_html_signature_block_replaces_inserts_and_clears() {
+    let sig_a = r#"<div class="kitemail-sig" data-km-sig="1"><div>Alice</div></div>"#;
+    let sig_b = r#"<div class="kitemail-sig" data-km-sig="1">Bob</div>"#;
+    let quote =
+        r#"<div class="kitemail-quote-wrap" data-km-quote="1"><blockquote>orig</blockquote></div>"#;
+
+    let with_sig = format!("<div>正文</div>{sig_a}{quote}");
+    assert_eq!(
+        swap_html_signature_block(&with_sig, sig_b, true),
+        format!("<div>正文</div>{sig_b}{quote}")
+    );
+    assert_eq!(
+        swap_html_signature_block(&with_sig, "", true),
+        format!("<div>正文</div>{quote}")
+    );
+
+    let no_sig = format!("<div>正文</div>{quote}");
+    let inserted_above = swap_html_signature_block(&no_sig, sig_b, true);
+    assert!(inserted_above.find(sig_b).unwrap() < inserted_above.find(quote).unwrap());
+    let inserted_below = swap_html_signature_block(&no_sig, sig_b, false);
+    assert!(inserted_below.find(sig_b).unwrap() > inserted_below.find(quote).unwrap());
+}
+
+#[test]
+fn split_compose_html_for_translation_preserves_signature_and_quote() {
+    let html = r#"<div>你好</div><div class="kitemail-sig" data-km-sig="1">Alice</div><div class="kitemail-quote-wrap" data-km-quote="1"><blockquote>Hi</blockquote></div>"#;
+    let (main, tail) = split_compose_html_for_translation(html);
+    assert_eq!(main, "<div>你好</div>");
+    assert!(tail.starts_with(r#"<div class="kitemail-sig""#), "{tail}");
+    assert!(tail.contains("data-km-quote=\"1\""), "{tail}");
+
+    let plain_html = "<p>Hello world</p>";
+    assert_eq!(
+        split_compose_html_for_translation(plain_html),
+        (plain_html.to_string(), String::new())
+    );
+}
+
+#[test]
+fn hydrate_inline_images_from_html_supports_multiple_quotes_and_attr_order() {
+    let uri = "data:image/png;base64,iVBORw0KGgo=";
+    let html = format!(r#"<div><img alt="a" src="{uri}"><img src='{uri}' alt='b'></div>"#);
+    let (out, images, next_id) = hydrate_inline_images_from_html(&html);
+    assert_eq!(images.len(), 2);
+    assert_eq!(next_id, 3);
+    assert!(out.contains("src=\"kitemail-inline://1\""), "{out}");
+    assert!(out.contains("src='kitemail-inline://2'"), "{out}");
+    assert!(!out.contains("data:image/png;base64,"), "{out}");
+}
+
+#[test]
+fn validate_compose_link_url_allows_safe_schemes_only() {
+    assert_eq!(
+        validate_compose_link_url("https://example.com/a"),
+        Some("https://example.com/a".to_string())
+    );
+    assert_eq!(
+        validate_compose_link_url("http://example.com"),
+        Some("http://example.com".to_string())
+    );
+    assert_eq!(
+        validate_compose_link_url("mailto:a@b.com"),
+        Some("mailto:a@b.com".to_string())
+    );
+    assert_eq!(validate_compose_link_url("javascript:alert(1)"), None);
+    assert_eq!(validate_compose_link_url("data:text/html,hi"), None);
+    assert_eq!(validate_compose_link_url("https://"), None);
+    assert_eq!(validate_compose_link_url("https://a b.com"), None);
+    assert_eq!(validate_compose_link_url("   "), None);
+}
+
+#[test]
+fn build_quoted_compose_html_places_signature_above_or_below_quote() {
+    let sig = r#"<div class="kitemail-sig" data-km-sig="1">Sig</div>"#;
+    let above = drafts::build_quoted_compose_html("On Mon <a@b>", "<p>Hi</p>", sig, true);
+    assert!(above.contains("On Mon &lt;a@b&gt;"), "{above}");
+    assert!(above.find(sig).unwrap() < above.find("data-km-quote=\"1\"").unwrap());
+
+    let below = drafts::build_quoted_compose_html("On Mon", "<p>Hi</p>", sig, false);
+    assert!(below.find(sig).unwrap() > below.find("data-km-quote=\"1\"").unwrap());
 }

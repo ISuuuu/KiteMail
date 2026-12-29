@@ -77,9 +77,12 @@ impl ComposeWindow {
                 if app.compose_to_pills.is_empty()
                     && app.compose_to.read(cx).value().trim().is_empty()
                 {
+                    app.cancel_compose_editor_pending_focus();
+                    #[cfg(windows)]
+                    crate::webview_host::WebViewHost::focus_host_window(window);
                     app.compose_to.focus_handle(cx).focus(window, cx);
                 } else {
-                    app.compose_body.focus_handle(cx).focus(window, cx);
+                    app.focus_compose_editor(window, cx);
                 }
             });
         });
@@ -114,6 +117,15 @@ impl Render for ComposeWindow {
             .size_full()
             .bg(p.canvas)
             .text_color(p.text)
+            .capture_any_mouse_down(cx.listener(|this, _, window, cx| {
+                #[cfg(windows)]
+                {
+                    crate::webview_host::WebViewHost::reclaim_focus_if_child(window);
+                    this.app
+                        .update(cx, |app, _| app.cancel_compose_editor_pending_focus());
+                }
+                let _ = (this, window, cx);
+            }))
             .on_action(cx.listener(|this, _: &SendCompose, window, cx| {
                 this.app
                     .update(cx, |app, cx| app.send_compose_in_window(window, cx));

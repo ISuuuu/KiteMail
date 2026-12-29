@@ -32,126 +32,18 @@ impl HylkiApp {
         }
     }
 
-    /// 按当前正文格式算出投递用的 HTML。
-    ///
-    /// 纯文本模式返回 `None`（只发 `text/plain`）；其余三种格式把正文转换到
-    /// HTML，交给 SMTP 层组成 `multipart/alternative`，纯文本作为兜底。
+    /// 算出当前富文本写信器的投递 HTML（内联图片替换为 `data:` URI，空正文返回 `None`）。
     pub(crate) fn compose_body_html(&self, cx: &Context<Self>) -> Option<String> {
-        if self.compose_format == ComposeFormat::Plain {
-            return None;
-        }
-        let body = self.compose_body.read(cx).value().to_string();
-        if body.trim().is_empty() {
-            return None;
-        }
-        let raw_html = if let Some(ref quoted) = self.compose_quoted_html {
-            kitemail_mail_core::markup::compose_with_quoted_html(
-                &body,
-                self.compose_format,
-                &quoted.separator,
-                &quoted.html,
-                quoted.is_forward,
-                quoted.trailing_signature.as_deref(),
-            )
-        } else {
-            kitemail_mail_core::markup::convert(&body, self.compose_format, ComposeFormat::Html)
-        };
+        let raw_html = self.compose_current_html(cx);
+        let normalized = kitemail_mail_core::markup::normalize_outbound_compose_html(&raw_html)?;
         if self.compose_session.inline_images.is_empty() {
-            Some(raw_html)
+            Some(normalized)
         } else {
             Some(resolve_inline_images_in_html(
-                &raw_html,
+                &normalized,
                 &self.compose_session.inline_images,
             ))
         }
-    }
-
-    /// WP-10-3：切换正文格式。
-    ///
-    /// 与原版 `on_load_as` 一致，切换不是「换一个空编辑器」，而是把当前正文
-    /// **转换**到目标表示后写回编辑区，因此切过去不会丢内容。用 `replace_all`
-    /// 而不是 `set_value`，保留撤销历史（一次误切换可以 Ctrl+Z 撤回）。
-    pub(crate) fn set_compose_format(
-        &mut self,
-        to: ComposeFormat,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if to == self.compose_format {
-            return;
-        }
-        let from = self.compose_format;
-        let body = self.compose_body.read(cx).value().to_string();
-        let converted = kitemail_mail_core::markup::convert(&body, from, to);
-        if let Some(ref mut quoted) = self.compose_quoted_html {
-            if let Some(ref sig) = quoted.trailing_signature {
-                quoted.trailing_signature =
-                    Some(kitemail_mail_core::markup::convert(sig, from, to));
-            }
-        }
-        self.compose_format = to;
-        self.compose_preview = false;
-        self.compose_body
-            .update(cx, |state, cx| state.replace_all(converted, window, cx));
-        if to == ComposeFormat::Plain && !self.compose_session.inline_images.is_empty() {
-            let dropped = self.compose_session.inline_images.len();
-            self.clear_compose_inline_images();
-            self.compose_session.inline_image_preview_id = None;
-            self.push_compose_or_main_toast(
-                "compose-inline-cleared-plain",
-                ToastKind::Info,
-                format!("已切换为纯文本模式，{dropped} 张内联图片已移除（如需发送图片请使用附件）"),
-                None,
-                cx,
-            );
-        }
-        // `replace_all` 是静默写入（不触发 Change 事件），自动保存要手动续上。
-        self.schedule_draft_autosave(cx);
-        self.compose_body.focus_handle(cx).focus(window, cx);
-        cx.notify();
-    }
-
-    pub(crate) fn toggle_compose_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.compose_preview = !self.compose_preview;
-        if !self.compose_preview {
-            #[cfg(windows)]
-            {
-                if let Some((_, ref host)) = self.compose_preview_webview {
-                    host.set_visible(false);
-                }
-                crate::webview_host::WebViewHost::focus_host_window(window);
-            }
-            self.compose_body.focus_handle(cx).focus(window, cx);
-        }
-        cx.notify();
-    }
-
-    /// WP-10-3：向正文插入一段格式语法（加粗 / 斜体 / 列表 / 引用 / 代码块 / 链接）。
-    ///
-    /// 有选区时包裹选区，没有选区时插入带占位文案的完整片段。
-    /// 光标只能落在插入内容末尾（`gpui-base` 的 `set_cursor_to` 不对外），
-    /// 所以占位文案用的是「一看就知道要改哪个字」的词，而不是空标记。
-    pub(crate) fn insert_compose_markup(
-        &mut self,
-        kind: ComposeMarkup,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.compose_format.has_format_toolbar() {
-            return;
-        }
-        if kind == ComposeMarkup::InlineImage {
-            self.pick_inline_image(cx);
-            return;
-        }
-        self.compose_body.update(cx, |state, cx| {
-            let selected = state.selected_text().to_string();
-            let snippet = kind.wrap(&selected);
-            state.replace(snippet, window, cx);
-        });
-        self.schedule_draft_autosave(cx);
-        self.compose_body.focus_handle(cx).focus(window, cx);
-        cx.notify();
     }
 
     /// 某个字段的完整收件人串（胶囊 + 仍在输入的那一段），发信与草稿落盘用。
@@ -627,6 +519,7 @@ pub(crate) fn split_sender(sender: &str) -> (String, String) {
 }
 
 /// 若账号配置了非空签名，则按是否需要 `-- ` 分隔符格式化后插入正文末尾（新建草稿用）。
+#[cfg(test)]
 pub(in crate::app) fn append_signature_with_dashes(
     body: &str,
     signature: &str,
@@ -689,6 +582,7 @@ pub(crate) fn append_signature(body: &str, signature: &str) -> String {
 }
 
 /// 回复/转发时按设置决定将签名置于引用正文之前或邮件最末尾。
+#[cfg(test)]
 pub(in crate::app) fn insert_signature_with_quote(
     quote_block: &str,
     signature: &str,

@@ -800,6 +800,16 @@ mod tests {
         assert!(raw.contains("cid:kitemail-"), "HTML 未改写成 cid: {raw}");
         assert!(!raw.contains("data:image/png"), "base64 仍留在正文: {raw}");
         assert!(raw.contains("image/png"), "缺图片类型: {raw}");
+
+        let parsed = mail_parser::MessageParser::default()
+            .parse(raw.as_bytes())
+            .expect("roundtrip mime parses");
+        let parsed_html = parsed.body_html(0).expect("html part exists").into_owned();
+        let resolved = crate::mime::resolve_cid_inline_images(&parsed, parsed_html);
+        assert!(
+            resolved.contains(&format!("src=\"data:image/png;base64,{PNG}\"")),
+            "往返解析后 cid 未还原为 data URI: {resolved}"
+        );
     }
 
     /// 纯文本模式仍发单段 text/plain（带 UTF-8 Content-Type，不引入 multipart 开销）。

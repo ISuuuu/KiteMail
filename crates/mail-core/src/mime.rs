@@ -26,11 +26,11 @@ pub struct QuoteSplit {
 /// 单张内联图原始字节上限（8 MiB）。
 const MAX_CID_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 /// 单封邮件提取或展开 `data:` URI 的总字节上限（32 MiB），防止重复 `cid:` 引用放大 OOM。
-const MAX_CID_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_CID_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 
 /// Normalize a `Content-ID` header value or `cid:` target by trimming
 /// whitespace and surrounding `<...>` angle brackets, lowercasing for lookup.
-fn normalize_cid(raw: &str) -> String {
+pub(crate) fn normalize_cid(raw: &str) -> String {
     let trimmed = raw.trim();
     let stripped = trimmed
         .strip_prefix('<')
@@ -54,7 +54,10 @@ fn normalized_safe_bitmap_mime(subtype: Option<&str>) -> Option<String> {
 
 /// Infer an `image/...` MIME type for an inline part when the declared type is
 /// missing or generic `application/octet-stream` (excludes `image/svg+xml`).
-fn detect_image_mime(part_mime: Option<(&str, Option<&str>)>, bytes: &[u8]) -> Option<String> {
+pub(crate) fn detect_image_mime(
+    part_mime: Option<(&str, Option<&str>)>,
+    bytes: &[u8],
+) -> Option<String> {
     if let Some((ctype, subtype)) = part_mime {
         if ctype.eq_ignore_ascii_case("image") {
             if let Some(mime) = normalized_safe_bitmap_mime(subtype) {
@@ -120,11 +123,226 @@ fn lookup_cid<'a>(raw_cid_uri: &str, cid_map: &'a HashMap<String, String>) -> Op
         return None;
     }
     let norm = normalize_cid(&rest[4..]);
-    let decoded_norm = percent_decode_cid(&norm);
+    let decoded_norm = normalize_cid(&percent_decode_cid(&rest[4..]));
     cid_map
         .get(&norm)
         .or_else(|| cid_map.get(&decoded_norm))
         .map(String::as_str)
+}
+
+fn cid_uri_matches(raw_cid_uri: &str, normalized_cid: &str) -> bool {
+    let rest = raw_cid_uri.trim();
+    if rest.len() < 4 || !rest[..4].eq_ignore_ascii_case("cid:") {
+        return false;
+    }
+    normalize_cid(&rest[4..]) == normalized_cid
+        || normalize_cid(&percent_decode_cid(&rest[4..])) == normalized_cid
+}
+
+fn scan_cid_in_css_urls<F>(css: &str, on_cid: &mut F) -> bool
+where
+    F: FnMut(&str) -> bool,
+{
+    let lower = css.to_ascii_lowercase();
+    if !lower.contains("cid:") || !lower.contains("url(") {
+        return false;
+    }
+    let mut pos = 0usize;
+    let bytes = css.as_bytes();
+    while let Some(rel) = lower[pos..].find("url(") {
+        let call_start = pos + rel;
+        let boundary_ok = call_start == 0
+            || !(bytes[call_start - 1].is_ascii_alphanumeric()
+                || bytes[call_start - 1] == b'-'
+                || bytes[call_start - 1] == b'_');
+        if !boundary_ok {
+            pos = call_start + 4;
+            continue;
+        }
+        let open = call_start + 4;
+        let after = &css[open..];
+        let trimmed = after.trim_start();
+        let ws = after.len() - trimmed.len();
+        let (quote, body_start) = match trimmed.as_bytes().first().copied() {
+            Some(q @ (b'"' | b'\'')) => (Some(q), open + ws + 1),
+            _ => (None, open + ws),
+        };
+        let rest = &css[body_start..];
+        let end_rel = match quote {
+            Some(q) => rest.find(q as char),
+            None => rest.find(')'),
+        };
+        let Some(end_rel) = end_rel else {
+            return false;
+        };
+        let raw_val = rest[..end_rel].trim();
+        if raw_val.len() >= 4 && raw_val[..4].eq_ignore_ascii_case("cid:") && on_cid(raw_val) {
+            return true;
+        }
+        pos = body_start + end_rel;
+    }
+    false
+}
+
+fn scan_cid_in_tag_attrs<F>(tag_inner: &str, on_cid: &mut F) -> bool
+where
+    F: FnMut(&str) -> bool,
+{
+    let bytes = tag_inner.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'/' {
+        i += 1;
+    }
+    while i < len {
+        while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let name_start = i;
+        while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' && bytes[i] != b'/' {
+            i += 1;
+        }
+        let name = &tag_inner[name_start..i];
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < len && bytes[i] == b'=' {
+            i += 1;
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < len && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let q = bytes[i];
+                i += 1;
+                let v_start = i;
+                while i < len && bytes[i] != q {
+                    i += 1;
+                }
+                let raw_val = &tag_inner[v_start..i];
+                if name.eq_ignore_ascii_case("src") {
+                    let trimmed = raw_val.trim();
+                    if trimmed.len() >= 4
+                        && trimmed[..4].eq_ignore_ascii_case("cid:")
+                        && on_cid(trimmed)
+                    {
+                        return true;
+                    }
+                } else if name.eq_ignore_ascii_case("style")
+                    && scan_cid_in_css_urls(raw_val, on_cid)
+                {
+                    return true;
+                }
+                if i < len {
+                    i += 1;
+                }
+            } else {
+                let v_start = i;
+                while i < len && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                let raw_val = &tag_inner[v_start..i];
+                if name.eq_ignore_ascii_case("src") {
+                    let trimmed = raw_val.trim();
+                    if trimmed.len() >= 4
+                        && trimmed[..4].eq_ignore_ascii_case("cid:")
+                        && on_cid(trimmed)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// 扫描 HTML 中真实有效的 `cid:` 引用（仅限 `src` 属性与 CSS `url(...)`，跳过注释与非目标上下文）。
+fn scan_html_cid_refs<F>(html: &str, mut on_cid: F) -> bool
+where
+    F: FnMut(&str) -> bool,
+{
+    if html.is_empty()
+        || !html
+            .as_bytes()
+            .windows(4)
+            .any(|w| w.eq_ignore_ascii_case(b"cid:"))
+    {
+        return false;
+    }
+    let lower = html.to_ascii_lowercase();
+    let bytes = html.as_bytes();
+    let mut cursor = 0usize;
+    while cursor < html.len() {
+        let Some(rel_lt) = html[cursor..].find('<') else {
+            break;
+        };
+        let tag_start = cursor + rel_lt;
+        if html[tag_start..].starts_with("<!--") {
+            cursor = html[tag_start + 4..]
+                .find("-->")
+                .map(|r| tag_start + 4 + r + 3)
+                .unwrap_or(html.len());
+            continue;
+        }
+        let mut i = tag_start + 1;
+        let mut quote: Option<u8> = None;
+        let mut tag_end = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            match quote {
+                Some(q) if b == q => quote = None,
+                Some(_) => {}
+                None if b == b'"' || b == b'\'' => quote = Some(b),
+                None if b == b'>' => {
+                    tag_end = Some(i);
+                    break;
+                }
+                None => {}
+            }
+            i += 1;
+        }
+        let Some(tag_end) = tag_end else {
+            break;
+        };
+        let inner = &html[tag_start + 1..tag_end];
+        let trimmed = inner.trim_start();
+        let is_closing = trimmed.starts_with('/');
+        let is_special = trimmed.starts_with('!') || trimmed.starts_with('?');
+        let name_end = trimmed
+            .find(|c: char| c.is_ascii_whitespace() || c == '/')
+            .unwrap_or(trimmed.len());
+        let tag_name = &trimmed[..name_end];
+        if !is_closing && !is_special {
+            if inner
+                .as_bytes()
+                .windows(4)
+                .any(|w| w.eq_ignore_ascii_case(b"cid:"))
+                && scan_cid_in_tag_attrs(inner, &mut on_cid)
+            {
+                return true;
+            }
+            if tag_name.eq_ignore_ascii_case("style") {
+                cursor = tag_end + 1;
+                if let Some(rel_close) = lower[cursor..].find("</style") {
+                    let css_end = cursor + rel_close;
+                    if scan_cid_in_css_urls(&html[cursor..css_end], &mut on_cid) {
+                        return true;
+                    }
+                    cursor = css_end;
+                    continue;
+                }
+                break;
+            }
+        }
+        cursor = tag_end + 1;
+    }
+    false
 }
 
 fn replace_cid_in_css_urls(
@@ -417,6 +635,19 @@ fn percent_decode_cid(input: &str) -> String {
     String::from_utf8_lossy(&out).to_ascii_lowercase()
 }
 
+/// 检测 HTML 中是否包含位于 `src` 属性或 CSS `url(...)` 内的有效 `cid:` 引用。
+pub(crate) fn html_has_cid_ref(html: &str) -> bool {
+    scan_html_cid_refs(html, |_| true)
+}
+
+/// 判断 HTML 中是否引用了指定的标准化 `normalized_cid`（兼容大小写、尖括号与 `%XX` 编码，限定 `src` / CSS `url(...)`）。
+pub(crate) fn html_references_cid(html: &str, normalized_cid: &str) -> bool {
+    if normalized_cid.is_empty() {
+        return false;
+    }
+    scan_html_cid_refs(html, |uri| cid_uri_matches(uri, normalized_cid))
+}
+
 /// Extract `Content-ID` inline images from `parsed` and rewrite `cid:` URIs in
 /// `html` into `data:image/...;base64,...` URIs.
 pub fn resolve_cid_inline_images(parsed: &Message<'_>, html: String) -> String {
@@ -705,5 +936,63 @@ mod tests {
         let capped = replace_cid_urls(repeated, &big_map);
         assert!(capped.len() < 40 * 1024 * 1024);
         assert!(capped.contains("cid:big@x"));
+    }
+
+    #[test]
+    fn html_cid_detection_handles_case_brackets_and_percent_encoding() {
+        assert!(!html_has_cid_ref("<p>no inline images here</p>"));
+        assert!(html_has_cid_ref(
+            r#"<img src="CID:kitemail-a70e067abb7229f8@inline">"#
+        ));
+        assert!(html_references_cid(
+            r#"<img src="cid:kitemail-a70e067abb7229f8@inline" alt="截图-2">"#,
+            "kitemail-a70e067abb7229f8@inline"
+        ));
+        assert!(html_references_cid(
+            r#"<img src="CID:%3Ckitemail-a70e067abb7229f8%40inline%3E">"#,
+            "kitemail-a70e067abb7229f8@inline"
+        ));
+        assert!(!html_references_cid(
+            r#"<img src="cid:other@inline">"#,
+            "kitemail-a70e067abb7229f8@inline"
+        ));
+        assert!(!html_has_cid_ref(
+            r#"<p>mention kitemail-a70e067abb7229f8@inline without scheme</p>"#
+        ));
+        // 误报防护：正文单词/普通文本/href/注释中的 cid: 不应命中。
+        assert!(!html_has_cid_ref("<p>acid: 1, lucid: true</p>"));
+        assert!(!html_has_cid_ref("<p>cid:kitemail-a@inline</p>"));
+        assert!(!html_has_cid_ref(
+            r#"<a href="cid:kitemail-a@inline">x</a>"#
+        ));
+        assert!(!html_has_cid_ref(
+            r#"<!-- <img src="cid:kitemail-a@inline"> -->"#
+        ));
+        // 字面尖括号与百分号编码尖括号在检测与替换间保持一致。
+        let cid = "kitemail-a70e067abb7229f8@inline";
+        let mut map = HashMap::new();
+        map.insert(cid.to_string(), "data:image/png;base64,AA==".to_string());
+        let literal_html = r#"<img src="cid:<kitemail-a70e067abb7229f8@inline>">"#;
+        assert!(html_references_cid(literal_html, cid));
+        let replaced_literal = replace_cid_urls(literal_html.to_string(), &map);
+        assert!(
+            replaced_literal.contains("data:image/png;base64,AA=="),
+            "{replaced_literal}"
+        );
+        let encoded_html = r#"<img src="CID:%3Ckitemail-a70e067abb7229f8%40inline%3E">"#;
+        assert!(html_references_cid(encoded_html, cid));
+        let replaced_encoded = replace_cid_urls(encoded_html.to_string(), &map);
+        assert!(
+            replaced_encoded.contains("data:image/png;base64,AA=="),
+            "{replaced_encoded}"
+        );
+        // CSS url(cid:...)（行内 style 与 <style> 块）。
+        let inline_css =
+            r#"<div style="background:url(cid:kitemail-a70e067abb7229f8@inline)"></div>"#;
+        assert!(html_has_cid_ref(inline_css));
+        assert!(html_references_cid(inline_css, cid));
+        let style_block = r#"<style>.bg{background-image:url('CID:%3Ckitemail-a70e067abb7229f8%40inline%3E')}</style>"#;
+        assert!(html_has_cid_ref(style_block));
+        assert!(html_references_cid(style_block, cid));
     }
 }

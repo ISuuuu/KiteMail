@@ -381,16 +381,63 @@ impl HylkiApp {
                                     &share.share_url,
                                     share.size_bytes,
                                 );
-                                let current = app.compose_body.read(cx).value().to_string();
-                                let mut updated = current.trim_end().to_string();
-                                if updated.is_empty() {
-                                    updated = line;
+                                let escaped_name = share
+                                    .file_name
+                                    .replace('&', "&amp;")
+                                    .replace('<', "&lt;")
+                                    .replace('>', "&gt;");
+                                let escaped_url = share
+                                    .share_url
+                                    .replace('&', "&amp;")
+                                    .replace('"', "&quot;")
+                                    .replace('<', "&lt;")
+                                    .replace('>', "&gt;");
+                                let size_label =
+                                    cloud_nextcloud::human_size(share.size_bytes);
+                                let snippet_html = if share
+                                    .share_url
+                                    .starts_with("https://")
+                                    || share.share_url.starts_with("http://")
+                                {
+                                    format!(
+                                        "<p>📎 <a href=\"{escaped_url}\">{escaped_name}</a> ({size_label})</p>"
+                                    )
                                 } else {
-                                    updated.push_str("\n\n");
-                                    updated.push_str(&line);
+                                    kitemail_mail_core::markup::plain_to_html(&line)
+                                };
+                                #[cfg(windows)]
+                                if let Some((_, ref host)) = app.compose_editor_webview {
+                                    if host.load_status().1
+                                        == crate::webview_host::BodyView::Html
+                                    {
+                                        host.exec_editor_command(
+                                            "insertHtmlAtCaret",
+                                            &crate::webview_host::encode_js_string_literal(
+                                                &snippet_html,
+                                            ),
+                                        );
+                                    } else {
+                                        let next = format!(
+                                            "{}{snippet_html}",
+                                            app.compose_session.compose_html
+                                        );
+                                        app.set_compose_html_content(next, false, window, cx);
+                                    }
+                                } else {
+                                    let next = format!(
+                                        "{}{snippet_html}",
+                                        app.compose_session.compose_html
+                                    );
+                                    app.set_compose_html_content(next, false, window, cx);
                                 }
-                                app.compose_body
-                                    .update(cx, |s, cx| s.set_value(updated, window, cx));
+                                #[cfg(not(windows))]
+                                {
+                                    let next = format!(
+                                        "{}{snippet_html}",
+                                        app.compose_session.compose_html
+                                    );
+                                    app.set_compose_html_content(next, false, window, cx);
+                                }
                                 app.schedule_draft_autosave(cx);
                                 app.push_compose_or_main_toast(
                                     "cloud-upload-done",

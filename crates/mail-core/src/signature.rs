@@ -121,7 +121,7 @@ pub fn sanitize_signature_html(html: &str) -> String {
     sanitize_with_base(html, None)
 }
 
-/// 签名块（HTML），带 `-- ` 分隔符与 `.hylki-sig` 包裹，与原版一致。
+/// 签名块（HTML），带 `-- ` 分隔符与 `.kitemail-sig` 包裹，与原版一致。
 pub fn signature_block_html(sig: &str, is_html: bool, dashes: bool) -> String {
     let body = signature_to_html(sig, is_html);
     if body.trim().is_empty() {
@@ -129,6 +129,27 @@ pub fn signature_block_html(sig: &str, is_html: bool, dashes: bool) -> String {
     }
     let dashes = if dashes { "-- <br>" } else { "" };
     format!("<div class=\"kitemail-sig\"><br>{dashes}{body}</div>")
+}
+
+/// 生成带 `data-km-sig="1"` 定位标记的 HTML 签名块，供 WebView2 富文本编辑器精准渲染与切换账号替换。
+pub fn signature_block_html_marked(sig: &str, is_html: bool, dashes: bool) -> String {
+    let body = if is_html {
+        sanitize_signature_html(sig)
+    } else {
+        signature_to_html(sig, false)
+    };
+    if body.trim().is_empty() {
+        return String::new();
+    }
+    if is_html {
+        let lower = body.to_ascii_lowercase();
+        let has_rich = lower.contains("<img") || lower.contains("<hr") || lower.contains("<table");
+        if markup::html_to_plain(&body).trim().is_empty() && !has_rich {
+            return String::new();
+        }
+    }
+    let dashes = if dashes { "-- <br>" } else { "" };
+    format!("<div class=\"kitemail-sig\" data-km-sig=\"1\">{dashes}{body}</div>")
 }
 
 /// 按正文格式给出可直接放进编辑区的签名文本；空签名返回空串。
@@ -162,7 +183,7 @@ pub fn signature_for(format: ComposeFormat, sig: &str, is_html: bool, dashes: bo
 
 /// 纯文本 → 转义后的 HTML，换行变 `<br>`。
 fn escape_text(text: &str) -> String {
-    html_sanitize::escape_html_attr(text).replace('\n', "<br>")
+    html_sanitize::escape_html_attr(&text.replace("\r\n", "\n")).replace('\n', "<br>")
 }
 
 /// 基于 HTML5 DOM 清洗 HTML；`base` 用来解析相对路径的本地图片。
@@ -464,6 +485,38 @@ mod tests {
             signature_for(ComposeFormat::Html, "<p>Ada</p>", true, false),
             "<div class=\"kitemail-sig\"><br><p>Ada</p></div>"
         );
+        assert_eq!(signature_block_html_marked("   ", false, true), "");
+        assert_eq!(
+            signature_block_html_marked("<p><b>Ada</b></p>", true, true),
+            "<div class=\"kitemail-sig\" data-km-sig=\"1\">-- <br><p><b>Ada</b></p></div>"
+        );
+        assert_eq!(
+            signature_block_html_marked("张三\n研发部", false, false),
+            "<div class=\"kitemail-sig\" data-km-sig=\"1\">张三<br>研发部</div>"
+        );
+        // 空白 HTML 签名不产生孤立分隔符。
+        assert_eq!(
+            signature_block_html_marked("<div><br></div>", true, true),
+            ""
+        );
+        assert_eq!(signature_block_html_marked("<p>&nbsp;</p>", true, true), "");
+        // 恶意脚本与未闭合 </div> 会被清洗配平。
+        let sanitized = signature_block_html_marked(
+            "</div><script>alert(1)</script><p><b>Sig</b></p>",
+            true,
+            true,
+        );
+        assert!(!sanitized.contains("alert(1)"), "{sanitized}");
+        assert!(!sanitized.contains("<script"), "{sanitized}");
+        assert!(
+            sanitized.starts_with("<div class=\"kitemail-sig\" data-km-sig=\"1\">-- <br>"),
+            "{sanitized}"
+        );
+        assert!(sanitized.ends_with("</div>"), "{sanitized}");
+        // Windows CRLF 纯文本签名不应残留裸 \r。
+        let crlf_sig = signature_block_html_marked("Line1\r\nLine2", false, false);
+        assert!(!crlf_sig.contains('\r'), "{crlf_sig}");
+        assert!(crlf_sig.contains("Line1<br>Line2"), "{crlf_sig}");
     }
 
     #[test]

@@ -621,6 +621,105 @@ pub(crate) fn is_pgp_mime_candidate(
     false
 }
 
+/// 判断 Graph 拉取正文时是否需要请求 `/attachments` 列表。
+/// Microsoft Graph 在邮件仅含内联 `cid:` 图片而无普通附件时，常返回 `hasAttachments: false`。
+pub(crate) fn should_fetch_graph_attachments(
+    has_attachments: bool,
+    body_html: Option<&str>,
+) -> bool {
+    has_attachments || body_html.is_some_and(crate::mime::html_has_cid_ref)
+}
+
+/// 判断 Graph 后台搜索索引是否可直接将当前正文作为完整正文缓存。
+/// 若 HTML 正文包含 `cid:` 引用，必须留待完整拉取流程解析内联图片，避免将未替换的 `cid:` 写入缓存。
+pub(crate) fn should_cache_graph_index_full_body(
+    has_attachments: bool,
+    is_html: bool,
+    content: &str,
+) -> bool {
+    !has_attachments && !(is_html && crate::mime::html_has_cid_ref(content))
+}
+
+fn decode_graph_content_bytes(item_json: &serde_json::Value) -> Option<Vec<u8>> {
+    let raw_b64 = item_json["contentBytes"].as_str()?;
+    let clean_b64: String = raw_b64
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    if clean_b64.is_empty() {
+        return None;
+    }
+    base64::engine::general_purpose::STANDARD
+        .decode(clean_b64)
+        .ok()
+}
+
+fn split_mime_type(raw: &str) -> Option<(&str, Option<&str>)> {
+    let base = raw.split(';').next()?.trim();
+    if base.is_empty() {
+        return None;
+    }
+    match base.split_once('/') {
+        Some((ctype, sub)) => Some((ctype.trim(), Some(sub.trim()))),
+        None => Some((base, None)),
+    }
+}
+
+fn extract_graph_inline_cid_from_bytes(
+    item_json: &serde_json::Value,
+    bytes: &[u8],
+    fallback_mime: &str,
+) -> Option<(String, String)> {
+    let cid = crate::mime::normalize_cid(item_json["contentId"].as_str()?);
+    if cid.is_empty() || bytes.is_empty() || bytes.len() > MAX_INLINE_CID_BYTES {
+        return None;
+    }
+    let declared_mime = item_json["contentType"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(fallback_mime);
+    let mime = crate::mime::detect_image_mime(split_mime_type(declared_mime), bytes)?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+    Some((cid, format!("data:{mime};base64,{b64}")))
+}
+
+/// 从 Graph 附件详情 JSON 中提取 `(normalized_cid, data_uri)`（仅限安全位图并支持魔数嗅探）。
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn extract_graph_inline_cid(
+    item_json: &serde_json::Value,
+    fallback_mime: &str,
+) -> Option<(String, String)> {
+    let bytes = decode_graph_content_bytes(item_json)?;
+    extract_graph_inline_cid_from_bytes(item_json, &bytes, fallback_mime)
+}
+
+const MAX_GRAPH_ATTACHMENT_ITEM_JSON_BYTES: u64 = 10 * 1024 * 1024;
+
+fn fetch_graph_attachment_item(
+    access_token: &str,
+    encoded_msg_id: &str,
+    att_id: &str,
+) -> Result<serde_json::Value, String> {
+    let encoded_att_id = urlencoding_segment(att_id);
+    let item_url = format!("{GRAPH_BASE}/messages/{encoded_msg_id}/attachments/{encoded_att_id}");
+    let item_resp = graph_agent()
+        .get(&item_url)
+        .set("Authorization", &format!("Bearer {access_token}"))
+        .call()
+        .map_err(format_graph_error)
+        .and_then(require_graph_success)?;
+    let mut buf = Vec::new();
+    item_resp
+        .into_reader()
+        .take(MAX_GRAPH_ATTACHMENT_ITEM_JSON_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("读取 Graph 附件详情失败: {e}"))?;
+    if buf.len() as u64 > MAX_GRAPH_ATTACHMENT_ITEM_JSON_BYTES {
+        return Err("Graph 附件详情响应超过大小上限".to_string());
+    }
+    serde_json::from_slice(&buf).map_err(|e| format!("解析 Graph 附件详情失败: {e}"))
+}
+
 fn fetch_message_body_inner(
     access_token: &str,
     remote_id: &str,
@@ -652,8 +751,13 @@ fn fetch_message_body_inner(
     };
 
     let mut cid_map: HashMap<String, String> = HashMap::new();
+    let mut cid_total_bytes: usize = 0;
     let mut attachments = Vec::new();
-    if json["hasAttachments"].as_bool().unwrap_or(false) {
+    let has_attachments = json["hasAttachments"].as_bool().unwrap_or(false);
+    let has_cid_refs = body_html
+        .as_deref()
+        .is_some_and(crate::mime::html_has_cid_ref);
+    if should_fetch_graph_attachments(has_attachments, body_html.as_deref()) {
         let att_url = format!(
             "{GRAPH_BASE}/messages/{encoded_id}/attachments?$select=id,name,contentType,size,isInline"
         );
@@ -684,55 +788,86 @@ fn fetch_message_body_inner(
 
                 if is_inline {
                     if size_bytes <= MAX_INLINE_CID_BYTES && !att_id.is_empty() {
-                        let encoded_att_id = urlencoding_segment(att_id);
-                        let item_url = format!(
-                            "{GRAPH_BASE}/messages/{encoded_id}/attachments/{encoded_att_id}"
-                        );
-                        if let Ok(item_resp) = graph_agent()
-                            .get(&item_url)
-                            .set("Authorization", &format!("Bearer {access_token}"))
-                            .call()
-                            .map_err(format_graph_error)
-                            .and_then(require_graph_success)
+                        if let Ok(item_json) =
+                            fetch_graph_attachment_item(access_token, &encoded_id, att_id)
                         {
-                            if let Ok(item_json) = item_resp.into_json::<serde_json::Value>() {
-                                if let (Some(cid_raw), Some(b64)) = (
-                                    item_json["contentId"].as_str(),
-                                    item_json["contentBytes"].as_str(),
+                            if let Some(bytes) = decode_graph_content_bytes(&item_json) {
+                                if let Some((cid, data_uri)) = extract_graph_inline_cid_from_bytes(
+                                    &item_json, &bytes, &mime_type,
                                 ) {
-                                    let cid = cid_raw
-                                        .trim()
-                                        .trim_matches(|c| c == '<' || c == '>')
-                                        .to_ascii_lowercase();
-                                    if !cid.is_empty()
-                                        && mime_type.to_ascii_lowercase().starts_with("image/")
+                                    let is_referenced = body_html.as_deref().is_some_and(|html| {
+                                        crate::mime::html_references_cid(html, &cid)
+                                    });
+                                    if is_referenced
+                                        && cid_total_bytes.saturating_add(data_uri.len())
+                                            <= crate::mime::MAX_CID_TOTAL_BYTES
                                     {
-                                        cid_map
-                                            .insert(cid, format!("data:{mime_type};base64,{b64}"));
+                                        cid_total_bytes += data_uri.len();
+                                        cid_map.insert(cid, data_uri);
                                         continue;
                                     }
                                 }
-                                if let Some(b64) = item_json["contentBytes"].as_str() {
-                                    if let Ok(bytes) =
-                                        base64::engine::general_purpose::STANDARD.decode(b64)
-                                    {
-                                        attachments.push(CachedAttachmentInput::downloaded(
-                                            filename, mime_type, bytes,
-                                        ));
-                                    }
+                                if bytes.len() <= AUTO_CACHE_ATTACHMENT_MAX_BYTES {
+                                    attachments.push(CachedAttachmentInput::downloaded(
+                                        filename, mime_type, bytes,
+                                    ));
+                                    continue;
                                 }
                             }
                         }
                     }
+                    if !att_id.is_empty() {
+                        attachments.push(CachedAttachmentInput {
+                            filename,
+                            mime_type,
+                            size_bytes,
+                            content: None,
+                            remote_part: att_id.to_string(),
+                            transfer_encoding: "graph".to_string(),
+                        });
+                    }
                     continue;
                 }
 
-                if size_bytes <= AUTO_CACHE_ATTACHMENT_MAX_BYTES && !att_id.is_empty() {
-                    if let Ok(bytes) = fetch_attachment_content(access_token, remote_id, att_id) {
-                        attachments.push(CachedAttachmentInput::downloaded(
-                            filename, mime_type, bytes,
-                        ));
-                        continue;
+                if !att_id.is_empty() {
+                    if has_cid_refs && size_bytes <= MAX_INLINE_CID_BYTES {
+                        if let Ok(item_json) =
+                            fetch_graph_attachment_item(access_token, &encoded_id, att_id)
+                        {
+                            if let Some(bytes) = decode_graph_content_bytes(&item_json) {
+                                if let Some((cid, data_uri)) = extract_graph_inline_cid_from_bytes(
+                                    &item_json, &bytes, &mime_type,
+                                ) {
+                                    let is_referenced = body_html.as_deref().is_some_and(|html| {
+                                        crate::mime::html_references_cid(html, &cid)
+                                    });
+                                    if is_referenced
+                                        && cid_total_bytes.saturating_add(data_uri.len())
+                                            <= crate::mime::MAX_CID_TOTAL_BYTES
+                                    {
+                                        cid_total_bytes += data_uri.len();
+                                        cid_map.insert(cid, data_uri);
+                                        continue;
+                                    }
+                                }
+                                if bytes.len() <= AUTO_CACHE_ATTACHMENT_MAX_BYTES {
+                                    attachments.push(CachedAttachmentInput::downloaded(
+                                        filename, mime_type, bytes,
+                                    ));
+                                    continue;
+                                }
+                            }
+                        }
+                    } else if !has_cid_refs && size_bytes <= AUTO_CACHE_ATTACHMENT_MAX_BYTES {
+                        if let Ok(bytes) = fetch_attachment_content(access_token, remote_id, att_id)
+                        {
+                            if bytes.len() <= AUTO_CACHE_ATTACHMENT_MAX_BYTES {
+                                attachments.push(CachedAttachmentInput::downloaded(
+                                    filename, mime_type, bytes,
+                                ));
+                                continue;
+                            }
+                        }
                     }
                 }
 
@@ -858,12 +993,8 @@ pub fn fetch_attachment_content(
     let json: serde_json::Value = resp
         .into_json()
         .map_err(|e| format!("解析 Graph 附件内容失败: {e}"))?;
-    let b64 = json["contentBytes"]
-        .as_str()
-        .ok_or_else(|| "Graph 附件未包含可下载的字节内容".to_string())?;
-    base64::engine::general_purpose::STANDARD
-        .decode(b64)
-        .map_err(|e| format!("解码 Graph 附件 Base64 失败: {e}"))
+    decode_graph_content_bytes(&json)
+        .ok_or_else(|| "Graph 附件未包含可下载或合法的 Base64 字节内容".to_string())
 }
 
 /// 只取正文供搜索索引；无附件且响应未超限时顺便返回完整 [`FetchedMessageBody`] 供缓存。
@@ -909,7 +1040,7 @@ pub fn fetch_index_text(
         return Ok((String::new(), None));
     }
     let has_attachments = json["hasAttachments"].as_bool().unwrap_or(false);
-    let full = if !has_attachments {
+    let full = if should_cache_graph_index_full_body(has_attachments, is_html, content) {
         let (unsubscribe_url, unsubscribe_one_click, auth_results, receipt, sender_headers) =
             parse_graph_headers(&json["internetMessageHeaders"]);
         Some(FetchedMessageBody {
@@ -1653,5 +1784,46 @@ mod graph_url_security_tests {
             &[],
             &serde_json::json!([{ "name": "Content-Type", "value": "text/plain" }])
         ));
+    }
+
+    #[test]
+    fn inline_cid_triggers_attachment_fetch_and_skips_premature_index_cache() {
+        let html = r#"<div><img src="cid:kitemail-a70e067abb7229f8@inline" alt="截图-2"></div>"#;
+        assert!(should_fetch_graph_attachments(false, Some(html)));
+        assert!(!should_cache_graph_index_full_body(false, true, html));
+
+        assert!(!should_fetch_graph_attachments(false, Some("<p>plain</p>")));
+        assert!(should_cache_graph_index_full_body(
+            false,
+            true,
+            "<p>plain</p>"
+        ));
+        assert!(should_fetch_graph_attachments(true, Some("<p>plain</p>")));
+        assert!(!should_cache_graph_index_full_body(
+            true,
+            true,
+            "<p>plain</p>"
+        ));
+    }
+
+    #[test]
+    fn extract_graph_inline_cid_handles_generic_mime_angles_and_rejects_svg() {
+        const PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let item_octet = serde_json::json!({
+            "contentId": "<KiteMail-A70E067ABB7229F8@inline>",
+            "contentType": "application/octet-stream",
+            "contentBytes": format!("{}\r\n{}", &PNG_B64[..16], &PNG_B64[16..])
+        });
+        let (cid, uri) =
+            extract_graph_inline_cid(&item_octet, "application/octet-stream").expect("png sniffed");
+        assert_eq!(cid, "kitemail-a70e067abb7229f8@inline");
+        assert_eq!(uri, format!("data:image/png;base64,{PNG_B64}"));
+
+        let item_svg = serde_json::json!({
+            "contentId": "<svg@inline>",
+            "contentType": "image/svg+xml",
+            "contentBytes": base64::engine::general_purpose::STANDARD.encode(b"<svg/>")
+        });
+        assert!(extract_graph_inline_cid(&item_svg, "image/svg+xml").is_none());
     }
 }

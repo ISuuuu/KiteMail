@@ -25,4 +25,12 @@ from the theme library of [T3 Code](https://github.com/pingdotgg/t3code) (MIT,
 GPUI colour palette (`crates/app/src/theme.rs`). KiteMail is not affiliated
 with or endorsed by T3 Tools.
 
+## Rich text composer
+
+The WebView2 rich text email composer bundles the following libraries offline
+under `crates/app/resources/editor/`:
+
+- **Squire** ([fastmail/Squire](https://github.com/fastmail/Squire) v2.4.11) — MIT License.
+- **DOMPurify** ([cure53/DOMPurify](https://github.com/cure53/DOMPurify) v3.5.2) — Apache-2.0 / MPL-2.0 License.
+
 Upstream Hylki © 2026 Hyprlab · KiteMail contributors

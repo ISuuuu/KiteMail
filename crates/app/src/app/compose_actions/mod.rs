@@ -15,39 +15,36 @@ mod translate;
 #[cfg(test)]
 pub(in crate::app) use cloud::merge_cloud_prompt_paths_and_total;
 #[cfg(test)]
+pub(in crate::app) use identity::swap_html_signature_block;
+pub(in crate::app) use recipients::swap_signature_in_body;
+#[cfg(test)]
 pub(crate) use recipients::{
     append_signature, apply_contact_completion, filter_contact_suggestions, next_autocomplete_index,
 };
-pub(in crate::app) use recipients::{
-    append_signature_with_dashes, insert_signature_with_quote, swap_signature_in_body,
-};
+#[cfg(test)]
+pub(in crate::app) use recipients::{append_signature_with_dashes, insert_signature_with_quote};
 pub(crate) use recipients::{compose_demo_eml, has_unsaved_compose_content, split_sender};
+pub(crate) use translate::extract_compose_quote_html;
 #[cfg(test)]
 pub(crate) use translate::{
     compose_outbound_encrypted, reattach_compose_tail, split_compose_body_for_translation,
+    split_compose_html_for_translation,
 };
 
 impl HylkiApp {
-    pub(crate) fn compose_preview_webview_base_visible(&self) -> bool {
-        self.compose_preview
-            && self.compose_format != ComposeFormat::Plain
-            && !self.compose_confirm_discard
-            && self.compose_autocomplete_field.is_none()
-            && self.compose_attachment_reminder.is_none()
-            && self.compose_cloud_prompt.is_none()
-            && self.compose_session.inline_image_preview_id.is_none()
-            && self.compose_session.compose_contact_picker_field.is_none()
+    pub(crate) fn compose_editor_webview_base_visible(&self) -> bool {
+        self.compose_session.inline_image_preview_id.is_none()
             && !self.mail_dir_switching
             && !self.app_locked
             && self.pgp_passphrase_prompt.is_none()
             && if self.compose_detached {
                 self.compose_window.is_some_and(|w| {
-                    self.compose_preview_webview
+                    self.compose_editor_webview
                         .as_ref()
                         .is_some_and(|(hw, _)| *hw == w)
                 })
             } else {
-                self.compose_preview_webview
+                self.compose_editor_webview
                     .as_ref()
                     .is_some_and(|(hw, _)| *hw == self.window_handle)
                     && self.main_view == MainContentView::Mail
@@ -60,6 +57,343 @@ impl HylkiApp {
                     && !self.sidebar_peek_open
                     && self.reader_session.drawer_image_preview.is_none()
             }
+    }
+
+    pub(crate) fn compose_editor_is_fallback_native(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.compose_session.compose_editor_fallback
+                || self.compose_editor_webview.as_ref().is_some_and(|(_, h)| {
+                    h.load_status().1 == crate::webview_host::BodyView::Native
+                })
+        }
+        #[cfg(not(windows))]
+        {
+            true
+        }
+    }
+
+    pub(crate) fn compose_current_html(&self, cx: &Context<Self>) -> String {
+        if self.compose_editor_is_fallback_native() {
+            let plain = self.compose_body.read(cx).value().to_string();
+            return kitemail_mail_core::markup::plain_to_html(&plain);
+        }
+        self.compose_session.compose_html.clone()
+    }
+
+    pub(crate) fn compose_current_plain(&self, cx: &Context<Self>) -> String {
+        if self.compose_editor_is_fallback_native() {
+            return self.compose_body.read(cx).value().to_string();
+        }
+        self.compose_session.compose_plain_cache.clone()
+    }
+
+    /// 同步消费 WebView2 队列中已到达的 `Changed` 事件（发送、存草稿、弹出窗口、翻译与切账号前调用）。
+    pub(in crate::app) fn drain_compose_editor_changes(&mut self) {
+        #[cfg(windows)]
+        if let Some((_, ref host)) = self.compose_editor_webview {
+            for (doc_version, html, text_len) in host.drain_editor_changes() {
+                if doc_version == self.compose_session.compose_editor_doc_version
+                    && html != self.compose_session.compose_html
+                {
+                    self.compose_session.compose_html = html.clone();
+                    self.compose_session.compose_plain_cache =
+                        kitemail_mail_core::markup::html_to_plain(&html);
+                    self.compose_session.compose_editor_text_len = text_len;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn set_compose_html_content(
+        &mut self,
+        html: String,
+        focus_top: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.compose_session.compose_editor_doc_version = self
+            .compose_session
+            .compose_editor_doc_version
+            .wrapping_add(1)
+            .max(1);
+        let doc_version = self.compose_session.compose_editor_doc_version;
+        let session_gen = self.compose_session.compose_session_generation;
+        let plain = kitemail_mail_core::markup::html_to_plain(&html);
+        self.compose_session.compose_editor_text_len =
+            plain.chars().filter(|c| !c.is_whitespace()).count();
+        self.compose_session.compose_html = html.clone();
+        self.compose_session.compose_plain_cache = plain.clone();
+        self.compose_body
+            .update(cx, |s, cx| s.set_value(plain, window, cx));
+        #[cfg(windows)]
+        if let Some((_, ref host)) = self.compose_editor_webview {
+            let img_payload: Vec<(u32, String, Vec<u8>)> = self
+                .compose_session
+                .inline_images
+                .iter()
+                .map(|img| (img.id, img.mime.clone(), img.bytes.clone()))
+                .collect();
+            host.sync_compose_inline_images(session_gen, &img_payload);
+            host.set_editor_html(&html, session_gen, doc_version, focus_top);
+        }
+        let _ = (focus_top, session_gen, doc_version);
+    }
+
+    pub(crate) fn focus_compose_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        {
+            if let Some((_, ref host)) = self.compose_editor_webview {
+                if host.load_status().1 != crate::webview_host::BodyView::Native {
+                    host.focus_editor();
+                    return;
+                }
+            } else {
+                // 编辑器宿主由 render 延迟创建；先记下请求，宿主就绪并显示后自动聚焦。
+                self.compose_session.compose_editor_focus_pending = true;
+                return;
+            }
+        }
+        self.compose_body.focus_handle(cx).focus(window, cx);
+    }
+
+    pub(crate) fn cancel_compose_editor_pending_focus(&mut self) {
+        self.compose_session.compose_editor_focus_pending = false;
+        #[cfg(windows)]
+        if let Some((_, ref host)) = self.compose_editor_webview {
+            host.cancel_pending_focus();
+        }
+    }
+
+    pub(crate) fn exec_compose_editor_action(
+        &mut self,
+        kind: ComposeMarkup,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match kind {
+            ComposeMarkup::InlineImage => {
+                self.pick_inline_image(cx);
+            }
+            ComposeMarkup::Link => {
+                let prefill = self.compose_session.compose_editor_selected_text.clone();
+                self.open_compose_link_bar(prefill, window, cx);
+            }
+            _ => {
+                if let Some(cmd) = kind.editor_command() {
+                    #[cfg(windows)]
+                    if let Some((_, ref host)) = self.compose_editor_webview {
+                        if host.load_status().1 == crate::webview_host::BodyView::Html {
+                            host.exec_editor_command(cmd, "null");
+                            host.focus_editor();
+                            return;
+                        }
+                    }
+                    let _ = cmd;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn set_compose_heading(&mut self, level: u8, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        if let Some((_, ref host)) = self.compose_editor_webview {
+            if host.load_status().1 == crate::webview_host::BodyView::Html {
+                host.exec_editor_command("heading", &level.min(3).to_string());
+                host.focus_editor();
+                return;
+            }
+        }
+        let _ = (level, cx);
+    }
+
+    pub(crate) fn set_compose_text_color(&mut self, hex: Option<&str>, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        if let Some((_, ref host)) = self.compose_editor_webview {
+            if host.load_status().1 == crate::webview_host::BodyView::Html {
+                let arg = match hex {
+                    Some(c) => crate::webview_host::encode_js_string_literal(c),
+                    None => "null".to_string(),
+                };
+                host.exec_editor_command("color", &arg);
+                host.focus_editor();
+                return;
+            }
+        }
+        let _ = (hex, cx);
+    }
+
+    pub(crate) fn open_compose_link_bar(
+        &mut self,
+        selected_text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.compose_session.compose_link_open = true;
+        self.compose_session.compose_link_error = None;
+        self.compose_link_text
+            .update(cx, |s, cx| s.set_value(selected_text, window, cx));
+        self.compose_link_url
+            .update(cx, |s, cx| s.set_value("https://", window, cx));
+        self.cancel_compose_editor_pending_focus();
+        #[cfg(windows)]
+        crate::webview_host::WebViewHost::reclaim_focus_if_child(window);
+        self.compose_link_url.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_compose_link(&mut self, cx: &mut Context<Self>) {
+        self.compose_session.compose_link_open = false;
+        self.compose_session.compose_link_error = None;
+        #[cfg(windows)]
+        if let Some((_, ref host)) = self.compose_editor_webview {
+            if host.load_status().1 == crate::webview_host::BodyView::Html {
+                host.focus_editor();
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn confirm_compose_link_no_window(&mut self, cx: &mut Context<Self>) {
+        let text = self.compose_link_text.read(cx).value().trim().to_string();
+        let url_raw = self.compose_link_url.read(cx).value().trim().to_string();
+        let Some(valid_url) = validate_compose_link_url(&url_raw) else {
+            self.compose_session.compose_link_error = Some(SharedString::from(crate::i18n::tr(
+                "请输入合法的链接地址（http://、https:// 或 mailto:）",
+                "Enter a valid link URL (http://, https://, or mailto:)",
+            )));
+            cx.notify();
+            return;
+        };
+        let label = if text.is_empty() {
+            valid_url.clone()
+        } else {
+            text
+        };
+        self.compose_session.compose_link_open = false;
+        self.compose_session.compose_link_error = None;
+        #[cfg(windows)]
+        if let Some((_, ref host)) = self.compose_editor_webview {
+            let view_state = host.load_status().1;
+            if view_state == crate::webview_host::BodyView::Html {
+                let arg = format!(
+                    "{{\"url\":{},\"text\":{}}}",
+                    crate::webview_host::encode_js_string_literal(&valid_url),
+                    crate::webview_host::encode_js_string_literal(&label),
+                );
+                host.exec_editor_command("link", &arg);
+                host.focus_editor();
+                cx.notify();
+                return;
+            }
+            if view_state == crate::webview_host::BodyView::Loading {
+                let escaped_url = escape_html_attr(&valid_url);
+                let escaped_label = label
+                    .replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;");
+                self.compose_session
+                    .compose_html
+                    .push_str(&format!("<a href=\"{escaped_url}\">{escaped_label}</a>"));
+                self.compose_session.compose_plain_cache =
+                    kitemail_mail_core::markup::html_to_plain(&self.compose_session.compose_html);
+                self.compose_session.compose_editor_doc_version = self
+                    .compose_session
+                    .compose_editor_doc_version
+                    .wrapping_add(1)
+                    .max(1);
+                host.set_editor_html(
+                    &self.compose_session.compose_html,
+                    self.compose_session.compose_session_generation,
+                    self.compose_session.compose_editor_doc_version,
+                    false,
+                );
+                self.schedule_draft_autosave(cx);
+                cx.notify();
+                return;
+            }
+        }
+        let fallback_text = if label == valid_url {
+            valid_url.clone()
+        } else {
+            format!("{label} ({valid_url})")
+        };
+        let handle = self.compose_window.unwrap_or(self.window_handle);
+        let body_entity = self.compose_body.clone();
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, cx| {
+                body_entity.update(cx, |state, cx| {
+                    state.replace(fallback_text, window, cx);
+                });
+            });
+        });
+        self.schedule_draft_autosave(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn insert_compose_inline_image_into_editor(
+        &mut self,
+        id: u32,
+        alt: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let session_gen = self.compose_session.compose_session_generation;
+        #[cfg(windows)]
+        if let Some((_, ref host)) = self.compose_editor_webview {
+            let view_state = host.load_status().1;
+            let img_payload: Vec<(u32, String, Vec<u8>)> = self
+                .compose_session
+                .inline_images
+                .iter()
+                .map(|img| (img.id, img.mime.clone(), img.bytes.clone()))
+                .collect();
+            if view_state == crate::webview_host::BodyView::Html {
+                host.sync_compose_inline_images(session_gen, &img_payload);
+                let arg = format!(
+                    "{{\"id\":{id},\"sessionGen\":{session_gen},\"alt\":{}}}",
+                    crate::webview_host::encode_js_string_literal(alt),
+                );
+                host.exec_editor_command("insertInlineImage", &arg);
+                self.schedule_draft_autosave(cx);
+                return;
+            }
+            if view_state == crate::webview_host::BodyView::Loading {
+                let escaped_alt = escape_html_attr(alt);
+                let snippet = format!(
+                    "<img src=\"kitemail-inline://{id}\" data-km-inline-id=\"{id}\" alt=\"{escaped_alt}\" style=\"max-width:100%;height:auto\">"
+                );
+                self.compose_session.compose_html.push_str(&snippet);
+                self.compose_session.compose_plain_cache =
+                    kitemail_mail_core::markup::html_to_plain(&self.compose_session.compose_html);
+                self.compose_session.compose_editor_doc_version = self
+                    .compose_session
+                    .compose_editor_doc_version
+                    .wrapping_add(1)
+                    .max(1);
+                host.sync_compose_inline_images(session_gen, &img_payload);
+                host.set_editor_html(
+                    &self.compose_session.compose_html,
+                    session_gen,
+                    self.compose_session.compose_editor_doc_version,
+                    false,
+                );
+                self.schedule_draft_autosave(cx);
+                return;
+            }
+        }
+        let _ = window;
+        self.push_compose_or_main_toast(
+            "compose-inline-fallback-unsupported",
+            ToastKind::Warning,
+            crate::i18n::tr(
+                "当前处于兼容纯文本编辑模式，内联图片将仅保留在下方列表，建议转为普通附件发送",
+                "Inline images cannot be embedded in fallback plain-text mode. Consider converting to a regular attachment.",
+            ),
+            None,
+            cx,
+        );
+        self.schedule_draft_autosave(cx);
     }
 
     pub(crate) fn compose_window_snapshot(&self) -> ComposeWindowSnapshot {
@@ -81,9 +415,6 @@ impl HylkiApp {
             compose_show_cc_bcc: self.compose_show_cc_bcc,
             compose_from_addr: self.compose_from_addr.clone(),
             compose_from_custom: self.compose_from_custom,
-            compose_format: self.compose_format,
-            compose_preview: self.compose_preview,
-            compose_quoted_html_present: self.compose_quoted_html.is_some(),
             compose_detached: self.compose_detached,
             compose_schedule_open: self.compose_schedule_open,
             compose_schedule_error: self.compose_schedule_error.clone(),
@@ -98,6 +429,22 @@ impl HylkiApp {
             compose_pgp_expanded: self.compose_session.compose_pgp_expanded,
             inline_image_preview_id: self.compose_session.inline_image_preview_id,
             compose_contact_picker_field: self.compose_session.compose_contact_picker_field,
+            compose_editor_text_len: self.compose_session.compose_editor_text_len,
+            compose_editor_fallback: self.compose_session.compose_editor_fallback,
+            #[cfg(windows)]
+            compose_editor_view_state: self
+                .compose_editor_webview
+                .as_ref()
+                .map(|(_, h)| h.load_status()),
+            #[cfg(windows)]
+            compose_editor_has_popup_snapshot: self
+                .compose_editor_webview
+                .as_ref()
+                .is_some_and(|(_, h)| h.popup_snapshot().is_some()),
+            #[cfg(windows)]
+            compose_editor_format_state: self.compose_session.compose_editor_format_state.clone(),
+            compose_link_open: self.compose_session.compose_link_open,
+            compose_link_error: self.compose_session.compose_link_error.clone(),
             compose_confirm_discard: self.compose_confirm_discard,
             compose_autocomplete_field: self.compose_autocomplete_field,
             compose_autocomplete_selected: self.compose_autocomplete_selected,
@@ -183,7 +530,7 @@ impl HylkiApp {
         detached: bool,
     ) -> gpui_kit::AnyElement {
         #[cfg(windows)]
-        self.sync_compose_preview_webview(window, cx);
+        self.sync_compose_editor_webview(window, cx);
         let p = theme::current(cx);
         // 写信页唯一标题栏（B-8：合并进 48px 顶栏，compose.rs 不再画第二层标题）：
         // 左侧「取消 / 存草稿」，中间拖拽区，右侧「附件 / 发送」，复用现有动作。
@@ -438,128 +785,402 @@ impl HylkiApp {
     }
 
     #[cfg(windows)]
-    pub(in crate::app) fn sync_compose_preview_webview(
+    pub(in crate::app) fn sync_compose_editor_webview(
         &mut self,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        use crate::webview_host::{build_body_document, DocumentAppearance, WebViewHost};
-        let show = self.compose_preview && self.compose_format != ComposeFormat::Plain;
-        if !show {
-            if let Some((_, ref host)) = self.compose_preview_webview {
-                host.set_visible(false);
-            }
-            return;
-        }
+        use crate::webview_host::{ComposeEditorAppearance, ComposeEditorEvent, WebViewHost};
         let target_handle = window.window_handle();
-        if self
-            .compose_preview_webview
-            .as_ref()
-            .is_some_and(|(h, _)| *h != target_handle)
-        {
-            if let Some((_, old)) = self.compose_preview_webview.take() {
-                old.set_visible(false);
-            }
-            self.webview.compose_preview_webview_key = None;
-        }
         let allow_remote = !self.prefs.block_remote_images;
-        let rendered = self.compose_body_html(cx).unwrap_or_default();
-        let (background, foreground) = theme::reader_body_colors(self.dark_mode);
-        let appearance = DocumentAppearance {
+        let p = theme::current(cx);
+        let appearance = ComposeEditorAppearance {
             dark: self.dark_mode,
             zoom_percent: self.prefs.reader_zoom_percent,
             ui_text_scale_percent: self.prefs.ui_text_scale_percent,
-            background,
-            foreground,
+            locale_en: crate::i18n::current_locale() == crate::i18n::UiLocale::EnUs,
+            background: p.surface,
+            foreground: p.text,
+            muted: p.text_muted,
+            border: p.border,
+            accent: p.accent,
         };
         if self
-            .compose_preview_webview
+            .compose_editor_webview
             .as_ref()
-            .is_some_and(|(_, host)| host.retire_if_unhealthy())
+            .is_some_and(|(h, _)| *h != target_handle)
         {
-            self.compose_preview_webview = None;
-            self.webview.compose_preview_webview_key = None;
+            if let Some((_, old)) = self.compose_editor_webview.take() {
+                old.set_visible(false);
+            }
+            self.webview.compose_editor_loaded_key = None;
         }
-        let next_key = (rendered.clone(), appearance, allow_remote);
-        if self.webview.compose_preview_webview_key.as_ref() == Some(&next_key)
-            && self.compose_preview_webview.is_some()
-        {
+        if self.compose_session.compose_editor_fallback {
             return;
         }
         if self
-            .compose_preview_webview
+            .compose_editor_webview
+            .as_ref()
+            .is_some_and(|(_, host)| host.retire_if_unhealthy())
+        {
+            self.compose_editor_webview = None;
+            self.webview.compose_editor_loaded_key = None;
+            self.compose_session.compose_editor_fallback = true;
+            let plain = self.compose_session.compose_plain_cache.clone();
+            cx.defer_in(window, move |this, window, cx| {
+                this.compose_body
+                    .update(cx, |s, cx| s.set_value(plain, window, cx));
+                this.compose_body.focus_handle(cx).focus(window, cx);
+                cx.notify();
+            });
+            return;
+        }
+        if self
+            .compose_editor_webview
             .as_ref()
             .is_some_and(|(_, host)| host.retire_for_remote_reload(allow_remote))
         {
-            self.compose_preview_webview = None;
-            self.webview.compose_preview_webview_key = None;
+            self.compose_editor_webview = None;
+            self.webview.compose_editor_loaded_key = None;
         }
-        self.webview.compose_preview_webview_key = Some(next_key.clone());
-        let document = build_body_document(&rendered, appearance);
-        if let Some((_, ref host)) = self.compose_preview_webview {
-            let _ = host.load_with_remote(document, allow_remote);
-        } else {
-            cx.defer_in(window, move |this, window, cx| {
-                if !this.compose_preview
-                    || this.compose_format == ComposeFormat::Plain
-                    || window.window_handle() != target_handle
-                    || this.webview.compose_preview_webview_key.as_ref() != Some(&next_key)
-                {
-                    return;
+        if let Some((_, ref host)) = self.compose_editor_webview {
+            if self.compose_session.compose_editor_last_appearance != Some(appearance) {
+                self.compose_session.compose_editor_last_appearance = Some(appearance);
+                host.update_editor_appearance(appearance);
+            }
+            return;
+        }
+        let next_key = (target_handle, allow_remote);
+        if self.webview.compose_editor_loaded_key == Some(next_key) {
+            return;
+        }
+        self.webview.compose_editor_loaded_key = Some(next_key);
+        let placeholder = crate::i18n::tr(
+            "输入邮件正文…（支持直接粘贴截图或文件）",
+            "Write your message… (paste images or files directly)",
+        )
+        .to_string();
+        let svg_renderer = cx.svg_renderer();
+        cx.defer_in(window, move |this, window, cx| {
+            if window.window_handle() != target_handle
+                || this.webview.compose_editor_loaded_key != Some(next_key)
+                || this.compose_editor_webview.is_some()
+                || this.compose_session.compose_editor_fallback
+            {
+                return;
+            }
+            let initial_html = this.compose_session.compose_html.clone();
+            let session_gen = this.compose_session.compose_session_generation;
+            let doc_version = this.compose_session.compose_editor_doc_version;
+            let inline_payload: Vec<(u32, String, Vec<u8>)> = this
+                .compose_session
+                .inline_images
+                .iter()
+                .map(|img| (img.id, img.mime.clone(), img.bytes.clone()))
+                .collect();
+            if let Some(host) = WebViewHost::for_window(window, Some(window.to_async(cx))) {
+                let (tx, mut rx) = futures::channel::mpsc::channel::<()>(32);
+                host.set_notifier(tx);
+                host.set_svg_renderer(svg_renderer);
+                host.sync_compose_inline_images(session_gen, &inline_payload);
+                this.compose_session.compose_editor_last_appearance = Some(appearance);
+                let _ = host.load_compose_editor(
+                    appearance,
+                    &placeholder,
+                    initial_html,
+                    session_gen,
+                    doc_version,
+                    false,
+                    allow_remote,
+                );
+                if this.compose_session.compose_editor_focus_pending {
+                    this.compose_session.compose_editor_focus_pending = false;
+                    host.focus_editor();
                 }
-                if this
-                    .compose_preview_webview
-                    .as_ref()
-                    .is_some_and(|(_, host)| host.retire_if_unhealthy())
-                {
-                    this.compose_preview_webview = None;
-                }
-                if let Some((existing_handle, ref existing_host)) = this.compose_preview_webview {
-                    if existing_handle == target_handle {
-                        let _ = existing_host.load_with_remote(document, allow_remote);
-                        return;
-                    }
-                }
-                if let Some(host) = WebViewHost::for_window(window, Some(window.to_async(cx))) {
-                    let (tx, mut rx) = futures::channel::mpsc::channel::<()>(16);
-                    host.set_notifier(tx);
-                    let _ = host.load_with_remote(document, allow_remote);
-                    let host = std::rc::Rc::new(host);
-                    this.compose_preview_webview = Some((target_handle, host));
-                    cx.spawn(async move |weak_app, cx| {
-                        use futures::StreamExt as _;
-                        while rx.next().await.is_some() {
-                            if weak_app
-                                .update(cx, |app, cx| {
-                                    let (links, actions) =
-                                        if let Some((_, ref h)) = app.compose_preview_webview {
-                                            (h.take_links(), h.take_actions())
-                                        } else {
-                                            (Vec::new(), Vec::new())
-                                        };
-                                    for link in links {
-                                        app.open_mail_link(&link, cx);
+                let host = std::rc::Rc::new(host);
+                this.compose_editor_webview = Some((target_handle, host));
+                cx.spawn(async move |weak_app, cx| {
+                    use futures::StreamExt as _;
+                    while rx.next().await.is_some() {
+                        if weak_app
+                            .update(cx, |app, cx| {
+                                let (links, actions, events) =
+                                    if let Some((_, ref h)) = app.compose_editor_webview {
+                                        (h.take_links(), h.take_actions(), h.take_editor_events())
+                                    } else {
+                                        (Vec::new(), Vec::new(), Vec::new())
+                                    };
+                                for link in links {
+                                    app.open_mail_link(&link, cx);
+                                }
+                                for action in actions {
+                                    if let crate::webview_host::WebViewAction::CopySelection(text) =
+                                        action
+                                    {
+                                        app.copy_text_to_clipboard(text, cx);
                                     }
-                                    for action in actions {
-                                        if let crate::webview_host::WebViewAction::CopySelection(
-                                            text,
-                                        ) = action
-                                        {
-                                            app.copy_text_to_clipboard(text, cx);
+                                }
+                                let active_handle =
+                                    app.compose_window.unwrap_or(app.window_handle);
+                                for ev in events {
+                                    match ev {
+                                        ComposeEditorEvent::Ready => {}
+                                        ComposeEditorEvent::Failed => {
+                                            if let Some((_, old)) =
+                                                app.compose_editor_webview.take()
+                                            {
+                                                old.set_visible(false);
+                                            }
+                                            app.webview.compose_editor_loaded_key = None;
+                                            app.compose_session.compose_editor_fallback = true;
+                                            let plain =
+                                                app.compose_session.compose_plain_cache.clone();
+                                            let body_entity = app.compose_body.clone();
+                                            let handle = active_handle;
+                                            cx.defer(move |cx| {
+                                                let _ = handle.update(cx, |_, win, cx| {
+                                                    body_entity.update(cx, |s, cx| {
+                                                        s.set_value(plain, win, cx);
+                                                    });
+                                                    body_entity.focus_handle(cx).focus(win, cx);
+                                                });
+                                            });
+                                            app.push_compose_or_main_toast(
+                                                "compose-webview-fallback",
+                                                ToastKind::Warning,
+                                                crate::i18n::tr(
+                                                    "富文本编辑器组件异常，已切换为兼容编辑框",
+                                                    "Rich text editor unavailable; switched to fallback editor",
+                                                ),
+                                                None,
+                                                cx,
+                                            );
+                                        }
+                                        ComposeEditorEvent::Changed {
+                                            doc_version,
+                                            html,
+                                            text_len,
+                                        } => {
+                                            if doc_version
+                                                == app.compose_session.compose_editor_doc_version
+                                                && html != app.compose_session.compose_html
+                                            {
+                                                app.compose_session.compose_html = html.clone();
+                                                app.compose_session.compose_plain_cache =
+                                                    kitemail_mail_core::markup::html_to_plain(&html);
+                                                app.compose_session.compose_editor_text_len =
+                                                    text_len;
+                                                app.schedule_draft_autosave(cx);
+                                            }
+                                        }
+                                        ComposeEditorEvent::FormatState {
+                                            state,
+                                            selected_text,
+                                        } => {
+                                            app.compose_session.compose_editor_format_state = state;
+                                            app.compose_session.compose_editor_selected_text =
+                                                selected_text;
+                                        }
+                                        ComposeEditorEvent::RequestSend => {
+                                            let weak_send = weak_app.clone();
+                                            let handle = active_handle;
+                                            cx.defer(move |cx| {
+                                                let _ = handle.update(cx, |_, win, cx| {
+                                                    let _ = weak_send.update(cx, |app, cx| {
+                                                        app.send_compose_in_window(win, cx);
+                                                    });
+                                                });
+                                            });
+                                        }
+                                        ComposeEditorEvent::RequestSaveDraft => {
+                                            app.save_local_draft(cx);
+                                        }
+                                        ComposeEditorEvent::RequestOpenLink { selected_text } => {
+                                            let weak_link = weak_app.clone();
+                                            let handle = active_handle;
+                                            cx.defer(move |cx| {
+                                                let _ = handle.update(cx, |_, win, cx| {
+                                                    let _ = weak_link.update(cx, |app, cx| {
+                                                        let sel = if selected_text.is_empty() {
+                                                            app.compose_session
+                                                                .compose_editor_selected_text
+                                                                .clone()
+                                                        } else {
+                                                            selected_text
+                                                        };
+                                                        app.open_compose_link_bar(sel, win, cx);
+                                                    });
+                                                });
+                                            });
+                                        }
+                                        ComposeEditorEvent::RequestNativePaste { plain_only } => {
+                                            let clip = cx.read_from_clipboard();
+                                            let weak_paste = weak_app.clone();
+                                            let handle = active_handle;
+                                            cx.defer(move |cx| {
+                                                let _ = handle.update(cx, |_, win, cx| {
+                                                    let _ = weak_paste.update(cx, |app, cx| {
+                                                        app.handle_compose_native_paste(
+                                                            clip.as_ref(),
+                                                            plain_only,
+                                                            win,
+                                                            cx,
+                                                        );
+                                                    });
+                                                });
+                                            });
                                         }
                                     }
-                                    cx.notify();
-                                })
-                                .is_err()
-                            {
-                                break;
-                            }
+                                }
+                                cx.notify();
+                            })
+                            .is_err()
+                        {
+                            break;
                         }
-                    })
-                    .detach();
-                    cx.notify();
+                    }
+                })
+                .detach();
+                cx.notify();
+            } else {
+                this.compose_session.compose_editor_fallback = true;
+                let plain = this.compose_session.compose_plain_cache.clone();
+                this.compose_body
+                    .update(cx, |s, cx| s.set_value(plain, window, cx));
+                this.compose_body.focus_handle(cx).focus(window, cx);
+                cx.notify();
+            }
+        });
+    }
+
+    #[cfg(windows)]
+    pub(in crate::app) fn handle_compose_native_paste(
+        &mut self,
+        clipboard: Option<&gpui_kit::ClipboardItem>,
+        plain_only: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if plain_only {
+            if let Some(txt) = clipboard.and_then(|c| c.text()) {
+                if let Some((_, ref h)) = self.compose_editor_webview {
+                    h.exec_editor_command(
+                        "insertPlainText",
+                        &crate::webview_host::encode_js_string_literal(&txt),
+                    );
                 }
-            });
+            }
+            return;
+        }
+        let consumed =
+            clipboard.is_some_and(|clip| self.handle_compose_body_paste(clip, window, cx));
+        if consumed {
+            return;
+        }
+        if self.try_paste_windows_clipboard_image(window, cx) {
+            return;
+        }
+        if let Some(txt) = clipboard.and_then(|c| c.text()) {
+            if let Some((_, ref h)) = self.compose_editor_webview {
+                h.exec_editor_command(
+                    "insertPlainText",
+                    &crate::webview_host::encode_js_string_literal(&txt),
+                );
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn try_paste_windows_clipboard_image(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(res) = crate::compose_clipboard::read_windows_clipboard_image() else {
+            return false;
+        };
+        match res {
+            Ok((mime, raw_bytes)) => {
+                self.insert_normalized_clipboard_image(mime, &raw_bytes, false, window, cx)
+            }
+            Err(err) => {
+                self.push_compose_or_main_toast(
+                    "compose-inline-img-error",
+                    ToastKind::Warning,
+                    clipboard_image_error_message(&err),
+                    None,
+                    cx,
+                );
+                cx.notify();
+                true
+            }
+        }
+    }
+
+    fn insert_normalized_clipboard_image(
+        &mut self,
+        mime: &'static str,
+        raw_bytes: &[u8],
+        allow_text_fallback: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use crate::compose_clipboard::{normalize_inline_image_bytes, ClipboardImageError};
+        match normalize_inline_image_bytes(mime, raw_bytes) {
+            Ok(normalized) => {
+                let next_id = self.compose_session.next_inline_image_id.max(1);
+                let filename = format!("截图-{next_id}.{}", normalized.ext);
+                let alt = format!("截图-{next_id}");
+                match push_compose_inline_image_for_format(
+                    &mut self.compose_session.inline_images,
+                    &mut self.compose_session.next_inline_image_id,
+                    filename,
+                    alt.clone(),
+                    normalized.mime,
+                    normalized.bytes,
+                    ComposeFormat::Html,
+                ) {
+                    Ok((id, _placeholder)) => {
+                        self.insert_compose_inline_image_into_editor(id, &alt, window, cx);
+                        if normalized.downscaled {
+                            self.push_compose_or_main_toast(
+                                "compose-inline-img-downscaled",
+                                ToastKind::Info,
+                                crate::i18n::tr(
+                                    "大图已自动缩放至 1600px 以内",
+                                    "Large image resized to fit within 1600px.",
+                                ),
+                                None,
+                                cx,
+                            );
+                        }
+                        cx.notify();
+                    }
+                    Err(msg) => {
+                        self.push_compose_or_main_toast(
+                            "compose-inline-img-error",
+                            ToastKind::Warning,
+                            msg,
+                            None,
+                            cx,
+                        );
+                        cx.notify();
+                    }
+                }
+                true
+            }
+            Err(ClipboardImageError::UnsupportedFormat) if allow_text_fallback => false,
+            Err(err) => {
+                self.push_compose_or_main_toast(
+                    "compose-inline-img-error",
+                    ToastKind::Warning,
+                    clipboard_image_error_message(&err),
+                    None,
+                    cx,
+                );
+                cx.notify();
+                true
+            }
         }
     }
 
@@ -635,26 +1256,10 @@ impl HylkiApp {
                             cx,
                         );
                     }
-                    if self.compose_format == ComposeFormat::Plain {
-                        self.attach_dropped_files(paths, cx);
-                        self.push_compose_or_main_toast(
-                            "compose-paste-img-plain-att",
-                            ToastKind::Info,
-                            crate::i18n::tr(
-                                "纯文本模式下已将图片添加为附件",
-                                "Plain text mode: image(s) added as attachment(s).",
-                            ),
-                            None,
-                            cx,
-                        );
-                        cx.notify();
-                        return true;
-                    }
                     let generation = self.compose_session.compose_session_generation;
                     cx.spawn(async move |this, cx| {
                         enum PastedFileOutcome {
                             Inline {
-                                path: std::path::PathBuf,
                                 filename: String,
                                 alt: String,
                                 mime: &'static str,
@@ -726,7 +1331,6 @@ impl HylkiApp {
                                                 normalized.ext,
                                             );
                                             results.push(PastedFileOutcome::Inline {
-                                                path,
                                                 filename,
                                                 alt,
                                                 mime: normalized.mime,
@@ -760,36 +1364,30 @@ impl HylkiApp {
                                     if app.compose_session.compose_session_generation != generation {
                                         return;
                                     }
-                                    let mut placeholders = Vec::new();
+                                    let mut inserted_imgs = Vec::new();
                                     let mut fallbacks = Vec::new();
-                                    let mut plain_attachments = Vec::new();
                                     let mut downscaled_any = false;
                                     for outcome in outcomes {
                                         match outcome {
                                             PastedFileOutcome::Inline {
-                                                path,
                                                 filename,
                                                 alt,
                                                 mime,
                                                 bytes,
                                                 downscaled,
                                             } => {
-                                                if app.compose_format == ComposeFormat::Plain {
-                                                    plain_attachments.push(path);
-                                                    continue;
-                                                }
                                                 match push_compose_inline_image_for_format(
                                                     &mut app.compose_session.inline_images,
                                                     &mut app.compose_session.next_inline_image_id,
                                                     filename,
-                                                    alt,
+                                                    alt.clone(),
                                                     mime,
                                                     bytes,
-                                                    app.compose_format,
+                                                    ComposeFormat::Html,
                                                 ) {
-                                                    Ok((_id, placeholder)) => {
+                                                    Ok((id, _placeholder)) => {
                                                         downscaled_any |= downscaled;
-                                                        placeholders.push(placeholder);
+                                                        inserted_imgs.push((id, alt));
                                                     }
                                                     Err(msg) => {
                                                         app.push_compose_or_main_toast(
@@ -816,12 +1414,12 @@ impl HylkiApp {
                                             }
                                         }
                                     }
-                                    if !placeholders.is_empty() {
-                                        let snippet = placeholders.join("\n");
-                                        app.compose_body.update(cx, |state, cx| {
-                                            state.replace(snippet, window, cx);
-                                        });
-                                        app.schedule_draft_autosave(cx);
+                                    if !inserted_imgs.is_empty() {
+                                        for (id, alt) in inserted_imgs {
+                                            app.insert_compose_inline_image_into_editor(
+                                                id, &alt, window, cx,
+                                            );
+                                        }
                                         if downscaled_any {
                                             app.push_compose_or_main_toast(
                                                 "compose-inline-img-downscaled",
@@ -834,19 +1432,6 @@ impl HylkiApp {
                                                 cx,
                                             );
                                         }
-                                    }
-                                    if !plain_attachments.is_empty() {
-                                        app.attach_dropped_files(plain_attachments, cx);
-                                        app.push_compose_or_main_toast(
-                                            "compose-paste-img-plain-att",
-                                            ToastKind::Info,
-                                            crate::i18n::tr(
-                                                "纯文本模式下已将图片添加为附件",
-                                                "Plain text mode: image(s) added as attachment(s).",
-                                            ),
-                                            None,
-                                            cx,
-                                        );
                                     }
                                     if !fallbacks.is_empty() {
                                         app.attach_dropped_files(fallbacks, cx);
@@ -891,26 +1476,13 @@ impl HylkiApp {
                         match crate::compose_clipboard::read_windows_clipboard_image() {
                             Some(Ok((mime, bytes))) => Some((mime, bytes)),
                             Some(Err(err)) => {
-                                if self.compose_format == ComposeFormat::Plain {
-                                    self.push_compose_or_main_toast(
-                                        "compose-inline-img-plain",
-                                        ToastKind::Warning,
-                                        crate::i18n::tr(
-                                            "纯文本模式不支持内联图片，请切换为「富文本」或「Markdown」后再粘贴",
-                                            "Plain text mode does not support inline images. Switch to Rich Text or Markdown first.",
-                                        ),
-                                        None,
-                                        cx,
-                                    );
-                                } else {
-                                    self.push_compose_or_main_toast(
-                                        "compose-inline-img-error",
-                                        ToastKind::Warning,
-                                        clipboard_image_error_message(&err),
-                                        None,
-                                        cx,
-                                    );
-                                }
+                                self.push_compose_or_main_toast(
+                                    "compose-inline-img-error",
+                                    ToastKind::Warning,
+                                    clipboard_image_error_message(&err),
+                                    None,
+                                    cx,
+                                );
                                 cx.notify();
                                 return true;
                             }
@@ -927,29 +1499,16 @@ impl HylkiApp {
                     if has_text {
                         return false;
                     }
-                    if self.compose_format == ComposeFormat::Plain {
-                        self.push_compose_or_main_toast(
-                            "compose-inline-img-plain",
-                            ToastKind::Warning,
-                            crate::i18n::tr(
-                                "纯文本模式不支持内联图片，请切换为「富文本」或「Markdown」后再粘贴",
-                                "Plain text mode does not support inline images. Switch to Rich Text or Markdown first.",
-                            ),
-                            None,
-                            cx,
-                        );
-                    } else {
-                        self.push_compose_or_main_toast(
-                            "compose-inline-img-unsupported",
-                            ToastKind::Warning,
-                            crate::i18n::tr(
-                                "剪贴板图片格式不受支持，请改用工具栏「插入图片」选择 PNG/JPEG/WebP/GIF 文件",
-                                "Unsupported clipboard image format. Please use Insert Image with PNG/JPEG/WebP/GIF files.",
-                            ),
-                            None,
-                            cx,
-                        );
-                    }
+                    self.push_compose_or_main_toast(
+                        "compose-inline-img-unsupported",
+                        ToastKind::Warning,
+                        crate::i18n::tr(
+                            "剪贴板图片格式不受支持，请改用工具栏「插入图片」选择 PNG/JPEG/WebP/GIF 文件",
+                            "Unsupported clipboard image format. Please use Insert Image with PNG/JPEG/WebP/GIF files.",
+                        ),
+                        None,
+                        cx,
+                    );
                     cx.notify();
                     return true;
                 }
@@ -960,26 +1519,13 @@ impl HylkiApp {
                 match crate::compose_clipboard::read_windows_clipboard_image() {
                     Some(Ok((mime, bytes))) => Some((mime, bytes)),
                     Some(Err(err)) => {
-                        if self.compose_format == ComposeFormat::Plain {
-                            self.push_compose_or_main_toast(
-                                "compose-inline-img-plain",
-                                ToastKind::Warning,
-                                crate::i18n::tr(
-                                    "纯文本模式不支持内联图片，请切换为「富文本」或「Markdown」后再粘贴",
-                                    "Plain text mode does not support inline images. Switch to Rich Text or Markdown first.",
-                                ),
-                                None,
-                                cx,
-                            );
-                        } else {
-                            self.push_compose_or_main_toast(
-                                "compose-inline-img-error",
-                                ToastKind::Warning,
-                                clipboard_image_error_message(&err),
-                                None,
-                                cx,
-                            );
-                        }
+                        self.push_compose_or_main_toast(
+                            "compose-inline-img-error",
+                            ToastKind::Warning,
+                            clipboard_image_error_message(&err),
+                            None,
+                            cx,
+                        );
                         cx.notify();
                         return true;
                     }
@@ -995,98 +1541,7 @@ impl HylkiApp {
         };
 
         if let Some((mime, raw_bytes)) = raw_image {
-            if self.compose_format == ComposeFormat::Plain {
-                self.push_compose_or_main_toast(
-                    "compose-inline-img-plain",
-                    ToastKind::Warning,
-                    crate::i18n::tr(
-                        "纯文本模式不支持内联图片，请切换为「富文本」或「Markdown」后再粘贴",
-                        "Plain text mode does not support inline images. Switch to Rich Text or Markdown first.",
-                    ),
-                    None,
-                    cx,
-                );
-                cx.notify();
-                return true;
-            }
-            match normalize_inline_image_bytes(mime, &raw_bytes) {
-                Ok(normalized) => {
-                    let next_id = self.compose_session.next_inline_image_id.max(1);
-                    let filename = format!("截图-{next_id}.{}", normalized.ext);
-                    let alt = format!("截图-{next_id}");
-                    match push_compose_inline_image_for_format(
-                        &mut self.compose_session.inline_images,
-                        &mut self.compose_session.next_inline_image_id,
-                        filename,
-                        alt,
-                        normalized.mime,
-                        normalized.bytes,
-                        self.compose_format,
-                    ) {
-                        Ok((_id, placeholder)) => {
-                            self.compose_body.update(cx, |state, cx| {
-                                state.replace(placeholder, window, cx);
-                            });
-                            self.schedule_draft_autosave(cx);
-                            if normalized.downscaled {
-                                self.push_compose_or_main_toast(
-                                    "compose-inline-img-downscaled",
-                                    ToastKind::Info,
-                                    crate::i18n::tr(
-                                        "大图已自动缩放至 1600px 以内",
-                                        "Large image resized to fit within 1600px.",
-                                    ),
-                                    None,
-                                    cx,
-                                );
-                            }
-                            cx.notify();
-                        }
-                        Err(msg) => {
-                            self.push_compose_or_main_toast(
-                                "compose-inline-img-error",
-                                ToastKind::Warning,
-                                msg,
-                                None,
-                                cx,
-                            );
-                            cx.notify();
-                        }
-                    }
-                    return true;
-                }
-                Err(ClipboardImageError::UnsupportedFormat) if has_text => {
-                    return false;
-                }
-                Err(err) => {
-                    self.push_compose_or_main_toast(
-                        "compose-inline-img-error",
-                        ToastKind::Warning,
-                        clipboard_image_error_message(&err),
-                        None,
-                        cx,
-                    );
-                    cx.notify();
-                    return true;
-                }
-            }
-        }
-
-        // 优先级 3：选中文字后粘贴单个 http:// 或 https:// URL 自动包裹为 Markdown 链接
-        if self.compose_format.has_format_toolbar() {
-            if let Some(pasted_text) = clipboard.text() {
-                let selected = self.compose_body.read(cx).selected_text().to_string();
-                if let Some(link_md) =
-                    build_markdown_link_paste(self.compose_format, &selected, &pasted_text)
-                {
-                    self.compose_body.update(cx, |state, cx| {
-                        state.replace(link_md, window, cx);
-                    });
-                    self.schedule_draft_autosave(cx);
-                    cx.notify();
-                    return true;
-                }
-            }
+            return self.insert_normalized_clipboard_image(mime, &raw_bytes, has_text, window, cx);
         }
 
         false
@@ -1094,7 +1549,7 @@ impl HylkiApp {
 
     /// 打开文件选择器，插入本地 PNG/JPEG/WebP/GIF 内联图片到正文光标处。
     pub(crate) fn pick_inline_image(&mut self, cx: &mut Context<Self>) {
-        if self.file_dialog_open || !self.compose_format.has_format_toolbar() {
+        if self.file_dialog_open {
             return;
         }
         self.file_dialog_open = true;
@@ -1180,34 +1635,19 @@ impl HylkiApp {
                         }
                         match result {
                             Ok((filename, alt, mime, bytes, downscaled)) => {
-                                if !app.compose_format.has_format_toolbar() {
-                                    app.push_compose_or_main_toast(
-                                        "compose-inline-img-plain",
-                                        ToastKind::Warning,
-                                        crate::i18n::tr(
-                                            "纯文本模式不支持内联图片，请切换为「富文本」或「Markdown」后再插入",
-                                            "Plain text mode does not support inline images. Switch to Rich Text or Markdown first.",
-                                        ),
-                                        None,
-                                        cx,
-                                    );
-                                    cx.notify();
-                                    return;
-                                }
                                 match push_compose_inline_image_for_format(
                                     &mut app.compose_session.inline_images,
                                     &mut app.compose_session.next_inline_image_id,
                                     filename,
-                                    alt,
+                                    alt.clone(),
                                     mime,
                                     bytes,
-                                    app.compose_format,
+                                    ComposeFormat::Html,
                                 ) {
-                                    Ok((_id, placeholder)) => {
-                                        app.compose_body.update(cx, |state, cx| {
-                                            state.replace(placeholder, window, cx);
-                                        });
-                                        app.schedule_draft_autosave(cx);
+                                    Ok((id, _placeholder)) => {
+                                        app.insert_compose_inline_image_into_editor(
+                                            id, &alt, window, cx,
+                                        );
                                         if downscaled {
                                             app.push_compose_or_main_toast(
                                                 "compose-inline-img-downscaled",
@@ -1220,7 +1660,7 @@ impl HylkiApp {
                                                 cx,
                                             );
                                         }
-                                        app.compose_body.focus_handle(cx).focus(window, cx);
+                                        app.focus_compose_editor(window, cx);
                                     }
                                     Err(msg) => {
                                         app.push_compose_or_main_toast(
@@ -1267,13 +1707,41 @@ impl HylkiApp {
         }
         if self.compose_session.inline_image_preview_id == Some(id) {
             self.compose_session.inline_image_preview_id = None;
+            self.sync_reader_popup_occlusion();
         }
-        let current = self.compose_body.read(cx).value().to_string();
-        let next = strip_inline_image_placeholders(&current, id);
-        if next != current {
-            self.compose_body
-                .update(cx, |state, cx| state.replace_all(next, window, cx));
+        let next_html = strip_inline_image_placeholders(&self.compose_session.compose_html, id);
+        if next_html != self.compose_session.compose_html {
+            self.compose_session.compose_html = next_html;
+            self.compose_session.compose_plain_cache =
+                kitemail_mail_core::markup::html_to_plain(&self.compose_session.compose_html);
         }
+        #[cfg(windows)]
+        if let Some((_, ref host)) = self.compose_editor_webview {
+            let session_gen = self.compose_session.compose_session_generation;
+            let img_payload: Vec<(u32, String, Vec<u8>)> = self
+                .compose_session
+                .inline_images
+                .iter()
+                .map(|img| (img.id, img.mime.clone(), img.bytes.clone()))
+                .collect();
+            host.sync_compose_inline_images(session_gen, &img_payload);
+            if host.load_status().1 == crate::webview_host::BodyView::Loading {
+                self.compose_session.compose_editor_doc_version = self
+                    .compose_session
+                    .compose_editor_doc_version
+                    .wrapping_add(1)
+                    .max(1);
+                host.set_editor_html(
+                    &self.compose_session.compose_html,
+                    session_gen,
+                    self.compose_session.compose_editor_doc_version,
+                    false,
+                );
+            } else {
+                host.exec_editor_command("removeInlineImage", &id.to_string());
+            }
+        }
+        let _ = window;
         self.schedule_draft_autosave(cx);
         cx.notify();
     }
@@ -1380,20 +1848,6 @@ impl HylkiApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.compose_format == ComposeFormat::Plain {
-            self.push_compose_or_main_toast(
-                "compose-att-to-inline-plain",
-                ToastKind::Warning,
-                crate::i18n::tr(
-                    "纯文本模式不支持内联图片，请切换为「富文本」或「Markdown」后再转换",
-                    "Plain text mode does not support inline images. Switch to Rich Text or Markdown first.",
-                ),
-                None,
-                cx,
-            );
-            cx.notify();
-            return;
-        }
         let Some(path_str) = self.compose_attachments.get(idx).cloned() else {
             return;
         };
@@ -1433,12 +1887,10 @@ impl HylkiApp {
                         return Err("所选图片文件为空".to_string());
                     }
                     if meta.len() > crate::compose_clipboard::MAX_RAW_CLIPBOARD_IMAGE_BYTES as u64 {
-                        return Err(
-                            "所选图片超过 64 MB 读取上限，无法转为内联图片".to_string(),
-                        );
+                        return Err("所选图片超过 64 MB 读取上限，无法转为内联图片".to_string());
                     }
-                    let raw_bytes = std::fs::read(&path)
-                        .map_err(|err| format!("读取图片失败：{err}"))?;
+                    let raw_bytes =
+                        std::fs::read(&path).map_err(|err| format!("读取图片失败：{err}"))?;
                     let orig_filename = path
                         .file_name()
                         .and_then(|n| n.to_str())
@@ -1479,20 +1931,6 @@ impl HylkiApp {
                         if app.compose_session.compose_session_generation != generation {
                             return;
                         }
-                        if app.compose_format == ComposeFormat::Plain {
-                            app.push_compose_or_main_toast(
-                                "compose-att-to-inline-plain",
-                                ToastKind::Warning,
-                                crate::i18n::tr(
-                                    "纯文本模式不支持内联图片，请切换为「富文本」或「Markdown」后再转换",
-                                    "Plain text mode does not support inline images. Switch to Rich Text or Markdown first.",
-                                ),
-                                None,
-                                cx,
-                            );
-                            cx.notify();
-                            return;
-                        }
                         let Some(live_idx) =
                             app.compose_attachments.iter().position(|p| p == &path_str)
                         else {
@@ -1504,21 +1942,20 @@ impl HylkiApp {
                                     &mut app.compose_session.inline_images,
                                     &mut app.compose_session.next_inline_image_id,
                                     filename,
-                                    alt,
+                                    alt.clone(),
                                     mime,
                                     bytes,
-                                    app.compose_format,
+                                    ComposeFormat::Html,
                                 ) {
-                                    Ok((_id, placeholder)) => {
-                                        app.compose_body.update(cx, |state, cx| {
-                                            state.replace(placeholder, window, cx);
-                                        });
+                                    Ok((id, _placeholder)) => {
+                                        app.insert_compose_inline_image_into_editor(
+                                            id, &alt, window, cx,
+                                        );
                                         app.compose_attachments.remove(live_idx);
                                         cloud::remove_attachment_from_cloud_prompt(
                                             &mut app.compose_cloud_prompt,
                                             &path_str,
                                         );
-                                        app.schedule_draft_autosave(cx);
                                         let msg = if downscaled {
                                             crate::i18n::tr(
                                                 "已转为正文内联图片（大图已缩放至 1600px 以内）",
@@ -1573,7 +2010,7 @@ impl HylkiApp {
         cx.notify();
     }
 
-    /// 打开或关闭内联图片的灯箱预览。
+    /// 打开或关闭内联图片的灯箱预览，同步更新 WebView2 遮挡让位态。
     pub(crate) fn set_compose_inline_image_preview(
         &mut self,
         id: Option<u32>,
@@ -1587,6 +2024,7 @@ impl HylkiApp {
         });
         if self.compose_session.inline_image_preview_id != next {
             self.compose_session.inline_image_preview_id = next;
+            self.sync_reader_popup_occlusion();
             cx.notify();
         }
     }
@@ -1625,6 +2063,22 @@ impl HylkiApp {
         self.schedule_draft_autosave(cx);
         cx.notify();
     }
+}
+
+/// 校验写信插链地址：仅允许无空白的 `http://`、`https://`、`mailto:` 协议。
+pub(crate) fn validate_compose_link_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if (lower.starts_with("http://") && trimmed.len() > 7)
+        || (lower.starts_with("https://") && trimmed.len() > 8)
+        || (lower.starts_with("mailto:") && trimmed.len() > 7)
+    {
+        return Some(trimmed.to_string());
+    }
+    None
 }
 
 /// 在指定收件人胶囊列表中切换联系人：若已含该邮箱（忽略大小写）则移除对应胶囊，
@@ -1941,6 +2395,7 @@ pub(crate) fn strip_inline_image_placeholders(body: &str, id: u32) -> String {
 
 /// 保存本地草稿前把内存中的 `kitemail-inline://{id}` 占位符物化为 `data:` URI，
 /// 避免关闭/重开草稿后内联图片字节丢失变成死链。
+#[cfg(test)]
 pub(crate) fn materialize_inline_images_for_draft(
     body: &str,
     format: ComposeFormat,
@@ -1989,6 +2444,13 @@ pub(crate) fn materialize_inline_images_for_draft(
     }
     out.push_str(rest);
     out
+}
+
+/// 打开 HTML 正文时把内联 `data:` 图片抽出到内存 `inline_images` 并改为 `kitemail-inline://{id}`。
+pub(crate) fn hydrate_inline_images_from_html(
+    html: &str,
+) -> (String, Vec<ComposeInlineImage>, u32) {
+    hydrate_inline_images_from_draft(html, ComposeFormat::Html)
 }
 
 /// 打开本地草稿时把正文里的安全位图 `data:` URI 还原为内存 `inline_images` 与
@@ -2131,6 +2593,7 @@ pub(crate) fn classify_clipboard_image_format(
 }
 
 /// 选中单行非空文字并粘贴单个 `http://`/`https://` URL 时生成 `[selected](url)` 链接。
+#[cfg(test)]
 pub(crate) fn build_markdown_link_paste(
     format: ComposeFormat,
     selected: &str,

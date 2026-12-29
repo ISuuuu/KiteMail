@@ -699,8 +699,255 @@ pub fn resolve_delivery_plain_text(body_text: &str, body_html: Option<&str>) -> 
         if !plain.trim().is_empty() {
             return plain;
         }
+        let raw_lower = body_text.to_ascii_lowercase();
+        if looks_like_html(body_text)
+            || raw_lower.contains("data:image/")
+            || raw_lower.contains("kitemail-inline://")
+        {
+            return String::new();
+        }
     }
     body_text.to_string()
+}
+
+/// 严格判断字符串是否以已知 HTML 标签开头，避免将 `<alice@example.com>` 等尖括号文本误判为 HTML。
+fn looks_like_known_html_markup(s: &str) -> bool {
+    let trimmed = s.trim_start();
+    if !trimmed.starts_with('<') {
+        return false;
+    }
+    let rest = &trimmed[1..];
+    let rest = rest.strip_prefix('/').unwrap_or(rest);
+    if rest.to_ascii_lowercase().starts_with("!doctype") {
+        return true;
+    }
+    let name_end = rest
+        .find(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
+        .unwrap_or(rest.len());
+    let tag = rest[..name_end].to_ascii_lowercase();
+    matches!(
+        tag.as_str(),
+        "html"
+            | "head"
+            | "body"
+            | "div"
+            | "p"
+            | "span"
+            | "br"
+            | "hr"
+            | "img"
+            | "a"
+            | "b"
+            | "strong"
+            | "i"
+            | "em"
+            | "u"
+            | "s"
+            | "strike"
+            | "del"
+            | "ul"
+            | "ol"
+            | "li"
+            | "blockquote"
+            | "pre"
+            | "code"
+            | "table"
+            | "thead"
+            | "tbody"
+            | "tfoot"
+            | "tr"
+            | "th"
+            | "td"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "font"
+            | "section"
+            | "article"
+            | "header"
+            | "footer"
+            | "main"
+            | "figure"
+            | "figcaption"
+    )
+}
+
+/// 将历史草稿 / 模板 / 发件箱正文按记录的 `body_format` 无损升格为可载入富文本编辑器的 HTML。
+///
+/// - 空串或纯空白返回空串；
+/// - `"html"`：直接返回（调用方进入编辑器前经 DOMPurify 清洗）；
+/// - `"markdown"` | `"md"`：`markdown_to_html(body)`；
+/// - `"plain"` | `"text"`：`plain_to_html(body)`；
+/// - `"rich"` | `""` | 其他：若 `looks_like_known_html_markup(body)` 直接返回，否则用 `render_markdown(body, true)`（保留旧版 GPUI 写信器的单换行语义）。
+pub fn upgrade_legacy_compose_body_to_html(body: &str, legacy_format: &str) -> String {
+    if body.trim().is_empty() {
+        return String::new();
+    }
+    match legacy_format.trim().to_ascii_lowercase().as_str() {
+        "html" => body.to_string(),
+        "markdown" | "md" => markdown_to_html(body),
+        "plain" | "text" => plain_to_html(body),
+        _ => {
+            if looks_like_known_html_markup(body) {
+                body.to_string()
+            } else {
+                render_markdown(body, true)
+            }
+        }
+    }
+}
+
+fn is_forbidden_outbound_tag(tag_lower: &str) -> bool {
+    matches!(
+        tag_lower,
+        "script"
+            | "style"
+            | "iframe"
+            | "object"
+            | "embed"
+            | "applet"
+            | "form"
+            | "input"
+            | "button"
+            | "textarea"
+            | "select"
+            | "meta"
+            | "link"
+            | "base"
+    )
+}
+
+fn is_safe_outbound_uri(raw: &str) -> bool {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control() && !c.is_whitespace())
+        .collect();
+    if cleaned.is_empty() {
+        return false;
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    if lower.starts_with('#')
+        || lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("cid:")
+        || lower.starts_with("kitemail-inline://")
+    {
+        return true;
+    }
+    if let Some(rest) = lower.strip_prefix("data:image/") {
+        return rest.starts_with("png;base64,")
+            || rest.starts_with("jpeg;base64,")
+            || rest.starts_with("jpg;base64,")
+            || rest.starts_with("gif;base64,")
+            || rest.starts_with("webp;base64,")
+            || rest.starts_with("bmp;base64,");
+    }
+    false
+}
+
+/// 清理编辑器导出的内部属性（如 `data-km-inline-id`、`data-km-sig`、`data-km-quote`），
+/// 并执行出站危险标签/事件属性/不安全 URI 过滤；空内容（不含 `<img`/`<hr`/`<table`）返回 `None`。
+pub fn normalize_outbound_compose_html(html: &str) -> Option<String> {
+    if html.trim().is_empty() {
+        return None;
+    }
+    let dom = html_sanitize::parse_html_fragment(html);
+    let root_children = html_sanitize::fragment_root_children(&dom);
+    let mut has_rich_void_or_table = false;
+    let mut cleaned = String::with_capacity(html.len());
+    for child in &root_children {
+        serialize_without_internal_compose_attrs(
+            child,
+            &mut cleaned,
+            &mut has_rich_void_or_table,
+            0,
+        );
+    }
+    drop(root_children);
+    html_sanitize::drop_rcdom(dom);
+    let plain = html_to_plain(&cleaned);
+    if plain.trim().is_empty() && !has_rich_void_or_table {
+        return None;
+    }
+    Some(cleaned)
+}
+
+fn serialize_without_internal_compose_attrs(
+    node: &Handle,
+    out: &mut String,
+    has_rich_void_or_table: &mut bool,
+    depth: usize,
+) {
+    if depth >= html_sanitize::MAX_DOM_DEPTH {
+        return;
+    }
+    match &node.data {
+        NodeData::Text { contents } => {
+            out.push_str(&html_sanitize::escape_html_text(&contents.borrow()));
+        }
+        NodeData::Element { name, attrs, .. } => {
+            let local = name.local.as_ref();
+            let local_lower = local.to_ascii_lowercase();
+            if is_forbidden_outbound_tag(&local_lower) {
+                return;
+            }
+            if matches!(local_lower.as_str(), "img" | "hr" | "table") {
+                *has_rich_void_or_table = true;
+            }
+            out.push('<');
+            out.push_str(local);
+            for attr in attrs.borrow().iter() {
+                let attr_name = html_sanitize::attr_name_str(attr);
+                let attr_lower = attr_name.to_ascii_lowercase();
+                if matches!(
+                    attr_lower.as_str(),
+                    "data-km-inline-id" | "data-km-sig" | "data-km-quote" | "srcdoc"
+                ) || html_sanitize::is_event_handler_attr(&attr_lower)
+                {
+                    continue;
+                }
+                if matches!(
+                    attr_lower.as_str(),
+                    "href" | "src" | "action" | "formaction" | "xlink:href"
+                ) && !is_safe_outbound_uri(&attr.value)
+                {
+                    continue;
+                }
+                out.push(' ');
+                out.push_str(&attr_name);
+                out.push_str("=\"");
+                out.push_str(&html_sanitize::escape_html_attr(&attr.value));
+                out.push('"');
+            }
+            out.push('>');
+            if html_sanitize::is_void_html_tag(&local_lower) {
+                return;
+            }
+            for child in node.children.borrow().iter() {
+                serialize_without_internal_compose_attrs(
+                    child,
+                    out,
+                    has_rich_void_or_table,
+                    depth + 1,
+                );
+            }
+            let _ = write!(out, "</{local}>");
+        }
+        _ => {
+            for child in node.children.borrow().iter() {
+                serialize_without_internal_compose_attrs(
+                    child,
+                    out,
+                    has_rich_void_or_table,
+                    depth + 1,
+                );
+            }
+        }
+    }
 }
 
 /// 把纯文本折成 HTML（空行分段，段内换行用 `<br>`）。
@@ -2283,5 +2530,89 @@ mod tests {
             ),
             "回退文本"
         );
+        // 纯图无 alt 且 body_text 为物化后的 HTML/Base64 时，严禁把原始 HTML 或 Base64 写入 text/plain。
+        let img_html =
+            r#"<div><img src="data:image/png;base64,AAAA" data-km-inline-id="1" alt=""></div>"#;
+        assert_eq!(resolve_delivery_plain_text(img_html, Some(img_html)), "");
+    }
+
+    #[test]
+    fn upgrade_legacy_compose_body_handles_all_formats() {
+        assert_eq!(upgrade_legacy_compose_body_to_html("   \n ", "plain"), "");
+        assert_eq!(
+            upgrade_legacy_compose_body_to_html("<p>Hi</p>", "html"),
+            "<p>Hi</p>"
+        );
+        let md_html = upgrade_legacy_compose_body_to_html("**加粗**\n\n第二段", "markdown");
+        assert!(md_html.contains("<strong>加粗</strong>"), "{md_html}");
+        assert!(md_html.contains("第二段"), "{md_html}");
+        let plain_html = upgrade_legacy_compose_body_to_html("第一行\n第二行", "plain");
+        assert!(plain_html.contains("第一行<br>第二行"), "{plain_html}");
+        let rich_md_html = upgrade_legacy_compose_body_to_html("第一行\n**重点**", "rich");
+        assert!(rich_md_html.contains("<br>"), "{rich_md_html}");
+        assert!(
+            rich_md_html.contains("<strong>重点</strong>"),
+            "{rich_md_html}"
+        );
+        assert_eq!(
+            upgrade_legacy_compose_body_to_html("<div><b>Hi</b></div>", "rich"),
+            "<div><b>Hi</b></div>"
+        );
+        assert_eq!(
+            upgrade_legacy_compose_body_to_html("<div><br></div>", ""),
+            "<div><br></div>"
+        );
+        // 尖括号邮箱开头不应被误判为 HTML 导致丢字和丢换行。
+        let email_angle =
+            upgrade_legacy_compose_body_to_html("<alice@example.com> 你好\n第二行", "rich");
+        assert!(
+            email_angle.contains("&lt;alice@example.com&gt;") && email_angle.contains("<br>"),
+            "{email_angle}"
+        );
+    }
+
+    #[test]
+    fn normalize_outbound_compose_html_strips_internal_attrs_and_checks_empty() {
+        assert_eq!(normalize_outbound_compose_html(""), None);
+        assert_eq!(normalize_outbound_compose_html("<div><br></div>"), None);
+        assert_eq!(normalize_outbound_compose_html("<p>   &nbsp;  </p>"), None);
+        let img_only = normalize_outbound_compose_html(
+            r#"<div><img src="kitemail-inline://1" data-km-inline-id="1" alt="图"></div>"#,
+        )
+        .expect("image-only mail should not be empty");
+        assert!(!img_only.contains("data-km-inline-id"), "{img_only}");
+        assert!(img_only.contains("kitemail-inline://1"), "{img_only}");
+
+        let with_markers = normalize_outbound_compose_html(
+            r#"<div>正文</div><div class="kitemail-sig" data-km-sig="1">签名</div><div data-km-quote="1">引用</div>"#,
+        )
+        .expect("should keep content");
+        assert!(!with_markers.contains("data-km-sig"), "{with_markers}");
+        assert!(!with_markers.contains("data-km-quote"), "{with_markers}");
+        assert!(with_markers.contains("正文"), "{with_markers}");
+        assert!(with_markers.contains("kitemail-sig"), "{with_markers}");
+
+        // 出站安全清洗：剥除危险标签、样式块、事件属性与不安全 URI。
+        let dirty = concat!(
+            r#"<div>安全"#,
+            r#"<script>alert(1)</script>"#,
+            r#"<style>div > p { color: red; }</style>"#,
+            r#"<iframe src="https://evil.example"></iframe>"#,
+            r#"<img src="data:image/png;base64,AA==" onerror="alert(2)">"#,
+            r#"<a href="javascript:alert(3)">bad</a>"#,
+            r#"<a href="https://example.com">ok</a>"#,
+            r#"<a href="mailto:a@b.com">mail</a>"#,
+            r#"</div>"#,
+        );
+        let cleaned = normalize_outbound_compose_html(dirty).expect("safe content remains");
+        assert!(!cleaned.contains("<script"), "{cleaned}");
+        assert!(!cleaned.contains("alert(1)"), "{cleaned}");
+        assert!(!cleaned.contains("<style"), "{cleaned}");
+        assert!(!cleaned.contains("<iframe"), "{cleaned}");
+        assert!(!cleaned.contains("onerror"), "{cleaned}");
+        assert!(!cleaned.contains("javascript:"), "{cleaned}");
+        assert!(cleaned.contains("data:image/png;base64,AA=="), "{cleaned}");
+        assert!(cleaned.contains("https://example.com"), "{cleaned}");
+        assert!(cleaned.contains("mailto:a@b.com"), "{cleaned}");
     }
 }

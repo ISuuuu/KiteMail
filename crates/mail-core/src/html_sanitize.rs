@@ -53,7 +53,7 @@ pub(crate) fn fragment_root_children(dom: &RcDom) -> Vec<Handle> {
 }
 
 /// Iteratively drain all node children so deeply nested DOM trees drop without stack overflow.
-fn drop_rcdom(dom: RcDom) {
+pub(crate) fn drop_rcdom(dom: RcDom) {
     let mut stack = vec![dom.document.clone()];
     drop(dom);
     while let Some(node) = stack.pop() {

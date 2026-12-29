@@ -5,7 +5,7 @@ use super::identity::resolve_new_compose_account_id;
 impl HylkiApp {
     // ---- WP-10-5：写信模板（Save as Template） ----
 
-    /// 把模板内容填回写信器：收件人、主题、正文、正文格式与附件一并恢复。
+    /// 把模板内容填回写信器：收件人、主题、正文（旧格式自动升格为 HTML）与附件一并恢复。
     pub(crate) fn apply_compose_template(
         &mut self,
         template: &MailTemplate,
@@ -21,17 +21,16 @@ impl HylkiApp {
         self.compose_subject.update(cx, |s, cx| {
             s.set_value(template.subject.clone(), window, cx)
         });
-        // 正文按模板记录里的格式打开，避免把 Markdown 源当成纯文本发出去。
-        self.compose_format = ComposeFormat::from_str_lossy(&template.body_format);
-        self.compose_quoted_html = None;
-        self.compose_preview = false;
-        let (hydrated_body, hydrated_images, next_inline_id) =
-            hydrate_inline_images_from_draft(&template.body_text, self.compose_format);
+        let upgraded_html = kitemail_mail_core::markup::upgrade_legacy_compose_body_to_html(
+            &template.body_text,
+            &template.body_format,
+        );
+        let (hydrated_html, hydrated_images, next_inline_id) =
+            hydrate_inline_images_from_html(&upgraded_html);
         self.compose_session.inline_images = hydrated_images;
         self.compose_session.next_inline_image_id = next_inline_id;
         self.compose_session.inline_image_preview_id = None;
-        self.compose_body
-            .update(cx, |s, cx| s.set_value(hydrated_body, window, cx));
+        self.set_compose_html_content(hydrated_html, true, window, cx);
         // 附件按路径去重合并，已在信里的不重复添加。
         for path in &template.attachment_paths {
             if !self.compose_attachments.contains(path) {
@@ -94,12 +93,11 @@ impl HylkiApp {
             cc_addr: self.compose_field_text(ComposeAddressField::Cc, cx),
             bcc_addr: self.compose_field_text(ComposeAddressField::Bcc, cx),
             subject: self.compose_subject.read(cx).value().to_string(),
-            body_text: materialize_inline_images_for_draft(
-                self.compose_body.read(cx).value().as_ref(),
-                self.compose_format,
+            body_text: resolve_inline_images_in_html(
+                &self.compose_current_html(cx),
                 &self.compose_session.inline_images,
             ),
-            body_format: self.compose_format.as_str().to_string(),
+            body_format: ComposeFormat::Html.as_str().to_string(),
             attachment_paths: self.compose_attachments.clone(),
             created_at: chrono::Local::now().timestamp(),
         };
@@ -166,15 +164,49 @@ impl HylkiApp {
         compose_session_active(self.right_mode, self.compose_detached)
     }
 
-    pub(in crate::app) fn begin_compose_session(&mut self, split: bool, cx: &mut Context<Self>) {
+    pub(in crate::app) fn begin_compose_session(
+        &mut self,
+        split: bool,
+        focus_editor_top: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.compose_session.compose_session_generation += 1;
+        let session_gen = self.compose_session.compose_session_generation;
         self.compose_cloud_busy = 0;
-        self.compose_preview = false;
         self.compose_session.pgp_sign_override = None;
         self.compose_session.pgp_encrypt_override = None;
         self.compose_session.compose_pgp_expanded = false;
         self.compose_session.inline_image_preview_id = None;
         self.compose_session.compose_contact_picker_field = None;
+        self.compose_session.compose_link_open = false;
+        self.compose_session.compose_link_error = None;
+        self.compose_session.compose_editor_focus_pending = false;
+        self.compose_session.compose_editor_fallback = false;
+        #[cfg(windows)]
+        {
+            self.compose_session.compose_editor_format_state =
+                crate::webview_host::ComposeEditorFormatState::default();
+        }
+        self.compose_session.compose_editor_selected_text.clear();
+        #[cfg(windows)]
+        if let Some((_, ref host)) = self.compose_editor_webview {
+            let img_payload: Vec<(u32, String, Vec<u8>)> = self
+                .compose_session
+                .inline_images
+                .iter()
+                .map(|img| (img.id, img.mime.clone(), img.bytes.clone()))
+                .collect();
+            let doc_version = self.compose_session.compose_editor_doc_version;
+            host.sync_compose_inline_images(session_gen, &img_payload);
+            host.set_editor_html(
+                &self.compose_session.compose_html,
+                session_gen,
+                doc_version,
+                focus_editor_top,
+            );
+        }
+        #[cfg(not(windows))]
+        let _ = (session_gen, focus_editor_top);
         if self.compose_detached {
             self.close_compose_window(cx);
         }
@@ -218,6 +250,7 @@ impl HylkiApp {
     /// 独立窗口直接渲染同一份 [`HylkiApp`] 写信状态（对齐设置窗口的做法），
     /// 所以草稿自动保存、发送、附件等逻辑无需复制；主窗口同时回到阅读器。
     pub(crate) fn pop_out_compose(&mut self, cx: &mut Context<Self>) {
+        self.drain_compose_editor_changes();
         if self.app_locked {
             return;
         }
@@ -329,7 +362,6 @@ impl HylkiApp {
         self.compose_session.compose_session_generation += 1;
         self.compose_cloud_busy = 0;
         self.compose_session.compose_split = false;
-        self.compose_preview = false;
         // 离开写信会话：撤下超阈值云盘上传提示；仍在后台上传的结果因代际号
         // 变化会被丢弃，不改动后续写信内容。
         self.compose_cloud_prompt = None;
@@ -341,13 +373,32 @@ impl HylkiApp {
         self.compose_session.compose_pgp_expanded = false;
         self.compose_session.inline_image_preview_id = None;
         self.compose_session.compose_contact_picker_field = None;
+        self.compose_session.compose_html.clear();
+        self.compose_session.compose_plain_cache.clear();
+        self.compose_session.compose_editor_text_len = 0;
+        self.compose_session.compose_editor_doc_version = self
+            .compose_session
+            .compose_editor_doc_version
+            .wrapping_add(1)
+            .max(1);
         #[cfg(windows)]
         {
-            if let Some((_, ref host)) = self.compose_preview_webview {
+            self.compose_session.compose_editor_format_state =
+                crate::webview_host::ComposeEditorFormatState::default();
+            self.compose_session.compose_editor_last_appearance = None;
+        }
+        self.compose_session.compose_editor_selected_text.clear();
+        self.compose_session.compose_link_open = false;
+        self.compose_session.compose_link_error = None;
+        self.compose_session.compose_editor_focus_pending = false;
+        self.compose_session.compose_editor_fallback = false;
+        #[cfg(windows)]
+        {
+            if let Some((_, ref host)) = self.compose_editor_webview {
                 host.set_visible(false);
             }
-            self.compose_preview_webview = None;
-            self.webview.compose_preview_webview_key = None;
+            self.compose_editor_webview = None;
+            self.webview.compose_editor_loaded_key = None;
         }
         self.right_mode = RightPaneMode::Reader;
         if self.compose_detached || self.compose_window.is_some() {
@@ -356,7 +407,8 @@ impl HylkiApp {
         let mut occlusion_changed = false;
         for source in [
             PopupOcclusionSource::ComposeFromMenu,
-            PopupOcclusionSource::ComposeFormatMenu,
+            PopupOcclusionSource::ComposeHeadingMenu,
+            PopupOcclusionSource::ComposeColorMenu,
             PopupOcclusionSource::ComposeTemplateMenu,
             PopupOcclusionSource::ComposeScheduleMenu,
             PopupOcclusionSource::ComposeTranslateMenu,
@@ -400,37 +452,44 @@ impl HylkiApp {
         self.compose_attachments.clear();
         self.clear_compose_inline_images();
         self.compose_confirm_discard = false;
-        // WP-10-3：正文格式属于会话状态，离开或新开写信一律回到默认格式。
-        self.compose_format = ComposeFormat::default();
-        self.compose_quoted_html = None;
         self.compose_attachment_reminder = None;
         self.compose_session.pending_forward_msg_id = None;
+        self.compose_session.compose_link_open = false;
+        self.compose_session.compose_link_error = None;
         self.clear_compose_autocomplete();
         self.begin_compose_autosave_tracking();
         self.reset_compose_identity(window, cx);
         let (signature_body, signature_is_html) = self.account_signature(self.compose_account_id);
-        let initial_body = append_signature_with_dashes(
-            "",
+        let sig_html = signature::signature_block_html_marked(
             &signature_body,
             signature_is_html,
             self.prefs.signature_dashes,
-            self.compose_format,
         );
+        let initial_html = if sig_html.is_empty() {
+            "<div><br></div>".to_string()
+        } else {
+            format!("<div><br></div><div><br></div>{sig_html}")
+        };
         self.clear_recipient_field(ComposeAddressField::To, window, cx);
         self.clear_recipient_field(ComposeAddressField::Cc, window, cx);
         self.clear_recipient_field(ComposeAddressField::Bcc, window, cx);
         self.compose_show_cc_bcc = false;
         self.compose_subject
             .update(cx, |s, cx| s.set_value("", window, cx));
-        self.compose_body
-            .update(cx, |s, cx| s.set_value(initial_body, window, cx));
+        self.set_compose_html_content(initial_html, false, window, cx);
         // WP-10-4：新写信没有可对照的原邮件，独占右栏。
-        self.begin_compose_session(false, cx);
+        self.begin_compose_session(false, false, cx);
         self.right_mode = RightPaneMode::Compose;
         self.ensure_contacts_loaded();
         self.mark_compose_clean_snapshot(cx);
         if !self.prefs.compose_inline {
             self.pop_out_compose(cx);
+        } else {
+            window.activate_window();
+            self.cancel_compose_editor_pending_focus();
+            #[cfg(windows)]
+            crate::webview_host::WebViewHost::focus_host_window(window);
+            self.compose_to.focus_handle(cx).focus(window, cx);
         }
         cx.notify();
     }
@@ -480,15 +539,18 @@ impl HylkiApp {
         if !mailto.body.is_empty() {
             let (signature_body, signature_is_html) =
                 self.account_signature(self.compose_account_id);
-            let initial_body = append_signature_with_dashes(
-                &mailto.body,
+            let body_html = kitemail_mail_core::markup::plain_to_html(&mailto.body);
+            let sig_html = signature::signature_block_html_marked(
                 &signature_body,
                 signature_is_html,
                 self.prefs.signature_dashes,
-                self.compose_format,
             );
-            self.compose_body
-                .update(cx, |s, cx| s.set_value(initial_body, window, cx));
+            let initial_html = if sig_html.is_empty() {
+                body_html
+            } else {
+                format!("{body_html}<div><br></div>{sig_html}")
+            };
+            self.set_compose_html_content(initial_html, true, window, cx);
         }
         self.mark_compose_clean_snapshot(cx);
         cx.notify();
@@ -544,15 +606,14 @@ impl HylkiApp {
             cc_addr: self.compose_field_text(ComposeAddressField::Cc, cx),
             bcc_addr: self.compose_field_text(ComposeAddressField::Bcc, cx),
             subject: self.compose_subject.read(cx).value().to_string(),
-            body_text: materialize_inline_images_for_draft(
-                self.compose_body.read(cx).value().as_ref(),
-                self.compose_format,
+            body_text: resolve_inline_images_in_html(
+                &self.compose_current_html(cx),
                 &self.compose_session.inline_images,
             ),
             in_reply_to: self.compose_session.compose_in_reply_to.clone(),
             from_addr: self.compose_from_addr.clone(),
             reply_to: self.compose_reply_to.read(cx).value().to_string(),
-            body_format: self.compose_format.as_str().to_string(),
+            body_format: ComposeFormat::Html.as_str().to_string(),
             attachment_paths: self.compose_attachments.clone(),
             updated_at: 0,
         }
@@ -560,6 +621,7 @@ impl HylkiApp {
 
     /// 立即执行一次静默草稿保存（`AutosaveLocalDraft`，不回发状态行）。
     pub(in crate::app) fn autosave_draft_now(&mut self, cx: &mut Context<Self>) {
+        self.drain_compose_editor_changes();
         self.compose_session.compose_autosave_dirty = false;
         self.compose_session.compose_autosave_pending = true;
         let draft = self.build_compose_local_draft(cx);
@@ -713,9 +775,9 @@ impl HylkiApp {
         } else {
             format!("Fwd: {}", detail.subject)
         };
-        let quoted = format!(
-            "\n\n------------------ 转发邮件 ------------------\n发件人：{}\n时间：{}\n主题：{}\n\n{}",
-            detail.sender, detail.date_display, detail.subject, detail.body_text
+        let quote_header_plain = format!(
+            "------------------ 转发邮件 ------------------\n发件人：{}\n时间：{}\n主题：{}",
+            detail.sender, detail.date_display, detail.subject
         );
         self.compose_account_id = detail.account_id;
         self.compose_session.compose_draft_id = None;
@@ -723,10 +785,10 @@ impl HylkiApp {
         self.compose_attachments.clear();
         self.clear_compose_inline_images();
         self.compose_confirm_discard = false;
-        // WP-10-3：正文格式属于会话状态，离开或新开写信一律回到默认格式。
-        self.compose_format = ComposeFormat::default();
         self.compose_attachment_reminder = None;
         self.compose_session.pending_forward_msg_id = Some(detail.id);
+        self.compose_session.compose_link_open = false;
+        self.compose_session.compose_link_error = None;
         self.clear_compose_autocomplete();
         self.begin_compose_autosave_tracking();
         self.reset_compose_identity(window, cx);
@@ -736,39 +798,36 @@ impl HylkiApp {
         self.compose_subject
             .update(cx, |s, cx| s.set_value(forward_subject, window, cx));
         let (signature_body, signature_is_html) = self.account_reply_signature(detail.account_id);
-        let trailing_signature = if self.prefs.signature_above_quote {
-            None
-        } else {
-            let block = signature::signature_for(
-                self.compose_format,
-                &signature_body,
-                signature_is_html,
-                self.prefs.signature_dashes,
-            );
-            (!block.is_empty()).then_some(block)
-        };
-        self.compose_quoted_html = detail
+        let sig_html = signature::signature_block_html_marked(
+            &signature_body,
+            signature_is_html,
+            self.prefs.signature_dashes,
+        );
+        let quoted_inner_html = detail
             .body_html
             .as_deref()
             .filter(|h| !h.trim().is_empty())
-            .map(|h| ComposeQuotedHtml {
-                separator: "------------------ 转发邮件 ------------------".to_string(),
-                html: h.to_string(),
-                is_forward: true,
-                trailing_signature,
-            });
-        let body_with_sig = insert_signature_with_quote(
-            &quoted,
-            &signature_body,
-            signature_is_html,
+            .map(|h| {
+                kitemail_mail_core::imap_client::sanitize_html_for_display(
+                    h,
+                    self.prefs.block_remote_images,
+                )
+                .0
+            })
+            .unwrap_or_else(|| kitemail_mail_core::markup::plain_to_html(&detail.body_text));
+        let html_with_sig = build_quoted_compose_html(
+            &quote_header_plain,
+            &quoted_inner_html,
+            &sig_html,
             self.prefs.signature_above_quote,
-            self.prefs.signature_dashes,
-            self.compose_format,
         );
-        self.compose_body
-            .update(cx, |s, cx| s.set_value(body_with_sig, window, cx));
+        let (hydrated_html, hydrated_images, next_inline_id) =
+            hydrate_inline_images_from_html(&html_with_sig);
+        self.compose_session.inline_images = hydrated_images;
+        self.compose_session.next_inline_image_id = next_inline_id;
+        self.set_compose_html_content(hydrated_html, false, window, cx);
         // WP-10-4：转发时原邮件留在阅读器上半部分对照（偏好可关）。
-        self.begin_compose_session(true, cx);
+        self.begin_compose_session(true, false, cx);
         self.right_mode = RightPaneMode::Compose;
         self.mark_compose_clean_snapshot(cx);
         self.ensure_contacts_loaded();
@@ -829,6 +888,7 @@ impl HylkiApp {
             self.pop_out_compose(cx);
         } else {
             window.activate_window();
+            self.cancel_compose_editor_pending_focus();
             #[cfg(windows)]
             crate::webview_host::WebViewHost::focus_host_window(window);
             self.compose_to.focus_handle(cx).focus(window, cx);
@@ -853,11 +913,10 @@ impl HylkiApp {
         self.compose_attachments.clear();
         self.clear_compose_inline_images();
         self.compose_confirm_discard = false;
-        // WP-10-3：正文格式属于会话状态，离开或新开写信一律回到默认格式。
-        self.compose_format = ComposeFormat::default();
-        self.compose_quoted_html = None;
         self.compose_attachment_reminder = None;
         self.compose_session.pending_forward_msg_id = None;
+        self.compose_session.compose_link_open = false;
+        self.compose_session.compose_link_error = None;
         self.clear_compose_autocomplete();
         self.begin_compose_autosave_tracking();
         self.reset_compose_identity(window, cx);
@@ -865,11 +924,25 @@ impl HylkiApp {
         self.clear_compose_cc_bcc(window, cx);
         self.compose_subject
             .update(cx, |s, cx| s.set_value(detail.subject.clone(), window, cx));
-        self.compose_body.update(cx, |s, cx| {
-            s.set_value(detail.body_text.clone(), window, cx)
-        });
+        let edit_html = detail
+            .body_html
+            .as_deref()
+            .filter(|h| !h.trim().is_empty())
+            .map(|h| {
+                kitemail_mail_core::imap_client::sanitize_html_for_display(
+                    h,
+                    self.prefs.block_remote_images,
+                )
+                .0
+            })
+            .unwrap_or_else(|| kitemail_mail_core::markup::plain_to_html(&detail.body_text));
+        let (hydrated_html, hydrated_images, next_inline_id) =
+            hydrate_inline_images_from_html(&edit_html);
+        self.compose_session.inline_images = hydrated_images;
+        self.compose_session.next_inline_image_id = next_inline_id;
+        self.set_compose_html_content(hydrated_html, true, window, cx);
         // WP-10-4：作为新邮件编辑同样保留原邮件对照。
-        self.begin_compose_session(true, cx);
+        self.begin_compose_session(true, true, cx);
         self.right_mode = RightPaneMode::Compose;
         self.mark_compose_clean_snapshot(cx);
         self.ensure_contacts_loaded();
@@ -908,17 +981,16 @@ impl HylkiApp {
             &detail.date_display,
             &detail.subject,
         );
-        let quoted = format!("\n\n{header}\n\n{}", detail.body_text);
         self.compose_account_id = detail.account_id;
         self.compose_session.compose_draft_id = None;
         self.compose_session.compose_in_reply_to = detail.rfc_message_id.clone();
         self.compose_attachments.clear();
         self.clear_compose_inline_images();
         self.compose_confirm_discard = false;
-        // WP-10-3：正文格式属于会话状态，离开或新开写信一律回到默认格式。
-        self.compose_format = ComposeFormat::default();
         self.compose_attachment_reminder = None;
         self.compose_session.pending_forward_msg_id = None;
+        self.compose_session.compose_link_open = false;
+        self.compose_session.compose_link_error = None;
         self.clear_compose_autocomplete();
         self.begin_compose_autosave_tracking();
         self.reset_compose_identity(window, cx);
@@ -928,45 +1000,36 @@ impl HylkiApp {
         self.compose_subject
             .update(cx, |s, cx| s.set_value(reply_subject, window, cx));
         let (signature_body, signature_is_html) = self.account_reply_signature(detail.account_id);
-        let trailing_signature = if self.prefs.signature_above_quote {
-            None
-        } else {
-            let block = signature::signature_for(
-                self.compose_format,
-                &signature_body,
-                signature_is_html,
-                self.prefs.signature_dashes,
-            );
-            (!block.is_empty()).then_some(block)
-        };
-        let reply_separator = header
-            .lines()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        self.compose_quoted_html = detail
-            .body_html
-            .as_deref()
-            .filter(|h| !h.trim().is_empty() && !reply_separator.is_empty())
-            .map(|h| ComposeQuotedHtml {
-                separator: reply_separator,
-                html: h.to_string(),
-                is_forward: false,
-                trailing_signature,
-            });
-        let body_with_sig = insert_signature_with_quote(
-            &quoted,
+        let sig_html = signature::signature_block_html_marked(
             &signature_body,
             signature_is_html,
-            self.prefs.signature_above_quote,
             self.prefs.signature_dashes,
-            self.compose_format,
         );
-        self.compose_body
-            .update(cx, |s, cx| s.set_value(body_with_sig, window, cx));
+        let quoted_inner_html = detail
+            .body_html
+            .as_deref()
+            .filter(|h| !h.trim().is_empty())
+            .map(|h| {
+                kitemail_mail_core::imap_client::sanitize_html_for_display(
+                    h,
+                    self.prefs.block_remote_images,
+                )
+                .0
+            })
+            .unwrap_or_else(|| kitemail_mail_core::markup::plain_to_html(&detail.body_text));
+        let html_with_sig = build_quoted_compose_html(
+            header.trim(),
+            &quoted_inner_html,
+            &sig_html,
+            self.prefs.signature_above_quote,
+        );
+        let (hydrated_html, hydrated_images, next_inline_id) =
+            hydrate_inline_images_from_html(&html_with_sig);
+        self.compose_session.inline_images = hydrated_images;
+        self.compose_session.next_inline_image_id = next_inline_id;
+        self.set_compose_html_content(hydrated_html, true, window, cx);
         // WP-10-4：回复 / 回复全部默认把原邮件留在上半部分（对齐原版 reader-split）。
-        self.begin_compose_session(true, cx);
+        self.begin_compose_session(true, true, cx);
         self.right_mode = RightPaneMode::Compose;
         self.mark_compose_clean_snapshot(cx);
         self.ensure_contacts_loaded();
@@ -974,9 +1037,7 @@ impl HylkiApp {
             self.pop_out_compose(cx);
         } else {
             window.activate_window();
-            #[cfg(windows)]
-            crate::webview_host::WebViewHost::focus_host_window(window);
-            self.compose_body.focus_handle(cx).focus(window, cx);
+            self.focus_compose_editor(window, cx);
         }
         cx.notify();
         true
@@ -991,8 +1052,7 @@ impl HylkiApp {
             &self.compose_field_text(ComposeAddressField::Cc, cx),
             &self.compose_field_text(ComposeAddressField::Bcc, cx),
             self.compose_subject.read(cx).value().as_ref(),
-            self.compose_body.read(cx).value().as_ref(),
-            self.compose_format,
+            &self.compose_current_html(cx),
             &self.compose_attachments,
             &self.compose_session.inline_images,
         )
@@ -1006,12 +1066,13 @@ impl HylkiApp {
 
     /// 判断当前写信表单是否存在未保存内容（结合初始/已保存快照哈希排除零编辑误拦）。
     pub(crate) fn compose_has_unsaved_content(&self, cx: &Context<Self>) -> bool {
+        let plain = self.compose_current_plain(cx);
         let has_content = has_unsaved_compose_content(
             &self.compose_field_text(ComposeAddressField::To, cx),
             &self.compose_field_text(ComposeAddressField::Cc, cx),
             &self.compose_field_text(ComposeAddressField::Bcc, cx),
             self.compose_subject.read(cx).value().as_ref(),
-            self.compose_body.read(cx).value().as_ref(),
+            &plain,
             self.compose_attachments.len() + self.compose_session.inline_images.len(),
         );
         compose_dirty_against_snapshot(
@@ -1021,19 +1082,19 @@ impl HylkiApp {
         )
     }
 
-    /// 点击「取消」或按 Esc 尝试离开写信页：按层级优先收起内联输入行、横幅与预览，
+    /// 点击「取消」或按 Esc 尝试离开写信页：按层级优先收起内联输入行与横幅，
     /// 最后再视未保存状态弹出放弃确认条或直接离开。
     pub(crate) fn request_close_compose(&mut self, cx: &mut Context<Self>) {
         match next_compose_esc_action(
             self.compose_confirm_discard,
             self.compose_session.inline_image_preview_id.is_some(),
             self.compose_session.compose_contact_picker_field.is_some(),
+            self.compose_session.compose_link_open,
             self.compose_schedule_open,
             self.compose_template_save_open,
             self.compose_attachment_reminder.is_some(),
             self.compose_cloud_prompt.is_some(),
             self.compose_translation.is_some(),
-            self.compose_preview,
             self.compose_has_unsaved_content(cx),
         ) {
             ComposeEscAction::ConfirmDiscardHide => {
@@ -1046,6 +1107,9 @@ impl HylkiApp {
             ComposeEscAction::CloseContactPicker => {
                 self.compose_session.compose_contact_picker_field = None;
                 cx.notify();
+            }
+            ComposeEscAction::CloseLinkBar => {
+                self.cancel_compose_link(cx);
             }
             ComposeEscAction::CloseSchedule => {
                 self.cancel_custom_compose_schedule(cx);
@@ -1062,14 +1126,6 @@ impl HylkiApp {
             }
             ComposeEscAction::DismissTranslation => {
                 self.dismiss_compose_translation(cx);
-            }
-            ComposeEscAction::ClosePreview => {
-                self.compose_preview = false;
-                #[cfg(windows)]
-                if let Some((_, ref host)) = self.compose_preview_webview {
-                    host.set_visible(false);
-                }
-                cx.notify();
             }
             ComposeEscAction::ConfirmDiscardShow => {
                 self.compose_confirm_discard = true;
@@ -1095,11 +1151,10 @@ impl HylkiApp {
             self.compose_autosaved_at = None;
         }
         self.compose_confirm_discard = false;
-        // WP-10-3：正文格式属于会话状态，离开或新开写信一律回到默认格式。
-        self.compose_format = ComposeFormat::default();
-        self.compose_quoted_html = None;
         self.compose_attachment_reminder = None;
         self.compose_session.pending_forward_msg_id = None;
+        self.compose_session.compose_link_open = false;
+        self.compose_session.compose_link_error = None;
         self.clear_compose_autocomplete();
         self.finish_compose_session(cx);
         self.right_mode = RightPaneMode::Reader;
@@ -1112,11 +1167,10 @@ impl HylkiApp {
         self.cancel_draft_autosave();
         let saved = self.save_local_draft_inner(!was_detached, cx);
         self.compose_confirm_discard = false;
-        // WP-10-3：正文格式属于会话状态，离开或新开写信一律回到默认格式。
-        self.compose_format = ComposeFormat::default();
-        self.compose_quoted_html = None;
         self.compose_attachment_reminder = None;
         self.compose_session.pending_forward_msg_id = None;
+        self.compose_session.compose_link_open = false;
+        self.compose_session.compose_link_error = None;
         self.clear_compose_autocomplete();
         self.finish_compose_session(cx);
         self.right_mode = RightPaneMode::Reader;
@@ -1149,6 +1203,8 @@ impl HylkiApp {
         self.compose_confirm_discard = false;
         self.compose_attachment_reminder = None;
         self.compose_session.pending_forward_msg_id = None;
+        self.compose_session.compose_link_open = false;
+        self.compose_session.compose_link_error = None;
         self.clear_compose_autocomplete();
         self.begin_compose_autosave_tracking();
         self.set_recipient_field_text(ComposeAddressField::To, &draft.to_addr, window, cx);
@@ -1160,17 +1216,17 @@ impl HylkiApp {
             || !draft.reply_to.trim().is_empty();
         self.compose_subject
             .update(cx, |s, cx| s.set_value(draft.subject.clone(), window, cx));
-        // WP-10-3：草稿里记着正文格式，按原格式打开，避免把 Markdown 源当成纯文本。
-        self.compose_format = ComposeFormat::from_str_lossy(&draft.body_format);
-        self.compose_quoted_html = None;
-        let (hydrated_body, hydrated_images, next_inline_id) =
-            hydrate_inline_images_from_draft(&draft.body_text, self.compose_format);
+        let upgraded_html = kitemail_mail_core::markup::upgrade_legacy_compose_body_to_html(
+            &draft.body_text,
+            &draft.body_format,
+        );
+        let (hydrated_html, hydrated_images, next_inline_id) =
+            hydrate_inline_images_from_html(&upgraded_html);
         self.compose_session.inline_images = hydrated_images;
         self.compose_session.next_inline_image_id = next_inline_id;
-        self.compose_body
-            .update(cx, |s, cx| s.set_value(hydrated_body, window, cx));
+        self.set_compose_html_content(hydrated_html, true, window, cx);
         // WP-10-4：草稿自带头与正文，整栏呈现。
-        self.begin_compose_session(false, cx);
+        self.begin_compose_session(false, true, cx);
         self.right_mode = RightPaneMode::Compose;
         self.mark_compose_clean_snapshot(cx);
         cx.notify();
@@ -1181,6 +1237,7 @@ impl HylkiApp {
     }
 
     fn save_local_draft_inner(&mut self, show_success_toast: bool, cx: &mut Context<Self>) -> bool {
+        self.drain_compose_editor_changes();
         if self.demo_mode {
             self.push_compose_or_main_toast(
                 "draft-save-demo",
@@ -1237,12 +1294,12 @@ pub(crate) enum ComposeEscAction {
     ConfirmDiscardHide,
     CloseInlineImagePreview,
     CloseContactPicker,
+    CloseLinkBar,
     CloseSchedule,
     CloseTemplateSave,
     DismissAttachmentReminder,
     DismissCloudPrompt,
     DismissTranslation,
-    ClosePreview,
     ConfirmDiscardShow,
     Discard,
 }
@@ -1252,12 +1309,12 @@ pub(crate) fn next_compose_esc_action(
     confirm_discard: bool,
     inline_image_preview_open: bool,
     contact_picker_open: bool,
+    link_bar_open: bool,
     schedule_open: bool,
     template_save_open: bool,
     attachment_reminder_open: bool,
     cloud_prompt_open: bool,
     translation_open: bool,
-    preview_open: bool,
     has_unsaved_content: bool,
 ) -> ComposeEscAction {
     if confirm_discard {
@@ -1266,6 +1323,8 @@ pub(crate) fn next_compose_esc_action(
         ComposeEscAction::CloseInlineImagePreview
     } else if contact_picker_open {
         ComposeEscAction::CloseContactPicker
+    } else if link_bar_open {
+        ComposeEscAction::CloseLinkBar
     } else if schedule_open {
         ComposeEscAction::CloseSchedule
     } else if template_save_open {
@@ -1276,12 +1335,37 @@ pub(crate) fn next_compose_esc_action(
         ComposeEscAction::DismissCloudPrompt
     } else if translation_open {
         ComposeEscAction::DismissTranslation
-    } else if preview_open {
-        ComposeEscAction::ClosePreview
     } else if has_unsaved_content {
         ComposeEscAction::ConfirmDiscardShow
     } else {
         ComposeEscAction::Discard
+    }
+}
+
+/// 构造回复 / 转发的初始富文本 HTML（原邮件 HTML 置入 `data-km-quote="1"`，签名置入 `data-km-sig="1"`）。
+pub(crate) fn build_quoted_compose_html(
+    header_plain: &str,
+    quoted_inner_html: &str,
+    sig_html: &str,
+    signature_above_quote: bool,
+) -> String {
+    let header_html = header_plain
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('\n', "<br>");
+    let quote_block = format!(
+        "<div class=\"kitemail-quote-wrap\" data-km-quote=\"1\">\
+         <div class=\"kitemail-quote-header\">{header_html}</div>\
+         <blockquote class=\"kitemail-quote\" style=\"margin:8px 0 0;padding:0 0 0 12px;border-left:3px solid #d4d4d8\">{quoted_inner_html}</blockquote>\
+         </div>"
+    );
+    if sig_html.is_empty() {
+        format!("<div><br></div><div><br></div>{quote_block}")
+    } else if signature_above_quote {
+        format!("<div><br></div><div><br></div>{sig_html}<div><br></div>{quote_block}")
+    } else {
+        format!("<div><br></div><div><br></div>{quote_block}<div><br></div>{sig_html}")
     }
 }
 
@@ -1294,8 +1378,7 @@ pub(crate) fn compute_compose_snapshot_hash(
     cc: &str,
     bcc: &str,
     subject: &str,
-    body: &str,
-    body_format: ComposeFormat,
+    body_html: &str,
     attachments: &[String],
     inline_images: &[ComposeInlineImage],
 ) -> u64 {
@@ -1309,8 +1392,7 @@ pub(crate) fn compute_compose_snapshot_hash(
     cc.trim().hash(&mut hasher);
     bcc.trim().hash(&mut hasher);
     subject.trim().hash(&mut hasher);
-    body.trim().hash(&mut hasher);
-    body_format.as_str().hash(&mut hasher);
+    body_html.trim().hash(&mut hasher);
     attachments.hash(&mut hasher);
     inline_images.len().hash(&mut hasher);
     for img in inline_images {

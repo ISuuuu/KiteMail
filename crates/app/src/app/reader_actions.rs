@@ -70,7 +70,8 @@ impl HylkiApp {
         self.sync_occlusion_flag(PopupOcclusionSource::ListFilter, self.list_filter_open);
         let modal_occludes = self.reader_modal_occludes();
         self.sync_occlusion_flag(PopupOcclusionSource::Modal, modal_occludes);
-        let open = compute_reader_popup_occluded(&self.webview.popup_occlusion_sources);
+        let open = compute_reader_popup_occluded(&self.webview.popup_occlusion_sources)
+            || self.compose_session.inline_image_preview_id.is_some();
         if open == self.reader_popup_open {
             return;
         }
@@ -84,15 +85,11 @@ impl HylkiApp {
                     && host.load_status().1 == crate::webview_host::BodyView::Html;
                 host.set_popup_open(open, restore_visible);
             }
-            if let Some((_, host)) = self.compose_preview_webview.clone() {
+            if let Some((_, host)) = self.compose_editor_webview.clone() {
                 let restore_visible = !open
-                    && self.compose_preview_webview_base_visible()
+                    && self.compose_editor_webview_base_visible()
                     && host.load_status().1 == crate::webview_host::BodyView::Html;
-                if open {
-                    host.set_visible(false);
-                } else if restore_visible {
-                    host.set_visible(true);
-                }
+                host.set_popup_open(open, restore_visible);
             }
         }
     }

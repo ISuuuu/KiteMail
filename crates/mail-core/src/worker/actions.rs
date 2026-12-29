@@ -1192,15 +1192,25 @@ pub(super) async fn handle_load_message_body(
         .map(|prefs| prefs.openpgp_inbound_decrypt)
         .unwrap_or(true)
         || pgp_passphrase.is_some();
-    if body_loaded
-        && !should_retry_cached_pgp_body(detail.pgp_status.as_ref(), pgp_decrypt, force_reload)
-        && !should_retry_cached_exchange_pgp_body(
-            &detail.body_text,
-            &detail.attachments,
-            detail.pgp_status.as_ref(),
-            pgp_decrypt,
-        )
-    {
+    let retry_cached_pgp = body_loaded
+        && (should_retry_cached_pgp_body(detail.pgp_status.as_ref(), pgp_decrypt, force_reload)
+            || should_retry_cached_exchange_pgp_body(
+                &detail.body_text,
+                &detail.attachments,
+                detail.pgp_status.as_ref(),
+                pgp_decrypt,
+            ));
+    let has_unresolved_cached_cid = body_loaded
+        && detail
+            .body_html
+            .as_deref()
+            .is_some_and(crate::mime::html_has_cid_ref)
+        && ctx
+            .retried_cid_bodies
+            .lock()
+            .map(|set| !set.contains(&message_id))
+            .unwrap_or(false);
+    if body_loaded && !retry_cached_pgp && !has_unresolved_cached_cid {
         let _ = ctx.evt_tx.send(WorkerEvent::MessageBodyLoaded(detail));
         return;
     }
@@ -1208,6 +1218,20 @@ pub(super) async fn handle_load_message_body(
         let _ = ctx.evt_tx.send(WorkerEvent::MessageBodyLoaded(detail));
         return;
     };
+    let mut marked_cid_retry = false;
+    if body_loaded && !retry_cached_pgp {
+        if account.auth_backend != AuthBackend::MicrosoftGraphOAuth2 {
+            let _ = ctx.evt_tx.send(WorkerEvent::MessageBodyLoaded(detail));
+            return;
+        }
+        if let Ok(mut set) = ctx.retried_cid_bodies.lock() {
+            if !set.insert(message_id) {
+                let _ = ctx.evt_tx.send(WorkerEvent::MessageBodyLoaded(detail));
+                return;
+            }
+            marked_cid_retry = true;
+        }
+    }
 
     if account.auth_backend == AuthBackend::Pop3Smtp {
         if body_loaded {
@@ -1256,23 +1280,40 @@ pub(super) async fn handle_load_message_body(
         }
         Ok(tuple) => tuple,
         Err(e) => {
+            if marked_cid_retry {
+                if let Ok(mut set) = ctx.retried_cid_bodies.lock() {
+                    set.remove(&message_id);
+                }
+            }
             if body_loaded {
                 let _ = ctx.evt_tx.send(WorkerEvent::MessageBodyLoaded(detail));
             }
-            let _ = ctx.evt_tx.send(WorkerEvent::MessageBodyLoadFailed {
-                account_id,
-                message_id,
-                message: e,
-            });
+            if !marked_cid_retry {
+                let _ = ctx.evt_tx.send(WorkerEvent::MessageBodyLoadFailed {
+                    account_id,
+                    message_id,
+                    message: e,
+                });
+            }
             return;
         }
     };
 
     {
         let Ok(mut set) = ctx.in_flight_bodies.lock() else {
+            if marked_cid_retry {
+                if let Ok(mut rset) = ctx.retried_cid_bodies.lock() {
+                    rset.remove(&message_id);
+                }
+            }
             return;
         };
         if !set.insert(message_id) {
+            if marked_cid_retry {
+                if let Ok(mut rset) = ctx.retried_cid_bodies.lock() {
+                    rset.remove(&message_id);
+                }
+            }
             return;
         }
     }
@@ -1388,26 +1429,40 @@ pub(super) async fn handle_load_message_body(
                 }
                 Ok(None) => {}
                 Err(e) => {
+                    if marked_cid_retry {
+                        if let Ok(mut set) = ctx.retried_cid_bodies.lock() {
+                            set.remove(&message_id);
+                        }
+                    }
                     if body_loaded {
                         let _ = ctx.evt_tx.send(WorkerEvent::MessageBodyLoaded(detail));
                     }
-                    let _ = ctx.evt_tx.send(WorkerEvent::MessageBodyLoadFailed {
-                        account_id,
-                        message_id,
-                        message: e,
-                    });
+                    if !marked_cid_retry {
+                        let _ = ctx.evt_tx.send(WorkerEvent::MessageBodyLoadFailed {
+                            account_id,
+                            message_id,
+                            message: e,
+                        });
+                    }
                 }
             }
         }
         Err(e) => {
+            if marked_cid_retry {
+                if let Ok(mut set) = ctx.retried_cid_bodies.lock() {
+                    set.remove(&message_id);
+                }
+            }
             if body_loaded {
                 let _ = ctx.evt_tx.send(WorkerEvent::MessageBodyLoaded(detail));
             }
-            let _ = ctx.evt_tx.send(WorkerEvent::MessageBodyLoadFailed {
-                account_id,
-                message_id,
-                message: format!("[{}] {e}", account.email),
-            });
+            if !marked_cid_retry {
+                let _ = ctx.evt_tx.send(WorkerEvent::MessageBodyLoadFailed {
+                    account_id,
+                    message_id,
+                    message: format!("[{}] {e}", account.email),
+                });
+            }
         }
     }
 }
@@ -5041,6 +5096,7 @@ mod local_archive_tests {
             tokens,
             imap_sessions,
             in_flight_bodies: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            retried_cid_bodies: Arc::new(std::sync::Mutex::new(HashSet::new())),
             outbox_pgp_overrides: Arc::new(std::sync::Mutex::new(HashMap::new())),
             outbox_pgp_passphrases: Arc::new(std::sync::Mutex::new(HashMap::new())),
             account_slots: SlotLocks::default(),

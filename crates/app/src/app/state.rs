@@ -15,7 +15,6 @@ use kitemail_mail_core::app_lock::AutoLockTracker;
 use kitemail_mail_core::cache::{CachedAttachment, KnownContact};
 use kitemail_mail_core::config::{self, AccountConfig, AppPreferences};
 use kitemail_mail_core::demo::DemoStore;
-use kitemail_mail_core::markup::ComposeFormat;
 use kitemail_mail_core::worker::MailWorkerHandle;
 use kitemail_mail_core::{
     ComposeDraft, FolderSummary, LocalDraft, MailPage, MailTemplate, MessageDetail, MessageSort,
@@ -474,7 +473,8 @@ pub(crate) enum PopupOcclusionSource {
     ReaderOverflow,
     ReaderToolbarMenu(u8),
     ComposeFromMenu,
-    ComposeFormatMenu,
+    ComposeHeadingMenu,
+    ComposeColorMenu,
     ComposeTemplateMenu,
     ComposeScheduleMenu,
     ComposeTranslateMenu,
@@ -510,7 +510,8 @@ pub(crate) fn is_mail_panel_occlusion_source(source: &PopupOcclusionSource) -> b
             | PopupOcclusionSource::ReaderOverflow
             | PopupOcclusionSource::ReaderToolbarMenu(_)
             | PopupOcclusionSource::ComposeFromMenu
-            | PopupOcclusionSource::ComposeFormatMenu
+            | PopupOcclusionSource::ComposeHeadingMenu
+            | PopupOcclusionSource::ComposeColorMenu
             | PopupOcclusionSource::ComposeTemplateMenu
             | PopupOcclusionSource::ComposeScheduleMenu
             | PopupOcclusionSource::ComposeTranslateMenu
@@ -549,7 +550,8 @@ pub(crate) fn prune_unmounted_occlusion_sources(
         PopupOcclusionSource::ReaderOverflow => reader_visible && reader_folded != Some(false),
         PopupOcclusionSource::ReaderToolbarMenu(_) => reader_visible && reader_folded != Some(true),
         PopupOcclusionSource::ComposeFromMenu
-        | PopupOcclusionSource::ComposeFormatMenu
+        | PopupOcclusionSource::ComposeHeadingMenu
+        | PopupOcclusionSource::ComposeColorMenu
         | PopupOcclusionSource::ComposeTemplateMenu
         | PopupOcclusionSource::ComposeScheduleMenu
         | PopupOcclusionSource::ComposeTranslateMenu => compose_visible,
@@ -911,22 +913,7 @@ impl ComposeAddressField {
     }
 }
 
-/// WP-10-3 富文本模式的格式化工具条按钮。
-///
-/// Windows 版正文是一个多行文本框，没有原版 GTK 富文本编辑器的选区命令，
-/// 所以这些按钮做的是「往正文里插入对应语法」——写的是 Markdown 标记，
-/// 切换格式 / 发信时按语法转换成 HTML。
-/// 回复 / 转发时保留的原邮件完整 HTML（纯文本编辑器仅编辑附言与纯文本引用；
-/// 发送/预览非纯文本格式时，将分隔线后的纯文本替换为此处保留的原邮件 HTML）。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ComposeQuotedHtml {
-    pub(crate) separator: String,
-    pub(crate) html: String,
-    pub(crate) is_forward: bool,
-    pub(crate) trailing_signature: Option<String>,
-}
-
-/// 写信正文内联图片（剪贴板粘贴或本地插入），发送与预览时按 `kitemail-inline://{id}` 解析。
+/// 写信正文内联图片（剪贴板粘贴或本地插入），发送时按 `kitemail-inline://{id}` 解析。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ComposeInlineImage {
     pub(crate) id: u32,
@@ -935,13 +922,14 @@ pub(crate) struct ComposeInlineImage {
     pub(crate) bytes: Vec<u8>,
 }
 
+/// 富文本写信工具栏指令（直接驱动 WebView2 内的 Squire 编辑器）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ComposeMarkup {
-    Heading,
     Bold,
     Italic,
+    Underline,
     Strike,
-    InlineCode,
+    ClearFormat,
     BulletList,
     NumberedList,
     Quote,
@@ -953,111 +941,42 @@ pub(crate) enum ComposeMarkup {
 }
 
 impl ComposeMarkup {
-    /// 工具条从左到右的排列顺序。
-    pub(crate) const ALL: [ComposeMarkup; 13] = [
-        ComposeMarkup::Heading,
-        ComposeMarkup::Bold,
-        ComposeMarkup::Italic,
-        ComposeMarkup::Strike,
-        ComposeMarkup::InlineCode,
-        ComposeMarkup::BulletList,
-        ComposeMarkup::NumberedList,
-        ComposeMarkup::Quote,
-        ComposeMarkup::CodeBlock,
-        ComposeMarkup::HorizontalRule,
-        ComposeMarkup::Table,
-        ComposeMarkup::Link,
-        ComposeMarkup::InlineImage,
-    ];
-
     /// 按钮气泡提示。
     pub(crate) fn hint(self) -> &'static str {
         match self {
-            Self::Heading => "标题 (## 标题)",
-            Self::Bold => "加粗 (**文字**)",
-            Self::Italic => "斜体 (*文字*)",
-            Self::Strike => "删除线 (~~文字~~)",
-            Self::InlineCode => "行内代码 (`代码`)",
-            Self::BulletList => "无序列表 (- 条目)",
-            Self::NumberedList => "有序列表 (1. 条目)",
-            Self::Quote => "引用 (> 引用)",
-            Self::CodeBlock => "代码块 (```)",
-            Self::HorizontalRule => "分割线 (---)",
+            Self::Bold => "加粗 (Ctrl+B)",
+            Self::Italic => "斜体 (Ctrl+I)",
+            Self::Underline => "下划线 (Ctrl+U)",
+            Self::Strike => "删除线 (Ctrl+Shift+X)",
+            Self::ClearFormat => "清除格式",
+            Self::BulletList => "无序列表",
+            Self::NumberedList => "有序列表",
+            Self::Quote => "引用",
+            Self::CodeBlock => "代码块",
+            Self::HorizontalRule => "分割线",
             Self::Table => "插入 2×2 表格",
-            Self::Link => "插入链接 ([文字](https://))",
+            Self::Link => "插入链接 (Ctrl+K)",
             Self::InlineImage => "插入内联图片 (PNG/JPEG/WebP/GIF)",
         }
     }
 
-    /// 生成要写进正文的片段：有选区时包裹选区，否则用占位文案。
-    pub(crate) fn wrap(self, selected: &str) -> String {
-        let text = if selected.is_empty() {
-            match self {
-                Self::Heading => "标题",
-                Self::Bold => "粗体",
-                Self::Italic => "斜体",
-                Self::Strike => "删除线",
-                Self::InlineCode => "代码",
-                Self::BulletList => "列表项",
-                Self::NumberedList => "列表项",
-                Self::Quote => "引用内容",
-                Self::CodeBlock => "",
-                Self::HorizontalRule => "",
-                Self::Table => "",
-                Self::Link => "链接文字",
-                Self::InlineImage => "图片",
-            }
-        } else {
-            selected
-        };
+    /// 对应的 Squire 编辑器命令名（`Link` 与 `InlineImage` 由专门流程处理）。
+    pub(crate) fn editor_command(self) -> Option<&'static str> {
         match self {
-            Self::Heading => format!("## {text}"),
-            Self::Bold => format!("**{text}**"),
-            Self::Italic => format!("*{text}*"),
-            Self::Strike => format!("~~{text}~~"),
-            Self::InlineCode => format!("`{text}`"),
-            Self::BulletList => prefix_lines(text, "- "),
-            Self::NumberedList => number_lines(text),
-            Self::Quote => prefix_lines(text, "> "),
-            Self::CodeBlock => format!("```\n{text}\n```"),
-            Self::HorizontalRule => "\n---\n".to_string(),
-            Self::Table => {
-                "| 列1 | 列2 |\n| --- | --- |\n| 内容1 | 内容2 |\n| 内容3 | 内容4 |".to_string()
-            }
-            Self::Link => format!("[{text}](https://)"),
-            Self::InlineImage => format!("![{text}](kitemail-inline://)"),
+            Self::Bold => Some("bold"),
+            Self::Italic => Some("italic"),
+            Self::Underline => Some("underline"),
+            Self::Strike => Some("strike"),
+            Self::ClearFormat => Some("clearFormat"),
+            Self::BulletList => Some("ul"),
+            Self::NumberedList => Some("ol"),
+            Self::Quote => Some("quote"),
+            Self::CodeBlock => Some("codeBlock"),
+            Self::HorizontalRule => Some("hr"),
+            Self::Table => Some("table"),
+            Self::Link | Self::InlineImage => None,
         }
     }
-}
-
-/// 给每一行加同样的前缀（空行不加），用于列表与引用。
-pub(super) fn prefix_lines(text: &str, prefix: &str) -> String {
-    text.split('\n')
-        .map(|line| {
-            if line.trim().is_empty() {
-                line.to_string()
-            } else {
-                format!("{prefix}{line}")
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// 给每一行加递增序号，用于有序列表。
-pub(super) fn number_lines(text: &str) -> String {
-    let mut n = 0usize;
-    text.split('\n')
-        .map(|line| {
-            if line.trim().is_empty() {
-                line.to_string()
-            } else {
-                n += 1;
-                format!("{n}. {line}")
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 /// WP-10-2 写信 From 下拉的一个候选身份（账号默认身份或某个发信别名）。
@@ -1417,9 +1336,6 @@ pub(crate) struct ComposeWindowSnapshot {
     pub(super) compose_show_cc_bcc: bool,
     pub(super) compose_from_addr: String,
     pub(super) compose_from_custom: bool,
-    pub(super) compose_format: ComposeFormat,
-    pub(super) compose_preview: bool,
-    pub(super) compose_quoted_html_present: bool,
     pub(super) compose_detached: bool,
     pub(super) compose_schedule_open: bool,
     pub(super) compose_schedule_error: Option<SharedString>,
@@ -1429,6 +1345,16 @@ pub(crate) struct ComposeWindowSnapshot {
     pub(super) compose_pgp_expanded: bool,
     pub(super) inline_image_preview_id: Option<u32>,
     pub(super) compose_contact_picker_field: Option<ComposeAddressField>,
+    pub(super) compose_editor_text_len: usize,
+    pub(super) compose_editor_fallback: bool,
+    #[cfg(windows)]
+    pub(super) compose_editor_view_state: Option<(u64, crate::webview_host::BodyView)>,
+    #[cfg(windows)]
+    pub(super) compose_editor_has_popup_snapshot: bool,
+    #[cfg(windows)]
+    pub(super) compose_editor_format_state: crate::webview_host::ComposeEditorFormatState,
+    pub(super) compose_link_open: bool,
+    pub(super) compose_link_error: Option<SharedString>,
     pub(super) compose_confirm_discard: bool,
     pub(super) compose_autocomplete_field: Option<ComposeAddressField>,
     pub(super) compose_autocomplete_selected: Option<usize>,
@@ -1542,8 +1468,7 @@ pub(crate) struct WebViewCoordinator {
     #[cfg(windows)]
     pub(crate) reader_thread_scroll_anchor: Option<(u32, u32, i32)>,
     #[cfg(windows)]
-    pub(crate) compose_preview_webview_key:
-        Option<(String, crate::webview_host::DocumentAppearance, bool)>,
+    pub(crate) compose_editor_loaded_key: Option<(AnyWindowHandle, bool)>,
     /// 列表行右键菜单的关闭与释放订阅：菜单打开期间正文 WebView2 让位，关闭或释放后恢复。
     pub(super) row_menu_sub: Option<(Subscription, Subscription)>,
     pub(super) row_menu_entity_id: Option<gpui_kit::EntityId>,
@@ -1597,6 +1522,29 @@ pub(crate) struct ComposeSession {
     pub(crate) inline_image_preview_id: Option<u32>,
     /// 当前打开快捷通讯录选人弹层的收件人字段（`None` = 关闭，新会话/结束会话自动清空）。
     pub(crate) compose_contact_picker_field: Option<ComposeAddressField>,
+    /// 富文本编辑器唯一真理源 HTML（内联图片保持 `kitemail-inline://{id}` 占位符）。
+    pub(crate) compose_html: String,
+    /// 与 `compose_html` 同步维护的纯文本缓存（供未保存判定、附件遗漏检测与降级兜底）。
+    pub(crate) compose_plain_cache: String,
+    /// 编辑器实时上报的可见字符数。
+    pub(crate) compose_editor_text_len: usize,
+    /// 程序侧每次整体重写正文时递增，丢弃旧异步回传。
+    pub(crate) compose_editor_doc_version: u64,
+    /// WebView2 富文本编辑器上报的当前选区格式状态。
+    #[cfg(windows)]
+    pub(crate) compose_editor_format_state: crate::webview_host::ComposeEditorFormatState,
+    /// WebView2 富文本编辑器上报的当前选区纯文本。
+    pub(crate) compose_editor_selected_text: String,
+    /// 上一次下发到编辑器的外观配置（主题/缩放变更时原位更新，不重建宿主）。
+    #[cfg(windows)]
+    pub(crate) compose_editor_last_appearance: Option<crate::webview_host::ComposeEditorAppearance>,
+    /// 工具栏下方内联插链条开关及校验错误。
+    pub(crate) compose_link_open: bool,
+    pub(crate) compose_link_error: Option<SharedString>,
+    /// 编辑器宿主尚未创建时记录一次待执行的聚焦请求，等宿主就绪后自动聚焦。
+    pub(crate) compose_editor_focus_pending: bool,
+    /// 当前写信会话的 WebView2 编辑器已失败或不可用，锁定降级到原生 `Textarea`，避免无限重建卡在初始化。
+    pub(crate) compose_editor_fallback: bool,
 }
 
 /// 附件抽屉图片灯箱的加载状态机（对齐附件总览预览，避免失败后永久停在加载中）。
@@ -1797,15 +1745,11 @@ pub(crate) struct HylkiApp {
     /// WP-10-2 `Reply-To` 行（空 = 不写该信头）。
     pub(crate) compose_reply_to: Entity<InputState>,
     pub(crate) compose_subject: Entity<InputState>,
+    /// 仅当 WebView2 不可用或进程崩溃时作为应急降级的多行纯文本框。
     pub(crate) compose_body: Entity<TextareaState>,
-    /// WP-10-3 正文格式（富文本 / Markdown / HTML / 纯文本）。
-    ///
-    /// 与原版一致，切换格式会把正文转换成目标表示；当前格式随草稿一起
-    /// 落盘（`body_format`），重新打开草稿时按原格式恢复。
-    pub(crate) compose_format: ComposeFormat,
-    pub(crate) compose_preview: bool,
-    /// 回复 / 转发时保留的原邮件 HTML（纯文本编辑区保留纯文本引用，发信/预览时还原原邮件 HTML）。
-    pub(crate) compose_quoted_html: Option<ComposeQuotedHtml>,
+    /// 内联插入链接条目的文字与 URL 输入框。
+    pub(crate) compose_link_text: Entity<InputState>,
+    pub(crate) compose_link_url: Entity<InputState>,
     /// WP-10-4 写信任意弹出为独立窗口：主窗口回到阅读器，不再重复画写信页。
     pub(crate) compose_detached: bool,
     /// 独立写信窗口的句柄（`None` = 未弹出或在别处已被关掉）。
@@ -1926,7 +1870,7 @@ pub(crate) struct HylkiApp {
     /// 是否在左栏显示账号列表（对齐原版 show-accounts 偏好，Ctrl+Shift+A / 主菜单切换）。
     pub(crate) show_accounts: bool,
     #[cfg(windows)]
-    pub(crate) compose_preview_webview: Option<(
+    pub(crate) compose_editor_webview: Option<(
         AnyWindowHandle,
         std::rc::Rc<crate::webview_host::WebViewHost>,
     )>,

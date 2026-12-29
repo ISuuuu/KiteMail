@@ -27,8 +27,6 @@ use crate::app::{
 };
 use crate::i18n::{current_locale, tr, UiLocale};
 use crate::theme;
-use kitemail_mail_core::imap_client::sanitize_html_for_display;
-use kitemail_mail_core::markup::ComposeFormat;
 
 /// 按当前语言返回收件人字段标签。
 fn address_field_label(field: ComposeAddressField) -> &'static str {
@@ -40,32 +38,22 @@ fn address_field_label(field: ComposeAddressField) -> &'static str {
     }
 }
 
-/// 按当前语言返回写信正文格式标签。
-fn compose_format_label(format: ComposeFormat) -> &'static str {
-    match format {
-        ComposeFormat::Rich => tr("富文本", "Rich Text"),
-        ComposeFormat::Markdown => "Markdown",
-        ComposeFormat::Html => tr("HTML 源码", "HTML Source"),
-        ComposeFormat::Plain => tr("纯文本", "Plain Text"),
-    }
-}
-
 /// 按当前语言返回格式化工具条按钮提示。
 fn markup_hint(kind: ComposeMarkup) -> &'static str {
     let zh = kind.hint();
     match kind {
-        ComposeMarkup::Heading => tr(zh, "Heading (## Heading)"),
-        ComposeMarkup::Bold => tr(zh, "Bold (**text**)"),
-        ComposeMarkup::Italic => tr(zh, "Italic (*text*)"),
-        ComposeMarkup::Strike => tr(zh, "Strikethrough (~~text~~)"),
-        ComposeMarkup::InlineCode => tr(zh, "Inline code (`code`)"),
-        ComposeMarkup::BulletList => tr(zh, "Bulleted list (- item)"),
-        ComposeMarkup::NumberedList => tr(zh, "Numbered list (1. item)"),
-        ComposeMarkup::Quote => tr(zh, "Quote (> quote)"),
-        ComposeMarkup::CodeBlock => tr(zh, "Code block (```)"),
-        ComposeMarkup::HorizontalRule => tr(zh, "Horizontal rule (---)"),
+        ComposeMarkup::Bold => tr(zh, "Bold (Ctrl+B)"),
+        ComposeMarkup::Italic => tr(zh, "Italic (Ctrl+I)"),
+        ComposeMarkup::Underline => tr(zh, "Underline (Ctrl+U)"),
+        ComposeMarkup::Strike => tr(zh, "Strikethrough (Ctrl+Shift+X)"),
+        ComposeMarkup::ClearFormat => tr(zh, "Clear formatting"),
+        ComposeMarkup::BulletList => tr(zh, "Bulleted list"),
+        ComposeMarkup::NumberedList => tr(zh, "Numbered list"),
+        ComposeMarkup::Quote => tr(zh, "Quote"),
+        ComposeMarkup::CodeBlock => tr(zh, "Code block"),
+        ComposeMarkup::HorizontalRule => tr(zh, "Horizontal rule"),
         ComposeMarkup::Table => tr(zh, "Insert 2×2 table"),
-        ComposeMarkup::Link => tr(zh, "Insert link ([text](https://))"),
+        ComposeMarkup::Link => tr(zh, "Insert link (Ctrl+K)"),
         ComposeMarkup::InlineImage => tr(zh, "Insert inline image (PNG/JPEG/WebP/GIF)"),
     }
 }
@@ -494,7 +482,6 @@ fn attachment_chip(
     idx: usize,
     path: &str,
     meta: AttachmentMetaState,
-    compose_format: ComposeFormat,
     p: &theme::HylkiPalette,
     cx: &mut Context<HylkiApp>,
 ) -> gpui_kit::AnyElement {
@@ -506,7 +493,6 @@ fn attachment_chip(
         .to_string();
     let is_unavailable = meta == AttachmentMetaState::Unavailable;
     let can_convert_inline = matches!(meta, AttachmentMetaState::Available(_))
-        && compose_format != ComposeFormat::Plain
         && crate::compose_clipboard::is_supported_inline_image_path(path_obj);
     let (bg, border, icon_fg, text_fg, meta_fg) = if is_unavailable {
         (
@@ -946,14 +932,14 @@ fn compose_from_control(
         .into_any_element()
 }
 
-/// WP-10-3：工具条按钮对应的图标。
+/// 富文本工具栏按钮对应的图标。
 fn markup_icon(kind: ComposeMarkup) -> IconName {
     match kind {
-        ComposeMarkup::Heading => IconName::Heading,
         ComposeMarkup::Bold => IconName::Bold,
         ComposeMarkup::Italic => IconName::Italic,
+        ComposeMarkup::Underline => IconName::Underline,
         ComposeMarkup::Strike => IconName::Strikethrough,
-        ComposeMarkup::InlineCode => IconName::Code,
+        ComposeMarkup::ClearFormat => IconName::RemoveFormatting,
         ComposeMarkup::BulletList => IconName::List,
         ComposeMarkup::NumberedList => IconName::ListOrdered,
         ComposeMarkup::Quote => IconName::TextQuote,
@@ -965,121 +951,243 @@ fn markup_icon(kind: ComposeMarkup) -> IconName {
     }
 }
 
-/// 格式在菜单里的图标（富文本 / Markdown 用书写类图标，HTML 用代码类）。
-fn format_icon(format: ComposeFormat) -> IconName {
-    match format {
-        ComposeFormat::Rich => IconName::Type,
-        ComposeFormat::Markdown => IconName::FileText,
-        ComposeFormat::Html => IconName::CodeXml,
-        ComposeFormat::Plain => IconName::Pilcrow,
-    }
-}
+/// 邮件安全文字颜色色板（高对比度，兼容常见邮箱亮色阅读背景）。
+const TEXT_COLOR_SWATCHES: &[(&str, &str, &str, u32)] = &[
+    ("深灰", "Slate", "#4b5563", 0x4b5563),
+    ("红色", "Red", "#dc2626", 0xdc2626),
+    ("橙色", "Orange", "#ea580c", 0xea580c),
+    ("绿色", "Green", "#16a34a", 0x16a34a),
+    ("蓝色", "Blue", "#2563eb", 0x2563eb),
+    ("紫色", "Purple", "#7c3aed", 0x7c3aed),
+    ("棕色", "Brown", "#92400e", 0x92400e),
+];
 
-/// 正文上方的格式化工具条，右端是格式切换入口。
+/// 正文上方的精简实用版 WYSIWYG 工具栏（右端仅保留翻译入口）。
 fn compose_format_bar(
     app: &HylkiApp,
     p: &theme::HylkiPalette,
     cx: &mut Context<HylkiApp>,
 ) -> gpui_kit::AnyElement {
-    let current = app.compose_format;
     let accent = p.accent;
-    let current_label = compose_format_label(current);
-    let format_label = if current_locale() == UiLocale::EnUs {
-        format!("Format: {current_label}")
-    } else {
-        format!("正文格式：{current_label}")
+    #[cfg(windows)]
+    let fmt = app.compose_session.compose_editor_format_state.clone();
+    #[cfg(not(windows))]
+    let fmt = ();
+    let heading_level = {
+        #[cfg(windows)]
+        {
+            fmt.heading
+        }
+        #[cfg(not(windows))]
+        {
+            0u8
+        }
+    };
+    let is_selected = |kind: ComposeMarkup| -> bool {
+        #[cfg(windows)]
+        {
+            match kind {
+                ComposeMarkup::Bold => fmt.bold,
+                ComposeMarkup::Italic => fmt.italic,
+                ComposeMarkup::Underline => fmt.underline,
+                ComposeMarkup::Strike => fmt.strike,
+                ComposeMarkup::BulletList => fmt.ul,
+                ComposeMarkup::NumberedList => fmt.ol,
+                ComposeMarkup::Quote => fmt.blockquote,
+                ComposeMarkup::CodeBlock => fmt.code_block,
+                ComposeMarkup::Link => app.compose_session.compose_link_open,
+                _ => false,
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = kind;
+            false
+        }
     };
 
-    let ent_menu = cx.entity();
-    let ent_fmt_popup = ent_menu.clone();
-    let menu_button = Button::new("compose-format-menu")
+    let heading_label = match heading_level {
+        1 => "H1",
+        2 => "H2",
+        3 => "H3",
+        _ => tr("正文", "Normal"),
+    };
+    let ent_heading = cx.entity();
+    let ent_heading_popup = cx.entity();
+    let heading_btn = Button::new("compose-heading-menu")
         .ghost()
         .compact()
-        .icon(format_icon(current))
-        .label(current_label)
-        .accessibility_label(format_label.clone())
-        .tooltip(format_label)
-        .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
-            for format in ComposeFormat::ALL {
-                let selected = format == current;
-                let ent_item = ent_menu.clone();
+        .icon(IconName::Heading)
+        .label(heading_label)
+        .tooltip(tr("段落与标题级别", "Heading level"))
+        .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
+            let options = [
+                (0u8, tr("正文", "Normal text")),
+                (1u8, tr("标题 1", "Heading 1")),
+                (2u8, tr("标题 2", "Heading 2")),
+                (3u8, tr("标题 3", "Heading 3")),
+            ];
+            for (level, label) in options {
+                let selected = heading_level == level;
+                let e = ent_heading.clone();
                 menu = menu.item(
-                    PopupMenuItem::new(compose_format_label(format))
+                    PopupMenuItem::new(label)
                         .when(selected, |item| {
                             item.icon(Icon::new(IconName::Check).text_color(accent))
                         })
-                        .on_click(move |_, window, cx| {
-                            ent_item
-                                .update(cx, |this, cx| this.set_compose_format(format, window, cx));
+                        .on_click(move |_, _, cx| {
+                            e.update(cx, |this, cx| this.set_compose_heading(level, cx));
                         }),
                 );
             }
             menu
         })
         .on_open_change(move |open, _, cx| {
-            ent_fmt_popup.update(cx, |app, cx| {
-                app.set_popup_occlusion(PopupOcclusionSource::ComposeFormatMenu, *open);
+            ent_heading_popup.update(cx, |app, cx| {
+                app.set_popup_occlusion(PopupOcclusionSource::ComposeHeadingMenu, *open);
                 cx.notify();
             });
         });
 
-    let toolbar: Vec<gpui_kit::AnyElement> = if current.has_format_toolbar() && !app.compose_preview
-    {
-        const GROUPS: [&[ComposeMarkup]; 3] = [
-            // 文字样式
-            &[
-                ComposeMarkup::Heading,
-                ComposeMarkup::Bold,
-                ComposeMarkup::Italic,
-                ComposeMarkup::Strike,
-                ComposeMarkup::InlineCode,
-            ],
-            // 段落结构
-            &[
-                ComposeMarkup::BulletList,
-                ComposeMarkup::NumberedList,
-                ComposeMarkup::Quote,
-                ComposeMarkup::CodeBlock,
-            ],
-            // 内容插入
-            &[
-                ComposeMarkup::HorizontalRule,
-                ComposeMarkup::Table,
-                ComposeMarkup::Link,
-                ComposeMarkup::InlineImage,
-            ],
-        ];
-        let mut items = Vec::with_capacity(ComposeMarkup::ALL.len() + 2);
-        for (group_idx, group) in GROUPS.iter().enumerate() {
-            if group_idx > 0 {
-                items.push(
-                    div()
-                        .w(px(1.0))
-                        .h(px(14.0))
-                        .mx_1()
-                        .bg(p.border)
-                        .into_any_element(),
+    let ent_color = cx.entity();
+    let ent_color_popup = cx.entity();
+    let color_btn = Button::new("compose-color-menu")
+        .ghost()
+        .compact()
+        .icon(IconName::Palette)
+        .tooltip(tr("文字颜色", "Text color"))
+        .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
+            let e_reset = ent_color.clone();
+            menu = menu.item(
+                PopupMenuItem::new(tr("默认颜色", "Default color")).on_click(move |_, _, cx| {
+                    e_reset.update(cx, |this, cx| this.set_compose_text_color(None, cx));
+                }),
+            );
+            menu = menu.separator();
+            for &(zh, en, hex, rgb) in TEXT_COLOR_SWATCHES {
+                let e = ent_color.clone();
+                let swatch = gpui_kit::rgb(rgb);
+                menu = menu.item(
+                    PopupMenuItem::new(tr(zh, en))
+                        .icon(Icon::new(IconName::Square).text_color(swatch))
+                        .on_click(move |_, _, cx| {
+                            e.update(cx, |this, cx| this.set_compose_text_color(Some(hex), cx));
+                        }),
                 );
             }
-            for kind in *group {
-                let kind = *kind;
-                items.push(
-                    Button::new(("compose-markup", kind as usize))
-                        .ghost()
-                        .compact()
-                        .icon(markup_icon(kind))
-                        .tooltip(markup_hint(kind))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.insert_compose_markup(kind, window, cx);
-                        }))
-                        .into_any_element(),
-                );
+            menu
+        })
+        .on_open_change(move |open, _, cx| {
+            ent_color_popup.update(cx, |app, cx| {
+                app.set_popup_occlusion(PopupOcclusionSource::ComposeColorMenu, *open);
+                cx.notify();
+            });
+        });
+
+    let mut toolbar: Vec<gpui_kit::AnyElement> = Vec::with_capacity(18);
+    // 组 1：标题 + 文字样式 + 颜色 + 清除格式
+    toolbar.push(heading_btn.into_any_element());
+    for kind in [
+        ComposeMarkup::Bold,
+        ComposeMarkup::Italic,
+        ComposeMarkup::Underline,
+        ComposeMarkup::Strike,
+    ] {
+        toolbar.push(
+            Button::new(("compose-markup", kind as usize))
+                .ghost()
+                .compact()
+                .icon(markup_icon(kind))
+                .selected(is_selected(kind))
+                .tooltip(markup_hint(kind))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.exec_compose_editor_action(kind, window, cx);
+                }))
+                .into_any_element(),
+        );
+    }
+    toolbar.push(color_btn.into_any_element());
+    toolbar.push(
+        Button::new(("compose-markup", ComposeMarkup::ClearFormat as usize))
+            .ghost()
+            .compact()
+            .icon(markup_icon(ComposeMarkup::ClearFormat))
+            .tooltip(markup_hint(ComposeMarkup::ClearFormat))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.exec_compose_editor_action(ComposeMarkup::ClearFormat, window, cx);
+            }))
+            .into_any_element(),
+    );
+
+    // 组 2：段落结构
+    toolbar.push(
+        div()
+            .w(px(1.0))
+            .h(px(14.0))
+            .mx_1()
+            .bg(p.border)
+            .into_any_element(),
+    );
+    for kind in [
+        ComposeMarkup::BulletList,
+        ComposeMarkup::NumberedList,
+        ComposeMarkup::Quote,
+        ComposeMarkup::CodeBlock,
+    ] {
+        toolbar.push(
+            Button::new(("compose-markup", kind as usize))
+                .ghost()
+                .compact()
+                .icon(markup_icon(kind))
+                .selected(is_selected(kind))
+                .tooltip(markup_hint(kind))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.exec_compose_editor_action(kind, window, cx);
+                }))
+                .into_any_element(),
+        );
+    }
+
+    // 组 3：内容插入
+    toolbar.push(
+        div()
+            .w(px(1.0))
+            .h(px(14.0))
+            .mx_1()
+            .bg(p.border)
+            .into_any_element(),
+    );
+    for kind in [
+        ComposeMarkup::HorizontalRule,
+        ComposeMarkup::Table,
+        ComposeMarkup::Link,
+        ComposeMarkup::InlineImage,
+    ] {
+        toolbar.push(
+            Button::new(("compose-markup", kind as usize))
+                .ghost()
+                .compact()
+                .icon(markup_icon(kind))
+                .selected(is_selected(kind))
+                .tooltip(markup_hint(kind))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.exec_compose_editor_action(kind, window, cx);
+                }))
+                .into_any_element(),
+        );
+    }
+
+    let quote_lang = crate::app::extract_compose_quote_html(&app.compose_session.compose_html)
+        .and_then(|quote_html| {
+            let mut end = quote_html.len().min(2048);
+            while !quote_html.is_char_boundary(end) {
+                end -= 1;
             }
-        }
-        items
-    } else {
-        Vec::new()
-    };
+            let plain = kitemail_mail_core::markup::html_to_plain(&quote_html[..end]);
+            (!plain.trim().is_empty())
+                .then(|| kitemail_mail_core::translate::detect(&plain))
+                .flatten()
+        });
 
     h_flex()
         .items_center()
@@ -1104,32 +1212,6 @@ fn compose_format_bar(
                 .flex_shrink_0()
                 .items_center()
                 .gap_1()
-                .when(
-                    app.compose_quoted_html.is_some() && current != ComposeFormat::Plain,
-                    |el| {
-                        el.child(div().text_xs().text_color(p.text_muted).px_1p5().child(tr(
-                            "已保留原邮件 HTML 格式",
-                            "Original HTML formatting preserved",
-                        )))
-                    },
-                )
-                .when(current != ComposeFormat::Plain, |el| {
-                    el.child(
-                        Button::new("compose-preview")
-                            .ghost()
-                            .compact()
-                            .icon(IconName::Eye)
-                            .selected(app.compose_preview)
-                            .label(if app.compose_preview {
-                                tr("继续编辑", "Edit")
-                            } else {
-                                tr("预览", "Preview")
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_compose_preview(window, cx);
-                            })),
-                    )
-                })
                 // 写信端按目标语言翻译（已应用时变为一键还原；未应用时弹出目标语言下拉菜单）。
                 .when(crate::ui::translate::composer_entry_enabled(app), |el| {
                     let is_loading = app.compose_translation.as_ref().is_some_and(|t| {
@@ -1150,20 +1232,6 @@ fn compose_format_bar(
                     } else {
                         let ent_tr = cx.entity();
                         let ent_tr_popup = cx.entity();
-                        let quote_lang = app
-                            .compose_quoted_html
-                            .as_ref()
-                            .and_then(|q| kitemail_mail_core::translate::detect(&q.html))
-                            .or_else(|| {
-                                let body = app.compose_body.read(cx).value();
-                                kitemail_mail_core::mime::split_quoted_plain(&body)
-                                    .quoted
-                                    .and_then(|(quoted, _)| {
-                                        (!quoted.trim().is_empty())
-                                            .then(|| kitemail_mail_core::translate::detect(&quoted))
-                                            .flatten()
-                                    })
-                            });
                         let last_target = app.compose_session.last_compose_translate_target.clone();
                         el.child(
                             Button::new("compose-translate-menu")
@@ -1269,177 +1337,162 @@ fn compose_format_bar(
                                 }),
                         )
                     }
-                })
-                .child(menu_button),
+                }),
         )
         .into_any_element()
 }
 
-struct CachedComposePreview {
-    format: ComposeFormat,
-    raw_body: String,
-    quoted_html: Option<String>,
-    inline_images_key: Vec<(u32, usize)>,
-    sanitized_html: String,
+/// 工具栏下方紧凑内联插链条（支持自定义文字与 URL 校验）。
+fn compose_link_bar(
+    app: &HylkiApp,
+    p: &theme::HylkiPalette,
+    cx: &mut Context<HylkiApp>,
+) -> gpui_kit::AnyElement {
+    v_flex()
+        .flex_shrink_0()
+        .gap_1()
+        .px_2p5()
+        .py_1p5()
+        .bg(p.canvas.opacity(0.35))
+        .border_b_1()
+        .border_color(p.border.opacity(0.6))
+        .child(
+            h_flex()
+                .items_center()
+                .gap_2()
+                .flex_wrap()
+                .child(
+                    div()
+                        .w(px(160.0))
+                        .flex_shrink_0()
+                        .child(Input::new(&app.compose_link_text)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(180.0))
+                        .child(Input::new(&app.compose_link_url)),
+                )
+                .child(
+                    Button::new("compose-link-insert")
+                        .primary()
+                        .compact()
+                        .label(tr("插入", "Insert"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.confirm_compose_link_no_window(cx);
+                        })),
+                )
+                .child(
+                    Button::new("compose-link-cancel")
+                        .ghost()
+                        .compact()
+                        .label(tr("取消", "Cancel"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.cancel_compose_link(cx);
+                        })),
+                ),
+        )
+        .when_some(
+            app.compose_session.compose_link_error.clone(),
+            |col, err| col.child(div().text_xs().text_color(p.danger).child(err)),
+        )
+        .into_any_element()
 }
 
-fn compose_preview_cache() -> &'static std::sync::Mutex<Option<CachedComposePreview>> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<CachedComposePreview>>> =
-        std::sync::OnceLock::new();
-    CACHE.get_or_init(|| std::sync::Mutex::new(None))
-}
-
-fn compose_editor(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::AnyElement {
-    if app.compose_preview {
-        #[cfg(windows)]
-        if app.compose_format != ComposeFormat::Plain {
-            if let Some((_, ref host)) = app.compose_preview_webview {
-                let host = host.clone();
-                let (version, view_state) = host.load_status();
-                if view_state == crate::webview_host::BodyView::Html {
-                    let visible = !app.compose_confirm_discard
-                        && !app.reader_popup_open
-                        && app.compose_autocomplete_field.is_none()
-                        && app.compose_attachment_reminder.is_none()
-                        && app.compose_cloud_prompt.is_none()
-                        && app.compose_session.inline_image_preview_id.is_none()
-                        && app.compose_session.compose_contact_picker_field.is_none()
-                        && (app.compose_detached || !app.reader_webview_yields_to_popup());
-                    let reserved_bottom = app.compose_webview_bottom_clearance_px();
-                    return gpui_kit::canvas(
-                        move |bounds, window, cx| {
-                            let scale = window.scale_factor();
-                            let rect = windows::Win32::Foundation::RECT {
-                                left: (bounds.origin.x.as_f32() * scale).round() as i32,
-                                top: (bounds.origin.y.as_f32() * scale).round() as i32,
-                                right: ((bounds.origin.x + bounds.size.width).as_f32() * scale)
-                                    .round() as i32,
-                                bottom: ((bounds.origin.y + bounds.size.height).as_f32() * scale)
-                                    .round() as i32,
-                            };
-                            let mask = window.content_mask().bounds;
-                            let mut clip = windows::Win32::Foundation::RECT {
-                                left: (mask.origin.x.as_f32() * scale).round() as i32,
-                                top: (mask.origin.y.as_f32() * scale).round() as i32,
-                                right: ((mask.origin.x + mask.size.width).as_f32() * scale).round()
-                                    as i32,
-                                bottom: ((mask.origin.y + mask.size.height).as_f32() * scale)
-                                    .round() as i32,
-                            };
-                            if reserved_bottom > 0.0 {
-                                let max_bottom =
-                                    ((window.viewport_size().height.as_f32() - reserved_bottom)
-                                        * scale)
-                                        .round() as i32;
-                                clip.bottom = clip.bottom.min(max_bottom);
-                            }
-                            cx.defer(move |_| {
-                                if host.load_status()
-                                    == (version, crate::webview_host::BodyView::Html)
-                                {
-                                    host.set_clipped_bounds(rect, clip);
-                                    host.set_visible(visible);
-                                }
-                            });
-                        },
-                        |_, _, _, _| {},
-                    )
+fn compose_editor(
+    app: &HylkiApp,
+    p: &theme::HylkiPalette,
+    cx: &mut Context<HylkiApp>,
+) -> gpui_kit::AnyElement {
+    #[cfg(windows)]
+    if !app.compose_editor_is_fallback_native() {
+        if let Some((_, ref host)) = app.compose_editor_webview {
+            let host = host.clone();
+            let (version, view_state) = host.load_status();
+            let visible = view_state == crate::webview_host::BodyView::Html
+                && app.compose_editor_webview_base_visible()
+                && !app.reader_popup_open
+                && (app.compose_detached || !app.reader_webview_yields_to_popup());
+            if let Some(snap) = host.popup_snapshot() {
+                let hide_host = host.clone();
+                let base = div()
+                    .relative()
                     .size_full()
-                    .into_any_element();
-                }
+                    .overflow_hidden()
+                    .child(img(snap.image).size_full().object_fit(ObjectFit::Fill))
+                    .child(
+                        gpui_kit::canvas(
+                            move |_, _, cx| {
+                                cx.defer(move |_| {
+                                    hide_host.set_visible(false);
+                                });
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .size_full(),
+                    );
+                return base.into_any_element();
+            }
+            if view_state == crate::webview_host::BodyView::Html {
+                let reserved_bottom = app.compose_webview_bottom_clearance_px();
+                return gpui_kit::canvas(
+                    move |bounds, window, cx| {
+                        let scale = window.scale_factor();
+                        let rect = windows::Win32::Foundation::RECT {
+                            left: (bounds.origin.x.as_f32() * scale).round() as i32,
+                            top: (bounds.origin.y.as_f32() * scale).round() as i32,
+                            right: ((bounds.origin.x + bounds.size.width).as_f32() * scale).round()
+                                as i32,
+                            bottom: ((bounds.origin.y + bounds.size.height).as_f32() * scale)
+                                .round() as i32,
+                        };
+                        let mask = window.content_mask().bounds;
+                        let mut clip = windows::Win32::Foundation::RECT {
+                            left: (mask.origin.x.as_f32() * scale).round() as i32,
+                            top: (mask.origin.y.as_f32() * scale).round() as i32,
+                            right: ((mask.origin.x + mask.size.width).as_f32() * scale).round()
+                                as i32,
+                            bottom: ((mask.origin.y + mask.size.height).as_f32() * scale).round()
+                                as i32,
+                        };
+                        if reserved_bottom > 0.0 {
+                            let max_bottom = ((window.viewport_size().height.as_f32()
+                                - reserved_bottom)
+                                * scale)
+                                .round() as i32;
+                            clip.bottom = clip.bottom.min(max_bottom);
+                        }
+                        cx.defer(move |_| {
+                            if host.load_status() == (version, crate::webview_host::BodyView::Html)
+                            {
+                                host.set_clipped_bounds(rect, clip);
+                                host.set_visible(visible);
+                            }
+                        });
+                    },
+                    |_, _, _, _| {},
+                )
+                .size_full()
+                .into_any_element();
             }
         }
-        let format = app.compose_format;
-        let raw_body = if format == ComposeFormat::Plain {
-            String::new()
-        } else {
-            app.compose_body.read(cx).value().to_string()
-        };
-        let current_quoted_html = app.compose_quoted_html.as_ref().map(|q| q.html.clone());
-        let inline_images_key: Vec<(u32, usize)> = app
-            .compose_session
-            .inline_images
-            .iter()
-            .map(|img| (img.id, img.bytes.len()))
-            .collect();
-        let cached = compose_preview_cache().lock().ok().and_then(|guard| {
-            guard
-                .as_ref()
-                .filter(|c| {
-                    c.format == format
-                        && c.raw_body == raw_body
-                        && c.quoted_html == current_quoted_html
-                        && c.inline_images_key == inline_images_key
-                })
-                .map(|c| c.sanitized_html.clone())
-        });
-        let html = if let Some(hit) = cached {
-            hit
-        } else {
-            let rendered = app.compose_body_html(cx).unwrap_or_default();
-            let (clean, _) = sanitize_html_for_display(&rendered, true);
-            if let Ok(mut guard) = compose_preview_cache().lock() {
-                *guard = Some(CachedComposePreview {
-                    format,
-                    raw_body,
-                    quoted_html: current_quoted_html,
-                    inline_images_key,
-                    sanitized_html: clean.clone(),
-                });
-            }
-            clean
-        };
-        return div()
-            .id("compose-preview-body")
+        return h_flex()
             .size_full()
-            .overflow_y_scroll()
-            .p_2()
-            .child(TextView::html("compose-preview-text", html).selectable(true))
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(p.text_muted)
+                    .child(tr("正在初始化富文本编辑器…", "Loading rich text editor…")),
+            )
             .into_any_element();
     }
 
     let ent = cx.entity();
     div()
         .size_full()
-        .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-            let mods = &event.keystroke.modifiers;
-            if !mods.control || mods.alt || mods.platform {
-                return;
-            }
-            let key = event.keystroke.key.as_str();
-            let handled = if mods.shift && key.eq_ignore_ascii_case("p") {
-                if this.compose_format != ComposeFormat::Plain {
-                    this.toggle_compose_preview(window, cx);
-                    true
-                } else {
-                    false
-                }
-            } else if this.compose_format != ComposeFormat::Plain
-                && this.compose_format.has_format_toolbar()
-            {
-                if !mods.shift && key.eq_ignore_ascii_case("b") {
-                    this.insert_compose_markup(ComposeMarkup::Bold, window, cx);
-                    true
-                } else if !mods.shift && key.eq_ignore_ascii_case("i") {
-                    this.insert_compose_markup(ComposeMarkup::Italic, window, cx);
-                    true
-                } else if mods.shift && key.eq_ignore_ascii_case("x") {
-                    this.insert_compose_markup(ComposeMarkup::Strike, window, cx);
-                    true
-                } else if mods.shift && key.eq_ignore_ascii_case("u") {
-                    this.insert_compose_markup(ComposeMarkup::Link, window, cx);
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-            if handled {
-                window.prevent_default();
-                cx.stop_propagation();
-            }
-        }))
+        .p_2()
         .child(
             Textarea::new(&app.compose_body)
                 .h_full()
@@ -1450,14 +1503,7 @@ fn compose_editor(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::AnyEl
                     ent.update(cx, |this, cx| {
                         this.handle_compose_body_paste(clipboard, window, cx)
                     })
-                })
-                .when(
-                    matches!(
-                        app.compose_format,
-                        ComposeFormat::Markdown | ComposeFormat::Html
-                    ),
-                    |editor| editor.font_family("Consolas"),
-                ),
+                }),
         )
         .into_any_element()
 }
@@ -1999,7 +2045,11 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
         })
         .collect();
 
-    let body_char_count = compose_visible_char_count(app.compose_body.read(cx).value().as_ref());
+    let body_char_count = if app.compose_editor_is_fallback_native() {
+        compose_visible_char_count(app.compose_body.read(cx).value().as_ref())
+    } else {
+        app.compose_session.compose_editor_text_len
+    };
     let mut attachments_all_loaded = true;
     let mut attachments_total_bytes: u64 = 0;
     let attachment_chips: Vec<gpui_kit::AnyElement> = app
@@ -2015,7 +2065,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                 }
                 AttachmentMetaState::Unavailable => {}
             }
-            attachment_chip(idx, path, meta, app.compose_format, &p, cx)
+            attachment_chip(idx, path, meta, &p, cx)
         })
         .collect();
     let attachment_count = app.compose_attachments.len();
@@ -3114,12 +3164,14 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                 .bg(p.surface)
                 .overflow_hidden()
                 .child(compose_format_bar(app, &p, cx))
+                .when(app.compose_session.compose_link_open, |card| {
+                    card.child(compose_link_bar(app, &p, cx))
+                })
                 .child(
                     v_flex()
                         .flex_1()
                         .min_h_0()
-                        .p_2()
-                        .child(compose_editor(app, cx)),
+                        .child(compose_editor(app, &p, cx)),
                 )
                 .when(!inline_image_pills.is_empty(), |card| {
                     card.child(

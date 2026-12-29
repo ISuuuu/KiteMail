@@ -37,15 +37,34 @@ impl HylkiApp {
                             return;
                         }
                         let cols = table.columns.join(", ");
+                        let html_table = kitemail_mail_core::merge::Table {
+                            columns: table.columns.clone(),
+                            rows: table
+                                .rows
+                                .iter()
+                                .map(|row| {
+                                    row.iter()
+                                        .map(|cell| {
+                                            cell.replace('&', "&amp;")
+                                                .replace('<', "&lt;")
+                                                .replace('>', "&gt;")
+                                                .replace('"', "&quot;")
+                                                .replace('\'', "&#39;")
+                                        })
+                                        .collect()
+                                })
+                                .collect(),
+                        };
                         let tpl = kitemail_mail_core::merge::Letter {
                             to: app.compose_field_text(ComposeAddressField::To, cx),
                             cc: app.compose_field_text(ComposeAddressField::Cc, cx),
                             bcc: app.compose_field_text(ComposeAddressField::Bcc, cx),
                             reply_to: app.compose_reply_to.read(cx).value().to_string(),
                             subject: app.compose_subject.read(cx).value().to_string(),
-                            body: app.compose_body.read(cx).value().to_string(),
+                            body: app.compose_current_html(cx),
                         };
                         let generated = table.generate_all(&tpl, false);
+                        let html_generated = html_table.generate_all(&tpl, false);
                         let total = generated.len();
                         if let Some(first) = generated.first() {
                             if !first.to.trim().is_empty() {
@@ -79,10 +98,15 @@ impl HylkiApp {
                                     s.set_value(first.subject.clone(), window, cx)
                                 });
                             }
-                            if !first.body.trim().is_empty() {
-                                app.compose_body.update(cx, |s, cx| {
-                                    s.set_value(first.body.clone(), window, cx)
-                                });
+                            if let Some(first_html) = html_generated.first() {
+                                if !first_html.body.trim().is_empty() {
+                                    app.set_compose_html_content(
+                                        first_html.body.clone(),
+                                        false,
+                                        window,
+                                        cx,
+                                    );
+                                }
                             }
                             app.schedule_draft_autosave(cx);
                         }
@@ -205,17 +229,22 @@ impl HylkiApp {
     }
 
     fn focus_compose_target(
-        &self,
+        &mut self,
         focus_handle: gpui_kit::FocusHandle,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_compose_editor_pending_focus();
         if let Some(win) = window {
+            #[cfg(windows)]
+            crate::webview_host::WebViewHost::reclaim_focus_if_child(win);
             focus_handle.focus(win, cx);
         } else {
             let handle = self.compose_window.unwrap_or(self.window_handle);
             cx.defer(move |cx| {
                 let _ = handle.update(cx, |_, win, cx| {
+                    #[cfg(windows)]
+                    crate::webview_host::WebViewHost::reclaim_focus_if_child(win);
                     focus_handle.focus(win, cx);
                 });
             });
@@ -256,13 +285,15 @@ impl HylkiApp {
             cx.notify();
             return;
         }
+        self.drain_compose_editor_changes();
         self.compose_field_errors.clear();
         self.compose_schedule_error = None;
         let to = self.compose_field_text(ComposeAddressField::To, cx);
         let cc = self.compose_field_text(ComposeAddressField::Cc, cx);
         let bcc = self.compose_field_text(ComposeAddressField::Bcc, cx);
         let subject = self.compose_subject.read(cx).value().to_string();
-        let body = self.compose_body.read(cx).value().to_string();
+        let body = self.compose_current_plain(cx);
+        let body_html_raw = self.compose_current_html(cx);
 
         if !self.demo_mode && self.accounts.is_empty() {
             self.push_compose_or_main_toast(
@@ -392,11 +423,12 @@ impl HylkiApp {
             SendTiming::DelaySecs(delay_secs)
         };
 
-        let materialized_body = materialize_inline_images_for_draft(
-            &body,
-            self.compose_format,
-            &self.compose_session.inline_images,
-        );
+        let body_html = self.compose_body_html(cx);
+        let materialized_body = if body_html.is_some() {
+            resolve_inline_images_in_html(&body_html_raw, &self.compose_session.inline_images)
+        } else {
+            String::new()
+        };
         let token = self.compose_session.next_send_token;
         self.compose_session.next_send_token =
             self.compose_session.next_send_token.wrapping_add(1).max(1);
@@ -412,8 +444,8 @@ impl HylkiApp {
                 in_reply_to: self.compose_session.compose_in_reply_to.clone(),
                 from_addr: self.compose_from_addr.clone(),
                 reply_to: self.compose_reply_to.read(cx).value().to_string(),
-                body_format: self.compose_format.as_str().to_string(),
-                body_html: self.compose_body_html(cx),
+                body_format: ComposeFormat::Html.as_str().to_string(),
+                body_html,
                 attachment_paths: self.compose_attachments.clone(),
             },
             local_draft_id: self.compose_session.compose_draft_id,
@@ -469,7 +501,6 @@ impl HylkiApp {
         self.compose_confirm_discard = false;
         self.clear_compose_autocomplete();
         self.compose_session.pending_forward_msg_id = None;
-        self.compose_quoted_html = None;
         // F-4：发送即清除挂起的自动保存（草稿由发送流程交接删除，不再落库）。
         self.cancel_draft_autosave();
         self.compose_session.compose_autosaved_new = false;
@@ -969,15 +1000,16 @@ impl HylkiApp {
         self.restore_compose_identity(&draft.from_addr, &draft.reply_to, window, cx);
         self.compose_subject
             .update(cx, |s, cx| s.set_value(draft.subject.clone(), window, cx));
-        self.compose_format = ComposeFormat::from_str_lossy(&draft.body_format);
-        self.compose_quoted_html = None;
-        let (hydrated_body, hydrated_images, next_inline_id) =
-            hydrate_inline_images_from_draft(&draft.body, self.compose_format);
+        let upgraded_html = kitemail_mail_core::markup::upgrade_legacy_compose_body_to_html(
+            &draft.body,
+            &draft.body_format,
+        );
+        let (hydrated_html, hydrated_images, next_inline_id) =
+            hydrate_inline_images_from_html(&upgraded_html);
         if !hydrated_images.is_empty() {
             self.compose_session.inline_images = hydrated_images;
             self.compose_session.next_inline_image_id = next_inline_id;
-            self.compose_body
-                .update(cx, |s, cx| s.set_value(hydrated_body, window, cx));
+            self.set_compose_html_content(hydrated_html, true, window, cx);
         } else {
             self.compose_session.inline_images = pending.inline_images.clone();
             self.compose_session.next_inline_image_id = pending
@@ -987,12 +1019,11 @@ impl HylkiApp {
                 .max()
                 .unwrap_or(0)
                 .saturating_add(1);
-            self.compose_body
-                .update(cx, |s, cx| s.set_value(draft.body.clone(), window, cx));
+            self.set_compose_html_content(upgraded_html, true, window, cx);
         }
         self.compose_confirm_discard = false;
         // WP-10-4：撤销发送回填的邮件整栏呈现（没有原邮件可对照）。
-        self.begin_compose_session(false, cx);
+        self.begin_compose_session(false, true, cx);
         self.right_mode = RightPaneMode::Compose;
     }
 }
