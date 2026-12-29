@@ -196,9 +196,9 @@ fn parse_request_line_with_id(line: &str) -> Result<ParsedRequest, (Value, McpRe
 
     let method = match method_name {
         "list_inbox" => McpMethod::ListInbox {
-            account_id: parse_optional_account_id(&params).map_err(&with_id)?,
-            offset: parse_offset(&params).map_err(&with_id)?,
-            limit: parse_limit(&params).map_err(&with_id)?,
+            account_id: parse_optional_account_id(&params).map_err(with_id)?,
+            offset: parse_offset(&params).map_err(with_id)?,
+            limit: parse_limit(&params).map_err(with_id)?,
         },
         "search_mail" => {
             let query = params
@@ -213,9 +213,9 @@ fn parse_request_line_with_id(line: &str) -> Result<ParsedRequest, (Value, McpRe
                 .to_string();
             McpMethod::SearchMail {
                 query,
-                account_id: parse_optional_account_id(&params).map_err(&with_id)?,
-                offset: parse_offset(&params).map_err(&with_id)?,
-                limit: parse_limit(&params).map_err(&with_id)?,
+                account_id: parse_optional_account_id(&params).map_err(with_id)?,
+                offset: parse_offset(&params).map_err(with_id)?,
+                limit: parse_limit(&params).map_err(with_id)?,
             }
         }
         "get_message" => {
