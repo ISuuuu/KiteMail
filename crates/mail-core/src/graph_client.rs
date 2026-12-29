@@ -1203,6 +1203,7 @@ fn send_message_inner(
         graph_attachments.push(serde_json::json!({
             "@odata.type": "#microsoft.graph.fileAttachment",
             "name": name,
+            "contentType": crate::jmap::guess_mime_type(path),
             "contentBytes": b64
         }));
     }
@@ -1211,6 +1212,7 @@ fn send_message_inner(
         graph_attachments.push(serde_json::json!({
             "@odata.type": "#microsoft.graph.fileAttachment",
             "name": att.filename,
+            "contentType": crate::jmap::guess_mime_type(Path::new(&att.filename)),
             "contentBytes": b64
         }));
     }
@@ -1228,6 +1230,7 @@ fn send_message_inner(
         graph_attachments.push(serde_json::json!({
             "@odata.type": "#microsoft.graph.fileAttachment",
             "name": image.filename,
+            "contentType": image.mime,
             "contentId": image.content_id,
             "isInline": true,
             "contentBytes": base64::engine::general_purpose::STANDARD.encode(&image.data)

@@ -689,6 +689,20 @@ pub fn html_to_plain(html: &str) -> String {
     writer.finish()
 }
 
+/// 解析实际投递使用的干净 `text/plain` 正文：
+/// - 若存在非空 `body_html`（富文本 / Markdown / HTML 模式），优先用 `html_to_plain(html)` 生成纯文本，
+///   彻底避免将 Markdown 源码、`kitemail-inline://` 占位符或草稿物化后的 `data:image/...;base64,...` 写入 `text/plain`；
+/// - 若 `body_html` 为 `None`（纯文本模式）或 `html_to_plain` 结果空白，则回退 `body_text`。
+pub fn resolve_delivery_plain_text(body_text: &str, body_html: Option<&str>) -> String {
+    if let Some(html) = body_html.filter(|h| !h.trim().is_empty()) {
+        let plain = html_to_plain(html);
+        if !plain.trim().is_empty() {
+            return plain;
+        }
+    }
+    body_text.to_string()
+}
+
 /// 把纯文本折成 HTML（空行分段，段内换行用 `<br>`）。
 pub fn plain_to_html(text: &str) -> String {
     let normalized = text.replace("\r\n", "\n");
@@ -2237,6 +2251,37 @@ mod tests {
         assert!(
             back.contains("![截图](kitemail-inline://paste_01-a.png)"),
             "{back}"
+        );
+    }
+
+    #[test]
+    fn resolve_delivery_plain_text_strips_inline_uris_and_falls_back_for_plain() {
+        let raw_md = "你好 **世界** ![截图-1](data:image/png;base64,AAAA) ![草稿图](kitemail-inline://paste-1.png)";
+        let html = markdown_to_html(raw_md);
+        let delivered = resolve_delivery_plain_text(raw_md, Some(&html));
+        assert!(delivered.contains("你好"), "{delivered}");
+        assert!(delivered.contains("世界"), "{delivered}");
+        assert!(delivered.contains("截图-1"), "{delivered}");
+        assert!(delivered.contains("草稿图"), "{delivered}");
+        assert!(!delivered.contains("data:"), "{delivered}");
+        assert!(!delivered.contains("kitemail-inline://"), "{delivered}");
+        assert!(!delivered.contains("**"), "{delivered}");
+        assert!(!delivered.contains("<strong"), "{delivered}");
+
+        // 纯文本模式原样返回 body_text。
+        assert_eq!(resolve_delivery_plain_text(raw_md, None), raw_md);
+
+        // HTML 为空白或仅含无文本图片标签时回退 body_text。
+        assert_eq!(
+            resolve_delivery_plain_text("回退文本", Some("   ")),
+            "回退文本"
+        );
+        assert_eq!(
+            resolve_delivery_plain_text(
+                "回退文本",
+                Some(r#"<img src="data:image/png;base64,AA==" alt="">"#)
+            ),
+            "回退文本"
         );
     }
 }

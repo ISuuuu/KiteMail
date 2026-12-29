@@ -886,14 +886,10 @@ async fn deliver_outbox_item(
                 }
                 Ok(prep) => match prep.plan {
                     Some(plan) => {
-                        let body = if item.body_text.trim().is_empty() {
-                            item.body_html
-                                .as_deref()
-                                .map(crate::imap_client::html_to_readable_text)
-                                .unwrap_or_else(|| item.body_text.clone())
-                        } else {
-                            item.body_text.clone()
-                        };
+                        let body = crate::markup::resolve_delivery_plain_text(
+                            &item.body_text,
+                            item.body_html.as_deref(),
+                        );
                         let atts = item.attachment_paths.clone();
                         let is_encrypt = !plan.encrypt_to.is_empty();
                         let pw_for_graph = pgp_passphrase.clone();
@@ -978,7 +974,10 @@ async fn deliver_outbox_item(
                             let bcc_addrs = item.bcc_addr.clone();
                             let reply_to = item.reply_to.clone();
                             let subject = item.subject.clone();
-                            let body = item.body_text.clone();
+                            let body = crate::markup::resolve_delivery_plain_text(
+                                &item.body_text,
+                                item.body_html.as_deref(),
+                            );
                             let body_html = item.body_html.clone();
                             let atts = item.attachment_paths.clone();
                             let out = tokio::task::spawn_blocking(move || {
@@ -1020,14 +1019,10 @@ async fn deliver_outbox_item(
                     };
                     let out = match prep.plan {
                         Some(plan) => {
-                            let body = if item.body_text.trim().is_empty() {
-                                item.body_html
-                                    .as_deref()
-                                    .map(crate::imap_client::html_to_readable_text)
-                                    .unwrap_or_else(|| item.body_text.clone())
-                            } else {
-                                item.body_text.clone()
-                            };
+                            let body = crate::markup::resolve_delivery_plain_text(
+                                &item.body_text,
+                                item.body_html.as_deref(),
+                            );
                             let atts = item.attachment_paths.clone();
                             let is_encrypt = !plan.encrypt_to.is_empty();
                             let pw_for_jmap = pgp_passphrase.clone();
@@ -1107,7 +1102,10 @@ async fn deliver_outbox_item(
                             let bcc_addr = item.bcc_addr.clone();
                             let reply_to = item.reply_to.clone();
                             let subject = item.subject.clone();
-                            let body = item.body_text.clone();
+                            let body = crate::markup::resolve_delivery_plain_text(
+                                &item.body_text,
+                                item.body_html.as_deref(),
+                            );
                             let body_html = item.body_html.clone();
                             let atts = item.attachment_paths.clone();
                             tokio::task::spawn_blocking(move || {
@@ -1151,6 +1149,10 @@ async fn deliver_outbox_item(
                         secrets.imap_password.as_str()
                     };
                     let smtp_acc = effective_smtp_account(&account);
+                    let plain_body = crate::markup::resolve_delivery_plain_text(
+                        &item.body_text,
+                        item.body_html.as_deref(),
+                    );
                     let (out, raw) = smtp_client::send_message_with_raw_and_passphrase(
                         &smtp_acc,
                         smtp_pwd,
@@ -1158,7 +1160,7 @@ async fn deliver_outbox_item(
                         &item.cc_addr,
                         &item.bcc_addr,
                         &item.subject,
-                        &item.body_text,
+                        &plain_body,
                         &item.in_reply_to,
                         &item.from_addr,
                         &item.reply_to,
