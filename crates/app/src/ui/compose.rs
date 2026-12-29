@@ -12,12 +12,13 @@ use gpui_kit::component::input::{Input, InputState, Textarea};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::text::TextView;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, Disableable, Icon, Selectable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, Anchor, Context, Entity, Focusable, FontWeight, Global, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled,
+    div, img, px, Anchor, Context, Entity, Focusable, FontWeight, Global, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, ObjectFit, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage,
 };
 
 use crate::app::{
@@ -81,27 +82,43 @@ pub(crate) struct ComposeMailMergeNotice {
 
 impl Global for ComposeMailMergeNotice {}
 
-/// 单行信头：左侧标签 + 输入框（细底边框分隔）。
+/// 单行信头：左侧标签 + 无边框输入框（可选细底边框分隔，可选轻量提重）。
 fn header_row(
     label: &'static str,
     input: &Entity<InputState>,
     p: &theme::HylkiPalette,
+    show_border: bool,
+    emphasize: bool,
 ) -> gpui_kit::Div {
+    let border = p.border.opacity(0.55);
+    let label_fg = if emphasize { p.text } else { p.text_muted };
     h_flex()
         .items_center()
         .gap_2()
-        .border_b_1()
-        .border_color(p.border)
-        .py_1()
+        .min_h(px(34.0))
+        .py_0p5()
+        .when(show_border, |row| row.border_b_1().border_color(border))
         .child(
             div()
                 .w(px(LABEL_WIDTH))
                 .flex_shrink_0()
                 .text_sm()
-                .text_color(p.text_muted)
+                .text_color(label_fg)
+                .when(emphasize, |d| d.font_weight(FontWeight::MEDIUM))
                 .child(label),
         )
-        .child(div().flex_1().min_w_0().child(Input::new(input)))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .when(emphasize, |d| d.py_0p5())
+                .child(
+                    Input::new(input)
+                        .appearance(false)
+                        .bordered(false)
+                        .when(emphasize, |inp| inp.font_weight(FontWeight::MEDIUM)),
+                ),
+        )
 }
 
 /// 收件人胶囊（对齐 Linux `src/ui/recipient_row.rs` 的 `.recipient-pill`）：
@@ -205,14 +222,15 @@ fn recipient_row(
         .map(|(idx, pill)| recipient_pill_view(field, idx, pill, p, cx))
         .collect();
     let input = app.compose_field_input(field);
-    let border = p.border;
+    let border = p.border.opacity(0.55);
     let muted_fg = p.text_muted;
     h_flex()
         .items_center()
         .gap_2()
+        .min_h(px(34.0))
+        .py_0p5()
         .border_b_1()
         .border_color(border)
-        .py_1()
         .child(
             div()
                 .w(px(LABEL_WIDTH))
@@ -260,47 +278,60 @@ fn recipient_row(
                                 cx.stop_propagation();
                             }
                         }))
-                        .child(Input::new(&input)),
+                        .child(Input::new(&input).appearance(false).bordered(false)),
                 ),
         )
 }
 
-struct CachedAttachmentSize {
+const ATTACHMENT_WARN_THRESHOLD_BYTES: u64 = 20 * 1024 * 1024;
+
+struct CachedAttachmentMeta {
     checked_at: std::time::Instant,
-    label: String,
+    bytes: Option<u64>,
 }
 
-fn attachment_size_cache(
-) -> &'static std::sync::Mutex<std::collections::HashMap<String, CachedAttachmentSize>> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AttachmentMetaState {
+    Loading,
+    Available(u64),
+    Unavailable,
+}
+
+fn attachment_meta_cache(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, CachedAttachmentMeta>> {
     static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<String, CachedAttachmentSize>>,
+        std::sync::Mutex<std::collections::HashMap<String, CachedAttachmentMeta>>,
     > = std::sync::OnceLock::new();
     CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-fn attachment_size_inflight() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+fn attachment_meta_inflight() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
     static INFLIGHT: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
         std::sync::OnceLock::new();
     INFLIGHT.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
 }
 
-/// 渲染路径仅读内存缓存；未命中或过期时在后台线程异步 `std::fs::metadata` 并触发重绘。
-fn cached_attachment_size_label(path: &str, cx: &mut Context<HylkiApp>) -> String {
+/// 渲染路径仅读内存缓存；未命中或过期时在后台线程异步 `std::fs::metadata` 并触发重绘，
+/// 区分「加载中」与「确实不可用」，避免新挂载附件首帧闪烁红字。
+fn cached_attachment_meta(path: &str, cx: &mut Context<HylkiApp>) -> AttachmentMetaState {
     const TTL: std::time::Duration = std::time::Duration::from_secs(5);
     let now = std::time::Instant::now();
-    let mut cached_label = String::new();
+    let mut cached: Option<AttachmentMetaState> = None;
     let mut fresh = false;
-    if let Ok(cache) = attachment_size_cache().lock() {
+    if let Ok(cache) = attachment_meta_cache().lock() {
         if let Some(entry) = cache.get(path) {
-            cached_label = entry.label.clone();
+            cached = Some(match entry.bytes {
+                Some(len) => AttachmentMetaState::Available(len),
+                None => AttachmentMetaState::Unavailable,
+            });
             fresh = now.duration_since(entry.checked_at) < TTL;
         }
     }
     if fresh {
-        return cached_label;
+        return cached.unwrap_or(AttachmentMetaState::Loading);
     }
 
-    let should_spawn = attachment_size_inflight()
+    let should_spawn = attachment_meta_inflight()
         .lock()
         .map(|mut set| set.insert(path.to_string()))
         .unwrap_or(false);
@@ -308,27 +339,27 @@ fn cached_attachment_size_label(path: &str, cx: &mut Context<HylkiApp>) -> Strin
         let path_owned = path.to_string();
         cx.spawn(async move |this, cx| {
             let path_bg = path_owned.clone();
-            let label = cx
+            let bytes = cx
                 .background_executor()
                 .spawn(async move {
                     std::fs::metadata(&path_bg)
+                        .ok()
+                        .filter(|m| m.is_file())
                         .map(|m| m.len())
-                        .map(|bytes| format!("{} KB", bytes.div_ceil(1024)))
-                        .unwrap_or_default()
                 })
                 .await;
-            if let Ok(mut set) = attachment_size_inflight().lock() {
+            if let Ok(mut set) = attachment_meta_inflight().lock() {
                 set.remove(&path_owned);
             }
-            if let Ok(mut cache) = attachment_size_cache().lock() {
+            if let Ok(mut cache) = attachment_meta_cache().lock() {
                 if cache.len() > 256 {
                     cache.clear();
                 }
                 cache.insert(
                     path_owned,
-                    CachedAttachmentSize {
+                    CachedAttachmentMeta {
                         checked_at: std::time::Instant::now(),
-                        label,
+                        bytes,
                     },
                 );
             }
@@ -336,7 +367,49 @@ fn cached_attachment_size_label(path: &str, cx: &mut Context<HylkiApp>) -> Strin
         })
         .detach();
     }
-    cached_label
+    cached.unwrap_or(AttachmentMetaState::Loading)
+}
+
+type InlineImageCacheMap = std::collections::HashMap<(u32, usize), std::sync::Arc<gpui_kit::Image>>;
+
+fn inline_image_cache() -> &'static std::sync::Mutex<InlineImageCacheMap> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<InlineImageCacheMap>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn image_format_for_inline_mime(mime: &str) -> Option<gpui_kit::ImageFormat> {
+    match mime.trim().to_ascii_lowercase().as_str() {
+        "image/png" => Some(gpui_kit::ImageFormat::Png),
+        "image/jpeg" | "image/jpg" => Some(gpui_kit::ImageFormat::Jpeg),
+        "image/gif" => Some(gpui_kit::ImageFormat::Gif),
+        "image/webp" => Some(gpui_kit::ImageFormat::Webp),
+        _ => None,
+    }
+}
+
+/// 缓存内联图片的 `Arc<gpui_kit::Image>` 缩略图引用（按 `(id, bytes_len)` 键复用，零每帧大块内存拷贝）。
+fn cached_inline_image_handle(
+    inline_img: &ComposeInlineImage,
+) -> Option<std::sync::Arc<gpui_kit::Image>> {
+    let key = (inline_img.id, inline_img.bytes.len());
+    if let Ok(cache) = inline_image_cache().lock() {
+        if let Some(hit) = cache.get(&key) {
+            return Some(hit.clone());
+        }
+    }
+    let format = image_format_for_inline_mime(&inline_img.mime)?;
+    let handle = std::sync::Arc::new(gpui_kit::Image::from_bytes(
+        format,
+        inline_img.bytes.clone(),
+    ));
+    if let Ok(mut cache) = inline_image_cache().lock() {
+        if cache.len() > 64 {
+            cache.clear();
+        }
+        cache.insert(key, handle.clone());
+    }
+    Some(handle)
 }
 
 struct CloudPromptSizeCache {
@@ -416,27 +489,108 @@ fn cached_cloud_prompt_total_bytes(paths: &[String], cx: &mut Context<HylkiApp>)
     cached_total
 }
 
-/// 附件芯片（圆角胶囊：📎 文件名 (大小) ×，点击移除）。
-fn attachment_chip(idx: usize, path: &str, cx: &mut Context<HylkiApp>) -> Button {
-    let name = std::path::Path::new(path)
+/// 附件芯片（圆角胶囊：状态图标 + 文件名 + 大小/不可用告警 + 可选转内联图 + 移除 ×）。
+fn attachment_chip(
+    idx: usize,
+    path: &str,
+    meta: AttachmentMetaState,
+    compose_format: ComposeFormat,
+    p: &theme::HylkiPalette,
+    cx: &mut Context<HylkiApp>,
+) -> gpui_kit::AnyElement {
+    let path_obj = std::path::Path::new(path);
+    let name = path_obj
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(path)
         .to_string();
-    let size_label = cached_attachment_size_label(path, cx);
-    let label = if size_label.is_empty() {
-        format!("📎 {name} ×")
+    let is_unavailable = meta == AttachmentMetaState::Unavailable;
+    let can_convert_inline = matches!(meta, AttachmentMetaState::Available(_))
+        && compose_format != ComposeFormat::Plain
+        && crate::compose_clipboard::is_supported_inline_image_path(path_obj);
+    let (bg, border, icon_fg, text_fg, meta_fg) = if is_unavailable {
+        (
+            p.danger.opacity(0.10),
+            p.danger,
+            p.danger,
+            p.danger,
+            p.danger,
+        )
     } else {
-        format!("📎 {name} ({size_label}) ×")
+        (p.surface, p.border, p.text_muted, p.text, p.text_muted)
     };
-    Button::new(("remove-att", idx))
-        .outline()
-        .label(label)
+    let size_suffix = match meta {
+        AttachmentMetaState::Loading => None,
+        AttachmentMetaState::Available(len) => Some(format!(
+            "({})",
+            kitemail_mail_core::cloud_nextcloud::human_size(len)
+        )),
+        AttachmentMetaState::Unavailable => {
+            Some(format!("({})", tr("文件不可用", "File unavailable")))
+        }
+    };
+    let leading_icon = if is_unavailable {
+        IconName::TriangleAlert
+    } else {
+        IconName::Paperclip
+    };
+
+    h_flex()
+        .id(("att-chip", idx))
+        .items_center()
+        .gap_1()
+        .min_h(px(28.0))
+        .pl_2p5()
+        .pr_1()
+        .py_0p5()
         .rounded(px(9999.0))
-        .text_xs()
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.remove_compose_attachment(idx, cx);
-        }))
+        .border_1()
+        .border_color(border)
+        .bg(bg)
+        .child(
+            Icon::new(leading_icon)
+                .with_size(px(12.0))
+                .text_color(icon_fg),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(text_fg)
+                .max_w(px(200.0))
+                .truncate()
+                .child(SharedString::from(name)),
+        )
+        .when_some(size_suffix, |row, suffix| {
+            row.child(
+                div()
+                    .text_xs()
+                    .text_color(meta_fg)
+                    .child(SharedString::from(suffix)),
+            )
+        })
+        .when(can_convert_inline, |row| {
+            row.child(
+                Button::new(("att-to-inline", idx))
+                    .ghost()
+                    .compact()
+                    .icon(IconName::Image)
+                    .tooltip(tr("改为正文内联图片", "Insert as inline image"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.convert_attachment_to_inline_image(idx, window, cx);
+                    })),
+            )
+        })
+        .child(
+            Button::new(("remove-att", idx))
+                .ghost()
+                .compact()
+                .icon(IconName::X)
+                .tooltip(tr("移除附件", "Remove attachment"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.remove_compose_attachment(idx, cx);
+                })),
+        )
+        .into_any_element()
 }
 
 /// 渲染某个收件人字段（To / Cc / Bcc）的联系人自动补全下拉列表（最多 5 条）。
@@ -548,10 +702,11 @@ fn compose_from_control(
             .gap_1()
             .items_center()
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(Input::new(&app.compose_from)),
+                div().flex_1().min_w_0().child(
+                    Input::new(&app.compose_from)
+                        .appearance(false)
+                        .bordered(false),
+                ),
             )
             .child(
                 Button::new("compose-from-back")
@@ -697,21 +852,58 @@ fn compose_format_bar(
 
     let toolbar: Vec<gpui_kit::AnyElement> = if current.has_format_toolbar() && !app.compose_preview
     {
-        ComposeMarkup::ALL
-            .iter()
-            .map(|kind| {
+        const GROUPS: [&[ComposeMarkup]; 3] = [
+            // 文字样式
+            &[
+                ComposeMarkup::Heading,
+                ComposeMarkup::Bold,
+                ComposeMarkup::Italic,
+                ComposeMarkup::Strike,
+                ComposeMarkup::InlineCode,
+            ],
+            // 段落结构
+            &[
+                ComposeMarkup::BulletList,
+                ComposeMarkup::NumberedList,
+                ComposeMarkup::Quote,
+                ComposeMarkup::CodeBlock,
+            ],
+            // 内容插入
+            &[
+                ComposeMarkup::HorizontalRule,
+                ComposeMarkup::Table,
+                ComposeMarkup::Link,
+                ComposeMarkup::InlineImage,
+            ],
+        ];
+        let mut items = Vec::with_capacity(ComposeMarkup::ALL.len() + 2);
+        for (group_idx, group) in GROUPS.iter().enumerate() {
+            if group_idx > 0 {
+                items.push(
+                    div()
+                        .w(px(1.0))
+                        .h(px(14.0))
+                        .mx_1()
+                        .bg(p.border)
+                        .into_any_element(),
+                );
+            }
+            for kind in *group {
                 let kind = *kind;
-                Button::new(("compose-markup", kind as usize))
-                    .ghost()
-                    .compact()
-                    .icon(markup_icon(kind))
-                    .tooltip(markup_hint(kind))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.insert_compose_markup(kind, window, cx);
-                    }))
-                    .into_any_element()
-            })
-            .collect()
+                items.push(
+                    Button::new(("compose-markup", kind as usize))
+                        .ghost()
+                        .compact()
+                        .icon(markup_icon(kind))
+                        .tooltip(markup_hint(kind))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.insert_compose_markup(kind, window, cx);
+                        }))
+                        .into_any_element(),
+                );
+            }
+        }
+        items
     } else {
         Vec::new()
     };
@@ -721,10 +913,11 @@ fn compose_format_bar(
         .justify_between()
         .flex_shrink_0()
         .gap_2()
-        .px_2()
-        .py_1()
+        .px_2p5()
+        .py_1p5()
+        .bg(p.canvas.opacity(0.45))
         .border_b_1()
-        .border_color(p.border)
+        .border_color(p.border.opacity(0.6))
         .child(
             h_flex()
                 .items_center()
@@ -1030,18 +1223,44 @@ fn compose_editor(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::AnyEl
             .into_any_element();
     }
 
+    let ent = cx.entity();
     div()
         .size_full()
         .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
             let mods = &event.keystroke.modifiers;
-            if event.keystroke.key.eq_ignore_ascii_case("v")
-                && mods.control
-                && !mods.alt
-                && !mods.platform
-                && !mods.shift
-                && this.compose_format != ComposeFormat::Plain
-                && this.paste_clipboard_image_into_compose(window, cx)
+            if !mods.control || mods.alt || mods.platform {
+                return;
+            }
+            let key = event.keystroke.key.as_str();
+            let handled = if mods.shift && key.eq_ignore_ascii_case("p") {
+                if this.compose_format != ComposeFormat::Plain {
+                    this.toggle_compose_preview(window, cx);
+                    true
+                } else {
+                    false
+                }
+            } else if this.compose_format != ComposeFormat::Plain
+                && this.compose_format.has_format_toolbar()
             {
+                if !mods.shift && key.eq_ignore_ascii_case("b") {
+                    this.insert_compose_markup(ComposeMarkup::Bold, window, cx);
+                    true
+                } else if !mods.shift && key.eq_ignore_ascii_case("i") {
+                    this.insert_compose_markup(ComposeMarkup::Italic, window, cx);
+                    true
+                } else if mods.shift && key.eq_ignore_ascii_case("x") {
+                    this.insert_compose_markup(ComposeMarkup::Strike, window, cx);
+                    true
+                } else if mods.shift && key.eq_ignore_ascii_case("u") {
+                    this.insert_compose_markup(ComposeMarkup::Link, window, cx);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if handled {
                 window.prevent_default();
                 cx.stop_propagation();
             }
@@ -1049,7 +1268,14 @@ fn compose_editor(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::AnyEl
         .child(
             Textarea::new(&app.compose_body)
                 .h_full()
+                .appearance(false)
+                .bordered(false)
                 .aria_label(tr("邮件正文", "Message body"))
+                .on_paste(move |clipboard, window, cx| {
+                    ent.update(cx, |this, cx| {
+                        this.handle_compose_body_paste(clipboard, window, cx)
+                    })
+                })
                 .when(
                     matches!(
                         app.compose_format,
@@ -1061,25 +1287,222 @@ fn compose_editor(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::AnyEl
         .into_any_element()
 }
 
-/// 内联图片胶囊（图标 + 文件名 + 可读大小 + 移除 ×）。
+fn find_html_tag_end_quote_aware(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn is_img_open_tag(tag_inner: &str) -> bool {
+    let trimmed = tag_inner.trim_start();
+    if trimmed.len() < 3 || !trimmed[..3].eq_ignore_ascii_case("img") {
+        return false;
+    }
+    match trimmed.as_bytes().get(3) {
+        None => true,
+        Some(b) => b.is_ascii_whitespace() || *b == b'/',
+    }
+}
+
+fn html_attr_value_is_inline_placeholder(tag_inner: &str) -> bool {
+    let bytes = tag_inner.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    // 跳过标签名 `img`
+    while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'/' {
+        i += 1;
+    }
+    while i < len {
+        while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let name_start = i;
+        while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' && bytes[i] != b'/' {
+            i += 1;
+        }
+        let name_end = i;
+        if name_end == name_start {
+            i += 1;
+            continue;
+        }
+        let name = &tag_inner[name_start..name_end];
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let (val_start, val_end, next_i) = if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let q = bytes[i];
+            let vs = i + 1;
+            let mut j = vs;
+            while j < len && bytes[j] != q {
+                j += 1;
+            }
+            if j >= len {
+                return false;
+            }
+            (vs, j, j + 1)
+        } else {
+            let vs = i;
+            let mut j = vs;
+            while j < len && !bytes[j].is_ascii_whitespace() && bytes[j] != b'>' {
+                j += 1;
+            }
+            let ve = if j > vs && bytes[j - 1] == b'/' {
+                j - 1
+            } else {
+                j
+            };
+            (vs, ve, j)
+        };
+        if name.eq_ignore_ascii_case("src") {
+            let val = tag_inner[val_start..val_end].trim();
+            return val.len() > "kitemail-inline://".len()
+                && val[.."kitemail-inline://".len()].eq_ignore_ascii_case("kitemail-inline://");
+        }
+        i = next_i;
+    }
+    false
+}
+
+fn strip_all_inline_image_placeholders(body: &str) -> String {
+    const MD_PREFIX: &str = "](kitemail-inline://";
+    let mut after_md = String::with_capacity(body.len());
+    let mut rest = body;
+    while let Some(mid_pos) = rest.find(MD_PREFIX) {
+        let after_prefix = &rest[mid_pos + MD_PREFIX.len()..];
+        let digits_len = after_prefix
+            .bytes()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        let closes_paren = after_prefix.as_bytes().get(digits_len) == Some(&b')');
+        if digits_len > 0 && closes_paren {
+            let before = &rest[..mid_pos];
+            if let Some(open_pos) = before.rfind("![") {
+                let alt = &before[open_pos + 2..];
+                if !alt.contains('\n') && !alt.contains(']') {
+                    after_md.push_str(&before[..open_pos]);
+                    rest = &after_prefix[digits_len + 1..];
+                    continue;
+                }
+            }
+        }
+        let end = mid_pos + MD_PREFIX.len();
+        after_md.push_str(&rest[..end]);
+        rest = &rest[end..];
+    }
+    after_md.push_str(rest);
+
+    let bytes = after_md.as_bytes();
+    let mut out = String::with_capacity(after_md.len());
+    let mut cursor = 0usize;
+    while cursor < after_md.len() {
+        let Some(rel_lt) = after_md[cursor..].find('<') else {
+            out.push_str(&after_md[cursor..]);
+            break;
+        };
+        let tag_start = cursor + rel_lt;
+        out.push_str(&after_md[cursor..tag_start]);
+        let Some(tag_end) = find_html_tag_end_quote_aware(bytes, tag_start + 1) else {
+            out.push_str(&after_md[tag_start..]);
+            break;
+        };
+        let inner = &after_md[tag_start + 1..tag_end];
+        if is_img_open_tag(inner) && html_attr_value_is_inline_placeholder(inner) {
+            cursor = tag_end + 1;
+            continue;
+        }
+        out.push_str(&after_md[tag_start..=tag_end]);
+        cursor = tag_end + 1;
+    }
+    out
+}
+
+/// 统计当前可见字符数（供底栏状态位展示，排除 `kitemail-inline://{id}` 与 `<img src="kitemail-inline://...">` 占位符及空白干扰）。
+fn compose_visible_char_count(body: &str) -> usize {
+    strip_all_inline_image_placeholders(body)
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .count()
+}
+
+/// 内联图片胶囊（22×22 真实缩略图 + 文件名 + 可读大小 + 点击预览 + 转为附件 + 移除 ×）。
 fn inline_image_pill(
-    img: &ComposeInlineImage,
+    inline_img: &ComposeInlineImage,
     p: &theme::HylkiPalette,
     cx: &mut Context<HylkiApp>,
 ) -> gpui_kit::AnyElement {
-    let id = img.id;
-    let filename = img.filename.clone();
-    let size_label = format_inline_image_size(img.bytes.len());
+    let id = inline_img.id;
+    let filename = inline_img.filename.clone();
+    let size_label = format_inline_image_size(inline_img.bytes.len());
     let bg = p.accent_soft();
     let fg = p.text;
     let muted_fg = p.text_muted;
     let border = p.border;
-    let hover_bg = p.accent.opacity(0.24);
+    let thumb_el = if let Some(handle) = cached_inline_image_handle(inline_img) {
+        div()
+            .w(px(22.0))
+            .h(px(22.0))
+            .flex_shrink_0()
+            .rounded(px(9999.0))
+            .overflow_hidden()
+            .border_1()
+            .border_color(border.opacity(0.6))
+            .child(img(handle).size_full().object_fit(ObjectFit::Cover))
+            .into_any_element()
+    } else {
+        h_flex()
+            .w(px(22.0))
+            .h(px(22.0))
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .rounded(px(9999.0))
+            .bg(p.surface)
+            .border_1()
+            .border_color(border.opacity(0.6))
+            .child(
+                Icon::new(IconName::Image)
+                    .with_size(px(12.0))
+                    .text_color(muted_fg),
+            )
+            .into_any_element()
+    };
+    let preview_tip = tr("点击预览图片", "Click to preview image");
+
     h_flex()
         .id(("inline-img-pill", id as usize))
         .items_center()
         .gap_1()
-        .pl_2()
+        .min_h(px(28.0))
+        .pl_1()
         .pr_1()
         .py_0p5()
         .rounded(px(9999.0))
@@ -1087,41 +1510,55 @@ fn inline_image_pill(
         .border_color(border)
         .bg(bg)
         .child(
-            Icon::new(IconName::Image)
-                .with_size(px(12.0))
-                .text_color(muted_fg),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(fg)
-                .max_w(px(180.0))
-                .truncate()
-                .child(SharedString::from(filename)),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(muted_fg)
-                .child(SharedString::from(format!("({size_label})"))),
-        )
-        .child(
-            div()
-                .id(("inline-img-remove", id as usize))
-                .px_1()
-                .rounded(px(4.0))
-                .text_xs()
-                .text_color(fg)
+            h_flex()
+                .id(("inline-img-preview", id as usize))
+                .items_center()
+                .gap_1p5()
+                .pr_0p5()
+                .rounded(px(9999.0))
                 .cursor_pointer()
-                .hover(move |s| s.bg(hover_bg))
+                .tooltip(move |window, cx| Tooltip::new(preview_tip).build(window, cx))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, _, window, cx| {
-                        this.remove_compose_inline_image(id, window, cx);
-                        cx.stop_propagation();
+                    cx.listener(move |this, _, _, cx| {
+                        this.set_compose_inline_image_preview(Some(id), cx);
                     }),
                 )
-                .child(SharedString::from("×")),
+                .child(thumb_el)
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(fg)
+                        .max_w(px(180.0))
+                        .truncate()
+                        .child(SharedString::from(filename)),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted_fg)
+                        .child(SharedString::from(format!("({size_label})"))),
+                ),
+        )
+        .child(
+            Button::new(("inline-img-to-att", id as usize))
+                .ghost()
+                .compact()
+                .icon(IconName::Paperclip)
+                .tooltip(tr("转为普通附件", "Send as Attachment Instead"))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.convert_inline_image_to_attachment(id, window, cx);
+                })),
+        )
+        .child(
+            Button::new(("inline-img-remove", id as usize))
+                .ghost()
+                .compact()
+                .icon(IconName::X)
+                .tooltip(tr("移除图片", "Remove image"))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.remove_compose_inline_image(id, window, cx);
+                })),
         )
         .into_any_element()
 }
@@ -1234,12 +1671,40 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
         })
         .collect();
 
+    let body_char_count = compose_visible_char_count(app.compose_body.read(cx).value().as_ref());
+    let mut attachments_all_loaded = true;
+    let mut attachments_total_bytes: u64 = 0;
     let attachment_chips: Vec<gpui_kit::AnyElement> = app
         .compose_attachments
         .iter()
         .enumerate()
-        .map(|(idx, path)| attachment_chip(idx, path, cx).into_any_element())
+        .map(|(idx, path)| {
+            let meta = cached_attachment_meta(path, cx);
+            match meta {
+                AttachmentMetaState::Loading => attachments_all_loaded = false,
+                AttachmentMetaState::Available(len) => {
+                    attachments_total_bytes = attachments_total_bytes.saturating_add(len);
+                }
+                AttachmentMetaState::Unavailable => {}
+            }
+            attachment_chip(idx, path, meta, app.compose_format, &p, cx)
+        })
         .collect();
+    let attachment_count = app.compose_attachments.len();
+    let attachments_over_limit =
+        attachments_all_loaded && attachments_total_bytes > ATTACHMENT_WARN_THRESHOLD_BYTES;
+    let attachment_summary_text = if attachments_all_loaded {
+        let total_label = kitemail_mail_core::cloud_nextcloud::human_size(attachments_total_bytes);
+        if current_locale() == UiLocale::EnUs {
+            format!("{attachment_count} attachment(s) · {total_label}")
+        } else {
+            format!("共 {attachment_count} 个附件 · {total_label}")
+        }
+    } else if current_locale() == UiLocale::EnUs {
+        format!("{attachment_count} attachment(s)")
+    } else {
+        format!("共 {attachment_count} 个附件")
+    };
 
     let inline_image_pills: Vec<gpui_kit::AnyElement> = app
         .compose_session
@@ -1787,29 +2252,33 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
             };
             el.child(banner)
         })
-        // 信头表单区：发件人（多账号行内切换）+ 收件人（右侧「抄送 / 密送」小按钮）+ 可选 Cc / Bcc + 主题。
-        // 多行展开或窗口较矮时信头区自身滚动，保证下方正文编辑区仍有可用高度。
-        .child(
-            v_flex()
-                .flex_shrink_0()
-                .min_h_0()
-                .max_h(gpui_kit::relative(0.46))
-                .overflow_y_scrollbar()
-                .rounded(px(8.0))
-                .border_1()
-                .border_color(p.border)
-                .bg(p.surface)
-                .px_3()
-                .gap_0p5()
+        // 信头表单区：默认自然高度贴合内容（严禁包裹 overflow_y_scrollbar 避免 46% 空白），
+        // 仅在展开 Cc/Bcc、收件人胶囊 > 6 个或自动补全展开时启用原生可滚动容器（上限 46%）。
+        .child({
+            let needs_header_scroll = app.compose_show_cc_bcc
+                || app.compose_to_pills.len() > 6
+                || app.compose_autocomplete_field.is_some();
+            let header_card = v_flex()
+                .w_full()
+                .px_3p5()
+                .py_0p5()
+                .when(!needs_header_scroll, |card| {
+                    card.flex_shrink_0()
+                        .rounded(px(10.0))
+                        .border_1()
+                        .border_color(p.border)
+                        .bg(p.surface)
+                })
                 .when(!app.demo_mode && app.accounts.is_empty(), |form| {
                     form.child(
                         h_flex()
                             .items_center()
                             .justify_between()
                             .gap_2()
+                            .min_h(px(34.0))
                             .border_b_1()
-                            .border_color(p.border)
-                            .py_1p5()
+                            .border_color(p.border.opacity(0.55))
+                            .py_1()
                             .child(
                                 div()
                                     .text_xs()
@@ -1847,6 +2316,10 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                     );
                     let (pgp_sign_on, pgp_encrypt_on, pgp_policy) =
                         app.compose_effective_pgp_state();
+                    let pgp_active = pgp_policy
+                        != kitemail_mail_core::pgp::PgpOutboundPolicy::Never
+                        && (pgp_sign_on || pgp_encrypt_on || openpgp_badge.is_some());
+                    let show_pgp_row = pgp_active || app.compose_session.compose_pgp_expanded;
                     let sign_disabled =
                         pgp_policy == kitemail_mail_core::pgp::PgpOutboundPolicy::Never;
                     let encrypt_disabled =
@@ -1895,15 +2368,17 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                         v_flex()
                             .w_full()
                             .gap_1()
+                            .min_h(px(34.0))
                             .border_b_1()
-                            .border_color(p.border)
-                            .py_1()
+                            .border_color(p.border.opacity(0.55))
+                            .py_0p5()
                             .child(
                                 h_flex()
                                     .w_full()
                                     .items_center()
                                     .flex_wrap()
                                     .gap_2()
+                                    .min_h(px(32.0))
                                     .child(
                                         div()
                                             .w(px(LABEL_WIDTH))
@@ -1921,78 +2396,100 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                                             .children(account_pills),
                                     )
                                     // WP-10-2：发件身份下拉（账号默认身份 + 别名 + 自定义）。
-                                    .child(compose_from_control(app, cx.entity(), &p, cx)),
+                                    .child(compose_from_control(app, cx.entity(), &p, cx))
+                                    .child(
+                                        Button::new("compose-pgp-expand")
+                                            .ghost()
+                                            .compact()
+                                            .icon(IconName::Lock)
+                                            .selected(show_pgp_row)
+                                            .when(
+                                                pgp_active
+                                                    || app.compose_session.compose_pgp_expanded,
+                                                |b| b.text_color(p.accent),
+                                            )
+                                            .tooltip(tr(
+                                                "OpenPGP 签名与加密选项",
+                                                "OpenPGP signing & encryption options",
+                                            ))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toggle_compose_pgp_expanded(cx);
+                                            })),
+                                    ),
                             )
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .pl(px(LABEL_WIDTH + 8.0))
-                                    .child(
-                                        Button::new("compose-pgp-toggle-sign")
-                                            .outline()
-                                            .compact()
-                                            .text_xs()
-                                            .selected(pgp_sign_on)
-                                            .disabled(sign_disabled)
-                                            .when(pgp_sign_on && !sign_disabled, |b| {
-                                                b.text_color(p.accent)
-                                            })
-                                            .tooltip(sign_tooltip)
-                                            .label(if sign_disabled {
-                                                tr("✒ 签名(已禁用)", "✒ Sign (Disabled)")
-                                            } else if pgp_sign_on {
-                                                tr("✒ 签名 ✓", "✒ Sign ✓")
-                                            } else {
-                                                tr("✒ 签名", "✒ Sign")
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.toggle_compose_pgp_sign(cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("compose-pgp-toggle-encrypt")
-                                            .outline()
-                                            .compact()
-                                            .text_xs()
-                                            .selected(pgp_encrypt_on)
-                                            .disabled(encrypt_disabled)
-                                            .when(pgp_encrypt_on, |b| b.text_color(p.accent))
-                                            .tooltip(encrypt_tooltip)
-                                            .label(if sign_disabled {
-                                                tr("🔐 加密(已禁用)", "🔐 Encrypt (Disabled)")
-                                            } else if pgp_encrypt_on {
-                                                tr("🔐 加密 ✓", "🔐 Encrypt ✓")
-                                            } else {
-                                                tr("🔐 加密", "🔐 Encrypt")
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.toggle_compose_pgp_encrypt(cx);
-                                            })),
-                                    )
-                                    .when_some(openpgp_badge, |row, (label, is_encrypt)| {
-                                        row.child(
-                                            Button::new("compose-openpgp-badge")
+                            .when(show_pgp_row, |col| {
+                                col.child(
+                                    h_flex()
+                                        .w_full()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .pl(px(LABEL_WIDTH + 8.0))
+                                        .pb_1()
+                                        .child(
+                                            Button::new("compose-pgp-toggle-sign")
                                                 .outline()
                                                 .compact()
                                                 .text_xs()
-                                                .tooltip(tr(
-                                                    "点击打开 OpenPGP 设置",
-                                                    "Open OpenPGP settings",
-                                                ))
-                                                .when(is_encrypt, |b| b.text_color(p.accent))
-                                                .label(label)
+                                                .selected(pgp_sign_on)
+                                                .disabled(sign_disabled)
+                                                .when(pgp_sign_on && !sign_disabled, |b| {
+                                                    b.text_color(p.accent)
+                                                })
+                                                .tooltip(sign_tooltip)
+                                                .label(if sign_disabled {
+                                                    tr("✒ 签名(已禁用)", "✒ Sign (Disabled)")
+                                                } else if pgp_sign_on {
+                                                    tr("✒ 签名 ✓", "✒ Sign ✓")
+                                                } else {
+                                                    tr("✒ 签名", "✒ Sign")
+                                                })
                                                 .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.open_settings_on_tab(
-                                                        crate::ui::preferences::PrefTab::OpenPgp,
-                                                        cx,
-                                                    );
+                                                    this.toggle_compose_pgp_sign(cx);
                                                 })),
                                         )
-                                    }),
-                            ),
+                                        .child(
+                                            Button::new("compose-pgp-toggle-encrypt")
+                                                .outline()
+                                                .compact()
+                                                .text_xs()
+                                                .selected(pgp_encrypt_on)
+                                                .disabled(encrypt_disabled)
+                                                .when(pgp_encrypt_on, |b| b.text_color(p.accent))
+                                                .tooltip(encrypt_tooltip)
+                                                .label(if sign_disabled {
+                                                    tr("🔐 加密(已禁用)", "🔐 Encrypt (Disabled)")
+                                                } else if pgp_encrypt_on {
+                                                    tr("🔐 加密 ✓", "🔐 Encrypt ✓")
+                                                } else {
+                                                    tr("🔐 加密", "🔐 Encrypt")
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.toggle_compose_pgp_encrypt(cx);
+                                                })),
+                                        )
+                                        .when_some(openpgp_badge, |row, (label, is_encrypt)| {
+                                            row.child(
+                                                Button::new("compose-openpgp-badge")
+                                                    .outline()
+                                                    .compact()
+                                                    .text_xs()
+                                                    .tooltip(tr(
+                                                        "点击打开 OpenPGP 设置",
+                                                        "Open OpenPGP settings",
+                                                    ))
+                                                    .when(is_encrypt, |b| b.text_color(p.accent))
+                                                    .label(label)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.open_settings_on_tab(
+                                                            crate::ui::preferences::PrefTab::OpenPgp,
+                                                            cx,
+                                                        );
+                                                    })),
+                                            )
+                                        }),
+                                )
+                            }),
                     )
                     .when_some(
                         app.compose_field_errors.from_addr.clone(),
@@ -2009,35 +2506,24 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                     )
                 })
                 .child(
-                    recipient_row(ComposeAddressField::To, app, &p, cx)
-                        .child(
-                            Button::new("toggle-cc-bcc")
-                                .ghost()
-                                .compact()
-                                .text_xs()
-                                .label(if app.compose_show_cc_bcc {
-                                    tr("收起抄送/密送/Reply-To", "Hide Cc / Bcc / Reply-To")
-                                } else {
-                                    tr("抄送 / 密送 / Reply-To", "Cc / Bcc / Reply-To")
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_compose_cc_bcc(cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("compose-mail-merge-csv")
-                                .ghost()
-                                .compact()
-                                .text_xs()
-                                .label(tr("CSV 邮件合并", "CSV Mail Merge"))
-                                .tooltip(tr(
-                                    "导入 CSV 表格并使用 {{字段}} 占位符批量生成个性化邮件",
-                                    "Import a CSV table and generate personalized messages using {{field}} placeholders",
-                                ))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.pick_mail_merge_csv(cx);
-                                })),
-                        ),
+                    recipient_row(ComposeAddressField::To, app, &p, cx).child(
+                        Button::new("toggle-cc-bcc")
+                            .ghost()
+                            .compact()
+                            .text_xs()
+                            .tooltip(tr(
+                                "展开或收起抄送、密送与 Reply-To",
+                                "Toggle Cc, Bcc, and Reply-To",
+                            ))
+                            .label(if app.compose_show_cc_bcc {
+                                tr("收起抄送/密送", "Hide Cc/Bcc")
+                            } else {
+                                tr("抄送 / 密送", "Cc / Bcc")
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_compose_cc_bcc(cx);
+                            })),
+                    ),
                 )
                 .when_some(app.compose_field_errors.to.clone(), |form, err| {
                     form.child(
@@ -2076,7 +2562,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                         })
                         .children(bcc_suggestions)
                         // WP-10-2：Reply-To 行（对应原版 `reply_to_row`，默认折叠）。
-                        .child(header_row("Reply-To", &app.compose_reply_to, &p))
+                        .child(header_row("Reply-To", &app.compose_reply_to, &p, true, false))
                         .when_some(app.compose_field_errors.reply_to.clone(), |el, err| {
                             el.child(
                                 div()
@@ -2088,8 +2574,31 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                             )
                         })
                 })
-                .child(header_row(tr("主题", "Subject"), &app.compose_subject, &p)),
-        )
+                .child(header_row(
+                    tr("主题", "Subject"),
+                    &app.compose_subject,
+                    &p,
+                    false,
+                    true,
+                ));
+
+            if needs_header_scroll {
+                v_flex()
+                    .id("compose-header-scroll")
+                    .flex_shrink_0()
+                    .w_full()
+                    .max_h(gpui_kit::relative(0.46))
+                    .overflow_y_scroll()
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_color(p.border)
+                    .bg(p.surface)
+                    .child(header_card)
+                    .into_any_element()
+            } else {
+                header_card.into_any_element()
+            }
+        })
         // WP-10-5 定时发送：自定义时间输入行（预设时间直接从顶栏时钟下拉里选）。
         .when(app.compose_schedule_open, |el| {
             el.child(
@@ -2199,63 +2708,48 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                     }),
             )
         })
-        // F-4：草稿自动保存常驻小字提示（右对齐，自动保存成功后出现）。
-        .when_some(app.compose_autosaved_at.clone(), |el, saved_at| {
-            el.child(
-                h_flex()
-                    .justify_end()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        Icon::new(IconName::Check)
-                            .with_size(px(12.0))
-                            .text_color(muted_fg),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted_fg)
-                            .child(SharedString::from(if current_locale() == UiLocale::EnUs {
-                                format!("Draft auto-saved {saved_at}")
-                            } else {
-                                format!("草稿已自动保存 {saved_at}")
-                            })),
-                    ),
-            )
-        })
-        // CSV 邮件合并提示独立于草稿自动保存时间，明确告知当前只是单行预览/填充。
-        .when_some(mail_merge_notice, |el, notice| {
-            el.child(
-                h_flex()
-                    .justify_end()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        Icon::new(IconName::Info)
-                            .with_size(px(12.0))
-                            .text_color(muted_fg),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted_fg)
-                            .child(notice),
-                    ),
-            )
-        })
-        // 附件芯片条。
+        // 附件芯片条与总大小汇总（超 20 MB 时温和提醒）。
         .when(!app.compose_attachments.is_empty(), |el| {
-            el.child(h_flex().gap_2().flex_wrap().children(attachment_chips))
+            let summary_fg = if attachments_over_limit {
+                p.warning
+            } else {
+                muted_fg
+            };
+            let warn_tip = tr(
+                "附件总大小超过 20 MB，可能超过部分邮箱的单封发送限制",
+                "Total attachment size exceeds 20 MB and may exceed some mail providers' limits",
+            );
+            el.child(
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .items_center()
+                    .children(attachment_chips)
+                    .child(
+                        div()
+                            .id("compose-att-summary")
+                            .text_xs()
+                            .text_color(summary_fg)
+                            .when(attachments_over_limit, |d| {
+                                d.font_weight(FontWeight::MEDIUM)
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(warn_tip).build(window, cx)
+                                    })
+                            })
+                            .child(SharedString::from(attachment_summary_text)),
+                    ),
+            )
         })
         // 正文编辑区填满工具条下方的空间，并保留最小可编辑高度。
         .child(
             v_flex()
                 .flex_1()
                 .min_h(px(120.0))
-                .rounded(px(8.0))
+                .rounded(px(10.0))
                 .border_1()
                 .border_color(p.border)
                 .bg(p.surface)
+                .overflow_hidden()
                 .child(compose_format_bar(app, &p, cx))
                 .child(
                     v_flex()
@@ -2271,20 +2765,103 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                             .flex_wrap()
                             .items_center()
                             .gap_1p5()
-                            .px_2()
+                            .px_2p5()
                             .py_1p5()
                             .border_t_1()
-                            .border_color(p.border)
+                            .border_color(p.border.opacity(0.6))
                             .children(inline_image_pills),
                     )
-                }),
+                })
+                // 紧凑底栏：左侧草稿自动保存时间与 CSV 邮件合并提示，右侧字数与快捷提示。
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .min_h(px(28.0))
+                        .px_3()
+                        .py_1()
+                        .gap_3()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .border_t_1()
+                        .border_color(p.border.opacity(0.6))
+                        .bg(p.canvas.opacity(0.35))
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_2p5()
+                                .min_w_0()
+                                .flex_wrap()
+                                .when_some(app.compose_autosaved_at.clone(), |row, saved_at| {
+                                    row.child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                Icon::new(IconName::Check)
+                                                    .with_size(px(12.0))
+                                                    .text_color(muted_fg),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted_fg)
+                                                    .child(SharedString::from(
+                                                        if current_locale() == UiLocale::EnUs {
+                                                            format!("Draft auto-saved {saved_at}")
+                                                        } else {
+                                                            format!("草稿已自动保存 {saved_at}")
+                                                        },
+                                                    )),
+                                            ),
+                                    )
+                                })
+                                .when_some(mail_merge_notice, |row, notice| {
+                                    row.child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                Icon::new(IconName::Info)
+                                                    .with_size(px(12.0))
+                                                    .text_color(muted_fg),
+                                            )
+                                            .child(div().text_xs().text_color(muted_fg).child(notice)),
+                                    )
+                                }),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted_fg)
+                                        .child(SharedString::from(
+                                            if current_locale() == UiLocale::EnUs {
+                                                format!("{body_char_count} chars")
+                                            } else {
+                                                format!("{body_char_count} 字")
+                                            },
+                                        )),
+                                )
+                                .child(div().text_xs().text_color(muted_fg).child(tr(
+                                    "Ctrl+Enter 发送 · 支持粘贴截图与文件",
+                                    "Ctrl+Enter to send · Paste images or files",
+                                ))),
+                        ),
+                ),
         )
         .into_any_element()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{compose_openpgp_badge, compose_openpgp_badge_with_override};
+    use super::{
+        compose_openpgp_badge, compose_openpgp_badge_with_override, compose_visible_char_count,
+    };
     use kitemail_mail_core::config::{AppPreferences, PgpKeyEntry};
     use kitemail_mail_core::pgp::OutboundPgpOverride;
 
@@ -2371,6 +2948,31 @@ mod tests {
                 },
             ),
             None
+        );
+    }
+
+    #[test]
+    fn compose_visible_char_count_ignores_placeholders_and_whitespace() {
+        assert_eq!(compose_visible_char_count(""), 0);
+        assert_eq!(compose_visible_char_count("   \n\t\r\n  "), 0);
+        assert_eq!(compose_visible_char_count("你好 world"), 7);
+        assert_eq!(
+            compose_visible_char_count("![截图-1](kitemail-inline://1)"),
+            0
+        );
+        assert_eq!(
+            compose_visible_char_count("你好 ![截图-1](kitemail-inline://1) 世界！"),
+            5
+        );
+        assert_eq!(
+            compose_visible_char_count(r#"<img src="kitemail-inline://1" alt="图">"#),
+            0
+        );
+        assert_eq!(
+            compose_visible_char_count(
+                r#"前文 <img alt="a>b" src='KITEMAIL-INLINE://42' /> 后文![图](kitemail-inline://7)"#
+            ),
+            4
         );
     }
 }
