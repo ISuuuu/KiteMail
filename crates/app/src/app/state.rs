@@ -1588,6 +1588,12 @@ pub(crate) struct ComposeSession {
     /// 本次写信会话内存中的内联图片列表（发送与预览时按 `kitemail-inline://{id}` 解析）。
     pub(crate) inline_images: Vec<ComposeInlineImage>,
     pub(crate) next_inline_image_id: u32,
+    /// 用户是否主动展开了发件人行下方的 OpenPGP 签名/加密控制行（无密钥时默认折叠）。
+    #[allow(dead_code)]
+    pub(crate) compose_pgp_expanded: bool,
+    /// 当前正在放大预览的内联图片 ID（供 C-05/C-06 灯箱使用，新会话自动清空）。
+    #[allow(dead_code)]
+    pub(crate) inline_image_preview_id: Option<u32>,
 }
 
 /// 附件抽屉图片灯箱的加载状态机（对齐附件总览预览，避免失败后永久停在加载中）。

@@ -350,6 +350,23 @@ impl HylkiApp {
                 return;
             }
         }
+        if !self.demo_mode && !self.compose_attachments.is_empty() {
+            let missing = find_unreadable_attachments(&self.compose_attachments);
+            if !missing.is_empty() {
+                self.push_compose_or_main_toast(
+                    "compose-missing-attachments",
+                    ToastKind::Error,
+                    format!(
+                        "以下附件文件不存在或无法读取，请移除后重试：{}",
+                        missing.join("、")
+                    ),
+                    None,
+                    cx,
+                );
+                cx.notify();
+                return;
+            }
+        }
         if let Some(reminder) = evaluate_pre_send_confirmation(
             check_attachments,
             check_empty_subject,
@@ -375,6 +392,11 @@ impl HylkiApp {
             SendTiming::DelaySecs(delay_secs)
         };
 
+        let materialized_body = materialize_inline_images_for_draft(
+            &body,
+            self.compose_format,
+            &self.compose_session.inline_images,
+        );
         let token = self.compose_session.next_send_token;
         self.compose_session.next_send_token =
             self.compose_session.next_send_token.wrapping_add(1).max(1);
@@ -386,7 +408,7 @@ impl HylkiApp {
                 cc,
                 bcc,
                 subject,
-                body,
+                body: materialized_body,
                 in_reply_to: self.compose_session.compose_in_reply_to.clone(),
                 from_addr: self.compose_from_addr.clone(),
                 reply_to: self.compose_reply_to.read(cx).value().to_string(),
@@ -935,14 +957,6 @@ impl HylkiApp {
         self.compose_session.compose_draft_id = None;
         self.compose_session.compose_in_reply_to = pending.draft.in_reply_to.clone();
         self.compose_attachments = pending.draft.attachment_paths.clone();
-        self.compose_session.inline_images = pending.inline_images.clone();
-        self.compose_session.next_inline_image_id = pending
-            .inline_images
-            .iter()
-            .map(|img| img.id)
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1);
         self.begin_compose_autosave_tracking();
         self.compose_show_cc_bcc = !pending.draft.cc.trim().is_empty()
             || !pending.draft.bcc.trim().is_empty()
@@ -957,8 +971,25 @@ impl HylkiApp {
             .update(cx, |s, cx| s.set_value(draft.subject.clone(), window, cx));
         self.compose_format = ComposeFormat::from_str_lossy(&draft.body_format);
         self.compose_quoted_html = None;
-        self.compose_body
-            .update(cx, |s, cx| s.set_value(draft.body.clone(), window, cx));
+        let (hydrated_body, hydrated_images, next_inline_id) =
+            hydrate_inline_images_from_draft(&draft.body, self.compose_format);
+        if !hydrated_images.is_empty() {
+            self.compose_session.inline_images = hydrated_images;
+            self.compose_session.next_inline_image_id = next_inline_id;
+            self.compose_body
+                .update(cx, |s, cx| s.set_value(hydrated_body, window, cx));
+        } else {
+            self.compose_session.inline_images = pending.inline_images.clone();
+            self.compose_session.next_inline_image_id = pending
+                .inline_images
+                .iter()
+                .map(|img| img.id)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1);
+            self.compose_body
+                .update(cx, |s, cx| s.set_value(draft.body.clone(), window, cx));
+        }
         self.compose_confirm_discard = false;
         // WP-10-4：撤销发送回填的邮件整栏呈现（没有原邮件可对照）。
         self.begin_compose_session(false, cx);
@@ -1013,4 +1044,50 @@ pub(crate) fn evaluate_pre_send_confirmation(
         });
     }
     None
+}
+
+/// 发送前校验附件路径是否存在且可读（返回不可读附件的文件名或路径列表）。
+pub(crate) fn find_unreadable_attachments(paths: &[String]) -> Vec<String> {
+    paths
+        .iter()
+        .filter(|p| !std::fs::metadata(p).map(|m| m.is_file()).unwrap_or(false))
+        .map(|p| {
+            std::path::Path::new(p)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(p.as_str())
+                .to_string()
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::find_unreadable_attachments;
+
+    #[test]
+    fn find_unreadable_attachments_detects_missing_and_directories() {
+        let base = std::env::temp_dir().join(format!(
+            "kitemail-c03-att-check-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let dir = base.join("subdir");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let existing_file = base.join("report.pdf");
+        std::fs::write(&existing_file, b"ok").expect("write temp file");
+        let missing_file = base.join("missing.docx");
+
+        assert!(find_unreadable_attachments(&[]).is_empty());
+
+        let result = find_unreadable_attachments(&[
+            existing_file.to_string_lossy().to_string(),
+            missing_file.to_string_lossy().to_string(),
+            dir.to_string_lossy().to_string(),
+        ]);
+        assert_eq!(result, vec!["missing.docx", "subdir"]);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

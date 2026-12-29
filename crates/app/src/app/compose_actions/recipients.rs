@@ -93,6 +93,18 @@ impl HylkiApp {
         self.compose_preview = false;
         self.compose_body
             .update(cx, |state, cx| state.replace_all(converted, window, cx));
+        if to == ComposeFormat::Plain && !self.compose_session.inline_images.is_empty() {
+            let dropped = self.compose_session.inline_images.len();
+            self.clear_compose_inline_images();
+            self.compose_session.inline_image_preview_id = None;
+            self.push_compose_or_main_toast(
+                "compose-inline-cleared-plain",
+                ToastKind::Info,
+                format!("已切换为纯文本模式，{dropped} 张内联图片已移除（如需发送图片请使用附件）"),
+                None,
+                cx,
+            );
+        }
         // `replace_all` 是静默写入（不触发 Change 事件），自动保存要手动续上。
         self.schedule_draft_autosave(cx);
         self.compose_body.focus_handle(cx).focus(window, cx);
