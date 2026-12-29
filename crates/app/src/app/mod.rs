@@ -359,13 +359,20 @@ impl HylkiApp {
         })
         .detach();
 
-        let compose_to =
-            cx.new(|cx| InputState::new(window, cx).placeholder("收件人：name@example.com"));
-        let compose_cc = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("抄送：cc1@example.com, cc2@example.com")
+        let compose_to = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(crate::i18n::tr(
+                "输入收件人邮箱…",
+                "Recipients (name@example.com)",
+            ))
         });
-        let compose_bcc =
-            cx.new(|cx| InputState::new(window, cx).placeholder("密送：bcc@example.com"));
+        let compose_cc = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(crate::i18n::tr("输入抄送邮箱…", "Cc recipients…"))
+        });
+        let compose_bcc = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(crate::i18n::tr("输入密送邮箱…", "Bcc recipients…"))
+        });
         cx.subscribe(&compose_to, |this, _input, event: &InputEvent, cx| {
             this.on_recipient_input_event(ComposeAddressField::To, event, cx);
         })
@@ -379,21 +386,36 @@ impl HylkiApp {
         })
         .detach();
         let compose_subject = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("主题：输入邮件主题（支持中文 IME）")
+            InputState::new(window, cx).placeholder(crate::i18n::tr("输入邮件主题…", "Subject…"))
         });
         // WP-10-2：Reply-To 行（默认折叠在「抄送 / 密送 / Reply-To」开关之后）。
         let compose_reply_to = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Reply-To：回信转发到该地址（可留空）")
+            InputState::new(window, cx).placeholder(crate::i18n::tr(
+                "回信转发到该地址（可留空）",
+                "Reply-To address (optional)",
+            ))
         });
         // WP-10-2：自定义 From 手输框（对应原版 `custom_from_row`）。
-        let compose_from =
-            cx.new(|cx| InputState::new(window, cx).placeholder("发件人：自定义 Name <addr>"));
+        let compose_from = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(crate::i18n::tr(
+                "自定义发件人：Name <addr>",
+                "Custom sender: Name <addr>",
+            ))
+        });
         // WP-10-5：定时发送的自定义时间（默认收起，点「自定义时间…」才展开）。
-        let compose_schedule_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("定时发送时间：2026-11-23 08:00"));
+        let compose_schedule_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(crate::i18n::tr(
+                "定时发送时间：YYYY-MM-DD HH:MM",
+                "Schedule time: YYYY-MM-DD HH:MM",
+            ))
+        });
         // WP-10-5：保存模板时的名称输入框（默认取主题）。
-        let compose_template_name =
-            cx.new(|cx| InputState::new(window, cx).placeholder("模板名称（例如：客户回访）"));
+        let compose_template_name = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(crate::i18n::tr(
+                "模板名称（例如：客户回访）",
+                "Template name (e.g., Follow-up)",
+            ))
+        });
         // WP-10-5：模板名称回车即保存（与「保存」按钮同一条路径）。
         cx.subscribe(
             &compose_template_name,
@@ -414,14 +436,32 @@ impl HylkiApp {
             },
         )
         .detach();
-        let compose_body = cx.new(|cx| TextareaState::new(window, cx).placeholder("输入邮件正文"));
-        // F-4：主题 / 正文变更同样重置 5 秒防抖自动保存定时器。
-        cx.subscribe(&compose_subject, |this, _input, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                this.schedule_draft_autosave(cx);
-                cx.notify();
-            }
-        })
+        let compose_body = cx.new(|cx| {
+            TextareaState::new(window, cx).placeholder(crate::i18n::tr(
+                "输入邮件正文…（支持直接粘贴截图或文件）",
+                "Write your message… (paste images or files directly)",
+            ))
+        });
+        // F-4：主题 / 正文变更同样重置 5 秒防抖自动保存定时器；主题回车自动聚焦正文。
+        cx.subscribe(
+            &compose_subject,
+            |this, _input, event: &InputEvent, cx| match event {
+                InputEvent::Change => {
+                    this.schedule_draft_autosave(cx);
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    let handle = this.compose_window.unwrap_or(this.window_handle);
+                    let focus_handle = this.compose_body.focus_handle(cx);
+                    cx.defer(move |cx| {
+                        let _ = handle.update(cx, |_, win, cx| {
+                            focus_handle.focus(win, cx);
+                        });
+                    });
+                }
+                _ => {}
+            },
+        )
         .detach();
         cx.subscribe(&compose_body, |this, _input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
@@ -1073,6 +1113,8 @@ impl HylkiApp {
                 pgp_encrypt_override: None,
                 inline_images: Vec::new(),
                 next_inline_image_id: 1,
+                compose_pgp_expanded: false,
+                inline_image_preview_id: None,
             },
             reader_session: ReaderSession {
                 selected_detail_rev: 0,

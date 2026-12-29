@@ -25,10 +25,13 @@ impl HylkiApp {
         self.compose_format = ComposeFormat::from_str_lossy(&template.body_format);
         self.compose_quoted_html = None;
         self.compose_preview = false;
-        self.clear_compose_inline_images();
-        self.compose_body.update(cx, |s, cx| {
-            s.set_value(template.body_text.clone(), window, cx)
-        });
+        let (hydrated_body, hydrated_images, next_inline_id) =
+            hydrate_inline_images_from_draft(&template.body_text, self.compose_format);
+        self.compose_session.inline_images = hydrated_images;
+        self.compose_session.next_inline_image_id = next_inline_id;
+        self.compose_session.inline_image_preview_id = None;
+        self.compose_body
+            .update(cx, |s, cx| s.set_value(hydrated_body, window, cx));
         // 附件按路径去重合并，已在信里的不重复添加。
         for path in &template.attachment_paths {
             if !self.compose_attachments.contains(path) {
@@ -91,7 +94,11 @@ impl HylkiApp {
             cc_addr: self.compose_field_text(ComposeAddressField::Cc, cx),
             bcc_addr: self.compose_field_text(ComposeAddressField::Bcc, cx),
             subject: self.compose_subject.read(cx).value().to_string(),
-            body_text: self.compose_body.read(cx).value().to_string(),
+            body_text: materialize_inline_images_for_draft(
+                self.compose_body.read(cx).value().as_ref(),
+                self.compose_format,
+                &self.compose_session.inline_images,
+            ),
             body_format: self.compose_format.as_str().to_string(),
             attachment_paths: self.compose_attachments.clone(),
             created_at: chrono::Local::now().timestamp(),
@@ -165,6 +172,8 @@ impl HylkiApp {
         self.compose_preview = false;
         self.compose_session.pgp_sign_override = None;
         self.compose_session.pgp_encrypt_override = None;
+        self.compose_session.compose_pgp_expanded = false;
+        self.compose_session.inline_image_preview_id = None;
         if self.compose_detached {
             self.close_compose_window(cx);
         }
@@ -328,6 +337,8 @@ impl HylkiApp {
         self.compose_translation = None;
         self.compose_session.compose_translation_generation += 1;
         self.clear_compose_inline_images();
+        self.compose_session.compose_pgp_expanded = false;
+        self.compose_session.inline_image_preview_id = None;
         #[cfg(windows)]
         {
             if let Some((_, ref host)) = self.compose_preview_webview {
