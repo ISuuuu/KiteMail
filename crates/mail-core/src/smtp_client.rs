@@ -304,8 +304,10 @@ fn assemble_body(
     };
 
     let alternative = body_html.map(|html| {
+        let plain_fallback =
+            crate::markup::resolve_delivery_plain_text(body_text, Some(html.as_str()));
         let alternative = MultiPart::alternative()
-            .singlepart(SinglePart::plain(body_text.to_string()))
+            .singlepart(SinglePart::plain(plain_fallback))
             .singlepart(SinglePart::html(html));
         if inline_images.is_empty() {
             return alternative;
@@ -344,9 +346,13 @@ fn assemble_body(
                 .to_string();
             let bytes = std::fs::read(path)
                 .map_err(|e| format!("读取附件失败 ({}): {e}", path.display()))?;
-            let content_type = "application/octet-stream"
+            let content_type = crate::jmap::guess_mime_type(path)
                 .parse()
-                .expect("valid fallback mime");
+                .unwrap_or_else(|_| {
+                    "application/octet-stream"
+                        .parse()
+                        .expect("valid fallback mime")
+                });
             multipart = multipart.singlepart(Attachment::new(filename).body(bytes, content_type));
         }
         builder.multipart(multipart)
@@ -988,5 +994,76 @@ mod tests {
             ""
         )
         .is_err());
+    }
+
+    #[test]
+    fn assemble_body_infers_attachment_mime_and_sanitizes_plain_fallback() {
+        const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("kitemail-smtp-mime-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let _guard = TempDirGuard(dir.clone());
+
+        let pdf_path = dir.join("report.pdf");
+        let png_path = dir.join("shot.png");
+        std::fs::write(&pdf_path, b"%PDF-1.4\n").expect("write pdf");
+        std::fs::write(&png_path, b"\x89PNG\r\n\x1a\n").expect("write png");
+
+        let account = AccountConfig {
+            email: "me@example.com".to_string(),
+            display_name: "我".to_string(),
+            ..Default::default()
+        };
+        let builder = build_envelope(&account, "to@example.com", "", "", "MIME 测试", "", "", "")
+            .expect("envelope builds");
+        let raw_body_text = format!(
+            "请查收 ![内联图](data:image/png;base64,{PNG}) 和 ![占位](kitemail-inline://img-1)"
+        );
+        let html = format!(
+            r#"<p>请查收 <img src="data:image/png;base64,{PNG}" alt="内联图"> 和 <img src="kitemail-inline://img-1" alt="占位"></p>"#
+        );
+        let attachments = vec![
+            pdf_path.to_string_lossy().into_owned(),
+            png_path.to_string_lossy().into_owned(),
+        ];
+
+        let message = assemble_body(builder, &raw_body_text, Some(&html), &attachments)
+            .expect("body assembles");
+        let raw_bytes = message.formatted();
+        let raw = String::from_utf8(raw_bytes.clone()).expect("utf8 message");
+
+        assert!(
+            raw.contains("Content-Type: application/pdf"),
+            "PDF 附件 MIME 错误: {raw}"
+        );
+        assert!(
+            raw.contains("Content-Type: image/png"),
+            "PNG 附件 MIME 错误: {raw}"
+        );
+
+        let parsed = mail_parser::MessageParser::default()
+            .parse(&raw_bytes)
+            .expect("mime parses");
+        let plain_part = parsed.body_text(0).expect("plain text fallback exists");
+        assert!(plain_part.contains("请查收"), "{plain_part}");
+        assert!(plain_part.contains("内联图"), "{plain_part}");
+        assert!(plain_part.contains("占位"), "{plain_part}");
+        assert!(
+            !plain_part.contains("data:image"),
+            "text/plain 泄露了 data:image: {plain_part}"
+        );
+        assert!(
+            !plain_part.contains("kitemail-inline://"),
+            "text/plain 泄露了 kitemail-inline://: {plain_part}"
+        );
     }
 }

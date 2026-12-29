@@ -2583,11 +2583,27 @@ pub fn guess_mime_type(path: &std::path::Path) -> &'static str {
         "json" => "application/json",
         "pdf" => "application/pdf",
         "zip" => "application/zip",
+        "7z" => "application/x-7z-compressed",
+        "rar" => "application/vnd.rar",
+        "gz" | "tgz" => "application/gzip",
+        "tar" => "application/x-tar",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "ics" => "text/calendar",
+        "xml" => "application/xml",
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
         "webp" => "image/webp",
+        "bmp" => "image/bmp",
         "svg" => "image/svg+xml",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "mp4" => "video/mp4",
         "eml" => "message/rfc822",
         "asc" | "pgp" => "application/pgp-encrypted",
         _ => "application/octet-stream",
@@ -3369,5 +3385,64 @@ mod tests {
         assert_eq!(ids.len(), 1);
         assert_eq!(ids[0].id, "id-1");
         assert_eq!(ids[0].email, "alice@example.com");
+    }
+
+    #[test]
+    fn guess_mime_type_covers_common_office_archive_and_media_extensions() {
+        use std::path::Path;
+
+        assert_eq!(
+            guess_mime_type(Path::new("report.doc")),
+            "application/msword"
+        );
+        assert_eq!(
+            guess_mime_type(Path::new("report.DOCX")),
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        );
+        assert_eq!(
+            guess_mime_type(Path::new("sheet.xls")),
+            "application/vnd.ms-excel"
+        );
+        assert_eq!(
+            guess_mime_type(Path::new("sheet.xlsx")),
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        );
+        assert_eq!(
+            guess_mime_type(Path::new("deck.ppt")),
+            "application/vnd.ms-powerpoint"
+        );
+        assert_eq!(
+            guess_mime_type(Path::new("deck.pptx")),
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        );
+        assert_eq!(guess_mime_type(Path::new("invite.ics")), "text/calendar");
+        assert_eq!(guess_mime_type(Path::new("data.xml")), "application/xml");
+        assert_eq!(guess_mime_type(Path::new("scan.bmp")), "image/bmp");
+        assert_eq!(
+            guess_mime_type(Path::new("bundle.7z")),
+            "application/x-7z-compressed"
+        );
+        assert_eq!(
+            guess_mime_type(Path::new("bundle.rar")),
+            "application/vnd.rar"
+        );
+        assert_eq!(guess_mime_type(Path::new("bundle.gz")), "application/gzip");
+        assert_eq!(guess_mime_type(Path::new("bundle.tgz")), "application/gzip");
+        assert_eq!(
+            guess_mime_type(Path::new("bundle.tar")),
+            "application/x-tar"
+        );
+        assert_eq!(guess_mime_type(Path::new("clip.mp3")), "audio/mpeg");
+        assert_eq!(guess_mime_type(Path::new("clip.wav")), "audio/wav");
+        assert_eq!(guess_mime_type(Path::new("demo.MP4")), "video/mp4");
+        assert_eq!(guess_mime_type(Path::new("spec.pdf")), "application/pdf");
+        assert_eq!(
+            guess_mime_type(Path::new("archive.unknownext")),
+            "application/octet-stream"
+        );
+        assert_eq!(
+            guess_mime_type(Path::new("no_extension")),
+            "application/octet-stream"
+        );
     }
 }
