@@ -865,3 +865,193 @@ fn trim_valid_png_bytes_trims_trailing_padding_and_rejects_invalid_data() {
     truncated.extend_from_slice(&[0u8; 4]);
     assert!(trim_valid_png_bytes(&truncated).is_none());
 }
+
+#[test]
+fn build_markdown_link_paste_wraps_single_line_selection_only() {
+    assert_eq!(
+        build_markdown_link_paste(
+            ComposeFormat::Markdown,
+            "KiteMail",
+            "  https://example.com/docs  ",
+        ),
+        Some("[KiteMail](https://example.com/docs)".to_string())
+    );
+    assert_eq!(
+        build_markdown_link_paste(ComposeFormat::Rich, "官网", "http://example.org"),
+        Some("[官网](http://example.org)".to_string())
+    );
+    // HTML 源码与纯文本模式不自动包裹为 Markdown 链接。
+    assert_eq!(
+        build_markdown_link_paste(ComposeFormat::Html, "链接", "https://example.org/a"),
+        None
+    );
+    assert_eq!(
+        build_markdown_link_paste(ComposeFormat::Plain, "KiteMail", "https://example.com"),
+        None
+    );
+    // 空选区、空白选区、多行选区均不包裹。
+    assert_eq!(
+        build_markdown_link_paste(ComposeFormat::Markdown, "", "https://example.com"),
+        None
+    );
+    assert_eq!(
+        build_markdown_link_paste(ComposeFormat::Markdown, "   ", "https://example.com"),
+        None
+    );
+    assert_eq!(
+        build_markdown_link_paste(
+            ComposeFormat::Markdown,
+            "第一行\n第二行",
+            "https://example.com"
+        ),
+        None
+    );
+    assert_eq!(
+        build_markdown_link_paste(ComposeFormat::Markdown, "a\rb", "https://example.com"),
+        None
+    );
+    // 非 http(s) 或多行/含空白文本不包裹。
+    assert_eq!(
+        build_markdown_link_paste(ComposeFormat::Markdown, "KiteMail", "javascript:alert(1)"),
+        None
+    );
+    assert_eq!(
+        build_markdown_link_paste(
+            ComposeFormat::Markdown,
+            "KiteMail",
+            "https://a.com https://b.com"
+        ),
+        None
+    );
+    assert_eq!(
+        build_markdown_link_paste(ComposeFormat::Markdown, "KiteMail", "https://a.com\nfoo"),
+        None
+    );
+}
+
+#[test]
+fn classify_clipboard_image_format_maps_supported_formats() {
+    use gpui_kit::ImageFormat;
+    assert_eq!(
+        classify_clipboard_image_format(ImageFormat::Png),
+        Some("image/png")
+    );
+    assert_eq!(
+        classify_clipboard_image_format(ImageFormat::Jpeg),
+        Some("image/jpeg")
+    );
+    assert_eq!(
+        classify_clipboard_image_format(ImageFormat::Gif),
+        Some("image/gif")
+    );
+    assert_eq!(
+        classify_clipboard_image_format(ImageFormat::Webp),
+        Some("image/webp")
+    );
+    assert_eq!(
+        classify_clipboard_image_format(ImageFormat::Bmp),
+        Some("image/bmp")
+    );
+    assert_eq!(classify_clipboard_image_format(ImageFormat::Svg), None);
+    assert_eq!(classify_clipboard_image_format(ImageFormat::Tiff), None);
+}
+
+#[test]
+fn inline_image_temp_attachment_path_and_filename_resolution() {
+    let temp_root = std::path::Path::new("C:/temp-root");
+    let path = build_inline_image_temp_attachment_path(temp_root, 42, 7, "报表:Q4/终稿?.png");
+    assert_eq!(
+        path.parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str()),
+        Some("kitemail-compose-att")
+    );
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap();
+    assert!(file_name.starts_with("42-7-"), "{file_name}");
+    assert!(!file_name.contains(':'), "{file_name}");
+    assert!(!file_name.contains('/'), "{file_name}");
+    assert!(!file_name.contains('?'), "{file_name}");
+    assert!(file_name.ends_with(".png"), "{file_name}");
+
+    let reserved = build_inline_image_temp_attachment_path(temp_root, 3, 1, "CON.png");
+    assert_eq!(
+        reserved.file_name().and_then(|n| n.to_str()),
+        Some("3-1-_CON.png")
+    );
+
+    // 未转码保留原文件名；MIME 变更（如 webp 缩放转 png）同步更新扩展名。
+    assert_eq!(
+        resolve_normalized_inline_filename(
+            "cover.webp",
+            "cover",
+            "image/webp",
+            "image/webp",
+            "webp"
+        ),
+        "cover.webp"
+    );
+    assert_eq!(
+        resolve_normalized_inline_filename("cover.webp", "cover", "image/webp", "image/png", "png"),
+        "cover.png"
+    );
+    assert_eq!(
+        resolve_normalized_inline_filename("raw.bmp", "", "image/bmp", "image/png", "png"),
+        "image.png"
+    );
+}
+
+#[test]
+fn inline_image_convert_helpers_clean_placeholder_and_cloud_prompt() {
+    use super::cloud::remove_attachment_from_cloud_prompt;
+
+    // 模拟内联图转附件后移除 id=2 占位符，保留其他占位符。
+    let body = "说明 ![图2](kitemail-inline://2) 与 ![图20](kitemail-inline://20)";
+    let cleaned = strip_inline_image_placeholders(body, 2);
+    assert!(!cleaned.contains("kitemail-inline://2)"), "{cleaned}");
+    assert!(cleaned.contains("kitemail-inline://20)"), "{cleaned}");
+
+    // 模拟附件转内联图后从 cloud_prompt 精确移除对应路径。
+    let mut prompt = Some(vec![
+        "C:/pics/a.png".to_string(),
+        "C:/docs/report.pdf".to_string(),
+    ]);
+    remove_attachment_from_cloud_prompt(&mut prompt, "C:/pics/a.png");
+    assert_eq!(
+        prompt.as_deref(),
+        Some(&["C:/docs/report.pdf".to_string()][..])
+    );
+    remove_attachment_from_cloud_prompt(&mut prompt, "C:/docs/report.pdf");
+    assert_eq!(prompt, None);
+}
+
+#[test]
+fn template_and_send_materialize_hydrate_round_trip_preserves_images() {
+    let png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 9, 8, 7, 6];
+    let images = vec![ComposeInlineImage {
+        id: 3,
+        filename: "logo.png".to_string(),
+        mime: "image/png".to_string(),
+        bytes: png.clone(),
+    }];
+
+    // 富文本 / Markdown 模板及发送草稿入队物化 -> 撤销/套用还原完整保留字节。
+    let raw_rich = "您好，\n\n![logo](kitemail-inline://3)\n\n谢谢！";
+    let stored = materialize_inline_images_for_draft(raw_rich, ComposeFormat::Rich, &images);
+    assert!(stored.contains("data:image/png;base64,"), "{stored}");
+    assert!(!stored.contains("kitemail-inline://3"), "{stored}");
+
+    let (restored_body, restored_images, next_id) =
+        hydrate_inline_images_from_draft(&stored, ComposeFormat::Rich);
+    assert_eq!(next_id, 2);
+    assert_eq!(restored_images.len(), 1);
+    assert_eq!(restored_images[0].bytes, png);
+    assert_eq!(restored_images[0].mime, "image/png");
+    assert!(
+        restored_body.contains("![logo](kitemail-inline://1)"),
+        "{restored_body}"
+    );
+    assert!(
+        !restored_body.contains("data:image/png;base64,"),
+        "{restored_body}"
+    );
+}

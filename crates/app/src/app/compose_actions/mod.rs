@@ -35,6 +35,7 @@ impl HylkiApp {
             && self.compose_autocomplete_field.is_none()
             && self.compose_attachment_reminder.is_none()
             && self.compose_cloud_prompt.is_none()
+            && self.compose_session.inline_image_preview_id.is_none()
             && !self.mail_dir_switching
             && !self.app_locked
             && self.pgp_passphrase_prompt.is_none()
@@ -93,6 +94,8 @@ impl HylkiApp {
                 .iter()
                 .map(|img| (img.id, img.filename.clone(), img.bytes.len()))
                 .collect(),
+            compose_pgp_expanded: self.compose_session.compose_pgp_expanded,
+            inline_image_preview_id: self.compose_session.inline_image_preview_id,
             compose_confirm_discard: self.compose_confirm_discard,
             compose_autocomplete_field: self.compose_autocomplete_field,
             compose_autocomplete_selected: self.compose_autocomplete_selected,
@@ -200,8 +203,11 @@ impl HylkiApp {
                         Button::new("compose-bar-cancel")
                             .ghost()
                             .compact()
-                            .label("取消")
-                            .tooltip("放弃当前邮件（Esc）")
+                            .label(crate::i18n::tr("取消", "Cancel"))
+                            .tooltip(crate::i18n::tr(
+                                "放弃当前邮件（Esc）",
+                                "Discard draft (Esc)",
+                            ))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.request_close_compose(cx);
                             })),
@@ -210,7 +216,7 @@ impl HylkiApp {
                         Button::new("compose-bar-save-draft")
                             .ghost()
                             .compact()
-                            .label("存草稿")
+                            .label(crate::i18n::tr("存草稿", "Save Draft"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.save_local_draft(cx);
                             })),
@@ -223,8 +229,8 @@ impl HylkiApp {
                                 .ghost()
                                 .compact()
                                 .icon(IconName::Minimize2)
-                                .label("收回")
-                                .tooltip("收回主窗口")
+                                .label(crate::i18n::tr("收回", "Dock"))
+                                .tooltip(crate::i18n::tr("收回主窗口", "Dock into main window"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.attach_compose_back(cx);
                                     window.remove_window();
@@ -237,7 +243,7 @@ impl HylkiApp {
                                 .ghost()
                                 .compact()
                                 .icon(IconName::ExternalLink)
-                                .tooltip("在独立窗口中撰写")
+                                .tooltip(crate::i18n::tr("在独立窗口中撰写", "Pop out composer"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.pop_out_compose(cx);
                                 })),
@@ -248,13 +254,13 @@ impl HylkiApp {
                             .ghost()
                             .compact()
                             .icon(IconName::Paperclip)
-                            .label("附件")
+                            .label(crate::i18n::tr("附件", "Attach"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.pick_attachments(cx);
                             })),
                     )
                     .child({
-                        // WP-10-5 写信模板：套用 / 存为模板 / 删除。
+                        // WP-10-5 写信模板：套用 / 存为模板 / 删除 / CSV 邮件合并。
                         let templates = self.templates.clone();
                         let ent_tpl = cx.entity();
                         let ent_tpl_popup = cx.entity();
@@ -262,11 +268,13 @@ impl HylkiApp {
                             .ghost()
                             .compact()
                             .icon(IconName::Bookmark)
-                            .tooltip("写信模板")
+                            .tooltip(crate::i18n::tr("写信模板", "Templates"))
                             .dropdown_menu(move |mut menu, _, _| {
                                 if templates.is_empty() {
-                                    menu =
-                                        menu.item(PopupMenuItem::label("还没有模板，先写一封再存"));
+                                    menu = menu.item(PopupMenuItem::label(crate::i18n::tr(
+                                        "还没有模板，先写一封再存",
+                                        "No templates yet. Save a draft first.",
+                                    )));
                                 }
                                 for tpl in templates.iter() {
                                     let tpl_item = tpl.clone();
@@ -286,33 +294,60 @@ impl HylkiApp {
                                 let ent_save = ent_tpl.clone();
                                 menu = menu.item(PopupMenuItem::separator());
                                 menu = menu.item(
-                                    PopupMenuItem::new("存为模板…")
-                                        .icon(Icon::new(IconName::BookmarkPlus))
-                                        .on_click(move |_, window, cx| {
+                                    PopupMenuItem::new(crate::i18n::tr(
+                                        "存为模板…",
+                                        "Save as Template…",
+                                    ))
+                                    .icon(Icon::new(IconName::BookmarkPlus))
+                                    .on_click(
+                                        move |_, window, cx| {
                                             ent_save.update(cx, |this, cx| {
                                                 this.begin_save_compose_template(window, cx)
                                             });
-                                        }),
+                                        },
+                                    ),
                                 );
-                                if templates.is_empty() {
-                                    return menu;
+                                if !templates.is_empty() {
+                                    menu = menu.item(PopupMenuItem::separator());
+                                    for tpl in templates.iter() {
+                                        let id = tpl.id;
+                                        let name = tpl.name.clone();
+                                        let label = match crate::i18n::current_locale() {
+                                            crate::i18n::UiLocale::ZhCn => {
+                                                format!("删除「{name}」")
+                                            }
+                                            crate::i18n::UiLocale::EnUs => {
+                                                format!("Delete \"{name}\"")
+                                            }
+                                        };
+                                        let ent_item = ent_tpl.clone();
+                                        menu = menu.item(
+                                            PopupMenuItem::new(label)
+                                                .icon(Icon::new(IconName::Trash))
+                                                .on_click(move |_, _, cx| {
+                                                    ent_item.update(cx, |this, cx| {
+                                                        this.delete_compose_template(id, cx)
+                                                    });
+                                                }),
+                                        );
+                                    }
                                 }
+                                let ent_csv = ent_tpl.clone();
                                 menu = menu.item(PopupMenuItem::separator());
-                                for tpl in templates.iter() {
-                                    let id = tpl.id;
-                                    let name = tpl.name.clone();
-                                    let ent_item = ent_tpl.clone();
-                                    menu = menu.item(
-                                        PopupMenuItem::new(format!("删除「{name}」"))
-                                            .icon(Icon::new(IconName::Trash))
-                                            .on_click(move |_, _, cx| {
-                                                ent_item.update(cx, |this, cx| {
-                                                    this.delete_compose_template(id, cx)
-                                                });
-                                            }),
-                                    );
-                                }
-                                menu
+                                menu.item(
+                                    PopupMenuItem::new(crate::i18n::tr(
+                                        "CSV 邮件合并（单行预览填充）…",
+                                        "CSV Mail Merge (Preview Row 1)…",
+                                    ))
+                                    .icon(Icon::new(IconName::Table))
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            ent_csv.update(cx, |this, cx| {
+                                                this.pick_mail_merge_csv(cx)
+                                            });
+                                        },
+                                    ),
+                                )
                             })
                             .on_open_change(move |open, _, cx| {
                                 ent_tpl_popup.update(cx, |app, cx| {
@@ -333,7 +368,7 @@ impl HylkiApp {
                             .ghost()
                             .compact()
                             .icon(IconName::AlarmClock)
-                            .tooltip("定时发送")
+                            .tooltip(crate::i18n::tr("定时发送", "Send Later"))
                             .dropdown_menu(move |mut menu, _, _| {
                                 for preset in presets.iter() {
                                     let at = preset.at;
@@ -350,13 +385,18 @@ impl HylkiApp {
                                 }
                                 let ent_custom = ent_schedule.clone();
                                 menu.item(
-                                    PopupMenuItem::new("自定义时间…")
-                                        .icon(Icon::new(IconName::Pencil))
-                                        .on_click(move |_, window, cx| {
+                                    PopupMenuItem::new(crate::i18n::tr(
+                                        "自定义时间…",
+                                        "Custom Time…",
+                                    ))
+                                    .icon(Icon::new(IconName::Pencil))
+                                    .on_click(
+                                        move |_, window, cx| {
                                             ent_custom.update(cx, |this, cx| {
                                                 this.begin_custom_compose_schedule(window, cx)
                                             });
-                                        }),
+                                        },
+                                    ),
                                 )
                             })
                             .on_open_change(move |open, _, cx| {
@@ -373,8 +413,8 @@ impl HylkiApp {
                         Button::new("compose-bar-send")
                             .primary()
                             .compact()
-                            .label("发送")
-                            .tooltip("发送（Ctrl+Enter）")
+                            .label(crate::i18n::tr("发送", "Send"))
+                            .tooltip(crate::i18n::tr("发送（Ctrl+Enter）", "Send (Ctrl+Enter)"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.send_compose_with_window(window, cx);
                             })),
@@ -526,78 +566,513 @@ impl HylkiApp {
         self.compose_session.next_inline_image_id = 1;
     }
 
-    /// 尝试把剪贴板中的图片作为内联图片插入写信正文光标处。
-    ///
-    /// 返回 `true` 表示已拦截本次 `Ctrl+V`（成功插入，或剪贴板仅有不受支持/超限图片）；
-    /// 返回 `false` 表示剪贴板无图片，不拦截原生文本粘贴。
+    /// 兼容旧调用入口（`ui/compose.rs` 接线将在 `C-05` 迁移至 `Textarea::on_paste`）。
     pub(crate) fn paste_clipboard_image_into_compose(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.compose_format == ComposeFormat::Plain {
-            return false;
-        }
         let Some(item) = cx.read_from_clipboard() else {
             return false;
         };
-        let has_text = item
+        self.handle_compose_body_paste(&item, window, cx)
+    }
+
+    /// 供 `Textarea::on_paste` 调用的统一粘贴入口（覆盖 Ctrl+V、右键粘贴与 Shift+Insert）。
+    /// 返回 `true` 表示事件已消费（阻止默认文本粘贴）；返回 `false` 放行原生文本粘贴。
+    pub(crate) fn handle_compose_body_paste(
+        &mut self,
+        clipboard: &gpui_kit::ClipboardItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use crate::compose_clipboard::{
+            classify_pasted_paths, normalize_inline_image_bytes, ClipboardImageError,
+            PastedPathsPlan, MAX_RAW_CLIPBOARD_IMAGE_BYTES,
+        };
+
+        // 优先级 1：桌面/资源管理器复制的文件路径（CF_HDROP / ExternalPaths）
+        let mut external_paths: Vec<std::path::PathBuf> = Vec::new();
+        for entry in clipboard.entries() {
+            if let gpui_kit::ClipboardEntry::ExternalPaths(ext) = entry {
+                external_paths.extend(ext.0.iter().cloned());
+            }
+        }
+        if !external_paths.is_empty() {
+            match classify_pasted_paths(&external_paths, |p| p.is_dir()) {
+                PastedPathsPlan::Empty => {}
+                PastedPathsPlan::OnlyDirectories { .. } => {
+                    self.push_compose_or_main_toast(
+                        "compose-paste-dir",
+                        ToastKind::Warning,
+                        crate::i18n::tr(
+                            "暂不支持粘贴文件夹，请先压缩后再添加",
+                            "Folders cannot be pasted directly. Please zip them first.",
+                        ),
+                        None,
+                        cx,
+                    );
+                    cx.notify();
+                    return true;
+                }
+                PastedPathsPlan::Attachments {
+                    paths,
+                    skipped_dirs,
+                } => {
+                    self.attach_dropped_files(paths, cx);
+                    if skipped_dirs > 0 {
+                        self.push_compose_or_main_toast(
+                            "compose-paste-skipped-dirs",
+                            ToastKind::Warning,
+                            format_skipped_dirs_notice(skipped_dirs),
+                            None,
+                            cx,
+                        );
+                    }
+                    cx.notify();
+                    return true;
+                }
+                PastedPathsPlan::ImagesOnly {
+                    paths,
+                    skipped_dirs,
+                } => {
+                    if skipped_dirs > 0 {
+                        self.push_compose_or_main_toast(
+                            "compose-paste-skipped-dirs",
+                            ToastKind::Warning,
+                            format_skipped_dirs_notice(skipped_dirs),
+                            None,
+                            cx,
+                        );
+                    }
+                    if self.compose_format == ComposeFormat::Plain {
+                        self.attach_dropped_files(paths, cx);
+                        self.push_compose_or_main_toast(
+                            "compose-paste-img-plain-att",
+                            ToastKind::Info,
+                            crate::i18n::tr(
+                                "纯文本模式下已将图片添加为附件",
+                                "Plain text mode: image(s) added as attachment(s).",
+                            ),
+                            None,
+                            cx,
+                        );
+                        cx.notify();
+                        return true;
+                    }
+                    let generation = self.compose_session.compose_session_generation;
+                    cx.spawn(async move |this, cx| {
+                        enum PastedFileOutcome {
+                            Inline {
+                                path: std::path::PathBuf,
+                                filename: String,
+                                alt: String,
+                                mime: &'static str,
+                                bytes: Vec<u8>,
+                                downscaled: bool,
+                            },
+                            FallbackAttachment(std::path::PathBuf),
+                            Error(String),
+                        }
+                        let outcomes = cx
+                            .background_executor()
+                            .spawn(async move {
+                                let mut results = Vec::with_capacity(paths.len());
+                                for path in paths {
+                                    let ext = path
+                                        .extension()
+                                        .and_then(|e| e.to_str())
+                                        .unwrap_or_default()
+                                        .to_ascii_lowercase();
+                                    let Some(mime) = inline_image_mime_from_ext(&ext) else {
+                                        results.push(PastedFileOutcome::FallbackAttachment(path));
+                                        continue;
+                                    };
+                                    let meta = match std::fs::metadata(&path) {
+                                        Ok(m) => m,
+                                        Err(err) => {
+                                            results.push(PastedFileOutcome::Error(format!(
+                                                "无法读取图片信息：{err}"
+                                            )));
+                                            continue;
+                                        }
+                                    };
+                                    if meta.len() == 0 {
+                                        results.push(PastedFileOutcome::Error(
+                                            "粘贴的图片文件为空".to_string(),
+                                        ));
+                                        continue;
+                                    }
+                                    if meta.len() > MAX_RAW_CLIPBOARD_IMAGE_BYTES as u64 {
+                                        results.push(PastedFileOutcome::FallbackAttachment(path));
+                                        continue;
+                                    }
+                                    let raw_bytes = match std::fs::read(&path) {
+                                        Ok(b) => b,
+                                        Err(err) => {
+                                            results.push(PastedFileOutcome::Error(format!(
+                                                "读取图片失败：{err}"
+                                            )));
+                                            continue;
+                                        }
+                                    };
+                                    let orig_filename = path
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("image")
+                                        .to_string();
+                                    let alt = path
+                                        .file_stem()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("图片")
+                                        .to_string();
+                                    match normalize_inline_image_bytes(mime, &raw_bytes) {
+                                        Ok(normalized) => {
+                                            let filename = resolve_normalized_inline_filename(
+                                                &orig_filename,
+                                                &alt,
+                                                mime,
+                                                normalized.mime,
+                                                normalized.ext,
+                                            );
+                                            results.push(PastedFileOutcome::Inline {
+                                                path,
+                                                filename,
+                                                alt,
+                                                mime: normalized.mime,
+                                                bytes: normalized.bytes,
+                                                downscaled: normalized.downscaled,
+                                            });
+                                        }
+                                        Err(ClipboardImageError::TooLarge) => {
+                                            results.push(PastedFileOutcome::FallbackAttachment(
+                                                path,
+                                            ));
+                                        }
+                                        Err(err) => {
+                                            results.push(PastedFileOutcome::Error(
+                                                clipboard_image_error_message(&err).to_string(),
+                                            ));
+                                        }
+                                    }
+                                }
+                                results
+                            })
+                            .await;
+                        cx.update(|cx| {
+                            let Ok(handle) = this
+                                .update(cx, |app, _| app.compose_window.unwrap_or(app.window_handle))
+                            else {
+                                return;
+                            };
+                            let _ = handle.update(cx, |_, window, cx| {
+                                let _ = this.update(cx, |app, cx| {
+                                    if app.compose_session.compose_session_generation != generation {
+                                        return;
+                                    }
+                                    let mut placeholders = Vec::new();
+                                    let mut fallbacks = Vec::new();
+                                    let mut plain_attachments = Vec::new();
+                                    let mut downscaled_any = false;
+                                    for outcome in outcomes {
+                                        match outcome {
+                                            PastedFileOutcome::Inline {
+                                                path,
+                                                filename,
+                                                alt,
+                                                mime,
+                                                bytes,
+                                                downscaled,
+                                            } => {
+                                                if app.compose_format == ComposeFormat::Plain {
+                                                    plain_attachments.push(path);
+                                                    continue;
+                                                }
+                                                match push_compose_inline_image_for_format(
+                                                    &mut app.compose_session.inline_images,
+                                                    &mut app.compose_session.next_inline_image_id,
+                                                    filename,
+                                                    alt,
+                                                    mime,
+                                                    bytes,
+                                                    app.compose_format,
+                                                ) {
+                                                    Ok((_id, placeholder)) => {
+                                                        downscaled_any |= downscaled;
+                                                        placeholders.push(placeholder);
+                                                    }
+                                                    Err(msg) => {
+                                                        app.push_compose_or_main_toast(
+                                                            "compose-inline-img-error",
+                                                            ToastKind::Warning,
+                                                            msg,
+                                                            None,
+                                                            cx,
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            PastedFileOutcome::FallbackAttachment(path) => {
+                                                fallbacks.push(path);
+                                            }
+                                            PastedFileOutcome::Error(msg) => {
+                                                app.push_compose_or_main_toast(
+                                                    "compose-inline-img-error",
+                                                    ToastKind::Warning,
+                                                    msg,
+                                                    None,
+                                                    cx,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    if !placeholders.is_empty() {
+                                        let snippet = placeholders.join("\n");
+                                        app.compose_body.update(cx, |state, cx| {
+                                            state.replace(snippet, window, cx);
+                                        });
+                                        app.schedule_draft_autosave(cx);
+                                        if downscaled_any {
+                                            app.push_compose_or_main_toast(
+                                                "compose-inline-img-downscaled",
+                                                ToastKind::Info,
+                                                crate::i18n::tr(
+                                                    "大图已自动缩放至 1600px 以内",
+                                                    "Large image resized to fit within 1600px.",
+                                                ),
+                                                None,
+                                                cx,
+                                            );
+                                        }
+                                    }
+                                    if !plain_attachments.is_empty() {
+                                        app.attach_dropped_files(plain_attachments, cx);
+                                        app.push_compose_or_main_toast(
+                                            "compose-paste-img-plain-att",
+                                            ToastKind::Info,
+                                            crate::i18n::tr(
+                                                "纯文本模式下已将图片添加为附件",
+                                                "Plain text mode: image(s) added as attachment(s).",
+                                            ),
+                                            None,
+                                            cx,
+                                        );
+                                    }
+                                    if !fallbacks.is_empty() {
+                                        app.attach_dropped_files(fallbacks, cx);
+                                        app.push_compose_or_main_toast(
+                                            "compose-inline-img-fallback-att",
+                                            ToastKind::Warning,
+                                            crate::i18n::tr(
+                                                "图片超过 8 MB，已自动作为普通附件添加",
+                                                "Image exceeds 8 MB and was added as a regular attachment.",
+                                            ),
+                                            None,
+                                            cx,
+                                        );
+                                    }
+                                    cx.notify();
+                                });
+                            });
+                        });
+                    })
+                    .detach();
+                    cx.notify();
+                    return true;
+                }
+            }
+        }
+
+        // 优先级 2：剪贴板位图（ClipboardEntry::Image 或 Windows CF_DIBV5/PNG 兜底）
+        let has_text = clipboard
             .entries()
             .iter()
             .any(|e| matches!(e, gpui_kit::ClipboardEntry::String(_)));
-        let Some(image) = item.entries().iter().find_map(|e| match e {
+        let image_entry = clipboard.entries().iter().find_map(|e| match e {
             gpui_kit::ClipboardEntry::Image(img) => Some(img),
             _ => None,
-        }) else {
-            return false;
-        };
+        });
 
-        let (mime, bytes) = match image.format {
-            gpui_kit::ImageFormat::Png => ("image/png", image.bytes().to_vec()),
-            gpui_kit::ImageFormat::Jpeg => ("image/jpeg", image.bytes().to_vec()),
-            gpui_kit::ImageFormat::Gif => ("image/gif", image.bytes().to_vec()),
-            gpui_kit::ImageFormat::Webp => ("image/webp", image.bytes().to_vec()),
-            gpui_kit::ImageFormat::Bmp => {
-                #[cfg(windows)]
-                {
-                    match read_windows_clipboard_png() {
-                        ClipboardPngRead::Ok(png) => ("image/png", png),
-                        ClipboardPngRead::TooLarge => {
-                            self.push_compose_or_main_toast(
-                                "compose-inline-img-too-large",
-                                ToastKind::Warning,
-                                "粘贴的图片超过 8 MB 上限，无法作为内联图片插入",
-                                None,
-                                cx,
-                            );
-                            cx.notify();
-                            return true;
-                        }
-                        ClipboardPngRead::NotFound => {
-                            if has_text {
-                                return false;
+        let raw_image: Option<(&'static str, Vec<u8>)> = if let Some(image) = image_entry {
+            match classify_clipboard_image_format(image.format) {
+                Some("image/bmp") => {
+                    #[cfg(windows)]
+                    {
+                        match crate::compose_clipboard::read_windows_clipboard_image() {
+                            Some(Ok((mime, bytes))) => Some((mime, bytes)),
+                            Some(Err(err)) => {
+                                if self.compose_format == ComposeFormat::Plain {
+                                    self.push_compose_or_main_toast(
+                                        "compose-inline-img-plain",
+                                        ToastKind::Warning,
+                                        crate::i18n::tr(
+                                            "纯文本模式不支持内联图片，请切换为「富文本」或「Markdown」后再粘贴",
+                                            "Plain text mode does not support inline images. Switch to Rich Text or Markdown first.",
+                                        ),
+                                        None,
+                                        cx,
+                                    );
+                                } else {
+                                    self.push_compose_or_main_toast(
+                                        "compose-inline-img-error",
+                                        ToastKind::Warning,
+                                        clipboard_image_error_message(&err),
+                                        None,
+                                        cx,
+                                    );
+                                }
+                                cx.notify();
+                                return true;
                             }
-                            self.push_compose_or_main_toast(
-                                "compose-inline-img-unsupported",
-                                ToastKind::Warning,
-                                "剪贴板图片格式不受支持，请改用工具栏「插入图片」选择 PNG/JPEG/WebP/GIF 文件",
-                                None,
-                                cx,
-                            );
-                            cx.notify();
-                            return true;
+                            None => Some(("image/bmp", image.bytes().to_vec())),
                         }
                     }
+                    #[cfg(not(windows))]
+                    {
+                        Some(("image/bmp", image.bytes().to_vec()))
+                    }
                 }
-                #[cfg(not(windows))]
-                {
+                Some(mime) => Some((mime, image.bytes().to_vec())),
+                None => {
                     if has_text {
                         return false;
                     }
+                    if self.compose_format == ComposeFormat::Plain {
+                        self.push_compose_or_main_toast(
+                            "compose-inline-img-plain",
+                            ToastKind::Warning,
+                            crate::i18n::tr(
+                                "纯文本模式不支持内联图片，请切换为「富文本」或「Markdown」后再粘贴",
+                                "Plain text mode does not support inline images. Switch to Rich Text or Markdown first.",
+                            ),
+                            None,
+                            cx,
+                        );
+                    } else {
+                        self.push_compose_or_main_toast(
+                            "compose-inline-img-unsupported",
+                            ToastKind::Warning,
+                            crate::i18n::tr(
+                                "剪贴板图片格式不受支持，请改用工具栏「插入图片」选择 PNG/JPEG/WebP/GIF 文件",
+                                "Unsupported clipboard image format. Please use Insert Image with PNG/JPEG/WebP/GIF files.",
+                            ),
+                            None,
+                            cx,
+                        );
+                    }
+                    cx.notify();
+                    return true;
+                }
+            }
+        } else if !has_text {
+            #[cfg(windows)]
+            {
+                match crate::compose_clipboard::read_windows_clipboard_image() {
+                    Some(Ok((mime, bytes))) => Some((mime, bytes)),
+                    Some(Err(err)) => {
+                        if self.compose_format == ComposeFormat::Plain {
+                            self.push_compose_or_main_toast(
+                                "compose-inline-img-plain",
+                                ToastKind::Warning,
+                                crate::i18n::tr(
+                                    "纯文本模式不支持内联图片，请切换为「富文本」或「Markdown」后再粘贴",
+                                    "Plain text mode does not support inline images. Switch to Rich Text or Markdown first.",
+                                ),
+                                None,
+                                cx,
+                            );
+                        } else {
+                            self.push_compose_or_main_toast(
+                                "compose-inline-img-error",
+                                ToastKind::Warning,
+                                clipboard_image_error_message(&err),
+                                None,
+                                cx,
+                            );
+                        }
+                        cx.notify();
+                        return true;
+                    }
+                    None => None,
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some((mime, raw_bytes)) = raw_image {
+            if self.compose_format == ComposeFormat::Plain {
+                self.push_compose_or_main_toast(
+                    "compose-inline-img-plain",
+                    ToastKind::Warning,
+                    crate::i18n::tr(
+                        "纯文本模式不支持内联图片，请切换为「富文本」或「Markdown」后再粘贴",
+                        "Plain text mode does not support inline images. Switch to Rich Text or Markdown first.",
+                    ),
+                    None,
+                    cx,
+                );
+                cx.notify();
+                return true;
+            }
+            match normalize_inline_image_bytes(mime, &raw_bytes) {
+                Ok(normalized) => {
+                    let next_id = self.compose_session.next_inline_image_id.max(1);
+                    let filename = format!("截图-{next_id}.{}", normalized.ext);
+                    let alt = format!("截图-{next_id}");
+                    match push_compose_inline_image_for_format(
+                        &mut self.compose_session.inline_images,
+                        &mut self.compose_session.next_inline_image_id,
+                        filename,
+                        alt,
+                        normalized.mime,
+                        normalized.bytes,
+                        self.compose_format,
+                    ) {
+                        Ok((_id, placeholder)) => {
+                            self.compose_body.update(cx, |state, cx| {
+                                state.replace(placeholder, window, cx);
+                            });
+                            self.schedule_draft_autosave(cx);
+                            if normalized.downscaled {
+                                self.push_compose_or_main_toast(
+                                    "compose-inline-img-downscaled",
+                                    ToastKind::Info,
+                                    crate::i18n::tr(
+                                        "大图已自动缩放至 1600px 以内",
+                                        "Large image resized to fit within 1600px.",
+                                    ),
+                                    None,
+                                    cx,
+                                );
+                            }
+                            cx.notify();
+                        }
+                        Err(msg) => {
+                            self.push_compose_or_main_toast(
+                                "compose-inline-img-error",
+                                ToastKind::Warning,
+                                msg,
+                                None,
+                                cx,
+                            );
+                            cx.notify();
+                        }
+                    }
+                    return true;
+                }
+                Err(ClipboardImageError::UnsupportedFormat) if has_text => {
+                    return false;
+                }
+                Err(err) => {
                     self.push_compose_or_main_toast(
-                        "compose-inline-img-unsupported",
+                        "compose-inline-img-error",
                         ToastKind::Warning,
-                        "剪贴板图片格式不受支持，请改用工具栏「插入图片」选择 PNG/JPEG/WebP/GIF 文件",
+                        clipboard_image_error_message(&err),
                         None,
                         cx,
                     );
@@ -605,54 +1080,26 @@ impl HylkiApp {
                     return true;
                 }
             }
-            _ => {
-                if has_text {
-                    return false;
-                }
-                self.push_compose_or_main_toast(
-                    "compose-inline-img-unsupported",
-                    ToastKind::Warning,
-                    "剪贴板图片格式不受支持，请改用工具栏「插入图片」选择 PNG/JPEG/WebP/GIF 文件",
-                    None,
-                    cx,
-                );
-                cx.notify();
-                return true;
-            }
-        };
+        }
 
-        let next_id = self.compose_session.next_inline_image_id.max(1);
-        let ext = inline_image_ext_from_mime(mime);
-        let filename = format!("截图-{next_id}.{ext}");
-        let alt = format!("截图-{next_id}");
-        match push_compose_inline_image_for_format(
-            &mut self.compose_session.inline_images,
-            &mut self.compose_session.next_inline_image_id,
-            filename,
-            alt,
-            mime,
-            bytes,
-            self.compose_format,
-        ) {
-            Ok((_id, placeholder)) => {
-                self.compose_body.update(cx, |state, cx| {
-                    state.replace(placeholder, window, cx);
-                });
-                self.schedule_draft_autosave(cx);
-                cx.notify();
-            }
-            Err(msg) => {
-                self.push_compose_or_main_toast(
-                    "compose-inline-img-error",
-                    ToastKind::Warning,
-                    msg,
-                    None,
-                    cx,
-                );
-                cx.notify();
+        // 优先级 3：选中文字后粘贴单个 http:// 或 https:// URL 自动包裹为 Markdown 链接
+        if self.compose_format.has_format_toolbar() {
+            if let Some(pasted_text) = clipboard.text() {
+                let selected = self.compose_body.read(cx).selected_text().to_string();
+                if let Some(link_md) =
+                    build_markdown_link_paste(self.compose_format, &selected, &pasted_text)
+                {
+                    self.compose_body.update(cx, |state, cx| {
+                        state.replace(link_md, window, cx);
+                    });
+                    self.schedule_draft_autosave(cx);
+                    cx.notify();
+                    return true;
+                }
             }
         }
-        true
+
+        false
     }
 
     /// 打开文件选择器，插入本地 PNG/JPEG/WebP/GIF 内联图片到正文光标处。
@@ -684,16 +1131,16 @@ impl HylkiApp {
                     if meta.len() == 0 {
                         return Some(Err("所选图片文件为空".to_string()));
                     }
-                    if meta.len() > MAX_COMPOSE_INLINE_IMAGE_BYTES as u64 {
+                    if meta.len() > crate::compose_clipboard::MAX_RAW_CLIPBOARD_IMAGE_BYTES as u64 {
                         return Some(Err(
-                            "所选图片超过 8 MB 上限，请改用「附件」或压缩后重试".to_string()
+                            "所选图片超过 64 MB 读取上限，请改用「附件」或压缩后重试".to_string(),
                         ));
                     }
-                    let bytes = match std::fs::read(&path) {
+                    let raw_bytes = match std::fs::read(&path) {
                         Ok(b) => b,
                         Err(err) => return Some(Err(format!("读取图片失败：{err}"))),
                     };
-                    let filename = path
+                    let orig_filename = path
                         .file_name()
                         .and_then(|n| n.to_str())
                         .unwrap_or("image")
@@ -703,7 +1150,29 @@ impl HylkiApp {
                         .and_then(|n| n.to_str())
                         .unwrap_or("图片")
                         .to_string();
-                    Some(Ok((filename, alt, mime, bytes)))
+                    match crate::compose_clipboard::normalize_inline_image_bytes(mime, &raw_bytes) {
+                        Ok(normalized) => {
+                            let filename = resolve_normalized_inline_filename(
+                                &orig_filename,
+                                &alt,
+                                mime,
+                                normalized.mime,
+                                normalized.ext,
+                            );
+                            Some(Ok((
+                                filename,
+                                alt,
+                                normalized.mime,
+                                normalized.bytes,
+                                normalized.downscaled,
+                            )))
+                        }
+                        Err(crate::compose_clipboard::ClipboardImageError::TooLarge) => Some(Err(
+                            "所选图片缩放后仍超过 8 MB 上限，请改用「附件」或压缩后重试"
+                                .to_string(),
+                        )),
+                        Err(err) => Some(Err(clipboard_image_error_message(&err).to_string())),
+                    }
                 })
                 .await;
             cx.update(|cx| {
@@ -720,7 +1189,21 @@ impl HylkiApp {
                             return;
                         }
                         match result {
-                            Ok((filename, alt, mime, bytes)) => {
+                            Ok((filename, alt, mime, bytes, downscaled)) => {
+                                if !app.compose_format.has_format_toolbar() {
+                                    app.push_compose_or_main_toast(
+                                        "compose-inline-img-plain",
+                                        ToastKind::Warning,
+                                        crate::i18n::tr(
+                                            "纯文本模式不支持内联图片，请切换为「富文本」或「Markdown」后再插入",
+                                            "Plain text mode does not support inline images. Switch to Rich Text or Markdown first.",
+                                        ),
+                                        None,
+                                        cx,
+                                    );
+                                    cx.notify();
+                                    return;
+                                }
                                 match push_compose_inline_image_for_format(
                                     &mut app.compose_session.inline_images,
                                     &mut app.compose_session.next_inline_image_id,
@@ -735,6 +1218,18 @@ impl HylkiApp {
                                             state.replace(placeholder, window, cx);
                                         });
                                         app.schedule_draft_autosave(cx);
+                                        if downscaled {
+                                            app.push_compose_or_main_toast(
+                                                "compose-inline-img-downscaled",
+                                                ToastKind::Info,
+                                                crate::i18n::tr(
+                                                    "大图已自动缩放至 1600px 以内",
+                                                    "Large image resized to fit within 1600px.",
+                                                ),
+                                                None,
+                                                cx,
+                                            );
+                                        }
                                         app.compose_body.focus_handle(cx).focus(window, cx);
                                     }
                                     Err(msg) => {
@@ -780,6 +1275,9 @@ impl HylkiApp {
         if self.compose_session.inline_images.len() == before {
             return;
         }
+        if self.compose_session.inline_image_preview_id == Some(id) {
+            self.compose_session.inline_image_preview_id = None;
+        }
         let current = self.compose_body.read(cx).value().to_string();
         let next = strip_inline_image_placeholders(&current, id);
         if next != current {
@@ -788,6 +1286,323 @@ impl HylkiApp {
         }
         self.schedule_draft_autosave(cx);
         cx.notify();
+    }
+
+    /// 将指定内联图片转为普通附件（后台写盘至 `%TEMP%/kitemail-compose-att/`，
+    /// 同步从正文移除占位符并加入 `compose_attachments`，触发云盘阈值检查）。
+    #[allow(dead_code)]
+    pub(crate) fn convert_inline_image_to_attachment(
+        &mut self,
+        id: u32,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(img) = self
+            .compose_session
+            .inline_images
+            .iter()
+            .find(|img| img.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        let generation = self.compose_session.compose_session_generation;
+        let target_path = build_inline_image_temp_attachment_path(
+            &std::env::temp_dir(),
+            generation,
+            img.id,
+            &img.filename,
+        );
+        cx.spawn(async move |this, cx| {
+            let write_res = cx
+                .background_executor()
+                .spawn(async move {
+                    if let Some(parent) = target_path.parent() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|err| format!("创建临时附件目录失败：{err}"))?;
+                    }
+                    std::fs::write(&target_path, &img.bytes)
+                        .map_err(|err| format!("写入临时附件文件失败：{err}"))?;
+                    Ok::<std::path::PathBuf, String>(target_path)
+                })
+                .await;
+            cx.update(|cx| {
+                let Ok(handle) =
+                    this.update(cx, |app, _| app.compose_window.unwrap_or(app.window_handle))
+                else {
+                    return;
+                };
+                let _ = handle.update(cx, |_, window, cx| {
+                    let _ = this.update(cx, |app, cx| {
+                        if app.compose_session.compose_session_generation != generation {
+                            return;
+                        }
+                        if !app
+                            .compose_session
+                            .inline_images
+                            .iter()
+                            .any(|item| item.id == id)
+                        {
+                            return;
+                        }
+                        match write_res {
+                            Ok(path) => {
+                                let display = path.to_string_lossy().to_string();
+                                app.remove_compose_inline_image(id, window, cx);
+                                if !app.compose_attachments.contains(&display) {
+                                    app.compose_attachments.push(display.clone());
+                                    app.schedule_draft_autosave(cx);
+                                    app.maybe_prompt_cloud_upload(&[display], cx);
+                                }
+                                app.push_compose_or_main_toast(
+                                    "compose-inline-to-att",
+                                    ToastKind::Success,
+                                    crate::i18n::tr(
+                                        "已转为普通附件",
+                                        "Converted to regular attachment",
+                                    ),
+                                    None,
+                                    cx,
+                                );
+                            }
+                            Err(msg) => {
+                                app.push_compose_or_main_toast(
+                                    "compose-inline-to-att-err",
+                                    ToastKind::Error,
+                                    msg,
+                                    None,
+                                    cx,
+                                );
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// 将指定图片附件转为正文内联图片（后台读取并缩放至 ≤ 1600px 后插入光标处，
+    /// 同步从 `compose_attachments` 移除并清理 `compose_cloud_prompt`）。
+    #[allow(dead_code)]
+    pub(crate) fn convert_attachment_to_inline_image(
+        &mut self,
+        idx: usize,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.compose_format == ComposeFormat::Plain {
+            self.push_compose_or_main_toast(
+                "compose-att-to-inline-plain",
+                ToastKind::Warning,
+                crate::i18n::tr(
+                    "纯文本模式不支持内联图片，请切换为「富文本」或「Markdown」后再转换",
+                    "Plain text mode does not support inline images. Switch to Rich Text or Markdown first.",
+                ),
+                None,
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+        let Some(path_str) = self.compose_attachments.get(idx).cloned() else {
+            return;
+        };
+        let path = std::path::PathBuf::from(&path_str);
+        if !crate::compose_clipboard::is_supported_inline_image_path(&path) {
+            self.push_compose_or_main_toast(
+                "compose-att-to-inline-unsupported",
+                ToastKind::Warning,
+                crate::i18n::tr(
+                    "仅支持将 PNG、JPEG、WebP 或 GIF 附件转为内联图片",
+                    "Only PNG, JPEG, WebP, or GIF attachments can be converted to inline images.",
+                ),
+                None,
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+        let generation = self.compose_session.compose_session_generation;
+        cx.spawn(async move |this, cx| {
+            let read_res = cx
+                .background_executor()
+                .spawn(async move {
+                    let ext = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    let mime = inline_image_mime_from_ext(&ext)
+                        .ok_or_else(|| "仅支持插入 PNG、JPEG、WebP 或 GIF 图片".to_string())?;
+                    let meta = std::fs::metadata(&path)
+                        .map_err(|err| format!("无法读取图片信息：{err}"))?;
+                    if !meta.is_file() {
+                        return Err("所选附件不是有效文件".to_string());
+                    }
+                    if meta.len() == 0 {
+                        return Err("所选图片文件为空".to_string());
+                    }
+                    if meta.len() > crate::compose_clipboard::MAX_RAW_CLIPBOARD_IMAGE_BYTES as u64 {
+                        return Err(
+                            "所选图片超过 64 MB 读取上限，无法转为内联图片".to_string(),
+                        );
+                    }
+                    let raw_bytes = std::fs::read(&path)
+                        .map_err(|err| format!("读取图片失败：{err}"))?;
+                    let orig_filename = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("image")
+                        .to_string();
+                    let alt = path
+                        .file_stem()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("图片")
+                        .to_string();
+                    let normalized =
+                        crate::compose_clipboard::normalize_inline_image_bytes(mime, &raw_bytes)
+                            .map_err(|err| clipboard_image_error_message(&err).to_string())?;
+                    let filename = resolve_normalized_inline_filename(
+                        &orig_filename,
+                        &alt,
+                        mime,
+                        normalized.mime,
+                        normalized.ext,
+                    );
+                    Ok((
+                        filename,
+                        alt,
+                        normalized.mime,
+                        normalized.bytes,
+                        normalized.downscaled,
+                    ))
+                })
+                .await;
+            cx.update(|cx| {
+                let Ok(handle) =
+                    this.update(cx, |app, _| app.compose_window.unwrap_or(app.window_handle))
+                else {
+                    return;
+                };
+                let _ = handle.update(cx, |_, window, cx| {
+                    let _ = this.update(cx, |app, cx| {
+                        if app.compose_session.compose_session_generation != generation {
+                            return;
+                        }
+                        if app.compose_format == ComposeFormat::Plain {
+                            app.push_compose_or_main_toast(
+                                "compose-att-to-inline-plain",
+                                ToastKind::Warning,
+                                crate::i18n::tr(
+                                    "纯文本模式不支持内联图片，请切换为「富文本」或「Markdown」后再转换",
+                                    "Plain text mode does not support inline images. Switch to Rich Text or Markdown first.",
+                                ),
+                                None,
+                                cx,
+                            );
+                            cx.notify();
+                            return;
+                        }
+                        let Some(live_idx) =
+                            app.compose_attachments.iter().position(|p| p == &path_str)
+                        else {
+                            return;
+                        };
+                        match read_res {
+                            Ok((filename, alt, mime, bytes, downscaled)) => {
+                                match push_compose_inline_image_for_format(
+                                    &mut app.compose_session.inline_images,
+                                    &mut app.compose_session.next_inline_image_id,
+                                    filename,
+                                    alt,
+                                    mime,
+                                    bytes,
+                                    app.compose_format,
+                                ) {
+                                    Ok((_id, placeholder)) => {
+                                        app.compose_body.update(cx, |state, cx| {
+                                            state.replace(placeholder, window, cx);
+                                        });
+                                        app.compose_attachments.remove(live_idx);
+                                        cloud::remove_attachment_from_cloud_prompt(
+                                            &mut app.compose_cloud_prompt,
+                                            &path_str,
+                                        );
+                                        app.schedule_draft_autosave(cx);
+                                        let msg = if downscaled {
+                                            crate::i18n::tr(
+                                                "已转为正文内联图片（大图已缩放至 1600px 以内）",
+                                                "Inserted as inline image (resized within 1600px)",
+                                            )
+                                        } else {
+                                            crate::i18n::tr(
+                                                "已转为正文内联图片",
+                                                "Inserted as inline image",
+                                            )
+                                        };
+                                        app.push_compose_or_main_toast(
+                                            "compose-att-to-inline",
+                                            ToastKind::Success,
+                                            msg,
+                                            None,
+                                            cx,
+                                        );
+                                    }
+                                    Err(msg) => {
+                                        app.push_compose_or_main_toast(
+                                            "compose-inline-img-error",
+                                            ToastKind::Warning,
+                                            msg,
+                                            None,
+                                            cx,
+                                        );
+                                    }
+                                }
+                            }
+                            Err(msg) => {
+                                app.push_compose_or_main_toast(
+                                    "compose-att-to-inline-err",
+                                    ToastKind::Warning,
+                                    msg,
+                                    None,
+                                    cx,
+                                );
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// 切换 OpenPGP 签名/加密控制行的展开态（无密钥时默认折叠，点击发件人行右侧图标切换）。
+    #[allow(dead_code)]
+    pub(crate) fn toggle_compose_pgp_expanded(&mut self, cx: &mut Context<Self>) {
+        self.compose_session.compose_pgp_expanded = !self.compose_session.compose_pgp_expanded;
+        cx.notify();
+    }
+
+    /// 打开或关闭内联图片的灯箱预览。
+    #[allow(dead_code)]
+    pub(crate) fn set_compose_inline_image_preview(
+        &mut self,
+        id: Option<u32>,
+        cx: &mut Context<Self>,
+    ) {
+        let next = id.filter(|target| {
+            self.compose_session
+                .inline_images
+                .iter()
+                .any(|img| img.id == *target)
+        });
+        if self.compose_session.inline_image_preview_id != next {
+            self.compose_session.inline_image_preview_id = next;
+            cx.notify();
+        }
     }
 }
 
@@ -1229,6 +2044,7 @@ pub(crate) fn hydrate_inline_images_from_draft(
 }
 
 /// 校验 PNG 魔数并按 chunk 结构裁剪到 `IEND` 结束位置（去除 Windows 剪贴板 `GlobalSize` 的尾随填充字节）。
+#[cfg(test)]
 pub(crate) fn trim_valid_png_bytes(raw: &[u8]) -> Option<Vec<u8>> {
     const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
     if raw.len() < PNG_SIG.len() || &raw[..PNG_SIG.len()] != PNG_SIG {
@@ -1255,6 +2071,100 @@ pub(crate) fn trim_valid_png_bytes(raw: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
+/// 将 `gpui_kit::ImageFormat` 映射为 `compose_clipboard` 支持的 MIME 字符串。
+pub(crate) fn classify_clipboard_image_format(
+    format: gpui_kit::ImageFormat,
+) -> Option<&'static str> {
+    match format {
+        gpui_kit::ImageFormat::Png => Some("image/png"),
+        gpui_kit::ImageFormat::Jpeg => Some("image/jpeg"),
+        gpui_kit::ImageFormat::Gif => Some("image/gif"),
+        gpui_kit::ImageFormat::Webp => Some("image/webp"),
+        gpui_kit::ImageFormat::Bmp => Some("image/bmp"),
+        _ => None,
+    }
+}
+
+/// 选中单行非空文字并粘贴单个 `http://`/`https://` URL 时生成 `[selected](url)` 链接。
+pub(crate) fn build_markdown_link_paste(
+    format: ComposeFormat,
+    selected: &str,
+    clipboard_text: &str,
+) -> Option<String> {
+    if !format.has_format_toolbar() {
+        return None;
+    }
+    if selected.trim().is_empty() || selected.contains('\n') || selected.contains('\r') {
+        return None;
+    }
+    let url = crate::compose_clipboard::extract_single_http_url(clipboard_text)?;
+    Some(format!("[{selected}]({url})"))
+}
+
+/// 为内联图片转普通附件生成净化后的临时目录路径：`{temp_root}/kitemail-compose-att/{session_gen}-{id}-{sanitized}`。
+pub(crate) fn build_inline_image_temp_attachment_path(
+    temp_root: &std::path::Path,
+    session_gen: u64,
+    id: u32,
+    filename: &str,
+) -> std::path::PathBuf {
+    let safe = sanitize_filename(filename);
+    temp_root
+        .join("kitemail-compose-att")
+        .join(format!("{session_gen}-{id}-{safe}"))
+}
+
+/// 若规范化发生转码导致 MIME 变化，则同步替换文件扩展名；否则保留原文件名。
+pub(crate) fn resolve_normalized_inline_filename(
+    original_filename: &str,
+    alt: &str,
+    orig_mime: &str,
+    normalized_mime: &str,
+    normalized_ext: &str,
+) -> String {
+    if orig_mime.eq_ignore_ascii_case(normalized_mime) {
+        original_filename.to_string()
+    } else {
+        let stem = alt.trim();
+        let base = if stem.is_empty() { "image" } else { stem };
+        format!("{base}.{normalized_ext}")
+    }
+}
+
+fn format_skipped_dirs_notice(skipped_dirs: usize) -> String {
+    match crate::i18n::current_locale() {
+        crate::i18n::UiLocale::ZhCn => {
+            format!("已跳过 {skipped_dirs} 个文件夹（暂不支持直接粘贴文件夹）")
+        }
+        crate::i18n::UiLocale::EnUs => {
+            format!("Skipped {skipped_dirs} folder(s) (folders cannot be pasted directly)")
+        }
+    }
+}
+
+fn clipboard_image_error_message(
+    err: &crate::compose_clipboard::ClipboardImageError,
+) -> &'static str {
+    use crate::compose_clipboard::ClipboardImageError;
+    match err {
+        ClipboardImageError::Empty => {
+            crate::i18n::tr("粘贴的图片数据为空，无法插入", "Clipboard image data is empty")
+        }
+        ClipboardImageError::TooLarge => crate::i18n::tr(
+            "粘贴的图片超过 8 MB 上限，无法作为内联图片插入",
+            "Image exceeds the 8 MB inline image limit",
+        ),
+        ClipboardImageError::UnsupportedFormat => crate::i18n::tr(
+            "剪贴板图片格式不受支持，请改用工具栏「插入图片」选择 PNG/JPEG/WebP/GIF 文件",
+            "Unsupported clipboard image format. Please use Insert Image with PNG/JPEG/WebP/GIF files.",
+        ),
+        ClipboardImageError::DecodeFailed(_) => crate::i18n::tr(
+            "图片解码失败，无法作为内联图片插入",
+            "Failed to decode image data",
+        ),
+    }
+}
+
 /// 调用 `kitemail_mail_core::inline::resolve_inline_placeholders` 将 HTML 里的占位符替换为 `data:` URI。
 pub(crate) fn resolve_inline_images_in_html(html: &str, images: &[ComposeInlineImage]) -> String {
     kitemail_mail_core::inline::resolve_inline_placeholders(html, |raw_id| {
@@ -1262,66 +2172,4 @@ pub(crate) fn resolve_inline_images_in_html(html: &str, images: &[ComposeInlineI
         let img = images.iter().find(|img| img.id == id)?;
         Some((img.mime.as_str(), img.bytes.as_slice()))
     })
-}
-
-#[cfg(windows)]
-enum ClipboardPngRead {
-    Ok(Vec<u8>),
-    TooLarge,
-    NotFound,
-}
-
-#[cfg(windows)]
-fn read_windows_clipboard_png() -> ClipboardPngRead {
-    use windows::Win32::Foundation::HGLOBAL;
-    use windows::Win32::System::DataExchange::{
-        CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
-        RegisterClipboardFormatW,
-    };
-    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
-
-    struct ClipboardGuard;
-    impl Drop for ClipboardGuard {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = CloseClipboard();
-            }
-        }
-    }
-
-    let png_format = unsafe { RegisterClipboardFormatW(windows::core::w!("PNG")) };
-    if png_format == 0 {
-        return ClipboardPngRead::NotFound;
-    }
-    if unsafe { IsClipboardFormatAvailable(png_format) }.is_err() {
-        return ClipboardPngRead::NotFound;
-    }
-    if unsafe { OpenClipboard(None) }.is_err() {
-        return ClipboardPngRead::NotFound;
-    }
-    let _guard = ClipboardGuard;
-    let Ok(handle) = (unsafe { GetClipboardData(png_format) }) else {
-        return ClipboardPngRead::NotFound;
-    };
-    let hglobal = HGLOBAL(handle.0);
-    let size = unsafe { GlobalSize(hglobal) };
-    if size == 0 {
-        return ClipboardPngRead::NotFound;
-    }
-    if size > MAX_COMPOSE_INLINE_IMAGE_BYTES {
-        return ClipboardPngRead::TooLarge;
-    }
-    let ptr = unsafe { GlobalLock(hglobal) };
-    if ptr.is_null() {
-        return ClipboardPngRead::NotFound;
-    }
-    let slice = unsafe { std::slice::from_raw_parts(ptr as *const u8, size) };
-    let valid_png = trim_valid_png_bytes(slice);
-    unsafe {
-        let _ = GlobalUnlock(hglobal);
-    }
-    match valid_png {
-        Some(bytes) => ClipboardPngRead::Ok(bytes),
-        None => ClipboardPngRead::NotFound,
-    }
 }
