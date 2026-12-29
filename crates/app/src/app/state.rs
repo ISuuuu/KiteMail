@@ -1428,6 +1428,7 @@ pub(crate) struct ComposeWindowSnapshot {
     pub(super) inline_images_summary: Vec<(u32, String, usize)>,
     pub(super) compose_pgp_expanded: bool,
     pub(super) inline_image_preview_id: Option<u32>,
+    pub(super) compose_contact_picker_field: Option<ComposeAddressField>,
     pub(super) compose_confirm_discard: bool,
     pub(super) compose_autocomplete_field: Option<ComposeAddressField>,
     pub(super) compose_autocomplete_selected: Option<usize>,
@@ -1594,6 +1595,8 @@ pub(crate) struct ComposeSession {
     pub(crate) compose_pgp_expanded: bool,
     /// 当前正在放大预览的内联图片 ID（供 C-05/C-06 灯箱使用，新会话自动清空）。
     pub(crate) inline_image_preview_id: Option<u32>,
+    /// 当前打开快捷通讯录选人弹层的收件人字段（`None` = 关闭，新会话/结束会话自动清空）。
+    pub(crate) compose_contact_picker_field: Option<ComposeAddressField>,
 }
 
 /// 附件抽屉图片灯箱的加载状态机（对齐附件总览预览，避免失败后永久停在加载中）。

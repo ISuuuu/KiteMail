@@ -174,6 +174,7 @@ impl HylkiApp {
         self.compose_session.pgp_encrypt_override = None;
         self.compose_session.compose_pgp_expanded = false;
         self.compose_session.inline_image_preview_id = None;
+        self.compose_session.compose_contact_picker_field = None;
         if self.compose_detached {
             self.close_compose_window(cx);
         }
@@ -339,6 +340,7 @@ impl HylkiApp {
         self.clear_compose_inline_images();
         self.compose_session.compose_pgp_expanded = false;
         self.compose_session.inline_image_preview_id = None;
+        self.compose_session.compose_contact_picker_field = None;
         #[cfg(windows)]
         {
             if let Some((_, ref host)) = self.compose_preview_webview {
@@ -1024,6 +1026,8 @@ impl HylkiApp {
     pub(crate) fn request_close_compose(&mut self, cx: &mut Context<Self>) {
         match next_compose_esc_action(
             self.compose_confirm_discard,
+            self.compose_session.inline_image_preview_id.is_some(),
+            self.compose_session.compose_contact_picker_field.is_some(),
             self.compose_schedule_open,
             self.compose_template_save_open,
             self.compose_attachment_reminder.is_some(),
@@ -1034,6 +1038,13 @@ impl HylkiApp {
         ) {
             ComposeEscAction::ConfirmDiscardHide => {
                 self.compose_confirm_discard = false;
+                cx.notify();
+            }
+            ComposeEscAction::CloseInlineImagePreview => {
+                self.set_compose_inline_image_preview(None, cx);
+            }
+            ComposeEscAction::CloseContactPicker => {
+                self.compose_session.compose_contact_picker_field = None;
                 cx.notify();
             }
             ComposeEscAction::CloseSchedule => {
@@ -1224,6 +1235,8 @@ impl HylkiApp {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ComposeEscAction {
     ConfirmDiscardHide,
+    CloseInlineImagePreview,
+    CloseContactPicker,
     CloseSchedule,
     CloseTemplateSave,
     DismissAttachmentReminder,
@@ -1237,6 +1250,8 @@ pub(crate) enum ComposeEscAction {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn next_compose_esc_action(
     confirm_discard: bool,
+    inline_image_preview_open: bool,
+    contact_picker_open: bool,
     schedule_open: bool,
     template_save_open: bool,
     attachment_reminder_open: bool,
@@ -1247,6 +1262,10 @@ pub(crate) fn next_compose_esc_action(
 ) -> ComposeEscAction {
     if confirm_discard {
         ComposeEscAction::ConfirmDiscardHide
+    } else if inline_image_preview_open {
+        ComposeEscAction::CloseInlineImagePreview
+    } else if contact_picker_open {
+        ComposeEscAction::CloseContactPicker
     } else if schedule_open {
         ComposeEscAction::CloseSchedule
     } else if template_save_open {

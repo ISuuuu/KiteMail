@@ -345,41 +345,100 @@ fn esc_layers_close_in_expected_priority_order() {
     use super::drafts::{next_compose_esc_action, ComposeEscAction};
 
     assert_eq!(
-        next_compose_esc_action(true, true, true, true, true, true, true, true),
+        next_compose_esc_action(true, true, true, true, true, true, true, true, true, true),
         ComposeEscAction::ConfirmDiscardHide
     );
     assert_eq!(
-        next_compose_esc_action(false, true, true, true, true, true, true, true),
+        next_compose_esc_action(false, true, true, true, true, true, true, true, true, true),
+        ComposeEscAction::CloseInlineImagePreview
+    );
+    assert_eq!(
+        next_compose_esc_action(false, false, true, true, true, true, true, true, true, true),
+        ComposeEscAction::CloseContactPicker
+    );
+    assert_eq!(
+        next_compose_esc_action(false, false, false, true, true, true, true, true, true, true),
         ComposeEscAction::CloseSchedule
     );
     assert_eq!(
-        next_compose_esc_action(false, false, true, true, true, true, true, true),
+        next_compose_esc_action(false, false, false, false, true, true, true, true, true, true),
         ComposeEscAction::CloseTemplateSave
     );
     assert_eq!(
-        next_compose_esc_action(false, false, false, true, true, true, true, true),
+        next_compose_esc_action(false, false, false, false, false, true, true, true, true, true),
         ComposeEscAction::DismissAttachmentReminder
     );
     assert_eq!(
-        next_compose_esc_action(false, false, false, false, true, true, true, true),
+        next_compose_esc_action(false, false, false, false, false, false, true, true, true, true),
         ComposeEscAction::DismissCloudPrompt
     );
     assert_eq!(
-        next_compose_esc_action(false, false, false, false, false, true, true, true),
+        next_compose_esc_action(false, false, false, false, false, false, false, true, true, true),
         ComposeEscAction::DismissTranslation
     );
     assert_eq!(
-        next_compose_esc_action(false, false, false, false, false, false, true, true),
+        next_compose_esc_action(false, false, false, false, false, false, false, false, true, true),
         ComposeEscAction::ClosePreview
     );
     assert_eq!(
-        next_compose_esc_action(false, false, false, false, false, false, false, true),
+        next_compose_esc_action(
+            false, false, false, false, false, false, false, false, false, true
+        ),
         ComposeEscAction::ConfirmDiscardShow
     );
     assert_eq!(
-        next_compose_esc_action(false, false, false, false, false, false, false, false),
+        next_compose_esc_action(
+            false, false, false, false, false, false, false, false, false, false
+        ),
         ComposeEscAction::Discard
     );
+}
+
+#[test]
+fn toggle_recipient_pill_for_contact_adds_dedups_and_ignores_empty() {
+    let mut pills = Vec::new();
+    let alice = KnownContact {
+        name: "Alice".to_string(),
+        email: "alice@example.com".to_string(),
+        ..KnownContact::default()
+    };
+    let alice_upper = KnownContact {
+        name: "Alice Upper".to_string(),
+        email: "  ALICE@EXAMPLE.COM  ".to_string(),
+        ..KnownContact::default()
+    };
+    let empty_email = KnownContact {
+        name: "No Mail".to_string(),
+        email: "   ".to_string(),
+        ..KnownContact::default()
+    };
+
+    // 空邮箱直接忽略且不修改胶囊列表。
+    assert!(!toggle_recipient_pill_for_contact(&mut pills, &empty_email));
+    assert!(pills.is_empty());
+
+    // 添加带显示名联系人。
+    assert!(toggle_recipient_pill_for_contact(&mut pills, &alice));
+    assert_eq!(pills.len(), 1);
+    assert_eq!(pills[0].label, "Alice");
+    assert_eq!(pills[0].address, "alice@example.com");
+    assert!(pills[0].valid);
+
+    // 大小写不敏感匹配并切换移除（不重复添加）。
+    assert!(toggle_recipient_pill_for_contact(&mut pills, &alice_upper));
+    assert!(pills.is_empty());
+
+    // 无显示名联系人以邮箱作为标签追加。
+    let bare = KnownContact {
+        name: String::new(),
+        email: "bob@example.com".to_string(),
+        ..KnownContact::default()
+    };
+    assert!(toggle_recipient_pill_for_contact(&mut pills, &bare));
+    assert_eq!(pills.len(), 1);
+    assert_eq!(pills[0].label, "bob@example.com");
+    assert_eq!(pills[0].address, "bob@example.com");
+    assert!(pills[0].valid);
 }
 
 #[test]

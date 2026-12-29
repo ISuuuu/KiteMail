@@ -685,6 +685,179 @@ fn render_autocomplete_dropdown(
     )
 }
 
+/// 渲染收件人快捷通讯录多选弹层（置于信头卡片下方，关闭态零占位）。
+fn render_contact_picker(
+    app: &HylkiApp,
+    field: ComposeAddressField,
+    p: &theme::HylkiPalette,
+    cx: &mut Context<HylkiApp>,
+) -> gpui_kit::AnyElement {
+    let selected_emails: std::collections::HashSet<String> = app
+        .compose_pills(field)
+        .iter()
+        .map(|pill| pill.address.trim().to_ascii_lowercase())
+        .collect();
+    let selected_count = app.compose_pills(field).len();
+    let count_text = if current_locale() == UiLocale::EnUs {
+        format!("{selected_count} selected")
+    } else {
+        format!("已选 {selected_count}")
+    };
+    let (border, surface_raised, accent, accent_fg, accent_soft, text_fg, muted_fg) = (
+        p.border,
+        p.surface_raised,
+        p.accent,
+        p.accent_fg,
+        p.accent_soft(),
+        p.text,
+        p.text_muted,
+    );
+
+    let list_body = if app.known_contacts.is_empty() {
+        div()
+            .px_2p5()
+            .py_3()
+            .text_xs()
+            .text_color(muted_fg)
+            .child(tr("暂无联系人", "No contacts yet"))
+            .into_any_element()
+    } else {
+        let rows: Vec<gpui_kit::AnyElement> = app
+            .known_contacts
+            .iter()
+            .enumerate()
+            .map(|(idx, contact)| {
+                let checked = selected_emails.contains(&contact.email.trim().to_ascii_lowercase());
+                let contact_owned = contact.clone();
+                let has_name = !contact.name.trim().is_empty();
+                let display_name = if has_name {
+                    contact.name.clone()
+                } else {
+                    contact.email.clone()
+                };
+                let email = contact.email.clone();
+                h_flex()
+                    .id(("compose-picker-row", idx))
+                    .w_full()
+                    .min_w_0()
+                    .px_2p5()
+                    .py_1p5()
+                    .gap_2()
+                    .items_center()
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .when(checked, |row| row.bg(accent_soft))
+                    .hover(move |s| s.bg(accent_soft))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_compose_contact_picker_email(field, &contact_owned, cx);
+                    }))
+                    .child(
+                        h_flex()
+                            .w(px(16.0))
+                            .h(px(16.0))
+                            .flex_shrink_0()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(if checked { accent } else { border })
+                            .when(checked, |box_el| {
+                                box_el.bg(accent).child(
+                                    Icon::new(IconName::Check)
+                                        .with_size(px(11.0))
+                                        .text_color(accent_fg),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if checked { accent } else { text_fg })
+                            .truncate()
+                            .child(SharedString::from(display_name)),
+                    )
+                    .when(has_name, |row| {
+                        row.child(
+                            div()
+                                .min_w_0()
+                                .max_w(px(280.0))
+                                .text_xs()
+                                .text_color(muted_fg)
+                                .truncate()
+                                .child(SharedString::from(email)),
+                        )
+                    })
+                    .into_any_element()
+            })
+            .collect();
+        v_flex().gap_0p5().children(rows).into_any_element()
+    };
+
+    v_flex()
+        .id("compose-contact-picker")
+        .flex_shrink_0()
+        .w_full()
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(border)
+        .bg(surface_raised)
+        .shadow_md()
+        .overflow_hidden()
+        .child(
+            h_flex()
+                .flex_shrink_0()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_3()
+                .py_1p5()
+                .border_b_1()
+                .border_color(border.opacity(0.6))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(text_fg)
+                                .child(tr("选择收件人", "Select Recipients")),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted_fg)
+                                .child(SharedString::from(count_text)),
+                        ),
+                )
+                .child(
+                    Button::new("compose-contact-picker-close")
+                        .ghost()
+                        .compact()
+                        .icon(IconName::X)
+                        .tooltip(tr("关闭", "Close"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.compose_session.compose_contact_picker_field = None;
+                            cx.notify();
+                        })),
+                ),
+        )
+        .child(
+            v_flex()
+                .id("compose-contact-picker-list")
+                .max_h(px(220.0))
+                .overflow_y_scroll()
+                .p_1()
+                .child(list_body),
+        )
+        .into_any_element()
+}
+
 /// WP-10-2 发件身份控件（对齐 Linux `adw::ComboRow` + `custom_from_row`）：
 /// 默认渲染「账号默认身份 + 别名」下拉，选中后写进 `compose_from_addr`；
 /// 点菜单里的「自定义发件人…」切换为手输框，手输框旁的按钮退回下拉。
@@ -1129,6 +1302,8 @@ fn compose_editor(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::AnyEl
                         && app.compose_autocomplete_field.is_none()
                         && app.compose_attachment_reminder.is_none()
                         && app.compose_cloud_prompt.is_none()
+                        && app.compose_session.inline_image_preview_id.is_none()
+                        && app.compose_session.compose_contact_picker_field.is_none()
                         && (app.compose_detached || !app.reader_webview_yields_to_popup());
                     let reserved_bottom = app.compose_webview_bottom_clearance_px();
                     return gpui_kit::canvas(
@@ -1633,6 +1808,159 @@ fn compose_openpgp_badge_with_override(
     }
 }
 
+/// 渲染内联图片轻灯箱预览浮层。
+fn render_inline_image_lightbox(
+    preview_img: &ComposeInlineImage,
+    p: &theme::HylkiPalette,
+    cx: &mut Context<HylkiApp>,
+) -> gpui_kit::AnyElement {
+    let preview_id = preview_img.id;
+    let filename = preview_img.filename.clone();
+    let size_label = format_inline_image_size(preview_img.bytes.len());
+    let image_content = if let Some(handle) = cached_inline_image_handle(preview_img) {
+        img(handle)
+            .object_fit(ObjectFit::Contain)
+            .max_w(px(680.0))
+            .max_h(px(480.0))
+            .into_any_element()
+    } else {
+        v_flex()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .px_6()
+            .py_8()
+            .child(
+                Icon::new(IconName::Image)
+                    .with_size(px(32.0))
+                    .text_color(p.text_muted),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(p.text_muted)
+                    .child(tr("无法解码预览该图片", "Unable to decode image preview")),
+            )
+            .into_any_element()
+    };
+
+    div()
+        .id("compose-inline-lightbox-backdrop")
+        .absolute()
+        .inset_0()
+        .bg(p.canvas.opacity(0.82))
+        .flex()
+        .items_center()
+        .justify_center()
+        .p_4()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.set_compose_inline_image_preview(None, cx);
+            }),
+        )
+        .child(
+            v_flex()
+                .id("compose-inline-lightbox-card")
+                .rounded(px(12.0))
+                .border_1()
+                .border_color(p.border)
+                .bg(p.surface_raised)
+                .shadow_lg()
+                .p_4()
+                .gap_3()
+                .max_w(px(720.0))
+                .max_h(gpui_kit::relative(0.88))
+                .overflow_hidden()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text)
+                                        .truncate()
+                                        .child(SharedString::from(filename)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .text_color(p.text_muted)
+                                        .child(SharedString::from(size_label)),
+                                ),
+                        )
+                        .child(
+                            Button::new("compose-inline-lightbox-close-icon")
+                                .ghost()
+                                .compact()
+                                .icon(IconName::X)
+                                .tooltip(tr("关闭 (Esc)", "Close (Esc)"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_compose_inline_image_preview(None, cx);
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(8.0))
+                        .bg(p.canvas)
+                        .p_2()
+                        .overflow_hidden()
+                        .child(image_content),
+                )
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new("compose-inline-lightbox-to-att")
+                                .outline()
+                                .compact()
+                                .icon(IconName::Paperclip)
+                                .label(tr("转为普通附件", "Send as Attachment"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.set_compose_inline_image_preview(None, cx);
+                                    this.convert_inline_image_to_attachment(preview_id, window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("compose-inline-lightbox-close")
+                                .primary()
+                                .compact()
+                                .label(tr("关闭", "Close"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_compose_inline_image_preview(None, cx);
+                                })),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
 pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::AnyElement {
     // 避坑清单第 4 条：render 开头先把语义色 Copy 成局部变量。
     let p = theme::current(cx);
@@ -1722,7 +2050,20 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
     let accent_soft = p.accent_soft();
     let canvas_bg = p.canvas;
 
+    let inline_lightbox = app.compose_session.inline_image_preview_id.and_then(|id| {
+        app.compose_session
+            .inline_images
+            .iter()
+            .find(|img| img.id == id)
+            .map(|img| render_inline_image_lightbox(img, &p, cx))
+    });
+    let contact_picker = app
+        .compose_session
+        .compose_contact_picker_field
+        .map(|field| render_contact_picker(app, field, &p, cx));
+
     v_flex()
+        .relative()
         .flex_1()
         .min_w_0()
         .min_h_0()
@@ -2506,24 +2847,44 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                     )
                 })
                 .child(
-                    recipient_row(ComposeAddressField::To, app, &p, cx).child(
-                        Button::new("toggle-cc-bcc")
-                            .ghost()
-                            .compact()
-                            .text_xs()
-                            .tooltip(tr(
-                                "展开或收起抄送、密送与 Reply-To",
-                                "Toggle Cc, Bcc, and Reply-To",
-                            ))
-                            .label(if app.compose_show_cc_bcc {
-                                tr("收起抄送/密送", "Hide Cc/Bcc")
-                            } else {
-                                tr("抄送 / 密送", "Cc / Bcc")
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_compose_cc_bcc(cx);
-                            })),
-                    ),
+                    recipient_row(ComposeAddressField::To, app, &p, cx)
+                        .child(
+                            Button::new("compose-contact-picker-toggle")
+                                .ghost()
+                                .compact()
+                                .icon(IconName::Users)
+                                .selected(
+                                    app.compose_session.compose_contact_picker_field
+                                        == Some(ComposeAddressField::To),
+                                )
+                                .when(
+                                    app.compose_session.compose_contact_picker_field
+                                        == Some(ComposeAddressField::To),
+                                    |b| b.text_color(p.accent),
+                                )
+                                .tooltip(tr("从通讯录选择收件人", "Pick from contacts"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_compose_contact_picker(ComposeAddressField::To, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("toggle-cc-bcc")
+                                .ghost()
+                                .compact()
+                                .text_xs()
+                                .tooltip(tr(
+                                    "展开或收起抄送、密送与 Reply-To",
+                                    "Toggle Cc, Bcc, and Reply-To",
+                                ))
+                                .label(if app.compose_show_cc_bcc {
+                                    tr("收起抄送/密送", "Hide Cc/Bcc")
+                                } else {
+                                    tr("抄送 / 密送", "Cc / Bcc")
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_compose_cc_bcc(cx);
+                                })),
+                        ),
                 )
                 .when_some(app.compose_field_errors.to.clone(), |form, err| {
                     form.child(
@@ -2599,6 +2960,8 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                 header_card.into_any_element()
             }
         })
+        // 收件人快捷通讯录多选弹层（置于信头卡片外下方，关闭态零占位）。
+        .children(contact_picker)
         // WP-10-5 定时发送：自定义时间输入行（预设时间直接从顶栏时钟下拉里选）。
         .when(app.compose_schedule_open, |el| {
             el.child(
@@ -2854,6 +3217,7 @@ pub(crate) fn render(app: &HylkiApp, cx: &mut Context<HylkiApp>) -> gpui_kit::An
                         ),
                 ),
         )
+        .children(inline_lightbox)
         .into_any_element()
 }
 
