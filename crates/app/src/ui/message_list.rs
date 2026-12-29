@@ -3354,6 +3354,201 @@ fn render_bulk_bar(
         .into_any_element()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ActiveFilterChipKind {
+    Unread,
+    Starred,
+    HasAttachment,
+    ToMe,
+    FromContacts,
+    HighImportance,
+    Tagged,
+    Today,
+    DateRange,
+    Tag(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ActiveFilterChip {
+    pub(crate) kind: ActiveFilterChipKind,
+    pub(crate) label: String,
+}
+
+pub(crate) fn extract_active_filter_chips(
+    filters: QuickFilterSet,
+    active_tag_filter: Option<&str>,
+    date_range: [Option<chrono::NaiveDate>; 2],
+) -> Vec<ActiveFilterChip> {
+    let mut chips = Vec::new();
+    let is_en = current_locale() == UiLocale::EnUs;
+    let bool_items = [
+        (
+            filters.unread,
+            ActiveFilterChipKind::Unread,
+            tr("仅未读", "Unread only"),
+        ),
+        (
+            filters.starred,
+            ActiveFilterChipKind::Starred,
+            tr("仅星标", "Starred only"),
+        ),
+        (
+            filters.has_attachment,
+            ActiveFilterChipKind::HasAttachment,
+            tr("含附件", "Has attachments"),
+        ),
+        (
+            filters.to_me,
+            ActiveFilterChipKind::ToMe,
+            tr("直接发给我", "To me"),
+        ),
+        (
+            filters.from_contacts,
+            ActiveFilterChipKind::FromContacts,
+            tr("来自联系人", "From contacts"),
+        ),
+        (
+            filters.high_importance,
+            ActiveFilterChipKind::HighImportance,
+            tr("高优先级", "High priority"),
+        ),
+        (
+            filters.tagged,
+            ActiveFilterChipKind::Tagged,
+            tr("含标签", "Tagged"),
+        ),
+        (
+            filters.today,
+            ActiveFilterChipKind::Today,
+            tr("今天", "Today"),
+        ),
+    ];
+    for (enabled, kind, label) in bool_items {
+        if enabled {
+            chips.push(ActiveFilterChip {
+                kind,
+                label: label.to_string(),
+            });
+        }
+    }
+    if filters.date_from_ts.is_some() || filters.date_to_ts.is_some() {
+        let label = match date_range {
+            [Some(from), Some(to)] => {
+                format!("{} ~ {}", from.format("%Y-%m-%d"), to.format("%Y-%m-%d"))
+            }
+            [Some(from), None] => {
+                if is_en {
+                    format!("From {}", from.format("%Y-%m-%d"))
+                } else {
+                    format!("{} 起", from.format("%Y-%m-%d"))
+                }
+            }
+            [None, Some(to)] => {
+                if is_en {
+                    format!("Until {}", to.format("%Y-%m-%d"))
+                } else {
+                    format!("至 {}", to.format("%Y-%m-%d"))
+                }
+            }
+            [None, None] => tr("日期范围", "Date range").to_string(),
+        };
+        chips.push(ActiveFilterChip {
+            kind: ActiveFilterChipKind::DateRange,
+            label,
+        });
+    }
+    if let Some(tag) = active_tag_filter.filter(|t| !t.trim().is_empty()) {
+        chips.push(ActiveFilterChip {
+            kind: ActiveFilterChipKind::Tag(tag.to_string()),
+            label: if is_en {
+                format!("Tag: {tag}")
+            } else {
+                format!("标签：{tag}")
+            },
+        });
+    }
+    chips
+}
+
+fn clear_active_filter_chip(
+    app: &mut HylkiApp,
+    kind: ActiveFilterChipKind,
+    cx: &mut Context<HylkiApp>,
+) {
+    match kind {
+        ActiveFilterChipKind::Unread => app.toggle_quick_filter_unread(cx),
+        ActiveFilterChipKind::Starred => app.toggle_quick_filter_starred(cx),
+        ActiveFilterChipKind::HasAttachment => app.toggle_quick_filter_attachment(cx),
+        ActiveFilterChipKind::ToMe => app.toggle_quick_filter_to_me(cx),
+        ActiveFilterChipKind::FromContacts => app.toggle_quick_filter_from_contacts(cx),
+        ActiveFilterChipKind::HighImportance => app.toggle_quick_filter_high_importance(cx),
+        ActiveFilterChipKind::Tagged => app.toggle_quick_filter_tagged(cx),
+        ActiveFilterChipKind::Today => app.toggle_quick_filter_today(cx),
+        ActiveFilterChipKind::DateRange => app.clear_filter_dates(cx),
+        ActiveFilterChipKind::Tag(tag) => app.toggle_sidebar_tag_filter(tag, cx),
+    }
+}
+
+fn render_active_filter_bar(
+    chips: &[ActiveFilterChip],
+    p: &theme::HylkiPalette,
+    cx: &mut Context<HylkiApp>,
+) -> gpui_kit::AnyElement {
+    let show_clear_all = chips.len() > 1;
+    let mut row = h_flex()
+        .w_full()
+        .flex_shrink_0()
+        .flex_wrap()
+        .px_2()
+        .py_1()
+        .gap_1()
+        .items_center()
+        .border_b_1()
+        .border_color(p.border);
+
+    for (ix, chip) in chips.iter().enumerate() {
+        let kind = chip.kind.clone();
+        row = row.child(
+            h_flex()
+                .id(("active-filter-chip", ix))
+                .px_2()
+                .py_0p5()
+                .gap_1()
+                .items_center()
+                .rounded_full()
+                .bg(p.accent_soft())
+                .text_xs()
+                .text_color(p.text)
+                .child(SharedString::from(chip.label.clone()))
+                .child(
+                    div()
+                        .id(("active-filter-chip-close", ix))
+                        .cursor_pointer()
+                        .text_color(p.text_muted)
+                        .hover(|s| s.text_color(p.text))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            clear_active_filter_chip(this, kind.clone(), cx);
+                        }))
+                        .child("×"),
+                ),
+        );
+    }
+
+    if show_clear_all {
+        row = row.child(
+            Button::new("active-filter-clear-all")
+                .ghost()
+                .compact()
+                .label(tr("全部清除", "Clear all"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.clear_all_list_filters(cx);
+                })),
+        );
+    }
+
+    row.into_any_element()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3812,199 +4007,4 @@ mod tests {
         assert_eq!(chips[2].kind, ActiveFilterChipKind::DateRange);
         assert_eq!(chips[3].kind, ActiveFilterChipKind::Tag("工作".to_string()));
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ActiveFilterChipKind {
-    Unread,
-    Starred,
-    HasAttachment,
-    ToMe,
-    FromContacts,
-    HighImportance,
-    Tagged,
-    Today,
-    DateRange,
-    Tag(String),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ActiveFilterChip {
-    pub(crate) kind: ActiveFilterChipKind,
-    pub(crate) label: String,
-}
-
-pub(crate) fn extract_active_filter_chips(
-    filters: QuickFilterSet,
-    active_tag_filter: Option<&str>,
-    date_range: [Option<chrono::NaiveDate>; 2],
-) -> Vec<ActiveFilterChip> {
-    let mut chips = Vec::new();
-    let is_en = current_locale() == UiLocale::EnUs;
-    let bool_items = [
-        (
-            filters.unread,
-            ActiveFilterChipKind::Unread,
-            tr("仅未读", "Unread only"),
-        ),
-        (
-            filters.starred,
-            ActiveFilterChipKind::Starred,
-            tr("仅星标", "Starred only"),
-        ),
-        (
-            filters.has_attachment,
-            ActiveFilterChipKind::HasAttachment,
-            tr("含附件", "Has attachments"),
-        ),
-        (
-            filters.to_me,
-            ActiveFilterChipKind::ToMe,
-            tr("直接发给我", "To me"),
-        ),
-        (
-            filters.from_contacts,
-            ActiveFilterChipKind::FromContacts,
-            tr("来自联系人", "From contacts"),
-        ),
-        (
-            filters.high_importance,
-            ActiveFilterChipKind::HighImportance,
-            tr("高优先级", "High priority"),
-        ),
-        (
-            filters.tagged,
-            ActiveFilterChipKind::Tagged,
-            tr("含标签", "Tagged"),
-        ),
-        (
-            filters.today,
-            ActiveFilterChipKind::Today,
-            tr("今天", "Today"),
-        ),
-    ];
-    for (enabled, kind, label) in bool_items {
-        if enabled {
-            chips.push(ActiveFilterChip {
-                kind,
-                label: label.to_string(),
-            });
-        }
-    }
-    if filters.date_from_ts.is_some() || filters.date_to_ts.is_some() {
-        let label = match date_range {
-            [Some(from), Some(to)] => {
-                format!("{} ~ {}", from.format("%Y-%m-%d"), to.format("%Y-%m-%d"))
-            }
-            [Some(from), None] => {
-                if is_en {
-                    format!("From {}", from.format("%Y-%m-%d"))
-                } else {
-                    format!("{} 起", from.format("%Y-%m-%d"))
-                }
-            }
-            [None, Some(to)] => {
-                if is_en {
-                    format!("Until {}", to.format("%Y-%m-%d"))
-                } else {
-                    format!("至 {}", to.format("%Y-%m-%d"))
-                }
-            }
-            [None, None] => tr("日期范围", "Date range").to_string(),
-        };
-        chips.push(ActiveFilterChip {
-            kind: ActiveFilterChipKind::DateRange,
-            label,
-        });
-    }
-    if let Some(tag) = active_tag_filter.filter(|t| !t.trim().is_empty()) {
-        chips.push(ActiveFilterChip {
-            kind: ActiveFilterChipKind::Tag(tag.to_string()),
-            label: if is_en {
-                format!("Tag: {tag}")
-            } else {
-                format!("标签：{tag}")
-            },
-        });
-    }
-    chips
-}
-
-fn clear_active_filter_chip(
-    app: &mut HylkiApp,
-    kind: ActiveFilterChipKind,
-    cx: &mut Context<HylkiApp>,
-) {
-    match kind {
-        ActiveFilterChipKind::Unread => app.toggle_quick_filter_unread(cx),
-        ActiveFilterChipKind::Starred => app.toggle_quick_filter_starred(cx),
-        ActiveFilterChipKind::HasAttachment => app.toggle_quick_filter_attachment(cx),
-        ActiveFilterChipKind::ToMe => app.toggle_quick_filter_to_me(cx),
-        ActiveFilterChipKind::FromContacts => app.toggle_quick_filter_from_contacts(cx),
-        ActiveFilterChipKind::HighImportance => app.toggle_quick_filter_high_importance(cx),
-        ActiveFilterChipKind::Tagged => app.toggle_quick_filter_tagged(cx),
-        ActiveFilterChipKind::Today => app.toggle_quick_filter_today(cx),
-        ActiveFilterChipKind::DateRange => app.clear_filter_dates(cx),
-        ActiveFilterChipKind::Tag(tag) => app.toggle_sidebar_tag_filter(tag, cx),
-    }
-}
-
-fn render_active_filter_bar(
-    chips: &[ActiveFilterChip],
-    p: &theme::HylkiPalette,
-    cx: &mut Context<HylkiApp>,
-) -> gpui_kit::AnyElement {
-    let show_clear_all = chips.len() > 1;
-    let mut row = h_flex()
-        .w_full()
-        .flex_shrink_0()
-        .flex_wrap()
-        .px_2()
-        .py_1()
-        .gap_1()
-        .items_center()
-        .border_b_1()
-        .border_color(p.border);
-
-    for (ix, chip) in chips.iter().enumerate() {
-        let kind = chip.kind.clone();
-        row = row.child(
-            h_flex()
-                .id(("active-filter-chip", ix))
-                .px_2()
-                .py_0p5()
-                .gap_1()
-                .items_center()
-                .rounded_full()
-                .bg(p.accent_soft())
-                .text_xs()
-                .text_color(p.text)
-                .child(SharedString::from(chip.label.clone()))
-                .child(
-                    div()
-                        .id(("active-filter-chip-close", ix))
-                        .cursor_pointer()
-                        .text_color(p.text_muted)
-                        .hover(|s| s.text_color(p.text))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            clear_active_filter_chip(this, kind.clone(), cx);
-                        }))
-                        .child("×"),
-                ),
-        );
-    }
-
-    if show_clear_all {
-        row = row.child(
-            Button::new("active-filter-clear-all")
-                .ghost()
-                .compact()
-                .label(tr("全部清除", "Clear all"))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.clear_all_list_filters(cx);
-                })),
-        );
-    }
-
-    row.into_any_element()
 }
