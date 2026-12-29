@@ -82,9 +82,12 @@ impl HylkiApp {
         paths: Vec<std::path::PathBuf>,
         cx: &mut Context<Self>,
     ) {
+        let total_paths = paths.len();
         let mut added: Vec<String> = Vec::new();
+        let mut skipped_dirs = 0usize;
         for path in paths {
             if path.is_dir() {
+                skipped_dirs += 1;
                 continue;
             }
             let display = path.to_string_lossy().to_string();
@@ -95,15 +98,35 @@ impl HylkiApp {
             added.push(display);
         }
         if !added.is_empty() {
+            let msg = if skipped_dirs > 0 {
+                format!(
+                    "已添加 {} 个附件（已跳过 {skipped_dirs} 个文件夹）",
+                    added.len()
+                )
+            } else {
+                format!("已添加 {} 个附件", added.len())
+            };
             self.push_compose_or_main_toast(
                 "compose-attach-drop",
                 ToastKind::Success,
-                format!("已添加 {} 个附件", added.len()),
+                msg,
                 None,
                 cx,
             );
             self.schedule_draft_autosave(cx);
             self.maybe_prompt_cloud_upload(&added, cx);
+            cx.notify();
+        } else if total_paths > 0 && skipped_dirs == total_paths {
+            self.push_compose_or_main_toast(
+                "compose-attach-drop-dir",
+                ToastKind::Warning,
+                crate::i18n::tr(
+                    "暂不支持直接拖入文件夹，请先压缩后再添加",
+                    "Folders cannot be dropped directly. Please zip them first.",
+                ),
+                None,
+                cx,
+            );
             cx.notify();
         }
     }
