@@ -3517,6 +3517,7 @@ dependencies = [
  "futures",
  "gpui-kit",
  "html5ever",
+ "image",
  "kitemail-mail-core",
  "markup5ever_rcdom",
  "raw-window-handle",

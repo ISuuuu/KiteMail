@@ -11,6 +11,7 @@
 mod app;
 mod app_log;
 mod autostart;
+mod compose_clipboard;
 mod compose_schedule;
 pub mod i18n;
 mod network_cost;
