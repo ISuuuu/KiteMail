@@ -1115,6 +1115,7 @@ impl HylkiApp {
                 next_inline_image_id: 1,
                 compose_pgp_expanded: false,
                 inline_image_preview_id: None,
+                compose_contact_picker_field: None,
             },
             reader_session: ReaderSession {
                 selected_detail_rev: 0,

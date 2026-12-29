@@ -36,6 +36,7 @@ impl HylkiApp {
             && self.compose_attachment_reminder.is_none()
             && self.compose_cloud_prompt.is_none()
             && self.compose_session.inline_image_preview_id.is_none()
+            && self.compose_session.compose_contact_picker_field.is_none()
             && !self.mail_dir_switching
             && !self.app_locked
             && self.pgp_passphrase_prompt.is_none()
@@ -96,6 +97,7 @@ impl HylkiApp {
                 .collect(),
             compose_pgp_expanded: self.compose_session.compose_pgp_expanded,
             inline_image_preview_id: self.compose_session.inline_image_preview_id,
+            compose_contact_picker_field: self.compose_session.compose_contact_picker_field,
             compose_confirm_discard: self.compose_confirm_discard,
             compose_autocomplete_field: self.compose_autocomplete_field,
             compose_autocomplete_selected: self.compose_autocomplete_selected,
@@ -1588,6 +1590,65 @@ impl HylkiApp {
             cx.notify();
         }
     }
+
+    /// 切换指定收件人字段的快捷通讯录选人弹层。
+    pub(crate) fn toggle_compose_contact_picker(
+        &mut self,
+        field: ComposeAddressField,
+        cx: &mut Context<Self>,
+    ) {
+        if self.compose_session.compose_contact_picker_field == Some(field) {
+            self.compose_session.compose_contact_picker_field = None;
+        } else {
+            self.compose_session.compose_contact_picker_field = Some(field);
+            self.ensure_contacts_loaded();
+            self.clear_compose_autocomplete();
+        }
+        cx.notify();
+    }
+
+    /// 在快捷通讯录选人弹层中切换某联系人邮箱的选中状态（增删对应收件人胶囊）。
+    pub(crate) fn toggle_compose_contact_picker_email(
+        &mut self,
+        field: ComposeAddressField,
+        contact: &KnownContact,
+        cx: &mut Context<Self>,
+    ) {
+        if !toggle_recipient_pill_for_contact(self.compose_pills_mut(field), contact) {
+            return;
+        }
+        self.compose_session.compose_pill_resume = self
+            .compose_session
+            .compose_pill_resume
+            .filter(|(f, _)| *f != field);
+        self.compose_field_errors.clear_address_field(field);
+        self.schedule_draft_autosave(cx);
+        cx.notify();
+    }
+}
+
+/// 在指定收件人胶囊列表中切换联系人：若已含该邮箱（忽略大小写）则移除对应胶囊，
+/// 否则按 `format_identity(&contact.name, &contact.email)` 构造胶囊并追加。
+/// 空邮箱或无法解析的输入返回 `false` 且不修改列表。
+pub(crate) fn toggle_recipient_pill_for_contact(
+    pills: &mut Vec<RecipientPill>,
+    contact: &KnownContact,
+) -> bool {
+    let email = contact.email.trim();
+    if email.is_empty() {
+        return false;
+    }
+    let before = pills.len();
+    pills.retain(|p| !p.address.eq_ignore_ascii_case(email));
+    if pills.len() != before {
+        return true;
+    }
+    let raw = format_identity(&contact.name, email);
+    let Some(pill) = RecipientPill::parse(&raw) else {
+        return false;
+    };
+    pills.push(pill);
+    true
 }
 
 pub(crate) const MAX_COMPOSE_INLINE_IMAGE_BYTES: usize = 8 * 1024 * 1024;
